@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "a654723b-3e33-4019-984c-21a1c8b88a8f",
+  "source_path": "scenes/outposts/textures/west_banner.ppm",
+  "asset_type": "texture",
+  "content_hash": "513c1a2ea3b23a35",
+  "settings_hash": "d3df8048e158bac5",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "none",
+    "max_size": 0
+  },
+  "dependencies": []
+}

@@ -2,6 +2,7 @@ add_library(stratum_runtime_cpu STATIC
     fixed_step_clock.cpp
     input_buffer.cpp
     replay.cpp
+    world_streamer.cpp
 )
 
 add_library(Stratum::stratum_runtime_cpu ALIAS stratum_runtime_cpu)
@@ -19,6 +20,7 @@ target_link_libraries(stratum_runtime_cpu
         stratum_ecs
         stratum_platform
         stratum_physics
+        stratum_scene
 )
 
 if(NOT STRATUM_NO_VULKAN)

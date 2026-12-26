@@ -720,6 +720,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 }
 
 void EngineRuntime::unload_active_scene() noexcept {
+    detach_world_partition();
+
     if (has_scene_ && hooks_.on_scene_unloading) {
         hooks_.on_scene_unloading(*this);
     }
@@ -800,6 +802,293 @@ Status EngineRuntime::load_scene(const std::filesystem::path& scene_path) {
 Status EngineRuntime::load_scene_document(const scene::SceneDocument& doc,
                                           const std::filesystem::path& base_dir) {
     return load_scene_document_transactional(doc, base_dir, SceneTransitionMode::ReplaceWorld);
+}
+
+Status EngineRuntime::load_world_partition(const std::filesystem::path& manifest_path,
+                                           const WorldStreamerConfig& config) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    auto mres = scene::load_world_partition(manifest_path);
+    if (!mres) {
+        return std::unexpected(mres.error());
+    }
+    const std::filesystem::path base_dir = manifest_path.parent_path();
+    if (!mres->base_scene_path.empty()) {
+        if (auto st = load_scene_transactional(base_dir / mres->base_scene_path,
+                                               SceneTransitionMode::ReplaceWorld); !st) {
+            return st;
+        }
+    } else {
+        unload_active_scene();
+        const std::unordered_set<uint64_t> empty_ids;
+        (void)assets_.evict_unused(empty_ids, empty_ids);
+        if (renderer_.is_initialized()) {
+            (void)renderer_.evict_unused_textures(assets_);
+        }
+        ensure_owned_asset_database(base_dir);
+        if (config_.enable_audio && !audio_) {
+            audio_ = std::make_unique<audio::AudioSystem>();
+            audio::AudioConfig acfg{};
+            acfg.headless = config_.headless;
+            if (auto st = audio_->init(acfg); !st) {
+                audio_.reset();
+                return st;
+            }
+        }
+    }
+    return attach_world_partition(*mres, base_dir, config);
+}
+
+Status EngineRuntime::attach_world_partition(const std::filesystem::path& manifest_path,
+                                             const WorldStreamerConfig& config) {
+    auto mres = scene::load_world_partition(manifest_path);
+    if (!mres) {
+        return std::unexpected(mres.error());
+    }
+    return attach_world_partition(*mres, manifest_path.parent_path(), config);
+}
+
+Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest& manifest,
+                                             const std::filesystem::path& base_dir,
+                                             const WorldStreamerConfig& config) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    detach_world_partition();
+    if (!job_system_) {
+        job_system_ = std::make_unique<JobSystem>();
+    }
+
+    WorldStreamerCallbacks cbs{};
+    cbs.on_cell_loaded = [this](scene::GridCoord,
+                                std::span<const ecs::Entity> entities,
+                                const scene::SceneDocument&,
+                                const std::filesystem::path& cell_base_dir) {
+        if (entities.empty()) return;
+
+        std::unordered_set<uint64_t> cell_entities;
+        cell_entities.reserve(entities.size());
+        for (ecs::Entity e : entities) {
+            cell_entities.insert(e.packed());
+        }
+
+        if (config_.enable_particles) {
+            particles_.sync_from_ecs(world_);
+        }
+
+        // 1. Bind streamed Skeleton / SkinnedMesh entities
+        if (config_.enable_animation) {
+            std::vector<scene::SceneResourceBinding> skel_list;
+            for (const auto& b : entity_map_.skeleton_bindings) {
+                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
+                    skel_list.push_back(b);
+                }
+            }
+            if (!skel_list.empty()) {
+                if (!anim_) {
+                    anim_ = std::make_unique<animation::AnimationSystem>();
+                    if (renderer_.is_initialized()) {
+                        if (auto st = anim_->init(renderer_); !st) {
+                            core::log_warn("WorldStreamer",
+                                           "Failed to init AnimationSystem for streamed cell: {}",
+                                           st.error().message);
+                            anim_.reset();
+                        }
+                    }
+                }
+                if (anim_) {
+                    bool bound_any = false;
+                    for (const auto& b : skel_list) {
+                        const uint64_t sk_id = assets::AssetRegistry::compute_asset_id(b.uri);
+                        if (const auto* existing = anim_->get_skinned_asset(sk_id)) {
+                            if (!assets_.find_id(b.uri)) {
+                                (void)assets_.register_mesh(b.uri, existing->rest_mesh);
+                            }
+                        } else {
+                            const std::filesystem::path p = resolve_uri_path(
+                                b.uri, cell_base_dir, assets_.asset_database());
+                            auto sk_res = animation::load_gltf_skinned(p);
+                            if (!sk_res) {
+                                core::log_warn("WorldStreamer",
+                                               "Failed to load streamed skeleton '{}': {}",
+                                               b.uri, sk_res.error().message);
+                                continue;
+                            }
+                            (void)anim_->register_skinned_asset(b.uri, std::move(*sk_res), &assets_);
+                        }
+                        if (auto* mr = world_.get<ecs::MeshRendererComponent>(b.entity)) {
+                            mr->mesh_asset_id = sk_id;
+                            if (const auto* md = assets_.get_mesh(sk_id)) {
+                                mr->bounds_min = md->aabb_min;
+                                mr->bounds_max = md->aabb_max;
+                            }
+                        }
+                        (void)anim_->bind_entity(b.entity, sk_id);
+                        bound_any = true;
+                    }
+                    if (bound_any && renderer_.is_initialized()) {
+                        anim_->register_with_renderer(renderer_, &world_);
+                    }
+                }
+            }
+        }
+
+        // 2. Bind streamed Audio clips & streams (also lazy-init audio if cell scripts need host audio)
+        std::vector<scene::SceneResourceBinding> audio_list;
+        for (const auto& b : entity_map_.audio_bindings) {
+            if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
+                audio_list.push_back(b);
+            }
+        }
+        std::vector<scene::SceneResourceBinding> script_list;
+        if (config_.enable_scripts) {
+            for (const auto& b : entity_map_.script_bindings) {
+                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
+                    script_list.push_back(b);
+                }
+            }
+        }
+
+        if ((!audio_list.empty() || !script_list.empty()) && !audio_) {
+            audio_ = std::make_unique<audio::AudioSystem>();
+            audio::AudioConfig acfg{};
+            acfg.headless = config_.headless;
+            if (auto st = audio_->init(acfg); !st) {
+                core::log_warn("WorldStreamer",
+                               "Failed to init AudioSystem for streamed cell: {}",
+                               st.error().message);
+                audio_.reset();
+            }
+        }
+        if (audio_ && !audio_list.empty()) {
+            for (const auto& b : audio_list) {
+                const bool is_stream = (b.extra == "stream");
+                if (is_stream) {
+                    if (!audio_->find_clip_id(b.uri)) {
+                        const std::filesystem::path p = resolve_uri_path(
+                            b.uri, cell_base_dir, assets_.asset_database());
+                        if (auto st = audio_->register_stream_path(b.uri, p); !st) {
+                            core::log_warn("WorldStreamer",
+                                           "Failed to register streamed audio stream '{}': {}",
+                                           b.uri, st.error().message);
+                        }
+                    }
+                } else {
+                    if (!audio_->find_clip_id(b.uri)) {
+                        const std::string resolved_audio_uri = b.uri.starts_with("asset://")
+                            ? resolve_uri_path(b.uri, cell_base_dir, assets_.asset_database()).string()
+                            : b.uri;
+                        auto clip_res = audio::load_audio_clip(resolved_audio_uri, cell_base_dir);
+                        if (clip_res) {
+                            (void)audio_->register_clip(b.uri, std::move(*clip_res));
+                        } else {
+                            core::log_warn("WorldStreamer",
+                                           "Failed to load streamed audio clip '{}': {}",
+                                           b.uri, clip_res.error().message);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Bind streamed VM & native module scripts
+        if (config_.enable_scripts && !script_list.empty()) {
+            if (!scripts_) {
+                scripts_ = std::make_unique<scripting::ScriptSystem>();
+            }
+            for (const auto& b : script_list) {
+                const uint64_t sid = scripting::ScriptSystem::compute_script_id(b.uri);
+                const std::filesystem::path p = resolve_uri_path(
+                    b.uri, cell_base_dir, assets_.asset_database());
+                const bool is_mod = is_native_script_module(b.extra, p);
+                bool ready = false;
+                if (is_mod) {
+                    if (scripts_->get_module_host(sid) != nullptr) {
+                        ready = true;
+                    } else if (auto mres = scripts_->load_module(b.uri, p); mres) {
+                        ready = true;
+                    } else {
+                        core::log_warn("WorldStreamer",
+                                       "Failed to load streamed script module '{}': {}",
+                                       b.uri, mres.error().message);
+                    }
+                } else {
+                    if (scripts_->get_vm_program(sid) != nullptr) {
+                        ready = true;
+                    } else if (auto prog_res = scripting::ScriptVm::compile_file(p); prog_res) {
+                        if (auto sres = scripts_->register_script(b.uri, std::move(*prog_res), p); sres) {
+                            ready = true;
+                        } else {
+                            core::log_warn("WorldStreamer",
+                                           "Failed to register streamed VM script '{}': {}",
+                                           b.uri, sres.error().message);
+                        }
+                    } else {
+                        core::log_warn("WorldStreamer",
+                                       "Failed to compile streamed VM script '{}': {}",
+                                       b.uri, prog_res.error().message);
+                    }
+                }
+                if (ready) {
+                    if (auto st = scripts_->bind_entity(world_, b.entity, sid); !st) {
+                        core::log_warn("WorldStreamer",
+                                       "Failed to bind streamed script '{}' to entity: {}",
+                                       b.uri, st.error().message);
+                    } else if (auto* sc = world_.get<ecs::ScriptComponent>(b.entity)) {
+                        sc->enabled = b.flag;
+                    }
+                }
+            }
+        }
+
+        // 4. Enable bindless textures on renderer if streamed cell introduced the first texture
+        if (renderer_.is_initialized() && assets_.texture_count() > 0 &&
+            !renderer_.config().enable_bindless_textures) {
+            render::RendererConfig rcfg = renderer_.config();
+            rcfg.enable_bindless_textures = true;
+            (void)renderer_.set_config(rcfg);
+        }
+    };
+    cbs.on_cell_unloading = [this](scene::GridCoord, std::span<const ecs::Entity> entities) {
+        for (ecs::Entity e : entities) {
+            if (!world_.is_alive(e)) continue;
+            if (audio_) {
+                if (auto* au = world_.get<ecs::AudioSourceComponent>(e);
+                    au && au->voice_handle != UINT32_MAX) {
+                    audio_->stop_voice(au->voice_handle);
+                    au->voice_handle = UINT32_MAX;
+                    au->playing = false;
+                }
+            }
+            if (anim_) {
+                anim_->unbind_entity(e);
+            }
+            if (scripts_) {
+                scripts_->unbind_entity(world_, e);
+            }
+        }
+    };
+    cbs.on_post_evict = [this](const assets::AssetRegistry& reg) {
+        if (renderer_.is_initialized()) {
+            (void)renderer_.evict_unused_textures(reg);
+        }
+    };
+
+    auto next = std::make_unique<WorldStreamer>();
+    if (auto st = next->init(manifest, base_dir, world_, assets_, &physics_,
+                             &entity_map_, job_system_.get(), std::move(cbs), config); !st) {
+        return st;
+    }
+    streamer_ = std::move(next);
+    return {};
+}
+
+void EngineRuntime::detach_world_partition() noexcept {
+    if (streamer_) {
+        streamer_->shutdown();
+        streamer_.reset();
+    }
 }
 
 Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& doc,
@@ -1098,6 +1387,27 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     if (hooks_.on_variable_update) {
         hooks_.on_variable_update(*this, raw_dt, clock_.interpolation_alpha());
     }
+    if (streamer_ && streamer_->is_initialized()) {
+        if (streamer_->sources().empty()) {
+            // Default to primary camera world position if caller hasn't supplied explicit StreamingSources
+            Vec3 cam_pos = Vec3::zero();
+            bool found_cam = false;
+            world_.each<ecs::TransformComponent, ecs::CameraComponent>(
+                [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::CameraComponent& cam) {
+                    if (!found_cam || cam.primary) {
+                        cam_pos = Vec3(tf.position);
+                        found_cam = true;
+                    }
+                });
+            if (found_cam) {
+                streamer_->set_primary_source(cam_pos);
+            }
+        }
+        if (auto sst = streamer_->update(); !sst) {
+            if (profiling_frame) core::Profiler::end_frame();
+            return std::unexpected(sst.error());
+        }
+    }
     if (ui_ && ui_->is_initialized()) {
         uint32_t ui_w = std::max(1u, config_.width);
         uint32_t ui_h = std::max(1u, config_.height);
@@ -1263,6 +1573,8 @@ void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx,
 }
 
 void EngineRuntime::shutdown() noexcept {
+    detach_world_partition();
+
     if (has_scene_ && hooks_.on_scene_unloading) {
         hooks_.on_scene_unloading(*this);
     }

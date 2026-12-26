@@ -1,0 +1,218 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/job_system.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/physics/physics_world.hpp"
+#include "stratum/scene/scene.hpp"
+#include "stratum/scene/world_partition.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::runtime {
+
+enum class CellStreamState : uint8_t {
+    Unloaded = 0,
+    HlodOnly = 1,
+    Loading = 2,
+    Loaded = 3,
+};
+
+struct WorldStreamerCallbacks {
+    // Invoked on the main thread immediately after a cell's entities are committed to World & Physics.
+    std::function<void(scene::GridCoord coord,
+                       std::span<const ecs::Entity> entities,
+                       const scene::SceneDocument& cell_doc,
+                       const std::filesystem::path& cell_base_dir)> on_cell_loaded;
+    // Invoked on the main thread right before a cell's entities are destroyed (to stop audio/scripts/anim).
+    std::function<void(scene::GridCoord coord,
+                       std::span<const ecs::Entity> entities)> on_cell_unloading;
+    // Invoked on the main thread after AssetRegistry::evict_unused() (e.g. Renderer::evict_unused_textures).
+    std::function<void(const assets::AssetRegistry& assets)> on_post_evict;
+};
+
+struct WorldStreamerStats {
+    uint32_t total_cells = 0u;
+    uint32_t loaded_cells = 0u;
+    uint32_t loading_cells = 0u;
+    uint32_t hlod_cells = 0u;
+    uint32_t unloaded_cells = 0u;
+    uint32_t active_owned_entities = 0u;
+    uint32_t commits_last_update = 0u;
+    uint64_t total_loads_dispatched = 0u;
+    uint64_t total_cells_committed = 0u;
+    uint64_t total_cells_unloaded = 0u;
+    uint64_t total_hlod_swaps = 0u;
+    uint64_t total_migrations = 0u;
+    uint64_t total_failed_loads = 0u;
+    uint64_t evicted_meshes = 0u;
+    uint64_t evicted_textures = 0u;
+    uint64_t evicted_bytes = 0u;
+};
+
+struct WorldStreamerConfig {
+    bool auto_evict_on_unload = true;
+    // When true, update() waits for in-flight async JobSystem loads dispatched in earlier steps
+    // before committing up to `max_commits_per_frame` in deterministic sorted order.
+    bool deterministic_sync = false;
+    // Override `manifest.grid.max_commits_per_frame` when > 0.
+    uint32_t max_commits_per_frame_override = 0u;
+};
+
+// Pure-CPU asynchronous spatial world streamer (ZERO SDL3/Vulkan dependencies).
+// Dispatches cell `.stscene` parsing, validation, prefab expansion, and file mesh/texture
+// decoding onto `JobSystem` worker threads; commits ready cells on the main thread under
+// a strict per-frame commit budget via `StagedScene`; seamlessly swaps HLOD proxies <->
+// detailed cell entities; migrates moving cell-owned entities across loaded cell boundaries;
+// and reclaims unloaded cell assets via `AssetRegistry::evict_unused()` + post-evict hook.
+class WorldStreamer {
+public:
+    WorldStreamer() = default;
+    ~WorldStreamer() noexcept;
+
+    WorldStreamer(const WorldStreamer&) = delete;
+    WorldStreamer& operator=(const WorldStreamer&) = delete;
+    WorldStreamer(WorldStreamer&&) = delete;
+    WorldStreamer& operator=(WorldStreamer&&) = delete;
+
+    [[nodiscard]] Status init(const scene::WorldPartitionManifest& manifest,
+                              const std::filesystem::path& base_dir,
+                              ecs::World& world,
+                              assets::AssetRegistry& assets,
+                              physics::PhysicsWorld* physics,
+                              scene::EntityMap* entity_map,
+                              JobSystem* jobs,
+                              WorldStreamerCallbacks callbacks = {},
+                              const WorldStreamerConfig& config = {});
+
+    [[nodiscard]] Status init_from_file(const std::filesystem::path& manifest_path,
+                                        ecs::World& world,
+                                        assets::AssetRegistry& assets,
+                                        physics::PhysicsWorld* physics,
+                                        scene::EntityMap* entity_map,
+                                        JobSystem* jobs,
+                                        WorldStreamerCallbacks callbacks = {},
+                                        const WorldStreamerConfig& config = {});
+
+    // Cancels and waits for all in-flight JobSystem tasks, destroys streamed & HLOD entities,
+    // and evicts unreferenced assets cleanly (TSan-clean, zero leaks).
+    void shutdown() noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] const scene::WorldPartitionManifest& manifest() const noexcept { return manifest_; }
+    [[nodiscard]] const scene::WorldPartitionGrid& grid() const noexcept { return grid_; }
+    [[nodiscard]] const std::filesystem::path& base_dir() const noexcept { return base_dir_; }
+
+    void set_deterministic_sync(bool enable) noexcept { config_.deterministic_sync = enable; }
+    [[nodiscard]] bool deterministic_sync() const noexcept { return config_.deterministic_sync; }
+
+    // Streaming source management (e.g., player/camera positions)
+    void set_sources(std::span<const scene::StreamingSource> sources);
+    void set_primary_source(Vec3 world_pos, float radius_scale = 1.0f);
+    void clear_sources() noexcept { sources_.clear(); }
+    [[nodiscard]] const std::vector<scene::StreamingSource>& sources() const noexcept { return sources_; }
+
+    // Dynamic StreamingVolume overrides (in addition to volumes from manifest)
+    void add_volume(scene::StreamingVolume volume);
+    bool set_volume_enabled(std::string_view name, bool enabled) noexcept;
+    void clear_dynamic_volumes() noexcept { dynamic_volumes_.clear(); }
+
+    // Main-thread per-frame update:
+    //   1. Migrates moving cell-owned entities into loaded neighbor cells.
+    //   2. Evaluates streaming radii (with hysteresis) + volumes -> dispatches async loads,
+    //      spawns/removes HLOD proxies, and unloads out-of-range cells (+ asset eviction).
+    //   3. Commits up to `max_commits_per_frame` completed async cell loads via `StagedScene`.
+    [[nodiscard]] Status update();
+
+    // Convenience helper: updates primary source position and runs `update()`.
+    [[nodiscard]] Status update(Vec3 primary_source_pos) {
+        set_primary_source(primary_source_pos);
+        return update();
+    }
+
+    // Waits for all currently in-flight JobSystem cell loads to finish and commits them
+    // (across bounded steps or unconditionally if `commit_all == true`).
+    [[nodiscard]] Status flush_pending(bool commit_all = true);
+
+    // Manually triggers asset eviction for assets no longer referenced by `world_`.
+    assets::EvictionReport evict_unused_assets() noexcept;
+
+    // Inspection APIs
+    [[nodiscard]] CellStreamState cell_state(scene::GridCoord coord) const noexcept;
+    [[nodiscard]] ecs::Entity cell_hlod_entity(scene::GridCoord coord) const noexcept;
+    [[nodiscard]] std::vector<ecs::Entity> cell_entities(scene::GridCoord coord) const;
+    [[nodiscard]] bool entity_owning_cell(ecs::Entity entity, scene::GridCoord& out_coord) const noexcept;
+    [[nodiscard]] uint32_t pending_job_count() const noexcept;
+    [[nodiscard]] WorldStreamerStats stats() const noexcept;
+    [[nodiscard]] std::string last_error() const { return last_error_; }
+
+private:
+    struct AsyncCellPayload;
+    struct PendingJob;
+
+    struct CellRuntime {
+        scene::WorldCellDesc desc{};
+        CellStreamState state = CellStreamState::Unloaded;
+        uint64_t active_generation = 0u;
+        ecs::Entity hlod_entity = ecs::Entity::null();
+        std::vector<ecs::Entity> owned_entities;
+        std::shared_ptr<PendingJob> inflight_job;
+        std::shared_ptr<AsyncCellPayload> ready_payload;
+        float last_distance = 1e30f;
+        bool load_failed = false;
+    };
+
+    void migrate_moving_entities();
+    [[nodiscard]] bool is_cell_volume_forced(const scene::WorldCellDesc& cell) const noexcept;
+    [[nodiscard]] float compute_cell_effective_distance(scene::GridCoord coord) const noexcept;
+    void dispatch_cell_load(CellRuntime& cell);
+    void cancel_cell_job(CellRuntime& cell) noexcept;
+    [[nodiscard]] Status commit_cell_payload(CellRuntime& cell, AsyncCellPayload& payload);
+    void unload_cell_entities(CellRuntime& cell) noexcept;
+    void ensure_hlod_proxy(CellRuntime& cell);
+    void destroy_hlod_proxy(CellRuntime& cell) noexcept;
+    void collect_subtree_entities(ecs::Entity root, std::vector<ecs::Entity>& out) const;
+    void destroy_entity_fully(ecs::Entity e) noexcept;
+    void recompute_state_counts() noexcept;
+
+    scene::WorldPartitionManifest manifest_{};
+    scene::WorldPartitionGrid grid_{};
+    std::filesystem::path base_dir_;
+    WorldStreamerConfig config_{};
+    WorldStreamerCallbacks callbacks_{};
+
+    ecs::World* world_ = nullptr;
+    assets::AssetRegistry* assets_ = nullptr;
+    physics::PhysicsWorld* physics_ = nullptr;
+    scene::EntityMap* entity_map_ = nullptr;
+    JobSystem* jobs_ = nullptr;
+    std::unique_ptr<JobSystem> owned_jobs_;
+
+    std::vector<scene::StreamingSource> sources_;
+    std::vector<scene::StreamingVolume> dynamic_volumes_;
+    std::unordered_map<scene::GridCoord, CellRuntime, scene::GridCoordHash> cells_;
+    std::vector<scene::GridCoord> sorted_coords_;
+    std::unordered_map<uint64_t, scene::GridCoord> entity_owner_cell_;
+    std::unordered_map<scene::EntityId, ecs::Entity> live_by_persistent_id_;
+    // Keeps cancelled jobs alive until finished or shutdown() waits on them (TSan safety).
+    std::vector<std::shared_ptr<PendingJob>> retired_jobs_;
+
+    uint64_t next_generation_ = 1u;
+    WorldStreamerStats stats_{};
+    std::string last_error_;
+    bool initialized_ = false;
+};
+
+} // namespace stratum::runtime

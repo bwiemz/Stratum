@@ -44,6 +44,7 @@ struct DemoOptions {
     bool no_morph = false;
     bool no_particles = false;
     bool no_terrain = false;
+    bool no_streaming = false;
     bool frames_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
@@ -72,6 +73,7 @@ void print_usage(const char* argv0) {
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
                  "  --no-terrain          Disable Rank 17 Citadel landscape terrain for A/B comparison\n"
+                 "  --no-streaming        Disable Rank 18 outer Citadel outpost world streaming for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -107,6 +109,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_particles = true;
         } else if (arg == "--no-terrain") {
             opts.no_terrain = true;
+        } else if (arg == "--no-streaming") {
+            opts.no_streaming = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.frames)) return false;
             opts.frames_specified = true;
@@ -219,6 +223,10 @@ int main(int argc, char** argv) {
     uint32_t terrain_chunks = 0u;
     uint32_t terrain_lods = 0u;
     float terrain_height = 0.0f;
+    uint32_t stream_loaded = 0u;
+    uint32_t stream_hlod = 0u;
+    uint64_t stream_migrations = 0u;
+    uint64_t stream_evicted = 0u;
     const bool enable_profiler = !opts.profile_trace_path.empty();
 
     struct ProfilerSessionGuard {
@@ -531,6 +539,27 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Rank 18 Outer Citadel Outposts: attach asynchronous WorldStreamer around the courtyard hub
+            if (!opts.no_streaming) {
+                std::error_code sec;
+                std::filesystem::path part_path = scene_path.parent_path() / "outposts" / "citadel_outposts.stpartition";
+#ifdef STRATUM_DEMO_ROOT_DIR
+                if (!std::filesystem::exists(part_path, sec)) {
+                    part_path = std::filesystem::path(STRATUM_DEMO_ROOT_DIR) /
+                                "scenes" / "outposts" / "citadel_outposts.stpartition";
+                }
+#endif
+                if (std::filesystem::exists(part_path, sec)) {
+                    runtime::WorldStreamerConfig scfg{};
+                    scfg.auto_evict_on_unload = true;
+                    scfg.deterministic_sync = true;
+                    if (auto sst = r.attach_world_partition(part_path, scfg); sst) {
+                        r.world_streamer()->set_primary_source(Vec3(-10.0f, 2.0f, 0.0f));
+                        (void)r.world_streamer()->update();
+                    }
+                }
+            }
+
             // Build live Rank 9 HUD showing Rank 11 lighting + Rank 12 animation/IK/morph telemetry
             if (r.ui_context() != nullptr) {
                 auto& tree = r.ui().tree();
@@ -728,6 +757,21 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Rank 18 Seamless Entity Cell Migration: glide WestOutpostCourier across x = -8.0
+            // from outer cell (-1, 0) into always-loaded hub cell (0, 0) before (-1, 0) unloads!
+            if (r.world_streamer() && r.world_streamer()->is_initialized()) {
+                if (auto cit = r.entity_map().entities.find("WestOutpostCourier");
+                    cit != r.entity_map().entities.end() && r.world().is_alive(cit->second)) {
+                    if (auto* ctf = r.world().get<ecs::TransformComponent>(cit->second)) {
+                        if (ctf->position.x < -5.8f) {
+                            ctf->position.x += 18.0f * fixed_dt;
+                            ctf->position.y = 1.9f + 0.18f * std::sin(elapsed_sim * 6.0f);
+                            ctf->dirty = true;
+                        }
+                    }
+                }
+            }
+
             if (r.ui_context() != nullptr && r.animation() && player_ent.is_valid()) {
                 const auto mw = r.animation()->entity_morph_weights(player_ent);
                 const float w0 = mw.empty() ? 0.0f : mw[0];
@@ -741,6 +785,23 @@ int main(int argc, char** argv) {
         };
 
         hooks.on_variable_update = [&](runtime::EngineRuntime& r, float, float) {
+            if (r.world_streamer() && r.world_streamer()->is_initialized()) {
+                // Deterministic scout sweep: West (-10) -> East (+22, triggers West unload+evict & FarEast load) -> Hub (0, triggers FarEast unload+evict & West reload)
+                float scout_x = 0.0f;
+                if (elapsed_sim < 0.25f) {
+                    scout_x = -10.0f;
+                } else if (elapsed_sim < 0.52f) {
+                    const float t = (elapsed_sim - 0.25f) / 0.27f;
+                    scout_x = -10.0f + 32.0f * std::clamp(t, 0.0f, 1.0f);
+                } else if (elapsed_sim < 0.65f) {
+                    scout_x = 22.0f;
+                } else {
+                    const float t = (elapsed_sim - 0.65f) / 0.25f;
+                    scout_x = 22.0f * (1.0f - std::clamp(t, 0.0f, 1.0f));
+                }
+                r.world_streamer()->set_primary_source(Vec3(scout_x, 2.0f, 0.0f));
+            }
+
             if (enable_profiler && r.job_system() != nullptr) {
                 // Read-only parallel worker telemetry task so multi-thread JobSystem scopes
                 // appear in Chrome Trace without perturbing deterministic gameplay or replay!
@@ -856,6 +917,13 @@ int main(int argc, char** argv) {
             terrain_chunks = tstats.active_chunks;
             terrain_lods = tstats.active_lod_levels;
         }
+        if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
+            const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
+            stream_loaded = sstats.loaded_cells;
+            stream_hlod = sstats.hlod_cells;
+            stream_migrations = sstats.total_migrations;
+            stream_evicted = sstats.evicted_meshes + sstats.evicted_textures;
+        }
 
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
@@ -872,7 +940,8 @@ int main(int argc, char** argv) {
         "checkpoint=%s | replay_ok=%s | nav_polys=%u | nav_detour=%s | crowd_agents=%u | "
         "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
         "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
-        "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | live_bytes=%llu\n",
+        "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
+        "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -898,6 +967,10 @@ int main(int argc, char** argv) {
         terrain_chunks,
         terrain_lods,
         terrain_height,
+        stream_loaded,
+        stream_hlod,
+        static_cast<unsigned long long>(stream_migrations),
+        static_cast<unsigned long long>(stream_evicted),
         static_cast<unsigned long long>(live_bytes));
     if (live_bytes != 0ULL || !replay_verified) {
         if (live_bytes != 0ULL) {

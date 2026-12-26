@@ -6,6 +6,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/world_partition.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -68,6 +69,11 @@ struct BuildOptions {
 
 [[nodiscard]] Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
                                                          const scene::GltfImportOptions& options = {});
+
+[[nodiscard]] Result<scene::PartitionResult> cmd_partition(
+    const std::filesystem::path& scene_path,
+    const std::filesystem::path& out_dir,
+    const scene::PartitionOptions& options = {});
 
 [[nodiscard]] Result<std::string> cmd_assets_scan(const std::filesystem::path& dir,
                                                   bool json_output = false);

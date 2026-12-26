@@ -18,11 +18,15 @@ add_custom_command(
     TARGET stratum_demo
     POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/scenes"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/scenes/outposts/cells"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/prefabs"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/assets"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/scenes/citadel.stscene"
         "$<TARGET_FILE_DIR:stratum_demo>/scenes/citadel.stscene"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/scenes/outposts"
+        "$<TARGET_FILE_DIR:stratum_demo>/scenes/outposts"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/prefabs/relic_pedestal.stprefab"
         "$<TARGET_FILE_DIR:stratum_demo>/prefabs/relic_pedestal.stprefab"
@@ -32,5 +36,5 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/guardian.glb"
         "$<TARGET_FILE_DIR:stratum_demo>/assets/guardian.glb"
-    COMMENT "Copying Stratum Demo scene, prefabs, and assets to executable directory"
+    COMMENT "Copying Stratum Demo scene, outposts partition, prefabs, and assets to executable directory"
 )

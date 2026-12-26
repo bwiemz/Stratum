@@ -43,3 +43,16 @@ target_compile_definitions(test_gltf_import
 )
 
 add_test(NAME test_gltf_import COMMAND test_gltf_import)
+
+add_executable(test_world_partition
+    test_world_partition.cpp
+)
+
+target_link_libraries(test_world_partition
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_scene_cli
+        stratum_mcp_core
+)
+
+add_test(NAME test_world_partition COMMAND test_world_partition)

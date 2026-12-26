@@ -1709,6 +1709,16 @@ Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_pa
     return scene::import_gltf_asset(input_path, options);
 }
 
+Result<scene::PartitionResult> cmd_partition(const std::filesystem::path& scene_path,
+                                             const std::filesystem::path& out_dir,
+                                             const scene::PartitionOptions& options) {
+    auto doc_res = scene::load_stscene(scene_path);
+    if (!doc_res) {
+        return std::unexpected(doc_res.error());
+    }
+    return scene::partition_scene_to_grid(*doc_res, scene_path.parent_path(), out_dir, options);
+}
+
 Result<std::string> cmd_assets_scan(const std::filesystem::path& dir, bool json_output) {
     assets::AssetDatabase db;
     db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
@@ -2651,6 +2661,107 @@ int run_authoring_cli(int argc, char** argv) {
 
         std::fprintf(stderr, "Unknown assets subcommand: %.*s\n", static_cast<int>(sub.size()), sub.data());
         return 1;
+    }
+
+    if (cmd == "partition") {
+        std::filesystem::path scene_path;
+        std::filesystem::path out_dir;
+        scene::PartitionOptions opts{};
+        bool load_specified = false;
+        bool unload_specified = false;
+        bool hlod_specified = false;
+        bool json_output = false;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view a(argv[i]);
+            auto need_v = [&](std::string_view fl) -> const char* {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing value for %.*s\n", static_cast<int>(fl.size()), fl.data());
+                    return nullptr;
+                }
+                return argv[++i];
+            };
+            if (a == "--out" || a == "-o") {
+                const char* v = need_v(a);
+                if (!v) return 1;
+                out_dir = v;
+            } else if (a == "--cell-size") {
+                const char* v = need_v(a);
+                if (!v) return 1;
+                auto f = parse_float_str(v);
+                if (!f || *f < 1.0f) { std::fprintf(stderr, "Invalid --cell-size value\n"); return 1; }
+                opts.grid.cell_size_m = *f;
+            } else if (a == "--load-radius") {
+                const char* v = need_v(a);
+                if (!v) return 1;
+                auto f = parse_float_str(v);
+                if (!f || *f < 0.0f) { std::fprintf(stderr, "Invalid --load-radius value\n"); return 1; }
+                opts.grid.load_radius_m = *f;
+                load_specified = true;
+            } else if (a == "--unload-radius") {
+                const char* v = need_v(a);
+                if (!v) return 1;
+                auto f = parse_float_str(v);
+                if (!f || *f < 0.0f) { std::fprintf(stderr, "Invalid --unload-radius value\n"); return 1; }
+                opts.grid.unload_radius_m = *f;
+                unload_specified = true;
+            } else if (a == "--hlod-radius") {
+                const char* v = need_v(a);
+                if (!v) return 1;
+                auto f = parse_float_str(v);
+                if (!f || *f < 0.0f) { std::fprintf(stderr, "Invalid --hlod-radius value\n"); return 1; }
+                opts.grid.hlod_radius_m = *f;
+                hlod_specified = true;
+            } else if (a == "--json") {
+                json_output = true;
+            } else if (!a.starts_with("-") && scene_path.empty()) {
+                scene_path = a;
+            } else {
+                std::fprintf(stderr, "Unknown argument for partition: %.*s\n", static_cast<int>(a.size()), a.data());
+                return 1;
+            }
+        }
+
+        if (scene_path.empty() || out_dir.empty()) {
+            std::fprintf(stderr, "Usage: stratum partition <scene.stscene> --out <dir> [--cell-size <m>] [--load-radius <m>] [--unload-radius <m>] [--hlod-radius <m>] [--json]\n");
+            return 1;
+        }
+        if (load_specified && !unload_specified) {
+            opts.grid.unload_radius_m = std::max(opts.grid.load_radius_m * 1.25f, opts.grid.load_radius_m + 1.0f);
+        }
+        if (!hlod_specified && opts.grid.hlod_radius_m > 0.0f && opts.grid.hlod_radius_m < opts.grid.unload_radius_m) {
+            opts.grid.hlod_radius_m = opts.grid.unload_radius_m * 1.8f;
+        }
+
+        auto res = cmd_partition(scene_path, out_dir, opts);
+        if (!res) {
+            std::fprintf(stderr, "partition failed: %s\n", res.error().message.c_str());
+            return 1;
+        }
+
+        if (json_output) {
+            scene::JsonValue o = scene::JsonValue::make_object();
+            o.set("manifest_path", res->manifest_path.generic_string());
+            o.set("base_scene_path", res->base_scene_path.generic_string());
+            o.set("cell_count", static_cast<double>(res->cell_count));
+            o.set("total_entities_partitioned", static_cast<double>(res->total_entities_partitioned));
+            o.set("base_entities_count", static_cast<double>(res->base_entities_count));
+            o.set("cell_size_m", static_cast<double>(res->manifest.grid.cell_size_m));
+            o.set("load_radius_m", static_cast<double>(res->manifest.grid.load_radius_m));
+            o.set("unload_radius_m", static_cast<double>(res->manifest.grid.unload_radius_m));
+            o.set("hlod_radius_m", static_cast<double>(res->manifest.grid.hlod_radius_m));
+            const std::string txt = scene::dump_json(o, 2);
+            std::fwrite(txt.data(), 1, txt.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf("Partitioned %s -> %s (%u cells, %u entities, %u base entities)\n",
+                        scene_path.string().c_str(),
+                        res->manifest_path.string().c_str(),
+                        res->cell_count,
+                        res->total_entities_partitioned,
+                        res->base_entities_count);
+        }
+        return 0;
     }
 
     std::fprintf(stderr, "Unknown command: %.*s\n", static_cast<int>(cmd.size()), cmd.data());

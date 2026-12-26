@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "name": "CitadelOutposts",
+  "grid": {
+    "cell_size_m": 16.0,
+    "load_radius_m": 14.0,
+    "unload_radius_m": 18.0,
+    "hlod_radius_m": 72.0,
+    "origin_xz": [-8.0, -8.0],
+    "max_commits_per_frame": 2
+  },
+  "cells": [
+    {
+      "coord": [-1, 0],
+      "scene_path": "cells/cell_-1_0.stscene",
+      "world_bounds": { "min": [-24.0, 0.0, -8.0], "max": [-8.0, 10.0, 8.0] },
+      "entity_count": 3,
+      "always_loaded": false,
+      "hlod": {
+        "enabled": true,
+        "mesh_uri": "proc://cube",
+        "center": [-13.0, 3.4, -7.2],
+        "scale": [2.0, 5.2, 2.0],
+        "albedo": [0.78, 0.44, 0.20, 1.0],
+        "roughness": 0.78,
+        "metallic": 0.14,
+        "bounds": { "min": [-14.0, 0.8, -8.2], "max": [-12.0, 6.0, -6.2] }
+      }
+    },
+    {
+      "coord": [0, 0],
+      "scene_path": "cells/cell_0_0.stscene",
+      "world_bounds": { "min": [-8.0, 0.0, -8.0], "max": [8.0, 6.0, 8.0] },
+      "entity_count": 1,
+      "always_loaded": true,
+      "hlod": {
+        "enabled": true,
+        "mesh_uri": "proc://cube",
+        "center": [-7.4, 1.4, -6.8],
+        "scale": [0.9, 2.8, 0.9],
+        "albedo": [0.46, 0.50, 0.58, 1.0],
+        "roughness": 0.72,
+        "metallic": 0.20,
+        "bounds": { "min": [-7.9, 0.0, -7.3], "max": [-6.9, 2.8, -6.3] }
+      }
+    },
+    {
+      "coord": [0, -1],
+      "scene_path": "cells/cell_0_-1.stscene",
+      "world_bounds": { "min": [-8.0, 0.0, -24.0], "max": [8.0, 14.0, -8.0] },
+      "entity_count": 2,
+      "always_loaded": false,
+      "hlod": {
+        "enabled": true,
+        "mesh_uri": "proc://cube",
+        "center": [0.0, 7.6, -15.5],
+        "scale": [3.8, 4.8, 2.4],
+        "albedo": [0.80, 0.62, 0.26, 1.0],
+        "roughness": 0.66,
+        "metallic": 0.30,
+        "bounds": { "min": [-1.9, 5.2, -16.7], "max": [1.9, 10.0, -14.3] }
+      }
+    },
+    {
+      "coord": [1, 0],
+      "scene_path": "cells/cell_1_0.stscene",
+      "world_bounds": { "min": [8.0, 0.0, -8.0], "max": [24.0, 10.0, 8.0] },
+      "entity_count": 2,
+      "always_loaded": false,
+      "hlod": {
+        "enabled": true,
+        "mesh_uri": "proc://cube",
+        "center": [13.0, 3.4, -7.2],
+        "scale": [2.0, 5.2, 2.0],
+        "albedo": [0.22, 0.66, 0.88, 1.0],
+        "roughness": 0.62,
+        "metallic": 0.26,
+        "bounds": { "min": [12.0, 0.8, -8.2], "max": [14.0, 6.0, -6.2] }
+      }
+    },
+    {
+      "coord": [2, 0],
+      "scene_path": "cells/cell_2_0.stscene",
+      "world_bounds": { "min": [24.0, 0.0, -8.0], "max": [40.0, 11.0, 8.0] },
+      "entity_count": 1,
+      "always_loaded": false,
+      "hlod": {
+        "enabled": true,
+        "mesh_uri": "proc://cube",
+        "center": [26.0, 5.2, -8.5],
+        "scale": [2.6, 6.4, 2.6],
+        "albedo": [0.36, 0.72, 0.42, 1.0],
+        "roughness": 0.74,
+        "metallic": 0.15,
+        "bounds": { "min": [24.7, 2.0, -9.8], "max": [27.3, 8.4, -7.2] }
+      }
+    }
+  ],
+  "volumes": [
+    {
+      "name": "CourtyardHubVolume",
+      "bounds": { "min": [-4.0, -2.0, -4.0], "max": [4.0, 10.0, 4.0] },
+      "always_loaded": true,
+      "enabled": true,
+      "priority": 100
+    }
+  ]
+}

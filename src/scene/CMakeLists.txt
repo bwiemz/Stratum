@@ -6,6 +6,7 @@ add_library(stratum_scene STATIC
     scene_builder.cpp
     scene_migration.cpp
     scene_transaction.cpp
+    world_partition.cpp
 )
 
 add_library(Stratum::stratum_scene ALIAS stratum_scene)

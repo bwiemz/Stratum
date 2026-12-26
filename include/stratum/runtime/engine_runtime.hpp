@@ -15,8 +15,10 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
+#include "stratum/scene/world_partition.hpp"
 #include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
 #include "stratum/ui/ui_renderer.hpp"
@@ -130,6 +132,18 @@ public:
     [[nodiscard]] Status load_scene(const std::filesystem::path& scene_path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
+
+    // Rank 18 World Partitioning & Asynchronous Streaming integration.
+    [[nodiscard]] Status load_world_partition(const std::filesystem::path& manifest_path,
+                                              const WorldStreamerConfig& config = {});
+    [[nodiscard]] Status attach_world_partition(const std::filesystem::path& manifest_path,
+                                                const WorldStreamerConfig& config = {});
+    [[nodiscard]] Status attach_world_partition(const scene::WorldPartitionManifest& manifest,
+                                                const std::filesystem::path& base_dir,
+                                                const WorldStreamerConfig& config = {});
+    void detach_world_partition() noexcept;
+    [[nodiscard]] WorldStreamer* world_streamer() noexcept { return streamer_.get(); }
+    [[nodiscard]] const WorldStreamer* world_streamer() const noexcept { return streamer_.get(); }
 
     // Schedules a deferred transactional scene transition committed cleanly at the start
     // of the next frame (never mid-substep).
@@ -256,6 +270,7 @@ private:
     std::unique_ptr<scripting::ScriptSystem> scripts_;
     std::unique_ptr<ui::UiContext> ui_;
     std::unique_ptr<ui::UiRenderer> ui_renderer_;
+    std::unique_ptr<WorldStreamer> streamer_;
     uint32_t ui_overlay_handle_ = 0u;
 
     scene::SceneDocument scene_doc_{};

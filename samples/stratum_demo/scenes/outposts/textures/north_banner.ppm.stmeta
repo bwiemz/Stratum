@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "51cdbbe0-de17-4aa7-b45f-30ad2a727657",
+  "source_path": "scenes/outposts/textures/north_banner.ppm",
+  "asset_type": "texture",
+  "content_hash": "89a01abe35ec6235",
+  "settings_hash": "d3df8048e158bac5",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "none",
+    "max_size": 0
+  },
+  "dependencies": []
+}

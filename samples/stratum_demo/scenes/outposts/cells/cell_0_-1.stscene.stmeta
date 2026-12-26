@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "2afcdc78-2f2b-460c-a705-f7e1f3ee357f",
+  "source_path": "scenes/outposts/cells/cell_0_-1.stscene",
+  "asset_type": "scene",
+  "content_hash": "6dec05d89fa89cd6",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "scenes/outposts/textures/north_banner.ppm"
+  ]
+}

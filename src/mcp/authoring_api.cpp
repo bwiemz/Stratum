@@ -3728,6 +3728,37 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         out.set("memory", memory_tracker_to_json());
     }
 
+    {
+        JsonValue sj = JsonValue::make_object();
+        const bool sactive = (world_streamer_ != nullptr && world_streamer_->is_initialized());
+        sj.set("active", sactive);
+        if (sactive) {
+            const runtime::WorldStreamerStats ss = world_streamer_->stats();
+            sj.set("total_cells", ss.total_cells);
+            sj.set("loaded_cells", ss.loaded_cells);
+            sj.set("loading_cells", ss.loading_cells);
+            sj.set("hlod_cells", ss.hlod_cells);
+            sj.set("unloaded_cells", ss.unloaded_cells);
+            sj.set("migrations", ss.total_migrations);
+            sj.set("hlod_swaps", ss.total_hlod_swaps);
+            sj.set("evicted_meshes", ss.evicted_meshes);
+            sj.set("evicted_textures", ss.evicted_textures);
+            sj.set("evicted_bytes", ss.evicted_bytes);
+        } else {
+            sj.set("total_cells", uint32_t{0u});
+            sj.set("loaded_cells", uint32_t{0u});
+            sj.set("loading_cells", uint32_t{0u});
+            sj.set("hlod_cells", uint32_t{0u});
+            sj.set("unloaded_cells", uint32_t{0u});
+            sj.set("migrations", uint64_t{0u});
+            sj.set("hlod_swaps", uint64_t{0u});
+            sj.set("evicted_meshes", uint64_t{0u});
+            sj.set("evicted_textures", uint64_t{0u});
+            sj.set("evicted_bytes", uint64_t{0u});
+        }
+        out.set("streaming", std::move(sj));
+    }
+
     return out;
 }
 

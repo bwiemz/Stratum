@@ -11,6 +11,7 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/ui/ui_context.hpp"
@@ -197,6 +198,13 @@ public:
     }
     [[nodiscard]] bool has_gpu_backend() const noexcept { return gpu_backend_ != nullptr; }
 
+    void set_world_streamer(const runtime::WorldStreamer* streamer) noexcept {
+        world_streamer_ = streamer;
+    }
+    [[nodiscard]] const runtime::WorldStreamer* world_streamer() const noexcept {
+        return world_streamer_;
+    }
+
     [[nodiscard]] Status load_scene(const std::filesystem::path& path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
@@ -308,6 +316,7 @@ private:
     std::unordered_map<std::string, CheckpointSnapshot> checkpoints_;
     PlaySession play_{};
     std::unique_ptr<IMcpGpuBackend> gpu_backend_;
+    const runtime::WorldStreamer* world_streamer_ = nullptr;
 };
 
 } // namespace stratum::mcp

@@ -5613,6 +5613,452 @@ STRATUM_TEST(chained_rank17_terrain_live_citadel_demo_ab_profile_and_replay_e2e)
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank18_world_partition_cli_gpu_streaming_and_live_citadel_demo_e2e) {
+    TempDir tmp("stratum_integ_rank18_stream");
+    const fs::path src_dir = tmp.path / "src_world";
+    const fs::path part_dir = tmp.path / "part_world";
+    const fs::path src_scene_path = src_dir / "world4x4.stscene";
+
+    auto write_ppm_tex = [](const fs::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        const std::string hdr = "P6\n32 32\n255\n";
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<uint8_t> buf(32u * 32u * 3u);
+        for (size_t i = 0u; i < 32u * 32u; ++i) {
+            buf[i * 3u + 0u] = r;
+            buf[i * 3u + 1u] = g;
+            buf[i * 3u + 2u] = b;
+        }
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    };
+
+    // 1. Build a 4x4 (16-cell) source .stscene with unique per-cell file textures and invoke `stratum partition` CLI!
+    {
+        stratum::scene::SceneDocument doc{};
+        doc.schema_version = stratum::scene::kCurrentSceneSchemaVersion;
+        doc.name = "GpuStream4x4";
+        stratum::scene::SceneCamera cam{};
+        cam.name = "MainCam";
+        cam.pos = stratum::Float3{12.0f, 9.0f, 30.0f};
+        cam.look_at = stratum::Float3{12.0f, 2.0f, 12.0f};
+        cam.fov = 58.0f;
+        cam.near_z = 0.1f;
+        cam.far_z = 300.0f;
+        cam.primary = true;
+        doc.cameras.push_back(cam);
+
+        stratum::scene::SceneLight sun{};
+        sun.name = "Sun";
+        sun.type = "directional";
+        sun.dir = stratum::Float3{-0.4f, -1.0f, -0.3f};
+        sun.intensity = 2.8f;
+        doc.lights.push_back(sun);
+
+        stratum::scene::SceneEntity floor{};
+        floor.name = "Ground";
+        floor.pos = stratum::Float3{48.0f, 0.0f, 48.0f};
+        floor.scale = stratum::Float3{160.0f, 1.0f, 160.0f};
+        floor.mesh = "proc://plane";
+        stratum::scene::SceneMaterial fm{};
+        fm.albedo = stratum::Float4{0.28f, 0.32f, 0.36f, 1.0f};
+        floor.material = fm;
+        stratum::scene::ScenePhysics fph{};
+        fph.body = stratum::ecs::BodyType::Static;
+        fph.shape = stratum::ecs::ShapeType::Plane;
+        floor.physics = fph;
+        doc.entities.push_back(std::move(floor));
+
+        for (int32_t cz = 0; cz < 4; ++cz) {
+            for (int32_t cx = 0; cx < 4; ++cx) {
+                const std::string trel = "tex/cell_" + std::to_string(cx) + "_" + std::to_string(cz) + ".ppm";
+                write_ppm_tex(src_dir / trel,
+                              static_cast<uint8_t>(60u + static_cast<uint32_t>(cx) * 55u),
+                              static_cast<uint8_t>(70u + static_cast<uint32_t>(cz) * 55u),
+                              static_cast<uint8_t>(100u + static_cast<uint32_t>(cx + cz) * 20u));
+                stratum::scene::SceneEntity prop{};
+                prop.name = "Spire_" + std::to_string(cx) + "_" + std::to_string(cz);
+                prop.pos = stratum::Float3{(static_cast<float>(cx) + 0.5f) * 24.0f, 3.0f,
+                                           (static_cast<float>(cz) + 0.5f) * 24.0f};
+                prop.scale = stratum::Float3{3.5f, 6.0f, 3.5f};
+                prop.mesh = "proc://sphere";
+                stratum::scene::SceneMaterial pm{};
+                pm.albedo = stratum::Float4{0.9f, 0.9f, 0.95f, 1.0f};
+                pm.roughness = 0.45f;
+                pm.metallic = 0.20f;
+                pm.albedo_tex = trel;
+                prop.material = pm;
+                doc.entities.push_back(std::move(prop));
+            }
+        }
+        STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(src_scene_path, doc).has_value());
+
+        std::string cli_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN,
+            "partition",
+            src_scene_path.string(),
+            "--out", part_dir.string(),
+            "--cell-size", "24",
+            "--load-radius", "16",
+            "--unload-radius", "24",
+            "--hlod-radius", "140",
+            "--json"
+        }, {}, &cli_out), 0);
+
+        auto cli_json = stratum::scene::parse_json(cli_out);
+        STRATUM_EXPECT_TRUE(cli_json.has_value() && cli_json->is_object());
+        if (cli_json) {
+            STRATUM_EXPECT_EQ(static_cast<uint32_t>(cli_json->find("cell_count")->number_val), 16u);
+        }
+        STRATUM_EXPECT_TRUE(fs::exists(part_dir / "world.stpartition"));
+    }
+
+    // 2. Vulkan GPU 4x4 streaming traversal via EngineRuntime::load_world_partition + HLOD<->detailed visual swap + texture eviction
+    {
+        const fs::path ppm_hlod = tmp.path / "gpu_cell00_hlod.ppm";
+        const fs::path ppm_detail = tmp.path / "gpu_cell00_detail.ppm";
+
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_job_system = true;
+        cfg.enable_ui = false;
+        cfg.enable_particles = false;
+        cfg.width = 384;
+        cfg.height = 216;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        stratum::runtime::WorldStreamerConfig scfg{};
+        scfg.deterministic_sync = true;
+        scfg.auto_evict_on_unload = true;
+        STRATUM_EXPECT_TRUE(rt.load_world_partition(part_dir / "world.stpartition", scfg).has_value());
+
+        // Stand far from (0,0) so (0,0) renders as an HLOD cube proxy while camera looks at (0,0)
+        rt.world_streamer()->set_primary_source(stratum::Vec3(84.0f, 2.0f, 84.0f));
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(stratum::scene::GridCoord{0, 0}),
+                          stratum::runtime::CellStreamState::HlodOnly);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_hlod).has_value());
+
+        // Move streaming source to (0,0) -> swaps HLOD cube proxy for detailed textured sphere!
+        rt.world_streamer()->set_primary_source(stratum::Vec3(12.0f, 2.0f, 12.0f));
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->flush_pending(true).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(stratum::scene::GridCoord{0, 0}),
+                          stratum::runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_detail).has_value());
+
+        const size_t origin_tex_count = rt.assets().texture_count();
+
+        // Traverse across several distant cells then return to (0,0) -> GPU + CPU textures MUST evict back to baseline!
+        const stratum::Vec3 stops[] = {
+            stratum::Vec3(60.0f, 2.0f, 12.0f),
+            stratum::Vec3(84.0f, 2.0f, 60.0f),
+            stratum::Vec3(84.0f, 2.0f, 84.0f),
+            stratum::Vec3(12.0f, 2.0f, 84.0f),
+            stratum::Vec3(12.0f, 2.0f, 12.0f)
+        };
+        for (const stratum::Vec3& sp : stops) {
+            rt.world_streamer()->set_primary_source(sp);
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(rt.world_streamer()->flush_pending(true).has_value());
+        }
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.assets().texture_count(), origin_tex_count);
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->stats().evicted_textures >= 4u);
+
+        auto cmp_hlod = stratum::test::compare_ppm(ppm_hlod, ppm_detail);
+        STRATUM_EXPECT_TRUE(cmp_hlod.has_value());
+        if (cmp_hlod) {
+            STRATUM_EXPECT_TRUE(cmp_hlod->dimensions_match);
+            STRATUM_EXPECT_TRUE(cmp_hlod->ssim < 0.999);
+        }
+
+        rt.shutdown();
+    }
+
+    // 3. Live `stratum_demo` chaining Ranks 1..18 (streaming on vs --no-streaming + --profile-trace + bit-exact .streplay)
+    {
+        const fs::path ppm_on = tmp.path / "citadel_stream_on.ppm";
+        const fs::path ppm_off = tmp.path / "citadel_stream_off.ppm";
+        const fs::path ppm_rep = tmp.path / "citadel_stream_rep.ppm";
+        const fs::path replay_file = tmp.path / "citadel_stream.streplay";
+        const fs::path trace_file = tmp.path / "citadel_stream_trace.json";
+
+        auto extract_metric = [](const std::string& text, const std::string& key, double& out) -> bool {
+            const std::string pat = key + "=";
+            const size_t pos = text.find(pat);
+            if (pos == std::string::npos) return false;
+            const char* start = text.c_str() + pos + pat.size();
+            char* end = nullptr;
+            out = std::strtod(start, &end);
+            return end != start;
+        };
+
+        std::string out_on;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--profile-trace", trace_file.string(),
+            "--replay-out", replay_file.string(),
+            "--dump-ppm", ppm_on.string()
+        }, {}, &out_on), 0);
+
+        STRATUM_EXPECT_TRUE(out_on.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("live_bytes=0") != std::string::npos);
+
+        double s_loaded = 0.0, s_hlod = 0.0, s_mig = 0.0, s_evict = 0.0, t_chunks = 0.0, prof_frames = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "stream_loaded", s_loaded));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "stream_hlod", s_hlod));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "stream_migrations", s_mig));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "stream_evicted", s_evict));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "terrain_chunks", t_chunks));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "prof_frames", prof_frames));
+
+        STRATUM_EXPECT_TRUE(s_loaded >= 2.0);
+        STRATUM_EXPECT_TRUE(s_hlod >= 1.0);
+        STRATUM_EXPECT_TRUE(s_mig >= 1.0);
+        STRATUM_EXPECT_TRUE(s_evict >= 2.0);
+        STRATUM_EXPECT_TRUE(t_chunks >= 4.0);
+        STRATUM_EXPECT_EQ(prof_frames, 60.0);
+
+        std::string out_off;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--no-streaming",
+            "--dump-ppm", ppm_off.string()
+        }, {}, &out_off), 0);
+
+        double off_loaded = -1.0, off_hlod = -1.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out_off, "stream_loaded", off_loaded));
+        STRATUM_EXPECT_TRUE(extract_metric(out_off, "stream_hlod", off_hlod));
+        STRATUM_EXPECT_EQ(off_loaded, 0.0);
+        STRATUM_EXPECT_EQ(off_hlod, 0.0);
+        STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_ab = stratum::test::compare_ppm(ppm_on, ppm_off);
+        STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+        if (cmp_ab) {
+            STRATUM_EXPECT_TRUE(cmp_ab->dimensions_match);
+            STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.995);
+        }
+
+        // Bit-exact .streplay playback with Rank 18 streaming active!
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-in", replay_file.string(),
+            "--dump-ppm", ppm_rep.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_rep = stratum::test::compare_ppm(ppm_on, ppm_rep);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank18_empty_base_scene_replacement_and_streamed_subsystems_e2e) {
+    TempDir tmp("stratum_integ_rank18_subsystems");
+    const fs::path old_scene_path = tmp.path / "old_scene.stscene";
+    const fs::path part_dir = tmp.path / "part_empty_base";
+    const fs::path cells_dir = part_dir / "cells";
+    fs::create_directories(cells_dir);
+
+    // 1. Create an initial scene with OldSceneMarker + rigid body + script + audio
+    write_file_text(tmp.path / "old_noop.stscript", "on_update { }\n");
+    write_file_text(old_scene_path, R"stscene(
+scene "OldWorld" {
+  camera "OldCam" { pos: [0, 3, 10], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.5 }
+  entity "OldSceneMarker" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [1, 1, 1] }
+    audio: { uri: "audio://sine/440", volume: 0.4, looping: true, spatial: false, playing: true }
+    script: { uri: "old_noop.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+
+    // 2. Create a world partition with EMPTY `base_scene_path` and a streamed cell containing
+    //    AudioSourceComponent + ScriptComponent (VM) + SkinnedMeshComponent (guardian.glb)!
+    write_file_text(cells_dir / "slide_x.stscript", "on_update { add_pos(2.0 * dt, 0.0, 0.0) }\n");
+    const fs::path guardian_glb = fs::path(STRATUM_SOURCE_DIR) /
+                                  "samples" / "stratum_demo" / "assets" / "guardian.glb";
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_glb));
+
+    {
+        stratum::scene::SceneDocument cell_doc{};
+        cell_doc.schema_version = stratum::scene::kCurrentSceneSchemaVersion;
+        cell_doc.name = "StreamedSubsystemsCell";
+
+        stratum::scene::SceneEntity audio_ent{};
+        audio_ent.name = "StreamedAudioBeacon";
+        audio_ent.pos = stratum::Float3{16.0f, 1.0f, 16.0f};
+        audio_ent.mesh = "proc://sphere";
+        audio_ent.audio = stratum::scene::SceneAudio{
+            .uri = "audio://sine/440",
+            .volume = 0.5f,
+            .pitch = 1.0f,
+            .min_distance = 1.0f,
+            .max_distance = 50.0f,
+            .looping = true,
+            .spatial = false,
+            .playing = true,
+            .streamed = false
+        };
+        cell_doc.entities.push_back(std::move(audio_ent));
+
+        stratum::scene::SceneEntity script_ent{};
+        script_ent.name = "StreamedScriptedProp";
+        script_ent.pos = stratum::Float3{14.0f, 1.0f, 16.0f};
+        script_ent.mesh = "proc://cube";
+        script_ent.script = stratum::scene::SceneScript{
+            .uri = "slide_x.stscript",
+            .kind = "vm",
+            .enabled = true
+        };
+        cell_doc.entities.push_back(std::move(script_ent));
+
+        stratum::scene::SceneEntity skel_ent{};
+        skel_ent.name = "StreamedGuardian";
+        skel_ent.pos = stratum::Float3{18.0f, 0.0f, 16.0f};
+        skel_ent.skeleton = stratum::scene::SceneSkeleton{
+            .uri = guardian_glb.string(),
+            .clip = 0u,
+            .speed = 1.0f,
+            .playing = true,
+            .looping = true
+        };
+        cell_doc.entities.push_back(std::move(skel_ent));
+
+        STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(cells_dir / "cell_0_0.stscene", cell_doc).has_value());
+
+        stratum::scene::WorldPartitionManifest man{};
+        man.name = "EmptyBaseSubsystemsPartition";
+        man.base_scene_path = ""; // Intentionally empty!
+        man.grid.cell_size_m = 32.0f;
+        man.grid.load_radius_m = 20.0f;
+        man.grid.unload_radius_m = 28.0f;
+        man.grid.hlod_radius_m = 0.0f;
+        man.grid.max_commits_per_frame = 2u;
+
+        stratum::scene::WorldCellDesc c0{};
+        c0.coord = stratum::scene::GridCoord{0, 0};
+        c0.scene_path = "cells/cell_0_0.stscene";
+        c0.world_bounds = stratum::AABB{stratum::Vec3(0.0f, 0.0f, 0.0f), stratum::Vec3(32.0f, 10.0f, 32.0f)};
+        c0.hlod.enabled = false;
+        man.cells.push_back(c0);
+
+        STRATUM_EXPECT_TRUE(stratum::scene::save_world_partition(part_dir / "world.stpartition", man).has_value());
+    }
+
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_job_system = true;
+        cfg.enable_ui = false;
+        cfg.enable_particles = false;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.enable_audio = false; // Verify streamed cells lazy-init AudioSystem cleanly!
+        cfg.width = 320;
+        cfg.height = 180;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        // Load old scene first and confirm OldSceneMarker is live
+        STRATUM_EXPECT_TRUE(rt.load_scene(old_scene_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("OldSceneMarker"));
+        STRATUM_EXPECT_TRUE(rt.world().alive_count() > 0u);
+
+        // Load world partition with empty `base_scene_path` -> MUST unload old scene completely!
+        stratum::runtime::WorldStreamerConfig scfg{};
+        scfg.deterministic_sync = true;
+        scfg.auto_evict_on_unload = true;
+        STRATUM_EXPECT_TRUE(rt.load_world_partition(part_dir / "world.stpartition", scfg).has_value());
+        STRATUM_EXPECT_FALSE(rt.entity_map().entities.contains("OldSceneMarker"));
+        STRATUM_EXPECT_EQ(rt.world().alive_count(), 0u);
+        STRATUM_EXPECT_TRUE(rt.entity_map().audio_bindings.empty());
+        STRATUM_EXPECT_TRUE(rt.entity_map().script_bindings.empty());
+        STRATUM_EXPECT_TRUE(rt.entity_map().skeleton_bindings.empty());
+        STRATUM_EXPECT_EQ(rt.assets().mesh_count(), 0u);
+
+        // Stream cell (0,0) in -> step 12 frames -> verify Audio, VM Script, and SkinnedMesh ALL run live!
+        // Run 2 full load -> step -> unload cycles to verify reload & binding pruning!
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            rt.world_streamer()->set_primary_source(stratum::Vec3(16.0f, 1.0f, 16.0f));
+            for (int f = 0; f < 12; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(stratum::scene::GridCoord{0, 0}),
+                              stratum::runtime::CellStreamState::Loaded);
+            STRATUM_EXPECT_EQ(rt.entity_map().audio_bindings.size(), 1u);
+            STRATUM_EXPECT_EQ(rt.entity_map().script_bindings.size(), 1u);
+            STRATUM_EXPECT_EQ(rt.entity_map().skeleton_bindings.size(), 1u);
+
+            // Script moved StreamedScriptedProp forward in +X!
+            const auto prop_e = rt.entity_map().entities.at("StreamedScriptedProp");
+            const auto* prop_tf = rt.world().get<stratum::ecs::TransformComponent>(prop_e);
+            STRATUM_EXPECT_TRUE(prop_tf != nullptr && prop_tf->position.x > 14.2f);
+
+            // Audio clip loaded and voice is actively playing!
+            const auto audio_e = rt.entity_map().entities.at("StreamedAudioBeacon");
+            const auto* ac = rt.world().get<stratum::ecs::AudioSourceComponent>(audio_e);
+            STRATUM_EXPECT_TRUE(ac != nullptr && ac->voice_handle != UINT32_MAX);
+            STRATUM_EXPECT_TRUE(rt.audio() != nullptr && rt.audio()->is_voice_active(ac->voice_handle));
+            const uint32_t saved_voice = ac ? ac->voice_handle : UINT32_MAX;
+
+            // SkinnedMesh loaded, bound, and evaluated non-empty skin matrices!
+            const auto guard_e = rt.entity_map().entities.at("StreamedGuardian");
+            STRATUM_EXPECT_TRUE(rt.animation() != nullptr);
+            if (rt.animation()) {
+                STRATUM_EXPECT_TRUE(rt.animation()->get_state_machine(guard_e) != nullptr);
+                STRATUM_EXPECT_FALSE(rt.animation()->entity_skin_matrices(guard_e).empty());
+            }
+
+            // Move out of range -> cell unloads -> voice stops, script unbinds, EntityMap bindings pruned!
+            rt.world_streamer()->set_primary_source(stratum::Vec3(200.0f, 1.0f, 200.0f));
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(stratum::scene::GridCoord{0, 0}),
+                              stratum::runtime::CellStreamState::Unloaded);
+            STRATUM_EXPECT_TRUE(rt.entity_map().audio_bindings.empty());
+            STRATUM_EXPECT_TRUE(rt.entity_map().script_bindings.empty());
+            STRATUM_EXPECT_TRUE(rt.entity_map().skeleton_bindings.empty());
+            if (rt.audio() && saved_voice != UINT32_MAX) {
+                STRATUM_EXPECT_FALSE(rt.audio()->is_voice_active(saved_voice));
+            }
+            if (rt.scripts()) {
+                STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 0u);
+            }
+        }
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

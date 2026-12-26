@@ -44,6 +44,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "                                         Import glTF/GLB into cooked .stmesh/.sttex + .stprefab/.stscene\n"
         "  assets <scan|list|deps|reimport> ...   Manage asset UUIDs, .stmeta sidecars, and dependency graph\n"
         "  cook <scene.stscene> [--cache <dir>]   Incrementally cook scene assets into cache\n"
+        "  partition <scene.stscene> --out <dir> [--cell-size <m>] [--load-radius <m>]\n"
+        "                            [--unload-radius <m>] [--hlod-radius <m>] [--json]\n"
+        "                                         Split scene into spatial grid cells + HLOD .stpartition\n"
         "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
         "                        [--deploy] [--target auto|linux|windows|all]\n"
         "                                         Build relocatable standalone bundle with cooked assets\n\n"
@@ -152,7 +155,7 @@ bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
            cmd == "build" || cmd == "cook" || cmd == "assets" ||
-           cmd == "import";
+           cmd == "import" || cmd == "partition";
 }
 
 int cmd_run_scene(int argc, char** argv) {
