@@ -868,6 +868,190 @@ bool PhysicsWorld::is_sleeping(uint32_t handle) const noexcept {
     return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.sleeping : false;
 }
 
+float PhysicsWorld::body_sleep_timer(uint32_t handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.sleep_timer : 0.0f;
+}
+
+void PhysicsWorld::set_body_sleep_state(BodyHandle handle, bool sleeping, float sleep_timer) noexcept {
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return;
+    }
+    Body& b = slots_[static_cast<uint32_t>(idx)].body;
+    if (b.type == ecs::BodyType::Static) {
+        b.sleeping = true;
+        b.sleep_timer = 0.0f;
+        return;
+    }
+    if (b.type == ecs::BodyType::Kinematic) {
+        b.sleeping = false;
+        b.sleep_timer = 0.0f;
+        return;
+    }
+    const bool was_sleeping = b.sleeping;
+    b.sleeping = sleeping;
+    b.sleep_timer = std::isfinite(sleep_timer) ? std::max(sleep_timer, 0.0f) : 0.0f;
+    if (was_sleeping != sleeping) {
+        if (sleeping) {
+            if (stats_.awake_count > 0) --stats_.awake_count;
+            ++stats_.sleeping_count;
+            b.linear_velocity = Vec3::zero();
+            b.angular_velocity = Vec3::zero();
+        } else {
+            if (stats_.sleeping_count > 0) --stats_.sleeping_count;
+            ++stats_.awake_count;
+        }
+    }
+}
+
+void PhysicsWorld::restore_body_state(BodyHandle handle,
+                                      Vec3 position,
+                                      Quat rotation,
+                                      Vec3 linear_velocity,
+                                      Vec3 angular_velocity,
+                                      bool sleeping,
+                                      float sleep_timer) noexcept {
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return;
+    }
+    Body& b = slots_[static_cast<uint32_t>(idx)].body;
+    b.position = position;
+    b.rotation = rotation.normalized();
+    b.step_force = Vec3::zero();
+    b.step_torque = Vec3::zero();
+    b.frame_force = Vec3::zero();
+    b.frame_torque = Vec3::zero();
+    b.has_frame_force = false;
+
+    if (b.type == ecs::BodyType::Static) {
+        b.linear_velocity = Vec3::zero();
+        b.angular_velocity = Vec3::zero();
+        b.sleeping = true;
+        b.sleep_timer = 0.0f;
+    } else if (b.type == ecs::BodyType::Kinematic) {
+        b.linear_velocity = linear_velocity;
+        b.angular_velocity = angular_velocity;
+        b.sleeping = false;
+        b.sleep_timer = 0.0f;
+    } else {
+        const bool was_sleeping = b.sleeping;
+        b.sleeping = sleeping;
+        b.sleep_timer = std::isfinite(sleep_timer) ? std::max(sleep_timer, 0.0f) : 0.0f;
+        if (was_sleeping != sleeping) {
+            if (sleeping) {
+                if (stats_.awake_count > 0) --stats_.awake_count;
+                ++stats_.sleeping_count;
+            } else {
+                if (stats_.sleeping_count > 0) --stats_.sleeping_count;
+                ++stats_.awake_count;
+            }
+        }
+        b.linear_velocity = sleeping ? Vec3::zero() : linear_velocity;
+        b.angular_velocity = sleeping ? Vec3::zero() : angular_velocity;
+    }
+
+    b.last_synced_pos = b.position.to_float3();
+    b.last_synced_rot = b.rotation;
+    b.last_synced_lin_vel = b.linear_velocity.to_float3();
+    b.last_synced_ang_vel = b.angular_velocity.to_float3();
+    b.dirty_to_ecs = false;
+
+    update_world_inertia(b);
+    if (b.collider.type != ecs::ShapeType::Plane) {
+        b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
+        if (b.bvh_node >= 0) {
+            bvh_.update(b.bvh_node, b.tight_aabb);
+        }
+    }
+}
+
+void PhysicsWorld::export_warm_start_cache(std::vector<WarmStartManifoldSnapshot>& out) const {
+    out.clear();
+    if (cache_prev_.count == 0 || cache_prev_.occ.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < cache_prev_.occ.size(); ++i) {
+        if (cache_prev_.occ[i] != 1) {
+            continue;
+        }
+        const uint64_t key = cache_prev_.entries[i].key;
+        if (key == UINT64_MAX) {
+            continue;
+        }
+        const uint32_t idx_a = static_cast<uint32_t>(key >> 32u);
+        const uint32_t idx_b = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+        if (idx_a >= slots_.size() || idx_b >= slots_.size() ||
+            !slots_[idx_a].alive || !slots_[idx_b].alive) {
+            continue;
+        }
+        const CachedManifold& cm = cache_prev_.entries[i].value;
+        if (cm.point_count == 0 || cm.point_count > kMaxManifoldPoints) {
+            continue;
+        }
+        WarmStartManifoldSnapshot snap{};
+        snap.body_a = pack_handle(idx_a, slots_[idx_a].generation);
+        snap.body_b = pack_handle(idx_b, slots_[idx_b].generation);
+        snap.normal = cm.normal;
+        snap.t1 = cm.t1;
+        snap.t2 = cm.t2;
+        snap.point_count = cm.point_count;
+        for (uint32_t pi = 0; pi < cm.point_count; ++pi) {
+            snap.points[pi].position = cm.points[pi].position;
+            snap.points[pi].feature_id = cm.points[pi].feature_id;
+            snap.points[pi].normal_impulse = cm.points[pi].normal_impulse;
+            snap.points[pi].tangent_impulse[0] = cm.points[pi].tangent_impulse[0];
+            snap.points[pi].tangent_impulse[1] = cm.points[pi].tangent_impulse[1];
+        }
+        out.push_back(snap);
+    }
+}
+
+void PhysicsWorld::import_warm_start_cache(std::span<const WarmStartManifoldSnapshot> manifolds) {
+    cache_prev_.reset_fast();
+    cache_curr_.reset_fast();
+    if (manifolds.empty()) {
+        return;
+    }
+    cache_prev_.ensure_capacity(manifolds.size());
+    for (const WarmStartManifoldSnapshot& snap : manifolds) {
+        const int32_t ia = resolve_index(snap.body_a);
+        const int32_t ib = resolve_index(snap.body_b);
+        if (ia < 0 || ib < 0 || ia == ib) {
+            continue;
+        }
+        if (snap.point_count == 0 || snap.point_count > kMaxManifoldPoints) {
+            continue;
+        }
+        // Canonical pair orientation is always (min(ia, ib) -> max(ia, ib)); if slots swapped
+        // across despawn/respawn, negate normal and tangent basis to preserve impulse direction!
+        const float dir_sign = (ia > ib) ? -1.0f : 1.0f;
+        CachedManifold cm{};
+        cm.normal = snap.normal * dir_sign;
+        cm.t1 = snap.t1 * dir_sign;
+        cm.t2 = snap.t2 * dir_sign;
+        cm.point_count = snap.point_count;
+        for (uint32_t pi = 0; pi < snap.point_count; ++pi) {
+            cm.points[pi].position = snap.points[pi].position;
+            cm.points[pi].feature_id = snap.points[pi].feature_id;
+            cm.points[pi].normal_impulse = snap.points[pi].normal_impulse;
+            cm.points[pi].tangent_impulse[0] = snap.points[pi].tangent_impulse[0];
+            cm.points[pi].tangent_impulse[1] = snap.points[pi].tangent_impulse[1];
+        }
+        cache_prev_.insert(pair_key(static_cast<uint32_t>(ia), static_cast<uint32_t>(ib)), cm);
+    }
+}
+
+void PhysicsWorld::clear_contact_cache() noexcept {
+    cache_prev_.reset_fast();
+    cache_curr_.reset_fast();
+    prev_active_pairs_.clear();
+    curr_active_pairs_.clear();
+    pending_destroy_exits_.clear();
+    last_step_events_.clear();
+}
+
 RaycastHit PhysicsWorld::raycast(Vec3 origin, Vec3 dir, float max_dist) const {
     QueryFilter filter{};
     filter.include_triggers = true; // Preserve backward-compatible default raycast behavior

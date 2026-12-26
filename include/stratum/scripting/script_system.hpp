@@ -105,6 +105,31 @@ public:
     [[nodiscard]] const ScriptProgram* get_vm_program(uint64_t script_id) const noexcept;
     [[nodiscard]] uint64_t log_count() const noexcept { return host_ctx_.log_count; }
 
+    // Rank 19 Save-Game state snapshot & restoration (VM variables/registers + native .so buffers).
+    struct VmVarSnapshot {
+        uint64_t name_hash = 0;
+        uint16_t reg_idx = 0;
+        float value = 0.0f;
+    };
+
+    struct ScriptInstanceSnapshot {
+        uint64_t script_id = 0;
+        std::string script_uri;
+        bool is_native_module = false;
+        bool enabled = true;
+        bool vm_initialized = false;
+        std::vector<VmVarSnapshot> vm_vars;
+        std::vector<float> vm_registers;
+        std::vector<uint8_t> native_state;
+    };
+
+    [[nodiscard]] Result<bool> capture_entity_script_state(const ecs::World& world,
+                                                           ecs::Entity entity,
+                                                           ScriptInstanceSnapshot& out) const;
+    [[nodiscard]] Status restore_entity_script_state(ecs::World& world,
+                                                     ecs::Entity entity,
+                                                     const ScriptInstanceSnapshot& snap);
+
 private:
     struct HostContext {
         ecs::World* world = nullptr;
@@ -152,6 +177,7 @@ private:
 
     std::unordered_map<uint64_t, std::unique_ptr<ScriptModuleHost>> modules_;
     std::unordered_map<uint64_t, VmScriptEntry> vm_scripts_;
+    std::unordered_map<uint64_t, std::string> script_names_;
 
     ScriptingVector<VmInstanceSlot> vm_instances_;
     ScriptingVector<uint32_t> free_vm_indices_;

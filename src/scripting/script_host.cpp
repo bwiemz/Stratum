@@ -565,6 +565,75 @@ bool ScriptModuleHost::is_valid_instance(uint32_t handle) const noexcept {
     return resolve_index(handle) >= 0;
 }
 
+Result<std::vector<uint8_t>> ScriptModuleHost::serialize_instance_state(uint32_t handle) const {
+    if (!is_loaded()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Cannot serialize state from unloaded ScriptModuleHost"));
+    }
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "Invalid native script instance handle for serialize_instance_state"));
+    }
+    const InstanceSlot& slot = instances_[static_cast<uint32_t>(idx)];
+    std::vector<uint8_t> out;
+    if (!slot.ptr || !desc_->serialize_state) {
+        return out;
+    }
+
+    ScriptingVector<uint8_t> scratch(4096u);
+    size_t needed = desc_->serialize_state(slot.ptr, scratch.data(), scratch.size());
+    if (needed > kMaxSerializedStateBytes) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Serialized native script state exceeds maximum allowed size"));
+    }
+    if (needed > scratch.size()) {
+        scratch.resize(needed);
+        needed = desc_->serialize_state(slot.ptr, scratch.data(), scratch.size());
+        if (needed > scratch.size()) {
+            return std::unexpected(make_error(ErrorCode::ScriptError,
+                "Native script serialize_state reported inconsistent required size"));
+        }
+    }
+    if (needed > 0) {
+        out.assign(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(needed));
+    }
+    return out;
+}
+
+Status ScriptModuleHost::deserialize_instance_state(uint32_t handle, std::span<const uint8_t> bytes) {
+    if (!is_loaded()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Cannot deserialize state into unloaded ScriptModuleHost"));
+    }
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "Invalid native script instance handle for deserialize_instance_state"));
+    }
+    if (bytes.size() > kMaxSerializedStateBytes) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Native script state payload exceeds maximum allowed size"));
+    }
+    InstanceSlot& slot = instances_[static_cast<uint32_t>(idx)];
+    if (!slot.ptr) {
+        return std::unexpected(make_error(ErrorCode::ScriptError,
+            "Native script instance pointer is null"));
+    }
+    if (bytes.empty()) {
+        return {};
+    }
+    if (!desc_->deserialize_state) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+            "Native script module does not implement deserialize_state"));
+    }
+    if (!desc_->deserialize_state(slot.ptr, bytes.data(), bytes.size())) {
+        return std::unexpected(make_error(ErrorCode::ScriptError,
+            "Native script module deserialize_state rejected saved buffer"));
+    }
+    return {};
+}
+
 size_t ScriptModuleHost::live_instance_count() const noexcept {
     size_t count = 0;
     for (const InstanceSlot& slot : instances_) {

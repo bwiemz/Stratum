@@ -357,6 +357,7 @@ Result<uint64_t> ScriptSystem::load_module(std::string_view name,
         return std::unexpected(st.error());
     }
     modules_.emplace(id, std::move(host));
+    script_names_[id] = std::string(name);
     return id;
 }
 
@@ -381,6 +382,7 @@ Result<uint64_t> ScriptSystem::register_module(std::string_view name,
         return std::unexpected(st.error());
     }
     modules_.insert_or_assign(id, std::move(host));
+    script_names_[id] = std::string(name);
     return id;
 }
 
@@ -414,6 +416,7 @@ void ScriptSystem::unload_module(uint64_t script_id) noexcept {
         it->second->unload();
         modules_.erase(it);
     }
+    script_names_.erase(script_id);
 }
 
 Result<uint64_t> ScriptSystem::load_script(std::string_view name,
@@ -450,6 +453,7 @@ Result<uint64_t> ScriptSystem::load_script(std::string_view name,
         entry.program = std::move(*prog);
         vm_scripts_.emplace(id, std::move(entry));
     }
+    script_names_[id] = std::string(name);
     return id;
 }
 
@@ -510,6 +514,7 @@ Result<uint64_t> ScriptSystem::register_script(std::string_view name,
         entry.last_mtime = mtime;
         vm_scripts_.emplace(id, std::move(entry));
     }
+    script_names_[id] = std::string(name);
     return id;
 }
 
@@ -573,6 +578,7 @@ void ScriptSystem::unload_script(uint64_t script_id) noexcept {
         }
     }
     vm_scripts_.erase(script_id);
+    script_names_.erase(script_id);
 }
 
 int32_t ScriptSystem::resolve_vm_index(uint32_t handle) const noexcept {
@@ -921,6 +927,7 @@ void ScriptSystem::clear() noexcept {
     }
     modules_.clear();
     vm_scripts_.clear();
+    script_names_.clear();
     vm_instances_.clear();
     free_vm_indices_.clear();
     update_scratch_.clear();
@@ -969,6 +976,160 @@ const ScriptProgram* ScriptSystem::get_vm_program(uint64_t script_id) const noex
         return &it->second.program;
     }
     return nullptr;
+}
+
+Result<bool> ScriptSystem::capture_entity_script_state(const ecs::World& world,
+                                                       ecs::Entity entity,
+                                                       ScriptInstanceSnapshot& out) const {
+    out = ScriptInstanceSnapshot{};
+    if (!world.is_alive(entity)) {
+        return false;
+    }
+    const auto* sc = world.get<ecs::ScriptComponent>(entity);
+    if (!sc || sc->script_id == 0) {
+        return false;
+    }
+
+    out.script_id = sc->script_id;
+    out.enabled = sc->enabled;
+    if (auto nit = script_names_.find(sc->script_id); nit != script_names_.end()) {
+        out.script_uri = nit->second;
+    }
+
+    if (auto mit = modules_.find(sc->script_id); mit != modules_.end() && mit->second) {
+        out.is_native_module = true;
+        if (sc->instance_handle != UINT32_MAX && mit->second->is_valid_instance(sc->instance_handle)) {
+            auto bytes_res = mit->second->serialize_instance_state(sc->instance_handle);
+            if (!bytes_res) {
+                return std::unexpected(bytes_res.error());
+            }
+            out.native_state = std::move(*bytes_res);
+        }
+        return true;
+    }
+
+    if (auto vit = vm_scripts_.find(sc->script_id); vit != vm_scripts_.end()) {
+        out.is_native_module = false;
+        const int32_t idx = resolve_vm_index(sc->instance_handle);
+        if (idx >= 0) {
+            const VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+            const ScriptProgram& prog = vit->second.program;
+            out.vm_initialized = slot.vm_inst.initialized;
+            out.vm_vars.reserve(prog.var_inits.size());
+            for (const VmVarInit& v : prog.var_inits) {
+                if (v.reg_idx < ScriptVmInstance::kMaxRegisters) {
+                    out.vm_vars.push_back(VmVarSnapshot{
+                        v.name_hash,
+                        v.reg_idx,
+                        slot.vm_inst.regs[v.reg_idx]
+                    });
+                }
+            }
+            const uint32_t reg_count = std::min<uint32_t>(
+                prog.register_count, ScriptVmInstance::kMaxRegisters);
+            out.vm_registers.resize(reg_count);
+            for (uint32_t r = 0; r < reg_count; ++r) {
+                out.vm_registers[r] = slot.vm_inst.regs[r];
+            }
+        }
+        return true;
+    }
+
+    return true;
+}
+
+Status ScriptSystem::restore_entity_script_state(ecs::World& world,
+                                                 ecs::Entity entity,
+                                                 const ScriptInstanceSnapshot& snap) {
+    if (!world.is_alive(entity)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Cannot restore script state onto dead entity"));
+    }
+
+    uint64_t sid = snap.script_id;
+    if (sid == 0 && !snap.script_uri.empty()) {
+        sid = compute_script_id(snap.script_uri);
+    }
+    if (sid == 0) {
+        return {};
+    }
+
+    const bool has_mod = modules_.contains(sid);
+    const bool has_vm = vm_scripts_.contains(sid);
+    if (!has_mod && !has_vm) {
+        ecs::ScriptComponent sc{};
+        sc.script_id = sid;
+        sc.instance_handle = UINT32_MAX;
+        sc.enabled = snap.enabled;
+        world.add_component<ecs::ScriptComponent>(entity, sc);
+        return {};
+    }
+
+    auto* existing = world.get<ecs::ScriptComponent>(entity);
+    bool valid_existing = false;
+    if (existing && existing->script_id == sid && existing->instance_handle != UINT32_MAX) {
+        if (has_mod) {
+            valid_existing = modules_.at(sid)->is_valid_instance(existing->instance_handle);
+        } else {
+            valid_existing = (resolve_vm_index(existing->instance_handle) >= 0);
+        }
+    }
+
+    if (!valid_existing) {
+        if (auto st = bind_entity(world, entity, sid); !st) {
+            return st;
+        }
+    }
+
+    auto* sc = world.get<ecs::ScriptComponent>(entity);
+    if (!sc) {
+        return std::unexpected(make_error(ErrorCode::Internal,
+            "Missing ScriptComponent immediately after bind_entity"));
+    }
+    sc->enabled = snap.enabled;
+
+    if (has_mod) {
+        if (!snap.native_state.empty()) {
+            host_ctx_.world = &world;
+            const Status st = modules_.at(sid)->deserialize_instance_state(
+                sc->instance_handle, snap.native_state);
+            host_ctx_.world = nullptr;
+            if (!st) {
+                return st;
+            }
+        }
+        return {};
+    }
+
+    const int32_t idx = resolve_vm_index(sc->instance_handle);
+    if (idx < 0) {
+        return std::unexpected(make_error(ErrorCode::Internal,
+            "Invalid VM instance handle during restore_entity_script_state"));
+    }
+    VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+    const ScriptProgram& prog = vm_scripts_.at(sid).program;
+    slot.vm_inst.init_from(prog);
+
+    const size_t reg_n = std::min<size_t>(snap.vm_registers.size(), ScriptVmInstance::kMaxRegisters);
+    for (size_t r = 0; r < reg_n; ++r) {
+        slot.vm_inst.regs[r] = snap.vm_registers[r];
+    }
+
+    for (const VmVarSnapshot& sv : snap.vm_vars) {
+        bool matched = false;
+        for (const VmVarInit& vi : prog.var_inits) {
+            if (vi.name_hash == sv.name_hash && vi.reg_idx < ScriptVmInstance::kMaxRegisters) {
+                slot.vm_inst.regs[vi.reg_idx] = sv.value;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && sv.reg_idx < ScriptVmInstance::kMaxRegisters) {
+            slot.vm_inst.regs[sv.reg_idx] = sv.value;
+        }
+    }
+    slot.vm_inst.initialized = snap.vm_initialized;
+    return {};
 }
 
 } // namespace stratum::scripting

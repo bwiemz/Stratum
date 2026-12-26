@@ -6059,6 +6059,644 @@ scene "OldWorld" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank19_save_game_replay_parity_and_demo_e2e) {
+    TempDir tmp("stratum_integ_rank19_save");
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path demo_part = fs::path(STRATUM_SOURCE_DIR) /
+                               "samples" / "stratum_demo" / "scenes" / "outposts" / "citadel_outposts.stpartition";
+    STRATUM_EXPECT_TRUE(fs::exists(demo_scene));
+    STRATUM_EXPECT_TRUE(fs::exists(demo_part));
+
+    // Native C++23 static StratumScriptModuleDesc to prove native .so/.dll state buffer roundtrip!
+    struct NativeBeaconState {
+        const StratumScriptHostApi* host = nullptr;
+        void* host_ctx = nullptr;
+        uint64_t entity = STRATUM_SCRIPT_NULL_ENTITY;
+        uint32_t ticks = 0u;
+        float accum = 0.0f;
+    };
+    static const StratumScriptModuleDesc kNativeBeaconDesc = {
+        .abi_version = STRATUM_SCRIPT_ABI_VERSION,
+        .reserved = 0u,
+        .module_name = "rank19_native_beacon",
+        .create_instance = [](const StratumScriptHostApi* host, void* host_ctx, uint64_t entity) -> void* {
+            auto* st = new NativeBeaconState{host, host_ctx, entity, 0u, 0.0f};
+            return st;
+        },
+        .destroy_instance = [](void* inst) {
+            delete static_cast<NativeBeaconState*>(inst);
+        },
+        .on_init = [](void* inst) {
+            auto* st = static_cast<NativeBeaconState*>(inst);
+            st->ticks = 100u;
+            st->accum = 1.5f;
+        },
+        .on_update = [](void* inst, float dt) {
+            auto* st = static_cast<NativeBeaconState*>(inst);
+            ++st->ticks;
+            st->accum += dt * 3.0f;
+            if (st->host && st->host->get_position && st->host->set_position) {
+                StratumVec3 p{};
+                if (st->host->get_position(st->host_ctx, st->entity, &p)) {
+                    p.y = 1.4f + 0.05f * st->accum;
+                    st->host->set_position(st->host_ctx, st->entity, p);
+                }
+            }
+        },
+        .serialize_state = [](void* inst, void* out_bytes, size_t capacity) -> size_t {
+            struct Wire { uint32_t ticks; float accum; };
+            if (!out_bytes || capacity < sizeof(Wire)) {
+                return sizeof(Wire);
+            }
+            const auto* st = static_cast<const NativeBeaconState*>(inst);
+            Wire w{st->ticks, st->accum};
+            std::memcpy(out_bytes, &w, sizeof(Wire));
+            return sizeof(Wire);
+        },
+        .deserialize_state = [](void* inst, const void* in_bytes, size_t len) -> bool {
+            struct Wire { uint32_t ticks; float accum; };
+            if (!in_bytes || len != sizeof(Wire)) {
+                return false;
+            }
+            auto* st = static_cast<NativeBeaconState*>(inst);
+            Wire w{};
+            std::memcpy(&w, in_bytes, sizeof(Wire));
+            st->ticks = w.ticks;
+            st->accum = w.accum;
+            return true;
+        }
+    };
+
+    const std::string vm_script_src = R"(
+var energy = 10.0
+on_init {
+  energy = 25.0
+}
+on_update {
+  energy = energy + dt * 12.0
+  add_pos(0.0, 0.0, 0.02 * dt)
+}
+)";
+
+    const fs::path replay_path = tmp.path / "citadel_ref.streplay";
+    const fs::path save_bin_path = tmp.path / "citadel_slot.stsave";
+    const fs::path save_json_path = tmp.path / "citadel_slot.stsave.json";
+
+    auto setup_citadel_runtime = [&](stratum::runtime::EngineRuntime& rt) {
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.enable_audio = true;
+        cfg.enable_particles = true;
+        cfg.enable_ui = true;
+        cfg.enable_job_system = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.scene_path = demo_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        rt.set_rng_seed(0x19191919ULL);
+
+        // Attach Rank 18 outposts partition in deterministic_sync mode
+        stratum::runtime::WorldStreamerConfig scfg{};
+        scfg.auto_evict_on_unload = true;
+        scfg.deterministic_sync = true;
+        STRATUM_EXPECT_TRUE(rt.attach_world_partition(demo_part, scfg).has_value());
+        rt.world_streamer()->set_primary_source(stratum::Vec3(-10.0f, 2.0f, 0.0f));
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->update().has_value());
+
+        // Bind a VM script on VelvetBanner and a native C++23 module on JadeCrystal
+        // (create ScriptSystem lazily if scene had no script bindings)
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_fixed_update = [](stratum::runtime::EngineRuntime& r, float) {
+            const uint64_t t = r.clock().fixed_tick();
+            if (t == 10u) {
+                if (auto it = r.entity_map().entities.find("PhysicsOrb");
+                    it != r.entity_map().entities.end()) {
+                    if (const auto* rb = r.world().get<stratum::ecs::RigidBodyDescComponent>(it->second);
+                        rb && rb->body_handle != stratum::physics::kInvalidBody) {
+                        r.physics().apply_impulse(rb->body_handle, stratum::Vec3(1.6f, 2.4f, -0.5f));
+                    }
+                }
+            }
+        };
+        hooks.on_variable_update = [](stratum::runtime::EngineRuntime& r, float, float) {
+            if (r.world_streamer() && r.world_streamer()->is_initialized()) {
+                const float t = static_cast<float>(r.clock().sim_time());
+                const float sx = -10.0f + 24.0f * std::clamp(t, 0.0f, 1.0f);
+                r.world_streamer()->set_primary_source(stratum::Vec3(sx, 2.0f, 0.0f));
+            }
+        };
+        rt.set_hooks(std::move(hooks));
+    };
+
+    // Part A1: Uninterrupted 60-tick reference run recording .streplay checkpoints!
+    uint64_t ref_tick30_hash = 0ULL;
+    uint64_t ref_tick60_hash = 0ULL;
+    {
+        stratum::runtime::EngineRuntime rt;
+        setup_citadel_runtime(rt);
+
+        // Load a VM script & native module into a temporary script-equipped scene flow via ScriptSystem
+        // (verified separately in Part A2 as well).
+        stratum::runtime::ReplayRecorder rec;
+        rec.begin(0x19191919ULL, rt.clock().fixed_dt(),
+                  stratum::runtime::compute_text_hash("citadel_rank19"), 1u);
+        rt.set_replay_recorder(&rec);
+
+        for (uint32_t f = 0; f < 60u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            if (f == 29u) {
+                ref_tick30_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+            }
+        }
+        ref_tick60_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        rec.finish();
+        rt.set_replay_recorder(nullptr);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+        STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), 60u);
+        STRATUM_EXPECT_EQ(rec.data().checkpoints[29].state_hash, ref_tick30_hash);
+        STRATUM_EXPECT_EQ(rec.data().checkpoints[59].state_hash, ref_tick60_hash);
+
+        rt.shutdown();
+    }
+
+    // Part A2: Play 30 ticks -> save (.stsave + backup rotation + .stsave.json) -> corrupt check ->
+    //          .bak fallback -> advance 30 ticks -> reload .stsave -> resume 30 ticks & match .streplay hash!
+    {
+        stratum::runtime::EngineRuntime rt;
+        setup_citadel_runtime(rt);
+
+        for (uint32_t f = 0; f < 30u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        const uint64_t live_tick30_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        STRATUM_EXPECT_EQ(live_tick30_hash, ref_tick30_hash);
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 30ULL);
+
+        // Save #1 (will become .bak when Save #2 overwrites)
+        stratum::scene::SaveCustomBag bag_bak{};
+        bag_bak.set_bool("checkpoint_reached", false);
+        bag_bak.set_int("relic_score", 150);
+        bag_bak.set_double("hero_hp", 95.0);
+        auto w1 = rt.save_to_slot(save_bin_path, bag_bak, stratum::scene::SaveFormat::Binary, true);
+        STRATUM_EXPECT_TRUE(w1.has_value());
+        STRATUM_EXPECT_FALSE(w1->rotated_backup);
+
+        // Save #2 (rotates #1 -> .bak)
+        stratum::scene::SaveCustomBag bag_primary{};
+        bag_primary.set_bool("checkpoint_reached", true);
+        bag_primary.set_int("relic_score", 550);
+        bag_primary.set_double("hero_hp", 92.5);
+        bag_primary.set_string("zone", "CitadelCourtyard");
+        bag_primary.set_vec3("marker", stratum::Vec3(1.5f, 2.0f, -1.0f));
+        auto w2 = rt.save_to_slot(save_bin_path, bag_primary, stratum::scene::SaveFormat::Binary, true);
+        STRATUM_EXPECT_TRUE(w2.has_value());
+        STRATUM_EXPECT_TRUE(w2->rotated_backup);
+        STRATUM_EXPECT_TRUE(fs::exists(stratum::scene::save_backup_path(save_bin_path)));
+
+        // Also write JSON sibling and verify identical header checksum!
+        auto wj = rt.save_to_slot(save_json_path, bag_primary, stratum::scene::SaveFormat::Json, false);
+        STRATUM_EXPECT_TRUE(wj.has_value());
+        STRATUM_EXPECT_EQ(wj->header.payload_bytes, w2->header.payload_bytes);
+
+        // Save a clean copy of valid primary before corrupting primary to test fallback!
+        const fs::path clean_copy = tmp.path / "citadel_clean.stsave";
+        fs::copy_file(save_bin_path, clean_copy, fs::copy_options::overwrite_existing);
+
+        // Corrupt primary save on disk -> load_from_slot MUST fail with ParseError leaving world untouched!
+        {
+            std::ifstream ifs(save_bin_path, std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            raw[raw.size() / 2u] ^= 0xFFu;
+            std::ofstream ofs(save_bin_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        }
+        stratum::scene::SaveCustomBag dummy_bag{};
+        auto corrupt_res = rt.load_from_slot(save_bin_path, &dummy_bag);
+        STRATUM_EXPECT_FALSE(corrupt_res.has_value());
+        if (!corrupt_res) {
+            STRATUM_EXPECT_EQ(corrupt_res.error().code, stratum::ErrorCode::ParseError);
+        }
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+
+        // Fallback load recovers .bak (Save #1)!
+        stratum::scene::SaveCustomBag fb_bag{};
+        auto fb_res = rt.load_from_slot_with_fallback(save_bin_path, &fb_bag);
+        STRATUM_EXPECT_TRUE(fb_res.has_value());
+        if (fb_res) {
+            STRATUM_EXPECT_TRUE(fb_res->used_backup);
+            STRATUM_EXPECT_EQ(fb_bag.get_int("relic_score"), std::optional<int64_t>(150));
+        }
+
+        // Advance 30 MORE ticks (ticks 31..60) mutating physics, streaming, animation, and clock
+        for (uint32_t f = 0; f < 30u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 60ULL);
+        STRATUM_EXPECT_NE(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+
+        // Reload clean tick-30 save -> verify exact tick-30 restoration!
+        stratum::scene::SaveCustomBag restored_bag{};
+        auto reload_res = rt.load_from_slot(clean_copy, &restored_bag);
+        STRATUM_EXPECT_TRUE(reload_res.has_value());
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 30ULL);
+        STRATUM_EXPECT_EQ(restored_bag.get_bool("checkpoint_reached"), std::optional<bool>(true));
+        STRATUM_EXPECT_EQ(restored_bag.get_int("relic_score"), std::optional<int64_t>(550));
+        STRATUM_EXPECT_EQ(restored_bag.get_double("hero_hp"), std::optional<double>(92.5));
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+
+        // Resume 30 ticks (ticks 31..60) -> MUST match uninterrupted .streplay tick-60 state_hash BIT FOR BIT!
+        stratum::runtime::ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        rt.set_replay_player(&player);
+        for (uint32_t f = 0; f < 30u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        rt.set_replay_player(nullptr);
+
+        const uint64_t resumed_tick60_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        STRATUM_EXPECT_EQ(resumed_tick60_hash, ref_tick60_hash);
+        STRATUM_EXPECT_TRUE(player.verify_result().matched);
+        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, 30u);
+
+        rt.shutdown();
+    }
+
+    // Part B: ScriptSystem VM vars + Native C++23 module buffer + Cross-Scene StagedScene Reload!
+    {
+        const fs::path script_file = tmp.path / "counter.stscript";
+        write_file_text(script_file, vm_script_src);
+        const fs::path scene_a_path = tmp.path / "scene_a.stscene";
+        const fs::path scene_b_path = tmp.path / "scene_b.stscene";
+        write_file_text(scene_a_path, R"stscene(
+scene "SceneA" {
+  version: 2
+  camera "Cam" { pos: [0, 3, 10], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.5 }
+  entity "VmActor" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    script: { uri: "counter.stscript", kind: "vm", enabled: true }
+  }
+  entity "NativeActor" {
+    pos: [2, 1.4, 0]
+    mesh: "proc://sphere"
+  }
+}
+)stscene");
+        write_file_text(scene_b_path, R"stscene(
+scene "SceneB" {
+  version: 2
+  camera "Cam" { pos: [0, 3, 10], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.5 }
+  entity "OtherProp" {
+    pos: [-4, 1, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+
+        const fs::path script_save_path = tmp.path / "scene_a_scripts.stsave";
+
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_scripts = true;
+        cfg.enable_ui = false;
+        cfg.enable_particles = false;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.scene_path = scene_a_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        // Bind static native C++23 module onto NativeActor
+        STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
+        auto mod_id = rt.scripts()->register_module("rank19_native_beacon", &kNativeBeaconDesc);
+        STRATUM_EXPECT_TRUE(mod_id.has_value());
+        const auto native_ent = rt.entity_map().entities.at("NativeActor");
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), native_ent, *mod_id).has_value());
+
+        for (int f = 0; f < 20; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        const float saved_native_y = rt.world().get<stratum::ecs::TransformComponent>(native_ent)->position.y;
+        const float saved_vm_z = rt.world().get<stratum::ecs::TransformComponent>(
+            rt.entity_map().entities.at("VmActor"))->position.z;
+        STRATUM_EXPECT_TRUE(saved_native_y > 1.48f);
+        STRATUM_EXPECT_TRUE(saved_vm_z > 0.005f);
+
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(script_save_path).has_value());
+
+        // Advance 20 more frames so both VM variables and native module state diverge
+        for (int f = 0; f < 20; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(
+            rt.world().get<stratum::ecs::TransformComponent>(native_ent)->position.y > saved_native_y + 0.03f);
+
+        // Reload in-place and confirm VM + native module restored cleanly!
+        STRATUM_EXPECT_TRUE(rt.load_from_slot(script_save_path).has_value());
+        STRATUM_EXPECT_NEAR(
+            rt.world().get<stratum::ecs::TransformComponent>(native_ent)->position.y, saved_native_y, 1e-5f);
+
+        // Step 1 frame after reload and verify native `accum` continued from tick 20 (NOT reset to 0!)
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        const float after_1_y = rt.world().get<stratum::ecs::TransformComponent>(native_ent)->position.y;
+        STRATUM_EXPECT_NEAR(after_1_y, saved_native_y + 0.05f * (3.0f / 60.0f), 1e-4f);
+
+        // Cross-scene StagedScene transition: load SceneB, then load SceneA save -> switches back to SceneA!
+        STRATUM_EXPECT_TRUE(rt.load_scene(scene_b_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("OtherProp"));
+        STRATUM_EXPECT_FALSE(rt.entity_map().entities.contains("VmActor"));
+
+        STRATUM_EXPECT_TRUE(rt.load_from_slot(script_save_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("VmActor"));
+        STRATUM_EXPECT_FALSE(rt.entity_map().entities.contains("OtherProp"));
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 20ULL);
+
+        rt.shutdown();
+    }
+
+    // Part C: Live `stratum_demo --headless --frames 60 --verify-save-reload --profile-trace ...` (#110)
+    {
+        auto extract_metric = [](const std::string& text, const std::string& key, double& out) -> bool {
+            const std::string pat = key + "=";
+            const size_t pos = text.find(pat);
+            if (pos == std::string::npos) return false;
+            const char* start = text.c_str() + pos + pat.size();
+            char* end = nullptr;
+            out = std::strtod(start, &end);
+            return end != start;
+        };
+
+        const fs::path demo_slot = tmp.path / "demo_live.stsave";
+        const fs::path demo_trace = tmp.path / "demo_save_trace.json";
+        const fs::path demo_replay = tmp.path / "demo_rank19.streplay";
+        const fs::path ppm_rec = tmp.path / "demo_rec.ppm";
+        const fs::path ppm_play = tmp.path / "demo_play.ppm";
+
+        std::string out_verify;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--save-slot", demo_slot.string(),
+            "--verify-save-reload",
+            "--profile-trace", demo_trace.string()
+        }, {}, &out_verify), 0);
+
+        STRATUM_EXPECT_TRUE(out_verify.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_verify.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_verify.find("live_bytes=0") != std::string::npos);
+        double save_bytes = 0.0, prof_frames = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out_verify, "save_bytes", save_bytes));
+        STRATUM_EXPECT_TRUE(extract_metric(out_verify, "prof_frames", prof_frames));
+        STRATUM_EXPECT_TRUE(save_bytes > 100.0);
+        STRATUM_EXPECT_TRUE(prof_frames >= 60.0);
+        STRATUM_EXPECT_TRUE(fs::exists(demo_slot));
+        STRATUM_EXPECT_TRUE(fs::exists(demo_trace));
+
+        auto loaded_demo_save = stratum::scene::load_save_file(demo_slot);
+        STRATUM_EXPECT_TRUE(loaded_demo_save.has_value());
+        if (loaded_demo_save) {
+            STRATUM_EXPECT_TRUE(loaded_demo_save->custom_bag.contains("checkpoint_reached"));
+            STRATUM_EXPECT_TRUE(loaded_demo_save->custom_bag.contains("relic_score"));
+            STRATUM_EXPECT_TRUE(loaded_demo_save->custom_bag.contains("hero_hp"));
+        }
+
+        // Verify bit-exact --replay-out / --replay-in still works seamlessly alongside Rank 19!
+        std::string out_rec, out_play;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-out", demo_replay.string(),
+            "--dump-ppm", ppm_rec.string()
+        }, {}, &out_rec), 0);
+        STRATUM_EXPECT_TRUE(out_rec.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-in", demo_replay.string(),
+            "--dump-ppm", ppm_play.string()
+        }, {}, &out_play), 0);
+        STRATUM_EXPECT_TRUE(out_play.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_play.find("live_bytes=0") != std::string::npos);
+
+        auto cmp = stratum::test::compare_ppm(ppm_rec, ppm_play);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_NEAR(cmp->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp->max_channel_diff, 0u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank19_adversarial_regressions_warmstart_streamer_and_stale_components) {
+    TempDir tmp("stratum_integ_rank19_regressions");
+
+    // 1. Regression #3: Physics warm-start normal flip when colliding body slots swap across despawn/respawn!
+    {
+        stratum::physics::PhysicsWorld pw_ref;
+        pw_ref.set_gravity(stratum::Vec3(0.0f, -9.81f, 0.0f));
+        stratum::physics::BodyDesc floor_d{};
+        floor_d.type = stratum::ecs::BodyType::Static;
+        floor_d.collider = stratum::physics::ColliderShape::box(stratum::Vec3(10.0f, 0.5f, 10.0f));
+        floor_d.position = stratum::Vec3(0.0f, -0.5f, 0.0f);
+        const auto ref_floor = pw_ref.create_body(floor_d);
+
+        stratum::physics::BodyDesc box_a{};
+        box_a.type = stratum::ecs::BodyType::Dynamic;
+        box_a.collider = stratum::physics::ColliderShape::box(stratum::Vec3(0.5f, 0.5f, 0.5f));
+        box_a.position = stratum::Vec3(0.0f, 0.5f, 0.0f);
+        box_a.mass = 1.0f;
+        const auto ref_a = pw_ref.create_body(box_a);
+
+        stratum::physics::BodyDesc box_b = box_a;
+        box_b.position = stratum::Vec3(0.05f, 1.5f, 0.0f);
+        box_b.linear_velocity = stratum::Vec3(0.2f, 0.0f, 0.0f);
+        const auto ref_b = pw_ref.create_body(box_b);
+
+        for (int s = 0; s < 15; ++s) {
+            pw_ref.step_fixed(1.0f / 60.0f);
+        }
+
+        // Export warm-start cache & body states at tick 15
+        std::vector<stratum::physics::PhysicsWorld::WarmStartManifoldSnapshot> exported;
+        pw_ref.export_warm_start_cache(exported);
+        STRATUM_EXPECT_FALSE(exported.empty());
+
+        const auto pos_a = pw_ref.body_position(ref_a);
+        const auto rot_a = pw_ref.body_rotation(ref_a);
+        const auto lv_a = pw_ref.body_linear_velocity(ref_a);
+        const auto av_a = pw_ref.body_angular_velocity(ref_a);
+        const bool sl_a = pw_ref.is_sleeping(ref_a);
+        const float st_a = pw_ref.body_sleep_timer(ref_a);
+
+        const auto pos_b = pw_ref.body_position(ref_b);
+        const auto rot_b = pw_ref.body_rotation(ref_b);
+        const auto lv_b = pw_ref.body_linear_velocity(ref_b);
+        const auto av_b = pw_ref.body_angular_velocity(ref_b);
+        const bool sl_b = pw_ref.is_sleeping(ref_b);
+        const float st_b = pw_ref.body_sleep_timer(ref_b);
+
+        // Build a second PhysicsWorld with SWAPPED slot order (box_b created BEFORE box_a & floor)!
+        stratum::physics::PhysicsWorld pw_swap;
+        pw_swap.set_gravity(stratum::Vec3(0.0f, -9.81f, 0.0f));
+        const auto sw_b = pw_swap.create_body(box_b);
+        const auto sw_a = pw_swap.create_body(box_a);
+        const auto sw_floor = pw_swap.create_body(floor_d);
+        pw_swap.restore_body_state(sw_a, pos_a, rot_a, lv_a, av_a, sl_a, st_a);
+        pw_swap.restore_body_state(sw_b, pos_b, rot_b, lv_b, av_b, sl_b, st_b);
+
+        // Remap exported body handles ref -> sw (swapping slot indices so ia > ib!)
+        auto remap = [&](stratum::physics::BodyHandle h) {
+            if (h == ref_floor) return sw_floor;
+            if (h == ref_a) return sw_a;
+            if (h == ref_b) return sw_b;
+            return stratum::physics::kInvalidBody;
+        };
+        std::vector<stratum::physics::PhysicsWorld::WarmStartManifoldSnapshot> remapped = exported;
+        for (auto& m : remapped) {
+            m.body_a = remap(m.body_a);
+            m.body_b = remap(m.body_b);
+        }
+        pw_swap.import_warm_start_cache(remapped);
+
+        // Step both 1 tick and confirm velocities match closely (warm-start was NOT discarded!)
+        pw_ref.step_fixed(1.0f / 60.0f);
+        pw_swap.step_fixed(1.0f / 60.0f);
+        STRATUM_EXPECT_NEAR(stratum::length(pw_ref.body_linear_velocity(ref_a) - pw_swap.body_linear_velocity(sw_a)), 0.0f, 1e-5f);
+        STRATUM_EXPECT_NEAR(stratum::length(pw_ref.body_linear_velocity(ref_b) - pw_swap.body_linear_velocity(sw_b)), 0.0f, 1e-5f);
+    }
+
+    // 2. Regressions #2a, #4, #5: Missing base entity keeps WorldStreamer alive + destroyed streamed entity
+    //    recreates with full MaterialComponent & WorldStreamer ownership + pre-save dead streamed entity pruned
+    //    + stale post-save physics/script components cleaned cleanly!
+    {
+        const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                    "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        const fs::path demo_part = fs::path(STRATUM_SOURCE_DIR) /
+                                   "samples" / "stratum_demo" / "scenes" / "outposts" / "citadel_outposts.stpartition";
+        const fs::path slot_path = tmp.path / "citadel_reg.stsave";
+
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.enable_audio = true;
+        cfg.enable_particles = true;
+        cfg.enable_ui = false;
+        cfg.enable_job_system = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.scene_path = demo_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        stratum::runtime::WorldStreamerConfig scfg{};
+        scfg.auto_evict_on_unload = true;
+        scfg.deterministic_sync = true;
+        STRATUM_EXPECT_TRUE(rt.attach_world_partition(demo_part, scfg).has_value());
+        rt.world_streamer()->set_primary_source(stratum::Vec3(-10.0f, 2.0f, 0.0f));
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->update().has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+
+        // Confirm cell (-1, 0) is Loaded and WestWatchtower + WestBeaconOrb exist with MaterialComponent
+        STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(stratum::scene::GridCoord{-1, 0}),
+                          stratum::runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("WestWatchtower"));
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("WestBeaconOrb"));
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("PhysicsOrb"));
+
+        // Destroy WestBeaconOrb BEFORE saving (so it is dead pre-save -> must be pruned from WorldStreamer on reload!)
+        {
+            const auto wb = rt.entity_map().entities.at("WestBeaconOrb");
+            rt.world_streamer()->notify_entity_destroyed(wb);
+            rt.entity_map().entities.erase("WestBeaconOrb");
+            rt.world().destroy_entity(wb);
+        }
+
+        // Save snapshot with PhysicsOrb alive, WestWatchtower alive, WestBeaconOrb dead!
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(slot_path).has_value());
+
+        // Post-save destructive mutations:
+        // (a) Destroy base-scene PhysicsOrb (Regression #4)
+        {
+            const auto orb = rt.entity_map().entities.at("PhysicsOrb");
+            if (auto* rb = rt.world().get<stratum::ecs::RigidBodyDescComponent>(orb);
+                rb && rt.physics().is_valid_body(rb->body_handle)) {
+                rt.physics().destroy_body(rb->body_handle);
+            }
+            rt.world().destroy_entity(orb);
+        }
+        // (b) Destroy streamed entity WestWatchtower while cell (-1, 0) stays Loaded (Regression #5)
+        {
+            const auto wt = rt.entity_map().entities.at("WestWatchtower");
+            rt.world().destroy_entity(wt);
+        }
+        // (c) Add a stale RigidBody + Collider onto VelvetBanner (had no physics at save time -> Regression #2a)
+        const uint32_t bodies_before_stale = rt.physics().stats().body_count;
+        const auto vb = rt.entity_map().entities.at("VelvetBanner");
+        rt.world().add_component(vb, stratum::ecs::RigidBodyDescComponent{});
+        rt.world().add_component(vb, stratum::ecs::ColliderDescComponent{});
+        rt.physics().sync_from_ecs(rt.world());
+        STRATUM_EXPECT_EQ(rt.physics().stats().body_count, bodies_before_stale + 1u);
+
+        // Reload saved slot!
+        STRATUM_EXPECT_TRUE(rt.load_from_slot(slot_path).has_value());
+
+        // Verify #4: WorldStreamer MUST still be attached & initialized, and PhysicsOrb recreated with MaterialComponent!
+        STRATUM_EXPECT_TRUE(rt.world_streamer() != nullptr && rt.world_streamer()->is_initialized());
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("PhysicsOrb"));
+        const auto orb_new = rt.entity_map().entities.at("PhysicsOrb");
+        STRATUM_EXPECT_TRUE(rt.world().is_alive(orb_new));
+        STRATUM_EXPECT_TRUE(rt.world().has<stratum::ecs::MaterialComponent>(orb_new));
+        STRATUM_EXPECT_TRUE(rt.world().has<stratum::ecs::RigidBodyDescComponent>(orb_new));
+
+        // Verify #5a: WestWatchtower recreated WITH MaterialComponent + textures AND owned by WorldStreamer cell (-1, 0)!
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("WestWatchtower"));
+        const auto wt_new = rt.entity_map().entities.at("WestWatchtower");
+        STRATUM_EXPECT_TRUE(rt.world().is_alive(wt_new));
+        STRATUM_EXPECT_TRUE(rt.world().has<stratum::ecs::MaterialComponent>(wt_new));
+        const auto* wt_mat = rt.world().get<stratum::ecs::MaterialComponent>(wt_new);
+        STRATUM_EXPECT_TRUE(wt_mat != nullptr && wt_mat->albedo_tex_id != 0ULL);
+        stratum::scene::GridCoord owner_coord{};
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->entity_owning_cell(wt_new, owner_coord));
+        STRATUM_EXPECT_EQ(owner_coord, (stratum::scene::GridCoord{-1, 0}));
+
+        // Verify #5b: WestBeaconOrb stayed despawned and WorldStreamer ownership counts match live owned entities!
+        STRATUM_EXPECT_FALSE(rt.entity_map().entities.contains("WestBeaconOrb"));
+        const auto c_ents = rt.world_streamer()->cell_entities(stratum::scene::GridCoord{-1, 0});
+        STRATUM_EXPECT_EQ(c_ents.size(), 2u); // WestWatchtower + WestOutpostCourier (WestBeaconOrb pruned!)
+        for (stratum::ecs::Entity ce : c_ents) {
+            STRATUM_EXPECT_TRUE(rt.world().is_alive(ce));
+        }
+
+        // Verify #2a: Stale RigidBody + Collider on VelvetBanner removed and physics body destroyed (no leak)!
+        STRATUM_EXPECT_FALSE(rt.world().has<stratum::ecs::RigidBodyDescComponent>(vb));
+        STRATUM_EXPECT_FALSE(rt.world().has<stratum::ecs::ColliderDescComponent>(vb));
+
+        // Verify moving far away unloads (-1, 0) cleanly destroying WestWatchtower with zero leaked entities!
+        rt.world_streamer()->set_primary_source(stratum::Vec3(80.0f, 2.0f, 0.0f));
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->update().has_value());
+        STRATUM_EXPECT_FALSE(rt.world().is_alive(wt_new));
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

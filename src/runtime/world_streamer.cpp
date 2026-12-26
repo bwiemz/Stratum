@@ -733,7 +733,9 @@ void WorldStreamer::unload_cell_entities(CellRuntime& cell) noexcept {
     ++stats_.total_cells_unloaded;
 }
 
-Status WorldStreamer::commit_cell_payload(CellRuntime& cell, AsyncCellPayload& payload) {
+Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
+                                          AsyncCellPayload& payload,
+                                          bool replenish_only) {
     STRATUM_PROFILE_CAT("WorldStreamer::CommitCell", "streaming");
     if (!world_ || !assets_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
@@ -836,16 +838,23 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell, AsyncCellPayload& p
         ++stats_.total_hlod_swaps;
     }
 
-    cell.owned_entities = std::move(spawned);
-    for (ecs::Entity e : cell.owned_entities) {
+    if (replenish_only) {
+        cell.owned_entities.insert(cell.owned_entities.end(), spawned.begin(), spawned.end());
+    } else {
+        cell.owned_entities = std::move(spawned);
+    }
+    const auto& newly_added = replenish_only ? spawned : cell.owned_entities;
+    for (ecs::Entity e : newly_added) {
         entity_owner_cell_[e.packed()] = cell.desc.coord;
     }
     cell.load_failed = false;
     cell.state = CellStreamState::Loaded;
-    ++stats_.total_cells_committed;
+    if (!replenish_only) {
+        ++stats_.total_cells_committed;
+    }
 
-    if (callbacks_.on_cell_loaded) {
-        callbacks_.on_cell_loaded(cell.desc.coord, cell.owned_entities, edoc, payload.cell_base_dir);
+    if (callbacks_.on_cell_loaded && !newly_added.empty()) {
+        callbacks_.on_cell_loaded(cell.desc.coord, newly_added, edoc, payload.cell_base_dir);
     }
     return {};
 }
@@ -1112,6 +1121,177 @@ std::vector<ecs::Entity> WorldStreamer::cell_entities(scene::GridCoord coord) co
     auto it = cells_.find(coord);
     if (it == cells_.end()) return {};
     return it->second.owned_entities;
+}
+
+std::vector<scene::GridCoord> WorldStreamer::loaded_cell_coords() const {
+    std::vector<scene::GridCoord> out;
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        auto it = cells_.find(coord);
+        if (it != cells_.end() && it->second.state == CellStreamState::Loaded) {
+            out.push_back(coord);
+        }
+    }
+    return out;
+}
+
+void WorldStreamer::notify_entity_destroyed(ecs::Entity entity) noexcept {
+    if (!initialized_ || !entity.is_valid()) {
+        return;
+    }
+    const uint64_t packed = entity.packed();
+    auto oit = entity_owner_cell_.find(packed);
+    if (oit != entity_owner_cell_.end()) {
+        if (auto cit = cells_.find(oit->second); cit != cells_.end()) {
+            auto& vec = cit->second.owned_entities;
+            vec.erase(std::remove(vec.begin(), vec.end(), entity), vec.end());
+        }
+        entity_owner_cell_.erase(oit);
+    }
+    for (auto pit = live_by_persistent_id_.begin(); pit != live_by_persistent_id_.end();) {
+        if (pit->second == entity) {
+            pit = live_by_persistent_id_.erase(pit);
+        } else {
+            ++pit;
+        }
+    }
+    recompute_state_counts();
+}
+
+void WorldStreamer::prune_dead_entities() noexcept {
+    if (!initialized_ || !world_) {
+        return;
+    }
+    for (auto oit = entity_owner_cell_.begin(); oit != entity_owner_cell_.end();) {
+        const ecs::Entity e{
+            static_cast<uint32_t>(oit->first & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(oit->first >> 32u)
+        };
+        if (!world_->is_alive(e)) {
+            oit = entity_owner_cell_.erase(oit);
+        } else {
+            ++oit;
+        }
+    }
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        auto& vec = cells_.at(coord).owned_entities;
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [this](ecs::Entity e) noexcept {
+                                     return !world_->is_alive(e) ||
+                                            !entity_owner_cell_.contains(e.packed());
+                                 }),
+                  vec.end());
+    }
+    for (auto pit = live_by_persistent_id_.begin(); pit != live_by_persistent_id_.end();) {
+        if (!world_->is_alive(pit->second)) {
+            pit = live_by_persistent_id_.erase(pit);
+        } else {
+            ++pit;
+        }
+    }
+    recompute_state_counts();
+}
+
+Status WorldStreamer::restore_cell_states(Vec3 primary_source,
+                                          std::span<const scene::GridCoord> loaded_cells,
+                                          std::span<const scene::EntityId> missing_saved_ids) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
+    }
+
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        cancel_cell_job(cells_.at(coord));
+    }
+
+    // Prune any entities that were destroyed directly in World so live_by_persistent_id_ is accurate!
+    prune_dead_entities();
+
+    set_primary_source(primary_source);
+
+    std::unordered_set<scene::GridCoord, scene::GridCoordHash> want_loaded;
+    want_loaded.reserve(loaded_cells.size());
+    for (const scene::GridCoord& c : loaded_cells) {
+        want_loaded.insert(c);
+    }
+
+    const float hlod_r = manifest_.grid.hlod_radius_m;
+    bool unloaded_any = false;
+
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        CellRuntime& cell = cells_.at(coord);
+        if (want_loaded.contains(coord)) {
+            continue;
+        }
+        if (cell.state == CellStreamState::Loaded) {
+            unload_cell_entities(cell);
+            unloaded_any = true;
+        }
+        const float dist = compute_cell_effective_distance(coord);
+        cell.last_distance = dist;
+        if (hlod_r > 0.0f && dist <= hlod_r && cell.desc.hlod.enabled) {
+            ensure_hlod_proxy(cell);
+            cell.state = CellStreamState::HlodOnly;
+        } else {
+            if (cell.hlod_entity.is_valid()) {
+                destroy_hlod_proxy(cell);
+                unloaded_any = true;
+            }
+            cell.state = CellStreamState::Unloaded;
+        }
+    }
+
+    const bool need_replenish = !missing_saved_ids.empty();
+    std::unordered_set<scene::GridCoord, scene::GridCoordHash> already_loaded;
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        if (!want_loaded.contains(coord)) {
+            continue;
+        }
+        CellRuntime& cell = cells_.at(coord);
+        cell.load_failed = false;
+        if (cell.state == CellStreamState::Loaded) {
+            if (need_replenish) {
+                already_loaded.insert(coord);
+                dispatch_cell_load(cell);
+            }
+        } else {
+            dispatch_cell_load(cell);
+        }
+    }
+
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        CellRuntime& cell = cells_.at(coord);
+        if (!cell.inflight_job) {
+            continue;
+        }
+        if (jobs_) {
+            jobs_->wait(cell.inflight_job->handle);
+        }
+        std::shared_ptr<PendingJob> done_job = std::move(cell.inflight_job);
+        if (done_job->generation == cell.active_generation &&
+            !done_job->cancel.load(std::memory_order_acquire)) {
+            if (!done_job->result) {
+                last_error_ = done_job->result.error().message;
+                ++stats_.total_failed_loads;
+                cell.load_failed = true;
+                return std::unexpected(done_job->result.error());
+            }
+            const bool replenish = already_loaded.contains(coord);
+            if (auto st = commit_cell_payload(cell, *done_job->result, replenish); !st) {
+                last_error_ = st.error().message;
+                ++stats_.total_failed_loads;
+                cell.load_failed = true;
+                return st;
+            }
+        }
+    }
+
+    if (world_) {
+        ecs::propagate_transforms(*world_);
+    }
+    if (unloaded_any && config_.auto_evict_on_unload) {
+        (void)evict_unused_assets();
+    }
+    recompute_state_counts();
+    return {};
 }
 
 bool WorldStreamer::entity_owning_cell(ecs::Entity entity, scene::GridCoord& out_coord) const noexcept {

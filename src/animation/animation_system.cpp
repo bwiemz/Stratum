@@ -402,6 +402,14 @@ RootMotionDelta AnimationSystem::last_root_motion(ecs::Entity entity) const noex
     return (it != entities_.end()) ? it->second.last_root_motion : RootMotionDelta::identity();
 }
 
+void AnimationSystem::reset_pending_root_motion(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.pending_root_motion = RootMotionDelta::identity();
+        it->second.last_root_motion = RootMotionDelta::identity();
+    }
+}
+
 void AnimationSystem::add_event_callback(AnimEventCallback callback) {
     if (callback) {
         event_callbacks_.push_back(std::move(callback));

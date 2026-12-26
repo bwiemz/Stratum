@@ -20,6 +20,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/scene/save_game.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 
@@ -28,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <numbers>
 #include <string>
 #include <string_view>
@@ -45,6 +47,7 @@ struct DemoOptions {
     bool no_particles = false;
     bool no_terrain = false;
     bool no_streaming = false;
+    bool verify_save_reload = false;
     bool frames_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
@@ -54,6 +57,7 @@ struct DemoOptions {
     std::filesystem::path replay_out_path;
     std::filesystem::path replay_in_path;
     std::filesystem::path profile_trace_path;
+    std::filesystem::path save_slot_path;
 };
 
 void print_usage(const char* argv0) {
@@ -68,6 +72,8 @@ void print_usage(const char* argv0) {
                  "  --replay-out <path>   Record deterministic .streplay trace to file\n"
                  "  --replay-in <path>    Play back & verify deterministic .streplay trace\n"
                  "  --profile-trace <p>   Capture Rank 16 CPU+GPU profile and export Chrome Trace JSON\n"
+                 "  --save-slot <path>    Save Rank 19 .stsave / .stsave.json checkpoint slot\n"
+                 "  --verify-save-reload  Run mid-run save, corrupt rejection, mutation, and exact reload test\n"
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
@@ -111,6 +117,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_terrain = true;
         } else if (arg == "--no-streaming") {
             opts.no_streaming = true;
+        } else if (arg == "--verify-save-reload") {
+            opts.verify_save_reload = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.frames)) return false;
             opts.frames_specified = true;
@@ -128,6 +136,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.replay_in_path = argv[++i];
         } else if (arg == "--profile-trace" && i + 1 < argc) {
             opts.profile_trace_path = argv[++i];
+        } else if (arg == "--save-slot" && i + 1 < argc) {
+            opts.save_slot_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return false;
@@ -227,6 +237,10 @@ int main(int argc, char** argv) {
     uint32_t stream_hlod = 0u;
     uint64_t stream_migrations = 0u;
     uint64_t stream_evicted = 0u;
+    bool save_ok = false;
+    size_t save_bytes = 0u;
+    int64_t relic_score = 0;
+    double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
 
     struct ProfilerSessionGuard {
@@ -640,11 +654,17 @@ int main(int argc, char** argv) {
                 if (auto* tf = r.world().get<ecs::TransformComponent>(player_ent)) {
                     tf->position = res.final_pos.to_float3();
                     tf->dirty = true;
+                    if (auto* cc_comp = r.world().get<ecs::CharacterControllerComponent>(player_ent)) {
+                        cc.sync_to_ecs(*tf, *cc_comp);
+                    }
                 }
+                relic_score += 10;
+                hero_hp = std::max(10.0, 100.0 - 0.25 * static_cast<double>(r.clock().fixed_tick()));
 
                 // Detect checkpoint trigger crossing
                 if (!checkpoint_reached && last_pos.x >= -1.0f) {
                     checkpoint_reached = true;
+                    relic_score += 250;
                     if (orb_ent.is_valid()) {
                         if (const auto* rb = r.world().get<ecs::RigidBodyDescComponent>(orb_ent);
                             rb && rb->body_handle != physics::kInvalidBody) {
@@ -841,18 +861,221 @@ int main(int argc, char** argv) {
 
         if (opts.headless) {
             const uint32_t n = std::max(opts.frames, 1u);
+            const uint32_t verify_save_frame = opts.verify_save_reload ? std::max(1u, n / 2u) : UINT32_MAX;
+            const bool using_temp_save = opts.verify_save_reload && opts.save_slot_path.empty();
+            const std::filesystem::path active_save_path = using_temp_save
+                ? (core::os_temp_dir() / ("stratum_demo_save_" + std::to_string(core::os_pid()) + ".stsave"))
+                : opts.save_slot_path;
+            const scene::SaveFormat active_save_fmt =
+                (active_save_path.extension() == ".json") ? scene::SaveFormat::Json : scene::SaveFormat::Binary;
+
+            auto make_demo_custom_bag = [&]() {
+                scene::SaveCustomBag bag{};
+                bag.set_bool("checkpoint_reached", checkpoint_reached);
+                bag.set_int("relic_score", relic_score);
+                bag.set_double("hero_hp", hero_hp);
+                bag.set_string("zone", "CitadelCourtyard");
+                bag.set_vec3("player_pos", last_pos);
+                return bag;
+            };
+
+            auto run_verify_save_reload = [&]() -> bool {
+                const scene::SaveCustomBag bag = make_demo_custom_bag();
+                const uint64_t saved_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+                const uint64_t saved_tick = rt.clock().fixed_tick();
+                const double saved_sim_time = rt.clock().sim_time();
+                const float saved_elapsed_sim = elapsed_sim;
+                const Vec3 saved_pos = last_pos;
+                const bool saved_checkpoint = checkpoint_reached;
+                const int64_t saved_score = relic_score;
+                const double saved_hp = hero_hp;
+                const uint32_t saved_anim_events = anim_events_fired;
+                const float saved_root_motion = root_motion_dist;
+
+                auto wres = rt.save_to_slot(active_save_path, bag, active_save_fmt, true);
+                if (!wres) {
+                    core::log_error("StratumDemo", "Save-game write failed: {}", wres.error().message);
+                    return false;
+                }
+                save_bytes = wres->bytes_written;
+
+                // 1. Verify bit-flip corrupt save rejection leaves live world 100% untouched.
+                const std::filesystem::path corrupt_path =
+                    active_save_path.parent_path() / (active_save_path.filename().string() + ".corrupt");
+                {
+                    std::ifstream ifs(active_save_path, std::ios::binary);
+                    std::vector<uint8_t> raw(
+                        (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    if (raw.size() <= scene::kSaveHeaderBytes + 4u) {
+                        core::log_error("StratumDemo", "Saved file unexpectedly small");
+                        return false;
+                    }
+                    raw[raw.size() - 3u] ^= 0xFFu;
+                    std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char*>(raw.data()),
+                              static_cast<std::streamsize>(raw.size()));
+                }
+
+                scene::SaveCustomBag corrupt_bag{};
+                auto corrupt_res = rt.load_from_slot(corrupt_path, &corrupt_bag);
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(corrupt_path, ec);
+                }
+                if (corrupt_res.has_value() || corrupt_res.error().code != ErrorCode::ParseError) {
+                    core::log_error("StratumDemo", "Corrupt save file was not rejected with ParseError");
+                    return false;
+                }
+                if (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) != saved_hash ||
+                    rt.clock().fixed_tick() != saved_tick) {
+                    core::log_error("StratumDemo", "Corrupt save rejection mutated live world state");
+                    return false;
+                }
+
+                // 2. Mutate live world by advancing extra frames + scrambling gameplay counters.
+                constexpr uint32_t kMutateFrames = 12u;
+                for (uint32_t mf = 0; mf < kMutateFrames; ++mf) {
+                    if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
+                        core::log_error("StratumDemo", "Mutation frame {} failed: {}", mf, st.error().message);
+                        return false;
+                    }
+                }
+                relic_score += 9999;
+                hero_hp = 1.0;
+
+                if (rt.clock().fixed_tick() == saved_tick ||
+                    runtime::compute_simulation_state_hash(rt.world(), rt.physics()) == saved_hash) {
+                    core::log_error("StratumDemo", "Live world did not advance during mutation phase");
+                    return false;
+                }
+
+                // 3. Reload saved .stsave and verify exact state restoration!
+                scene::SaveCustomBag restored_bag{};
+                auto lres = rt.load_from_slot(active_save_path, &restored_bag);
+                if (!lres) {
+                    core::log_error("StratumDemo", "Save-game reload failed: {}", lres.error().message);
+                    return false;
+                }
+
+                const uint64_t restored_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+                const bool bag_ok =
+                    (restored_bag.get_bool("checkpoint_reached") == saved_checkpoint) &&
+                    (restored_bag.get_int("relic_score") == saved_score) &&
+                    (restored_bag.get_double("hero_hp") == saved_hp) &&
+                    (restored_bag.get_string("zone") == std::optional<std::string_view>("CitadelCourtyard")) &&
+                    (restored_bag.get_vec3("player_pos") == saved_pos);
+                const bool clock_ok =
+                    (rt.clock().fixed_tick() == saved_tick) &&
+                    (std::abs(rt.clock().sim_time() - saved_sim_time) <= 1e-12);
+                const bool world_ok = (restored_hash == saved_hash);
+
+                if (!bag_ok || !clock_ok || !world_ok) {
+                    core::log_error("StratumDemo",
+                                    "Save reload mismatch (bag_ok={}, clock_ok={}, world_ok={})",
+                                    bag_ok, clock_ok, world_ok);
+                    return false;
+                }
+
+                // Re-sync demo-local cached controllers & HUD with restored ECS/CustomBag state.
+                checkpoint_reached = saved_checkpoint;
+                relic_score = saved_score;
+                hero_hp = saved_hp;
+                elapsed_sim = saved_elapsed_sim;
+                anim_events_fired = saved_anim_events;
+                root_motion_dist = saved_root_motion;
+                if (player_ent.is_valid() && rt.world().is_alive(player_ent)) {
+                    if (const auto* tf = rt.world().get<ecs::TransformComponent>(player_ent)) {
+                        last_pos = Vec3(tf->position);
+                        cc.set_position(last_pos);
+                    }
+                }
+                if (navmesh.is_built()) {
+                    crowd.clear();
+                    crowd.init(&navmesh, 32u);
+                    sentinel_bindings.clear();
+                    rt.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
+                        [&](ecs::Entity ent, const ecs::TransformComponent& tf, ecs::NavAgentComponent& nac) {
+                            if (!nac.enabled) return;
+                            nav::CrowdAgentParams ap{};
+                            ap.radius = nac.radius;
+                            ap.height = nac.height;
+                            ap.max_speed = nac.max_speed;
+                            ap.max_acceleration = nac.max_acceleration;
+                            const Vec3 cur_p(tf.position.x, 0.0f, tf.position.z);
+                            if (auto ah = crowd.add_agent(cur_p, ap, ent); ah) {
+                                nac.agent_handle = *ah;
+                                if (nac.has_target) {
+                                    (void)crowd.set_agent_target(*ah, Vec3(nac.target));
+                                }
+                                Vec3 p0 = cur_p;
+                                if (const auto* ag = crowd.get_agent(*ah)) p0 = ag->position;
+                                sentinel_bindings.push_back(SentinelBinding{*ah, ent, tf.position.y, p0});
+                            }
+                        });
+                }
+                if (rt.ui_context() != nullptr && !checkpoint_reached) {
+                    if (auto* lbl = rt.ui().tree().get(status_label)) {
+                        lbl->text = "COURTYARD: ACTIVE";
+                        lbl->style.text_color = ui::UiColor::from_rgba8(180, 235, 255, 255);
+                    }
+                    if (auto* bar = rt.ui().tree().get(progress_bar)) {
+                        bar->value = 0.25f;
+                    }
+                }
+
+                if (using_temp_save) {
+                    std::error_code ec;
+                    std::filesystem::remove(active_save_path, ec);
+                    std::filesystem::remove(scene::save_backup_path(active_save_path), ec);
+                }
+                return true;
+            };
+
             for (uint32_t f = 0; f < n; ++f) {
                 if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
                     core::log_error("StratumDemo", "Frame {} failed: {}", f, st.error().message);
                     rt.shutdown();
                     return 1;
                 }
+                if (opts.verify_save_reload && (f + 1u) == verify_save_frame) {
+                    save_ok = run_verify_save_reload();
+                    if (!save_ok) {
+                        rt.shutdown();
+                        return 1;
+                    }
+                }
+            }
+
+            if (!opts.save_slot_path.empty() && !opts.verify_save_reload) {
+                const scene::SaveCustomBag final_bag = make_demo_custom_bag();
+                auto wres = rt.save_to_slot(active_save_path, final_bag, active_save_fmt, true);
+                if (!wres) {
+                    core::log_error("StratumDemo", "Final save-slot write failed: {}", wres.error().message);
+                    rt.shutdown();
+                    return 1;
+                }
+                save_ok = true;
+                save_bytes = wres->bytes_written;
             }
         } else {
             if (auto st = rt.run(); !st) {
                 core::log_error("StratumDemo", "Run loop failed: {}", st.error().message);
                 rt.shutdown();
                 return 1;
+            }
+            if (!opts.save_slot_path.empty()) {
+                scene::SaveCustomBag final_bag{};
+                final_bag.set_bool("checkpoint_reached", checkpoint_reached);
+                final_bag.set_int("relic_score", relic_score);
+                final_bag.set_double("hero_hp", hero_hp);
+                final_bag.set_string("zone", "CitadelCourtyard");
+                final_bag.set_vec3("player_pos", last_pos);
+                const scene::SaveFormat fmt =
+                    (opts.save_slot_path.extension() == ".json") ? scene::SaveFormat::Json : scene::SaveFormat::Binary;
+                if (auto wres = rt.save_to_slot(opts.save_slot_path, final_bag, fmt, true); wres) {
+                    save_ok = true;
+                    save_bytes = wres->bytes_written;
+                }
             }
         }
 
@@ -941,7 +1164,8 @@ int main(int argc, char** argv) {
         "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
         "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
         "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
-        "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | live_bytes=%llu\n",
+        "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
+        "save_ok=%s | save_bytes=%zu | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -971,14 +1195,20 @@ int main(int argc, char** argv) {
         stream_hlod,
         static_cast<unsigned long long>(stream_migrations),
         static_cast<unsigned long long>(stream_evicted),
+        save_ok ? "true" : "false",
+        save_bytes,
         static_cast<unsigned long long>(live_bytes));
-    if (live_bytes != 0ULL || !replay_verified) {
+    const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
+    if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {
         if (live_bytes != 0ULL) {
             std::fprintf(stderr, "Memory leak detected in stratum_demo: %llu bytes live\n",
                          static_cast<unsigned long long>(live_bytes));
         }
         if (!replay_verified) {
             std::fprintf(stderr, "Replay verification failed in stratum_demo\n");
+        }
+        if (save_requested && !save_ok) {
+            std::fprintf(stderr, "Save-game verification failed in stratum_demo\n");
         }
         return 1;
     }

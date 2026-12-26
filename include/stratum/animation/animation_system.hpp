@@ -81,6 +81,7 @@ public:
     // Returns accumulated root motion since last consume and resets accumulator to identity.
     [[nodiscard]] RootMotionDelta consume_root_motion(ecs::Entity entity) noexcept;
     [[nodiscard]] RootMotionDelta last_root_motion(ecs::Entity entity) const noexcept;
+    void reset_pending_root_motion(ecs::Entity entity) noexcept;
 
     // --- Rank 12 Animation Events / Notifies ---
     void add_event_callback(AnimEventCallback callback);

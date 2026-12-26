@@ -37,6 +37,30 @@ void SimulationClock::reset() noexcept {
     pending_single_step_ = false;
 }
 
+void SimulationClock::restore_state(double sim_time,
+                                    uint64_t fixed_tick,
+                                    double fixed_dt,
+                                    float time_scale,
+                                    uint64_t render_frame,
+                                    double accumulator,
+                                    bool paused) noexcept {
+    if (std::isfinite(fixed_dt) && fixed_dt > 0.0) {
+        fixed_dt_ = std::clamp(fixed_dt, kMinFixedDt, kMaxFixedDt);
+    } else {
+        fixed_dt_ = kDefaultFixedDt;
+    }
+    set_time_scale(time_scale);
+    sim_time_ = (std::isfinite(sim_time) && sim_time >= 0.0) ? sim_time : 0.0;
+    fixed_tick_ = fixed_tick;
+    render_frame_ = render_frame;
+    accumulator_ = (std::isfinite(accumulator) && accumulator >= 0.0) ? accumulator : 0.0;
+    paused_ = paused;
+    pending_single_step_ = false;
+    last_raw_dt_ = 0.0f;
+    last_scaled_dt_ = 0.0f;
+    last_substeps_ = 0;
+}
+
 void SimulationClock::set_paused(bool paused) noexcept {
     if (paused_ == paused) {
         return;

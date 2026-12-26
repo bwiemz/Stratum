@@ -689,6 +689,13 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         scene_doc_ = initial_staged.document();
         scene_path_ = initial_staged.source_path();
         scene_base_dir_ = initial_staged.base_dir();
+        base_scene_entity_ids_.clear();
+        base_scene_entity_ids_.reserve(initial_staged.expanded_document().entities.size());
+        for (const scene::SceneEntity& se : initial_staged.expanded_document().entities) {
+            if (se.id.is_valid()) {
+                base_scene_entity_ids_.push_back(se.id);
+            }
+        }
 
         auto map_res = initial_staged.commit_instantiate(world_);
         if (!map_res) {
@@ -753,6 +760,7 @@ void EngineRuntime::unload_active_scene() noexcept {
     physics_.clear();
     world_.clear();
     entity_map_ = scene::EntityMap{};
+    base_scene_entity_ids_.clear();
     scene_doc_ = scene::SceneDocument{};
     scene_path_.clear();
     scene_base_dir_.clear();
@@ -1091,6 +1099,614 @@ void EngineRuntime::detach_world_partition() noexcept {
     }
 }
 
+Result<scene::SaveWriteResult> EngineRuntime::save_to_slot(
+    const std::filesystem::path& path,
+    const scene::SaveCustomBag& custom_bag,
+    scene::SaveFormat format,
+    bool rotate_backup) const {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+
+    scene::SaveCaptureContext ctx{};
+    ctx.scene_uri = !scene_path_.empty() ? scene_path_.generic_string() : scene_doc_.name;
+    ctx.scene_schema_version = scene_doc_.schema_version;
+    ctx.scene_hash = has_scene_ ? fnv1a_64(scene::format_stscene(scene_doc_)) : 0ULL;
+    ctx.sim_time = clock_.sim_time();
+    ctx.fixed_tick = clock_.fixed_tick();
+    ctx.fixed_dt = clock_.fixed_dt();
+    ctx.time_scale = clock_.time_scale();
+    ctx.clock_accumulator = clock_.accumulator();
+    ctx.render_frame = clock_.render_frame();
+    ctx.paused = clock_.is_paused();
+    ctx.rng_seed = rng_seed_;
+    ctx.gravity = physics_.gravity().to_float3();
+    if (streamer_ && streamer_->is_initialized()) {
+        ctx.loaded_stream_cells = streamer_->loaded_cell_coords();
+        if (!streamer_->sources().empty()) {
+            ctx.has_streaming_source = true;
+            ctx.streaming_source_pos = streamer_->sources().front().position.to_float3();
+        }
+    }
+    ctx.base_scene_entity_ids = base_scene_entity_ids_.empty() ? nullptr : &base_scene_entity_ids_;
+    ctx.custom_bag = custom_bag;
+
+    scene::SaveCaptureHooks hooks{};
+    hooks.query_physics_body = [this](ecs::Entity e,
+                                      Float3& out_pos,
+                                      Quat& out_rot,
+                                      Float3& out_lin_vel,
+                                      Float3& out_ang_vel,
+                                      bool& out_sleeping,
+                                      float& out_sleep_timer) -> bool {
+        const auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+        if (!rb || !physics_.is_valid_body(rb->body_handle)) {
+            return false;
+        }
+        out_pos = physics_.body_position(rb->body_handle).to_float3();
+        out_rot = physics_.body_rotation(rb->body_handle);
+        out_lin_vel = physics_.body_linear_velocity(rb->body_handle).to_float3();
+        out_ang_vel = physics_.body_angular_velocity(rb->body_handle).to_float3();
+        out_sleeping = physics_.is_sleeping(rb->body_handle);
+        out_sleep_timer = physics_.body_sleep_timer(rb->body_handle);
+        return true;
+    };
+
+    hooks.capture_script_state = [this](ecs::Entity e,
+                                        const ecs::ScriptComponent& sc,
+                                        scene::SaveScriptState& out_state) -> Status {
+        out_state.script_id = sc.script_id;
+        out_state.enabled = sc.enabled;
+        if (!scripts_) {
+            return {};
+        }
+        scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+        auto res = scripts_->capture_entity_script_state(world_, e, snap);
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        if (*res) {
+            out_state.script_id = snap.script_id;
+            out_state.script_uri = std::move(snap.script_uri);
+            out_state.is_native_module = snap.is_native_module;
+            out_state.enabled = snap.enabled;
+            out_state.vm_initialized = snap.vm_initialized;
+            out_state.vm_vars.clear();
+            out_state.vm_vars.reserve(snap.vm_vars.size());
+            for (const auto& sv : snap.vm_vars) {
+                out_state.vm_vars.push_back(scene::SaveScriptVmVar{
+                    sv.name_hash, sv.reg_idx, sv.value
+                });
+            }
+            out_state.vm_registers = std::move(snap.vm_registers);
+            out_state.native_state = std::move(snap.native_state);
+        }
+        return {};
+    };
+
+    hooks.capture_animation_state = [this](ecs::Entity e, scene::SaveSkinnedState& io_state) {
+        if (!anim_) {
+            return;
+        }
+        const size_t n_layers = anim_->layer_count(e);
+        io_state.layers.clear();
+        io_state.layers.reserve(n_layers);
+        for (size_t li = 0; li < n_layers; ++li) {
+            const animation::AnimLayer* lyr = anim_->get_layer(e, li);
+            if (!lyr) continue;
+            scene::SaveAnimLayerState ls{};
+            ls.layer_index = static_cast<uint32_t>(li);
+            ls.clip_index = lyr->clip_index;
+            ls.time_sec = lyr->time_sec;
+            ls.speed = lyr->speed;
+            ls.weight = std::clamp(lyr->weight, 0.0f, 1.0f);
+            ls.playing = lyr->playing;
+            ls.looping = lyr->looping;
+            ls.param_1d = lyr->param_1d;
+            ls.param_2d = lyr->param_2d;
+            if (lyr->source == animation::AnimLayerSource::BlendSpace1D) {
+                ls.blend_phase = lyr->blend_space_1d.normalized_phase();
+            } else if (lyr->source == animation::AnimLayerSource::BlendSpace2D) {
+                ls.blend_phase = lyr->blend_space_2d.normalized_phase();
+            } else {
+                ls.blend_phase = 0.0f;
+            }
+            io_state.layers.push_back(ls);
+        }
+    };
+
+    hooks.capture_physics_manifolds = [this](std::vector<scene::SavePhysicsManifold>& out_manifolds) {
+        out_manifolds.clear();
+        std::vector<physics::PhysicsWorld::WarmStartManifoldSnapshot> raw;
+        physics_.export_warm_start_cache(raw);
+        if (raw.empty()) {
+            return;
+        }
+        out_manifolds.reserve(raw.size());
+        for (const auto& rm : raw) {
+            const ecs::Entity ea = physics_.body_entity(rm.body_a);
+            const ecs::Entity eb = physics_.body_entity(rm.body_b);
+            if (!world_.is_alive(ea) || !world_.is_alive(eb)) continue;
+            const auto* pid_a = world_.get<ecs::PersistentIdComponent>(ea);
+            const auto* pid_b = world_.get<ecs::PersistentIdComponent>(eb);
+            if (!pid_a || !pid_a->is_valid() || !pid_b || !pid_b->is_valid()) continue;
+
+            scene::SavePhysicsManifold sm{};
+            sm.entity_a = scene::EntityId{pid_a->hi, pid_a->lo};
+            sm.entity_b = scene::EntityId{pid_b->hi, pid_b->lo};
+            sm.normal = rm.normal.to_float3();
+            sm.t1 = rm.t1.to_float3();
+            sm.t2 = rm.t2.to_float3();
+            sm.point_count = std::min<uint32_t>(rm.point_count, 4u);
+            for (uint32_t pi = 0; pi < sm.point_count; ++pi) {
+                sm.points[pi].position = rm.points[pi].position.to_float3();
+                sm.points[pi].feature_id = rm.points[pi].feature_id;
+                sm.points[pi].normal_impulse = rm.points[pi].normal_impulse;
+                sm.points[pi].tangent_impulse_0 = rm.points[pi].tangent_impulse[0];
+                sm.points[pi].tangent_impulse_1 = rm.points[pi].tangent_impulse[1];
+            }
+            out_manifolds.push_back(sm);
+        }
+    };
+
+    auto save_res = scene::capture_save_state(world_, ctx, hooks);
+    if (!save_res) {
+        return std::unexpected(save_res.error());
+    }
+    return scene::write_save_file(path, *save_res, format, rotate_backup);
+}
+
+Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
+    const scene::SaveGameData& save,
+    scene::SaveCustomBag* out_custom_bag) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    if (auto vst = scene::validate_save_data(save); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    // 1. Determine whether target scene differs from currently loaded scene (or if a base-scene
+    //    entity needed by the snapshot was despawned and must be re-staged via Rank 2 StagedScene).
+    auto is_same_scene = [&]() -> bool {
+        if (!has_scene_) {
+            return save.meta.scene_uri.empty();
+        }
+        if (save.meta.scene_uri.empty() || save.meta.scene_uri == scene_doc_.name) {
+            return true;
+        }
+        if (!scene_path_.empty()) {
+            if (save.meta.scene_uri == scene_path_.generic_string() ||
+                save.meta.scene_uri == scene_path_.string()) {
+                return true;
+            }
+            std::error_code ec1;
+            std::error_code ec2;
+            const auto p1 = std::filesystem::weakly_canonical(std::filesystem::path(save.meta.scene_uri), ec1);
+            const auto p2 = std::filesystem::weakly_canonical(scene_path_, ec2);
+            if (!ec1 && !ec2 && p1 == p2) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool same_scene = is_same_scene();
+    bool missing_base_entity = false;
+    if (same_scene && !base_scene_entity_ids_.empty()) {
+        std::unordered_set<scene::EntityId> base_set(
+            base_scene_entity_ids_.begin(), base_scene_entity_ids_.end());
+        for (const scene::SaveEntitySnapshot& se : save.entities) {
+            if (!se.spawned_dynamically && base_set.contains(se.id)) {
+                auto it = entity_map_.by_id.find(se.id);
+                if (it == entity_map_.by_id.end() || !world_.is_alive(it->second)) {
+                    missing_base_entity = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!same_scene) {
+        std::filesystem::path target_scene;
+        std::error_code ec;
+        if (!save.meta.scene_uri.empty()) {
+            const std::filesystem::path direct(save.meta.scene_uri);
+            if (std::filesystem::exists(direct, ec) && std::filesystem::is_regular_file(direct, ec)) {
+                target_scene = direct;
+            } else if (!scene_base_dir_.empty()) {
+                const std::filesystem::path rel = scene_base_dir_ / direct;
+                if (std::filesystem::exists(rel, ec) && std::filesystem::is_regular_file(rel, ec)) {
+                    target_scene = rel;
+                }
+            }
+        }
+        if (target_scene.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Save target scene not found on disk: " + save.meta.scene_uri));
+        }
+        if (auto lst = load_scene_transactional(target_scene, SceneTransitionMode::ReplaceWorld); !lst) {
+            return std::unexpected(lst.error());
+        }
+    } else if (missing_base_entity) {
+        // Recreate ONLY missing base-scene entities in-place via Rank 2 StagedScene so an
+        // attached WorldStreamer, surviving streamed cells, AnimationSystem layers/IK, and
+        // runtime-registered script modules remain completely intact!
+        auto staged_res = scene::StagedScene::stage_document(
+            scene_doc_, assets_, scene_base_dir_, true);
+        if (!staged_res) {
+            return std::unexpected(staged_res.error());
+        }
+        scene::StagedScene staged = std::move(*staged_res);
+
+        std::unordered_set<scene::EntityId> want_saved_ids;
+        want_saved_ids.reserve(save.entities.size());
+        for (const scene::SaveEntitySnapshot& se : save.entities) {
+            want_saved_ids.insert(se.id);
+        }
+
+        const auto& edoc = staged.expanded_document();
+        const auto& resolved = staged.resolved_entities();
+        bool rebound_any_skeleton = false;
+
+        for (size_t i = 0; i < edoc.entities.size(); ++i) {
+            const scene::SceneEntity& se = edoc.entities[i];
+            if (!se.id.is_valid() || !want_saved_ids.contains(se.id)) {
+                continue;
+            }
+            auto it = entity_map_.by_id.find(se.id);
+            if (it != entity_map_.by_id.end() && world_.is_alive(it->second)) {
+                continue;
+            }
+            const ecs::Entity recreated = world_.create_entity();
+            scene::StagedScene::apply_entity_components(se, resolved[i], world_, recreated, &entity_map_);
+            entity_map_.by_id[se.id] = recreated;
+            if (!se.name.empty()) {
+                entity_map_.entities[se.name] = recreated;
+            }
+            if (config_.enable_animation && se.skeleton && anim_) {
+                const uint64_t sk_id = assets::AssetRegistry::compute_asset_id(se.skeleton->uri);
+                if (!anim_->get_skinned_asset(sk_id)) {
+                    const std::filesystem::path sk_path = resolve_uri_path(
+                        se.skeleton->uri, scene_base_dir_, assets_.asset_database());
+                    if (auto sk_res = animation::load_gltf_skinned(sk_path); sk_res) {
+                        (void)anim_->register_skinned_asset(se.skeleton->uri, std::move(*sk_res), &assets_);
+                    }
+                }
+                if (anim_->get_skinned_asset(sk_id)) {
+                    if (auto* mr = world_.get<ecs::MeshRendererComponent>(recreated)) {
+                        mr->mesh_asset_id = sk_id;
+                        if (const auto* md = assets_.get_mesh(sk_id)) {
+                            mr->bounds_min = md->aabb_min;
+                            mr->bounds_max = md->aabb_max;
+                        }
+                    }
+                    (void)anim_->bind_entity(recreated, sk_id);
+                    rebound_any_skeleton = true;
+                }
+            }
+        }
+        staged.mark_committed();
+        if (rebound_any_skeleton && anim_ && renderer_.is_initialized()) {
+            anim_->register_with_renderer(renderer_, &world_);
+        }
+        physics_.sync_from_ecs(world_);
+    }
+
+    // 2. Restore Rank 18 WorldStreamer cell states (if a partition is attached), replenishing
+    //    any streamed entities destroyed post-save with full materials & WorldStreamer ownership.
+    if (streamer_ && streamer_->is_initialized() &&
+        (save.meta.has_streaming_source || !save.meta.loaded_stream_cells.empty())) {
+        std::vector<scene::EntityId> missing_saved_ids;
+        for (const scene::SaveEntitySnapshot& se : save.entities) {
+            auto it = entity_map_.by_id.find(se.id);
+            if (it == entity_map_.by_id.end() || !world_.is_alive(it->second)) {
+                missing_saved_ids.push_back(se.id);
+            }
+        }
+        const Vec3 src_pos = save.meta.has_streaming_source
+            ? Vec3(save.meta.streaming_source_pos)
+            : (!streamer_->sources().empty() ? streamer_->sources().front().position : Vec3::zero());
+        if (auto sst = streamer_->restore_cell_states(
+                src_pos,
+                save.meta.loaded_stream_cells,
+                missing_saved_ids); !sst) {
+            return std::unexpected(sst.error());
+        }
+    }
+
+    // 3. Reset transient physics solver & particle pools and restore world gravity before applying snapshots.
+    physics_.clear_pending_frame_forces();
+    scene_doc_.settings.gravity = save.meta.gravity;
+    physics_.set_gravity(Vec3(save.meta.gravity));
+    physics_.clear_contact_cache();
+    if (config_.enable_particles) {
+        particles_.clear();
+        if (renderer_.is_initialized()) {
+            renderer_.reset_particles();
+        }
+    }
+
+    // 4. Restore ECS entities & subsystem states keyed by persistent EntityId.
+    scene::SaveRestoreHooks hooks{};
+    hooks.on_entity_despawning = [this](ecs::Entity e) {
+        if (audio_) {
+            if (auto* au = world_.get<ecs::AudioSourceComponent>(e);
+                au && au->voice_handle != audio::kInvalidVoice) {
+                audio_->stop_voice(au->voice_handle);
+                au->voice_handle = audio::kInvalidVoice;
+                au->playing = false;
+            }
+        }
+        if (anim_) {
+            anim_->unbind_entity(e);
+        }
+        if (scripts_) {
+            scripts_->unbind_entity(world_, e);
+        }
+        if (auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+            rb && physics_.is_valid_body(rb->body_handle)) {
+            physics_.destroy_body(rb->body_handle);
+            rb->body_handle = physics::kInvalidBody;
+        }
+        if (streamer_ && streamer_->is_initialized()) {
+            streamer_->notify_entity_destroyed(e);
+        }
+    };
+
+    hooks.on_cleaning_stale_components = [this](ecs::Entity e, const scene::SaveEntitySnapshot& se) {
+        if (!se.rigid_body || !se.collider) {
+            if (auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+                rb && physics_.is_valid_body(rb->body_handle)) {
+                physics_.destroy_body(rb->body_handle);
+                rb->body_handle = physics::kInvalidBody;
+            }
+        }
+        if (!se.audio_source && audio_) {
+            if (auto* au = world_.get<ecs::AudioSourceComponent>(e);
+                au && au->voice_handle != audio::kInvalidVoice) {
+                audio_->stop_voice(au->voice_handle);
+                au->voice_handle = audio::kInvalidVoice;
+                au->playing = false;
+            }
+        }
+        if (!se.skinned_mesh && anim_) {
+            anim_->unbind_entity(e);
+        }
+        if (!se.script && scripts_) {
+            scripts_->unbind_entity(world_, e);
+        }
+    };
+
+    hooks.apply_physics_body = [this](ecs::Entity e,
+                                      const scene::SaveTransformState* tf_snap,
+                                      const scene::SaveRigidBodyState& rbs) {
+        auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+        if (!rb) return;
+        const Vec3 pos = tf_snap
+            ? Vec3(tf_snap->position)
+            : (world_.get<ecs::TransformComponent>(e)
+                   ? Vec3(world_.get<ecs::TransformComponent>(e)->position)
+                   : Vec3::zero());
+        const Quat rot = tf_snap
+            ? tf_snap->rotation.normalized()
+            : (world_.get<ecs::TransformComponent>(e)
+                   ? world_.get<ecs::TransformComponent>(e)->rotation.normalized()
+                   : Quat::identity());
+
+        if (!physics_.is_valid_body(rb->body_handle)) {
+            if (const auto* col = world_.get<ecs::ColliderDescComponent>(e)) {
+                physics::BodyDesc desc{};
+                desc.type = rb->type;
+                desc.collider = physics::ColliderShape::from_desc(*col);
+                desc.position = pos;
+                desc.rotation = rot;
+                desc.mass = rb->mass;
+                desc.restitution = rb->restitution;
+                desc.friction = rb->friction;
+                desc.linear_damping = rb->linear_damping;
+                desc.angular_damping = rb->angular_damping;
+                desc.linear_velocity = Vec3(rbs.linear_velocity);
+                desc.angular_velocity = Vec3(rbs.angular_velocity);
+                desc.collision_layer = col->collision_layer;
+                desc.collision_mask = col->collision_mask;
+                desc.is_trigger = col->is_trigger;
+                desc.enable_ccd = col->enable_ccd;
+                desc.entity = e;
+                rb->body_handle = physics_.create_body(desc);
+            }
+        }
+
+        if (physics_.is_valid_body(rb->body_handle)) {
+            physics_.restore_body_state(
+                rb->body_handle,
+                pos,
+                rot,
+                Vec3(rbs.linear_velocity),
+                Vec3(rbs.angular_velocity),
+                rbs.sleeping,
+                rbs.sleep_timer);
+            rb->linear_velocity = physics_.body_linear_velocity(rb->body_handle).to_float3();
+            rb->angular_velocity = physics_.body_angular_velocity(rb->body_handle).to_float3();
+            if (auto* tf = world_.get<ecs::TransformComponent>(e)) {
+                tf->position = physics_.body_position(rb->body_handle).to_float3();
+                tf->rotation = physics_.body_rotation(rb->body_handle);
+                tf->dirty = true;
+            }
+        }
+    };
+
+    hooks.restore_animation_state = [this](ecs::Entity e, const scene::SaveSkinnedState& sk) {
+        if (!anim_) return;
+        for (const scene::SaveAnimLayerState& ls : sk.layers) {
+            if (auto* lyr = anim_->get_layer(e, ls.layer_index)) {
+                lyr->clip_index = ls.clip_index;
+                lyr->time_sec = ls.time_sec;
+                lyr->speed = ls.speed;
+                lyr->weight = ls.weight;
+                lyr->playing = ls.playing;
+                lyr->looping = ls.looping;
+                lyr->param_1d = ls.param_1d;
+                lyr->param_2d = ls.param_2d;
+                if (lyr->source == animation::AnimLayerSource::BlendSpace1D) {
+                    lyr->blend_space_1d.set_normalized_phase(ls.blend_phase);
+                } else if (lyr->source == animation::AnimLayerSource::BlendSpace2D) {
+                    lyr->blend_space_2d.set_normalized_phase(ls.blend_phase);
+                }
+            }
+        }
+        anim_->reset_pending_root_motion(e);
+    };
+
+    hooks.restore_audio_state = [this](ecs::Entity e, const scene::SaveAudioState&) {
+        if (!audio_) return;
+        if (auto* au = world_.get<ecs::AudioSourceComponent>(e)) {
+            if (au->voice_handle != audio::kInvalidVoice) {
+                audio_->stop_voice(au->voice_handle);
+                au->voice_handle = audio::kInvalidVoice;
+            }
+        }
+    };
+
+    hooks.restore_script_state = [this](ecs::Entity e, const scene::SaveScriptState& sc) -> Status {
+        if (!scripts_) {
+            ecs::ScriptComponent comp{};
+            comp.script_id = sc.script_id;
+            comp.instance_handle = UINT32_MAX;
+            comp.enabled = sc.enabled;
+            world_.add_component(e, comp);
+            return {};
+        }
+        scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+        snap.script_id = sc.script_id;
+        snap.script_uri = sc.script_uri;
+        snap.is_native_module = sc.is_native_module;
+        snap.enabled = sc.enabled;
+        snap.vm_initialized = sc.vm_initialized;
+        snap.vm_vars.reserve(sc.vm_vars.size());
+        for (const auto& sv : sc.vm_vars) {
+            snap.vm_vars.push_back(scripting::ScriptSystem::VmVarSnapshot{
+                sv.name_hash, sv.reg_idx, sv.value
+            });
+        }
+        snap.vm_registers = sc.vm_registers;
+        snap.native_state = sc.native_state;
+        return scripts_->restore_entity_script_state(world_, e, snap);
+    };
+
+    hooks.restore_physics_manifolds = [this](std::span<const scene::SavePhysicsManifold> manifolds) {
+        if (manifolds.empty()) {
+            return;
+        }
+        auto resolve_body_handle = [this](scene::EntityId eid) -> physics::BodyHandle {
+            auto it = entity_map_.by_id.find(eid);
+            if (it == entity_map_.by_id.end() || !world_.is_alive(it->second)) {
+                return physics::kInvalidBody;
+            }
+            if (const auto* rb = world_.get<ecs::RigidBodyDescComponent>(it->second);
+                rb && physics_.is_valid_body(rb->body_handle)) {
+                return rb->body_handle;
+            }
+            if (const auto* tc = world_.get<ecs::TerrainComponent>(it->second);
+                tc && physics_.is_valid_body(tc->physics_body_handle)) {
+                return tc->physics_body_handle;
+            }
+            return physics::kInvalidBody;
+        };
+
+        std::vector<physics::PhysicsWorld::WarmStartManifoldSnapshot> raw;
+        raw.reserve(manifolds.size());
+        for (const scene::SavePhysicsManifold& sm : manifolds) {
+            const physics::BodyHandle ha = resolve_body_handle(sm.entity_a);
+            const physics::BodyHandle hb = resolve_body_handle(sm.entity_b);
+            if (ha == physics::kInvalidBody || hb == physics::kInvalidBody) {
+                continue;
+            }
+            physics::PhysicsWorld::WarmStartManifoldSnapshot rm{};
+            rm.body_a = ha;
+            rm.body_b = hb;
+            rm.normal = Vec3(sm.normal);
+            rm.t1 = Vec3(sm.t1);
+            rm.t2 = Vec3(sm.t2);
+            rm.point_count = std::min<uint32_t>(sm.point_count, 4u);
+            for (uint32_t pi = 0; pi < rm.point_count; ++pi) {
+                rm.points[pi].position = Vec3(sm.points[pi].position);
+                rm.points[pi].feature_id = sm.points[pi].feature_id;
+                rm.points[pi].normal_impulse = sm.points[pi].normal_impulse;
+                rm.points[pi].tangent_impulse[0] = sm.points[pi].tangent_impulse_0;
+                rm.points[pi].tangent_impulse[1] = sm.points[pi].tangent_impulse_1;
+            }
+            raw.push_back(rm);
+        }
+        physics_.import_warm_start_cache(raw);
+    };
+
+    auto restore_res = scene::restore_save_state(save, world_, &entity_map_, hooks);
+    if (!restore_res) {
+        return std::unexpected(restore_res.error());
+    }
+
+    if (streamer_ && streamer_->is_initialized()) {
+        streamer_->prune_dead_entities();
+    }
+    if (config_.enable_particles) {
+        particles_.sync_from_ecs(world_);
+    }
+    if (anim_) {
+        anim_->refresh_ik_and_skin_matrices(world_);
+    }
+
+    clock_.restore_state(
+        save.meta.sim_time,
+        save.meta.fixed_tick,
+        save.meta.fixed_dt,
+        save.meta.time_scale,
+        save.meta.render_frame,
+        save.meta.clock_accumulator,
+        save.meta.paused);
+    rng_seed_ = save.meta.rng_seed;
+
+    if (out_custom_bag) {
+        *out_custom_bag = save.custom_bag;
+    }
+    return restore_res;
+}
+
+Result<scene::SaveRestoreResult> EngineRuntime::load_from_slot(
+    const std::filesystem::path& path,
+    scene::SaveCustomBag* out_custom_bag,
+    const scene::SaveMigrationRegistry* migrators,
+    std::optional<scene::SaveFormat> format_hint) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    auto loaded = scene::load_save_file(path, migrators, format_hint);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return apply_save_data(*loaded, out_custom_bag);
+}
+
+Result<scene::SaveFallbackLoadResult> EngineRuntime::load_from_slot_with_fallback(
+    const std::filesystem::path& path,
+    scene::SaveCustomBag* out_custom_bag,
+    const scene::SaveMigrationRegistry* migrators,
+    std::optional<scene::SaveFormat> format_hint) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    auto loaded = scene::load_save_file_with_fallback(path, migrators, format_hint);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    auto applied = apply_save_data(loaded->data, out_custom_bag);
+    if (!applied) {
+        return std::unexpected(applied.error());
+    }
+    return loaded;
+}
+
 Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& doc,
                                                    const std::filesystem::path& base_dir,
                                                    const std::filesystem::path& source_path,
@@ -1213,6 +1829,13 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             scene_path_ = source_path;
         }
         scene_base_dir_ = base_dir;
+        base_scene_entity_ids_.clear();
+        base_scene_entity_ids_.reserve(staged_scene_res->expanded_document().entities.size());
+        for (const scene::SceneEntity& se : staged_scene_res->expanded_document().entities) {
+            if (se.id.is_valid()) {
+                base_scene_entity_ids_.push_back(se.id);
+            }
+        }
         has_scene_ = true;
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReconcileInPlace); !st) {
@@ -1234,6 +1857,13 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         scene_doc_ = staged_scene_res->document();
         scene_path_ = source_path;
         scene_base_dir_ = base_dir;
+        base_scene_entity_ids_.clear();
+        base_scene_entity_ids_.reserve(staged_scene_res->expanded_document().entities.size());
+        for (const scene::SceneEntity& se : staged_scene_res->expanded_document().entities) {
+            if (se.id.is_valid()) {
+                base_scene_entity_ids_.push_back(se.id);
+            }
+        }
         has_scene_ = true;
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReplaceWorld); !st) {

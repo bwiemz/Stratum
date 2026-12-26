@@ -2,6 +2,7 @@ add_library(stratum_scene STATIC
     gltf_import.cpp
     json.cpp
     prefab.cpp
+    save_game.cpp
     scene.cpp
     scene_builder.cpp
     scene_migration.cpp

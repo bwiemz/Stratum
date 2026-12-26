@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -122,6 +123,10 @@ public:
     void update_instance(uint32_t handle, float dt);
     void update_all(float dt);
     [[nodiscard]] bool is_valid_instance(uint32_t handle) const noexcept;
+
+    // Rank 19 Save-Game state serialization / deserialization for native script instances.
+    [[nodiscard]] Result<std::vector<uint8_t>> serialize_instance_state(uint32_t handle) const;
+    [[nodiscard]] Status deserialize_instance_state(uint32_t handle, std::span<const uint8_t> bytes);
 
     [[nodiscard]] bool is_loaded() const noexcept { return desc_ != nullptr; }
     [[nodiscard]] bool is_dynamic() const noexcept { return dl_handle_ != nullptr; }

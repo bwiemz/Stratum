@@ -153,10 +153,19 @@ public:
     [[nodiscard]] CellStreamState cell_state(scene::GridCoord coord) const noexcept;
     [[nodiscard]] ecs::Entity cell_hlod_entity(scene::GridCoord coord) const noexcept;
     [[nodiscard]] std::vector<ecs::Entity> cell_entities(scene::GridCoord coord) const;
+    [[nodiscard]] std::vector<scene::GridCoord> loaded_cell_coords() const;
     [[nodiscard]] bool entity_owning_cell(ecs::Entity entity, scene::GridCoord& out_coord) const noexcept;
     [[nodiscard]] uint32_t pending_job_count() const noexcept;
     [[nodiscard]] WorldStreamerStats stats() const noexcept;
     [[nodiscard]] std::string last_error() const { return last_error_; }
+
+    // Rank 19 Save-Game restoration: deterministically restores primary source and exact loaded/HLOD cell states,
+    // replenishing any missing streamed entities and keeping ownership tables pruned after despawns.
+    [[nodiscard]] Status restore_cell_states(Vec3 primary_source,
+                                             std::span<const scene::GridCoord> loaded_cells,
+                                             std::span<const scene::EntityId> missing_saved_ids = {});
+    void notify_entity_destroyed(ecs::Entity entity) noexcept;
+    void prune_dead_entities() noexcept;
 
 private:
     struct AsyncCellPayload;
@@ -179,7 +188,9 @@ private:
     [[nodiscard]] float compute_cell_effective_distance(scene::GridCoord coord) const noexcept;
     void dispatch_cell_load(CellRuntime& cell);
     void cancel_cell_job(CellRuntime& cell) noexcept;
-    [[nodiscard]] Status commit_cell_payload(CellRuntime& cell, AsyncCellPayload& payload);
+    [[nodiscard]] Status commit_cell_payload(CellRuntime& cell,
+                                             AsyncCellPayload& payload,
+                                             bool replenish_only = false);
     void unload_cell_entities(CellRuntime& cell) noexcept;
     void ensure_hlod_proxy(CellRuntime& cell);
     void destroy_hlod_proxy(CellRuntime& cell) noexcept;

@@ -16,6 +16,7 @@
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/world_streamer.hpp"
+#include "stratum/scene/save_game.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scene/world_partition.hpp"
@@ -145,6 +146,28 @@ public:
     [[nodiscard]] WorldStreamer* world_streamer() noexcept { return streamer_.get(); }
     [[nodiscard]] const WorldStreamer* world_streamer() const noexcept { return streamer_.get(); }
 
+    // Rank 19 Save-Game Serialization (.stsave / .stsave.json).
+    void set_rng_seed(uint64_t seed) noexcept { rng_seed_ = seed; }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
+
+    [[nodiscard]] Result<scene::SaveWriteResult> save_to_slot(
+        const std::filesystem::path& path,
+        const scene::SaveCustomBag& custom_bag = {},
+        scene::SaveFormat format = scene::SaveFormat::Binary,
+        bool rotate_backup = true) const;
+
+    [[nodiscard]] Result<scene::SaveRestoreResult> load_from_slot(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_custom_bag = nullptr,
+        const scene::SaveMigrationRegistry* migrators = nullptr,
+        std::optional<scene::SaveFormat> format_hint = std::nullopt);
+
+    [[nodiscard]] Result<scene::SaveFallbackLoadResult> load_from_slot_with_fallback(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_custom_bag = nullptr,
+        const scene::SaveMigrationRegistry* migrators = nullptr,
+        std::optional<scene::SaveFormat> format_hint = std::nullopt);
+
     // Schedules a deferred transactional scene transition committed cleanly at the start
     // of the next frame (never mid-substep).
     void request_scene_transition(std::filesystem::path next_scene_path,
@@ -243,6 +266,9 @@ private:
                                                       const std::filesystem::path& source_path,
                                                       SceneTransitionMode mode,
                                                       const scene::ReconcileOptions& reconcile_opts);
+    [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
+        const scene::SaveGameData& save,
+        scene::SaveCustomBag* out_custom_bag);
 
     RuntimeConfig config_{};
     RuntimeHooks hooks_{};
@@ -275,9 +301,11 @@ private:
 
     scene::SceneDocument scene_doc_{};
     scene::EntityMap entity_map_{};
+    std::vector<scene::EntityId> base_scene_entity_ids_;
     std::filesystem::path scene_path_;
     std::filesystem::path scene_base_dir_;
     PendingSceneTransition pending_transition_{};
+    uint64_t rng_seed_ = 0;
 
     render::FrameStats last_stats_{};
     bool has_scene_ = false;

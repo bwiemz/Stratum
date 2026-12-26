@@ -56,3 +56,14 @@ target_link_libraries(test_world_partition
 )
 
 add_test(NAME test_world_partition COMMAND test_world_partition)
+
+add_executable(test_save_game
+    test_save_game.cpp
+)
+
+target_link_libraries(test_save_game
+    PRIVATE
+        stratum_scene
+)
+
+add_test(NAME test_save_game COMMAND test_save_game)

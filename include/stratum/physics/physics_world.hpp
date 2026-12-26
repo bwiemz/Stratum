@@ -167,6 +167,37 @@ public:
     [[nodiscard]] Vec3 body_linear_velocity(BodyHandle handle) const noexcept;
     [[nodiscard]] Vec3 body_angular_velocity(BodyHandle handle) const noexcept;
     [[nodiscard]] bool is_sleeping(BodyHandle handle) const noexcept;
+    [[nodiscard]] float body_sleep_timer(BodyHandle handle) const noexcept;
+
+    // Exact snapshot/restore helpers for Rank 19 Save-Game deterministic state restoration.
+    struct WarmStartPointSnapshot {
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        uint32_t feature_id = 0;
+        float normal_impulse = 0.0f;
+        float tangent_impulse[2]{0.0f, 0.0f};
+    };
+
+    struct WarmStartManifoldSnapshot {
+        BodyHandle body_a = kInvalidBody;
+        BodyHandle body_b = kInvalidBody;
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 t1{1.0f, 0.0f, 0.0f};
+        Vec3 t2{0.0f, 0.0f, 1.0f};
+        uint32_t point_count = 0;
+        std::array<WarmStartPointSnapshot, kMaxManifoldPoints> points{};
+    };
+
+    void set_body_sleep_state(BodyHandle handle, bool sleeping, float sleep_timer = 0.0f) noexcept;
+    void restore_body_state(BodyHandle handle,
+                            Vec3 position,
+                            Quat rotation,
+                            Vec3 linear_velocity,
+                            Vec3 angular_velocity,
+                            bool sleeping,
+                            float sleep_timer) noexcept;
+    void export_warm_start_cache(std::vector<WarmStartManifoldSnapshot>& out) const;
+    void import_warm_start_cache(std::span<const WarmStartManifoldSnapshot> manifolds);
+    void clear_contact_cache() noexcept;
 
     // Spatial queries (raycast, filtered raycast, shape overlap, shape sweep)
     [[nodiscard]] RaycastHit raycast(Vec3 origin, Vec3 dir, float max_dist) const;

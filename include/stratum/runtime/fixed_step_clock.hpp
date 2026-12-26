@@ -26,6 +26,15 @@ public:
     void reset() noexcept;
     void reset_accumulator() noexcept { accumulator_ = 0.0; }
 
+    // Restores exact simulation clock state from a save-game snapshot.
+    void restore_state(double sim_time,
+                       uint64_t fixed_tick,
+                       double fixed_dt,
+                       float time_scale,
+                       uint64_t render_frame = 0,
+                       double accumulator = 0.0,
+                       bool paused = false) noexcept;
+
     // Advances the clock by `raw_dt` (seconds), returning the number of fixed
     // simulation substeps executed and updating `sim_time()` / `fixed_tick()`.
     uint32_t advance(float raw_dt) noexcept;
