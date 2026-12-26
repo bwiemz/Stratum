@@ -1,0 +1,109 @@
+#pragma once
+
+#include "stratum/core/error.hpp"
+
+#include <concepts>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <string_view>
+
+#if defined(_WIN32)
+    #define STRATUM_EXPORT __declspec(dllexport)
+#else
+    #define STRATUM_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace stratum::core {
+
+// Portable, compiler-agnostic overflow-checked unsigned arithmetic (GCC/Clang/MSVC).
+template <std::unsigned_integral T>
+[[nodiscard]] constexpr bool checked_add(T a, T b, T& out) noexcept {
+    if (b > std::numeric_limits<T>::max() - a) {
+        return false;
+    }
+    out = static_cast<T>(a + b);
+    return true;
+}
+
+template <std::unsigned_integral T>
+[[nodiscard]] constexpr bool checked_mul(T a, T b, T& out) noexcept {
+    if (a != 0 && b > std::numeric_limits<T>::max() / a) {
+        return false;
+    }
+    out = static_cast<T>(a * b);
+    return true;
+}
+
+[[nodiscard]] constexpr std::string_view os_platform_name() noexcept {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+[[nodiscard]] constexpr std::string_view os_shared_library_extension() noexcept {
+#if defined(_WIN32)
+    return ".dll";
+#elif defined(__APPLE__)
+    return ".dylib";
+#else
+    return ".so";
+#endif
+}
+
+[[nodiscard]] constexpr bool os_is_shared_library_extension(std::string_view ext) noexcept {
+    auto eq_icase = [](std::string_view a, std::string_view b) constexpr noexcept {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return eq_icase(ext, ".so") || eq_icase(ext, ".dll") || eq_icase(ext, ".dylib");
+}
+
+[[nodiscard]] constexpr std::string_view os_executable_extension() noexcept {
+#if defined(_WIN32)
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+// Dynamic shared library loading (dlopen/dlsym/dlclose on POSIX, LoadLibraryW/GetProcAddress/FreeLibrary on Win32).
+[[nodiscard]] Result<void*> os_load_library(const std::filesystem::path& path);
+[[nodiscard]] Result<void*> os_get_symbol(void* lib_handle, std::string_view symbol_name);
+void os_unload_library(void* lib_handle) noexcept;
+
+// Atomically replaces `dst_path` with `tmp_path` (POSIX rename vs Win32 MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)).
+[[nodiscard]] Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
+                                            const std::filesystem::path& dst_path);
+
+// Returns current process ID (getpid on POSIX, GetCurrentProcessId on Win32).
+[[nodiscard]] uint64_t os_pid() noexcept;
+
+// Returns absolute path to the currently running executable (read_symlink("/proc/self/exe") vs GetModuleFileNameW).
+[[nodiscard]] std::filesystem::path os_executable_path();
+
+// Returns a writable temporary directory.
+[[nodiscard]] std::filesystem::path os_temp_dir();
+
+// Switches stdin and stdout to binary mode on Windows so Content-Length framing is never corrupted by CRLF translation.
+void os_set_stdio_binary() noexcept;
+
+// Marks a script file executable on POSIX (no-op on Windows).
+[[nodiscard]] Status os_set_executable_permission(const std::filesystem::path& path);
+
+} // namespace stratum::core

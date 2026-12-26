@@ -12,6 +12,18 @@
 #define STRATUM_HAS_X86_SIMD 0
 #endif
 
+#if defined(__AVX2__)
+#define STRATUM_HAS_AVX2 1
+#else
+#define STRATUM_HAS_AVX2 0
+#endif
+
+#if defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
+#define STRATUM_HAS_FMA 1
+#else
+#define STRATUM_HAS_FMA 0
+#endif
+
 namespace stratum {
 
 inline constexpr float kPi = 3.14159265358979323846f;
@@ -332,7 +344,7 @@ static_assert(alignof(Vec3) == 16);
     if consteval {
         return Vec3(a.x * b.x + c.x, a.y * b.y + c.y, a.z * b.z + c.z);
     } else {
-#if defined(__FMA__)
+#if STRATUM_HAS_FMA
         Vec3 out;
         _mm_store_ps(&out.x, _mm_fmadd_ps(_mm_load_ps(&a.x), _mm_load_ps(&b.x), _mm_load_ps(&c.x)));
         out._w = 0.0f;
@@ -504,7 +516,7 @@ static_assert(alignof(Vec4) == 16);
     if consteval {
         return Vec4(a.x * b.x + c.x, a.y * b.y + c.y, a.z * b.z + c.z, a.w * b.w + c.w);
     } else {
-#if defined(__FMA__)
+#if STRATUM_HAS_FMA
         Vec4 out;
         _mm_store_ps(&out.x, _mm_fmadd_ps(_mm_load_ps(&a.x), _mm_load_ps(&b.x), _mm_load_ps(&c.x)));
         return out;
@@ -681,7 +693,7 @@ struct alignas(16) Mat4 {
                 const __m128 by = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(1, 1, 1, 1));
                 const __m128 bz = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(2, 2, 2, 2));
                 const __m128 bw = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(3, 3, 3, 3));
-#if defined(__FMA__)
+#if STRATUM_HAS_FMA
                 __m128 res = _mm_mul_ps(a0, bx);
                 res = _mm_fmadd_ps(a1, by, res);
                 res = _mm_fmadd_ps(a2, bz, res);
@@ -720,7 +732,7 @@ struct alignas(16) Mat4 {
             const __m128 vy = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(1, 1, 1, 1));
             const __m128 vz = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(2, 2, 2, 2));
             const __m128 vw = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(3, 3, 3, 3));
-#if defined(__FMA__)
+#if STRATUM_HAS_FMA
             __m128 res = _mm_mul_ps(_mm_load_ps(&cols[0].x), vx);
             res = _mm_fmadd_ps(_mm_load_ps(&cols[1].x), vy, res);
             res = _mm_fmadd_ps(_mm_load_ps(&cols[2].x), vz, res);

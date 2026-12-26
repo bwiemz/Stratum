@@ -2,6 +2,7 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/platform/stats.hpp"
@@ -117,9 +118,9 @@ std::filesystem::path resolve_scene_path(const std::filesystem::path& explicit_p
 
     std::vector<std::filesystem::path> candidates;
 
-    // 1. Executable directory via /proc/self/exe
-    const std::filesystem::path self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && self_exe.has_parent_path()) {
+    // 1. Executable directory via portable core::os_executable_path()
+    const std::filesystem::path self_exe = core::os_executable_path();
+    if (!self_exe.empty() && self_exe.has_parent_path()) {
         candidates.push_back(self_exe.parent_path() / "scenes" / "foundry.stscene");
     }
 

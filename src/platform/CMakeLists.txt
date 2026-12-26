@@ -21,6 +21,10 @@ target_link_libraries(stratum_platform
         stratum_core
 )
 
+if(WIN32)
+    target_link_libraries(stratum_platform PRIVATE psapi)
+endif()
+
 if(STRATUM_NO_SDL3)
     target_compile_definitions(stratum_platform PRIVATE STRATUM_NO_SDL3=1)
 else()

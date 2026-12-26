@@ -1,4 +1,5 @@
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/scene/json.hpp"
@@ -14,7 +15,6 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
-#include <unistd.h>
 #include <vector>
 
 using namespace stratum;
@@ -31,7 +31,7 @@ struct TempDir {
         static uint64_t counter = 0;
         path = fs::temp_directory_path() /
                (std::string("stratum_") + prefix + "_" +
-                std::to_string(static_cast<long long>(::getpid())) + "_" +
+                std::to_string(stratum::core::os_pid()) + "_" +
                 std::to_string(++counter));
         std::error_code ec;
         fs::remove_all(path, ec);

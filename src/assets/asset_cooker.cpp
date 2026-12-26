@@ -4,6 +4,7 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/math.hpp"
+#include "stratum/core/os.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,6 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
-#include <unistd.h>
 #include <unordered_set>
 
 namespace stratum::assets {
@@ -441,7 +441,7 @@ Status AssetCooker::save_cook_index(const std::filesystem::path& index_path,
 
     static std::atomic<uint64_t> s_seq{0};
     std::filesystem::path tmp = index_path;
-    tmp += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), s_seq.fetch_add(1, std::memory_order_relaxed));
+    tmp += std::format(".{}.{}.tmp", core::os_pid(), s_seq.fetch_add(1, std::memory_order_relaxed));
 
     const std::string text = oss.str();
     {
@@ -460,13 +460,11 @@ Status AssetCooker::save_cook_index(const std::filesystem::path& index_path,
         }
     }
 
-    std::error_code ren_ec;
-    std::filesystem::rename(tmp, index_path, ren_ec);
-    if (ren_ec) {
+    if (auto st = core::os_atomic_replace_file(tmp, index_path); !st) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp, rm_ec);
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic rename failed for cook_index.json: " + ren_ec.message()));
+                                          "Atomic rename failed for cook_index.json: " + st.error().message));
     }
     return {};
 }

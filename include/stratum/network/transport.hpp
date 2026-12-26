@@ -71,12 +71,13 @@ public:
     [[nodiscard]] uint16_t local_port() const noexcept override { return local_addr_.port; }
     [[nodiscard]] NetAddress local_address() const noexcept override { return local_addr_; }
     void close() noexcept override;
-    [[nodiscard]] bool is_open() const noexcept override { return fd_ >= 0; }
+    [[nodiscard]] bool is_open() const noexcept override { return socket_fd_ != -1; }
 
 private:
     [[nodiscard]] Status refresh_local_address() noexcept;
 
-    int fd_ = -1;
+    intptr_t socket_fd_ = -1;
+    bool platform_init_held_ = false;
     NetAddress local_addr_{};
 };
 

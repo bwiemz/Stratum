@@ -35,6 +35,8 @@ struct BuildOptions {
     std::filesystem::path cache_dir;
     std::optional<assets::TextureCompression> compression_override;
     bool force_recook = false;
+    bool deploy = false;
+    std::string target_platform = "auto"; // "auto" | "linux" | "windows" | "all"
 };
 
 [[nodiscard]] Status cmd_init(const std::filesystem::path& dir,

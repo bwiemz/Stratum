@@ -1,4 +1,5 @@
 #include "stratum/assets/mesh.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/assets/gltf_scene.hpp"
 
 #include <algorithm>
@@ -1385,7 +1386,7 @@ Result<MeshData> load_gltf(const std::filesystem::path& path) {
         const size_t stride = std::max(bv_stride, elem_size);
 
         size_t start = 0;
-        if (__builtin_add_overflow(bv_offset, acc_offset, &start)) {
+        if (!core::checked_add(bv_offset, acc_offset, start)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor offset overflow"));
         }
         if (start > buf.size()) {
@@ -1394,15 +1395,15 @@ Result<MeshData> load_gltf(const std::filesystem::path& path) {
 
         if (count > 0) {
             size_t span = 0;
-            if (__builtin_mul_overflow(count - 1, stride, &span)) {
+            if (!core::checked_mul(count - 1, stride, span)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor stride overflow"));
             }
             size_t tail = 0;
-            if (__builtin_add_overflow(span, elem_size, &tail)) {
+            if (!core::checked_add(span, elem_size, tail)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor tail overflow"));
             }
             size_t last_end = 0;
-            if (__builtin_add_overflow(start, tail, &last_end)) {
+            if (!core::checked_add(start, tail, last_end)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor end overflow"));
             }
             if (last_end > buf.size()) {

@@ -4,6 +4,7 @@
 #include "stratum/assets/gltf_scene.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/mcp/authoring_api.hpp"
@@ -31,15 +32,29 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cstdlib>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <unordered_set>
-#include <vector>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -51,7 +66,7 @@ struct TempDir {
     explicit TempDir(std::string_view prefix) {
         static uint64_t seq = 0;
         const std::string name = std::string(prefix) + "_" +
-                                 std::to_string(static_cast<long>(::getpid())) + "_" +
+                                 std::to_string(stratum::core::os_pid()) + "_" +
                                  std::to_string(++seq);
         path = fs::temp_directory_path() / name;
         std::error_code ec;
@@ -70,11 +85,120 @@ struct TempDir {
 
 int run_process(const std::vector<std::string>& args,
                 const fs::path& cwd = {},
-                std::string* captured_stdout = nullptr) {
+                std::string* captured_stdout = nullptr,
+                const std::vector<std::pair<std::string, std::string>>& extra_env = {}) {
     if (args.empty()) {
         return -1;
     }
 
+#ifdef _WIN32
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        const std::string& a = args[i];
+        if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos) {
+            cmdline += a;
+        } else {
+            cmdline.push_back('"');
+            size_t bs = 0;
+            for (char c : a) {
+                if (c == '\\') {
+                    ++bs;
+                } else if (c == '"') {
+                    cmdline.append(bs * 2 + 1, '\\');
+                    cmdline.push_back('"');
+                    bs = 0;
+                } else {
+                    cmdline.append(bs, '\\');
+                    bs = 0;
+                    cmdline.push_back(c);
+                }
+            }
+            cmdline.append(bs * 2, '\\');
+            cmdline.push_back('"');
+        }
+    }
+
+    HANDLE out_read = nullptr;
+    HANDLE out_write = nullptr;
+    if (captured_stdout != nullptr) {
+        captured_stdout->clear();
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        if (!::CreatePipe(&out_read, &out_write, &sa, 0)) {
+            return -1;
+        }
+        ::SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    std::vector<std::pair<std::string, std::optional<std::string>>> prev_env;
+    prev_env.reserve(extra_env.size());
+    for (const auto& [k, v] : extra_env) {
+        DWORD needed = ::GetEnvironmentVariableA(k.c_str(), nullptr, 0);
+        if (needed > 0) {
+            std::string old_val(needed, '\0');
+            DWORD written = ::GetEnvironmentVariableA(k.c_str(), old_val.data(), needed);
+            old_val.resize(written);
+            prev_env.emplace_back(k, std::move(old_val));
+        } else {
+            prev_env.emplace_back(k, std::nullopt);
+        }
+        ::SetEnvironmentVariableA(k.c_str(), v.c_str());
+    }
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    if (captured_stdout != nullptr) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = out_write;
+        si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+    }
+
+    PROCESS_INFORMATION pi{};
+    const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
+    const BOOL ok = ::CreateProcessA(
+        nullptr,
+        cmdline.data(),
+        nullptr,
+        nullptr,
+        captured_stdout != nullptr ? TRUE : FALSE,
+        0,
+        nullptr,
+        cwd.empty() ? nullptr : cwd_str.c_str(),
+        &si,
+        &pi);
+
+    for (const auto& [k, old_v] : prev_env) {
+        ::SetEnvironmentVariableA(k.c_str(), old_v ? old_v->c_str() : nullptr);
+    }
+    if (out_write != nullptr) {
+        ::CloseHandle(out_write);
+    }
+    if (!ok) {
+        if (out_read != nullptr) {
+            ::CloseHandle(out_read);
+        }
+        return -1;
+    }
+
+    if (captured_stdout != nullptr && out_read != nullptr) {
+        char buf[1024];
+        DWORD n = 0;
+        while (::ReadFile(out_read, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            captured_stdout->append(buf, static_cast<size_t>(n));
+        }
+        ::CloseHandle(out_read);
+    }
+
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
     int out_pipe[2]{-1, -1};
     if (captured_stdout != nullptr) {
         captured_stdout->clear();
@@ -98,6 +222,9 @@ int run_process(const std::vector<std::string>& args,
             ::close(out_pipe[0]);
             ::dup2(out_pipe[1], STDOUT_FILENO);
             ::close(out_pipe[1]);
+        }
+        for (const auto& [k, v] : extra_env) {
+            ::setenv(k.c_str(), v.c_str(), 1);
         }
         if (!cwd.empty()) {
             std::error_code ec;
@@ -151,6 +278,7 @@ int run_process(const std::vector<std::string>& args,
         return 128 + WTERMSIG(status);
     }
     return -1;
+#endif
 }
 
 void write_file_text(const fs::path& p, std::string_view text) {
@@ -397,7 +525,8 @@ STRATUM_TEST(stratum_cli_init_author_build_and_run_judge_demo) {
         "-j"
     }), 0);
 
-    const fs::path demo_exe = proj_build / "JudgeDemo";
+    const fs::path demo_exe = proj_build /
+        (std::string("JudgeDemo") + std::string(stratum::core::os_executable_extension()));
     STRATUM_EXPECT_TRUE(fs::exists(demo_exe));
 
     // 7. Execute compiled JudgeDemo headless from proj_dir and verify rendered PPM
@@ -3724,10 +3853,15 @@ STRATUM_TEST(chained_rank8_blender_gltf_prefab_build_render_and_live_reload) {
     const fs::path blender_addon = fs::path(STRATUM_SOURCE_DIR) / "tools" / "blender" / "stratum_bridge.py";
     STRATUM_EXPECT_TRUE(fs::exists(blender_addon));
     const fs::path tmp_pyc = tmp.path / "stratum_bridge.pyc";
-    STRATUM_EXPECT_EQ(run_process({"python3", "-B", "-c",
+#ifdef _WIN32
+    constexpr const char* kPyExe = "python";
+#else
+    constexpr const char* kPyExe = "python3";
+#endif
+    STRATUM_EXPECT_EQ(run_process({kPyExe, "-B", "-c",
                                    "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
                                    blender_addon.string(), tmp_pyc.string()}), 0);
-    STRATUM_EXPECT_EQ(run_process({"python3", "-B", blender_addon.string(), "--self-test"}), 0);
+    STRATUM_EXPECT_EQ(run_process({kPyExe, "-B", blender_addon.string(), "--self-test"}), 0);
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
@@ -4750,6 +4884,174 @@ STRATUM_TEST(chained_rank12_stratum_demo_blendspace_ik_root_motion_events_audio_
         STRATUM_EXPECT_NEAR(t60, 1.0f, 1e-3f);
         STRATUM_EXPECT_NEAR(t120, t60, 1e-4f);
         STRATUM_EXPECT_NEAR(t30, t60, 1e-4f);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank13_windows_portability_cwd_deploy_and_init_e2e) {
+    TempDir tmp("rank13_e2e");
+    const fs::path unrelated_cwd = stratum::core::os_temp_dir();
+
+    // 1. Launch real playable `stratum_demo` from an unrelated CWD (/tmp) -> finds citadel.stscene + assets via os_executable_path()
+    {
+        const fs::path ppm_demo = tmp.path / "demo_from_tmp.ppm";
+        std::string out_demo;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_demo.string()
+        }, unrelated_cwd, &out_demo), 0);
+
+        STRATUM_EXPECT_TRUE(out_demo.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_demo.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_demo.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(ppm_demo, 480, 270);
+    }
+
+    // 2. Deploy `citadel.stscene` with `stratum build --deploy --target all`, relocate bundle, and launch via run.sh / run.bat from unrelated CWD
+    {
+        const fs::path citadel_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                       "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        const fs::path dist_orig = tmp.path / "citadel_dist";
+        const fs::path dist_moved = tmp.path / "relocated" / "citadel_ship";
+        const fs::path ppm_reloc = tmp.path / "citadel_relocated.ppm";
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "build", citadel_scene.string(),
+            "--out", dist_orig.string(),
+            "--deploy", "--target", "all"
+        }), 0);
+
+        STRATUM_EXPECT_TRUE(fs::exists(dist_orig / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_orig / "manifest.json"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_orig / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_orig / "run.bat"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_orig / "assets"));
+
+        auto mf = stratum::scene::parse_json(read_file_text(dist_orig / "manifest.json"));
+        STRATUM_EXPECT_TRUE(mf.has_value());
+        if (mf) {
+            const auto* dep = mf->find("deployment");
+            STRATUM_EXPECT_TRUE(dep && dep->is_object());
+            if (dep) {
+                STRATUM_EXPECT_TRUE(dep->find("enabled") && dep->find("enabled")->bool_val);
+                STRATUM_EXPECT_TRUE(dep->find("relocatable") && dep->find("relocatable")->bool_val);
+                STRATUM_EXPECT_TRUE(dep->find("target") && dep->find("target")->string_val == "all");
+            }
+        }
+
+        // Move the entire deployed bundle to a completely new directory
+        std::error_code ec;
+        fs::create_directories(dist_moved.parent_path(), ec);
+        fs::rename(dist_orig, dist_moved, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        STRATUM_EXPECT_FALSE(fs::exists(dist_orig));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_moved / "main.stscene"));
+
+        // Execute relocated launcher from unrelated CWD with STRATUM_BIN pointing at the built CLI
+        const std::vector<std::pair<std::string, std::string>> env = {
+            {"STRATUM_BIN", STRATUM_CLI_BIN}
+        };
+#ifdef _WIN32
+        const std::vector<std::string> launch_cmd = {
+            "cmd.exe", "/c", (dist_moved / "run.bat").string(),
+            "--headless", "--frames", "6", "--width", "320", "--height", "180",
+            "--dump-ppm", ppm_reloc.string()
+        };
+#else
+        const std::vector<std::string> launch_cmd = {
+            (dist_moved / "run.sh").string(),
+            "--headless", "--frames", "6", "--width", "320", "--height", "180",
+            "--dump-ppm", ppm_reloc.string()
+        };
+#endif
+        STRATUM_EXPECT_EQ(run_process(launch_cmd, unrelated_cwd, nullptr, env), 0);
+        expect_valid_nonuniform_ppm(ppm_reloc, 320, 180);
+    }
+
+    // 3. Portable `stratum init`: scaffold, build with CMake, and launch from unrelated CWD (POST_BUILD scene copy + os_executable_path())
+    {
+        const fs::path proj_dir = tmp.path / "portable_init_demo";
+        const fs::path proj_build = tmp.path / "portable_init_build";
+        const fs::path ppm_init = tmp.path / "portable_init.ppm";
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "init", proj_dir.string(), "--name", "PortableInitDemo"
+        }), 0);
+
+        const std::string main_src = read_file_text(proj_dir / "src" / "main.cpp");
+        STRATUM_EXPECT_TRUE(main_src.find("os_executable_path") != std::string::npos);
+        STRATUM_EXPECT_TRUE(main_src.find("/proc/self/exe") == std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            "cmake",
+            "-S", proj_dir.string(),
+            "-B", proj_build.string(),
+            "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            std::string("-DCMAKE_PREFIX_PATH=") + STRATUM_BINARY_DIR
+        }), 0);
+
+        STRATUM_EXPECT_EQ(run_process({
+            "cmake", "--build", proj_build.string(), "-j"
+        }), 0);
+
+        const fs::path init_exe = proj_build /
+            (std::string("PortableInitDemo") + std::string(stratum::core::os_executable_extension()));
+        STRATUM_EXPECT_TRUE(fs::exists(init_exe));
+        STRATUM_EXPECT_TRUE(fs::exists(proj_build / "scenes" / "main.stscene"));
+
+        // Run from unrelated CWD (/tmp) — must resolve scenes/main.stscene next to executable!
+        STRATUM_EXPECT_EQ(run_process({
+            init_exe.string(),
+            "--headless", "--frames", "12",
+            "--dump-ppm", ppm_init.string()
+        }, unrelated_cwd), 0);
+        expect_valid_nonuniform_ppm(ppm_init, 1280, 720);
+    }
+
+    // 4. Regression (#129.2): Editor LiveSceneSync routes .dll/.DLL/.dylib native modules to dynamic loader (not .stscript VM)
+    {
+        const fs::path sync_dir = tmp.path / "dll_sync_check";
+        std::error_code ec;
+        fs::create_directories(sync_dir, ec);
+        // Deliberately write valid .stscript source inside a .DLL file: if LiveSceneSync mistakenly routed
+        // .DLL to the VM compiler it would succeed; routing to ScriptModuleHost must fail with IoError (not ParseError)!
+        write_file_text(sync_dir / "NativePlugin.DLL", "on_update { }\n");
+        const fs::path sync_scene = sync_dir / "test.stscene";
+        write_file_text(sync_scene, R"stscene(
+scene "DllSyncTest" {
+  camera "MainCamera" { pos: [0, 2, 6], look_at: [0, 0, 0] }
+  entity "Agent" { mesh: "proc://cube" }
+}
+)stscene");
+        stratum::editor::LiveSceneSync sync;
+        stratum::scene::SceneDocument loaded_doc;
+        stratum::ecs::World w;
+        stratum::assets::AssetRegistry reg;
+        stratum::scene::EntityMap emap;
+        STRATUM_EXPECT_TRUE(sync.bind_file(sync_scene).has_value());
+
+        write_file_text(sync_scene, R"stscene(
+scene "DllSyncTest" {
+  camera "MainCamera" { pos: [0, 2, 6], look_at: [0, 0, 0] }
+  entity "Agent" {
+    mesh: "proc://cube"
+    script: { uri: "NativePlugin.DLL", enabled: true }
+  }
+}
+)stscene");
+        fs::last_write_time(sync_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+
+        auto res = sync.poll_disk_changes(loaded_doc, w, reg, emap, sync_dir);
+        STRATUM_EXPECT_FALSE(res.has_value());
+        if (!res) {
+            STRATUM_EXPECT_EQ(static_cast<uint32_t>(res.error().code),
+                              static_cast<uint32_t>(stratum::ErrorCode::ScriptError));
+            STRATUM_EXPECT_TRUE(res.error().message.find("Failed loading script module") != std::string::npos);
+        }
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

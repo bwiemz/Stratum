@@ -65,7 +65,7 @@ if(DEFINED STRATUM_EMBED_SPV_MODE)
 endif()
 
 set(_STRATUM_SHADERS_CMAKE_FILE "${CMAKE_CURRENT_LIST_FILE}" CACHE INTERNAL "Path to StratumShaders.cmake")
-find_program(STRATUM_GLSLC_EXECUTABLE NAMES glslc HINTS /usr/bin)
+find_program(STRATUM_GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" /usr/bin)
 
 function(stratum_compile_shaders)
     cmake_parse_arguments(ARG "" "TARGET;HEADER_OUT;NAMESPACE" "SHADERS" ${ARGN})

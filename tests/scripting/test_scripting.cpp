@@ -1,5 +1,6 @@
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/physics/physics_world.hpp"
@@ -16,7 +17,6 @@
 #include <fstream>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -30,7 +30,7 @@ struct TempDirGuard {
     explicit TempDirGuard(std::string_view prefix) {
         static uint64_t seq = 0;
         path = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) +
+               (std::string(prefix) + "_" + std::to_string(stratum::core::os_pid()) +
                 "_" + std::to_string(++seq));
         std::error_code ec;
         fs::remove_all(path, ec);
@@ -78,7 +78,8 @@ ecs::Entity create_physics_actor(ecs::World& world,
 
 STRATUM_TEST(native_so_hot_reload_and_host_bindings) {
     TempDirGuard tmp("scripting_so");
-    const fs::path live_so = tmp.path / "live_module.so";
+    const fs::path live_so = tmp.path /
+        (std::string("live_module") + std::string(core::os_shared_library_extension()));
     std::vector<fs::path> observed_temp_sos;
 
     {

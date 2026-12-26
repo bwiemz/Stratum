@@ -1,6 +1,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/mcp/authoring_api.hpp"
@@ -16,7 +17,6 @@
 #include <fstream>
 #include <limits>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 using namespace stratum;
@@ -29,7 +29,7 @@ struct TempDirGuard {
     explicit TempDirGuard(std::string_view prefix) {
         static uint64_t seq = 0;
         path = std::filesystem::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) +
+               (std::string(prefix) + "_" + std::to_string(stratum::core::os_pid()) +
                 "_" + std::to_string(++seq));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);

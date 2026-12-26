@@ -41,9 +41,10 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_assets
             stratum_platform
             stratum_lighting_core
-        PRIVATE
-            dl
     )
+    if(NOT WIN32)
+        target_link_libraries(stratum_render PRIVATE dl)
+    endif()
 
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 

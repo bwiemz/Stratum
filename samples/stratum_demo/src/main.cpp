@@ -9,6 +9,7 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
@@ -119,8 +120,8 @@ std::filesystem::path resolve_demo_scene(const std::filesystem::path& explicit_p
     if (!explicit_path.empty()) return explicit_path;
     std::error_code ec;
     std::vector<std::filesystem::path> candidates;
-    const auto self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && self_exe.has_parent_path()) {
+    const auto self_exe = core::os_executable_path();
+    if (!self_exe.empty() && self_exe.has_parent_path()) {
         candidates.push_back(self_exe.parent_path() / "scenes" / "citadel.stscene");
     }
     if (argv0 && argv0[0] != '\0') {

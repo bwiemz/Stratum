@@ -2,9 +2,7 @@
 
 #include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
-
-#include <dlfcn.h>
-#include <unistd.h>
+#include "stratum/core/os.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -23,13 +21,10 @@ constexpr size_t kMaxSerializedStateBytes = 16u * 1024u * 1024u;
 
 std::filesystem::path make_unique_temp_so_path() {
     const uint64_t seq = g_temp_so_seq.fetch_add(1, std::memory_order_relaxed);
-    const long pid = static_cast<long>(::getpid());
-    std::error_code ec;
-    std::filesystem::path dir("/tmp");
-    if (!std::filesystem::exists(dir, ec)) {
-        dir = std::filesystem::temp_directory_path(ec);
-    }
-    return dir / ("stratum_script_" + std::to_string(pid) + "_" + std::to_string(seq) + ".so");
+    const uint64_t pid = core::os_pid();
+    const std::filesystem::path dir = core::os_temp_dir();
+    return dir / ("stratum_script_" + std::to_string(pid) + "_" + std::to_string(seq) +
+                  std::string(core::os_shared_library_extension()));
 }
 
 Result<uint64_t> hash_file_fnv1a(const std::filesystem::path& path) {
@@ -90,30 +85,27 @@ struct OpenedLibrary {
 
 Result<OpenedLibrary> open_temp_library(const std::filesystem::path& temp_path,
                                         const std::filesystem::path& logical_path) {
-    ::dlerror();
-    void* handle = ::dlopen(temp_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        const char* err = ::dlerror();
+    auto handle_res = core::os_load_library(temp_path);
+    if (!handle_res) {
         return std::unexpected(make_error(ErrorCode::ScriptError,
-            "dlopen failed for " + logical_path.string() + ": " + (err ? err : "unknown error")));
+            "Failed loading script module " + logical_path.string() + ": " + handle_res.error().message));
+    }
+    void* handle = *handle_res;
+
+    auto sym_res = core::os_get_symbol(handle, "stratum_script_get_descriptor");
+    if (!sym_res) {
+        core::os_unload_library(handle);
+        return std::unexpected(make_error(ErrorCode::ScriptError,
+            "Missing stratum_script_get_descriptor in " + logical_path.string() + ": " + sym_res.error().message));
     }
 
-    ::dlerror();
-    void* sym = ::dlsym(handle, "stratum_script_get_descriptor");
-    const char* sym_err = ::dlerror();
-    if (!sym || sym_err != nullptr) {
-        ::dlclose(handle);
-        return std::unexpected(make_error(ErrorCode::ScriptError,
-            "Missing stratum_script_get_descriptor in " + logical_path.string() +
-            (sym_err ? std::string(": ") + sym_err : std::string{})));
-    }
-
+    void* sym = *sym_res;
     StratumScriptGetDescriptorFn get_desc = nullptr;
     std::memcpy(&get_desc, &sym, sizeof(get_desc));
     const StratumScriptModuleDesc* desc = get_desc ? get_desc() : nullptr;
 
     if (auto valid = validate_descriptor(desc, logical_path); !valid) {
-        ::dlclose(handle);
+        core::os_unload_library(handle);
         return std::unexpected(valid.error());
     }
 
@@ -254,7 +246,7 @@ void ScriptModuleHost::unload() noexcept {
 
     desc_ = nullptr;
     if (dl_handle_) {
-        ::dlclose(dl_handle_);
+        core::os_unload_library(dl_handle_);
         dl_handle_ = nullptr;
     }
     temp_so_.reset();
@@ -360,7 +352,7 @@ Status ScriptModuleHost::reload_internal(const std::filesystem::path& target_pat
     // 3. Unload old library and remove old temp .so.
     desc_ = nullptr;
     if (dl_handle_) {
-        ::dlclose(dl_handle_);
+        core::os_unload_library(dl_handle_);
         dl_handle_ = nullptr;
     }
     temp_so_.reset();

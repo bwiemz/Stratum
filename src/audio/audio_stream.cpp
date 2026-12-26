@@ -1,4 +1,5 @@
 #include "stratum/audio/audio_stream.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/core/rng.hpp"
 
 #include <algorithm>
@@ -26,11 +27,11 @@ inline constexpr uint64_t kMaxDecodedClipFrames = 48000ULL * 3600ULL; // 1 hour 
 }
 
 [[nodiscard]] bool checked_add(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    return !__builtin_add_overflow(a, b, &out);
+    return core::checked_add(a, b, out);
 }
 
 [[nodiscard]] bool checked_mul(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    return !__builtin_mul_overflow(a, b, &out);
+    return core::checked_mul(a, b, out);
 }
 
 struct WavFormatInfo {

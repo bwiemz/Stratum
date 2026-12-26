@@ -2,6 +2,7 @@
 
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/texture_compress.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
 
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <format>
 #include <fstream>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -49,7 +49,7 @@ Status atomic_write_text(const std::filesystem::path& path, std::string_view con
     static std::atomic<uint64_t> s_seq{0};
     const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
     std::filesystem::path tmp = path;
-    tmp += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), seq);
+    tmp += std::format(".{}.{}.tmp", core::os_pid(), seq);
 
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
@@ -67,13 +67,11 @@ Status atomic_write_text(const std::filesystem::path& path, std::string_view con
         }
     }
 
-    std::error_code ren_ec;
-    std::filesystem::rename(tmp, path, ren_ec);
-    if (ren_ec) {
+    if (auto st = core::os_atomic_replace_file(tmp, path); !st) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp, rm_ec);
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic rename failed for '" + path.string() + "': " + ren_ec.message()));
+                                          "Atomic rename failed for '" + path.string() + "': " + st.error().message));
     }
     return {};
 }
@@ -94,7 +92,7 @@ Status copy_file_atomic(const std::filesystem::path& src, const std::filesystem:
     static std::atomic<uint64_t> s_copy_seq{0};
     const uint64_t seq = s_copy_seq.fetch_add(1, std::memory_order_relaxed);
     std::filesystem::path tmp = dst;
-    tmp += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), seq);
+    tmp += std::format(".{}.{}.tmp", core::os_pid(), seq);
 
     std::filesystem::copy_file(src, tmp, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
@@ -103,12 +101,11 @@ Status copy_file_atomic(const std::filesystem::path& src, const std::filesystem:
         return std::unexpected(make_error(ErrorCode::IoError,
                                           "Failed copying '" + src.string() + "': " + ec.message()));
     }
-    std::filesystem::rename(tmp, dst, ec);
-    if (ec) {
+    if (auto st = core::os_atomic_replace_file(tmp, dst); !st) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp, rm_ec);
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed renaming copied file '" + dst.string() + "': " + ec.message()));
+                                          "Failed renaming copied file '" + dst.string() + "': " + st.error().message));
     }
     return {};
 }

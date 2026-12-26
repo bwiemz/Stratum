@@ -19,6 +19,7 @@ target_link_libraries(stratum_scripting
         stratum_physics
         stratum_platform
         stratum_audio
-    PRIVATE
-        dl
 )
+if(NOT WIN32)
+    target_link_libraries(stratum_scripting PRIVATE dl)
+endif()

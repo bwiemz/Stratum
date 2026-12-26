@@ -126,6 +126,52 @@
         "STRATUM_HEADLESS_CPU_ONLY": "ON",
         "STRATUM_SANITIZER": "tsan"
       }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "Windows MSVC Release (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-msvc-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "Windows MSVC Debug (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-msvc-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "msvc-cpu-only-release",
+      "displayName": "Windows MSVC CPU-Only Release (No Vulkan/SDL3)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-msvc-cpu-only-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -138,7 +184,10 @@
     { "name": "gcc-asan-ubsan", "configurePreset": "gcc-asan-ubsan" },
     { "name": "clang-asan-ubsan", "configurePreset": "clang-asan-ubsan" },
     { "name": "gcc-tsan", "configurePreset": "gcc-tsan" },
-    { "name": "clang-tsan", "configurePreset": "clang-tsan" }
+    { "name": "clang-tsan", "configurePreset": "clang-tsan" },
+    { "name": "msvc-release", "configurePreset": "msvc-release" },
+    { "name": "msvc-debug", "configurePreset": "msvc-debug" },
+    { "name": "msvc-cpu-only-release", "configurePreset": "msvc-cpu-only-release" }
   ],
   "testPresets": [
     {
@@ -204,6 +253,21 @@
       "environment": {
         "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
       }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-cpu-only-release",
+      "configurePreset": "msvc-cpu-only-release",
+      "output": { "outputOnFailure": true }
     }
   ]
 }

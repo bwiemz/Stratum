@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_commands.hpp"
@@ -19,7 +20,6 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,7 +36,7 @@ struct TempDir {
         static std::atomic<uint64_t> s_id{0};
         const uint64_t n = s_id.fetch_add(1, std::memory_order_relaxed);
         path = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) + "_" + std::to_string(n));
+               (std::string(prefix) + "_" + std::to_string(stratum::core::os_pid()) + "_" + std::to_string(n));
         std::error_code ec;
         fs::remove_all(path, ec);
         fs::create_directories(path, ec);

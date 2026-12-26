@@ -1,8 +1,10 @@
 #include "stratum/mcp/mcp_server.hpp"
+#include "stratum/core/os.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <iostream>
 #include <string>
 #include <string_view>
 
@@ -299,6 +301,9 @@ std::optional<scene::JsonValue> McpServer::handle_message(const scene::JsonValue
 }
 
 int McpServer::serve(std::istream& in, std::ostream& out) {
+    if (&in == &std::cin || &out == &std::cout) {
+        core::os_set_stdio_binary();
+    }
     std::string payload;
     RpcFraming framing = RpcFraming::Ndjson;
     bool frame_err = false;

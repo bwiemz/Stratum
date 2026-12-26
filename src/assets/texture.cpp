@@ -1,4 +1,5 @@
 #include "stratum/assets/texture.hpp"
+#include "stratum/core/os.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,11 +35,11 @@ inline constexpr size_t kMaxUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
         return false;
     }
     uint64_t pixels = 0;
-    if (__builtin_mul_overflow(static_cast<uint64_t>(w), static_cast<uint64_t>(h), &pixels)) {
+    if (!core::checked_mul(static_cast<uint64_t>(w), static_cast<uint64_t>(h), pixels)) {
         return false;
     }
     uint64_t total = 0;
-    if (__builtin_mul_overflow(pixels, 4ULL, &total)) {
+    if (!core::checked_mul(pixels, uint64_t{4}, total)) {
         return false;
     }
     if (total > kMaxUncompressedBytes) {

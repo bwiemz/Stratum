@@ -2,33 +2,109 @@
 
 #include "stratum/core/hash.hpp"
 
-#include <arpa/inet.h>
-#include <cerrno>
+#include <algorithm>
 #include <cstring>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <mutex>
+
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+#else
+    #include <arpa/inet.h>
+    #include <cerrno>
+    #include <fcntl.h>
+    #include <netinet/in.h>
+    #include <sys/socket.h>
+    #include <unistd.h>
+#endif
 
 namespace stratum::network {
 
 namespace {
 
-bool to_sockaddr(const NetAddress& addr, sockaddr_storage& out_ss, socklen_t& out_len) noexcept {
+#if defined(_WIN32)
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidNativeSocket = INVALID_SOCKET;
+using SockLen = int;
+
+std::mutex g_wsa_mutex;
+uint32_t g_wsa_refcount = 0;
+
+Status acquire_winsock() {
+    std::lock_guard<std::mutex> lock(g_wsa_mutex);
+    if (g_wsa_refcount == 0) {
+        WSADATA wsa_data{};
+        const int rc = ::WSAStartup(MAKEWORD(2, 2), &wsa_data);
+        if (rc != 0) {
+            return std::unexpected(make_error(
+                ErrorCode::NetworkError,
+                "WSAStartup failed with code " + std::to_string(rc)));
+        }
+    }
+    ++g_wsa_refcount;
+    return {};
+}
+
+void release_winsock() noexcept {
+    std::lock_guard<std::mutex> lock(g_wsa_mutex);
+    if (g_wsa_refcount > 0) {
+        --g_wsa_refcount;
+        if (g_wsa_refcount == 0) {
+            (void)::WSACleanup();
+        }
+    }
+}
+
+std::string last_socket_error_string() {
+    return "Winsock error " + std::to_string(::WSAGetLastError());
+}
+
+NativeSocket to_native_socket(intptr_t h) noexcept {
+    return (h == -1) ? INVALID_SOCKET : static_cast<NativeSocket>(h);
+}
+
+intptr_t from_native_socket(NativeSocket s) noexcept {
+    return (s == INVALID_SOCKET) ? -1 : static_cast<intptr_t>(s);
+}
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidNativeSocket = -1;
+using SockLen = socklen_t;
+
+std::string last_socket_error_string() {
+    return std::strerror(errno);
+}
+
+NativeSocket to_native_socket(intptr_t h) noexcept {
+    return static_cast<NativeSocket>(h);
+}
+
+intptr_t from_native_socket(NativeSocket s) noexcept {
+    return static_cast<intptr_t>(s);
+}
+#endif
+
+bool to_sockaddr(const NetAddress& addr, sockaddr_storage& out_ss, SockLen& out_len) noexcept {
     std::memset(&out_ss, 0, sizeof(out_ss));
     if (addr.family == AddressFamily::IPv4) {
         auto* sin = reinterpret_cast<sockaddr_in*>(&out_ss);
         sin->sin_family = AF_INET;
         sin->sin_port = htons(addr.port);
         std::memcpy(&sin->sin_addr, addr.bytes.data(), 4);
-        out_len = sizeof(sockaddr_in);
+        out_len = static_cast<SockLen>(sizeof(sockaddr_in));
         return true;
     }
     auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out_ss);
     sin6->sin6_family = AF_INET6;
     sin6->sin6_port = htons(addr.port);
     std::memcpy(&sin6->sin6_addr, addr.bytes.data(), 16);
-    out_len = sizeof(sockaddr_in6);
+    out_len = static_cast<SockLen>(sizeof(sockaddr_in6));
     return true;
 }
 
@@ -100,14 +176,14 @@ Result<NetAddress> NetAddress::parse(std::string_view host, uint16_t port) {
     out.port = port;
 
     in_addr v4{};
-    if (inet_pton(AF_INET, host_str.c_str(), &v4) == 1) {
+    if (::inet_pton(AF_INET, host_str.c_str(), &v4) == 1) {
         out.family = AddressFamily::IPv4;
         std::memcpy(out.bytes.data(), &v4, 4);
         return out;
     }
 
     in6_addr v6{};
-    if (inet_pton(AF_INET6, host_str.c_str(), &v6) == 1) {
+    if (::inet_pton(AF_INET6, host_str.c_str(), &v6) == 1) {
         out.family = AddressFamily::IPv6;
         std::memcpy(out.bytes.data(), &v6, 16);
         return out;
@@ -119,10 +195,10 @@ Result<NetAddress> NetAddress::parse(std::string_view host, uint16_t port) {
 std::string NetAddress::to_string() const {
     char buf[INET6_ADDRSTRLEN]{};
     if (family == AddressFamily::IPv4) {
-        inet_ntop(AF_INET, bytes.data(), buf, sizeof(buf));
+        ::inet_ntop(AF_INET, bytes.data(), buf, sizeof(buf));
         return std::string(buf) + ":" + std::to_string(port);
     }
-    inet_ntop(AF_INET6, bytes.data(), buf, sizeof(buf));
+    ::inet_ntop(AF_INET6, bytes.data(), buf, sizeof(buf));
     return "[" + std::string(buf) + "]:" + std::to_string(port);
 }
 
@@ -140,17 +216,22 @@ UdpTransport::~UdpTransport() {
 }
 
 UdpTransport::UdpTransport(UdpTransport&& other) noexcept
-    : fd_(other.fd_), local_addr_(other.local_addr_) {
-    other.fd_ = -1;
+    : socket_fd_(other.socket_fd_),
+      platform_init_held_(other.platform_init_held_),
+      local_addr_(other.local_addr_) {
+    other.socket_fd_ = -1;
+    other.platform_init_held_ = false;
     other.local_addr_ = NetAddress{};
 }
 
 UdpTransport& UdpTransport::operator=(UdpTransport&& other) noexcept {
     if (this != &other) {
         close();
-        fd_ = other.fd_;
+        socket_fd_ = other.socket_fd_;
+        platform_init_held_ = other.platform_init_held_;
         local_addr_ = other.local_addr_;
-        other.fd_ = -1;
+        other.socket_fd_ = -1;
+        other.platform_init_held_ = false;
         other.local_addr_ = NetAddress{};
     }
     return *this;
@@ -159,29 +240,60 @@ UdpTransport& UdpTransport::operator=(UdpTransport&& other) noexcept {
 Status UdpTransport::bind(const NetAddress& addr) {
     close();
 
-    const int domain = (addr.family == AddressFamily::IPv6) ? AF_INET6 : AF_INET;
-    int fd = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
-    if (fd < 0) {
-        return std::unexpected(make_error(ErrorCode::NetworkError,
-                                          std::string("socket() failed: ") + std::strerror(errno)));
+#if defined(_WIN32)
+    if (auto st = acquire_winsock(); !st) {
+        return st;
     }
+    platform_init_held_ = true;
+#endif
 
+    const int domain = (addr.family == AddressFamily::IPv6) ? AF_INET6 : AF_INET;
+#if defined(_WIN32)
+    NativeSocket sock = ::socket(domain, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == kInvalidNativeSocket) {
+        const std::string err = last_socket_error_string();
+        close();
+        return std::unexpected(make_error(ErrorCode::NetworkError, "socket() failed: " + err));
+    }
+    u_long nonblock = 1;
+    if (::ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
+        const std::string err = last_socket_error_string();
+        ::closesocket(sock);
+        close();
+        return std::unexpected(make_error(ErrorCode::NetworkError, "ioctlsocket(FIONBIO) failed: " + err));
+    }
     if (domain == AF_INET6) {
         const int v6only = 1;
-        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY,
+                           reinterpret_cast<const char*>(&v6only), sizeof(v6only));
     }
+#else
+    NativeSocket sock = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
+    if (sock == kInvalidNativeSocket) {
+        return std::unexpected(make_error(ErrorCode::NetworkError,
+                                          "socket() failed: " + last_socket_error_string()));
+    }
+    if (domain == AF_INET6) {
+        const int v6only = 1;
+        (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+#endif
 
     sockaddr_storage ss{};
-    socklen_t ss_len = 0;
+    SockLen ss_len = 0;
     to_sockaddr(addr, ss, ss_len);
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0) {
-        const int err = errno;
-        ::close(fd);
-        return std::unexpected(make_error(ErrorCode::NetworkError,
-                                          std::string("bind() failed: ") + std::strerror(err)));
+    if (::bind(sock, reinterpret_cast<const sockaddr*>(&ss), ss_len) != 0) {
+        const std::string err = last_socket_error_string();
+#if defined(_WIN32)
+        ::closesocket(sock);
+        close();
+#else
+        ::close(sock);
+#endif
+        return std::unexpected(make_error(ErrorCode::NetworkError, "bind() failed: " + err));
     }
 
-    fd_ = fd;
+    socket_fd_ = from_native_socket(sock);
     if (auto st = refresh_local_address(); !st) {
         close();
         return st;
@@ -194,14 +306,14 @@ Status UdpTransport::open(AddressFamily family) {
 }
 
 Status UdpTransport::refresh_local_address() noexcept {
-    if (fd_ < 0) {
+    if (socket_fd_ == -1) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Socket not open"));
     }
     sockaddr_storage ss{};
-    socklen_t ss_len = sizeof(ss);
-    if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&ss), &ss_len) < 0) {
+    SockLen ss_len = static_cast<SockLen>(sizeof(ss));
+    if (::getsockname(to_native_socket(socket_fd_), reinterpret_cast<sockaddr*>(&ss), &ss_len) != 0) {
         return std::unexpected(make_error(ErrorCode::NetworkError,
-                                          std::string("getsockname() failed: ") + std::strerror(errno)));
+                                          "getsockname() failed: " + last_socket_error_string()));
     }
     if (!from_sockaddr(ss, local_addr_)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Unsupported socket address family"));
@@ -210,15 +322,32 @@ Status UdpTransport::refresh_local_address() noexcept {
 }
 
 Status UdpTransport::send(const NetAddress& dst, std::span<const uint8_t> data) {
-    if (fd_ < 0) {
+    if (socket_fd_ == -1) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "UdpTransport is closed"));
     }
     sockaddr_storage ss{};
-    socklen_t ss_len = 0;
+    SockLen ss_len = 0;
     to_sockaddr(dst, ss, ss_len);
 
+#if defined(_WIN32)
+    const int sent = ::sendto(
+        to_native_socket(socket_fd_),
+        data.empty() ? "" : reinterpret_cast<const char*>(data.data()),
+        static_cast<int>(data.size()),
+        0,
+        reinterpret_cast<const sockaddr*>(&ss),
+        ss_len);
+    if (sent == SOCKET_ERROR) {
+        const int err = ::WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) {
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::NetworkError,
+                                          "sendto() failed: Winsock error " + std::to_string(err)));
+    }
+#else
     const ssize_t sent = ::sendto(
-        fd_,
+        to_native_socket(socket_fd_),
         data.empty() ? "" : reinterpret_cast<const void*>(data.data()),
         data.size(),
         0,
@@ -232,11 +361,12 @@ Status UdpTransport::send(const NetAddress& dst, std::span<const uint8_t> data) 
         return std::unexpected(make_error(ErrorCode::NetworkError,
                                           std::string("sendto() failed: ") + std::strerror(err)));
     }
+#endif
     return {};
 }
 
 Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_buf) {
-    if (fd_ < 0) {
+    if (socket_fd_ == -1) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "UdpTransport is closed"));
     }
     if (out_buf.empty()) {
@@ -244,9 +374,26 @@ Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_bu
     }
 
     sockaddr_storage ss{};
-    socklen_t ss_len = sizeof(ss);
+    SockLen ss_len = static_cast<SockLen>(sizeof(ss));
+#if defined(_WIN32)
+    const int n = ::recvfrom(
+        to_native_socket(socket_fd_),
+        reinterpret_cast<char*>(out_buf.data()),
+        static_cast<int>(out_buf.size()),
+        0,
+        reinterpret_cast<sockaddr*>(&ss),
+        &ss_len);
+    if (n == SOCKET_ERROR) {
+        const int err = ::WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAECONNRESET) {
+            return size_t{0};
+        }
+        return std::unexpected(make_error(ErrorCode::NetworkError,
+                                          "recvfrom() failed: Winsock error " + std::to_string(err)));
+    }
+#else
     const ssize_t n = ::recvfrom(
-        fd_,
+        to_native_socket(socket_fd_),
         out_buf.data(),
         out_buf.size(),
         0,
@@ -260,6 +407,7 @@ Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_bu
         return std::unexpected(make_error(ErrorCode::NetworkError,
                                           std::string("recvfrom() failed: ") + std::strerror(err)));
     }
+#endif
     if (!from_sockaddr(ss, out_src)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Unknown peer sockaddr family"));
     }
@@ -267,10 +415,22 @@ Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_bu
 }
 
 void UdpTransport::close() noexcept {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
+    if (socket_fd_ != -1) {
+#if defined(_WIN32)
+        ::closesocket(to_native_socket(socket_fd_));
+#else
+        ::close(to_native_socket(socket_fd_));
+#endif
+        socket_fd_ = -1;
     }
+#if defined(_WIN32)
+    if (platform_init_held_) {
+        release_winsock();
+        platform_init_held_ = false;
+    }
+#else
+    platform_init_held_ = false;
+#endif
     local_addr_ = NetAddress{};
 }
 

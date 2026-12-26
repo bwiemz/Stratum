@@ -1,6 +1,7 @@
 #include "stratum/assets/asset_meta.hpp"
 
 #include "stratum/core/hash.hpp"
+#include "stratum/core/os.hpp"
 
 #include <atomic>
 #include <bit>
@@ -13,7 +14,6 @@
 #include <fstream>
 #include <random>
 #include <sstream>
-#include <unistd.h>
 #include <unordered_map>
 
 namespace stratum::assets {
@@ -353,7 +353,7 @@ AssetUuid AssetUuid::generate_v4() noexcept {
     const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
     const uint64_t now_ns = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
-    const uint64_t pid = static_cast<uint64_t>(::getpid());
+    const uint64_t pid = core::os_pid();
 
     uint64_t r0 = 0;
     uint64_t r1 = 0;
@@ -492,7 +492,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".gltf" || ext == ".glb")   return AssetType::Mesh; // promoted to Skeleton if rigged or referenced as skeleton
     if (ext == ".png" || ext == ".tga" || ext == ".ppm" || ext == ".sttex") return AssetType::Texture;
     if (ext == ".wav") return AssetType::Audio;
-    if (ext == ".stscript" || ext == ".so") return AssetType::Script;
+    if (ext == ".stscript" || core::os_is_shared_library_extension(ext)) return AssetType::Script;
     if (ext == ".stscene") return AssetType::Scene;
     if (ext == ".stprefab") return AssetType::Prefab;
     if (ext == ".bin") return AssetType::Buffer;
@@ -714,7 +714,7 @@ Status save_asset_meta(const std::filesystem::path& meta_path, const AssetMeta& 
     static std::atomic<uint64_t> s_tmp_seq{0};
     const uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     std::filesystem::path tmp_path = meta_path;
-    tmp_path += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), seq);
+    tmp_path += std::format(".{}.{}.tmp", core::os_pid(), seq);
 
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
@@ -732,13 +732,11 @@ Status save_asset_meta(const std::filesystem::path& meta_path, const AssetMeta& 
         }
     }
 
-    std::error_code ren_ec;
-    std::filesystem::rename(tmp_path, meta_path, ren_ec);
-    if (ren_ec) {
+    if (auto st = core::os_atomic_replace_file(tmp_path, meta_path); !st) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic rename failed for .stmeta: " + ren_ec.message()));
+                                          "Atomic rename failed for .stmeta: " + st.error().message));
     }
     return {};
 }

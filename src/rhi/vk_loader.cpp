@@ -1,6 +1,7 @@
 #include "stratum/rhi/vk_loader.hpp"
+#include "stratum/core/os.hpp"
 
-#include <dlfcn.h>
+#include <cstring>
 #include <string>
 
 namespace stratum::rhi {
@@ -35,23 +36,50 @@ template <typename Fn>
 
 Status VkDispatchTable::load_global() {
     if (!lib_handle) {
-        lib_handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!lib_handle) {
-            lib_handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        }
-        if (!lib_handle) {
-            const char* err = dlerror();
+#if defined(_WIN32)
+        auto res = core::os_load_library("vulkan-1.dll");
+        if (!res) {
             return std::unexpected(make_error(
                 ErrorCode::VulkanError,
-                std::string("Failed to load libvulkan.so.1: ") + (err ? err : "unknown error")));
+                "Failed to load vulkan-1.dll: " + res.error().message));
         }
+        lib_handle = *res;
+#elif defined(__APPLE__)
+        auto res = core::os_load_library("libvulkan.1.dylib");
+        if (!res) {
+            res = core::os_load_library("libMoltenVK.dylib");
+        }
+        if (!res) {
+            return std::unexpected(make_error(
+                ErrorCode::VulkanError,
+                "Failed to load Vulkan library: " + res.error().message));
+        }
+        lib_handle = *res;
+#else
+        auto res = core::os_load_library("libvulkan.so.1");
+        if (!res) {
+            res = core::os_load_library("libvulkan.so");
+        }
+        if (!res) {
+            return std::unexpected(make_error(
+                ErrorCode::VulkanError,
+                "Failed to load libvulkan.so.1: " + res.error().message));
+        }
+        lib_handle = *res;
+#endif
     }
 
-    get_instance_proc_addr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-        dlsym(lib_handle, "vkGetInstanceProcAddr"));
+    auto gipa_res = core::os_get_symbol(lib_handle, "vkGetInstanceProcAddr");
+    if (!gipa_res) {
+        return std::unexpected(make_error(
+            ErrorCode::VulkanError,
+            "Failed to resolve vkGetInstanceProcAddr: " + gipa_res.error().message));
+    }
+    void* gipa_ptr = *gipa_res;
+    std::memcpy(&get_instance_proc_addr, &gipa_ptr, sizeof(get_instance_proc_addr));
     if (!get_instance_proc_addr) {
         return std::unexpected(make_error(ErrorCode::VulkanError,
-                                          "dlsym(vkGetInstanceProcAddr) failed"));
+                                          "vkGetInstanceProcAddr resolved to null"));
     }
 
     std::string missing;
@@ -222,7 +250,7 @@ void VkDispatchTable::unload() noexcept {
     void* handle = lib_handle;
     *this = VkDispatchTable{};
     if (handle) {
-        dlclose(handle);
+        core::os_unload_library(handle);
     }
 }
 

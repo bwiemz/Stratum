@@ -8,6 +8,7 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/job_system.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_builder.hpp"
@@ -418,6 +419,16 @@ find_package(Stratum CONFIG REQUIRED)
 add_executable({0} src/main.cpp)
 target_link_libraries({0} PRIVATE Stratum::Engine)
 target_compile_definitions({0} PRIVATE STRATUM_PROJECT_SOURCE_DIR="${{CMAKE_CURRENT_SOURCE_DIR}}")
+if(MSVC)
+    target_compile_options({0} PRIVATE /W4 /wd4324 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
+    target_compile_definitions({0} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+add_custom_command(TARGET {0} POST_BUILD
+    COMMAND ${{CMAKE_COMMAND}} -E make_directory "$<TARGET_FILE_DIR:{0}>/scenes"
+    COMMAND ${{CMAKE_COMMAND}} -E copy_if_different
+        "${{CMAKE_CURRENT_SOURCE_DIR}}/scenes/main.stscene"
+        "$<TARGET_FILE_DIR:{0}>/scenes/main.stscene"
+)
 )", target_name);
 
     auto scene_res = scene::SceneBuilder(raw_name)
@@ -447,6 +458,7 @@ target_compile_definitions({0} PRIVATE STRATUM_PROJECT_SOURCE_DIR="${{CMAKE_CURR
 
     const std::string main_cpp =
 R"(#include "stratum/core/log.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 
@@ -461,8 +473,7 @@ namespace {
 
 std::filesystem::path resolve_scene_path(const char* argv0) {
     std::error_code ec;
-    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && exe.has_parent_path()) {
+    if (const auto exe = stratum::core::os_executable_path(); !exe.empty() && exe.has_parent_path()) {
         const auto p = exe.parent_path() / "scenes/main.stscene";
         if (std::filesystem::exists(p, ec)) return p;
     }
@@ -825,6 +836,16 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
 }
 
 Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& options) {
+    const std::string target_norm = options.target_platform.empty()
+        ? std::string("auto")
+        : to_lower_ascii(options.target_platform);
+    if (target_norm != "auto" && target_norm != "linux" &&
+        target_norm != "windows" && target_norm != "all") {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Invalid build --target (expected auto|linux|windows|all): " + options.target_platform));
+    }
+
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
@@ -1575,6 +1596,70 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     }
     manifest.set("assets", std::move(assets_arr));
 
+    const bool do_deploy = options.deploy || (target_norm != "auto");
+    if (do_deploy) {
+        const bool emit_linux = (target_norm == "auto" || target_norm == "linux" || target_norm == "all");
+        const bool emit_windows = (target_norm == "auto" || target_norm == "windows" || target_norm == "all");
+
+        scene::JsonValue launchers = scene::JsonValue::make_array();
+        if (emit_linux) {
+            constexpr std::string_view kRunSh =
+                "#!/usr/bin/env sh\n"
+                "set -eu\n"
+                "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+                "if [ -n \"${STRATUM_BIN:-}\" ]; then\n"
+                "    RUNNER=\"$STRATUM_BIN\"\n"
+                "elif [ -x \"$SCRIPT_DIR/bin/stratum\" ]; then\n"
+                "    RUNNER=\"$SCRIPT_DIR/bin/stratum\"\n"
+                "elif [ -x \"$SCRIPT_DIR/stratum\" ]; then\n"
+                "    RUNNER=\"$SCRIPT_DIR/stratum\"\n"
+                "elif command -v stratum >/dev/null 2>&1; then\n"
+                "    RUNNER=\"$(command -v stratum)\"\n"
+                "else\n"
+                "    echo \"Error: stratum executable not found. Set STRATUM_BIN or add stratum to PATH.\" >&2\n"
+                "    exit 1\n"
+                "fi\n"
+                "exec \"$RUNNER\" run \"$SCRIPT_DIR/main.stscene\" \"$@\"\n";
+            const std::filesystem::path sh_path = out_dir / "run.sh";
+            if (auto st = write_text_file(sh_path, kRunSh); !st) {
+                return st;
+            }
+            if (auto st = core::os_set_executable_permission(sh_path); !st) {
+                return st;
+            }
+            launchers.push_back("run.sh");
+        }
+        if (emit_windows) {
+            constexpr std::string_view kRunBat =
+                "@echo off\r\n"
+                "setlocal\r\n"
+                "set \"SCRIPT_DIR=%~dp0\"\r\n"
+                "if defined STRATUM_BIN (\r\n"
+                "    set \"RUNNER=%STRATUM_BIN%\"\r\n"
+                ") else if exist \"%SCRIPT_DIR%bin\\stratum.exe\" (\r\n"
+                "    set \"RUNNER=%SCRIPT_DIR%bin\\stratum.exe\"\r\n"
+                ") else if exist \"%SCRIPT_DIR%stratum.exe\" (\r\n"
+                "    set \"RUNNER=%SCRIPT_DIR%stratum.exe\"\r\n"
+                ") else (\r\n"
+                "    set \"RUNNER=stratum.exe\"\r\n"
+                ")\r\n"
+                "\"%RUNNER%\" run \"%SCRIPT_DIR%main.stscene\" %*\r\n"
+                "exit /b %ERRORLEVEL%\r\n";
+            if (auto st = write_text_file(out_dir / "run.bat", kRunBat); !st) {
+                return st;
+            }
+            launchers.push_back("run.bat");
+        }
+
+        scene::JsonValue deploy_obj = scene::JsonValue::make_object();
+        deploy_obj.set("enabled", true);
+        deploy_obj.set("host_platform", std::string(core::os_platform_name()));
+        deploy_obj.set("target", target_norm);
+        deploy_obj.set("relocatable", true);
+        deploy_obj.set("launchers", std::move(launchers));
+        manifest.set("deployment", std::move(deploy_obj));
+    }
+
     return write_text_file(out_dir / "manifest.json", scene::dump_json(manifest, 2));
 }
 
@@ -1794,7 +1879,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
             "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
-            "  build <scene.stscene> [--out <dir>]\n");
+            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|all]\n");
         return 1;
     }
 
@@ -1809,7 +1894,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
             "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
-            "  build <scene.stscene> [--out <dir>]\n");
+            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|all]\n");
         return 0;
     }
 
@@ -2079,6 +2164,14 @@ int run_authoring_cli(int argc, char** argv) {
                 opts.compression_override = *comp;
             } else if (flag == "--force") {
                 opts.force_recook = true;
+            } else if (flag == "--deploy") {
+                opts.deploy = true;
+            } else if (flag == "--target" && i + 1 < argc) {
+                opts.target_platform = argv[++i];
+                opts.deploy = true;
+            } else if (flag == "--target") {
+                std::fprintf(stderr, "Missing value for --target\n");
+                return 1;
             } else {
                 std::fprintf(stderr, "Unknown flag for build: %.*s\n",
                              static_cast<int>(flag.size()), flag.data());

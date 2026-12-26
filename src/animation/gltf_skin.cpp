@@ -1,4 +1,5 @@
 #include "stratum/animation/gltf_skin.hpp"
+#include "stratum/core/os.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -694,7 +695,7 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
         const size_t stride = std::max(bv_stride, elem_size);
 
         size_t start = 0;
-        if (__builtin_add_overflow(bv_offset, acc_offset, &start)) {
+        if (!core::checked_add(bv_offset, acc_offset, start)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor offset overflow"));
         }
         if (start > buf.size()) {
@@ -702,15 +703,15 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
         }
         if (count > 0) {
             size_t span = 0;
-            if (__builtin_mul_overflow(count - 1, stride, &span)) {
+            if (!core::checked_mul(count - 1, stride, span)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor stride overflow"));
             }
             size_t tail = 0;
-            if (__builtin_add_overflow(span, elem_size, &tail)) {
+            if (!core::checked_add(span, elem_size, tail)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor tail overflow"));
             }
             size_t last_end = 0;
-            if (__builtin_add_overflow(start, tail, &last_end)) {
+            if (!core::checked_add(start, tail, last_end)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "glTF accessor end overflow"));
             }
             if (last_end > buf.size()) {
@@ -1247,7 +1248,7 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
     // Assemble target-major MorphTargetData if any primitive declared morph targets
     if (max_morph_targets > 0u) {
         size_t total_deltas = 0;
-        if (__builtin_mul_overflow(static_cast<size_t>(max_morph_targets), positions.size(), &total_deltas)) {
+        if (!core::checked_mul(static_cast<size_t>(max_morph_targets), positions.size(), total_deltas)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph target delta count overflow"));
         }
         asset.morph_targets.target_count = max_morph_targets;
@@ -1393,12 +1394,12 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
                     const uint32_t tcount = asset.morph_targets.target_count;
                     size_t per_key = tcount;
                     if (interp == TrackInterpolation::CubicSpline) {
-                        if (__builtin_mul_overflow(per_key, size_t(3), &per_key)) {
+                        if (!core::checked_mul(per_key, size_t(3), per_key)) {
                             return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph CUBICSPLINE count overflow"));
                         }
                     }
                     size_t expected_out_count = 0;
-                    if (__builtin_mul_overflow(key_count, per_key, &expected_out_count)) {
+                    if (!core::checked_mul(key_count, per_key, expected_out_count)) {
                         return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph weights count overflow"));
                     }
                     if (out_slice->count != expected_out_count) {
@@ -1441,7 +1442,7 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
 
                 size_t expected_out_count = key_count;
                 if (interp == TrackInterpolation::CubicSpline) {
-                    if (__builtin_mul_overflow(key_count, size_t(3), &expected_out_count)) {
+                    if (!core::checked_mul(key_count, size_t(3), expected_out_count)) {
                         return std::unexpected(make_error(ErrorCode::ParseError, "glTF CUBICSPLINE count overflow"));
                     }
                 }
@@ -1558,7 +1559,7 @@ Result<SkinnedMeshAsset> load_gltf_skinned(const std::filesystem::path& path) {
                 cursor += 8;
 
                 size_t chunk_end = 0;
-                if (__builtin_add_overflow(cursor, static_cast<size_t>(chunk_len), &chunk_end) ||
+                if (!core::checked_add(cursor, static_cast<size_t>(chunk_len), chunk_end) ||
                     chunk_end > total_len) {
                     return std::unexpected(make_error(ErrorCode::ParseError, "GLB chunk exceeds file length"));
                 }

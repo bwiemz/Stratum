@@ -1,4 +1,5 @@
 #include "stratum/assets/asset_database.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/assets/gltf_scene.hpp"
 
 #include <algorithm>
@@ -533,20 +534,17 @@ Status AssetDatabase::move_asset(const std::filesystem::path& old_path,
         }
     }
 
-    std::filesystem::rename(src_abs, dst_abs, ec);
-    if (ec) {
+    if (auto st = core::os_atomic_replace_file(src_abs, dst_abs); !st) {
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed moving asset file: " + ec.message()));
+                                          "Failed moving asset file: " + st.error().message));
     }
 
     if (std::filesystem::exists(src_meta, ec)) {
-        std::filesystem::rename(src_meta, dst_meta, ec);
-        if (ec) {
+        if (auto st = core::os_atomic_replace_file(src_meta, dst_meta); !st) {
             // Roll back file move if meta rename failed
-            std::error_code rb_ec;
-            std::filesystem::rename(dst_abs, src_abs, rb_ec);
+            (void)core::os_atomic_replace_file(dst_abs, src_abs);
             return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed moving asset .stmeta: " + ec.message()));
+                                              "Failed moving asset .stmeta: " + st.error().message));
         }
     }
 

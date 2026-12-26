@@ -21,3 +21,7 @@ target_link_libraries(stratum_network
         stratum_ecs
         stratum_physics
 )
+
+if(WIN32)
+    target_link_libraries(stratum_network PRIVATE ws2_32)
+endif()

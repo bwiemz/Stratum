@@ -8,6 +8,7 @@
 #include "stratum/core/job_system.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/core/rng.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
@@ -28,9 +29,15 @@
 #include <span>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -98,39 +105,58 @@ CliCaptureResult invoke_cli_captured(std::vector<std::string> args) {
 
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
-    if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
+#ifdef _WIN32
+    auto make_pipe = [](int p[2]) { return ::_pipe(p, 65536, _O_BINARY); };
+    auto close_fd = [](int fd) { return ::_close(fd); };
+    auto dup_fd = [](int fd) { return ::_dup(fd); };
+    auto dup2_fd = [](int a, int b) { return ::_dup2(a, b); };
+    const int kStdoutFd = ::_fileno(stdout);
+    const int kStderrFd = ::_fileno(stderr);
+#else
+    auto make_pipe = [](int p[2]) { return ::pipe(p); };
+    auto close_fd = [](int fd) { return ::close(fd); };
+    auto dup_fd = [](int fd) { return ::dup(fd); };
+    auto dup2_fd = [](int a, int b) { return ::dup2(a, b); };
+    const int kStdoutFd = STDOUT_FILENO;
+    const int kStderrFd = STDERR_FILENO;
+#endif
+    if (make_pipe(out_pipe) != 0 || make_pipe(err_pipe) != 0) {
         if (out_pipe[0] >= 0) {
-            ::close(out_pipe[0]);
-            ::close(out_pipe[1]);
+            close_fd(out_pipe[0]);
+            close_fd(out_pipe[1]);
         }
         if (err_pipe[0] >= 0) {
-            ::close(err_pipe[0]);
-            ::close(err_pipe[1]);
+            close_fd(err_pipe[0]);
+            close_fd(err_pipe[1]);
         }
         return res;
     }
 
-    const int saved_out = ::dup(STDOUT_FILENO);
-    const int saved_err = ::dup(STDERR_FILENO);
+    const int saved_out = dup_fd(kStdoutFd);
+    const int saved_err = dup_fd(kStderrFd);
     if (saved_out < 0 || saved_err < 0) {
-        if (saved_out >= 0) ::close(saved_out);
-        if (saved_err >= 0) ::close(saved_err);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
+        if (saved_out >= 0) close_fd(saved_out);
+        if (saved_err >= 0) close_fd(saved_err);
+        close_fd(out_pipe[0]);
+        close_fd(out_pipe[1]);
+        close_fd(err_pipe[0]);
+        close_fd(err_pipe[1]);
         return res;
     }
 
-    ::dup2(out_pipe[1], STDOUT_FILENO);
-    ::dup2(err_pipe[1], STDERR_FILENO);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
+    dup2_fd(out_pipe[1], kStdoutFd);
+    dup2_fd(err_pipe[1], kStderrFd);
+    close_fd(out_pipe[1]);
+    close_fd(err_pipe[1]);
 
     auto drain = [](int fd, std::string* dst) {
         char buf[1024];
         for (;;) {
+#ifdef _WIN32
+            const int n = ::_read(fd, buf, static_cast<unsigned int>(sizeof(buf)));
+#else
             const ssize_t n = ::read(fd, buf, sizeof(buf));
+#endif
             if (n > 0) {
                 dst->append(buf, static_cast<size_t>(n));
             } else if (n == 0 || errno != EINTR) {
@@ -151,15 +177,15 @@ CliCaptureResult invoke_cli_captured(std::vector<std::string> args) {
 
     std::fflush(stdout);
     std::fflush(stderr);
-    ::dup2(saved_out, STDOUT_FILENO);
-    ::dup2(saved_err, STDERR_FILENO);
-    ::close(saved_out);
-    ::close(saved_err);
+    dup2_fd(saved_out, kStdoutFd);
+    dup2_fd(saved_err, kStderrFd);
+    close_fd(saved_out);
+    close_fd(saved_err);
 
     out_reader.join();
     err_reader.join();
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
+    close_fd(out_pipe[0]);
+    close_fd(err_pipe[0]);
     return res;
 }
 
@@ -2385,6 +2411,109 @@ STRATUM_TEST(rank3_async_job_system_loading_and_unused_eviction) {
         }
         reg.clear();
         STRATUM_EXPECT_EQ(reg.tracked_bytes(), 0ULL);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(portable_init_and_build_deploy_bundle) {
+    TempDirGuard tmp("rank13_deploy");
+
+    // 1. Portable `stratum init`: uses core::os_executable_path() (zero /proc/self/exe) + MSVC CMake rules
+    const fs::path proj_dir = tmp.path / "portable_proj";
+    STRATUM_EXPECT_TRUE(stratum::cli::cmd_init(proj_dir, "PortableProj").has_value());
+    const std::string main_src = read_file_str(proj_dir / "src" / "main.cpp");
+    const std::string cmake_src = read_file_str(proj_dir / "CMakeLists.txt");
+    STRATUM_EXPECT_TRUE(main_src.find("os_executable_path") != std::string::npos);
+    STRATUM_EXPECT_TRUE(main_src.find("/proc/self/exe") == std::string::npos);
+    STRATUM_EXPECT_TRUE(cmake_src.find("if(MSVC)") != std::string::npos);
+    STRATUM_EXPECT_TRUE(cmake_src.find("/wd4324") != std::string::npos);
+    STRATUM_EXPECT_TRUE(cmake_src.find("/Zc:__cplusplus") != std::string::npos);
+    STRATUM_EXPECT_TRUE(cmake_src.find("NOMINMAX") != std::string::npos);
+    STRATUM_EXPECT_TRUE(cmake_src.find("POST_BUILD") != std::string::npos);
+
+    // 1b. Regression (#129.2): Case-insensitive cross-platform native script extension classification (.so/.dll/.dylib)
+    {
+        using stratum::assets::AssetType;
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("mod.so"), AssetType::Script);
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("mod.dll"), AssetType::Script);
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("MOD.DLL"), AssetType::Script);
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("libmod.dylib"), AssetType::Script);
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("libmod.DYLIB"), AssetType::Script);
+        STRATUM_EXPECT_EQ(stratum::assets::infer_asset_type_from_path("logic.stscript"), AssetType::Script);
+        STRATUM_EXPECT_TRUE(stratum::core::os_is_shared_library_extension(".DLL"));
+        STRATUM_EXPECT_TRUE(stratum::core::os_is_shared_library_extension(".dylib"));
+        STRATUM_EXPECT_FALSE(stratum::core::os_is_shared_library_extension(".stscript"));
+
+        const fs::path scan_dir = tmp.path / "script_ext_scan";
+        std::error_code ec;
+        fs::create_directories(scan_dir, ec);
+        write_file(scan_dir / "gameplay.dll", "fake_dll");
+        write_file(scan_dir / "LOGIC.DLL", "fake_dll_upper");
+        write_file(scan_dir / "plugin.dylib", "fake_dylib");
+        stratum::assets::AssetDatabase scan_db;
+        STRATUM_EXPECT_TRUE(scan_db.scan(scan_dir, false).has_value());
+        const auto scripts = scan_db.list_all(AssetType::Script);
+        STRATUM_EXPECT_EQ(scripts.size(), 3u);
+    }
+
+    // 2. `stratum build --deploy` (default target=auto emits both run.sh + run.bat + deployment metadata)
+    const fs::path scene_path = proj_dir / "scenes" / "main.stscene";
+    const fs::path dist_auto = tmp.path / "dist_auto";
+    {
+        auto r = invoke_cli_captured({"stratum", "build", scene_path.string(),
+                                      "--out", dist_auto.string(), "--deploy"});
+        STRATUM_EXPECT_EQ(r.exit_code, 0);
+        STRATUM_EXPECT_TRUE(fs::exists(dist_auto / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_auto / "manifest.json"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_auto / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_auto / "run.bat"));
+
+        const std::string sh_txt = read_file_str(dist_auto / "run.sh");
+        const std::string bat_txt = read_file_str(dist_auto / "run.bat");
+        STRATUM_EXPECT_TRUE(sh_txt.find("SCRIPT_DIR") != std::string::npos);
+        STRATUM_EXPECT_TRUE(sh_txt.find("STRATUM_BIN") != std::string::npos);
+        STRATUM_EXPECT_TRUE(bat_txt.find("%~dp0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(bat_txt.find("stratum.exe") != std::string::npos);
+#ifndef _WIN32
+        std::error_code ec;
+        const fs::perms p = fs::status(dist_auto / "run.sh", ec).permissions();
+        STRATUM_EXPECT_TRUE((p & fs::perms::owner_exec) != fs::perms::none);
+#endif
+        auto mf = stratum::scene::parse_json(read_file_str(dist_auto / "manifest.json"));
+        STRATUM_EXPECT_TRUE(mf.has_value());
+        if (mf) {
+            const auto* dep = mf->find("deployment");
+            STRATUM_EXPECT_TRUE(dep && dep->is_object());
+            if (dep) {
+                STRATUM_EXPECT_TRUE(dep->find("enabled") && dep->find("enabled")->bool_val);
+                STRATUM_EXPECT_TRUE(dep->find("relocatable") && dep->find("relocatable")->bool_val);
+                STRATUM_EXPECT_TRUE(dep->find("target") && dep->find("target")->string_val == "auto");
+                STRATUM_EXPECT_TRUE(dep->find("launchers") && dep->find("launchers")->array_val.size() == 2u);
+            }
+        }
+    }
+
+    // 3. Target-filtered deployment bundles (--target linux, --target windows, and invalid target rejection)
+    {
+        const fs::path dist_linux = tmp.path / "dist_linux";
+        auto rl = invoke_cli_captured({"stratum", "build", scene_path.string(),
+                                       "--out", dist_linux.string(), "--target", "linux"});
+        STRATUM_EXPECT_EQ(rl.exit_code, 0);
+        STRATUM_EXPECT_TRUE(fs::exists(dist_linux / "run.sh"));
+        STRATUM_EXPECT_FALSE(fs::exists(dist_linux / "run.bat"));
+
+        const fs::path dist_win = tmp.path / "dist_win";
+        auto rw = invoke_cli_captured({"stratum", "build", scene_path.string(),
+                                       "--out", dist_win.string(), "--target", "windows"});
+        STRATUM_EXPECT_EQ(rw.exit_code, 0);
+        STRATUM_EXPECT_FALSE(fs::exists(dist_win / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_win / "run.bat"));
+
+        const fs::path dist_bad = tmp.path / "dist_bad";
+        auto rb = invoke_cli_captured({"stratum", "build", scene_path.string(),
+                                       "--out", dist_bad.string(), "--target", "amiga"});
+        STRATUM_EXPECT_NE(rb.exit_code, 0);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

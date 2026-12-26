@@ -3,6 +3,7 @@
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/log.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
@@ -68,7 +69,8 @@ bool is_native_script_module(std::string_view kind, const std::filesystem::path&
     if (kind == "vm" || kind == "script" || kind == "stscript") {
         return false;
     }
-    return kind == "module" || kind == "native" || path.extension() == ".so";
+    return kind == "module" || kind == "native" ||
+           core::os_is_shared_library_extension(path.extension().string());
 }
 
 } // namespace

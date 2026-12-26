@@ -4,12 +4,16 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/core/rng.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -184,6 +188,23 @@ STRATUM_TEST(math_simd_and_transforms) {
     STRATUM_EXPECT_NEAR(fma_v.y, 20.0f, 1e-5f);
     STRATUM_EXPECT_NEAR(fma_v.z, 31.0f, 1e-5f);
 
+    // Regression (#129.1): Verify STRATUM_HAS_FMA and true hardware single-rounding _mm_fmadd_ps
+#if defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
+    static_assert(STRATUM_HAS_FMA == 1, "STRATUM_HAS_FMA must be 1 when FMA is enabled");
+    {
+        const float fma_a = 1.0f + std::ldexp(1.0f, -23); // 1 + 2^-23
+        const float fma_c = -(1.0f + std::ldexp(1.0f, -22));
+        const float expected = std::ldexp(1.0f, -46); // unfused rounds to 0.0f; fused FMA yields exact 2^-46
+        const Vec3 fma3 = fma(Vec3(fma_a, fma_a, fma_a), Vec3(fma_a, fma_a, fma_a), Vec3(fma_c, fma_c, fma_c));
+        const Vec4 fma4 = fma(Vec4(fma_a, fma_a, fma_a, fma_a), Vec4(fma_a, fma_a, fma_a, fma_a), Vec4(fma_c, fma_c, fma_c, fma_c));
+        STRATUM_EXPECT_EQ(fma3.x, expected);
+        STRATUM_EXPECT_EQ(fma3.y, expected);
+        STRATUM_EXPECT_EQ(fma3.z, expected);
+        STRATUM_EXPECT_EQ(fma4.x, expected);
+        STRATUM_EXPECT_EQ(fma4.w, expected);
+    }
+#endif
+
     // Quaternion rotation & slerp
     Quat q90y = Quat::from_axis_angle(Vec3::unit_y(), kHalfPi);
     Vec3 rotated_x = q90y.rotate(Vec3::unit_x());
@@ -331,6 +352,142 @@ STRATUM_TEST(rng_hash_and_logging) {
     for (auto& th : threads) {
         th.join();
     }
+}
+
+STRATUM_TEST(os_abstraction_and_checked_math) {
+    namespace fs = std::filesystem;
+
+    // 1. Platform metadata, PID, temp dir, executable path
+    STRATUM_EXPECT_TRUE(core::os_pid() > 0ULL);
+
+    const std::string_view plat = core::os_platform_name();
+    STRATUM_EXPECT_TRUE(plat == "linux" || plat == "windows" || plat == "macos");
+
+    const std::string_view sh_ext = core::os_shared_library_extension();
+    STRATUM_EXPECT_TRUE(sh_ext == ".so" || sh_ext == ".dll" || sh_ext == ".dylib");
+
+#ifdef _WIN32
+    STRATUM_EXPECT_EQ(core::os_executable_extension(), std::string_view(".exe"));
+#else
+    STRATUM_EXPECT_EQ(core::os_executable_extension(), std::string_view(""));
+#endif
+
+    const fs::path tmp_root = core::os_temp_dir();
+    std::error_code ec;
+    STRATUM_EXPECT_TRUE(!tmp_root.empty() && fs::exists(tmp_root, ec) && fs::is_directory(tmp_root, ec));
+
+    const fs::path exe_path = core::os_executable_path();
+    STRATUM_EXPECT_FALSE(exe_path.empty());
+    if (!exe_path.empty()) {
+        STRATUM_EXPECT_TRUE(fs::exists(exe_path, ec));
+        STRATUM_EXPECT_TRUE(exe_path.filename().string().find("test_core") != std::string::npos);
+    }
+
+    // 2. Dynamic shared library loading & symbol lookup
+    {
+        auto missing = core::os_load_library("stratum_nonexistent_library_9f8e7d6c.invalid");
+        STRATUM_EXPECT_FALSE(missing.has_value());
+
+#ifdef _WIN32
+        constexpr const char* kSysLib = "kernel32.dll";
+        constexpr const char* kSysSym = "GetCurrentProcessId";
+#elif defined(__APPLE__)
+        constexpr const char* kSysLib = "/usr/lib/libSystem.B.dylib";
+        constexpr const char* kSysSym = "strlen";
+#else
+        constexpr const char* kSysLib = "libm.so.6";
+        constexpr const char* kSysSym = "cos";
+#endif
+        auto lib_res = core::os_load_library(kSysLib);
+        STRATUM_EXPECT_TRUE(lib_res.has_value());
+        if (lib_res) {
+            auto sym_res = core::os_get_symbol(*lib_res, kSysSym);
+            STRATUM_EXPECT_TRUE(sym_res.has_value());
+            if (sym_res) {
+                STRATUM_EXPECT_TRUE(*sym_res != nullptr);
+#if !defined(_WIN32) && !defined(__APPLE__)
+                using CosFn = double (*)(double);
+                const auto cos_fn = reinterpret_cast<CosFn>(*sym_res);
+                STRATUM_EXPECT_NEAR(cos_fn(0.0), 1.0, 1e-9);
+#endif
+            }
+            auto bad_sym = core::os_get_symbol(*lib_res, "stratum_definitely_missing_symbol_xyz");
+            STRATUM_EXPECT_FALSE(bad_sym.has_value());
+
+            core::os_unload_library(*lib_res);
+        }
+    }
+
+    // 3. Atomic file replacement (new + overwrite existing) & executable permissions
+    {
+        const fs::path work = tmp_root /
+            ("stratum_core_os_test_" + std::to_string(core::os_pid()));
+        fs::remove_all(work, ec);
+        fs::create_directories(work, ec);
+
+        auto write_str = [](const fs::path& p, std::string_view s) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        auto read_str = [](const fs::path& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        };
+
+        const fs::path tmp1 = work / "payload.tmp1";
+        const fs::path tmp2 = work / "payload.tmp2";
+        const fs::path dst = work / "payload.txt";
+
+        write_str(tmp1, "version-1");
+        STRATUM_EXPECT_TRUE(core::os_atomic_replace_file(tmp1, dst).has_value());
+        STRATUM_EXPECT_FALSE(fs::exists(tmp1, ec));
+        STRATUM_EXPECT_EQ(read_str(dst), std::string("version-1"));
+
+        write_str(tmp2, "version-2-overwritten");
+        STRATUM_EXPECT_TRUE(core::os_atomic_replace_file(tmp2, dst).has_value());
+        STRATUM_EXPECT_FALSE(fs::exists(tmp2, ec));
+        STRATUM_EXPECT_EQ(read_str(dst), std::string("version-2-overwritten"));
+
+        const fs::path script = work / "launch.sh";
+        write_str(script, "#!/usr/bin/env sh\nexit 0\n");
+        STRATUM_EXPECT_TRUE(core::os_set_executable_permission(script).has_value());
+#ifndef _WIN32
+        const fs::perms p = fs::status(script, ec).permissions();
+        STRATUM_EXPECT_TRUE((p & fs::perms::owner_exec) != fs::perms::none);
+#endif
+        fs::remove_all(work, ec);
+    }
+
+    // 4. Portable checked unsigned arithmetic (normal, boundary, and overflow)
+    {
+        uint32_t u32 = 0;
+        STRATUM_EXPECT_TRUE(core::checked_add<uint32_t>(100u, 250u, u32));
+        STRATUM_EXPECT_EQ(u32, 350u);
+        STRATUM_EXPECT_TRUE(core::checked_add<uint32_t>(std::numeric_limits<uint32_t>::max() - 1u, 1u, u32));
+        STRATUM_EXPECT_EQ(u32, std::numeric_limits<uint32_t>::max());
+        STRATUM_EXPECT_FALSE(core::checked_add<uint32_t>(std::numeric_limits<uint32_t>::max(), 1u, u32));
+
+        STRATUM_EXPECT_TRUE(core::checked_mul<uint32_t>(0u, std::numeric_limits<uint32_t>::max(), u32));
+        STRATUM_EXPECT_EQ(u32, 0u);
+        STRATUM_EXPECT_TRUE(core::checked_mul<uint32_t>(65535u, 65535u, u32));
+        STRATUM_EXPECT_EQ(u32, 4294836225u);
+        STRATUM_EXPECT_FALSE(core::checked_mul<uint32_t>(65536u, 65536u, u32));
+
+        uint64_t u64 = 0;
+        STRATUM_EXPECT_TRUE(core::checked_add<uint64_t>(std::numeric_limits<uint64_t>::max() - 5ULL, 5ULL, u64));
+        STRATUM_EXPECT_EQ(u64, std::numeric_limits<uint64_t>::max());
+        STRATUM_EXPECT_FALSE(core::checked_add<uint64_t>(std::numeric_limits<uint64_t>::max() - 5ULL, 6ULL, u64));
+        STRATUM_EXPECT_TRUE(core::checked_mul<uint64_t>(std::numeric_limits<uint64_t>::max(), 1ULL, u64));
+        STRATUM_EXPECT_EQ(u64, std::numeric_limits<uint64_t>::max());
+        STRATUM_EXPECT_FALSE(core::checked_mul<uint64_t>((std::numeric_limits<uint64_t>::max() / 2ULL) + 1ULL, 2ULL, u64));
+
+        size_t sz = 0;
+        STRATUM_EXPECT_FALSE(core::checked_add<size_t>(std::numeric_limits<size_t>::max(), 1u, sz));
+        STRATUM_EXPECT_FALSE(core::checked_mul<size_t>(std::numeric_limits<size_t>::max(), 2u, sz));
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 int main() {

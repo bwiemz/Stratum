@@ -22,9 +22,10 @@ target_link_libraries(stratum_audio
     PUBLIC
         stratum_core
         stratum_ecs
-    PRIVATE
-        pthread
 )
+if(NOT WIN32)
+    target_link_libraries(stratum_audio PRIVATE pthread)
+endif()
 
 if(STRATUM_NO_SDL3)
     target_compile_definitions(stratum_audio PRIVATE STRATUM_NO_SDL3=1)

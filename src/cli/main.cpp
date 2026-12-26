@@ -3,6 +3,7 @@
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/gpu_backend.hpp"
@@ -44,6 +45,7 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  assets <scan|list|deps|reimport> ...   Manage asset UUIDs, .stmeta sidecars, and dependency graph\n"
         "  cook <scene.stscene> [--cache <dir>]   Incrementally cook scene assets into cache\n"
         "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
+        "                        [--deploy] [--target auto|linux|windows|all]\n"
         "                                         Build relocatable standalone bundle with cooked assets\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
@@ -781,7 +783,8 @@ int cmd_mcp(int argc, char** argv) {
         }
     }
 
-    // Redirect ALL engine logs strictly to stderr so stdout carries 100% pure JSON-RPC 2.0!
+    // Redirect ALL engine logs strictly to stderr & ensure binary stdio for exact Content-Length framing!
+    stratum::core::os_set_stdio_binary();
     stratum::set_log_stderr_only(true);
 
     int rc = 0;

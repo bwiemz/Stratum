@@ -1,4 +1,5 @@
 #include "stratum/runtime/replay.hpp"
+#include "stratum/core/os.hpp"
 
 #include "stratum/ecs/components.hpp"
 
@@ -434,7 +435,7 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
     }
 
     std::filesystem::path tmp_path = path;
-    tmp_path += ".tmp";
+    tmp_path += "." + std::to_string(core::os_pid()) + ".tmp";
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -452,11 +453,10 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
         }
     }
 
-    std::filesystem::rename(tmp_path, path, ec);
-    if (ec) {
+    if (auto st = core::os_atomic_replace_file(tmp_path, path); !st) {
         std::filesystem::remove(tmp_path, ec);
         return std::unexpected(make_error(
-            ErrorCode::IoError, "Failed to commit replay file '" + path.string() + "'"));
+            ErrorCode::IoError, "Failed to commit replay file '" + path.string() + "': " + st.error().message));
     }
     return {};
 }

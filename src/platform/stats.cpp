@@ -6,8 +6,20 @@
 #include <string>
 #include <string_view>
 
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+    #include <psapi.h>
+#endif
+
 namespace stratum::platform {
 
+#if !defined(_WIN32)
 namespace {
 
 bool parse_kb_line(std::string_view line, std::string_view prefix, uint64_t& out_bytes) noexcept {
@@ -31,9 +43,22 @@ bool parse_kb_line(std::string_view line, std::string_view prefix, uint64_t& out
 }
 
 } // namespace
+#endif
 
 ProcessMemoryStats query_process_memory() {
     ProcessMemoryStats stats;
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (::GetProcessMemoryInfo(::GetCurrentProcess(),
+                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                               sizeof(pmc))) {
+        stats.rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
+        stats.peak_rss_bytes = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
+        stats.virtual_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+    }
+    return stats;
+#else
     std::ifstream file("/proc/self/status");
     if (!file.is_open()) {
         return stats;
@@ -52,6 +77,7 @@ ProcessMemoryStats query_process_memory() {
         }
     }
     return stats;
+#endif
 }
 
 } // namespace stratum::platform

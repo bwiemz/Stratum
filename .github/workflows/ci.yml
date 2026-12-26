@@ -118,3 +118,33 @@ jobs:
             --baseline benchmarks/baselines/default_baseline.json \
             --max-frame-ratio 3.0 \
             --max-mem-ratio 2.0
+
+  windows-msvc:
+    name: Windows MSVC (CPU-Only Release / WERROR)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify Ninja and CMake
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+
+      - name: Configure Windows MSVC CPU-Only Release
+        shell: cmd
+        run: cmake --preset msvc-cpu-only-release
+
+      - name: Build Windows MSVC CPU-Only Release
+        shell: cmd
+        run: cmake --build --preset msvc-cpu-only-release -j
+
+      - name: Run Windows MSVC CPU-Only test suite
+        shell: cmd
+        run: ctest --preset msvc-cpu-only-release

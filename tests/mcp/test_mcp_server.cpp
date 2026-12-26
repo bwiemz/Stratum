@@ -1,4 +1,5 @@
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/gpu_backend.hpp"
@@ -6,6 +7,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,10 +16,22 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <thread>
 #include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace stratum;
 using stratum::scene::JsonValue;
@@ -32,7 +46,7 @@ struct TempDir {
         static uint64_t counter = 0;
         path = fs::temp_directory_path() /
                (std::string("stratum_") + prefix + "_" +
-                std::to_string(static_cast<long long>(::getpid())) + "_" +
+                std::to_string(stratum::core::os_pid()) + "_" +
                 std::to_string(++counter));
         std::error_code ec;
         fs::remove_all(path, ec);
@@ -113,9 +127,97 @@ void write_minimal_glb(const fs::path& out_path) {
     ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
 }
 
+#ifdef _WIN32
+std::string build_win32_cmdline(const std::vector<std::string>& args) {
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        const std::string& a = args[i];
+        if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos) {
+            cmdline += a;
+        } else {
+            cmdline.push_back('"');
+            size_t bs = 0;
+            for (char c : a) {
+                if (c == '\\') {
+                    ++bs;
+                } else if (c == '"') {
+                    cmdline.append(bs * 2 + 1, '\\');
+                    cmdline.push_back('"');
+                    bs = 0;
+                } else {
+                    cmdline.append(bs, '\\');
+                    bs = 0;
+                    cmdline.push_back(c);
+                }
+            }
+            cmdline.append(bs * 2, '\\');
+            cmdline.push_back('"');
+        }
+    }
+    return cmdline;
+}
+#endif
+
 int run_process_capture(const std::vector<std::string>& args,
                         std::string* out_stdout = nullptr,
                         std::string* out_stderr = nullptr) {
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_r = nullptr, out_w = nullptr;
+    HANDLE err_r = nullptr, err_w = nullptr;
+    if (!::CreatePipe(&out_r, &out_w, &sa, 0) || !::CreatePipe(&err_r, &err_w, &sa, 0)) {
+        if (out_r) ::CloseHandle(out_r);
+        if (out_w) ::CloseHandle(out_w);
+        if (err_r) ::CloseHandle(err_r);
+        if (err_w) ::CloseHandle(err_w);
+        return -1;
+    }
+    ::SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    ::SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+
+    PROCESS_INFORMATION pi{};
+    std::string cmdline = build_win32_cmdline(args);
+    const BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
+                                     nullptr, nullptr, &si, &pi);
+    ::CloseHandle(out_w);
+    ::CloseHandle(err_w);
+    if (!ok) {
+        ::CloseHandle(out_r);
+        ::CloseHandle(err_r);
+        return -1;
+    }
+
+    auto drain = [](HANDLE h, std::string* dst) {
+        char buf[4096];
+        DWORD n = 0;
+        while (::ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            if (dst) dst->append(buf, static_cast<size_t>(n));
+        }
+        ::CloseHandle(h);
+    };
+    std::thread out_t(drain, out_r, out_stdout);
+    std::thread err_t(drain, err_r, out_stderr);
+    out_t.join();
+    err_t.join();
+
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
     if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) return -1;
@@ -149,6 +251,7 @@ int run_process_capture(const std::vector<std::string>& args,
     int status = 0;
     ::waitpid(pid, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
 }
 
 // Persistent interactive stdio pipe client for `stratum mcp`
@@ -157,6 +260,53 @@ public:
     ~McpPipeClient() { close_and_wait(); }
 
     bool start(const std::vector<std::string>& args) {
+#ifdef _WIN32
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE in_r = nullptr, in_w = nullptr;
+        HANDLE out_r = nullptr, out_w = nullptr;
+        HANDLE err_r = nullptr, err_w = nullptr;
+        if (!::CreatePipe(&in_r, &in_w, &sa, 0) ||
+            !::CreatePipe(&out_r, &out_w, &sa, 0) ||
+            !::CreatePipe(&err_r, &err_w, &sa, 0)) {
+            if (in_r) ::CloseHandle(in_r); if (in_w) ::CloseHandle(in_w);
+            if (out_r) ::CloseHandle(out_r); if (out_w) ::CloseHandle(out_w);
+            if (err_r) ::CloseHandle(err_r); if (err_w) ::CloseHandle(err_w);
+            return false;
+        }
+        ::SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+        ::SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        ::SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_r;
+        si.hStdOutput = out_w;
+        si.hStdError = err_w;
+
+        PROCESS_INFORMATION pi{};
+        std::string cmdline = build_win32_cmdline(args);
+        const BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
+                                         nullptr, nullptr, &si, &pi);
+        ::CloseHandle(in_r);
+        ::CloseHandle(out_w);
+        ::CloseHandle(err_w);
+        if (!ok) {
+            ::CloseHandle(in_w);
+            ::CloseHandle(out_r);
+            ::CloseHandle(err_r);
+            return false;
+        }
+        ::CloseHandle(pi.hThread);
+        proc_ = pi.hProcess;
+        stdin_h_ = in_w;
+        stdout_h_ = out_r;
+        stderr_h_ = err_r;
+        return true;
+#else
         int in_p[2]{-1, -1};
         int out_p[2]{-1, -1};
         int err_p[2]{-1, -1};
@@ -183,14 +333,22 @@ public:
         stdout_fd_ = out_p[0];
         stderr_fd_ = err_p[0];
         return pid_ > 0;
+#endif
     }
 
     bool write_all(std::string_view data) {
         size_t sent = 0;
         while (sent < data.size()) {
+#ifdef _WIN32
+            DWORD n = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - sent, 65536u));
+            if (!::WriteFile(stdin_h_, data.data() + sent, chunk, &n, nullptr) || n == 0) return false;
+            sent += static_cast<size_t>(n);
+#else
             const ssize_t n = ::write(stdin_fd_, data.data() + sent, data.size() - sent);
             if (n <= 0) return false;
             sent += static_cast<size_t>(n);
+#endif
         }
         return true;
     }
@@ -199,8 +357,13 @@ public:
         out_line.clear();
         char ch = 0;
         while (true) {
+#ifdef _WIN32
+            DWORD n = 0;
+            if (!::ReadFile(stdout_h_, &ch, 1, &n, nullptr) || n == 0) return !out_line.empty();
+#else
             const ssize_t n = ::read(stdout_fd_, &ch, 1);
             if (n <= 0) return !out_line.empty();
+#endif
             if (ch == '\n') return true;
             if (ch != '\r') out_line.push_back(ch);
         }
@@ -210,9 +373,16 @@ public:
         out.resize(count);
         size_t got = 0;
         while (got < count) {
+#ifdef _WIN32
+            DWORD n = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(count - got, 65536u));
+            if (!::ReadFile(stdout_h_, out.data() + got, chunk, &n, nullptr) || n == 0) return false;
+            got += static_cast<size_t>(n);
+#else
             const ssize_t n = ::read(stdout_fd_, out.data() + got, count - got);
             if (n <= 0) return false;
             got += static_cast<size_t>(n);
+#endif
         }
         return true;
     }
@@ -289,6 +459,34 @@ public:
     }
 
     int close_and_wait(std::string* out_stderr = nullptr) {
+#ifdef _WIN32
+        if (!proc_) return exit_code_;
+        if (stdin_h_) { ::CloseHandle(stdin_h_); stdin_h_ = nullptr; }
+        if (stdout_h_) {
+            char leftover[64];
+            DWORD rem = 0;
+            const BOOL ok = ::ReadFile(stdout_h_, leftover, sizeof(leftover), &rem, nullptr);
+            STRATUM_EXPECT_TRUE(!ok || rem == 0);
+            ::CloseHandle(stdout_h_);
+            stdout_h_ = nullptr;
+        }
+        if (stderr_h_) {
+            char buf[4096];
+            DWORD n = 0;
+            while (::ReadFile(stderr_h_, buf, sizeof(buf), &n, nullptr) && n > 0) {
+                if (out_stderr) out_stderr->append(buf, static_cast<size_t>(n));
+            }
+            ::CloseHandle(stderr_h_);
+            stderr_h_ = nullptr;
+        }
+        ::WaitForSingleObject(proc_, INFINITE);
+        DWORD code = 1;
+        ::GetExitCodeProcess(proc_, &code);
+        ::CloseHandle(proc_);
+        proc_ = nullptr;
+        exit_code_ = static_cast<int>(code);
+        return exit_code_;
+#else
         if (pid_ <= 0) return exit_code_;
         if (stdin_fd_ >= 0) { ::close(stdin_fd_); stdin_fd_ = -1; }
         // Confirm ZERO stray bytes remain on stdout!
@@ -313,13 +511,21 @@ public:
         pid_ = -1;
         exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         return exit_code_;
+#endif
     }
 
 private:
+#ifdef _WIN32
+    HANDLE proc_ = nullptr;
+    HANDLE stdin_h_ = nullptr;
+    HANDLE stdout_h_ = nullptr;
+    HANDLE stderr_h_ = nullptr;
+#else
     pid_t pid_ = -1;
     int stdin_fd_ = -1;
     int stdout_fd_ = -1;
     int stderr_fd_ = -1;
+#endif
     int exit_code_ = -1;
 };
 

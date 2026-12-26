@@ -6,6 +6,7 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -24,8 +25,19 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -36,7 +48,7 @@ struct TempDir {
     explicit TempDir(const char* prefix) {
         static uint64_t seq = 0;
         path = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" + std::to_string(++seq));
+               (std::string(prefix) + "_" + std::to_string(stratum::core::os_pid()) + "_" + std::to_string(++seq));
         std::error_code ec;
         fs::remove_all(path, ec);
         fs::create_directories(path, ec);
@@ -993,6 +1005,20 @@ STRATUM_TEST(cli_stratum_import_json_and_direct_glb_loading) {
 
         const fs::path cap_path = tmp.path / "cli_stdout.txt";
         std::fflush(stdout);
+#ifdef _WIN32
+        const int kStdoutFd = ::_fileno(stdout);
+        const int saved_fd = ::_dup(kStdoutFd);
+        FILE* cap_f = std::fopen(cap_path.string().c_str(), "wb");
+        if (cap_f) {
+            ::_dup2(::_fileno(cap_f), kStdoutFd);
+        }
+        const int exit_rc = stratum::cli::run_authoring_cli(static_cast<int>(cargv.size()), cargv.data());
+        std::fflush(stdout);
+        if (saved_fd >= 0) {
+            ::_dup2(saved_fd, kStdoutFd);
+            ::_close(saved_fd);
+        }
+#else
         const int saved_fd = ::dup(STDOUT_FILENO);
         FILE* cap_f = std::fopen(cap_path.c_str(), "wb");
         if (cap_f) {
@@ -1004,6 +1030,7 @@ STRATUM_TEST(cli_stratum_import_json_and_direct_glb_loading) {
             ::dup2(saved_fd, STDOUT_FILENO);
             ::close(saved_fd);
         }
+#endif
         if (cap_f) {
             std::fclose(cap_f);
         }
@@ -1042,6 +1069,47 @@ STRATUM_TEST(cli_stratum_import_json_and_direct_glb_loading) {
     const fs::path addon = fs::path(STRATUM_TEST_SOURCE_DIR) / "tools" / "blender" / "stratum_bridge.py";
     STRATUM_EXPECT_TRUE(fs::exists(addon));
     auto run_py = [](const std::vector<std::string>& args) -> int {
+#ifdef _WIN32
+        std::string cmdline;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) cmdline.push_back(' ');
+            const std::string& a = args[i];
+            if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos) {
+                cmdline += a;
+            } else {
+                cmdline.push_back('"');
+                size_t bs = 0;
+                for (char c : a) {
+                    if (c == '\\') {
+                        ++bs;
+                    } else if (c == '"') {
+                        cmdline.append(bs * 2 + 1, '\\');
+                        cmdline.push_back('"');
+                        bs = 0;
+                    } else {
+                        cmdline.append(bs, '\\');
+                        bs = 0;
+                        cmdline.push_back(c);
+                    }
+                }
+                cmdline.append(bs * 2, '\\');
+                cmdline.push_back('"');
+            }
+        }
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0,
+                              nullptr, nullptr, &si, &pi)) {
+            return -1;
+        }
+        ::WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        ::GetExitCodeProcess(pi.hProcess, &exit_code);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        return static_cast<int>(exit_code);
+#else
         const pid_t pid = ::fork();
         if (pid == 0) {
             std::vector<char*> cargs;
@@ -1054,12 +1122,18 @@ STRATUM_TEST(cli_stratum_import_json_and_direct_glb_loading) {
         int status = 0;
         ::waitpid(pid, &status, 0);
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
     };
+#ifdef _WIN32
+    constexpr const char* kPyExe = "python";
+#else
+    constexpr const char* kPyExe = "python3";
+#endif
     const fs::path tmp_pyc = tmp.path / "stratum_bridge.pyc";
-    STRATUM_EXPECT_EQ(run_py({"python3", "-B", "-c",
+    STRATUM_EXPECT_EQ(run_py({kPyExe, "-B", "-c",
                               "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
                               addon.string(), tmp_pyc.string()}), 0);
-    STRATUM_EXPECT_EQ(run_py({"python3", "-B", addon.string(), "--self-test"}), 0);
+    STRATUM_EXPECT_EQ(run_py({kPyExe, "-B", addon.string(), "--self-test"}), 0);
 #endif
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

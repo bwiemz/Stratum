@@ -3,6 +3,7 @@
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/hash.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -15,7 +16,6 @@
 #include <format>
 #include <fstream>
 #include <sstream>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -84,7 +84,8 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
         if (kind == "vm" || kind == "script" || kind == "stscript") {
             return false;
         }
-        return kind == "module" || kind == "native" || p.extension() == ".so";
+        return kind == "module" || kind == "native" ||
+               core::os_is_shared_library_extension(p.extension().string());
     };
 
     for (const scene::SceneEntity& se : doc.entities) {
@@ -311,7 +312,7 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
 
     static std::atomic<uint64_t> s_tmp_counter{0};
     const uint64_t seq = s_tmp_counter.fetch_add(1, std::memory_order_relaxed);
-    const long pid = static_cast<long>(::getpid());
+    const uint64_t pid = core::os_pid();
 
     std::filesystem::path tmp_path = path;
     tmp_path += std::format(".{}.{}.tmp", pid, seq);
@@ -331,11 +332,9 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
         }
     }
 
-    std::error_code ren_ec;
-    std::filesystem::rename(tmp_path, path, ren_ec);
-    if (ren_ec) {
+    if (auto st = core::os_atomic_replace_file(tmp_path, path); !st) {
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic rename failed: " + ren_ec.message()));
+                                          "Atomic rename failed: " + st.error().message));
     }
     tmp_guard.release();
 
@@ -387,7 +386,7 @@ Status LiveSceneSync::write_autosave(const std::filesystem::path& scene_path,
     static std::atomic<uint64_t> s_auto_tmp_seq{0};
     const uint64_t seq = s_auto_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     std::filesystem::path tmp_path = auto_path;
-    tmp_path += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), seq);
+    tmp_path += std::format(".{}.{}.tmp", core::os_pid(), seq);
     TempFileGuard tmp_guard(tmp_path);
 
     {
@@ -404,11 +403,9 @@ Status LiveSceneSync::write_autosave(const std::filesystem::path& scene_path,
         }
     }
 
-    std::error_code ren_ec;
-    std::filesystem::rename(tmp_path, auto_path, ren_ec);
-    if (ren_ec) {
+    if (auto st = core::os_atomic_replace_file(tmp_path, auto_path); !st) {
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic autosave rename failed: " + ren_ec.message()));
+                                          "Atomic autosave rename failed: " + st.error().message));
     }
     tmp_guard.release();
     return {};
