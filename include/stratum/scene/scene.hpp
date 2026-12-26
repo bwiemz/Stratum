@@ -9,6 +9,7 @@
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene_migration.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -184,6 +185,74 @@ struct SceneNavObstacle {
     constexpr bool operator==(const SceneNavObstacle&) const = default;
 };
 
+struct SceneParticleEmitter {
+    uint32_t seed = 1337u;
+    uint32_t max_particles = 256u;
+    float spawn_rate = 24.0f;
+    uint32_t burst_count = 0u;
+    float burst_interval = 0.0f;
+    float lifetime_min = 0.6f;
+    float lifetime_max = 1.4f;
+    uint8_t shape = 0u; // 0=Point, 1=Sphere, 2=Cone, 3=Box, 4=Circle
+    float shape_radius = 0.35f;
+    float cone_angle_deg = 25.0f;
+    Float3 box_extents{0.5f, 0.5f, 0.5f};
+    Float3 emit_direction{0.0f, 1.0f, 0.0f};
+    float speed_min = 1.0f;
+    float speed_max = 2.5f;
+    float spread_deg = 15.0f;
+    float gravity_scale = 0.0f;
+    float drag = 0.25f;
+    float angular_vel_min = -1.5f;
+    float angular_vel_max = 1.5f;
+    uint8_t space = 0u;      // 0=World, 1=Local
+    uint8_t blend_mode = 0u; // 0=Additive, 1=AlphaBlend
+    float soft_fade_dist = 0.4f;
+
+    std::array<Float4, 4> color_keys{
+        Float4{1.0f, 0.92f, 0.65f, 1.0f},
+        Float4{1.0f, 0.48f, 0.12f, 0.85f},
+        Float4{0.65f, 0.16f, 0.04f, 0.35f},
+        Float4{0.20f, 0.05f, 0.02f, 0.0f}
+    };
+    std::array<float, 4> color_times{0.0f, 0.35f, 0.72f, 1.0f};
+    uint32_t color_key_count = 4u;
+
+    std::array<float, 4> size_keys{0.16f, 0.28f, 0.18f, 0.04f};
+    std::array<float, 4> size_times{0.0f, 0.25f, 0.70f, 1.0f};
+    uint32_t size_key_count = 4u;
+
+    uint8_t sub_emitter_trigger = 0u; // 0=None, 1=OnDeath, 2=OnBirth
+    uint32_t sub_emitter_count = 3u;
+    float sub_emitter_speed_min = 1.2f;
+    float sub_emitter_speed_max = 3.0f;
+    float sub_emitter_lifetime_min = 0.25f;
+    float sub_emitter_lifetime_max = 0.55f;
+    float sub_emitter_size_start = 0.10f;
+    float sub_emitter_size_end = 0.01f;
+    Float4 sub_emitter_color_start{1.0f, 0.88f, 0.42f, 1.0f};
+    Float4 sub_emitter_color_end{1.0f, 0.22f, 0.02f, 0.0f};
+    float sub_emitter_gravity_scale = 0.6f;
+    float sub_emitter_drag = 0.4f;
+    std::string sub_emitter_target;
+
+    bool ribbon_enabled = false;
+    uint32_t ribbon_max_points = 32u;
+    float ribbon_lifetime = 0.65f;
+    float ribbon_min_dist = 0.05f;
+    float ribbon_width_start = 0.22f;
+    float ribbon_width_end = 0.02f;
+    Float4 ribbon_color_start{1.0f, 0.78f, 0.25f, 0.95f};
+    Float4 ribbon_color_end{0.95f, 0.32f, 0.05f, 0.0f};
+
+    std::string texture_uri;
+    bool looping = true;
+    bool enabled = true;
+    bool use_gpu_compute = true;
+
+    bool operator==(const SceneParticleEmitter&) const = default;
+};
+
 struct SceneEntity {
     EntityId id{};
     std::string name;
@@ -198,6 +267,7 @@ struct SceneEntity {
     std::optional<SceneCharacterController> character_controller;
     std::optional<SceneNavAgent> nav_agent;
     std::optional<SceneNavObstacle> nav_obstacle;
+    std::optional<SceneParticleEmitter> particle_emitter;
     std::optional<SceneSkeleton> skeleton;
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;

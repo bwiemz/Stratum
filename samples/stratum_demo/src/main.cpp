@@ -39,6 +39,7 @@ struct DemoOptions {
     bool nextgen = false;
     bool sun_only = false;
     bool no_morph = false;
+    bool no_particles = false;
     bool frames_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
@@ -63,6 +64,7 @@ void print_usage(const char* argv0) {
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
+                 "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -94,6 +96,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
             opts.no_morph = true;
+        } else if (arg == "--no-particles") {
+            opts.no_particles = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.frames)) return false;
             opts.frames_specified = true;
@@ -195,6 +199,9 @@ int main(int argc, char** argv) {
     uint32_t crowd_agent_count = 0u;
     float crowd_total_travel = 0.0f;
     float crowd_min_clear = 99.0f;
+    uint32_t particles_alive = 0u;
+    uint64_t sub_emits = 0u;
+    uint32_t ribbon_verts = 0u;
 
     {
         runtime::EngineRuntime rt;
@@ -204,6 +211,7 @@ int main(int argc, char** argv) {
         cfg.enable_animation = true;
         cfg.enable_ui = true;
         cfg.enable_audio = true;
+        cfg.enable_particles = !opts.no_particles;
         cfg.width = opts.width;
         cfg.height = opts.height;
         cfg.title = "Stratum Citadel Demo";
@@ -212,6 +220,7 @@ int main(int argc, char** argv) {
 
         ecs::Entity player_ent = ecs::Entity::null();
         ecs::Entity brazier_ent = ecs::Entity::null();
+        ecs::Entity crystal_vfx_ent = ecs::Entity::null();
         ecs::Entity orb_ent = ecs::Entity::null();
         physics::CharacterController cc;
         Vec3 start_pos = Vec3::zero();
@@ -258,6 +267,9 @@ int main(int argc, char** argv) {
             }
             if (auto it = r.entity_map().lights.find("ForgeBrazier"); it != r.entity_map().lights.end()) {
                 brazier_ent = it->second;
+            }
+            if (auto it = r.entity_map().entities.find("CrystalBeaconVfx"); it != r.entity_map().entities.end()) {
+                crystal_vfx_ent = it->second;
             }
             if (auto it = r.entity_map().entities.find("PhysicsOrb"); it != r.entity_map().entities.end()) {
                 orb_ent = it->second;
@@ -559,6 +571,9 @@ int main(int argc, char** argv) {
                             r.physics().apply_impulse(rb->body_handle, Vec3(1.8f, 2.2f, -0.6f));
                         }
                     }
+                    if (!opts.no_particles && crystal_vfx_ent.is_valid()) {
+                        r.trigger_particle_burst(crystal_vfx_ent, 28u);
+                    }
                     if (r.audio() && r.audio()->is_initialized() && chime_clip_id != 0) {
                         const auto vh = r.audio()->play_clip(chime_clip_id, 0.85f, 1.0f, false, true, last_pos);
                         if (vh != audio::kInvalidVoice) {
@@ -746,6 +761,11 @@ int main(int argc, char** argv) {
             }
         }
 
+        const particles::ParticleSystemStats pstats = rt.particles().stats();
+        particles_alive = pstats.particles_alive;
+        sub_emits = pstats.sub_emits;
+        ribbon_verts = pstats.ribbon_verts;
+
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
         crowd.clear();
@@ -759,7 +779,8 @@ int main(int argc, char** argv) {
         "StratumDemo | adv_lighting=%s | local_lights=%u | player_disp=%.2f | root_motion_dist=%.2f | "
         "ik2_err=%.5f | fabrik_err=%.5f | anim_events=%u | audio_voices=%u | morph_w=%.2f | "
         "checkpoint=%s | replay_ok=%s | nav_polys=%u | nav_detour=%s | crowd_agents=%u | "
-        "crowd_travel=%.2f | crowd_min_clear=%.3f | live_bytes=%llu\n",
+        "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
+        "ribbon_verts=%u | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -776,6 +797,9 @@ int main(int argc, char** argv) {
         crowd_agent_count,
         crowd_total_travel,
         crowd_min_clear,
+        particles_alive,
+        static_cast<unsigned long long>(sub_emits),
+        ribbon_verts,
         static_cast<unsigned long long>(live_bytes));
     if (live_bytes != 0ULL || !replay_verified) {
         if (live_bytes != 0ULL) {

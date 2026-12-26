@@ -1,0 +1,345 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuParticle {
+    vec4 pos_age;             // xyz = pos, w = age_sec
+    vec4 vel_lifetime;        // xyz = vel, w = max_lifetime (>0 => alive)
+    vec4 color;               // current evaluated rgba
+    vec4 size_rot_ang_flags;  // x = size, y = rot_rad, z = ang_vel, w = flags (bit0: is_sub)
+};
+
+struct GpuEmitterSimParams {
+    vec4 emitter_pos_dt;      // xyz = world pos, w = dt
+    vec4 gravity_scale;       // xyz = world gravity, w = gravity_scale
+    vec4 emit_dir_drag;       // xyz = emit direction, w = drag
+    vec4 box_extents_radius;  // xyz = box half-extents, w = shape_radius
+    vec4 speed_life;          // x=speed_min, y=speed_max, z=life_min, w=life_max
+    vec4 cone_spread_ang;     // x=cone_rad, y=spread_rad, z=ang_min, w=ang_max
+    vec4 color_keys[4];
+    vec4 color_times;
+    vec4 size_keys;
+    vec4 size_times;
+    vec4 sub_color_start;
+    vec4 sub_color_end;
+    vec4 sub_speed_life;      // x=spd_min, y=spd_max, z=life_min, w=life_max
+    vec4 sub_size_grav_drag;  // x=size_s, y=size_e, z=grav_scale, w=drag
+    vec4 rot_col0;
+    vec4 rot_col1;
+    vec4 rot_col2;
+    uint base_slot;
+    uint parent_cap;
+    uint sub_slots;
+    uint ring_cursor;
+    uint spawn_count;
+    uint base_seed;
+    uint total_spawned_lo;
+    uint tick_index;
+    uint shape;
+    uint space_local;
+    uint color_key_count;
+    uint size_key_count;
+    uint sub_trigger;
+    uint count_alive_this_tick;
+    uint pad1;
+    uint pad2;
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticlePoolBuffer {
+    GpuParticle particles[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer EmitterParamsBuffer {
+    GpuEmitterSimParams params[];
+};
+
+layout(std430, set = 0, binding = 2) buffer ParticleStatsBuffer {
+    uint alive_count;
+    uint sub_emits;
+    uint pad0;
+    uint pad1;
+} stats_buf;
+
+layout(push_constant) uniform SimPush {
+    uint param_index;
+} pc;
+
+const float kTwoPi = 6.28318530718;
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float pcg_unorm(inout uint state) {
+    state = pcg_hash(state);
+    return float(state & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float pcg_range(inout uint state, float lo, float hi) {
+    return lo + (hi - lo) * pcg_unorm(state);
+}
+
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float ls = dot(v, v);
+    if (ls > 1e-12) {
+        return v * inversesqrt(ls);
+    }
+    return fallback;
+}
+
+void build_basis(vec3 dir, out vec3 out_right, out vec3 out_up, out vec3 out_fwd) {
+    out_fwd = safe_normalize(dir, vec3(0.0, 1.0, 0.0));
+    vec3 ref = (abs(out_fwd.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    out_right = safe_normalize(cross(ref, out_fwd), vec3(1.0, 0.0, 0.0));
+    out_up = cross(out_fwd, out_right);
+}
+
+vec3 perturb_direction(vec3 base_dir, float max_angle_rad, inout uint rng) {
+    if (max_angle_rad <= 1e-5) {
+        return base_dir;
+    }
+    vec3 right, up, fwd;
+    build_basis(base_dir, right, up, fwd);
+    float u1 = pcg_unorm(rng);
+    float u2 = pcg_unorm(rng);
+    float cos_max = cos(max_angle_rad);
+    float cos_theta = 1.0 + u1 * (cos_max - 1.0);
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    float phi = kTwoPi * u2;
+    return safe_normalize(fwd * cos_theta + (right * cos(phi) + up * sin(phi)) * sin_theta, fwd);
+}
+
+vec3 sample_uniform_sphere_dir(inout uint rng) {
+    float u = pcg_unorm(rng);
+    float v = pcg_unorm(rng);
+    float z = 1.0 - 2.0 * u;
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    float phi = kTwoPi * v;
+    return vec3(r * cos(phi), z, r * sin(phi));
+}
+
+vec4 eval_color_curve(GpuEmitterSimParams ep, float u) {
+    uint n = clamp(ep.color_key_count, 1u, 4u);
+    float t = clamp(u, 0.0, 1.0);
+    if (n == 1u || t <= ep.color_times[0]) {
+        return ep.color_keys[0];
+    }
+    for (uint i = 0u; i + 1u < n; ++i) {
+        if (t <= ep.color_times[i + 1u]) {
+            float span = ep.color_times[i + 1u] - ep.color_times[i];
+            float f = (span > 1e-6) ? clamp((t - ep.color_times[i]) / span, 0.0, 1.0) : 1.0;
+            return mix(ep.color_keys[i], ep.color_keys[i + 1u], f);
+        }
+    }
+    return ep.color_keys[n - 1u];
+}
+
+float eval_size_curve(GpuEmitterSimParams ep, float u) {
+    uint n = clamp(ep.size_key_count, 1u, 4u);
+    float t = clamp(u, 0.0, 1.0);
+    if (n == 1u || t <= ep.size_times[0]) {
+        return max(0.0, ep.size_keys[0]);
+    }
+    for (uint i = 0u; i + 1u < n; ++i) {
+        if (t <= ep.size_times[i + 1u]) {
+            float span = ep.size_times[i + 1u] - ep.size_times[i];
+            float f = (span > 1e-6) ? clamp((t - ep.size_times[i]) / span, 0.0, 1.0) : 1.0;
+            return max(0.0, mix(ep.size_keys[i], ep.size_keys[i + 1u], f));
+        }
+    }
+    return max(0.0, ep.size_keys[n - 1u]);
+}
+
+void spawn_inline_children(GpuEmitterSimParams ep, uint parent_slot, vec3 origin, uint event_seed, inout uint local_sub_emits) {
+    if (ep.sub_slots == 0u) return;
+    uint child_base = ep.base_slot + ep.parent_cap + parent_slot * ep.sub_slots;
+    for (uint c = 0u; c < ep.sub_slots; ++c) {
+        uint rng = pcg_hash(event_seed ^ (c * 2654435761u + 0xA511E9B3u));
+        vec3 dir = sample_uniform_sphere_dir(rng);
+        float spd = pcg_range(rng, ep.sub_speed_life.x, ep.sub_speed_life.y);
+        float life = pcg_range(rng, ep.sub_speed_life.z, ep.sub_speed_life.w);
+        float init_rot = pcg_range(rng, 0.0, kTwoPi);
+
+        GpuParticle cp;
+        cp.pos_age = vec4(origin, 0.0);
+        cp.vel_lifetime = vec4(dir * spd, life);
+        cp.color = ep.sub_color_start;
+        cp.size_rot_ang_flags = vec4(ep.sub_size_grav_drag.x, init_rot, 0.0, 1.0);
+        particles[child_base + c] = cp;
+        local_sub_emits += 1u;
+    }
+}
+
+void main() {
+    GpuEmitterSimParams ep = params[pc.param_index];
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= ep.parent_cap) {
+        return;
+    }
+
+    float dt = ep.emitter_pos_dt.w;
+    uint local_sub_emits = 0u;
+
+    // 1. Advance existing child sub-particles owned by this parent slot (zero race conditions!)
+    if (ep.sub_slots > 0u) {
+        vec3 sub_grav = ep.gravity_scale.xyz * ep.sub_size_grav_drag.z;
+        float sub_damp = max(0.0, 1.0 - ep.sub_size_grav_drag.w * dt);
+        uint child_base = ep.base_slot + ep.parent_cap + gid * ep.sub_slots;
+        for (uint c = 0u; c < ep.sub_slots; ++c) {
+            GpuParticle cp = particles[child_base + c];
+            if (cp.vel_lifetime.w > 0.0) {
+                float new_age = cp.pos_age.w + dt;
+                if (new_age >= cp.vel_lifetime.w) {
+                    cp.vel_lifetime.w = 0.0;
+                    cp.color.a = 0.0;
+                    cp.size_rot_ang_flags.x = 0.0;
+                } else {
+                    vec3 vel = (cp.vel_lifetime.xyz + sub_grav * dt) * sub_damp;
+                    vec3 pos = cp.pos_age.xyz + vel * dt;
+                    if (any(isnan(vel)) || any(isinf(vel)) || any(isnan(pos)) || any(isinf(pos))) {
+                        cp.vel_lifetime.w = 0.0;
+                        cp.color.a = 0.0;
+                        cp.size_rot_ang_flags.x = 0.0;
+                    } else {
+                        float t = clamp(new_age / cp.vel_lifetime.w, 0.0, 1.0);
+                        cp.pos_age = vec4(pos, new_age);
+                        cp.vel_lifetime.xyz = vel;
+                        cp.color = mix(ep.sub_color_start, ep.sub_color_end, t);
+                        cp.size_rot_ang_flags.x = max(0.0, mix(ep.sub_size_grav_drag.x, ep.sub_size_grav_drag.y, t));
+                    }
+                }
+                particles[child_base + c] = cp;
+            }
+        }
+    }
+
+    // 2. Spawn or integrate this parent particle slot deterministically
+    uint p_idx = ep.base_slot + gid;
+    uint rel = (gid + ep.parent_cap - ep.ring_cursor) % ep.parent_cap;
+    if (rel < ep.spawn_count) {
+        uint spawn_ordinal = ep.total_spawned_lo + rel;
+        uint rng = pcg_hash(ep.base_seed ^ (spawn_ordinal * 0x9E3779B9u) ^ (gid * 1664525u + 1013904223u));
+
+        vec3 base_dir = safe_normalize(ep.emit_dir_drag.xyz, vec3(0.0, 1.0, 0.0));
+        vec3 local_pos = vec3(0.0);
+        vec3 local_dir = base_dir;
+
+        if (ep.shape == 0u) {
+            // Point
+            local_pos = vec3(0.0);
+            local_dir = perturb_direction(base_dir, ep.cone_spread_ang.y, rng);
+        } else if (ep.shape == 1u) {
+            // Sphere
+            vec3 sdir = sample_uniform_sphere_dir(rng);
+            float u = pcg_unorm(rng);
+            float rad = ep.box_extents_radius.w * pow(max(u, 0.0), 1.0 / 3.0);
+            local_pos = sdir * rad;
+            local_dir = sdir;
+        } else if (ep.shape == 2u) {
+            // Cone
+            vec3 right, up, fwd;
+            build_basis(base_dir, right, up, fwd);
+            float r = ep.box_extents_radius.w * sqrt(pcg_unorm(rng));
+            float theta = kTwoPi * pcg_unorm(rng);
+            local_pos = right * (r * cos(theta)) + up * (r * sin(theta));
+            local_dir = perturb_direction(fwd, ep.cone_spread_ang.x, rng);
+        } else if (ep.shape == 3u) {
+            // Box
+            float rx = pcg_unorm(rng) * 2.0 - 1.0;
+            float ry = pcg_unorm(rng) * 2.0 - 1.0;
+            float rz = pcg_unorm(rng) * 2.0 - 1.0;
+            local_pos = vec3(rx, ry, rz) * ep.box_extents_radius.xyz;
+            local_dir = perturb_direction(base_dir, ep.cone_spread_ang.y, rng);
+        } else {
+            // Circle
+            vec3 right, up, fwd;
+            build_basis(base_dir, right, up, fwd);
+            float r = ep.box_extents_radius.w * sqrt(pcg_unorm(rng));
+            float theta = kTwoPi * pcg_unorm(rng);
+            local_pos = right * (r * cos(theta)) + up * (r * sin(theta));
+            local_dir = perturb_direction(fwd, ep.cone_spread_ang.y, rng);
+        }
+
+        float spd = pcg_range(rng, ep.speed_life.x, ep.speed_life.y);
+        float life = pcg_range(rng, ep.speed_life.z, ep.speed_life.w);
+        float ang_vel = pcg_range(rng, ep.cone_spread_ang.z, ep.cone_spread_ang.w);
+        float init_rot = pcg_range(rng, 0.0, kTwoPi);
+
+        vec3 spawn_pos = local_pos;
+        vec3 spawn_vel = local_dir * spd;
+        if (ep.space_local == 0u) {
+            mat3 rot_m = mat3(ep.rot_col0.xyz, ep.rot_col1.xyz, ep.rot_col2.xyz);
+            spawn_pos = ep.emitter_pos_dt.xyz + rot_m * local_pos;
+            spawn_vel = rot_m * spawn_vel;
+        }
+
+        GpuParticle p;
+        p.pos_age = vec4(spawn_pos, 0.0);
+        p.vel_lifetime = vec4(spawn_vel, life);
+        p.color = eval_color_curve(ep, 0.0);
+        p.size_rot_ang_flags = vec4(eval_size_curve(ep, 0.0), init_rot, ang_vel, 0.0);
+        particles[p_idx] = p;
+
+        if (ep.sub_trigger == 2u) {
+            uint ev_seed = ep.base_seed ^ (spawn_ordinal * 0x85EBCA6Bu) ^ (ep.tick_index * 17u);
+            spawn_inline_children(ep, gid, spawn_pos, ev_seed, local_sub_emits);
+        }
+    } else {
+        GpuParticle p = particles[p_idx];
+        if (p.vel_lifetime.w > 0.0) {
+            float new_age = p.pos_age.w + dt;
+            if (new_age >= p.vel_lifetime.w) {
+                vec3 death_pos = p.pos_age.xyz;
+                p.vel_lifetime.w = 0.0;
+                p.color.a = 0.0;
+                p.size_rot_ang_flags.x = 0.0;
+                particles[p_idx] = p;
+
+                if (ep.sub_trigger == 1u) {
+                    uint ev_seed = ep.base_seed ^ (gid * 0x27D4EB2Du) ^ (ep.tick_index * 0x9E3779B9u);
+                    spawn_inline_children(ep, gid, death_pos, ev_seed, local_sub_emits);
+                }
+            } else {
+                vec3 grav = ep.gravity_scale.xyz * ep.gravity_scale.w;
+                float damp = max(0.0, 1.0 - ep.emit_dir_drag.w * dt);
+                vec3 vel = (p.vel_lifetime.xyz + grav * dt) * damp;
+                vec3 pos = p.pos_age.xyz + vel * dt;
+                if (any(isnan(vel)) || any(isinf(vel)) || any(isnan(pos)) || any(isinf(pos))) {
+                    p.vel_lifetime.w = 0.0;
+                    p.color.a = 0.0;
+                    p.size_rot_ang_flags.x = 0.0;
+                } else {
+                    float t = clamp(new_age / p.vel_lifetime.w, 0.0, 1.0);
+                    p.pos_age = vec4(pos, new_age);
+                    p.vel_lifetime.xyz = vel;
+                    p.color = eval_color_curve(ep, t);
+                    p.size_rot_ang_flags.x = eval_size_curve(ep, t);
+                    float next_rot = p.size_rot_ang_flags.y + p.size_rot_ang_flags.z * dt;
+                    p.size_rot_ang_flags.y = (isnan(next_rot) || isinf(next_rot)) ? 0.0 : next_rot;
+                }
+                particles[p_idx] = p;
+            }
+        }
+    }
+
+    // 3. Report GPU telemetry counters
+    if (local_sub_emits > 0u) {
+        atomicAdd(stats_buf.sub_emits, local_sub_emits);
+    }
+    if (ep.count_alive_this_tick != 0u) {
+        uint alive_local = (particles[p_idx].vel_lifetime.w > 0.0) ? 1u : 0u;
+        if (ep.sub_slots > 0u) {
+            uint child_base = ep.base_slot + ep.parent_cap + gid * ep.sub_slots;
+            for (uint c = 0u; c < ep.sub_slots; ++c) {
+                if (particles[child_base + c].vel_lifetime.w > 0.0) {
+                    alive_local += 1u;
+                }
+            }
+        }
+        if (alive_local > 0u) {
+            atomicAdd(stats_buf.alive_count, alive_local);
+        }
+    }
+}

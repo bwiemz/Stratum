@@ -75,6 +75,7 @@ set(_stratum_subdirs
     src/platform
     src/assets
     src/scene
+    src/particles
     src/render
     src/physics
     src/nav
@@ -96,6 +97,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/platform
         src/assets
         src/scene
+        src/particles
         src/render
         src/physics
         src/nav
@@ -118,6 +120,7 @@ list(APPEND _stratum_subdirs
     tests/core
     tests/ecs_platform
     tests/assets_scene
+    tests/particles
     tests/render
     tests/physics
     tests/nav

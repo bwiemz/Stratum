@@ -75,6 +75,7 @@ public:
     SceneBuilder& character_controller(const SceneCharacterController& cc);
     SceneBuilder& nav_agent(const SceneNavAgent& agent);
     SceneBuilder& nav_obstacle(const SceneNavObstacle& obstacle);
+    SceneBuilder& particle_emitter(const SceneParticleEmitter& emitter);
 
     [[nodiscard]] Result<SceneDocument> build() const;
     [[nodiscard]] const SceneDocument& document() const noexcept { return doc_; }

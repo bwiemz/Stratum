@@ -321,6 +321,15 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         }
     }
 
+    if (se.particle_emitter && !se.particle_emitter->texture_uri.empty()) {
+        auto tex_res = assets.load_texture(se.particle_emitter->texture_uri, base_dir, true);
+        if (!tex_res) {
+            return std::unexpected(tex_res.error());
+        }
+        tracker.record_texture(*tex_res);
+        resolved.particle_tex_id = *tex_res;
+    }
+
     return resolved;
 }
 
@@ -696,6 +705,70 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.add_component(target, no);
     } else if (world.has<ecs::NavObstacleComponent>(target)) {
         world.remove_component<ecs::NavObstacleComponent>(target);
+    }
+
+    if (se.particle_emitter) {
+        const SceneParticleEmitter& sp = *se.particle_emitter;
+        ecs::ParticleEmitterComponent pe{};
+        pe.seed = sp.seed;
+        pe.max_particles = sp.max_particles;
+        pe.spawn_rate = sp.spawn_rate;
+        pe.burst_count = sp.burst_count;
+        pe.burst_interval = sp.burst_interval;
+        pe.lifetime_min = sp.lifetime_min;
+        pe.lifetime_max = sp.lifetime_max;
+        pe.shape = sp.shape;
+        pe.shape_radius = sp.shape_radius;
+        pe.cone_angle_deg = sp.cone_angle_deg;
+        pe.box_extents = sp.box_extents;
+        pe.emit_direction = sp.emit_direction;
+        pe.speed_min = sp.speed_min;
+        pe.speed_max = sp.speed_max;
+        pe.spread_deg = sp.spread_deg;
+        pe.gravity_scale = sp.gravity_scale;
+        pe.drag = sp.drag;
+        pe.angular_vel_min = sp.angular_vel_min;
+        pe.angular_vel_max = sp.angular_vel_max;
+        pe.space = sp.space;
+        pe.blend_mode = sp.blend_mode;
+        pe.soft_fade_dist = sp.soft_fade_dist;
+        for (size_t i = 0; i < 4u; ++i) {
+            pe.color_keys[i] = sp.color_keys[i];
+            pe.color_times[i] = sp.color_times[i];
+            pe.size_keys[i] = sp.size_keys[i];
+            pe.size_times[i] = sp.size_times[i];
+        }
+        pe.color_key_count = sp.color_key_count;
+        pe.size_key_count = sp.size_key_count;
+        pe.sub_emitter_trigger = sp.sub_emitter_trigger;
+        pe.sub_emitter_count = sp.sub_emitter_count;
+        pe.sub_emitter_speed_min = sp.sub_emitter_speed_min;
+        pe.sub_emitter_speed_max = sp.sub_emitter_speed_max;
+        pe.sub_emitter_lifetime_min = sp.sub_emitter_lifetime_min;
+        pe.sub_emitter_lifetime_max = sp.sub_emitter_lifetime_max;
+        pe.sub_emitter_size_start = sp.sub_emitter_size_start;
+        pe.sub_emitter_size_end = sp.sub_emitter_size_end;
+        pe.sub_emitter_color_start = sp.sub_emitter_color_start;
+        pe.sub_emitter_color_end = sp.sub_emitter_color_end;
+        pe.sub_emitter_gravity_scale = sp.sub_emitter_gravity_scale;
+        pe.sub_emitter_drag = sp.sub_emitter_drag;
+        pe.sub_emitter_target = sp.sub_emitter_target;
+        pe.ribbon_enabled = sp.ribbon_enabled;
+        pe.ribbon_max_points = sp.ribbon_max_points;
+        pe.ribbon_lifetime = sp.ribbon_lifetime;
+        pe.ribbon_min_dist = sp.ribbon_min_dist;
+        pe.ribbon_width_start = sp.ribbon_width_start;
+        pe.ribbon_width_end = sp.ribbon_width_end;
+        pe.ribbon_color_start = sp.ribbon_color_start;
+        pe.ribbon_color_end = sp.ribbon_color_end;
+        pe.texture_uri = sp.texture_uri;
+        pe.texture_asset_id = resolved.particle_tex_id;
+        pe.looping = sp.looping;
+        pe.enabled = sp.enabled;
+        pe.use_gpu_compute = sp.use_gpu_compute;
+        world.add_component(target, std::move(pe));
+    } else if (world.has<ecs::ParticleEmitterComponent>(target)) {
+        world.remove_component<ecs::ParticleEmitterComponent>(target);
     }
 }
 

@@ -81,6 +81,9 @@ void rebase_entity_uris(SceneEntity& e,
     if (e.script) {
         e.script->uri = rebase_relative_uri(e.script->uri, from_dir, to_dir);
     }
+    if (e.particle_emitter && !e.particle_emitter->texture_uri.empty()) {
+        e.particle_emitter->texture_uri = rebase_relative_uri(e.particle_emitter->texture_uri, from_dir, to_dir);
+    }
 }
 
 Result<std::filesystem::path> resolve_prefab_uri_path(std::string_view uri,
@@ -804,10 +807,12 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
              ov.field_path == "material.emissive_tex" ||
              ov.field_path == "audio.uri" ||
              ov.field_path == "script.uri" ||
-             ov.field_path == "skeleton.uri")) {
+             ov.field_path == "skeleton.uri" ||
+             ov.field_path == "particle_emitter.texture_uri")) {
             add_dep(ov.value.string_val);
         } else if (ov.value.is_object()) {
             if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -857,6 +862,10 @@ Status apply_prefab_override(SceneEntity& entity,
         }
         if (fp == "nav_obstacle") {
             entity.nav_obstacle.reset();
+            return {};
+        }
+        if (fp == "particle_emitter") {
+            entity.particle_emitter.reset();
             return {};
         }
         if (fp == "audio") {
@@ -929,8 +938,8 @@ Status apply_prefab_override(SceneEntity& entity,
 
     // Full component object replacement (e.g. field="material", value={...})
     if (fp == "material" || fp == "physics" || fp == "character_controller" ||
-        fp == "nav_agent" || fp == "nav_obstacle" || fp == "audio" ||
-        fp == "script" || fp == "skeleton" || fp == "network") {
+        fp == "nav_agent" || fp == "nav_obstacle" || fp == "particle_emitter" ||
+        fp == "audio" || fp == "script" || fp == "skeleton" || fp == "network") {
         JsonValue wrapper = JsonValue::make_object();
         wrapper.set("name", entity.name.empty() ? std::string("_") : entity.name);
         wrapper.set(fp, ov.value);
@@ -944,6 +953,7 @@ Status apply_prefab_override(SceneEntity& entity,
         else if (fp == "character_controller") entity.character_controller = parsed->character_controller;
         else if (fp == "nav_agent") entity.nav_agent = parsed->nav_agent;
         else if (fp == "nav_obstacle") entity.nav_obstacle = parsed->nav_obstacle;
+        else if (fp == "particle_emitter") entity.particle_emitter = parsed->particle_emitter;
         else if (fp == "audio") entity.audio = parsed->audio;
         else if (fp == "script") entity.script = parsed->script;
         else if (fp == "skeleton") entity.skeleton = parsed->skeleton;
@@ -1278,6 +1288,74 @@ Status apply_prefab_override(SceneEntity& entity,
             return {};
         }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown nav_obstacle override field: " + std::string(fp)));
+    }
+
+    // ParticleEmitter subfields
+    if (fp.starts_with("particle_emitter.")) {
+        if (!entity.particle_emitter) entity.particle_emitter = SceneParticleEmitter{};
+        const std::string_view sub = fp.substr(17);
+        auto safe_ov_u32 = [](const JsonValue& v, uint32_t& out) noexcept -> bool {
+            if (!v.is_number() || !std::isfinite(v.number_val) || v.number_val < 0.0 || v.number_val > 4294967295.0) return false;
+            out = static_cast<uint32_t>(v.number_val);
+            return true;
+        };
+        if (sub == "seed" && safe_ov_u32(ov.value, entity.particle_emitter->seed)) return {};
+        if (sub == "max_particles" && safe_ov_u32(ov.value, entity.particle_emitter->max_particles)) return {};
+        if (sub == "spawn_rate") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->spawn_rate = *r; return {}; }
+        if (sub == "burst_count" && safe_ov_u32(ov.value, entity.particle_emitter->burst_count)) return {};
+        if (sub == "burst_interval") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->burst_interval = *r; return {}; }
+        if (sub == "lifetime_min") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->lifetime_min = *r; return {}; }
+        if (sub == "lifetime_max") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->lifetime_max = *r; return {}; }
+        if (sub == "shape" && ov.value.is_string()) {
+            if (ov.value.string_val == "point") entity.particle_emitter->shape = 0u;
+            else if (ov.value.string_val == "sphere") entity.particle_emitter->shape = 1u;
+            else if (ov.value.string_val == "cone") entity.particle_emitter->shape = 2u;
+            else if (ov.value.string_val == "box") entity.particle_emitter->shape = 3u;
+            else if (ov.value.string_val == "circle") entity.particle_emitter->shape = 4u;
+            else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid particle_emitter.shape: " + ov.value.string_val));
+            return {};
+        }
+        if (sub == "shape_radius") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->shape_radius = *r; return {}; }
+        if (sub == "cone_angle_deg") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->cone_angle_deg = *r; return {}; }
+        if (sub == "box_extents") { auto r = json_val_to_f3(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->box_extents = *r; return {}; }
+        if (sub == "emit_direction") { auto r = json_val_to_f3(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->emit_direction = *r; return {}; }
+        if (sub == "speed_min") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->speed_min = *r; return {}; }
+        if (sub == "speed_max") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->speed_max = *r; return {}; }
+        if (sub == "spread_deg") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->spread_deg = *r; return {}; }
+        if (sub == "gravity_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->gravity_scale = *r; return {}; }
+        if (sub == "drag") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->drag = *r; return {}; }
+        if (sub == "soft_fade_dist") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->soft_fade_dist = *r; return {}; }
+        if (sub == "space" && ov.value.is_string()) {
+            if (ov.value.string_val == "world") entity.particle_emitter->space = 0u;
+            else if (ov.value.string_val == "local") entity.particle_emitter->space = 1u;
+            else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid particle_emitter.space"));
+            return {};
+        }
+        if (sub == "blend_mode" && ov.value.is_string()) {
+            if (ov.value.string_val == "additive") entity.particle_emitter->blend_mode = 0u;
+            else if (ov.value.string_val == "alpha" || ov.value.string_val == "alpha_blend") entity.particle_emitter->blend_mode = 1u;
+            else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid particle_emitter.blend_mode"));
+            return {};
+        }
+        if (sub == "sub_emitter_trigger" && ov.value.is_string()) {
+            if (ov.value.string_val == "none") entity.particle_emitter->sub_emitter_trigger = 0u;
+            else if (ov.value.string_val == "on_death") entity.particle_emitter->sub_emitter_trigger = 1u;
+            else if (ov.value.string_val == "on_birth") entity.particle_emitter->sub_emitter_trigger = 2u;
+            else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid particle_emitter.sub_emitter_trigger"));
+            return {};
+        }
+        if (sub == "sub_emitter_count" && safe_ov_u32(ov.value, entity.particle_emitter->sub_emitter_count)) return {};
+        if (sub == "sub_emitter_target" && ov.value.is_string()) { entity.particle_emitter->sub_emitter_target = ov.value.string_val; return {}; }
+        if (sub == "ribbon_enabled" && ov.value.is_bool()) { entity.particle_emitter->ribbon_enabled = ov.value.bool_val; return {}; }
+        if (sub == "ribbon_max_points" && safe_ov_u32(ov.value, entity.particle_emitter->ribbon_max_points)) return {};
+        if (sub == "ribbon_lifetime") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->ribbon_lifetime = *r; return {}; }
+        if (sub == "ribbon_width_start") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->ribbon_width_start = *r; return {}; }
+        if (sub == "ribbon_width_end") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->ribbon_width_end = *r; return {}; }
+        if (sub == "texture_uri" && ov.value.is_string()) { entity.particle_emitter->texture_uri = maybe_rebase(ov.value.string_val); return {}; }
+        if (sub == "looping" && ov.value.is_bool()) { entity.particle_emitter->looping = ov.value.bool_val; return {}; }
+        if (sub == "enabled" && ov.value.is_bool()) { entity.particle_emitter->enabled = ov.value.bool_val; return {}; }
+        if (sub == "use_gpu_compute" && ov.value.is_bool()) { entity.particle_emitter->use_gpu_compute = ov.value.bool_val; return {}; }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown particle_emitter override field: " + std::string(fp)));
     }
 
     // Audio subfields

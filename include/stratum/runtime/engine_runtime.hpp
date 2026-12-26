@@ -7,6 +7,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/window.hpp"
@@ -47,6 +48,7 @@ struct RuntimeConfig {
     bool enable_scripts = true;
     bool enable_job_system = false;
     bool enable_ui = true;
+    bool enable_particles = true;
 
     bool start_paused = false;
     bool defer_input_begin_frame = false;
@@ -175,6 +177,10 @@ public:
     [[nodiscard]] const physics::PhysicsWorld& physics() const noexcept { return physics_; }
     [[nodiscard]] render::Renderer& renderer() noexcept { return renderer_; }
     [[nodiscard]] const render::Renderer& renderer() const noexcept { return renderer_; }
+    [[nodiscard]] particles::ParticleSystemCpu& particles() noexcept { return particles_; }
+    [[nodiscard]] const particles::ParticleSystemCpu& particles() const noexcept { return particles_; }
+
+    void trigger_particle_burst(ecs::Entity entity, uint32_t count);
 
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }
@@ -240,6 +246,7 @@ private:
     assets::AssetRegistry assets_{};
     ecs::World world_{};
     physics::PhysicsWorld physics_{};
+    particles::ParticleSystemCpu particles_{};
     render::Renderer renderer_{};
 
     static void ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);

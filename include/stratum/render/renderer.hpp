@@ -6,6 +6,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
 #include "stratum/render/lighting.hpp"
+#include "stratum/render/particles.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
@@ -120,6 +121,7 @@ struct RendererConfig {
     bool enable_bloom = false;
     bool enable_taa = false;
     bool enable_advanced_lighting = false;
+    bool enable_particles = true;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -130,6 +132,7 @@ struct RendererConfig {
         enable_bloom = true;
         enable_taa = true;
         enable_advanced_lighting = true;
+        enable_particles = true;
     }
 
     [[nodiscard]] static RendererConfig nextgen_defaults() noexcept {
@@ -209,6 +212,17 @@ public:
 
     // Dynamic feature-toggle update (waits for GPU idle before rebuilding cached graphs)
     [[nodiscard]] Status set_config(const RendererConfig& config);
+
+    // Rank 15 Particle & Ribbon GPU hooks
+    void set_particle_step_params(uint32_t fixed_steps,
+                                  float fixed_dt,
+                                  Vec3 world_gravity,
+                                  const particles::ParticleSystemCpu* cpu_particles = nullptr) noexcept;
+    void trigger_particle_burst(ecs::Entity entity, uint32_t count);
+    void reset_particles() noexcept;
+    [[nodiscard]] const ParticleGpuStats& particle_gpu_stats() const noexcept {
+        return particle_renderer_.gpu_stats();
+    }
 
     // M2 skinning extension hooks
     void set_skinning_callback(SkinningCallback cb, void* user_data) noexcept;
@@ -340,6 +354,7 @@ private:
         RGBufferHandle rg_counts{};
         RGBufferHandle rg_cluster_headers{};
         RGBufferHandle rg_cluster_indices{};
+        RGBufferHandle rg_particle_pool{};
         std::array<RGImageHandle, kBloomMips> rg_bloom_down{};
         std::array<RGImageHandle, kBloomMips - 1> rg_bloom_up{};
     };
@@ -563,6 +578,13 @@ private:
     std::vector<OverlayEntry> overlay_callbacks_;
     uint32_t next_overlay_handle_ = 1u;
     uint32_t legacy_overlay_handle_ = 0u;
+
+    ParticleRenderer particle_renderer_{};
+    bool has_explicit_particle_step_ = false;
+    uint32_t particle_step_ticks_ = 1u;
+    float particle_step_dt_ = 1.0f / 60.0f;
+    Vec3 particle_step_gravity_{0.0f, -9.81f, 0.0f};
+    const particles::ParticleSystemCpu* external_cpu_particles_ = nullptr;
 
     uint64_t frame_index_ = 0;
     uint32_t last_submitted_slot_ = 0;

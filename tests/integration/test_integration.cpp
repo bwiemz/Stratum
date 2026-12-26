@@ -5212,6 +5212,146 @@ STRATUM_TEST(chained_rank14_citadel_navmesh_obstacle_detour_crowd_and_replay_e2e
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank15_citadel_vfx_subemitters_ribbons_ab_and_replay_e2e) {
+    TempDir tmp("rank15_e2e");
+    const fs::path ppm_vfx = tmp.path / "citadel_r15_vfx.ppm";
+    const fs::path ppm_no_vfx = tmp.path / "citadel_r15_no_vfx.ppm";
+    const fs::path ppm_rep = tmp.path / "citadel_r15_replay.ppm";
+    const fs::path replay_file = tmp.path / "citadel_r15.streplay";
+
+    auto extract_metric = [](const std::string& text, const std::string& key, double& out_val) -> bool {
+        const std::string needle = key + "=";
+        const size_t pos = text.find(needle);
+        if (pos == std::string::npos) return false;
+        const char* p = text.c_str() + pos + needle.size();
+        char* endp = nullptr;
+        out_val = std::strtod(p, &endp);
+        return endp != p;
+    };
+
+    // 1. Live playable `stratum_demo`: Rank 15 VFX (ForgeBrazier fire + OnDeath sparks,
+    //    CrystalBeacon arcane bursts, PhysicsOrb glowing ribbon trail) chained with Ranks 1-14!
+    {
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "75",
+            "--width", "640", "--height", "360",
+            "--replay-out", replay_file.string(),
+            "--dump-ppm", ppm_vfx.string()
+        }, {}, &out), 0);
+
+        STRATUM_EXPECT_TRUE(out.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("local_lights=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+
+        double p_alive = 0.0, sub_em = 0.0, rib_v = 0.0, crowd_agents = 0.0, rm_dist = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out, "particles_alive", p_alive));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "sub_emits", sub_em));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "ribbon_verts", rib_v));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "crowd_agents", crowd_agents));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "root_motion_dist", rm_dist));
+
+        STRATUM_EXPECT_TRUE(p_alive >= 40.0);
+        STRATUM_EXPECT_TRUE(sub_em >= 10.0);
+        STRATUM_EXPECT_TRUE(rib_v >= 16.0);
+        STRATUM_EXPECT_EQ(static_cast<int>(crowd_agents), 4);
+        STRATUM_EXPECT_TRUE(rm_dist >= 2.0);
+
+        expect_valid_nonuniform_ppm(ppm_vfx, 640, 360);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_file) && fs::file_size(replay_file) > 0u);
+    }
+
+    // 2. Visual A/B comparison against `--no-particles` (SSIM < 0.99)
+    {
+        std::string out_off;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--no-particles", "--frames", "75",
+            "--width", "640", "--height", "360",
+            "--dump-ppm", ppm_no_vfx.string()
+        }, {}, &out_off), 0);
+
+        STRATUM_EXPECT_TRUE(out_off.find("particles_alive=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("sub_emits=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("ribbon_verts=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(ppm_no_vfx, 640, 360);
+
+        auto cmp_ab = stratum::test::compare_ppm(ppm_vfx, ppm_no_vfx);
+        STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+        if (cmp_ab) {
+            STRATUM_EXPECT_TRUE(cmp_ab->dimensions_match);
+            STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.99);
+        }
+    }
+
+    // 3. Bit-exact `.streplay` playback parity with live GPU compute particles + ribbons active!
+    {
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "75",
+            "--width", "640", "--height", "360",
+            "--replay-in", replay_file.string(),
+            "--dump-ppm", ppm_rep.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_rep = stratum::test::compare_ppm(ppm_vfx, ppm_rep);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    // 4. EngineRuntime fixed-step determinism (30 Hz vs 120 Hz) + pause / time_scale for Citadel particles
+    {
+        const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                    "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        auto run_citadel_particles = [&](uint32_t hz, bool pause_half, uint64_t& out_hash) {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_animation = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.enable_particles = true;
+            cfg.scene_path = demo_scene;
+            STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+            const float raw_dt = 1.0f / static_cast<float>(hz);
+            for (uint32_t f = 0u; f < hz; ++f) {
+                if (pause_half && f >= hz / 2u) {
+                    rt.clock().set_paused(true);
+                }
+                STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            }
+            out_hash = rt.particles().compute_state_hash();
+            const auto st = rt.particles().stats();
+            STRATUM_EXPECT_TRUE(st.particles_alive > 20u);
+            rt.shutdown();
+        };
+
+        uint64_t h30 = 0u, h120 = 0u, h_paused = 0u;
+        run_citadel_particles(30u, false, h30);
+        run_citadel_particles(120u, false, h120);
+        run_citadel_particles(60u, true, h_paused);
+
+        STRATUM_EXPECT_EQ(h30, h120);
+        STRATUM_EXPECT_NE(h_paused, h30);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Particles).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

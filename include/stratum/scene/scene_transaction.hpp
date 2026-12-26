@@ -23,6 +23,7 @@ struct ResolvedEntityAssets {
     uint64_t normal_tex_id = 0;
     uint64_t orm_tex_id = 0;
     uint64_t emissive_tex_id = 0;
+    uint64_t particle_tex_id = 0;
 };
 
 struct ReconcileOptions {

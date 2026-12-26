@@ -1937,6 +1937,502 @@ STRATUM_TEST(rank11_directional_cast_shadows_false_and_antiparallel_view_light) 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank15_gpu_compute_particles_soft_depth_fade_and_ribbons) {
+    TempDirGuard tmp("render_rank15_particles");
+    const auto ppm_on_a = tmp.path / "r15_on_a.ppm";
+    const auto ppm_on_b = tmp.path / "r15_on_b.ppm";
+    const auto ppm_off = tmp.path / "r15_off.ppm";
+    const auto ppm_hard_depth = tmp.path / "r15_hard_depth.ppm";
+    const auto ppm_soft_depth = tmp.path / "r15_soft_depth.ppm";
+
+    auto build_vfx_scene = [&](ecs::World& world,
+                               assets::AssetRegistry& assets,
+                               ecs::Entity& out_orb,
+                               ecs::Entity& out_fire,
+                               float soft_fade_dist) {
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(plane_id && cube_id && sphere_id);
+
+        // Camera
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = {0.0f, 2.4f, 7.5f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 1.3f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 150.0f, true});
+        }
+        // Directional Sun
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 2.8f});
+        }
+        // Floor + intersecting back wall right behind the emitters (tests soft depth-fade!)
+        {
+            ecs::Entity floor = world.create_entity();
+            world.add_component(floor, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}, .scale = {20.0f, 1.0f, 20.0f}});
+            world.add_component(floor, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true, .cast_shadows = false});
+            world.add_component(floor, ecs::MaterialComponent{.base_color = {0.20f, 0.22f, 0.26f, 1.0f}, .roughness = 0.7f});
+
+            ecs::Entity wall = world.create_entity();
+            world.add_component(wall, ecs::TransformComponent{.position = {0.0f, 1.8f, -0.35f}, .scale = {8.0f, 3.6f, 0.4f}});
+            world.add_component(wall, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = true});
+            world.add_component(wall, ecs::MaterialComponent{.base_color = {0.25f, 0.28f, 0.34f, 1.0f}, .roughness = 0.65f});
+        }
+
+        // Additive fire/ember cone emitter with OnDeath spark sub-emitter intersecting near wall
+        {
+            ecs::Entity fire = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name("FireCone");
+            world.add_component(fire, nc);
+            world.add_component(fire, ecs::TransformComponent{.position = {-1.8f, 0.8f, 0.2f}});
+            ecs::ParticleEmitterComponent pec{};
+            pec.seed = 404u;
+            pec.max_particles = 128u;
+            pec.spawn_rate = 60.0f;
+            pec.burst_count = 24u;
+            pec.lifetime_min = 0.25f;
+            pec.lifetime_max = 0.42f;
+            pec.shape = static_cast<uint8_t>(particles::EmitterShape::Cone);
+            pec.shape_radius = 0.35f;
+            pec.cone_angle_deg = 25.0f;
+            pec.emit_direction = {0.0f, 1.0f, 0.0f};
+            pec.speed_min = 1.6f;
+            pec.speed_max = 3.2f;
+            pec.gravity_scale = -0.2f;
+            pec.drag = 0.3f;
+            pec.blend_mode = static_cast<uint8_t>(particles::ParticleBlendMode::Additive);
+            pec.soft_fade_dist = soft_fade_dist;
+            pec.size_keys[0] = 0.45f;
+            pec.size_keys[1] = 0.75f;
+            pec.size_keys[2] = 0.45f;
+            pec.size_keys[3] = 0.10f;
+            pec.sub_emitter_trigger = static_cast<uint8_t>(particles::SubEmitterTrigger::OnDeath);
+            pec.sub_emitter_count = 3u;
+            pec.sub_emitter_lifetime_min = 0.25f;
+            pec.sub_emitter_lifetime_max = 0.45f;
+            pec.sub_emitter_size_start = 0.24f;
+            pec.sub_emitter_size_end = 0.04f;
+            world.add_component(fire, pec);
+            out_fire = fire;
+        }
+
+        // AlphaBlend smoke sphere emitter
+        {
+            ecs::Entity smoke = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name("SmokePlume");
+            world.add_component(smoke, nc);
+            world.add_component(smoke, ecs::TransformComponent{.position = {1.8f, 1.2f, 0.35f}});
+            ecs::ParticleEmitterComponent pec{};
+            pec.seed = 505u;
+            pec.max_particles = 96u;
+            pec.spawn_rate = 35.0f;
+            pec.burst_count = 16u;
+            pec.lifetime_min = 0.6f;
+            pec.lifetime_max = 1.0f;
+            pec.shape = static_cast<uint8_t>(particles::EmitterShape::Sphere);
+            pec.shape_radius = 0.55f;
+            pec.speed_min = 0.4f;
+            pec.speed_max = 1.1f;
+            pec.gravity_scale = -0.15f;
+            pec.drag = 0.6f;
+            pec.blend_mode = static_cast<uint8_t>(particles::ParticleBlendMode::AlphaBlend);
+            pec.soft_fade_dist = soft_fade_dist;
+            pec.color_keys[0] = {0.75f, 0.82f, 0.95f, 0.85f};
+            pec.color_keys[1] = {0.55f, 0.65f, 0.82f, 0.65f};
+            pec.color_keys[2] = {0.35f, 0.42f, 0.55f, 0.30f};
+            pec.color_keys[3] = {0.20f, 0.25f, 0.35f, 0.0f};
+            pec.size_keys[0] = 0.55f;
+            pec.size_keys[1] = 0.90f;
+            pec.size_keys[2] = 1.15f;
+            pec.size_keys[3] = 0.70f;
+            world.add_component(smoke, pec);
+        }
+
+        // Moving orb with glowing RibbonTrail sweeping across the center of the viewport
+        {
+            ecs::Entity orb = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name("TrailOrb");
+            world.add_component(orb, nc);
+            world.add_component(orb, ecs::TransformComponent{.position = {-2.2f, 1.5f, 1.4f}, .scale = {0.35f, 0.35f, 0.35f}});
+            world.add_component(orb, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true, .cast_shadows = false});
+            world.add_component(orb, ecs::MaterialComponent{.base_color = {1.0f, 0.85f, 0.25f, 1.0f}, .emissive = 1.5f});
+            ecs::ParticleEmitterComponent pec{};
+            pec.seed = 606u;
+            pec.max_particles = 32u;
+            pec.spawn_rate = 12.0f;
+            pec.lifetime_min = 0.35f;
+            pec.lifetime_max = 0.6f;
+            pec.shape = static_cast<uint8_t>(particles::EmitterShape::Point);
+            pec.speed_min = 0.3f;
+            pec.speed_max = 0.8f;
+            pec.blend_mode = static_cast<uint8_t>(particles::ParticleBlendMode::Additive);
+            pec.soft_fade_dist = soft_fade_dist;
+            pec.ribbon_enabled = true;
+            pec.ribbon_max_points = 40u;
+            pec.ribbon_lifetime = 1.0f;
+            pec.ribbon_min_dist = 0.04f;
+            pec.ribbon_width_start = 0.55f;
+            pec.ribbon_width_end = 0.08f;
+            pec.ribbon_color_start = {0.25f, 0.95f, 1.0f, 1.0f};
+            pec.ribbon_color_end = {0.15f, 0.35f, 1.0f, 0.0f};
+            world.add_component(orb, pec);
+            out_orb = orb;
+        }
+        ecs::propagate_transforms(world);
+    };
+
+    auto run_vfx_pass = [&](const std::filesystem::path& out_ppm,
+                            bool enable_particles,
+                            float soft_fade_dist,
+                            ParticleGpuStats& out_gpu_stats) {
+        ecs::World world;
+        assets::AssetRegistry assets;
+        ecs::Entity orb = ecs::Entity::null();
+        ecs::Entity fire = ecs::Entity::null();
+        build_vfx_scene(world, assets, orb, fire, soft_fade_dist);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 480;
+        cfg.height = 270;
+        cfg.enable_validation = true;
+        cfg.enable_bindless_textures = true;
+        cfg.enable_advanced_lighting = true;
+        cfg.enable_particles = enable_particles;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        constexpr int kSteps = 32;
+        for (int f = 0; f < kSteps; ++f) {
+            const float u = static_cast<float>(f) / static_cast<float>(kSteps - 1);
+            if (auto* tf = world.get<ecs::TransformComponent>(orb)) {
+                tf->position = {-2.2f + u * 4.4f, 1.4f + std::sin(u * 4.2f) * 0.8f, 1.3f};
+                tf->dirty = true;
+            }
+            ecs::propagate_transforms(world);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        out_gpu_stats = renderer.particle_gpu_stats();
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(out_ppm).has_value());
+        renderer.shutdown();
+    };
+
+    ParticleGpuStats stats_a{}, stats_b{}, stats_off{}, stats_hard{}, stats_soft{};
+    run_vfx_pass(ppm_on_a, true, 0.65f, stats_a);
+    run_vfx_pass(ppm_on_b, true, 0.65f, stats_b);
+    run_vfx_pass(ppm_off, false, 0.65f, stats_off);
+    run_vfx_pass(ppm_hard_depth, true, 0.0f, stats_hard);
+    run_vfx_pass(ppm_soft_depth, true, 2.5f, stats_soft);
+
+    // GPU compute simulation verified live & producing OnDeath sub-emits + ribbons
+    STRATUM_EXPECT_TRUE(stats_a.gpu_particles_alive > 20u);
+    STRATUM_EXPECT_TRUE(stats_a.gpu_sub_emits_total > 10ULL);
+    STRATUM_EXPECT_TRUE(stats_a.ribbon_verts >= 16u);
+    STRATUM_EXPECT_EQ(stats_a.gpu_particles_alive, stats_b.gpu_particles_alive);
+
+    // Visual distinction vs particles disabled (SSIM < 0.99)
+    auto cmp_off = stratum::test::compare_ppm(ppm_on_a, ppm_off);
+    STRATUM_EXPECT_TRUE(cmp_off.has_value());
+    STRATUM_EXPECT_TRUE(cmp_off->dimensions_match);
+    STRATUM_EXPECT_TRUE(cmp_off->ssim < 0.99);
+
+    // Bit-exact repeat determinism across runs (SSIM == 1.0, max_channel_diff == 0)
+    auto cmp_rep = stratum::test::compare_ppm(ppm_on_a, ppm_on_b);
+    STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+    STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+    STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+
+    // Soft depth-fade near intersecting wall produces smoother/distinct output vs hard intersection (soft_fade_dist=0)
+    auto cmp_soft = stratum::test::compare_ppm(ppm_hard_depth, ppm_soft_depth);
+    STRATUM_EXPECT_TRUE(cmp_soft.has_value());
+    STRATUM_EXPECT_TRUE(cmp_soft->mae > 0.1);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Particles).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank15_gpu_regression_parent_rot_inflight_stats_cross_target_and_burst_parity) {
+    // 1. In-flight stats drain parity: 10 frames x 1 parent/tick x 3 OnBirth children == 30 sub-emits (no dropped slot!)
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{.position = {0.0f, 2.0f, 8.0f}});
+        world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 100.0f, true});
+
+        const ecs::Entity em = world.create_entity();
+        ecs::NameComponent nc{};
+        nc.set_name("OnBirthCounter");
+        world.add_component(em, nc);
+        world.add_component(em, ecs::TransformComponent{.position = {0.0f, 1.5f, 0.0f}});
+        ecs::ParticleEmitterComponent pec{};
+        pec.seed = 777u;
+        pec.max_particles = 32u;
+        pec.spawn_rate = 60.0f; // 1 parent per 1/60s tick
+        pec.lifetime_min = 2.0f;
+        pec.lifetime_max = 2.0f;
+        pec.sub_emitter_trigger = static_cast<uint8_t>(particles::SubEmitterTrigger::OnBirth);
+        pec.sub_emitter_count = 3u;
+        pec.sub_emitter_lifetime_min = 2.0f;
+        pec.sub_emitter_lifetime_max = 2.0f;
+        world.add_component(em, pec);
+        ecs::propagate_transforms(world);
+
+        particles::ParticleSystemCpu cpu_ref;
+        for (int i = 0; i < 10; ++i) {
+            cpu_ref.step(world, 1.0f / 60.0f);
+        }
+        STRATUM_EXPECT_EQ(cpu_ref.stats().sub_emits, 30ULL);
+        cpu_ref.clear();
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 256;
+        cfg.height = 144;
+        cfg.enable_validation = true;
+        cfg.enable_particles = true;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        for (int i = 0; i < 10; ++i) {
+            renderer.set_particle_step_params(1u, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f), nullptr);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        const ParticleGpuStats gs = renderer.particle_gpu_stats();
+        STRATUM_EXPECT_EQ(gs.gpu_sub_emits_total, 30ULL);
+        STRATUM_EXPECT_EQ(gs.gpu_particles_alive, 40u);
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+    }
+
+    // 2. Cross-emitter sub_emitter_target + use_gpu_compute=false render & stats parity on GPU
+    {
+        const auto dir = core::os_temp_dir() / ("stratum_rank15_reg_" + std::to_string(core::os_pid()));
+        std::filesystem::create_directories(dir);
+        const auto ppm_on = dir / "cross_on.ppm";
+        const auto ppm_off = dir / "cross_off.ppm";
+
+        auto run_cross = [&](const std::filesystem::path& out_ppm, bool enable_particles, ParticleGpuStats& out_gs) {
+            ecs::World world;
+            assets::AssetRegistry assets;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{.position = {0.0f, 1.5f, 6.0f}});
+            world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 100.0f, true});
+
+            const ecs::Entity parent_em = world.create_entity();
+            ecs::NameComponent pnc{};
+            pnc.set_name("SourceEmitter");
+            world.add_component(parent_em, pnc);
+            world.add_component(parent_em, ecs::TransformComponent{.position = {0.0f, 1.5f, 0.0f}});
+            ecs::ParticleEmitterComponent ppec{};
+            ppec.seed = 11u;
+            ppec.max_particles = 16u;
+            ppec.spawn_rate = 0.0f;
+            ppec.burst_count = 8u;
+            ppec.lifetime_min = 0.01f;
+            ppec.lifetime_max = 0.01f;
+            ppec.sub_emitter_trigger = static_cast<uint8_t>(particles::SubEmitterTrigger::OnDeath);
+            ppec.sub_emitter_count = 4u;
+            ppec.sub_emitter_target = "TargetSparks";
+            world.add_component(parent_em, ppec);
+
+            const ecs::Entity target_em = world.create_entity();
+            ecs::NameComponent tnc{};
+            tnc.set_name("TargetSparks");
+            world.add_component(target_em, tnc);
+            world.add_component(target_em, ecs::TransformComponent{.position = {0.0f, 1.5f, 0.0f}});
+            ecs::ParticleEmitterComponent tpec{};
+            tpec.seed = 22u;
+            tpec.max_particles = 64u;
+            tpec.spawn_rate = 0.0f;
+            tpec.burst_count = 0u;
+            tpec.lifetime_min = 2.0f;
+            tpec.lifetime_max = 2.0f;
+            for (int k = 0; k < 4; ++k) {
+                tpec.size_keys[k] = 0.8f;
+                tpec.color_keys[k] = Float4{1.0f, 0.85f, 0.15f, 1.0f};
+            }
+            world.add_component(target_em, tpec);
+
+            // Also verify explicit use_gpu_compute = false emitter renders and reports exact alive count
+            const ecs::Entity cpu_em = world.create_entity();
+            ecs::NameComponent cnc{};
+            cnc.set_name("CpuOnlyEmitter");
+            world.add_component(cpu_em, cnc);
+            world.add_component(cpu_em, ecs::TransformComponent{.position = {-1.2f, 1.5f, 0.0f}});
+            ecs::ParticleEmitterComponent cpec{};
+            cpec.seed = 33u;
+            cpec.max_particles = 16u;
+            cpec.spawn_rate = 0.0f;
+            cpec.burst_count = 12u;
+            cpec.lifetime_min = 2.0f;
+            cpec.lifetime_max = 2.0f;
+            cpec.use_gpu_compute = false;
+            for (int k = 0; k < 4; ++k) {
+                cpec.size_keys[k] = 0.6f;
+            }
+            world.add_component(cpu_em, cpec);
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 256;
+            cfg.height = 144;
+            cfg.enable_validation = true;
+            cfg.enable_particles = enable_particles;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+            for (int f = 0; f < 3; ++f) {
+                renderer.set_particle_step_params(1u, 0.02f, Vec3::zero(), nullptr);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            out_gs = renderer.particle_gpu_stats();
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(out_ppm).has_value());
+            renderer.shutdown();
+        };
+
+        ParticleGpuStats gs_on{}, gs_off{};
+        run_cross(ppm_on, true, gs_on);
+        run_cross(ppm_off, false, gs_off);
+        // 32 alive in TargetSparks (8 OnDeath * 4) + 12 alive in CpuOnlyEmitter = 44 alive, 32 sub-emits
+        STRATUM_EXPECT_EQ(gs_on.gpu_particles_alive, 44u);
+        STRATUM_EXPECT_EQ(gs_on.gpu_sub_emits_total, 32ULL);
+        auto cmp = stratum::test::compare_ppm(ppm_on, ppm_off);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        STRATUM_EXPECT_TRUE(cmp->ssim < 0.99);
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // 3. Parented rotated GPU emitter + disabled-emitter burst ignore + uint32 burst saturation
+    {
+        const auto dir = core::os_temp_dir() / ("stratum_rank15_rot_" + std::to_string(core::os_pid()));
+        std::filesystem::create_directories(dir);
+        const auto ppm_rot = dir / "parent_rot.ppm";
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{.position = {0.0f, 0.0f, 6.0f}});
+        world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 100.0f, true});
+
+        // Parent rotated +90 deg Z -> local +Y emit_direction rotates to world -X (left side of frame)
+        const ecs::Entity parent = world.create_entity();
+        world.add_component(parent, ecs::TransformComponent{
+            .position = {0.0f, 0.0f, 0.0f},
+            .rotation = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), radians(90.0f))
+        });
+        const ecs::Entity child = world.create_entity();
+        ecs::NameComponent cnc{};
+        cnc.set_name("RotGpuChild");
+        world.add_component(child, cnc);
+        world.add_component(child, ecs::TransformComponent{});
+        ecs::ParticleEmitterComponent pec{};
+        pec.seed = 99u;
+        pec.max_particles = 16u;
+        pec.spawn_rate = 0.0f;
+        pec.burst_count = 0u;
+        pec.lifetime_min = 3.0f;
+        pec.lifetime_max = 3.0f;
+        pec.shape = static_cast<uint8_t>(particles::EmitterShape::Point);
+        pec.emit_direction = {0.0f, 1.0f, 0.0f};
+        pec.speed_min = 5.0f;
+        pec.speed_max = 5.0f;
+        pec.spread_deg = 0.0f;
+        pec.gravity_scale = 0.0f;
+        pec.drag = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            pec.size_keys[k] = 1.6f;
+            pec.color_keys[k] = Float4{1.0f, 0.9f, 0.1f, 1.0f};
+        }
+        world.add_component(child, pec);
+        ecs::attach_child(world, child, parent);
+
+        const ecs::Entity dis = world.create_entity();
+        ecs::NameComponent dnc{};
+        dnc.set_name("DisabledGpu");
+        world.add_component(dis, dnc);
+        world.add_component(dis, ecs::TransformComponent{});
+        ecs::ParticleEmitterComponent dpec = pec;
+        dpec.enabled = false;
+        world.add_component(dis, dpec);
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 256;
+        cfg.height = 144;
+        cfg.enable_validation = true;
+        cfg.enable_particles = true;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        // Saturate burst count (0xFFFFFFFFu + 1u -> 16 alive) and burst disabled emitter (-> 0 alive)
+        renderer.trigger_particle_burst(child, 0xFFFFFFFFu);
+        renderer.trigger_particle_burst(child, 1u);
+        renderer.trigger_particle_burst(dis, 10u);
+
+        for (int f = 0; f < 5; ++f) {
+            renderer.set_particle_step_params(1u, 0.1f, Vec3::zero(), nullptr);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        STRATUM_EXPECT_EQ(renderer.particle_gpu_stats().gpu_particles_alive, 16u);
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_rot).has_value());
+        renderer.shutdown();
+
+        // Inspect dumped PPM: left-center quadrant (where -X particles flew to x = -2.0 -> u ~ 0.32, v = 0.5)
+        // must be substantially brighter than both right-center and top-center (where +Y bug would fly).
+        std::ifstream ifs(ppm_rot, std::ios::binary);
+        STRATUM_EXPECT_TRUE(ifs.is_open());
+        std::string magic;
+        int w = 0, h = 0, maxv = 0;
+        ifs >> magic >> w >> h >> maxv;
+        ifs.get();
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+        ifs.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        auto avg_luma_rect = [&](int x0, int y0, int x1, int y1) -> double {
+            double sum = 0.0;
+            int cnt = 0;
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                    sum += static_cast<double>(rgb[idx]) + static_cast<double>(rgb[idx + 1u]) + static_cast<double>(rgb[idx + 2u]);
+                    ++cnt;
+                }
+            }
+            return (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+        };
+        const double left_mid = avg_luma_rect(w / 8, h / 3, (w * 3) / 8, (h * 2) / 3);
+        const double right_mid = avg_luma_rect((w * 5) / 8, h / 3, (w * 7) / 8, (h * 2) / 3);
+        const double top_mid = avg_luma_rect((w * 3) / 8, h / 12, (w * 5) / 8, h / 3);
+        STRATUM_EXPECT_TRUE(left_mid > right_mid + 30.0);
+        STRATUM_EXPECT_TRUE(left_mid > top_mid + 30.0);
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Particles).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

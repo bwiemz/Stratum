@@ -64,6 +64,50 @@ scene "StratumDemoCitadel" {
     mesh: "proc://sphere"
     material: { albedo: [0.95, 0.68, 0.16, 1.0], metallic: 0.85, roughness: 0.22, clearcoat: 1.0, clearcoat_roughness: 0.05 }
     physics: { body: dynamic, mass: 1.5, shape: sphere, radius: 0.45, restitution: 0.35, friction: 0.4, collision_layer: 1, collision_mask: 7 }
+    particle_emitter: {
+      seed: 303, max_particles: 96, spawn_rate: 28, lifetime_min: 0.35, lifetime_max: 0.70,
+      shape: point, emit_direction: [0, 1, 0], speed_min: 0.5, speed_max: 1.4, spread_deg: 75,
+      gravity_scale: 0.08, drag: 0.45, blend_mode: additive, soft_fade_dist: 0.35,
+      color_curve: [[1.0, 0.95, 0.55, 1.0], [1.0, 0.65, 0.18, 0.85], [0.95, 0.32, 0.06, 0.0]],
+      size_curve: [0.20, 0.26, 0.04],
+      ribbon_enabled: true, ribbon_max_points: 48, ribbon_lifetime: 1.2, ribbon_min_dist: 0.04,
+      ribbon_width_start: 0.55, ribbon_width_end: 0.06,
+      ribbon_color_start: [1.0, 0.90, 0.32, 1.0], ribbon_color_end: [1.0, 0.32, 0.05, 0.0]
+    }
+  }
+
+  # Rank 15 Live Particle & VFX Emitters (ForgeBrazier fire+OnDeath sparks, CrystalBeacon arcane bursts)
+  entity "ForgeBrazierVfx" {
+    pos: [-3.4, 2.25, 1.8]
+    particle_emitter: {
+      seed: 101, max_particles: 160, spawn_rate: 60, burst_count: 24, burst_interval: 0.65,
+      lifetime_min: 0.32, lifetime_max: 0.62,
+      shape: cone, shape_radius: 0.30, cone_angle_deg: 24, emit_direction: [0, 1, 0],
+      speed_min: 1.6, speed_max: 3.4, gravity_scale: -0.25, drag: 0.35,
+      angular_vel_min: -2.0, angular_vel_max: 2.0,
+      space: world, blend_mode: additive, soft_fade_dist: 0.45,
+      color_curve: [[1.0, 0.96, 0.72, 1.0], [1.0, 0.55, 0.14, 0.92], [0.88, 0.20, 0.04, 0.48], [0.25, 0.04, 0.01, 0.0]],
+      size_curve: [0.26, 0.50, 0.32, 0.06],
+      sub_emitter_trigger: on_death, sub_emitter_count: 3,
+      sub_emitter_speed_min: 1.2, sub_emitter_speed_max: 2.8,
+      sub_emitter_lifetime_min: 0.22, sub_emitter_lifetime_max: 0.45,
+      sub_emitter_size_start: 0.16, sub_emitter_size_end: 0.02,
+      sub_emitter_color_start: [1.0, 0.94, 0.48, 1.0], sub_emitter_color_end: [1.0, 0.28, 0.02, 0.0],
+      sub_emitter_gravity_scale: 0.45, sub_emitter_drag: 0.35
+    }
+  }
+  entity "CrystalBeaconVfx" {
+    pos: [3.6, 2.15, 2.2]
+    particle_emitter: {
+      seed: 202, max_particles: 160, spawn_rate: 22, burst_count: 36, burst_interval: 0.45,
+      lifetime_min: 0.45, lifetime_max: 0.88,
+      shape: sphere, shape_radius: 0.38, emit_direction: [0, 1, 0],
+      speed_min: 1.2, speed_max: 3.0, gravity_scale: -0.05, drag: 0.75,
+      angular_vel_min: -2.5, angular_vel_max: 2.5,
+      space: world, blend_mode: additive, soft_fade_dist: 0.50,
+      color_curve: [[0.82, 0.98, 1.0, 1.0], [0.20, 0.82, 1.0, 0.92], [0.42, 0.38, 1.0, 0.45], [0.12, 0.10, 0.45, 0.0]],
+      size_curve: [0.22, 0.46, 0.28, 0.04]
+    }
   }
 
   # Rank 11 Extended Material Showcase Entities

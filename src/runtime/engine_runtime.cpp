@@ -272,6 +272,15 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                                                SceneTransitionMode mode) {
     physics_.set_gravity(Vec3(scene_doc_.settings.gravity));
     physics_.sync_from_ecs(world_);
+    if (mode == SceneTransitionMode::ReplaceWorld) {
+        particles_.clear();
+        if (renderer_.is_initialized()) {
+            renderer_.reset_particles();
+        }
+    }
+    if (config_.enable_particles) {
+        particles_.sync_from_ecs(world_);
+    }
 
     // 1. Animation subsystem
     if (!staged.skeletons.empty()) {
@@ -605,12 +614,14 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_validation = config_.enable_validation;
         rcfg.shadow_map_size = config_.shadow_map_size;
         rcfg.exposure = config_.exposure;
+        rcfg.enable_particles = config_.enable_particles;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
         rcfg.window = &window_;
         if (config_.nextgen) {
             rcfg.enable_nextgen_defaults();
+            rcfg.enable_particles = config_.enable_particles;
         } else {
             if (assets_.texture_count() > 0) {
                 rcfg.enable_bindless_textures = true;
@@ -729,7 +740,11 @@ void EngineRuntime::unload_active_scene() noexcept {
         anim_->shutdown();
         anim_.reset();
     }
+    if (renderer_.is_initialized()) {
+        renderer_.reset_particles();
+    }
 
+    particles_.clear();
     physics_.clear();
     world_.clear();
     entity_map_ = scene::EntityMap{};
@@ -1017,6 +1032,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
     // 3. Deterministic fixed-step simulation substeps
     bool anim_stepped_in_fixed = false;
+    uint32_t particle_ticks_this_frame = 0u;
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         input_buffer_.begin_fixed_step(fixed_dt);
         const uint64_t tick = clock_.fixed_tick();
@@ -1045,6 +1061,12 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
         if (hooks_.on_post_physics) {
             hooks_.on_post_physics(*this, fixed_dt);
+        }
+
+        if (config_.enable_particles) {
+            ecs::propagate_transforms(world_);
+            particles_.step(world_, fixed_dt, Vec3(scene_doc_.settings.gravity));
+            ++particle_ticks_this_frame;
         }
 
         if (replay_recorder_ && replay_recorder_->is_recording()) {
@@ -1107,6 +1129,16 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         } else if (ui_overlay_handle_ != 0u) {
             renderer_.remove_overlay_callback(ui_overlay_handle_);
             ui_overlay_handle_ = 0u;
+        }
+
+        if (config_.enable_particles) {
+            renderer_.set_particle_step_params(
+                particle_ticks_this_frame,
+                clock_.fixed_dt_f32(),
+                Vec3(scene_doc_.settings.gravity),
+                &particles_);
+        } else {
+            renderer_.set_particle_step_params(0u, clock_.fixed_dt_f32(), Vec3(scene_doc_.settings.gravity), nullptr);
         }
 
         auto rres = renderer_.render_world(world_, assets_);
@@ -1182,6 +1214,16 @@ Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
     return renderer_.dump_ppm(out_path);
 }
 
+void EngineRuntime::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
+    if (!config_.enable_particles || count == 0u || !entity.is_valid()) {
+        return;
+    }
+    (void)particles_.trigger_burst(entity, count);
+    if (renderer_.is_initialized()) {
+        renderer_.trigger_particle_burst(entity, count);
+    }
+}
+
 void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {
     auto* self = static_cast<EngineRuntime*>(user_data);
     if (!self || !self->ui_ || !self->ui_renderer_ || !self->ui_renderer_->is_initialized()) {
@@ -1235,6 +1277,7 @@ void EngineRuntime::shutdown() noexcept {
         renderer_.shutdown();
     }
 
+    particles_.clear();
     physics_.clear();
     world_.clear();
     assets_.clear();

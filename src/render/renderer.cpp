@@ -255,6 +255,21 @@ Status Renderer::init(const RendererConfig& config) {
         return st;
     }
 
+    {
+        ParticleRendererInit pinit{};
+        pinit.ctx = &ctx_;
+        pinit.bindless_set_layout = bindless_set_layout_;
+        pinit.bindless_tex_set = bindless_tex_set_;
+        pinit.depth_sampler = depth_sampler_;
+        pinit.depth_view = depth_img_.view;
+        pinit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
+        pinit.scene_ubo_size = sizeof(GpuSceneUniforms);
+        if (auto st = particle_renderer_.init(pinit); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -2538,7 +2553,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_ssao ? 16ULL : 0ULL) |
         (config_.enable_bloom ? 32ULL : 0ULL) |
         (config_.enable_taa ? 64ULL : 0ULL) |
-        (config_.enable_advanced_lighting ? 128ULL : 0ULL);
+        (config_.enable_advanced_lighting ? 128ULL : 0ULL) |
+        (config_.enable_particles ? 256ULL : 0ULL);
     h = hash_combine(h, flags);
     return h;
 }
@@ -2626,6 +2642,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         "ClusterHeaders", fr.cluster_header_buf.buffer, fr.cluster_header_buf.size);
     fr.rg_cluster_indices = fr.graph.import_buffer(
         "ClusterIndices", fr.cluster_index_buf.buffer, fr.cluster_index_buf.size);
+    if (config_.enable_particles && particle_renderer_.is_initialized()) {
+        fr.rg_particle_pool = fr.graph.import_buffer(
+            "ParticlePool", particle_renderer_.pool_buffer(), particle_renderer_.pool_buffer_size());
+    } else {
+        fr.rg_particle_pool = {};
+    }
 
     const RGBufferHandle rg_main_ind = fr.rg_main_ind;
     const RGBufferHandle rg_main_vis = fr.rg_main_vis;
@@ -3001,7 +3023,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             depth_att.imageView = depth_img_.view;
             depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            depth_att.storeOp = nextgen_pbr ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            depth_att.storeOp = (nextgen_pbr || config_.enable_particles)
+                ? VK_ATTACHMENT_STORE_OP_STORE
+                : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             depth_att.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
 
             VkRenderingInfo ri{};
@@ -3097,6 +3121,30 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                         item.first_index, item.vertex_offset, item.inst_idx);
                 }
                 vk.cmd_end_rendering(cmd);
+            });
+    }
+
+    // Rank 15 Particle Compute Sim + Soft Depth-Fade Billboard & Ribbon Pass (after PBR/Transparent, before post)
+    if (config_.enable_particles && particle_renderer_.is_initialized() && fr.rg_particle_pool.is_valid()) {
+        const RGBufferHandle rg_ppool = fr.rg_particle_pool;
+        fr.graph.add_compute_pass(
+            "ParticleSim",
+            [&](RGPassBuilder& b) {
+                b.write(rg_ppool, RGUsage::StorageWrite);
+            },
+            [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                particle_renderer_.record_compute(cmd, slot);
+            });
+
+        fr.graph.add_graphics_pass(
+            "Particles",
+            [&](RGPassBuilder& b) {
+                b.read(rg_ppool, RGUsage::StorageRead);
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+                b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+            },
+            [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
             });
     }
 
@@ -3934,6 +3982,9 @@ Status Renderer::set_config(const RendererConfig& config) {
     if (config_.width != old_w || config_.height != old_h ||
         config_.shadow_map_size != old_s || config_.csm_shadow_map_size != old_csm) {
         if (auto st = create_render_targets(config_.width, config_.height); !st) return st;
+        if (particle_renderer_.is_initialized()) {
+            particle_renderer_.update_depth_view(depth_img_.view);
+        }
         if (!config_.headless) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
         }
@@ -4042,6 +4093,31 @@ void Renderer::clear_overlay_callbacks() noexcept {
     legacy_overlay_handle_ = 0u;
 }
 
+void Renderer::set_particle_step_params(uint32_t fixed_steps,
+                                        float fixed_dt,
+                                        Vec3 world_gravity,
+                                        const particles::ParticleSystemCpu* cpu_particles) noexcept {
+    has_explicit_particle_step_ = true;
+    particle_step_ticks_ = fixed_steps;
+    particle_step_dt_ = fixed_dt;
+    particle_step_gravity_ = world_gravity;
+    external_cpu_particles_ = cpu_particles;
+}
+
+void Renderer::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
+    if (particle_renderer_.is_initialized()) {
+        particle_renderer_.trigger_burst(entity, count);
+    }
+}
+
+void Renderer::reset_particles() noexcept {
+    if (particle_renderer_.is_initialized()) {
+        particle_renderer_.reset_emitters();
+    }
+    has_explicit_particle_step_ = false;
+    external_cpu_particles_ = nullptr;
+}
+
 Result<FrameStats> Renderer::render_world(const ecs::World& world,
                                           const assets::AssetRegistry& assets) {
     if (!initialized_) {
@@ -4059,6 +4135,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             config_.width = nw;
             config_.height = nh;
             if (auto st = create_render_targets(nw, nh); !st) return std::unexpected(st.error());
+            if (particle_renderer_.is_initialized()) {
+                particle_renderer_.update_depth_view(depth_img_.view);
+            }
             if (auto st = create_swapchain(nw, nh); !st) return std::unexpected(st.error());
             for (FrameResources& f : frames_) {
                 write_frame_descriptors(f);
@@ -4133,6 +4212,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             last_stats_.lod_draw_counts[0] = counts[2];
             last_stats_.lod_draw_counts[1] = counts[3];
             last_stats_.lod_draw_counts[2] = counts[4];
+        }
+        if (particle_renderer_.is_initialized()) {
+            particle_renderer_.readback_slot_stats(slot);
         }
     }
 
@@ -4622,6 +4704,33 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.submitted_nextgen_mask = ng_mask;
     fr.submitted_sun_cast_shadows = sun_cast_shadows;
 
+    // Prepare Rank 15 GPU compute particle simulation + ribbon strip buffers for this frame
+    if (particle_renderer_.is_initialized()) {
+        const uint32_t p_steps = has_explicit_particle_step_ ? particle_step_ticks_ : 1u;
+        const float p_dt = has_explicit_particle_step_ ? particle_step_dt_ : (1.0f / 60.0f);
+        const Vec3 p_grav = has_explicit_particle_step_ ? particle_step_gravity_ : Vec3(0.0f, -9.81f, 0.0f);
+        const particles::ParticleSystemCpu* ext_cpu = has_explicit_particle_step_ ? external_cpu_particles_ : nullptr;
+        has_explicit_particle_step_ = false;
+        external_cpu_particles_ = nullptr;
+
+        bool pool_resized = false;
+        if (auto pst = particle_renderer_.prepare_frame(
+                world, slot, p_steps, p_dt, p_grav, cam_pos,
+                config_.enable_particles, ext_cpu, asset_to_bindless_slot_, pool_resized); !pst) {
+            return std::unexpected(pst.error());
+        }
+        if (pool_resized) {
+            for (FrameResources& f_res : frames_) {
+                if (f_res.rg_particle_pool.is_valid()) {
+                    f_res.graph.set_imported_buffer(
+                        f_res.rg_particle_pool,
+                        particle_renderer_.pool_buffer(),
+                        particle_renderer_.pool_buffer_size());
+                }
+            }
+        }
+    }
+
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
     fr.graph.set_image_state(fr.rg_shadow, shadow_state_);
@@ -5028,6 +5137,14 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         }
         last_stats_.total_instances = fr.submitted_instances;
     }
+    if (particle_renderer_.is_initialized()) {
+        // After device_wait_idle, drain the earlier in-flight slot first so no frame's
+        // sub-emit count is lost, then read back the latest submitted slot.
+        const uint32_t older_slot =
+            (last_submitted_slot_ + 1u) % ParticleRenderer::kMaxFramesInFlight;
+        particle_renderer_.readback_slot_stats(older_slot);
+        particle_renderer_.readback_slot_stats(last_submitted_slot_);
+    }
 
     out_stats = last_stats_;
     if (ctx_.validation_required()) {
@@ -5147,6 +5264,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    particle_renderer_.shutdown();
     destroy_frame_resources();
     destroy_pipelines();
 

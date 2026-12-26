@@ -22,6 +22,7 @@ if(NOT STRATUM_NO_VULKAN)
         ../rhi/vk_loader.cpp
         ../rhi/vk_device.cpp
         render_graph.cpp
+        particles.cpp
         renderer.cpp
     )
 
@@ -41,6 +42,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_assets
             stratum_platform
             stratum_lighting_core
+            stratum_particles_core
     )
     if(NOT WIN32)
         target_link_libraries(stratum_render PRIVATE dl)
@@ -66,6 +68,14 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "nonuniformEXT(" "min(63u, " _pbr_tr_src "${_pbr_tr_src}")
     file(WRITE "${_pbr_tr_fallback_frag}" "${_pbr_tr_src}")
 
+    set(_part_bb_frag "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.frag")
+    set(_part_bb_fallback_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/particle_billboard_fallback.frag")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_part_bb_frag}")
+    file(READ "${_part_bb_frag}" _part_bb_src)
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _part_bb_src "${_part_bb_src}")
+    string(REPLACE "bindless_textures[pc.tex_slot]" "bindless_textures[min(63u, pc.tex_slot)]" _part_bb_src "${_part_bb_src}")
+    file(WRITE "${_part_bb_fallback_frag}" "${_part_bb_src}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -83,6 +93,10 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.vert"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.frag"
             "${_pbr_tr_fallback_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/particles.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.frag"
+            "${_part_bb_fallback_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/gi_probe.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"

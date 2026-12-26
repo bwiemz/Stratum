@@ -53,6 +53,65 @@ Result<ecs::ShapeType> shape_type_from_string(std::string_view s) {
                                       "Invalid physics shape type: " + std::string(s)));
 }
 
+std::string particle_shape_to_string(uint8_t s) {
+    switch (s) {
+        case 0u: return "point";
+        case 1u: return "sphere";
+        case 2u: return "cone";
+        case 3u: return "box";
+        case 4u: return "circle";
+        default: return "point";
+    }
+}
+
+Result<uint8_t> particle_shape_from_string(std::string_view s) {
+    if (s == "point") return 0u;
+    if (s == "sphere") return 1u;
+    if (s == "cone") return 2u;
+    if (s == "box") return 3u;
+    if (s == "circle") return 4u;
+    return std::unexpected(make_error(ErrorCode::ParseError,
+                                      "Invalid particle_emitter.shape (expected point|sphere|cone|box|circle): " + std::string(s)));
+}
+
+std::string particle_blend_to_string(uint8_t b) {
+    return (b == 1u) ? "alpha" : "additive";
+}
+
+Result<uint8_t> particle_blend_from_string(std::string_view s) {
+    if (s == "additive" || s == "Additive") return 0u;
+    if (s == "alpha" || s == "alpha_blend" || s == "Alpha" || s == "AlphaBlend") return 1u;
+    return std::unexpected(make_error(ErrorCode::ParseError,
+                                      "Invalid particle_emitter.blend_mode (expected additive|alpha): " + std::string(s)));
+}
+
+std::string particle_space_to_string(uint8_t sp) {
+    return (sp == 1u) ? "local" : "world";
+}
+
+Result<uint8_t> particle_space_from_string(std::string_view s) {
+    if (s == "world" || s == "World") return 0u;
+    if (s == "local" || s == "Local") return 1u;
+    return std::unexpected(make_error(ErrorCode::ParseError,
+                                      "Invalid particle_emitter.space (expected world|local): " + std::string(s)));
+}
+
+std::string sub_trigger_to_string(uint8_t t) {
+    switch (t) {
+        case 1u: return "on_death";
+        case 2u: return "on_birth";
+        default: return "none";
+    }
+}
+
+Result<uint8_t> sub_trigger_from_string(std::string_view s) {
+    if (s == "none" || s == "None") return 0u;
+    if (s == "on_death" || s == "OnDeath") return 1u;
+    if (s == "on_birth" || s == "OnBirth") return 2u;
+    return std::unexpected(make_error(ErrorCode::ParseError,
+                                      "Invalid particle_emitter.sub_emitter_trigger (expected none|on_death|on_birth): " + std::string(s)));
+}
+
 // --- .stscene Lexer & Recursive Descent Parser ---
 
 class StSceneParser {
@@ -1063,6 +1122,273 @@ private:
         });
     }
 
+    Status parse_particle_emitter(SceneParticleEmitter& pe) {
+        bool explicit_color_times = false;
+        bool explicit_size_times = false;
+        uint32_t color_times_count = 0u;
+        uint32_t size_times_count = 0u;
+        Status st = parse_block([&](const std::string& key) -> Status {
+            if (key == "seed") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                pe.seed = *v;
+            } else if (key == "max_particles") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                pe.max_particles = *v;
+            } else if (key == "spawn_rate" || key == "rate") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.spawn_rate = *v;
+            } else if (key == "burst_count" || key == "burst") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                pe.burst_count = *v;
+            } else if (key == "burst_interval") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.burst_interval = *v;
+            } else if (key == "lifetime_min") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.lifetime_min = *v;
+            } else if (key == "lifetime_max") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.lifetime_max = *v;
+            } else if (key == "shape") {
+                auto s = parse_string_or_ident();
+                if (!s) return std::unexpected(s.error());
+                auto sh = particle_shape_from_string(*s);
+                if (!sh) return std::unexpected(sh.error());
+                pe.shape = *sh;
+            } else if (key == "shape_radius") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.shape_radius = *v;
+            } else if (key == "cone_angle_deg" || key == "cone_angle") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.cone_angle_deg = *v;
+            } else if (key == "box_extents") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                pe.box_extents = *v;
+            } else if (key == "emit_direction" || key == "direction") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                pe.emit_direction = *v;
+            } else if (key == "speed_min") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.speed_min = *v;
+            } else if (key == "speed_max") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.speed_max = *v;
+            } else if (key == "spread_deg" || key == "spread") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.spread_deg = *v;
+            } else if (key == "gravity_scale") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.gravity_scale = *v;
+            } else if (key == "drag") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.drag = *v;
+            } else if (key == "angular_vel_min") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.angular_vel_min = *v;
+            } else if (key == "angular_vel_max") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.angular_vel_max = *v;
+            } else if (key == "space") {
+                auto s = parse_string_or_ident();
+                if (!s) return std::unexpected(s.error());
+                auto sp = particle_space_from_string(*s);
+                if (!sp) return std::unexpected(sp.error());
+                pe.space = *sp;
+            } else if (key == "blend_mode") {
+                auto s = parse_string_or_ident();
+                if (!s) return std::unexpected(s.error());
+                auto bm = particle_blend_from_string(*s);
+                if (!bm) return std::unexpected(bm.error());
+                pe.blend_mode = *bm;
+            } else if (key == "soft_fade_dist") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.soft_fade_dist = *v;
+            } else if (key == "color_curve") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for particle_emitter.color_curve");
+                uint32_t cnt = 0u;
+                while (true) {
+                    skip_ws_and_comments();
+                    if (consume(']')) break;
+                    if (consume(',')) continue;
+                    auto c = parse_color4();
+                    if (!c) return std::unexpected(c.error());
+                    if (cnt < 4u) pe.color_keys[cnt] = *c;
+                    ++cnt;
+                }
+                if (cnt == 0u || cnt > 4u) return fail("particle_emitter.color_curve must have 1..4 color keys");
+                pe.color_key_count = cnt;
+            } else if (key == "color_times") {
+                auto arr = parse_float_array(1, 4);
+                if (!arr) return std::unexpected(arr.error());
+                for (size_t i = 0; i < arr->size(); ++i) pe.color_times[i] = (*arr)[i];
+                color_times_count = static_cast<uint32_t>(arr->size());
+                explicit_color_times = true;
+            } else if (key == "size_curve") {
+                auto arr = parse_float_array(1, 4);
+                if (!arr) return std::unexpected(arr.error());
+                for (size_t i = 0; i < arr->size(); ++i) pe.size_keys[i] = (*arr)[i];
+                pe.size_key_count = static_cast<uint32_t>(arr->size());
+            } else if (key == "size_times") {
+                auto arr = parse_float_array(1, 4);
+                if (!arr) return std::unexpected(arr.error());
+                for (size_t i = 0; i < arr->size(); ++i) pe.size_times[i] = (*arr)[i];
+                size_times_count = static_cast<uint32_t>(arr->size());
+                explicit_size_times = true;
+            } else if (key == "sub_emitter_trigger") {
+                auto s = parse_string_or_ident();
+                if (!s) return std::unexpected(s.error());
+                auto tr = sub_trigger_from_string(*s);
+                if (!tr) return std::unexpected(tr.error());
+                pe.sub_emitter_trigger = *tr;
+            } else if (key == "sub_emitter_count") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_count = *v;
+            } else if (key == "sub_emitter_speed_min") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_speed_min = *v;
+            } else if (key == "sub_emitter_speed_max") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_speed_max = *v;
+            } else if (key == "sub_emitter_lifetime_min") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_lifetime_min = *v;
+            } else if (key == "sub_emitter_lifetime_max") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_lifetime_max = *v;
+            } else if (key == "sub_emitter_size_start") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_size_start = *v;
+            } else if (key == "sub_emitter_size_end") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_size_end = *v;
+            } else if (key == "sub_emitter_color_start") {
+                auto v = parse_color4();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_color_start = *v;
+            } else if (key == "sub_emitter_color_end") {
+                auto v = parse_color4();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_color_end = *v;
+            } else if (key == "sub_emitter_gravity_scale") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_gravity_scale = *v;
+            } else if (key == "sub_emitter_drag") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_drag = *v;
+            } else if (key == "sub_emitter_target") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                pe.sub_emitter_target = std::move(*v);
+            } else if (key == "ribbon_enabled" || key == "ribbon_trail") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_enabled = *v;
+            } else if (key == "ribbon_max_points") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_max_points = *v;
+            } else if (key == "ribbon_lifetime") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_lifetime = *v;
+            } else if (key == "ribbon_min_dist") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_min_dist = *v;
+            } else if (key == "ribbon_width_start") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_width_start = *v;
+            } else if (key == "ribbon_width_end") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_width_end = *v;
+            } else if (key == "ribbon_color_start") {
+                auto v = parse_color4();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_color_start = *v;
+            } else if (key == "ribbon_color_end") {
+                auto v = parse_color4();
+                if (!v) return std::unexpected(v.error());
+                pe.ribbon_color_end = *v;
+            } else if (key == "texture_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                pe.texture_uri = std::move(*v);
+            } else if (key == "looping") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                pe.looping = *v;
+            } else if (key == "enabled") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                pe.enabled = *v;
+            } else if (key == "use_gpu_compute") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                pe.use_gpu_compute = *v;
+            } else {
+                return fail("Unknown particle_emitter field: " + key);
+            }
+            return {};
+        });
+        if (!st) return st;
+        if (explicit_color_times && color_times_count != pe.color_key_count) {
+            return fail("particle_emitter.color_times length must match color_curve length");
+        }
+        if (explicit_size_times && size_times_count != pe.size_key_count) {
+            return fail("particle_emitter.size_times length must match size_curve length");
+        }
+        if (!explicit_color_times) {
+            if (pe.color_key_count == 1u) {
+                pe.color_times[0] = 0.0f;
+            } else if (pe.color_key_count >= 2u) {
+                for (uint32_t i = 0u; i < pe.color_key_count; ++i) {
+                    pe.color_times[i] = static_cast<float>(i) / static_cast<float>(pe.color_key_count - 1u);
+                }
+            }
+        }
+        if (!explicit_size_times) {
+            if (pe.size_key_count == 1u) {
+                pe.size_times[0] = 0.0f;
+            } else if (pe.size_key_count >= 2u) {
+                for (uint32_t i = 0u; i < pe.size_key_count; ++i) {
+                    pe.size_times[i] = static_cast<float>(i) / static_cast<float>(pe.size_key_count - 1u);
+                }
+            }
+        }
+        return {};
+    }
+
     Result<uint32_t> parse_schema_version() {
         auto d = parse_number();
         if (!d) return std::unexpected(d.error());
@@ -1319,6 +1645,10 @@ private:
                 SceneNavObstacle no;
                 if (auto st = parse_nav_obstacle(no); !st) return st;
                 ent.nav_obstacle = no;
+            } else if (key == "particle_emitter") {
+                SceneParticleEmitter pe;
+                if (auto st = parse_particle_emitter(pe); !st) return st;
+                ent.particle_emitter = std::move(pe);
             } else if (key == "skeleton") {
                 SceneSkeleton sk;
                 if (auto st = parse_skeleton(sk); !st) return st;
@@ -1726,6 +2056,112 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         }
         out << ", carve: " << (no.carve ? "true" : "false") << " }\n";
     }
+    if (e.particle_emitter) {
+        const SceneParticleEmitter& pe = *e.particle_emitter;
+        out << inner << "particle_emitter: { seed: " << pe.seed
+            << ", max_particles: " << pe.max_particles
+            << ", spawn_rate: " << format_float(pe.spawn_rate)
+            << ", burst_count: " << pe.burst_count
+            << ", burst_interval: " << format_float(pe.burst_interval)
+            << ", lifetime_min: " << format_float(pe.lifetime_min)
+            << ", lifetime_max: " << format_float(pe.lifetime_max)
+            << ", shape: " << particle_shape_to_string(pe.shape)
+            << ", shape_radius: " << format_float(pe.shape_radius)
+            << ", cone_angle_deg: " << format_float(pe.cone_angle_deg)
+            << ", box_extents: " << format_f3(pe.box_extents)
+            << ", emit_direction: " << format_f3(pe.emit_direction)
+            << ", speed_min: " << format_float(pe.speed_min)
+            << ", speed_max: " << format_float(pe.speed_max)
+            << ", spread_deg: " << format_float(pe.spread_deg)
+            << ", gravity_scale: " << format_float(pe.gravity_scale)
+            << ", drag: " << format_float(pe.drag)
+            << ", angular_vel_min: " << format_float(pe.angular_vel_min)
+            << ", angular_vel_max: " << format_float(pe.angular_vel_max)
+            << ", space: " << particle_space_to_string(pe.space)
+            << ", blend_mode: " << particle_blend_to_string(pe.blend_mode)
+            << ", soft_fade_dist: " << format_float(pe.soft_fade_dist);
+        out << ", color_curve: [";
+        const uint32_t ck = std::clamp(pe.color_key_count, 1u, 4u);
+        for (uint32_t i = 0u; i < ck; ++i) {
+            if (i > 0u) out << ", ";
+            out << format_f4(pe.color_keys[i]);
+        }
+        out << "], color_times: [";
+        for (uint32_t i = 0u; i < ck; ++i) {
+            if (i > 0u) out << ", ";
+            out << format_float(pe.color_times[i]);
+        }
+        out << "], size_curve: [";
+        const uint32_t sk = std::clamp(pe.size_key_count, 1u, 4u);
+        for (uint32_t i = 0u; i < sk; ++i) {
+            if (i > 0u) out << ", ";
+            out << format_float(pe.size_keys[i]);
+        }
+        out << "], size_times: [";
+        for (uint32_t i = 0u; i < sk; ++i) {
+            if (i > 0u) out << ", ";
+            out << format_float(pe.size_times[i]);
+        }
+        out << "]";
+        const SceneParticleEmitter def{};
+        const bool has_non_default_sub =
+            pe.sub_emitter_trigger != 0u ||
+            pe.sub_emitter_count != def.sub_emitter_count ||
+            pe.sub_emitter_speed_min != def.sub_emitter_speed_min ||
+            pe.sub_emitter_speed_max != def.sub_emitter_speed_max ||
+            pe.sub_emitter_lifetime_min != def.sub_emitter_lifetime_min ||
+            pe.sub_emitter_lifetime_max != def.sub_emitter_lifetime_max ||
+            pe.sub_emitter_size_start != def.sub_emitter_size_start ||
+            pe.sub_emitter_size_end != def.sub_emitter_size_end ||
+            pe.sub_emitter_color_start != def.sub_emitter_color_start ||
+            pe.sub_emitter_color_end != def.sub_emitter_color_end ||
+            pe.sub_emitter_gravity_scale != def.sub_emitter_gravity_scale ||
+            pe.sub_emitter_drag != def.sub_emitter_drag ||
+            !pe.sub_emitter_target.empty();
+        if (has_non_default_sub) {
+            out << ", sub_emitter_trigger: " << sub_trigger_to_string(pe.sub_emitter_trigger)
+                << ", sub_emitter_count: " << pe.sub_emitter_count
+                << ", sub_emitter_speed_min: " << format_float(pe.sub_emitter_speed_min)
+                << ", sub_emitter_speed_max: " << format_float(pe.sub_emitter_speed_max)
+                << ", sub_emitter_lifetime_min: " << format_float(pe.sub_emitter_lifetime_min)
+                << ", sub_emitter_lifetime_max: " << format_float(pe.sub_emitter_lifetime_max)
+                << ", sub_emitter_size_start: " << format_float(pe.sub_emitter_size_start)
+                << ", sub_emitter_size_end: " << format_float(pe.sub_emitter_size_end)
+                << ", sub_emitter_color_start: " << format_f4(pe.sub_emitter_color_start)
+                << ", sub_emitter_color_end: " << format_f4(pe.sub_emitter_color_end)
+                << ", sub_emitter_gravity_scale: " << format_float(pe.sub_emitter_gravity_scale)
+                << ", sub_emitter_drag: " << format_float(pe.sub_emitter_drag);
+            if (!pe.sub_emitter_target.empty()) {
+                out << ", sub_emitter_target: " << escape_st_string(pe.sub_emitter_target);
+            }
+        }
+        const bool has_non_default_ribbon =
+            pe.ribbon_enabled ||
+            pe.ribbon_max_points != def.ribbon_max_points ||
+            pe.ribbon_lifetime != def.ribbon_lifetime ||
+            pe.ribbon_min_dist != def.ribbon_min_dist ||
+            pe.ribbon_width_start != def.ribbon_width_start ||
+            pe.ribbon_width_end != def.ribbon_width_end ||
+            pe.ribbon_color_start != def.ribbon_color_start ||
+            pe.ribbon_color_end != def.ribbon_color_end;
+        if (has_non_default_ribbon) {
+            out << ", ribbon_enabled: " << (pe.ribbon_enabled ? "true" : "false")
+                << ", ribbon_max_points: " << pe.ribbon_max_points
+                << ", ribbon_lifetime: " << format_float(pe.ribbon_lifetime)
+                << ", ribbon_min_dist: " << format_float(pe.ribbon_min_dist)
+                << ", ribbon_width_start: " << format_float(pe.ribbon_width_start)
+                << ", ribbon_width_end: " << format_float(pe.ribbon_width_end)
+                << ", ribbon_color_start: " << format_f4(pe.ribbon_color_start)
+                << ", ribbon_color_end: " << format_f4(pe.ribbon_color_end);
+        }
+        if (!pe.texture_uri.empty()) {
+            out << ", texture_uri: " << escape_st_string(pe.texture_uri);
+        }
+        if (!pe.looping) out << ", looping: false";
+        if (!pe.enabled) out << ", enabled: false";
+        if (!pe.use_gpu_compute) out << ", use_gpu_compute: false";
+        out << " }\n";
+    }
     if (e.skeleton) {
         const SceneSkeleton& sk = *e.skeleton;
         out << inner << "skeleton: { uri: " << escape_st_string(sk.uri)
@@ -2042,6 +2478,81 @@ JsonValue entity_to_json(const SceneEntity& e) {
         noj.set("height", e.nav_obstacle->height);
         noj.set("carve", e.nav_obstacle->carve);
         ej.set("nav_obstacle", std::move(noj));
+    }
+    if (e.particle_emitter) {
+        const SceneParticleEmitter& pe = *e.particle_emitter;
+        JsonValue pej = JsonValue::make_object();
+        pej.set("seed", pe.seed);
+        pej.set("max_particles", pe.max_particles);
+        pej.set("spawn_rate", pe.spawn_rate);
+        pej.set("burst_count", pe.burst_count);
+        pej.set("burst_interval", pe.burst_interval);
+        pej.set("lifetime_min", pe.lifetime_min);
+        pej.set("lifetime_max", pe.lifetime_max);
+        pej.set("shape", particle_shape_to_string(pe.shape));
+        pej.set("shape_radius", pe.shape_radius);
+        pej.set("cone_angle_deg", pe.cone_angle_deg);
+        pej.set("box_extents", f3_to_json(pe.box_extents));
+        pej.set("emit_direction", f3_to_json(pe.emit_direction));
+        pej.set("speed_min", pe.speed_min);
+        pej.set("speed_max", pe.speed_max);
+        pej.set("spread_deg", pe.spread_deg);
+        pej.set("gravity_scale", pe.gravity_scale);
+        pej.set("drag", pe.drag);
+        pej.set("angular_vel_min", pe.angular_vel_min);
+        pej.set("angular_vel_max", pe.angular_vel_max);
+        pej.set("space", particle_space_to_string(pe.space));
+        pej.set("blend_mode", particle_blend_to_string(pe.blend_mode));
+        pej.set("soft_fade_dist", pe.soft_fade_dist);
+
+        const uint32_t ck = std::clamp(pe.color_key_count, 1u, 4u);
+        JsonValue cc = JsonValue::make_array();
+        JsonValue ct = JsonValue::make_array();
+        for (uint32_t i = 0u; i < ck; ++i) {
+            cc.push_back(f4_to_json(pe.color_keys[i]));
+            ct.push_back(pe.color_times[i]);
+        }
+        pej.set("color_curve", std::move(cc));
+        pej.set("color_times", std::move(ct));
+
+        const uint32_t sk = std::clamp(pe.size_key_count, 1u, 4u);
+        JsonValue sc = JsonValue::make_array();
+        JsonValue st_arr = JsonValue::make_array();
+        for (uint32_t i = 0u; i < sk; ++i) {
+            sc.push_back(pe.size_keys[i]);
+            st_arr.push_back(pe.size_times[i]);
+        }
+        pej.set("size_curve", std::move(sc));
+        pej.set("size_times", std::move(st_arr));
+
+        pej.set("sub_emitter_trigger", sub_trigger_to_string(pe.sub_emitter_trigger));
+        pej.set("sub_emitter_count", pe.sub_emitter_count);
+        pej.set("sub_emitter_speed_min", pe.sub_emitter_speed_min);
+        pej.set("sub_emitter_speed_max", pe.sub_emitter_speed_max);
+        pej.set("sub_emitter_lifetime_min", pe.sub_emitter_lifetime_min);
+        pej.set("sub_emitter_lifetime_max", pe.sub_emitter_lifetime_max);
+        pej.set("sub_emitter_size_start", pe.sub_emitter_size_start);
+        pej.set("sub_emitter_size_end", pe.sub_emitter_size_end);
+        pej.set("sub_emitter_color_start", f4_to_json(pe.sub_emitter_color_start));
+        pej.set("sub_emitter_color_end", f4_to_json(pe.sub_emitter_color_end));
+        pej.set("sub_emitter_gravity_scale", pe.sub_emitter_gravity_scale);
+        pej.set("sub_emitter_drag", pe.sub_emitter_drag);
+        if (!pe.sub_emitter_target.empty()) pej.set("sub_emitter_target", pe.sub_emitter_target);
+
+        pej.set("ribbon_enabled", pe.ribbon_enabled);
+        pej.set("ribbon_max_points", pe.ribbon_max_points);
+        pej.set("ribbon_lifetime", pe.ribbon_lifetime);
+        pej.set("ribbon_min_dist", pe.ribbon_min_dist);
+        pej.set("ribbon_width_start", pe.ribbon_width_start);
+        pej.set("ribbon_width_end", pe.ribbon_width_end);
+        pej.set("ribbon_color_start", f4_to_json(pe.ribbon_color_start));
+        pej.set("ribbon_color_end", f4_to_json(pe.ribbon_color_end));
+
+        if (!pe.texture_uri.empty()) pej.set("texture_uri", pe.texture_uri);
+        pej.set("looping", pe.looping);
+        pej.set("enabled", pe.enabled);
+        pej.set("use_gpu_compute", pe.use_gpu_compute);
+        ej.set("particle_emitter", std::move(pej));
     }
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
@@ -2363,6 +2874,139 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             no.carve = v->bool_val;
         }
         e.nav_obstacle = no;
+    }
+    if (const auto* pej = ej.find("particle_emitter"); pej && pej->is_object()) {
+        SceneParticleEmitter pe;
+        auto safe_u32 = [](const JsonValue* v) noexcept -> uint32_t {
+            if (!v || !v->is_number() || !std::isfinite(v->number_val)) return 0u;
+            return static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
+        };
+        if (const auto* v = pej->find("seed"); v && v->is_number()) pe.seed = safe_u32(v);
+        if (const auto* v = pej->find("max_particles"); v && v->is_number()) pe.max_particles = safe_u32(v);
+        if (const auto* v = pej->find("spawn_rate"); v) { auto r = json_to_f1(v, "particle_emitter.spawn_rate"); if (!r) return std::unexpected(r.error()); pe.spawn_rate = *r; }
+        if (const auto* v = pej->find("burst_count"); v && v->is_number()) pe.burst_count = safe_u32(v);
+        if (const auto* v = pej->find("burst_interval"); v) { auto r = json_to_f1(v, "particle_emitter.burst_interval"); if (!r) return std::unexpected(r.error()); pe.burst_interval = *r; }
+        if (const auto* v = pej->find("lifetime_min"); v) { auto r = json_to_f1(v, "particle_emitter.lifetime_min"); if (!r) return std::unexpected(r.error()); pe.lifetime_min = *r; }
+        if (const auto* v = pej->find("lifetime_max"); v) { auto r = json_to_f1(v, "particle_emitter.lifetime_max"); if (!r) return std::unexpected(r.error()); pe.lifetime_max = *r; }
+        if (const auto* v = pej->find("shape"); v) {
+            if (v->is_string()) {
+                auto sh = particle_shape_from_string(v->string_val);
+                if (!sh) return std::unexpected(sh.error());
+                pe.shape = *sh;
+            } else if (v->is_number()) {
+                pe.shape = static_cast<uint8_t>(std::clamp(v->number_val, 0.0, 4.0));
+            }
+        }
+        if (const auto* v = pej->find("shape_radius"); v) { auto r = json_to_f1(v, "particle_emitter.shape_radius"); if (!r) return std::unexpected(r.error()); pe.shape_radius = *r; }
+        if (const auto* v = pej->find("cone_angle_deg"); v) { auto r = json_to_f1(v, "particle_emitter.cone_angle_deg"); if (!r) return std::unexpected(r.error()); pe.cone_angle_deg = *r; }
+        if (const auto* v = pej->find("box_extents"); v) { auto r = json_to_f3(v, "particle_emitter.box_extents"); if (!r) return std::unexpected(r.error()); pe.box_extents = *r; }
+        if (const auto* v = pej->find("emit_direction"); v) { auto r = json_to_f3(v, "particle_emitter.emit_direction"); if (!r) return std::unexpected(r.error()); pe.emit_direction = *r; }
+        if (const auto* v = pej->find("speed_min"); v) { auto r = json_to_f1(v, "particle_emitter.speed_min"); if (!r) return std::unexpected(r.error()); pe.speed_min = *r; }
+        if (const auto* v = pej->find("speed_max"); v) { auto r = json_to_f1(v, "particle_emitter.speed_max"); if (!r) return std::unexpected(r.error()); pe.speed_max = *r; }
+        if (const auto* v = pej->find("spread_deg"); v) { auto r = json_to_f1(v, "particle_emitter.spread_deg"); if (!r) return std::unexpected(r.error()); pe.spread_deg = *r; }
+        if (const auto* v = pej->find("gravity_scale"); v) { auto r = json_to_f1(v, "particle_emitter.gravity_scale"); if (!r) return std::unexpected(r.error()); pe.gravity_scale = *r; }
+        if (const auto* v = pej->find("drag"); v) { auto r = json_to_f1(v, "particle_emitter.drag"); if (!r) return std::unexpected(r.error()); pe.drag = *r; }
+        if (const auto* v = pej->find("angular_vel_min"); v) { auto r = json_to_f1(v, "particle_emitter.angular_vel_min"); if (!r) return std::unexpected(r.error()); pe.angular_vel_min = *r; }
+        if (const auto* v = pej->find("angular_vel_max"); v) { auto r = json_to_f1(v, "particle_emitter.angular_vel_max"); if (!r) return std::unexpected(r.error()); pe.angular_vel_max = *r; }
+        if (const auto* v = pej->find("space"); v) {
+            if (v->is_string()) {
+                auto sp = particle_space_from_string(v->string_val);
+                if (!sp) return std::unexpected(sp.error());
+                pe.space = *sp;
+            } else if (v->is_number()) {
+                pe.space = (v->number_val == 1.0) ? 1u : 0u;
+            }
+        }
+        if (const auto* v = pej->find("blend_mode"); v) {
+            if (v->is_string()) {
+                auto bm = particle_blend_from_string(v->string_val);
+                if (!bm) return std::unexpected(bm.error());
+                pe.blend_mode = *bm;
+            } else if (v->is_number()) {
+                pe.blend_mode = (v->number_val == 1.0) ? 1u : 0u;
+            }
+        }
+        if (const auto* v = pej->find("soft_fade_dist"); v) { auto r = json_to_f1(v, "particle_emitter.soft_fade_dist"); if (!r) return std::unexpected(r.error()); pe.soft_fade_dist = *r; }
+        if (const auto* v = pej->find("color_curve"); v) {
+            if (!v->is_array() || v->array_val.empty() || v->array_val.size() > 4u) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "particle_emitter.color_curve must be array of 1..4 colors"));
+            }
+            const size_t n = v->array_val.size();
+            pe.color_key_count = static_cast<uint32_t>(n);
+            for (size_t i = 0u; i < n; ++i) {
+                auto c = json_to_f4(&v->array_val[i], "particle_emitter.color_curve");
+                if (!c) return std::unexpected(c.error());
+                pe.color_keys[i] = *c;
+                pe.color_times[i] = (n > 1u) ? (static_cast<float>(i) / static_cast<float>(n - 1u)) : 0.0f;
+            }
+        }
+        if (const auto* v = pej->find("color_times"); v) {
+            if (!v->is_array() || v->array_val.size() != pe.color_key_count) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "particle_emitter.color_times length must match color_curve length"));
+            }
+            for (size_t i = 0u; i < v->array_val.size(); ++i) {
+                auto t = json_to_f1(&v->array_val[i], "particle_emitter.color_times");
+                if (!t) return std::unexpected(t.error());
+                pe.color_times[i] = *t;
+            }
+        }
+        if (const auto* v = pej->find("size_curve"); v) {
+            if (!v->is_array() || v->array_val.empty() || v->array_val.size() > 4u) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "particle_emitter.size_curve must be array of 1..4 floats"));
+            }
+            const size_t n = v->array_val.size();
+            pe.size_key_count = static_cast<uint32_t>(n);
+            for (size_t i = 0u; i < n; ++i) {
+                auto s = json_to_f1(&v->array_val[i], "particle_emitter.size_curve");
+                if (!s) return std::unexpected(s.error());
+                pe.size_keys[i] = *s;
+                pe.size_times[i] = (n > 1u) ? (static_cast<float>(i) / static_cast<float>(n - 1u)) : 0.0f;
+            }
+        }
+        if (const auto* v = pej->find("size_times"); v) {
+            if (!v->is_array() || v->array_val.size() != pe.size_key_count) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "particle_emitter.size_times length must match size_curve length"));
+            }
+            for (size_t i = 0u; i < v->array_val.size(); ++i) {
+                auto t = json_to_f1(&v->array_val[i], "particle_emitter.size_times");
+                if (!t) return std::unexpected(t.error());
+                pe.size_times[i] = *t;
+            }
+        }
+        if (const auto* v = pej->find("sub_emitter_trigger"); v) {
+            if (v->is_string()) {
+                auto tr = sub_trigger_from_string(v->string_val);
+                if (!tr) return std::unexpected(tr.error());
+                pe.sub_emitter_trigger = *tr;
+            } else if (v->is_number()) {
+                pe.sub_emitter_trigger = static_cast<uint8_t>(std::clamp(v->number_val, 0.0, 2.0));
+            }
+        }
+        if (const auto* v = pej->find("sub_emitter_count"); v && v->is_number()) pe.sub_emitter_count = safe_u32(v);
+        if (const auto* v = pej->find("sub_emitter_speed_min"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_speed_min"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_speed_min = *r; }
+        if (const auto* v = pej->find("sub_emitter_speed_max"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_speed_max"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_speed_max = *r; }
+        if (const auto* v = pej->find("sub_emitter_lifetime_min"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_lifetime_min"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_lifetime_min = *r; }
+        if (const auto* v = pej->find("sub_emitter_lifetime_max"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_lifetime_max"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_lifetime_max = *r; }
+        if (const auto* v = pej->find("sub_emitter_size_start"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_size_start"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_size_start = *r; }
+        if (const auto* v = pej->find("sub_emitter_size_end"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_size_end"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_size_end = *r; }
+        if (const auto* v = pej->find("sub_emitter_color_start"); v) { auto r = json_to_f4(v, "particle_emitter.sub_emitter_color_start"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_color_start = *r; }
+        if (const auto* v = pej->find("sub_emitter_color_end"); v) { auto r = json_to_f4(v, "particle_emitter.sub_emitter_color_end"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_color_end = *r; }
+        if (const auto* v = pej->find("sub_emitter_gravity_scale"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_gravity_scale"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_gravity_scale = *r; }
+        if (const auto* v = pej->find("sub_emitter_drag"); v) { auto r = json_to_f1(v, "particle_emitter.sub_emitter_drag"); if (!r) return std::unexpected(r.error()); pe.sub_emitter_drag = *r; }
+        if (const auto* v = pej->find("sub_emitter_target"); v && v->is_string()) pe.sub_emitter_target = v->string_val;
+        if (const auto* v = pej->find("ribbon_enabled"); v && v->is_bool()) pe.ribbon_enabled = v->bool_val;
+        if (const auto* v = pej->find("ribbon_max_points"); v && v->is_number()) pe.ribbon_max_points = safe_u32(v);
+        if (const auto* v = pej->find("ribbon_lifetime"); v) { auto r = json_to_f1(v, "particle_emitter.ribbon_lifetime"); if (!r) return std::unexpected(r.error()); pe.ribbon_lifetime = *r; }
+        if (const auto* v = pej->find("ribbon_min_dist"); v) { auto r = json_to_f1(v, "particle_emitter.ribbon_min_dist"); if (!r) return std::unexpected(r.error()); pe.ribbon_min_dist = *r; }
+        if (const auto* v = pej->find("ribbon_width_start"); v) { auto r = json_to_f1(v, "particle_emitter.ribbon_width_start"); if (!r) return std::unexpected(r.error()); pe.ribbon_width_start = *r; }
+        if (const auto* v = pej->find("ribbon_width_end"); v) { auto r = json_to_f1(v, "particle_emitter.ribbon_width_end"); if (!r) return std::unexpected(r.error()); pe.ribbon_width_end = *r; }
+        if (const auto* v = pej->find("ribbon_color_start"); v) { auto r = json_to_f4(v, "particle_emitter.ribbon_color_start"); if (!r) return std::unexpected(r.error()); pe.ribbon_color_start = *r; }
+        if (const auto* v = pej->find("ribbon_color_end"); v) { auto r = json_to_f4(v, "particle_emitter.ribbon_color_end"); if (!r) return std::unexpected(r.error()); pe.ribbon_color_end = *r; }
+        if (const auto* v = pej->find("texture_uri"); v && v->is_string()) pe.texture_uri = v->string_val;
+        if (const auto* v = pej->find("looping"); v && v->is_bool()) pe.looping = v->bool_val;
+        if (const auto* v = pej->find("enabled"); v && v->is_bool()) pe.enabled = v->bool_val;
+        if (const auto* v = pej->find("use_gpu_compute"); v && v->is_bool()) pe.use_gpu_compute = v->bool_val;
+        e.particle_emitter = std::move(pe);
     }
     if (const auto* skj = ej.find("skeleton")) {
         SceneSkeleton sk;
@@ -3184,6 +3828,71 @@ Status validate_scene(const SceneDocument& doc) {
                                                   "Invalid nav_obstacle parameters on entity: " + e.name));
             }
         }
+        if (e.particle_emitter) {
+            const SceneParticleEmitter& pe = *e.particle_emitter;
+            bool curves_ok = (pe.color_key_count >= 1u && pe.color_key_count <= 4u &&
+                              pe.size_key_count >= 1u && pe.size_key_count <= 4u);
+            if (curves_ok) {
+                for (uint32_t k = 0u; k < pe.color_key_count; ++k) {
+                    if (!is_finite_f4(pe.color_keys[k]) || !std::isfinite(pe.color_times[k]) ||
+                        pe.color_times[k] < 0.0f || pe.color_times[k] > 1.0f ||
+                        (k > 0u && pe.color_times[k] < pe.color_times[k - 1u])) {
+                        curves_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (curves_ok) {
+                for (uint32_t k = 0u; k < pe.size_key_count; ++k) {
+                    if (!std::isfinite(pe.size_keys[k]) || pe.size_keys[k] < 0.0f ||
+                        !std::isfinite(pe.size_times[k]) || pe.size_times[k] < 0.0f || pe.size_times[k] > 1.0f ||
+                        (k > 0u && pe.size_times[k] < pe.size_times[k - 1u])) {
+                        curves_ok = false;
+                        break;
+                    }
+                }
+            }
+            const bool sub_ok = (pe.sub_emitter_trigger <= 2u) &&
+                                (pe.sub_emitter_trigger == 0u ||
+                                 (pe.sub_emitter_count >= 1u && pe.sub_emitter_count <= 8u &&
+                                  std::isfinite(pe.sub_emitter_speed_min) && pe.sub_emitter_speed_min >= 0.0f &&
+                                  std::isfinite(pe.sub_emitter_speed_max) && pe.sub_emitter_speed_max >= pe.sub_emitter_speed_min &&
+                                  std::isfinite(pe.sub_emitter_lifetime_min) && pe.sub_emitter_lifetime_min > 0.0f &&
+                                  std::isfinite(pe.sub_emitter_lifetime_max) && pe.sub_emitter_lifetime_max >= pe.sub_emitter_lifetime_min &&
+                                  std::isfinite(pe.sub_emitter_size_start) && pe.sub_emitter_size_start >= 0.0f &&
+                                  std::isfinite(pe.sub_emitter_size_end) && pe.sub_emitter_size_end >= 0.0f &&
+                                  is_finite_f4(pe.sub_emitter_color_start) && is_finite_f4(pe.sub_emitter_color_end) &&
+                                  std::isfinite(pe.sub_emitter_gravity_scale) &&
+                                  std::isfinite(pe.sub_emitter_drag) && pe.sub_emitter_drag >= 0.0f));
+            const bool ribbon_ok = !pe.ribbon_enabled ||
+                                   (pe.ribbon_max_points >= 2u && pe.ribbon_max_points <= 256u &&
+                                    std::isfinite(pe.ribbon_lifetime) && pe.ribbon_lifetime > 0.0f &&
+                                    std::isfinite(pe.ribbon_min_dist) && pe.ribbon_min_dist > 0.0f &&
+                                    std::isfinite(pe.ribbon_width_start) && pe.ribbon_width_start >= 0.0f &&
+                                    std::isfinite(pe.ribbon_width_end) && pe.ribbon_width_end >= 0.0f &&
+                                    is_finite_f4(pe.ribbon_color_start) && is_finite_f4(pe.ribbon_color_end));
+            if (pe.max_particles == 0u || pe.max_particles > 16384u ||
+                !std::isfinite(pe.spawn_rate) || pe.spawn_rate < 0.0f ||
+                !std::isfinite(pe.burst_interval) || pe.burst_interval < 0.0f ||
+                !std::isfinite(pe.lifetime_min) || pe.lifetime_min <= 0.0f ||
+                !std::isfinite(pe.lifetime_max) || pe.lifetime_max < pe.lifetime_min ||
+                pe.shape > 4u || pe.space > 1u || pe.blend_mode > 1u ||
+                !std::isfinite(pe.shape_radius) || pe.shape_radius < 0.0f ||
+                !std::isfinite(pe.cone_angle_deg) || pe.cone_angle_deg < 0.0f || pe.cone_angle_deg > 89.5f ||
+                !is_finite_f3(pe.box_extents) || pe.box_extents.x < 0.0f || pe.box_extents.y < 0.0f || pe.box_extents.z < 0.0f ||
+                !is_finite_f3(pe.emit_direction) ||
+                !std::isfinite(pe.speed_min) || pe.speed_min < 0.0f ||
+                !std::isfinite(pe.speed_max) || pe.speed_max < pe.speed_min ||
+                !std::isfinite(pe.spread_deg) || pe.spread_deg < 0.0f || pe.spread_deg > 180.0f ||
+                !std::isfinite(pe.gravity_scale) ||
+                !std::isfinite(pe.drag) || pe.drag < 0.0f ||
+                !std::isfinite(pe.angular_vel_min) || !std::isfinite(pe.angular_vel_max) || pe.angular_vel_max < pe.angular_vel_min ||
+                !std::isfinite(pe.soft_fade_dist) || pe.soft_fade_dist < 0.0f ||
+                !curves_ok || !sub_ok || !ribbon_ok) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid particle_emitter parameters on entity: " + e.name));
+            }
+        }
     }
 
     // Validate prefab instances and include them in the shared name/parent namespace
@@ -3298,6 +4007,9 @@ void collect_world_asset_refs(const ecs::World& world,
         if (mc.orm_tex_id != 0)      out_textures.insert(mc.orm_tex_id);
         if (mc.emissive_tex_id != 0) out_textures.insert(mc.emissive_tex_id);
     });
+    world.each<ecs::ParticleEmitterComponent>([&](ecs::Entity, const ecs::ParticleEmitterComponent& pe) {
+        if (pe.texture_asset_id != 0) out_textures.insert(pe.texture_asset_id);
+    });
 }
 
 std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
@@ -3331,6 +4043,9 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
         }
         if (e.script) {
             add_dep(e.script->uri);
+        }
+        if (e.particle_emitter) {
+            add_dep(e.particle_emitter->texture_uri);
         }
     }
     for (const ScenePrefabInstance& pi : doc.prefab_instances) {

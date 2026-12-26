@@ -274,6 +274,7 @@ std::string_view memory_tag_name(MemoryTag tag) noexcept {
         case MemoryTag::Network: return "Network";
         case MemoryTag::UI: return "UI";
         case MemoryTag::Navigation: return "Navigation";
+        case MemoryTag::Particles: return "Particles";
         case MemoryTag::Count: return "Count";
     }
     return "Unknown";
@@ -668,6 +669,104 @@ Status parse_nav_obstacle_patch(scene::SceneNavObstacle& no, const JsonValue& j)
     return {};
 }
 
+Status parse_particle_emitter_patch(scene::SceneParticleEmitter& pe, const JsonValue& j) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "particle_emitter must be an object"));
+    if (const auto* v = j.find("seed")) { if (!try_get_u32(v, pe.seed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.seed")); }
+    if (const auto* v = j.find("max_particles")) { if (!try_get_u32(v, pe.max_particles) || pe.max_particles == 0u || pe.max_particles > 16384u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.max_particles")); }
+    if (const auto* v = j.find("spawn_rate")) { if (!try_get_f32(v, pe.spawn_rate) || pe.spawn_rate < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.spawn_rate")); }
+    if (const auto* v = j.find("burst_count")) { if (!try_get_u32(v, pe.burst_count)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.burst_count")); }
+    if (const auto* v = j.find("burst_interval")) { if (!try_get_f32(v, pe.burst_interval) || pe.burst_interval < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.burst_interval")); }
+    if (const auto* v = j.find("lifetime_min")) { if (!try_get_f32(v, pe.lifetime_min) || pe.lifetime_min <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.lifetime_min")); }
+    if (const auto* v = j.find("lifetime_max")) { if (!try_get_f32(v, pe.lifetime_max) || pe.lifetime_max <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.lifetime_max")); }
+    if (const auto* v = j.find("shape")) {
+        std::string s;
+        if (!try_get_str(v, s)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.shape"));
+        if (s == "point") pe.shape = 0u;
+        else if (s == "sphere") pe.shape = 1u;
+        else if (s == "cone") pe.shape = 2u;
+        else if (s == "box") pe.shape = 3u;
+        else if (s == "circle") pe.shape = 4u;
+        else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.shape: " + s));
+    }
+    if (const auto* v = j.find("shape_radius")) { if (!try_get_f32(v, pe.shape_radius) || pe.shape_radius < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.shape_radius")); }
+    if (const auto* v = j.find("cone_angle_deg")) { if (!try_get_f32(v, pe.cone_angle_deg)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.cone_angle_deg")); }
+    if (const auto* v = j.find("box_extents")) { if (!try_get_float3(v, pe.box_extents)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.box_extents")); }
+    if (const auto* v = j.find("emit_direction")) { if (!try_get_float3(v, pe.emit_direction)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.emit_direction")); }
+    if (const auto* v = j.find("speed_min")) { if (!try_get_f32(v, pe.speed_min) || pe.speed_min < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.speed_min")); }
+    if (const auto* v = j.find("speed_max")) { if (!try_get_f32(v, pe.speed_max) || pe.speed_max < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.speed_max")); }
+    if (const auto* v = j.find("spread_deg")) { if (!try_get_f32(v, pe.spread_deg)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.spread_deg")); }
+    if (const auto* v = j.find("gravity_scale")) { if (!try_get_f32(v, pe.gravity_scale)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.gravity_scale")); }
+    if (const auto* v = j.find("drag")) { if (!try_get_f32(v, pe.drag) || pe.drag < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.drag")); }
+    if (const auto* v = j.find("angular_vel_min")) { if (!try_get_f32(v, pe.angular_vel_min)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.angular_vel_min")); }
+    if (const auto* v = j.find("angular_vel_max")) { if (!try_get_f32(v, pe.angular_vel_max)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.angular_vel_max")); }
+    if (const auto* v = j.find("space")) {
+        std::string s;
+        if (!try_get_str(v, s)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.space"));
+        if (s == "world") pe.space = 0u;
+        else if (s == "local") pe.space = 1u;
+        else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.space: " + s));
+    }
+    if (const auto* v = j.find("blend_mode")) {
+        std::string s;
+        if (!try_get_str(v, s)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.blend_mode"));
+        if (s == "additive") pe.blend_mode = 0u;
+        else if (s == "alpha" || s == "alpha_blend") pe.blend_mode = 1u;
+        else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.blend_mode: " + s));
+    }
+    if (const auto* v = j.find("soft_fade_dist")) { if (!try_get_f32(v, pe.soft_fade_dist) || pe.soft_fade_dist < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.soft_fade_dist")); }
+    if (const auto* v = j.find("color_curve")) {
+        if (!v->is_array() || v->array_val.empty() || v->array_val.size() > 4u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.color_curve"));
+        }
+        pe.color_key_count = static_cast<uint32_t>(v->array_val.size());
+        for (size_t i = 0u; i < v->array_val.size(); ++i) {
+            if (!try_get_float4(&v->array_val[i], pe.color_keys[i])) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.color_curve element"));
+            }
+            pe.color_times[i] = (pe.color_key_count > 1u)
+                ? (static_cast<float>(i) / static_cast<float>(pe.color_key_count - 1u))
+                : 0.0f;
+        }
+    }
+    if (const auto* v = j.find("size_curve")) {
+        if (!v->is_array() || v->array_val.empty() || v->array_val.size() > 4u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.size_curve"));
+        }
+        pe.size_key_count = static_cast<uint32_t>(v->array_val.size());
+        for (size_t i = 0u; i < v->array_val.size(); ++i) {
+            if (!try_get_f32(&v->array_val[i], pe.size_keys[i]) || pe.size_keys[i] < 0.0f) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.size_curve element"));
+            }
+            pe.size_times[i] = (pe.size_key_count > 1u)
+                ? (static_cast<float>(i) / static_cast<float>(pe.size_key_count - 1u))
+                : 0.0f;
+        }
+    }
+    if (const auto* v = j.find("sub_emitter_trigger")) {
+        std::string s;
+        if (!try_get_str(v, s)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.sub_emitter_trigger"));
+        if (s == "none") pe.sub_emitter_trigger = 0u;
+        else if (s == "on_death") pe.sub_emitter_trigger = 1u;
+        else if (s == "on_birth") pe.sub_emitter_trigger = 2u;
+        else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.sub_emitter_trigger: " + s));
+    }
+    if (const auto* v = j.find("sub_emitter_count")) { if (!try_get_u32(v, pe.sub_emitter_count)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.sub_emitter_count")); }
+    if (const auto* v = j.find("sub_emitter_target")) { if (!try_get_str(v, pe.sub_emitter_target)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.sub_emitter_target")); }
+    if (const auto* v = j.find("ribbon_enabled")) { if (!try_get_bool(v, pe.ribbon_enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_enabled")); }
+    if (const auto* v = j.find("ribbon_max_points")) { if (!try_get_u32(v, pe.ribbon_max_points) || pe.ribbon_max_points < 2u || pe.ribbon_max_points > 256u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_max_points")); }
+    if (const auto* v = j.find("ribbon_lifetime")) { if (!try_get_f32(v, pe.ribbon_lifetime) || pe.ribbon_lifetime <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_lifetime")); }
+    if (const auto* v = j.find("ribbon_min_dist")) { if (!try_get_f32(v, pe.ribbon_min_dist) || pe.ribbon_min_dist <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_min_dist")); }
+    if (const auto* v = j.find("ribbon_width_start")) { if (!try_get_f32(v, pe.ribbon_width_start) || pe.ribbon_width_start < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_width_start")); }
+    if (const auto* v = j.find("ribbon_width_end")) { if (!try_get_f32(v, pe.ribbon_width_end) || pe.ribbon_width_end < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_width_end")); }
+    if (const auto* v = j.find("ribbon_color_start")) { if (!try_get_float4(v, pe.ribbon_color_start)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_color_start")); }
+    if (const auto* v = j.find("ribbon_color_end")) { if (!try_get_float4(v, pe.ribbon_color_end)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_color_end")); }
+    if (const auto* v = j.find("texture_uri")) { if (!try_get_str(v, pe.texture_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.texture_uri")); }
+    if (const auto* v = j.find("looping")) { if (!try_get_bool(v, pe.looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.looping")); }
+    if (const auto* v = j.find("enabled")) { if (!try_get_bool(v, pe.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.enabled")); }
+    if (const auto* v = j.find("use_gpu_compute")) { if (!try_get_bool(v, pe.use_gpu_compute)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.use_gpu_compute")); }
+    return {};
+}
+
 bool is_valid_ui_widget_kind(std::string_view kind) noexcept {
     return kind == "panel" ||
            kind == "label" ||
@@ -843,6 +942,10 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         if (!e.nav_obstacle) e.nav_obstacle = scene::SceneNavObstacle{};
         return parse_nav_obstacle_patch(*e.nav_obstacle, val);
     }
+    if (field == "particle_emitter") {
+        if (!e.particle_emitter) e.particle_emitter = scene::SceneParticleEmitter{};
+        return parse_particle_emitter_patch(*e.particle_emitter, val);
+    }
     if (field.starts_with("material.")) {
         if (!e.material) e.material = scene::SceneMaterial{};
         JsonValue wrap = JsonValue::make_object();
@@ -873,6 +976,12 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         wrap.set(field.substr(13), val);
         return parse_nav_obstacle_patch(*e.nav_obstacle, wrap);
     }
+    if (field.starts_with("particle_emitter.")) {
+        if (!e.particle_emitter) e.particle_emitter = scene::SceneParticleEmitter{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(17), val);
+        return parse_particle_emitter_patch(*e.particle_emitter, wrap);
+    }
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unsupported set field: " + std::string(field)));
 }
@@ -884,6 +993,7 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "character_controller") return e.character_controller.has_value();
     if (comp == "nav_agent") return e.nav_agent.has_value();
     if (comp == "nav_obstacle") return e.nav_obstacle.has_value();
+    if (comp == "particle_emitter") return e.particle_emitter.has_value();
     if (comp == "skeleton") return e.skeleton.has_value();
     if (comp == "audio") return e.audio.has_value();
     if (comp == "script") return e.script.has_value();
@@ -900,6 +1010,7 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.character_controller) arr.push_back("character_controller");
     if (e.nav_agent) arr.push_back("nav_agent");
     if (e.nav_obstacle) arr.push_back("nav_obstacle");
+    if (e.particle_emitter) arr.push_back("particle_emitter");
     if (e.skeleton) arr.push_back("skeleton");
     if (e.audio) arr.push_back("audio");
     if (e.script) arr.push_back("script");
@@ -1280,6 +1391,7 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.character_controller != e.character_controller) fields.push_back("character_controller");
             if (prev.nav_agent != e.nav_agent) fields.push_back("nav_agent");
             if (prev.nav_obstacle != e.nav_obstacle) fields.push_back("nav_obstacle");
+            if (prev.particle_emitter != e.particle_emitter) fields.push_back("particle_emitter");
             if (prev.skeleton != e.skeleton) fields.push_back("skeleton");
             if (prev.audio != e.audio) fields.push_back("audio");
             if (prev.script != e.script) fields.push_back("script");
@@ -1551,6 +1663,9 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             } else if (comp == "nav_obstacle") {
                 if (!target->nav_obstacle) target->nav_obstacle = scene::SceneNavObstacle{};
                 if (auto st = parse_nav_obstacle_patch(*target->nav_obstacle, data); !st) return std::unexpected(st.error());
+            } else if (comp == "particle_emitter") {
+                if (!target->particle_emitter) target->particle_emitter = scene::SceneParticleEmitter{};
+                if (auto st = parse_particle_emitter_patch(*target->particle_emitter, data); !st) return std::unexpected(st.error());
             } else if (comp == "mesh") {
                 std::string uri = "proc://cube";
                 if (const auto* u = data.find("uri")) {
@@ -1674,6 +1789,7 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             else if (comp == "character_controller") target->character_controller.reset();
             else if (comp == "nav_agent") target->nav_agent.reset();
             else if (comp == "nav_obstacle") target->nav_obstacle.reset();
+            else if (comp == "particle_emitter") target->particle_emitter.reset();
             else if (comp == "skeleton") target->skeleton.reset();
             else if (comp == "audio") target->audio.reset();
             else if (comp == "script") target->script.reset();
@@ -2212,7 +2328,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
         p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
         p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
-        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|skeleton|audio|script|network)"));
+        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|skeleton|audio|script|network)"));
         p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
         p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
         p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
@@ -3378,6 +3494,24 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             oj.set("height", noc->height);
             oj.set("carve", noc->carve);
             ej.set("nav_obstacle", std::move(oj));
+        }
+        if (const auto* pec = w.get<ecs::ParticleEmitterComponent>(e)) {
+            JsonValue pej = JsonValue::make_object();
+            static constexpr const char* kShapes[5] = {"point", "sphere", "cone", "box", "circle"};
+            static constexpr const char* kTriggers[3] = {"none", "on_death", "on_birth"};
+            pej.set("enabled", pec->enabled);
+            pej.set("max_particles", pec->max_particles);
+            pej.set("spawn_rate", pec->spawn_rate);
+            pej.set("burst_count", pec->burst_count);
+            pej.set("shape", kShapes[pec->shape <= 4u ? pec->shape : 0u]);
+            pej.set("blend_mode", pec->blend_mode == 1u ? "alpha" : "additive");
+            pej.set("space", pec->space == 1u ? "local" : "world");
+            pej.set("soft_fade_dist", pec->soft_fade_dist);
+            pej.set("sub_emitter_trigger", kTriggers[pec->sub_emitter_trigger <= 2u ? pec->sub_emitter_trigger : 0u]);
+            pej.set("sub_emitter_count", pec->sub_emitter_count);
+            pej.set("ribbon_enabled", pec->ribbon_enabled);
+            pej.set("ribbon_max_points", pec->ribbon_max_points);
+            ej.set("particle_emitter", std::move(pej));
         }
         if (const auto* mr = w.get<ecs::MeshRendererComponent>(e)) {
             ej.set("visible", mr->visible);

@@ -217,6 +217,11 @@ SceneBuilder& SceneBuilder::nav_obstacle(const SceneNavObstacle& obstacle) {
     return *this;
 }
 
+SceneBuilder& SceneBuilder::particle_emitter(const SceneParticleEmitter& emitter) {
+    current_entity().particle_emitter = emitter;
+    return *this;
+}
+
 Result<SceneDocument> SceneBuilder::build() const {
     SceneDocument out = doc_;
     ensure_scene_entity_ids(out);

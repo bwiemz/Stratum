@@ -41,6 +41,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_assets
             stratum_scene
             stratum_nav
+            stratum_particles_core
             stratum_render
             stratum_animation
             stratum_audio
