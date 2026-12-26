@@ -167,6 +167,28 @@ struct ColliderDescComponent {
     float half_height = 0.5f;
     Float3 plane_normal{0.0f, 1.0f, 0.0f};
     float plane_offset = 0.0f;
+    uint32_t collision_layer = 1u;
+    uint32_t collision_mask = 0xFFFFFFFFu;
+    bool is_trigger = false;
+    bool enable_ccd = false;
+};
+
+struct CharacterControllerComponent {
+    float radius = 0.35f;
+    float half_height = 0.55f;
+    float max_slope_deg = 45.0f;
+    float step_height = 0.35f;
+    float skin_width = 0.02f;
+    uint32_t collision_layer = 1u;
+    uint32_t collision_mask = 0xFFFFFFFFu;
+    Float3 velocity{0.0f, 0.0f, 0.0f};
+    Float3 ground_normal{0.0f, 1.0f, 0.0f};
+    uint32_t ground_body = UINT32_MAX;
+    Entity ground_entity = Entity::null();
+    bool grounded = false;
+    bool hit_ceiling = false;
+    bool hit_wall = false;
+    bool stepped_up = false;
 };
 
 // Cleanly attaches `child` under `parent` (creating HierarchyComponent if needed),

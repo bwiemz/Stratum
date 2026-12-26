@@ -627,6 +627,10 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         col.half_height = se.physics->half_height;
         col.plane_normal = se.physics->plane_normal;
         col.plane_offset = se.physics->plane_offset;
+        col.collision_layer = se.physics->collision_layer;
+        col.collision_mask = se.physics->collision_mask;
+        col.is_trigger = se.physics->is_trigger;
+        col.enable_ccd = se.physics->enable_ccd;
         world.add_component(target, col);
     } else {
         if (world.has<ecs::RigidBodyDescComponent>(target)) {
@@ -635,6 +639,23 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         if (world.has<ecs::ColliderDescComponent>(target)) {
             world.remove_component<ecs::ColliderDescComponent>(target);
         }
+    }
+
+    if (se.character_controller) {
+        ecs::CharacterControllerComponent cc{};
+        if (const auto* old_cc = world.get<ecs::CharacterControllerComponent>(target)) {
+            cc = *old_cc;
+        }
+        cc.radius = se.character_controller->radius;
+        cc.half_height = se.character_controller->half_height;
+        cc.max_slope_deg = se.character_controller->max_slope_deg;
+        cc.step_height = se.character_controller->step_height;
+        cc.skin_width = se.character_controller->skin_width;
+        cc.collision_layer = se.character_controller->collision_layer;
+        cc.collision_mask = se.character_controller->collision_mask;
+        world.add_component(target, cc);
+    } else if (world.has<ecs::CharacterControllerComponent>(target)) {
+        world.remove_component<ecs::CharacterControllerComponent>(target);
     }
 }
 

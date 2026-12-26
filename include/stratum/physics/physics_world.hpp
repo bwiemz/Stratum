@@ -6,11 +6,16 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/physics/bvh.hpp"
+#include "stratum/physics/joints.hpp"
 #include "stratum/physics/narrowphase.hpp"
+#include "stratum/physics/queries.hpp"
 
 #include <concepts>
 #include <cstdint>
+#include <functional>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace stratum::physics {
 
@@ -26,23 +31,41 @@ struct BodyDesc {
     float angular_damping = 0.05f;
     Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
     Vec3 angular_velocity{0.0f, 0.0f, 0.0f};
+    uint32_t collision_layer = 1u;
+    uint32_t collision_mask = 0xFFFFFFFFu;
+    bool is_trigger = false;
+    bool enable_ccd = false;
     ecs::Entity entity = ecs::Entity::null();
 };
 
-struct RaycastHit {
-    bool hit = false;
-    uint32_t body_handle = UINT32_MAX;
-    ecs::Entity entity = ecs::Entity::null();
-    Vec3 point{0.0f, 0.0f, 0.0f};
-    Vec3 normal{0.0f, 1.0f, 0.0f};
-    float distance = 0.0f;
+enum class ContactEventType : uint8_t {
+    Enter = 0,
+    Stay = 1,
+    Exit = 2
 };
+
+struct ContactEvent {
+    ContactEventType type = ContactEventType::Enter;
+    BodyHandle body_a = kInvalidBody;
+    BodyHandle body_b = kInvalidBody;
+    ecs::Entity entity_a = ecs::Entity::null();
+    ecs::Entity entity_b = ecs::Entity::null();
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    float impulse = 0.0f;
+    bool is_trigger = false;
+};
+
+using CollisionCallback = std::function<void(const ContactEvent&)>;
+using TriggerCallback = std::function<void(const ContactEvent&)>;
 
 struct PhysicsStats {
     uint32_t body_count = 0;
     uint32_t awake_count = 0;
     uint32_t sleeping_count = 0;
     uint32_t active_contacts = 0;
+    uint32_t active_triggers = 0;
+    uint32_t joint_count = 0;
     uint32_t island_count = 0;
     uint32_t last_substeps = 0;
     float step_ms = 0.0f;
@@ -70,11 +93,52 @@ public:
     void set_gravity(Vec3 g) noexcept { gravity_ = g; }
     [[nodiscard]] Vec3 gravity() const noexcept { return gravity_; }
 
-    [[nodiscard]] uint32_t create_body(const BodyDesc& desc);
-    void destroy_body(uint32_t handle);
-    [[nodiscard]] bool is_valid_body(uint32_t handle) const noexcept;
+    [[nodiscard]] BodyHandle create_body(const BodyDesc& desc);
+    void destroy_body(BodyHandle handle);
+    [[nodiscard]] bool is_valid_body(BodyHandle handle) const noexcept;
 
-    void set_body_transform(uint32_t handle, Vec3 position, Quat rotation);
+    void set_body_transform(BodyHandle handle, Vec3 position, Quat rotation);
+
+    // Collision filtering, triggers, and CCD configuration
+    void set_collision_filter(BodyHandle handle, uint32_t layer, uint32_t mask);
+    void set_is_trigger(BodyHandle handle, bool is_trigger);
+    void set_enable_ccd(BodyHandle handle, bool enable_ccd);
+
+    [[nodiscard]] uint32_t body_collision_layer(BodyHandle handle) const noexcept;
+    [[nodiscard]] uint32_t body_collision_mask(BodyHandle handle) const noexcept;
+    [[nodiscard]] bool body_is_trigger(BodyHandle handle) const noexcept;
+    [[nodiscard]] bool body_ccd_enabled(BodyHandle handle) const noexcept;
+    [[nodiscard]] ecs::BodyType body_type(BodyHandle handle) const noexcept;
+    [[nodiscard]] ColliderShape body_collider(BodyHandle handle) const noexcept;
+    [[nodiscard]] ecs::Entity body_entity(BodyHandle handle) const noexcept;
+
+    [[nodiscard]] static constexpr bool layers_compatible(
+        uint32_t layer_a, uint32_t mask_a,
+        uint32_t layer_b, uint32_t mask_b) noexcept {
+        return ((layer_a & mask_b) != 0u) && ((layer_b & mask_a) != 0u);
+    }
+
+    // Optional callbacks fired deterministically after each substep (non-trigger vs trigger).
+    void set_collision_callback(CollisionCallback cb) noexcept { collision_callback_ = std::move(cb); }
+    void set_trigger_callback(TriggerCallback cb) noexcept { trigger_callback_ = std::move(cb); }
+
+    // Dispatches an external trigger event (e.g. from CharacterController without a proxy body)
+    // to the registered TriggerCallback.
+    void dispatch_external_trigger_event(const ContactEvent& ev) const;
+
+    // Events emitted during the most recent step() / step_fixed() call (Enter/Stay/Exit).
+    [[nodiscard]] std::span<const ContactEvent> last_step_events() const noexcept {
+        return std::span<const ContactEvent>(last_step_events_.data(), last_step_events_.size());
+    }
+
+    // Joints / Constraints API
+    [[nodiscard]] JointHandle create_joint(const JointDesc& desc);
+    void destroy_joint(JointHandle handle);
+    [[nodiscard]] bool is_valid_joint(JointHandle handle) const noexcept;
+    [[nodiscard]] bool is_joint_broken(JointHandle handle) const noexcept;
+    [[nodiscard]] uint32_t joint_count() const noexcept { return stats_.joint_count; }
+    void set_joint_motor(JointHandle handle, bool enable, float target_velocity, float max_force);
+    void set_joint_limits(JointHandle handle, bool enable, float lower, float upper);
 
     // Applies a continuous force (Newtons) or torque (N*m) to a dynamic body.
     // - Inside a step(dt, on_fixed_step) callback: applies to that single fixed substep
@@ -82,25 +146,33 @@ public:
     // - Outside a callback before step(dt): acts across every fixed substep executed by
     //   that step(dt) call and is cleared when step(dt) finishes (even if 0 substeps run),
     //   preventing frame-rate-dependent force loss or over-accumulation.
-    void apply_force(uint32_t handle, Vec3 force);
-    void apply_torque(uint32_t handle, Vec3 torque);
-    void clear_forces(uint32_t handle) noexcept;
+    void apply_force(BodyHandle handle, Vec3 force);
+    void apply_torque(BodyHandle handle, Vec3 torque);
+    void clear_forces(BodyHandle handle) noexcept;
 
     // Applies an instantaneous momentum impulse (N*s), immediately modifying velocity
     // independent of dt. Intended for one-shot discrete events (jumps, impacts, launches).
-    void apply_impulse(uint32_t handle, Vec3 impulse);
-    void apply_impulse_at_point(uint32_t handle, Vec3 impulse, Vec3 world_point);
-    void set_linear_velocity(uint32_t handle, Vec3 vel);
-    void set_angular_velocity(uint32_t handle, Vec3 vel);
-    void wake_body(uint32_t handle);
+    void apply_impulse(BodyHandle handle, Vec3 impulse);
+    void apply_impulse_at_point(BodyHandle handle, Vec3 impulse, Vec3 world_point);
+    void set_linear_velocity(BodyHandle handle, Vec3 vel);
+    void set_angular_velocity(BodyHandle handle, Vec3 vel);
+    void wake_body(BodyHandle handle);
 
-    [[nodiscard]] Vec3 body_position(uint32_t handle) const noexcept;
-    [[nodiscard]] Quat body_rotation(uint32_t handle) const noexcept;
-    [[nodiscard]] Vec3 body_linear_velocity(uint32_t handle) const noexcept;
-    [[nodiscard]] Vec3 body_angular_velocity(uint32_t handle) const noexcept;
-    [[nodiscard]] bool is_sleeping(uint32_t handle) const noexcept;
+    [[nodiscard]] Vec3 body_position(BodyHandle handle) const noexcept;
+    [[nodiscard]] Quat body_rotation(BodyHandle handle) const noexcept;
+    [[nodiscard]] Vec3 body_linear_velocity(BodyHandle handle) const noexcept;
+    [[nodiscard]] Vec3 body_angular_velocity(BodyHandle handle) const noexcept;
+    [[nodiscard]] bool is_sleeping(BodyHandle handle) const noexcept;
 
+    // Spatial queries (raycast, filtered raycast, shape overlap, shape sweep)
     [[nodiscard]] RaycastHit raycast(Vec3 origin, Vec3 dir, float max_dist) const;
+    [[nodiscard]] RaycastHit raycast(Vec3 origin, Vec3 dir, float max_dist, const QueryFilter& filter) const;
+    void overlap_shape(const ColliderShape& shape, Vec3 pos, Quat rot,
+                       const QueryFilter& filter, std::vector<OverlapHit>& out_hits) const;
+    void overlap_shape(const ColliderShape& shape, Vec3 pos, Quat rot,
+                       const QueryFilter& filter, detail::PhysicsVector<OverlapHit>& out_hits) const;
+    [[nodiscard]] SweepHit sweep_shape(const ColliderShape& shape, Vec3 start_pos, Quat rot,
+                                       Vec3 dir, float max_dist, const QueryFilter& filter = {}) const;
 
     // Advances simulation by frame delta `dt` (seconds) in fixed `kFixedTimestep` substeps
     // (clamped to `kMaxSubsteps` per call for spiral-of-death safety).
@@ -148,13 +220,33 @@ public:
 
     void clear() noexcept;
 
-    // Deterministic 64-bit FNV-1a hash over gravity and all alive physics bodies
-    // (poses, velocities, sleep state) for replay checkpoint verification.
+    // Deterministic 64-bit FNV-1a hash over gravity, alive physics bodies,
+    // and joints for replay checkpoint verification.
     [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
     [[nodiscard]] PhysicsStats stats() const noexcept { return stats_; }
     [[nodiscard]] const DynamicBvh& bvh() const noexcept { return bvh_; }
     [[nodiscard]] size_t plane_count() const noexcept { return plane_indices_.size(); }
+
+    // Internal read-only snapshot used by queries.cpp (kept out of normal user code).
+    struct QueryBodyView {
+        BodyHandle handle = kInvalidBody;
+        ecs::BodyType type = ecs::BodyType::Static;
+        ColliderShape collider{};
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        Quat rotation{Quat::identity()};
+        AABB tight_aabb = AABB::empty();
+        uint32_t collision_layer = 1u;
+        uint32_t collision_mask = 0xFFFFFFFFu;
+        bool is_trigger = false;
+        ecs::Entity entity = ecs::Entity::null();
+    };
+
+    [[nodiscard]] bool query_body_by_slot(uint32_t slot_idx, QueryBodyView& out) const noexcept;
+    [[nodiscard]] bool are_joint_non_colliding_handles(BodyHandle a, BodyHandle b) const noexcept;
+    [[nodiscard]] std::span<const uint32_t> plane_slot_indices() const noexcept {
+        return std::span<const uint32_t>(plane_indices_.data(), plane_indices_.size());
+    }
 
 private:
     struct Mat3 {
@@ -197,6 +289,11 @@ private:
         float friction = 0.6f;
         float linear_damping = 0.05f;
         float angular_damping = 0.05f;
+
+        uint32_t collision_layer = 1u;
+        uint32_t collision_mask = 0xFFFFFFFFu;
+        bool is_trigger = false;
+        bool enable_ccd = false;
 
         int32_t bvh_node = -1;
         AABB tight_aabb = AABB::empty();
@@ -253,13 +350,21 @@ private:
         uint32_t idx_b = 0;
         uint32_t point_offset = 0;
         uint32_t point_count = 0;
+        uint32_t pair_record_idx = UINT32_MAX;
         float inv_mass_a = 0.0f;
         float inv_mass_b = 0.0f;
-        float friction = 0.6f;
+        float friction = 0.5f;
         bool needs_pos_solve = false;
         Vec3 normal{0.0f, 1.0f, 0.0f};
         Vec3 t1{1.0f, 0.0f, 0.0f};
         Vec3 t2{0.0f, 0.0f, 1.0f};
+    };
+
+    struct CachedPoint {
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        uint32_t feature_id = 0;
+        float normal_impulse = 0.0f;
+        float tangent_impulse[2]{0.0f, 0.0f};
     };
 
     struct CachedManifold {
@@ -267,12 +372,7 @@ private:
         Vec3 t1{1.0f, 0.0f, 0.0f};
         Vec3 t2{0.0f, 0.0f, 1.0f};
         uint32_t point_count = 0;
-        struct Point {
-            Vec3 position{0.0f, 0.0f, 0.0f};
-            uint32_t feature_id = 0;
-            float normal_impulse = 0.0f;
-            float tangent_impulse[2]{0.0f, 0.0f};
-        } points[kMaxManifoldPoints]{};
+        std::array<CachedPoint, kMaxManifoldPoints> points{};
     };
 
     struct FlatManifoldCache {
@@ -305,6 +405,59 @@ private:
         void insert_no_grow(uint64_t key, const CachedManifold& val) noexcept;
     };
 
+    struct ActivePairRecord {
+        uint64_t key = 0;
+        BodyHandle handle_a = kInvalidBody;
+        BodyHandle handle_b = kInvalidBody;
+        ecs::Entity entity_a = ecs::Entity::null();
+        ecs::Entity entity_b = ecs::Entity::null();
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 point{0.0f, 0.0f, 0.0f};
+        float impulse = 0.0f;
+        bool is_trigger = false;
+    };
+
+    struct JointRow {
+        Vec3 dir{0.0f, 0.0f, 0.0f};
+        Vec3 r_a{0.0f, 0.0f, 0.0f};
+        Vec3 r_b{0.0f, 0.0f, 0.0f};
+        Vec3 i_a_ang{0.0f, 0.0f, 0.0f};
+        Vec3 i_b_ang{0.0f, 0.0f, 0.0f};
+        float eff_mass = 0.0f;
+        float bias = 0.0f;
+        float gamma = 0.0f;
+        float min_lambda = -1e30f;
+        float max_lambda = 1e30f;
+        float* lambda_ptr = nullptr;
+        bool is_angular = false;
+        bool counts_for_break = true;
+    };
+
+    struct JointRecord {
+        JointDesc desc{};
+        uint32_t idx_a = UINT32_MAX;
+        uint32_t idx_b = UINT32_MAX; // UINT32_MAX => static world anchor
+        Quat q_ref{Quat::identity()};
+        float rest_length = 0.0f;
+        bool broken = false;
+
+        // Warm-start accumulated impulses
+        float lambda_lin[3]{0.0f, 0.0f, 0.0f};
+        float lambda_ang[3]{0.0f, 0.0f, 0.0f};
+        float lambda_limit = 0.0f;
+        float lambda_motor = 0.0f;
+
+        // Prepared rows for the current substep (up to 8 rows per joint)
+        uint32_t row_offset = 0;
+        uint32_t row_count = 0;
+    };
+
+    struct JointSlot {
+        JointRecord joint{};
+        uint32_t generation = 1;
+        bool alive = false;
+    };
+
     struct PlaneInfo {
         uint32_t idx = 0;
         Vec3 normal{0.0f, 1.0f, 0.0f};
@@ -333,10 +486,19 @@ private:
 
     static constexpr double kAccumulatorEpsilon = 1e-6;
 
-    [[nodiscard]] int32_t resolve_index(uint32_t handle) const noexcept;
+    [[nodiscard]] int32_t resolve_index(BodyHandle handle) const noexcept;
+    [[nodiscard]] int32_t resolve_joint_index(JointHandle handle) const noexcept;
+    [[nodiscard]] bool are_joint_non_colliding(uint32_t ia, uint32_t ib) const noexcept;
+    void destroy_joints_for_body(uint32_t body_idx) noexcept;
+    void prepare_joints(float dt);
+    void warm_start_joints();
+    void solve_joints_velocity();
+    void evaluate_joint_breakage(float dt);
+
     void compute_mass_properties(Body& b) noexcept;
     void update_world_inertia(Body& b) noexcept;
     void wake_index(uint32_t idx);
+    void wake_body_or_neighbors(uint32_t idx);
     void wake_bodies_in_aabb(const AABB& aabb);
     void wake_bodies_near_plane(const ColliderShape& plane, Vec3 pos, Quat rot);
     [[nodiscard]] bool try_begin_substep(uint32_t substeps_so_far) noexcept;
@@ -345,6 +507,7 @@ private:
     void step_fixed_keep_frame_forces(float dt);
     void step_substep(float dt);
     void build_islands_and_sleep(float dt);
+    void finalize_contact_events_and_callbacks(size_t event_begin_idx);
 
     [[nodiscard]] static uint64_t pair_key(uint32_t a, uint32_t b) noexcept {
         const uint32_t lo = std::min(a, b);
@@ -356,12 +519,18 @@ private:
     double accumulator_ = 0.0;
     uint64_t sync_epoch_ = 0;
     bool in_fixed_step_ = false;
+    bool in_step_frame_scope_ = false;
 
     DynamicBvh bvh_;
     detail::PhysicsVector<BodySlot> slots_;
     detail::PhysicsVector<uint32_t> free_indices_;
     detail::PhysicsVector<uint32_t> plane_indices_;
     detail::PhysicsVector<uint32_t> frame_force_indices_;
+
+    detail::PhysicsVector<JointSlot> joint_slots_;
+    detail::PhysicsVector<uint32_t> free_joint_indices_;
+    detail::PhysicsVector<uint32_t> active_joint_indices_;
+    detail::PhysicsVector<JointRow> active_joint_rows_;
 
     detail::PhysicsVector<SolverManifold> active_manifolds_;
     detail::PhysicsVector<SolverPoint> active_points_;
@@ -370,8 +539,17 @@ private:
     FlatManifoldCache cache_prev_;
     FlatManifoldCache cache_curr_;
 
+    // Deterministic contact & trigger event tracking (all MemoryTag::Physics)
+    detail::PhysicsVector<ActivePairRecord> prev_active_pairs_;
+    detail::PhysicsVector<ActivePairRecord> curr_active_pairs_;
+    detail::PhysicsVector<ContactEvent> pending_destroy_exits_;
+    detail::PhysicsVector<ContactEvent> last_step_events_;
+    CollisionCallback collision_callback_{};
+    TriggerCallback trigger_callback_{};
+
     // Scratch buffers reused across substeps to avoid per-step heap churn
     detail::PhysicsVector<uint32_t> awake_dynamic_indices_;
+    detail::PhysicsVector<uint32_t> kinematic_indices_;
     detail::PhysicsVector<PlaneInfo> plane_infos_;
     detail::PhysicsVector<uint32_t> query_scratch_;
     detail::PhysicsVector<uint32_t> wake_queue_;

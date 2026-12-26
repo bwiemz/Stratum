@@ -6,8 +6,11 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/editor/scene_sync.hpp"
+#include "stratum/physics/character_controller.hpp"
+#include "stratum/physics/joints.hpp"
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/physics/physics_world.hpp"
+#include "stratum/physics/queries.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/json.hpp"
@@ -2972,6 +2975,296 @@ scene "Rank6ChainedScene" {
             app.world().get<stratum::ecs::TransformComponent>(
                 app.entity_map().entities.at("StrikerA"))->position.x,
             -2.0f, 1e-5f);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ed_ppm).has_value());
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ed_ppm, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank7_gameplay_physics_prefab_replay_and_editor) {
+    TempDir tmp("stratum_integ_rank7");
+    const fs::path prefabs_dir = tmp.path / "prefabs";
+    fs::create_directories(prefabs_dir);
+    const fs::path hero_prefab = prefabs_dir / "hero_rig.stprefab";
+    const fs::path scene_path = tmp.path / "rank7_arena.stscene";
+    const fs::path replay_path = tmp.path / "rank7_run.streplay";
+    const fs::path ed_ppm = tmp.path / "rank7_editor.ppm";
+
+    // Rank 6 .stprefab containing CharacterController, Trigger volume, MovingPlatform,
+    // Hinged Door, 0.05m ThinWall, and 200 m/s CCD Bullet!
+    write_file_text(hero_prefab, R"stprefab(
+prefab "GameplayArenaRig" {
+  version: 2
+  entity "Root" {
+    pos: [0, 0, 0]
+  }
+  entity "Player" {
+    parent: "Root"
+    pos: [0.6, 1.35, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [0.22, 0.78, 0.95], roughness: 0.3, metallic: 0.1 }
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 1 }
+  }
+  entity "MovingPlatform" {
+    parent: "Root"
+    pos: [0, 0, 0], scale: [4.0, 0.5, 4.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.45, 0.52, 0.62], roughness: 0.5, metallic: 0.2 }
+    physics: { body: kinematic, mass: 0, shape: box, half_extents: [2.0, 0.25, 2.0], collision_layer: 1, collision_mask: 7 }
+  }
+  entity "CheckpointTrigger" {
+    parent: "Root"
+    pos: [1.6, 1.5, 0], scale: [1.0, 2.5, 4.0]
+    mesh: "proc://cube"
+    visible: false
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.5, 1.25, 2.0], collision_layer: 1, collision_mask: 7, is_trigger: true }
+  }
+  entity "HingeDoor" {
+    parent: "Root"
+    pos: [-3.4, 1.5, -2.0], scale: [1.2, 2.0, 0.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.85, 0.55, 0.2], roughness: 0.4, metallic: 0.15 }
+    physics: { body: dynamic, mass: 2.0, shape: box, half_extents: [0.6, 1.0, 0.1], linear_damping: 0.0, angular_damping: 0.0, collision_layer: 1, collision_mask: 7 }
+  }
+  entity "ThinWall" {
+    parent: "Root"
+    pos: [5.0, 2.0, -3.0], scale: [0.05, 3.0, 3.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.75, 0.25, 0.25], roughness: 0.6, metallic: 0.0 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.025, 1.5, 1.5], restitution: 0.0, collision_layer: 1, collision_mask: 7 }
+  }
+  entity "CcdBullet" {
+    parent: "Root"
+    pos: [0.0, 2.0, -3.0], scale: [0.2, 0.2, 0.2]
+    mesh: "proc://sphere"
+    material: { albedo: [1.0, 0.9, 0.2], roughness: 0.2, metallic: 0.6 }
+    physics: { body: dynamic, mass: 0.5, shape: sphere, radius: 0.1, restitution: 0.0, linear_damping: 0.0, angular_damping: 0.0, collision_layer: 4, collision_mask: 1, enable_ccd: true }
+  }
+}
+)stprefab");
+
+    write_file_text(scene_path, R"stscene(
+scene "Rank7Arena" {
+  version: 2
+  settings { gravity: [0, 0, 0], ambient: [0.14, 0.16, 0.2] }
+  camera "MainCamera" { pos: [0, 5.5, 11.0], look_at: [0, 1.2, -1.0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  prefab_instance "Arena" {
+    prefab: "prefabs/hero_rig.stprefab"
+    pos: [0, 0, 0]
+    override { target: "Player", field: "character_controller.step_height", value: 0.40 }
+  }
+}
+)stscene");
+
+    struct RunSummary {
+        stratum::Vec3 player_pos{};
+        float player_yaw = 0.0f;
+        bool player_grounded = false;
+        uint32_t trigger_enters = 0;
+        uint32_t trigger_exits = 0;
+        float bullet_x = 0.0f;
+        float door_yaw = 0.0f;
+    };
+
+    auto run_gameplay_session = [&](int fps,
+                                    stratum::runtime::ReplayRecorder* recorder,
+                                    stratum::runtime::ReplayPlayer* player) -> RunSummary {
+        RunSummary sum{};
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.scene_path = scene_path;
+
+        stratum::ecs::Entity player_ent = stratum::ecs::Entity::null();
+        stratum::physics::BodyHandle plat_bh = stratum::physics::kInvalidBody;
+        stratum::physics::BodyHandle trig_bh = stratum::physics::kInvalidBody;
+        stratum::physics::BodyHandle door_bh = stratum::physics::kInvalidBody;
+        stratum::physics::BodyHandle bullet_bh = stratum::physics::kInvalidBody;
+        stratum::physics::CharacterController cc;
+        uint64_t tick_idx = 0;
+
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+            player_ent = r.entity_map().entities.at("Arena/Player");
+            const auto plat_e = r.entity_map().entities.at("Arena/MovingPlatform");
+            const auto trig_e = r.entity_map().entities.at("Arena/CheckpointTrigger");
+            const auto door_e = r.entity_map().entities.at("Arena/HingeDoor");
+            const auto bullet_e = r.entity_map().entities.at("Arena/CcdBullet");
+
+            plat_bh = r.world().get<stratum::ecs::RigidBodyDescComponent>(plat_e)->body_handle;
+            trig_bh = r.world().get<stratum::ecs::RigidBodyDescComponent>(trig_e)->body_handle;
+            door_bh = r.world().get<stratum::ecs::RigidBodyDescComponent>(door_e)->body_handle;
+            bullet_bh = r.world().get<stratum::ecs::RigidBodyDescComponent>(bullet_e)->body_handle;
+
+            // Verify Rank 6 prefab override applied to CharacterControllerComponent!
+            const auto* cc_comp = r.world().get<stratum::ecs::CharacterControllerComponent>(player_ent);
+            STRATUM_EXPECT_TRUE(cc_comp != nullptr);
+            STRATUM_EXPECT_NEAR(cc_comp->step_height, 0.40f, 1e-5f);
+
+            const auto* p_tf = r.world().get<stratum::ecs::TransformComponent>(player_ent);
+            cc = stratum::physics::CharacterController(
+                stratum::physics::CharacterControllerDesc::from_component(*cc_comp, player_ent),
+                stratum::Vec3(p_tf->position));
+            cc.set_trigger_callback([&](const stratum::physics::ContactEvent& ev) {
+                if (ev.body_b == trig_bh) {
+                    if (ev.type == stratum::physics::ContactEventType::Enter) ++sum.trigger_enters;
+                    else if (ev.type == stratum::physics::ContactEventType::Exit) ++sum.trigger_exits;
+                }
+            });
+
+            // Attach motorized Hinge joint with limits to HingeDoor
+            stratum::physics::JointDesc hj{};
+            hj.type = stratum::physics::JointType::Hinge;
+            hj.body_a = stratum::physics::kInvalidBody;
+            hj.body_b = door_bh;
+            hj.local_anchor_a = stratum::Vec3(-4.0f, 1.5f, -2.0f);
+            hj.local_anchor_b = stratum::Vec3(-0.6f, 0.0f, 0.0f);
+            hj.local_axis_a = stratum::Vec3::unit_y();
+            hj.local_axis_b = stratum::Vec3::unit_y();
+            hj.enable_limits = true;
+            hj.lower_limit = 0.0f;
+            hj.upper_limit = stratum::kPi * 0.5f;
+            hj.enable_motor = true;
+            hj.motor_target_velocity = 3.0f;
+            hj.max_motor_force = 25.0f;
+            STRATUM_EXPECT_TRUE(r.physics().is_valid_joint(r.physics().create_joint(hj)));
+        };
+
+        hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+            // Tick 5: start platform translation + yaw rotation & fire 200 m/s CCD bullet!
+            if (tick_idx == 5u) {
+                r.physics().set_linear_velocity(plat_bh, stratum::Vec3(2.4f, 0.0f, 0.0f));
+                r.physics().set_angular_velocity(plat_bh, stratum::Vec3(0.0f, 0.4f, 0.0f));
+                r.physics().set_linear_velocity(bullet_bh, stratum::Vec3(200.0f, 0.0f, 0.0f));
+            }
+            ++tick_idx;
+        };
+
+        hooks.on_post_physics = [&](stratum::runtime::EngineRuntime& r, float fixed_dt) {
+            // Move CharacterController riding the moving platform and passing through CheckpointTrigger
+            (void)cc.move(r.physics(), stratum::Vec3(0.0f, -3.5f, 0.0f), fixed_dt);
+            if (auto* tf = r.world().get<stratum::ecs::TransformComponent>(player_ent)) {
+                if (auto* comp = r.world().get<stratum::ecs::CharacterControllerComponent>(player_ent)) {
+                    cc.sync_to_ecs(*tf, *comp);
+                }
+            }
+        };
+
+        const auto init_st = rt.init(cfg, std::move(hooks));
+        if (!init_st) {
+            std::fprintf(stderr, "Rank7 EngineRuntime init error: %s\n", init_st.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_st.has_value());
+        if (!init_st) {
+            return sum;
+        }
+        if (recorder) {
+            recorder->begin(777u, rt.clock().fixed_dt(),
+                            stratum::runtime::compute_text_hash(scene_path.filename().string()), 1u);
+            rt.set_replay_recorder(recorder);
+        }
+        if (player) {
+            rt.set_replay_player(player);
+        }
+
+        // Run exactly 1.0 s (60 fixed ticks) at requested FPS (30, 60, or 120)
+        const float frame_dt = 1.0f / static_cast<float>(fps);
+        for (int f = 0; f < fps; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(frame_dt).has_value());
+        }
+
+        sum.player_pos = cc.position();
+        sum.player_yaw = cc.yaw();
+        sum.player_grounded = cc.is_grounded();
+        sum.bullet_x = rt.physics().body_position(bullet_bh).x;
+        const stratum::Vec3 door_fwd = rt.physics().body_rotation(door_bh).rotate(stratum::Vec3(0.0f, 0.0f, 1.0f));
+        sum.door_yaw = std::atan2(door_fwd.x, door_fwd.z);
+
+        if (recorder) {
+            recorder->finish();
+        }
+        rt.shutdown();
+        return sum;
+    };
+
+    // 1. Record .streplay at 60 FPS
+    RunSummary rec_sum{};
+    {
+        stratum::runtime::ReplayRecorder rec;
+        rec_sum = run_gameplay_session(60, &rec, nullptr);
+        STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), 60u);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+    }
+
+    // Verify all Rank 7 gameplay behaviors succeeded in the recorded run!
+    STRATUM_EXPECT_TRUE(rec_sum.player_grounded);
+    STRATUM_EXPECT_TRUE(rec_sum.player_pos.x > 2.2f);  // Carried across trigger by moving platform
+    STRATUM_EXPECT_TRUE(rec_sum.player_yaw > 0.30f);   // Inherited platform yaw rotation
+    STRATUM_EXPECT_EQ(rec_sum.trigger_enters, 1u);     // Entered CheckpointTrigger without blocking
+    STRATUM_EXPECT_EQ(rec_sum.trigger_exits, 1u);      // Exited CheckpointTrigger cleanly
+    STRATUM_EXPECT_TRUE(rec_sum.bullet_x < 4.975f);    // 200 m/s CCD bullet stopped by 0.05 m thin wall!
+    STRATUM_EXPECT_NEAR(rec_sum.bullet_x, 4.875f, 0.06f);
+    STRATUM_EXPECT_NEAR(rec_sum.door_yaw, stratum::kPi * 0.5f, 0.12f); // Motorized hinge hit +pi/2 limit
+
+    // 2. Replay bit-exact at 30 FPS AND 120 FPS (chaining 0.1 + 0.7 + Rank 1 + Rank 4 + Rank 6 + Rank 7)
+    for (int replay_fps : {30, 120}) {
+        stratum::runtime::ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        const RunSummary psum = run_gameplay_session(replay_fps, nullptr, &player);
+        const auto& vrep = player.verify_result();
+        STRATUM_EXPECT_TRUE(vrep.matched);
+        STRATUM_EXPECT_EQ(vrep.checkpoints_checked, 60u);
+        STRATUM_EXPECT_EQ(vrep.first_diverging_tick, 0ULL);
+        STRATUM_EXPECT_NEAR(stratum::length(psum.player_pos - rec_sum.player_pos), 0.0f, 1e-6f);
+        STRATUM_EXPECT_NEAR(psum.bullet_x, rec_sum.bullet_x, 1e-6f);
+    }
+
+    // 3. Chain Rank 5 Editor Play/Stop isolation on the Rank 6+7 scene + headless Vulkan PPM
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        const auto app_init = app.init(cfg);
+        if (!app_init) {
+            std::fprintf(stderr, "Rank7 EditorApp init error: %s\n", app_init.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(app_init.has_value());
+        if (!app_init) {
+            app.shutdown();
+            return;
+        }
+
+        const auto pre_doc = app.scene_doc();
+        const auto bullet_ent = app.entity_map().entities.at("Arena/CcdBullet");
+        const float orig_bullet_x = app.world().get<stratum::ecs::TransformComponent>(bullet_ent)->position.x;
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        const auto live_bullet = app.entity_map().entities.at("Arena/CcdBullet");
+        const auto bh = app.world().get<stratum::ecs::RigidBodyDescComponent>(live_bullet)->body_handle;
+        app.physics().set_linear_velocity(bh, stratum::Vec3(200.0f, 0.0f, 0.0f));
+        for (int f = 0; f < 10; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        const float play_bullet_x = app.world().get<stratum::ecs::TransformComponent>(live_bullet)->position.x;
+        STRATUM_EXPECT_TRUE(play_bullet_x > 4.0f && play_bullet_x < 4.975f);
+
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_doc);
+        const auto restored_bullet = app.entity_map().entities.at("Arena/CcdBullet");
+        STRATUM_EXPECT_NEAR(
+            app.world().get<stratum::ecs::TransformComponent>(restored_bullet)->position.x,
+            orig_bullet_x, 1e-5f);
 
         STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
         STRATUM_EXPECT_TRUE(app.dump_ppm(ed_ppm).has_value());

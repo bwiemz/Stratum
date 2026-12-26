@@ -202,6 +202,11 @@ SceneBuilder& SceneBuilder::plane_physics(Float3 normal,
     return *this;
 }
 
+SceneBuilder& SceneBuilder::character_controller(const SceneCharacterController& cc) {
+    current_entity().character_controller = cc;
+    return *this;
+}
+
 Result<SceneDocument> SceneBuilder::build() const {
     SceneDocument out = doc_;
     ensure_scene_entity_ids(out);

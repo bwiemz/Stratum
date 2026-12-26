@@ -72,6 +72,7 @@ public:
                                 float offset = 0.0f,
                                 float restitution = 0.2f,
                                 float friction = 0.6f);
+    SceneBuilder& character_controller(const SceneCharacterController& cc);
 
     [[nodiscard]] Result<SceneDocument> build() const;
     [[nodiscard]] const SceneDocument& document() const noexcept { return doc_; }

@@ -118,8 +118,24 @@ struct ScenePhysics {
     float half_height = 0.5f;
     Float3 plane_normal{0.0f, 1.0f, 0.0f};
     float plane_offset = 0.0f;
+    uint32_t collision_layer = 1u;
+    uint32_t collision_mask = 0xFFFFFFFFu;
+    bool is_trigger = false;
+    bool enable_ccd = false;
 
     constexpr bool operator==(const ScenePhysics&) const = default;
+};
+
+struct SceneCharacterController {
+    float radius = 0.35f;
+    float half_height = 0.55f;
+    float max_slope_deg = 45.0f;
+    float step_height = 0.35f;
+    float skin_width = 0.02f;
+    uint32_t collision_layer = 1u;
+    uint32_t collision_mask = 0xFFFFFFFFu;
+
+    constexpr bool operator==(const SceneCharacterController&) const = default;
 };
 
 struct SceneEntity {
@@ -133,6 +149,7 @@ struct SceneEntity {
     bool visible = true;
     std::optional<SceneMaterial> material;
     std::optional<ScenePhysics> physics;
+    std::optional<SceneCharacterController> character_controller;
     std::optional<SceneSkeleton> skeleton;
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;

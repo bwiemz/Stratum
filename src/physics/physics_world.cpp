@@ -64,145 +64,17 @@ Quat integrate_orientation(Quat q, Vec3 w, float dt) noexcept {
     return (dq * q).normalized();
 }
 
-bool ray_sphere(Vec3 origin, Vec3 dir, float max_t, Vec3 center, float radius,
-                float& out_t, Vec3& out_normal) noexcept {
-    const Vec3 m = origin - center;
-    const float b = dot(m, dir);
-    const float c = dot(m, m) - radius * radius;
-    if (c > 0.0f && b > 0.0f) {
-        return false;
+float min_shape_radius(const ColliderShape& s) noexcept {
+    switch (s.type) {
+    case ecs::ShapeType::Sphere:
+        return std::max(s.radius, 1e-4f);
+    case ecs::ShapeType::Capsule:
+        return std::max(s.radius, 1e-4f);
+    case ecs::ShapeType::Box:
+        return std::max(std::min({s.half_extents.x, s.half_extents.y, s.half_extents.z}), 1e-4f);
+    default:
+        return 1.0f;
     }
-    const float disc = b * b - c;
-    if (disc < 0.0f) {
-        return false;
-    }
-    float t = -b - std::sqrt(disc);
-    if (t < 0.0f) {
-        t = 0.0f; // Ray starts inside sphere
-    }
-    if (t > max_t) {
-        return false;
-    }
-    out_t = t;
-    const Vec3 hit_p = origin + dir * t;
-    out_normal = safe_norm(hit_p - center, -dir);
-    return true;
-}
-
-bool ray_box(Vec3 origin, Vec3 dir, float max_t, Vec3 center, Quat rot, Vec3 he,
-             float& out_t, Vec3& out_normal) noexcept {
-    const Quat inv_rot = rot.conjugate();
-    const Vec3 lo = inv_rot.rotate(origin - center);
-    const Vec3 ld = inv_rot.rotate(dir);
-
-    float tmin = 0.0f;
-    float tmax = max_t;
-    int hit_axis = -1;
-    float hit_sign = 1.0f;
-
-    for (int i = 0; i < 3; ++i) {
-        const float o = lo[i];
-        const float d = ld[i];
-        if (std::abs(d) <= 1e-12f) {
-            if (o < -he[i] || o > he[i]) {
-                return false;
-            }
-        } else {
-            const float inv_d = 1.0f / d;
-            float t1 = (-he[i] - o) * inv_d;
-            float t2 = (he[i] - o) * inv_d;
-            float s1 = -1.0f;
-            if (t1 > t2) {
-                std::swap(t1, t2);
-                s1 = 1.0f;
-            }
-            if (t1 > tmin) {
-                tmin = t1;
-                hit_axis = i;
-                hit_sign = s1;
-            }
-            tmax = std::min(tmax, t2);
-            if (tmin > tmax) {
-                return false;
-            }
-        }
-    }
-
-    if (tmin < 0.0f || tmin > max_t) {
-        return false;
-    }
-
-    Vec3 n_local(0.0f, 0.0f, 0.0f);
-    if (hit_axis >= 0) {
-        n_local[hit_axis] = hit_sign;
-    } else {
-        // Ray origin is inside box: pick nearest face
-        float min_d = std::numeric_limits<float>::max();
-        for (int i = 0; i < 3; ++i) {
-            const float dist = he[i] - std::abs(lo[i]);
-            if (dist < min_d) {
-                min_d = dist;
-                n_local = Vec3(0.0f, 0.0f, 0.0f);
-                n_local[i] = (lo[i] >= 0.0f) ? 1.0f : -1.0f;
-            }
-        }
-    }
-    out_t = tmin;
-    out_normal = safe_norm(rot.rotate(n_local), -dir);
-    return true;
-}
-
-bool ray_capsule(Vec3 origin, Vec3 dir, float max_t, Vec3 center, Quat rot,
-                 float radius, float half_height,
-                 float& out_t, Vec3& out_normal) noexcept {
-    const Quat inv_rot = rot.conjugate();
-    const Vec3 lo = inv_rot.rotate(origin - center);
-    const Vec3 ld = inv_rot.rotate(dir);
-
-    float best_t = max_t + 1.0f;
-    Vec3 best_n_local = Vec3::unit_y();
-    bool hit = false;
-
-    // 1. Finite cylinder body: x^2 + z^2 = radius^2, |y| <= half_height
-    const float a = ld.x * ld.x + ld.z * ld.z;
-    const float b = lo.x * ld.x + lo.z * ld.z;
-    const float c = lo.x * lo.x + lo.z * lo.z - radius * radius;
-    if (a > 1e-12f) {
-        const float disc = b * b - a * c;
-        if (disc >= 0.0f) {
-            const float t = (-b - std::sqrt(disc)) / a;
-            if (t >= 0.0f && t <= max_t && t < best_t) {
-                const float y_hit = lo.y + ld.y * t;
-                if (std::abs(y_hit) <= half_height) {
-                    best_t = t;
-                    best_n_local = safe_norm(Vec3(lo.x + ld.x * t, 0.0f, lo.z + ld.z * t));
-                    hit = true;
-                }
-            }
-        }
-    }
-
-    // 2. Top & bottom hemisphere caps
-    for (int cap = 0; cap < 2; ++cap) {
-        const float cy = (cap == 0) ? -half_height : half_height;
-        const Vec3 cap_c(0.0f, cy, 0.0f);
-        float ct = 0.0f;
-        Vec3 cn;
-        if (ray_sphere(lo, ld, std::min(max_t, best_t), cap_c, radius, ct, cn)) {
-            if (ct < best_t) {
-                best_t = ct;
-                best_n_local = cn;
-                hit = true;
-            }
-        }
-    }
-
-    if (!hit) {
-        return false;
-    }
-    out_t = best_t;
-    out_normal = safe_norm(rot.rotate(best_n_local), -dir);
-    return true;
 }
 
 } // namespace
@@ -456,6 +328,10 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) {
     b.friction = std::max(desc.friction, 0.0f);
     b.linear_damping = std::max(desc.linear_damping, 0.0f);
     b.angular_damping = std::max(desc.angular_damping, 0.0f);
+    b.collision_layer = desc.collision_layer;
+    b.collision_mask = desc.collision_mask;
+    b.is_trigger = desc.is_trigger;
+    b.enable_ccd = desc.enable_ccd;
     b.entity = desc.entity;
     b.sleeping = (desc.type == ecs::BodyType::Static);
     b.sleep_timer = 0.0f;
@@ -505,8 +381,38 @@ void PhysicsWorld::destroy_body(uint32_t handle) {
         wake_bodies_in_aabb(wake_box);
     }
 
+    // Destroy any joints attached to this body
+    destroy_joints_for_body(idx);
+
     // Purge cached manifolds referencing idx
     cache_prev_.invalidate_body(idx);
+
+    // Move any active contact/trigger pairs referencing this body into pending Exit events
+    if (!prev_active_pairs_.empty()) {
+        size_t write = 0;
+        for (size_t i = 0; i < prev_active_pairs_.size(); ++i) {
+            const ActivePairRecord& rec = prev_active_pairs_[i];
+            if (rec.handle_a == handle || rec.handle_b == handle) {
+                ContactEvent ev{};
+                ev.type = ContactEventType::Exit;
+                ev.body_a = rec.handle_a;
+                ev.body_b = rec.handle_b;
+                ev.entity_a = rec.entity_a;
+                ev.entity_b = rec.entity_b;
+                ev.normal = rec.normal;
+                ev.point = rec.point;
+                ev.impulse = 0.0f;
+                ev.is_trigger = rec.is_trigger;
+                pending_destroy_exits_.push_back(ev);
+            } else {
+                if (write != i) {
+                    prev_active_pairs_[write] = rec;
+                }
+                ++write;
+            }
+        }
+        prev_active_pairs_.resize(write);
+    }
 
     slot.alive = false;
     slot.body = Body{};
@@ -638,12 +544,124 @@ void PhysicsWorld::set_body_transform(uint32_t handle, Vec3 position, Quat rotat
 
     if (b.type == ecs::BodyType::Dynamic) {
         wake_index(idx);
-    } else {
+    } else if (!b.is_trigger) {
         AABB wake_box = old_aabb;
         wake_box.merge(b.tight_aabb);
         wake_box.expand(0.15f);
         wake_bodies_in_aabb(wake_box);
     }
+}
+
+void PhysicsWorld::wake_body_or_neighbors(uint32_t idx) {
+    if (idx >= slots_.size() || !slots_[idx].alive) {
+        return;
+    }
+    const Body& b = slots_[idx].body;
+    if (b.type == ecs::BodyType::Dynamic) {
+        wake_index(idx);
+    } else if (b.collider.type == ecs::ShapeType::Plane) {
+        wake_bodies_near_plane(b.collider, b.position, b.rotation);
+    } else {
+        AABB wake_box = b.tight_aabb;
+        wake_box.expand(0.15f);
+        wake_bodies_in_aabb(wake_box);
+    }
+}
+
+void PhysicsWorld::set_collision_filter(BodyHandle handle, uint32_t layer, uint32_t mask) {
+    const int32_t idx_i = resolve_index(handle);
+    if (idx_i < 0) return;
+    const uint32_t idx = static_cast<uint32_t>(idx_i);
+    Body& b = slots_[idx].body;
+    if (b.collision_layer == layer && b.collision_mask == mask) {
+        return;
+    }
+    b.collision_layer = layer;
+    b.collision_mask = mask;
+    cache_prev_.invalidate_body(idx);
+    wake_body_or_neighbors(idx);
+}
+
+void PhysicsWorld::set_is_trigger(BodyHandle handle, bool is_trigger) {
+    const int32_t idx_i = resolve_index(handle);
+    if (idx_i < 0) return;
+    const uint32_t idx = static_cast<uint32_t>(idx_i);
+    Body& b = slots_[idx].body;
+    if (b.is_trigger == is_trigger) {
+        return;
+    }
+    b.is_trigger = is_trigger;
+    cache_prev_.invalidate_body(idx);
+    wake_body_or_neighbors(idx);
+}
+
+void PhysicsWorld::set_enable_ccd(BodyHandle handle, bool enable_ccd) {
+    const int32_t idx_i = resolve_index(handle);
+    if (idx_i < 0) return;
+    slots_[static_cast<uint32_t>(idx_i)].body.enable_ccd = enable_ccd;
+}
+
+uint32_t PhysicsWorld::body_collision_layer(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.collision_layer : 0u;
+}
+
+uint32_t PhysicsWorld::body_collision_mask(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.collision_mask : 0u;
+}
+
+bool PhysicsWorld::body_is_trigger(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.is_trigger : false;
+}
+
+bool PhysicsWorld::body_ccd_enabled(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.enable_ccd : false;
+}
+
+ecs::BodyType PhysicsWorld::body_type(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.type : ecs::BodyType::Static;
+}
+
+ColliderShape PhysicsWorld::body_collider(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.collider : ColliderShape{};
+}
+
+ecs::Entity PhysicsWorld::body_entity(BodyHandle handle) const noexcept {
+    const int32_t idx = resolve_index(handle);
+    return (idx >= 0) ? slots_[static_cast<uint32_t>(idx)].body.entity : ecs::Entity::null();
+}
+
+void PhysicsWorld::dispatch_external_trigger_event(const ContactEvent& ev) const {
+    if (trigger_callback_) {
+        trigger_callback_(ev);
+    }
+}
+
+bool PhysicsWorld::query_body_by_slot(uint32_t slot_idx, QueryBodyView& out) const noexcept {
+    if (slot_idx >= slots_.size()) {
+        return false;
+    }
+    const BodySlot& slot = slots_[slot_idx];
+    if (!slot.alive) {
+        return false;
+    }
+    const Body& b = slot.body;
+    out.handle = pack_handle(slot_idx, slot.generation);
+    out.type = b.type;
+    out.collider = b.collider;
+    out.position = b.position;
+    out.rotation = b.rotation;
+    out.tight_aabb = b.tight_aabb;
+    out.collision_layer = b.collision_layer;
+    out.collision_mask = b.collision_mask;
+    out.is_trigger = b.is_trigger;
+    out.entity = b.entity;
+    return true;
 }
 
 void PhysicsWorld::apply_force(uint32_t handle, Vec3 force) {
@@ -773,81 +791,28 @@ bool PhysicsWorld::is_sleeping(uint32_t handle) const noexcept {
 }
 
 RaycastHit PhysicsWorld::raycast(Vec3 origin, Vec3 dir, float max_dist) const {
-    RaycastHit best;
-    const float dir_len_sq = length_sq(dir);
-    if (dir_len_sq <= 1e-16f || max_dist <= 0.0f) {
-        return best;
-    }
-    const Vec3 unit_dir = dir * (1.0f / std::sqrt(dir_len_sq));
-    float best_t = max_dist;
+    QueryFilter filter{};
+    filter.include_triggers = true; // Preserve backward-compatible default raycast behavior
+    return raycast_filtered(*this, origin, dir, max_dist, filter);
+}
 
-    // 1. Test finite colliders via DynamicBvh
-    bvh_.raycast(origin, unit_dir, max_dist, [&](uint32_t idx, float cur_max_t) -> float {
-        if (idx >= slots_.size() || !slots_[idx].alive) {
-            return cur_max_t;
-        }
-        const BodySlot& slot = slots_[idx];
-        const Body& b = slot.body;
-        float t = 0.0f;
-        Vec3 n;
-        bool hit = false;
+RaycastHit PhysicsWorld::raycast(Vec3 origin, Vec3 dir, float max_dist, const QueryFilter& filter) const {
+    return raycast_filtered(*this, origin, dir, max_dist, filter);
+}
 
-        switch (b.collider.type) {
-        case ecs::ShapeType::Sphere:
-            hit = ray_sphere(origin, unit_dir, cur_max_t, b.position, b.collider.radius, t, n);
-            break;
-        case ecs::ShapeType::Box:
-            hit = ray_box(origin, unit_dir, cur_max_t, b.position, b.rotation, b.collider.half_extents, t, n);
-            break;
-        case ecs::ShapeType::Capsule:
-            hit = ray_capsule(origin, unit_dir, cur_max_t, b.position, b.rotation,
-                              b.collider.radius, b.collider.half_height, t, n);
-            break;
-        default:
-            break;
-        }
+void PhysicsWorld::overlap_shape(const ColliderShape& shape, Vec3 pos, Quat rot,
+                                 const QueryFilter& filter, std::vector<OverlapHit>& out_hits) const {
+    stratum::physics::overlap_shape(*this, shape, pos, rot, filter, out_hits);
+}
 
-        if (hit && t < best_t) {
-            best_t = t;
-            best.hit = true;
-            best.body_handle = pack_handle(idx, slot.generation);
-            best.entity = b.entity;
-            best.distance = t;
-            best.point = origin + unit_dir * t;
-            best.normal = n;
-            return t;
-        }
-        return cur_max_t;
-    });
+void PhysicsWorld::overlap_shape(const ColliderShape& shape, Vec3 pos, Quat rot,
+                                 const QueryFilter& filter, detail::PhysicsVector<OverlapHit>& out_hits) const {
+    stratum::physics::overlap_shape(*this, shape, pos, rot, filter, out_hits);
+}
 
-    // 2. Test infinite planes outside DynamicBvh
-    for (uint32_t idx : plane_indices_) {
-        if (idx >= slots_.size() || !slots_[idx].alive) {
-            continue;
-        }
-        const BodySlot& slot = slots_[idx];
-        const Body& b = slot.body;
-        Vec3 pn;
-        float pd = 0.0f;
-        compute_world_plane(b.collider, b.position, b.rotation, pn, pd);
-
-        const float denom = dot(pn, unit_dir);
-        if (std::abs(denom) <= 1e-6f) {
-            continue;
-        }
-        const float t = (pd - dot(pn, origin)) / denom;
-        if (t >= 0.0f && t < best_t) {
-            best_t = t;
-            best.hit = true;
-            best.body_handle = pack_handle(idx, slot.generation);
-            best.entity = b.entity;
-            best.distance = t;
-            best.point = origin + unit_dir * t;
-            best.normal = (denom < 0.0f) ? pn : -pn;
-        }
-    }
-
-    return best;
+SweepHit PhysicsWorld::sweep_shape(const ColliderShape& shape, Vec3 start_pos, Quat rot,
+                                   Vec3 dir, float max_dist, const QueryFilter& filter) const {
+    return stratum::physics::sweep_shape(*this, shape, start_pos, rot, dir, max_dist, filter);
 }
 
 PhysicsWorld::StepFrameScope::StepFrameScope(PhysicsWorld* w, float dt) noexcept
@@ -855,6 +820,8 @@ PhysicsWorld::StepFrameScope::StepFrameScope(PhysicsWorld* w, float dt) noexcept
     start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
                    .count();
+    world->in_step_frame_scope_ = true;
+    world->last_step_events_.clear();
     if (!std::isfinite(dt) || dt <= 0.0f) {
         active = false;
         return;
@@ -872,6 +839,7 @@ PhysicsWorld::StepFrameScope::~StepFrameScope() noexcept {
         world->accumulator_ = 0.0;
     }
     world->clear_frame_forces();
+    world->in_step_frame_scope_ = false;
     world->stats_.last_substeps = substeps;
     if (active) {
         const int64_t end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -944,10 +912,17 @@ void PhysicsWorld::clear_pending_frame_forces() noexcept {
 }
 
 void PhysicsWorld::step_substep(float dt) {
+    if (!in_step_frame_scope_) {
+        last_step_events_.clear();
+    }
+    const size_t event_begin_idx = last_step_events_.size();
+
     const uint32_t slot_count = static_cast<uint32_t>(slots_.size());
     awake_dynamic_indices_.clear();
+    kinematic_indices_.clear();
     active_manifolds_.clear();
     active_points_.clear();
+    curr_active_pairs_.clear();
     solver_vels_.resize(slot_count);
     solver_pseudos_.resize(slot_count);
 
@@ -969,6 +944,7 @@ void PhysicsWorld::step_substep(float dt) {
         }
 
         if (b.type == ecs::BodyType::Kinematic) {
+            kinematic_indices_.push_back(i);
             const bool moving = length_sq(b.linear_velocity) > 1e-10f ||
                                 length_sq(b.angular_velocity) > 1e-10f;
             if (moving) {
@@ -976,17 +952,22 @@ void PhysicsWorld::step_substep(float dt) {
                 const Vec3 disp = b.linear_velocity * dt;
                 b.position += disp;
                 b.rotation = integrate_orientation(b.rotation, b.angular_velocity, dt);
+                b.dirty_to_ecs = true;
                 if (b.collider.type == ecs::ShapeType::Plane) {
-                    wake_bodies_near_plane(b.collider, b.position, b.rotation);
+                    if (!b.is_trigger) {
+                        wake_bodies_near_plane(b.collider, b.position, b.rotation);
+                    }
                 } else {
                     b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
                     if (b.bvh_node >= 0) {
                         bvh_.update(b.bvh_node, b.tight_aabb, disp);
                     }
-                    AABB wake_box = old_aabb;
-                    wake_box.merge(b.tight_aabb);
-                    wake_box.expand(0.15f);
-                    wake_bodies_in_aabb(wake_box);
+                    if (!b.is_trigger) {
+                        AABB wake_box = old_aabb;
+                        wake_box.merge(b.tight_aabb);
+                        wake_box.expand(0.15f);
+                        wake_bodies_in_aabb(wake_box);
+                    }
                 }
             }
             solver_vels_[i] = SolverVel{b.linear_velocity, b.angular_velocity};
@@ -1047,7 +1028,7 @@ void PhysicsWorld::step_substep(float dt) {
         }
     }
 
-    auto process_pair = [&](uint32_t a_idx, uint32_t b_idx) {
+    auto process_pair = [&](uint32_t a_idx, uint32_t b_idx, bool trigger_only) {
         if (a_idx == b_idx) {
             return;
         }
@@ -1059,10 +1040,33 @@ void PhysicsWorld::step_substep(float dt) {
 
         Body& ba = slots_[ia].body;
         Body& bb = slots_[ib].body;
-        if (ba.type != ecs::BodyType::Dynamic && bb.type != ecs::BodyType::Dynamic) {
+        const bool pair_is_trigger = ba.is_trigger || bb.is_trigger;
+
+        if (trigger_only && !pair_is_trigger) {
             return;
         }
-        if (ba.sleeping && bb.sleeping) {
+        if (!pair_is_trigger) {
+            if (ba.type != ecs::BodyType::Dynamic && bb.type != ecs::BodyType::Dynamic) {
+                return;
+            }
+            if (ba.sleeping && bb.sleeping) {
+                return;
+            }
+        } else {
+            // Triggers ignore static-static pairs
+            if (ba.type == ecs::BodyType::Static && bb.type == ecs::BodyType::Static) {
+                return;
+            }
+        }
+
+        // Collision layer/mask pair filter
+        if (!layers_compatible(ba.collision_layer, ba.collision_mask,
+                               bb.collision_layer, bb.collision_mask)) {
+            return;
+        }
+
+        // Skip non-colliding joint pairs for solid contacts
+        if (!pair_is_trigger && are_joint_non_colliding(ia, ib)) {
             return;
         }
 
@@ -1079,7 +1083,28 @@ void PhysicsWorld::step_substep(float dt) {
             return;
         }
 
-        // Wake sleeping dynamic partner on contact with awake body or moving kinematic
+        const Vec3 contact_normal = safe_norm(cm.normal);
+        const Vec3 contact_point = (cm.point_count > 0) ? cm.points[0].position : (ba.position + bb.position) * 0.5f;
+
+        ActivePairRecord rec{};
+        rec.key = pair_key(ia, ib);
+        rec.handle_a = pack_handle(ia, slots_[ia].generation);
+        rec.handle_b = pack_handle(ib, slots_[ib].generation);
+        rec.entity_a = ba.entity;
+        rec.entity_b = bb.entity;
+        rec.normal = contact_normal;
+        rec.point = contact_point;
+        rec.impulse = 0.0f;
+        rec.is_trigger = pair_is_trigger;
+        const uint32_t pair_rec_idx = static_cast<uint32_t>(curr_active_pairs_.size());
+        curr_active_pairs_.push_back(rec);
+
+        // Triggers emit overlap events ONLY — no contact impulse, no position solve, no waking.
+        if (pair_is_trigger) {
+            return;
+        }
+
+        // Wake sleeping dynamic partner on solid contact with awake body or moving kinematic
         if (ba.type == ecs::BodyType::Dynamic && ba.sleeping) {
             const bool wake_partner = (bb.type == ecs::BodyType::Dynamic && !bb.sleeping) ||
                                       (bb.type == ecs::BodyType::Kinematic &&
@@ -1110,10 +1135,11 @@ void PhysicsWorld::step_substep(float dt) {
         sm.idx_b = ib;
         sm.point_offset = static_cast<uint32_t>(active_points_.size());
         sm.point_count = cm.point_count;
+        sm.pair_record_idx = pair_rec_idx;
         sm.inv_mass_a = ba.inv_mass;
         sm.inv_mass_b = bb.inv_mass;
         sm.friction = std::sqrt(std::max(ba.friction, 0.0f) * std::max(bb.friction, 0.0f));
-        sm.normal = safe_norm(cm.normal);
+        sm.normal = contact_normal;
         orthonormal_basis(sm.normal, sm.t1, sm.t2);
 
         const float restitution = std::max(ba.restitution, bb.restitution);
@@ -1227,7 +1253,7 @@ void PhysicsWorld::step_substep(float dt) {
 
         bvh_.query_aabb(query_box, [&](uint32_t other) {
             if (other != idx && other < slot_count && slots_[other].alive && !processed_awake_[other]) {
-                process_pair(idx, other);
+                process_pair(idx, other, false);
             }
             return true;
         });
@@ -1238,16 +1264,51 @@ void PhysicsWorld::step_substep(float dt) {
         for (const PlaneInfo& pi : plane_infos_) {
             const float r = dot(abs(pi.normal), box_e);
             if (dot(pi.normal, box_c) - pi.d <= r) {
-                process_pair(idx, pi.idx);
+                process_pair(idx, pi.idx, false);
             }
         }
     }
+
+    // Iterate over kinematic bodies for trigger overlaps (e.g. Kinematic vs Static/Sleeping triggers)
+    for (uint32_t k_idx : kinematic_indices_) {
+        const Body& kb = slots_[k_idx].body;
+        if (kb.collider.type == ecs::ShapeType::Plane) {
+            continue;
+        }
+        const AABB query_box = kb.tight_aabb;
+        bvh_.query_aabb(query_box, [&](uint32_t other) {
+            if (other == k_idx || other >= slot_count || !slots_[other].alive) {
+                return true;
+            }
+            if (processed_awake_[other]) {
+                return true; // Already tested by awake dynamic pass
+            }
+            if (slots_[other].body.type == ecs::BodyType::Kinematic && other < k_idx) {
+                return true; // Avoid duplicate kinematic-kinematic pair
+            }
+            process_pair(k_idx, other, true);
+            return true;
+        });
+
+        const Vec3 box_c = query_box.center();
+        const Vec3 box_e = query_box.extents();
+        for (const PlaneInfo& pi : plane_infos_) {
+            if (pi.idx == k_idx) continue;
+            const float r = dot(abs(pi.normal), box_e);
+            if (dot(pi.normal, box_c) - pi.d <= r) {
+                process_pair(k_idx, pi.idx, true);
+            }
+        }
+    }
+
+    // 2b. Prepare joints & wake joined bodies before velocity solving
+    prepare_joints(dt);
 
     SolverVel* const vels = solver_vels_.data();
     SolverPseudo* const pseudos = solver_pseudos_.data();
     SolverPoint* const pts = active_points_.data();
 
-    // 3. Warm-start impulses
+    // 3. Warm-start impulses (contacts + joints)
     for (const SolverManifold& sm : active_manifolds_) {
         SolverVel& va_s = vels[sm.idx_a];
         SolverVel& vb_s = vels[sm.idx_b];
@@ -1272,8 +1333,9 @@ void PhysicsWorld::step_substep(float dt) {
         va_s.v = to_v3(va); va_s.w = to_v3(wa);
         vb_s.v = to_v3(vb); vb_s.w = to_v3(wb);
     }
+    warm_start_joints();
 
-    // 4. Sequential Impulse velocity solver (8 iterations)
+    // 4. Sequential Impulse velocity solver (8 iterations: contacts + joints)
     for (uint32_t iter = 0; iter < kVelocityIterations; ++iter) {
         for (const SolverManifold& sm : active_manifolds_) {
             SolverVel& va_s = vels[sm.idx_a];
@@ -1355,6 +1417,22 @@ void PhysicsWorld::step_substep(float dt) {
             vb_s.v = to_v3(vb);
             vb_s.w = to_v3(wb);
         }
+
+        solve_joints_velocity();
+    }
+
+    // Check joint breakage after final velocity iteration
+    evaluate_joint_breakage(dt);
+
+    // Record solved normal impulse totals onto contact event pair records
+    for (const SolverManifold& sm : active_manifolds_) {
+        if (sm.pair_record_idx < curr_active_pairs_.size()) {
+            float total_n_imp = 0.0f;
+            for (uint32_t pi = 0; pi < sm.point_count; ++pi) {
+                total_n_imp += pts[sm.point_offset + pi].normal_impulse;
+            }
+            curr_active_pairs_[sm.pair_record_idx].impulse = total_n_imp;
+        }
     }
 
     // 5. Split-impulse position solver (3 iterations)
@@ -1409,7 +1487,7 @@ void PhysicsWorld::step_substep(float dt) {
         }
     }
 
-    // 6. Integrate positions & orientations, update BVH
+    // 6. Integrate positions & orientations (with Swept CCD for fast CCD-enabled bodies), update BVH
     for (uint32_t idx : awake_dynamic_indices_) {
         Body& b = slots_[idx].body;
         const SolverVel& sv = vels[idx];
@@ -1418,7 +1496,100 @@ void PhysicsWorld::step_substep(float dt) {
         b.angular_velocity = sv.w;
         const Vec3 total_v = sv.v + sp.pv;
         const Vec3 total_w = sv.w + sp.pw;
-        const Vec3 disp = total_v * dt;
+        Vec3 disp = total_v * dt;
+
+        if (b.enable_ccd && !b.is_trigger && b.collider.type != ecs::ShapeType::Plane) {
+            const float disp_len = length(disp);
+            const float min_r = min_shape_radius(b.collider);
+            if (disp_len > 0.5f * min_r) {
+                const Vec3 unit_dir = disp / disp_len;
+                QueryFilter ccd_filter{};
+                ccd_filter.layer_mask = b.collision_mask;
+                ccd_filter.query_layer = b.collision_layer;
+                ccd_filter.ignore_body = pack_handle(idx, slots_[idx].generation);
+                ccd_filter.include_triggers = false;
+                ccd_filter.respect_joint_non_colliding = true;
+
+                const SweepHit hit = sweep_shape(b.collider, b.position, b.rotation,
+                                                 unit_dir, disp_len, ccd_filter);
+                if (hit.hit && !hit.started_overlapping) {
+                    const int32_t hit_idx_i = resolve_index(hit.body_handle);
+                    if (hit_idx_i >= 0) {
+                        const uint32_t hit_idx = static_cast<uint32_t>(hit_idx_i);
+                        Body& other = slots_[hit_idx].body;
+                        const float safe_d = std::max(0.0f, hit.distance - 1e-3f);
+                        disp = unit_dir * safe_d;
+
+                        // Resolve impact impulse along outward normal of hit body
+                        const Vec3 n = safe_norm(hit.normal, -unit_dir);
+                        const Vec3 v_rel = b.linear_velocity - other.linear_velocity;
+                        const float vn = dot(v_rel, n);
+                        float imp_mag = 0.0f;
+                        if (vn < 0.0f) {
+                            const float e = std::max(b.restitution, other.restitution);
+                            const float inv_m_sum = b.inv_mass + other.inv_mass;
+                            if (inv_m_sum > 1e-12f) {
+                                imp_mag = -(1.0f + e) * vn / inv_m_sum;
+                                b.linear_velocity += n * (imp_mag * b.inv_mass);
+                                if (other.type == ecs::BodyType::Dynamic) {
+                                    wake_index(hit_idx);
+                                    other.linear_velocity -= n * (imp_mag * other.inv_mass);
+                                    if (hit_idx < solver_vels_.size()) {
+                                        vels[hit_idx].v = other.linear_velocity;
+                                    }
+                                    other.dirty_to_ecs = true;
+                                }
+
+                                // Tangential friction impulse
+                                const Vec3 vt = (b.linear_velocity - other.linear_velocity) -
+                                                n * dot(b.linear_velocity - other.linear_velocity, n);
+                                const float vt_len = length(vt);
+                                const float mu = std::sqrt(std::max(b.friction, 0.0f) *
+                                                           std::max(other.friction, 0.0f));
+                                if (vt_len > 1e-5f && mu > 0.0f) {
+                                    const Vec3 t_dir = vt / vt_len;
+                                    const float jt = std::min(vt_len / inv_m_sum, mu * imp_mag);
+                                    b.linear_velocity -= t_dir * (jt * b.inv_mass);
+                                    if (other.type == ecs::BodyType::Dynamic) {
+                                        other.linear_velocity += t_dir * (jt * other.inv_mass);
+                                        if (hit_idx < solver_vels_.size()) {
+                                            vels[hit_idx].v = other.linear_velocity;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Record CCD contact event pair
+                        const uint32_t ia = std::min(idx, hit_idx);
+                        const uint32_t ib = std::max(idx, hit_idx);
+                        const uint64_t key = pair_key(ia, ib);
+                        bool updated = false;
+                        for (ActivePairRecord& rec : curr_active_pairs_) {
+                            if (rec.key == key && !rec.is_trigger) {
+                                rec.impulse += imp_mag;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) {
+                            ActivePairRecord rec{};
+                            rec.key = key;
+                            rec.handle_a = pack_handle(ia, slots_[ia].generation);
+                            rec.handle_b = pack_handle(ib, slots_[ib].generation);
+                            rec.entity_a = slots_[ia].body.entity;
+                            rec.entity_b = slots_[ib].body.entity;
+                            // Normal points from ia toward ib
+                            rec.normal = (ia == idx) ? -n : n;
+                            rec.point = hit.point;
+                            rec.impulse = imp_mag;
+                            rec.is_trigger = false;
+                            curr_active_pairs_.push_back(rec);
+                        }
+                    }
+                }
+            }
+        }
 
         b.position += disp;
         b.rotation = integrate_orientation(b.rotation, total_w, dt);
@@ -1458,6 +1629,9 @@ void PhysicsWorld::step_substep(float dt) {
     // 8. Build sleeping islands & transition calm islands to sleep
     build_islands_and_sleep(dt);
 
+    // 9. Preserve surviving sleeping/static active pairs, emit Enter/Stay/Exit events, fire callbacks
+    finalize_contact_events_and_callbacks(event_begin_idx);
+
     // Refresh stats
     uint32_t awake_cnt = 0;
     uint32_t final_sleep_cnt = 0;
@@ -1472,10 +1646,219 @@ void PhysicsWorld::step_substep(float dt) {
             }
         }
     }
+    uint32_t trigger_pair_cnt = 0;
+    for (const ActivePairRecord& rec : prev_active_pairs_) {
+        if (rec.is_trigger) {
+            ++trigger_pair_cnt;
+        }
+    }
     stats_.body_count = total_alive;
     stats_.awake_count = awake_cnt;
     stats_.sleeping_count = final_sleep_cnt;
     stats_.active_contacts = contact_point_total;
+    stats_.active_triggers = trigger_pair_cnt;
+}
+
+void PhysicsWorld::finalize_contact_events_and_callbacks(size_t event_begin_idx) {
+    // Sort & deduplicate curr_active_pairs_ by (key, is_trigger)
+    auto pair_less = [](const ActivePairRecord& a, const ActivePairRecord& b) noexcept {
+        if (a.key != b.key) return a.key < b.key;
+        if (a.is_trigger != b.is_trigger) return !a.is_trigger && b.is_trigger;
+        if (a.handle_a != b.handle_a) return a.handle_a < b.handle_a;
+        return a.handle_b < b.handle_b;
+    };
+
+    std::sort(curr_active_pairs_.begin(), curr_active_pairs_.end(), pair_less);
+    if (curr_active_pairs_.size() > 1) {
+        size_t write = 0;
+        for (size_t i = 1; i < curr_active_pairs_.size(); ++i) {
+            if (curr_active_pairs_[i].key == curr_active_pairs_[write].key &&
+                curr_active_pairs_[i].is_trigger == curr_active_pairs_[write].is_trigger &&
+                curr_active_pairs_[i].handle_a == curr_active_pairs_[write].handle_a &&
+                curr_active_pairs_[i].handle_b == curr_active_pairs_[write].handle_b) {
+                curr_active_pairs_[write].impulse =
+                    std::max(curr_active_pairs_[write].impulse, curr_active_pairs_[i].impulse);
+            } else {
+                ++write;
+                if (write != i) {
+                    curr_active_pairs_[write] = curr_active_pairs_[i];
+                }
+            }
+        }
+        curr_active_pairs_.resize(write + 1);
+    }
+
+    // Re-verify any previously active pair that wasn't visited this substep (e.g. sleeping bodies
+    // still resting on the floor or sitting inside a trigger volume) so they emit Stay instead of Exit.
+    const size_t initial_curr_size = curr_active_pairs_.size();
+    bool appended_sleeping = false;
+    for (const ActivePairRecord& prev : prev_active_pairs_) {
+        const int32_t ia_i = resolve_index(prev.handle_a);
+        const int32_t ib_i = resolve_index(prev.handle_b);
+        if (ia_i < 0 || ib_i < 0) {
+            continue;
+        }
+        const uint32_t ia = static_cast<uint32_t>(ia_i);
+        const uint32_t ib = static_cast<uint32_t>(ib_i);
+        const Body& ba = slots_[ia].body;
+        const Body& bb = slots_[ib].body;
+        const bool pair_is_trigger = ba.is_trigger || bb.is_trigger;
+        if (pair_is_trigger != prev.is_trigger) {
+            continue;
+        }
+        // Only check pairs where neither body was an awake dynamic body (awake pairs were already tested)
+        if ((ia < processed_awake_.size() && processed_awake_[ia]) ||
+            (ib < processed_awake_.size() && processed_awake_[ib])) {
+            continue;
+        }
+        // Check if already in curr_active_pairs_
+        const auto it = std::lower_bound(
+            curr_active_pairs_.begin(),
+            curr_active_pairs_.begin() + static_cast<std::ptrdiff_t>(initial_curr_size),
+            prev, pair_less);
+        if (it != curr_active_pairs_.begin() + static_cast<std::ptrdiff_t>(initial_curr_size) &&
+            it->key == prev.key && it->is_trigger == prev.is_trigger &&
+            it->handle_a == prev.handle_a && it->handle_b == prev.handle_b) {
+            continue;
+        }
+        if (!layers_compatible(ba.collision_layer, ba.collision_mask,
+                               bb.collision_layer, bb.collision_mask)) {
+            continue;
+        }
+        if (!pair_is_trigger && are_joint_non_colliding(ia, ib)) {
+            continue;
+        }
+
+        const bool both_stationary =
+            (ba.type == ecs::BodyType::Static || (ba.type == ecs::BodyType::Dynamic && ba.sleeping)) &&
+            (bb.type == ecs::BodyType::Static || (bb.type == ecs::BodyType::Dynamic && bb.sleeping));
+
+        bool still_touching = false;
+        Vec3 keep_normal = prev.normal;
+        Vec3 keep_point = prev.point;
+
+        if (both_stationary) {
+            // Stationary sleeping/static pair: allow tiny contact-slop tolerance (1 cm) so a resting
+            // body transitioning to sleep does not spuriously emit Exit due to position-solver slop.
+            constexpr float kSleepSlop = 0.01f;
+            if (ba.collider.type != ecs::ShapeType::Plane && bb.collider.type != ecs::ShapeType::Plane) {
+                AABB ea = ba.tight_aabb;
+                ea.expand(kSleepSlop);
+                still_touching = ea.intersects(bb.tight_aabb);
+            } else if (ba.collider.type == ecs::ShapeType::Plane && bb.collider.type != ecs::ShapeType::Plane) {
+                Vec3 pn{};
+                float pd = 0.0f;
+                compute_world_plane(ba.collider, ba.position, ba.rotation, pn, pd);
+                const float r = dot(abs(pn), bb.tight_aabb.extents()) + kSleepSlop;
+                still_touching = (dot(pn, bb.tight_aabb.center()) - pd <= r);
+            } else if (bb.collider.type == ecs::ShapeType::Plane && ba.collider.type != ecs::ShapeType::Plane) {
+                Vec3 pn{};
+                float pd = 0.0f;
+                compute_world_plane(bb.collider, bb.position, bb.rotation, pn, pd);
+                const float r = dot(abs(pn), ba.tight_aabb.extents()) + kSleepSlop;
+                still_touching = (dot(pn, ba.tight_aabb.center()) - pd <= r);
+            }
+        } else {
+            if (ba.collider.type != ecs::ShapeType::Plane && bb.collider.type != ecs::ShapeType::Plane) {
+                if (!ba.tight_aabb.intersects(bb.tight_aabb)) {
+                    continue;
+                }
+            }
+            ContactManifold cm{};
+            if (compute_contact_manifold(ba.collider, ba.position, ba.rotation,
+                                          bb.collider, bb.position, bb.rotation, cm)) {
+                still_touching = true;
+                keep_normal = safe_norm(cm.normal);
+                keep_point = (cm.point_count > 0) ? cm.points[0].position : prev.point;
+            }
+        }
+
+        if (!still_touching) {
+            continue;
+        }
+        ActivePairRecord keep = prev;
+        keep.normal = keep_normal;
+        keep.point = keep_point;
+        keep.impulse = 0.0f;
+        curr_active_pairs_.push_back(keep);
+        appended_sleeping = true;
+    }
+
+    if (appended_sleeping) {
+        std::sort(curr_active_pairs_.begin(), curr_active_pairs_.end(), pair_less);
+    }
+
+    // Drain any destroy_body Exit events deterministically first
+    if (!pending_destroy_exits_.empty()) {
+        std::sort(pending_destroy_exits_.begin(), pending_destroy_exits_.end(),
+                  [](const ContactEvent& a, const ContactEvent& b) noexcept {
+                      if (a.body_a != b.body_a) return a.body_a < b.body_a;
+                      if (a.body_b != b.body_b) return a.body_b < b.body_b;
+                      return !a.is_trigger && b.is_trigger;
+                  });
+        for (const ContactEvent& ev : pending_destroy_exits_) {
+            last_step_events_.push_back(ev);
+        }
+        pending_destroy_exits_.clear();
+    }
+
+    auto emit_pair_event = [&](ContactEventType type, const ActivePairRecord& rec) {
+        ContactEvent ev{};
+        ev.type = type;
+        ev.body_a = rec.handle_a;
+        ev.body_b = rec.handle_b;
+        ev.entity_a = rec.entity_a;
+        ev.entity_b = rec.entity_b;
+        ev.normal = rec.normal;
+        ev.point = rec.point;
+        ev.impulse = (type == ContactEventType::Exit) ? 0.0f : rec.impulse;
+        ev.is_trigger = rec.is_trigger;
+        last_step_events_.push_back(ev);
+    };
+
+    // O(N + M) sorted diff between prev_active_pairs_ and curr_active_pairs_
+    size_t pi = 0;
+    size_t ci = 0;
+    while (pi < prev_active_pairs_.size() && ci < curr_active_pairs_.size()) {
+        const ActivePairRecord& p = prev_active_pairs_[pi];
+        const ActivePairRecord& c = curr_active_pairs_[ci];
+        if (pair_less(p, c)) {
+            emit_pair_event(ContactEventType::Exit, p);
+            ++pi;
+        } else if (pair_less(c, p)) {
+            emit_pair_event(ContactEventType::Enter, c);
+            ++ci;
+        } else {
+            emit_pair_event(ContactEventType::Stay, c);
+            ++pi;
+            ++ci;
+        }
+    }
+    while (pi < prev_active_pairs_.size()) {
+        emit_pair_event(ContactEventType::Exit, prev_active_pairs_[pi++]);
+    }
+    while (ci < curr_active_pairs_.size()) {
+        emit_pair_event(ContactEventType::Enter, curr_active_pairs_[ci++]);
+    }
+
+    std::swap(prev_active_pairs_, curr_active_pairs_);
+
+    // Fire optional user callbacks by value so callbacks may safely mutate the world
+    if (collision_callback_ || trigger_callback_) {
+        const size_t event_end_idx = last_step_events_.size();
+        for (size_t ei = event_begin_idx; ei < event_end_idx; ++ei) {
+            const ContactEvent ev = last_step_events_[ei];
+            if (ev.is_trigger) {
+                if (trigger_callback_) {
+                    trigger_callback_(ev);
+                }
+            } else {
+                if (collision_callback_) {
+                    collision_callback_(ev);
+                }
+            }
+        }
+    }
 }
 
 void PhysicsWorld::build_islands_and_sleep(float dt) {
@@ -1529,6 +1912,32 @@ void PhysicsWorld::build_islands_and_sleep(float dt) {
         if (ba.type == ecs::BodyType::Dynamic && !ba.sleeping &&
             bb.type == ecs::BodyType::Dynamic && !bb.sleeping) {
             uf_unite(sm.idx_a, sm.idx_b);
+        }
+    }
+
+    // Unite bodies coupled by unbroken joints and prevent sleeping while a motor is actively driving
+    for (uint32_t j_idx : active_joint_indices_) {
+        const JointRecord& jr = joint_slots_[j_idx].joint;
+        if (jr.broken) {
+            continue;
+        }
+        const bool active_motor = jr.desc.enable_motor &&
+                                  std::abs(jr.desc.motor_target_velocity) > 1e-4f &&
+                                  jr.desc.max_motor_force > 0.0f;
+        const bool a_awake = (jr.idx_a != UINT32_MAX && jr.idx_a < slot_count && island_has_awake_[jr.idx_a]);
+        const bool b_awake = (jr.idx_b != UINT32_MAX && jr.idx_b < slot_count && island_has_awake_[jr.idx_b]);
+        if (a_awake && b_awake) {
+            uf_unite(jr.idx_a, jr.idx_b);
+        }
+        if (active_motor) {
+            if (a_awake) {
+                slots_[jr.idx_a].body.sleep_timer = 0.0f;
+                island_min_timer_[uf_find(jr.idx_a)] = 0.0f;
+            }
+            if (b_awake) {
+                slots_[jr.idx_b].body.sleep_timer = 0.0f;
+                island_min_timer_[uf_find(jr.idx_b)] = 0.0f;
+            }
         }
     }
 
@@ -1590,6 +1999,10 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                     desc.angular_damping = rb.angular_damping;
                     desc.linear_velocity = ecs_lin_v;
                     desc.angular_velocity = ecs_ang_v;
+                    desc.collision_layer = col.collision_layer;
+                    desc.collision_mask = col.collision_mask;
+                    desc.is_trigger = col.is_trigger;
+                    desc.enable_ccd = col.enable_ccd;
                     desc.entity = e;
 
                     rb.body_handle = create_body(desc);
@@ -1615,9 +2028,10 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                     (b.collider.plane_normal != shape.plane_normal) ||
                     (b.collider.plane_offset != shape.plane_offset);
                 if (shape_changed) {
+                    const uint32_t uid = static_cast<uint32_t>(idx);
+                    wake_body_or_neighbors(uid);
                     const bool was_plane = (b.collider.type == ecs::ShapeType::Plane);
                     const bool is_plane = (shape.type == ecs::ShapeType::Plane);
-                    const uint32_t uid = static_cast<uint32_t>(idx);
                     if (was_plane && !is_plane) {
                         for (size_t pi = 0; pi < plane_indices_.size(); ++pi) {
                             if (plane_indices_[pi] == uid) {
@@ -1647,9 +2061,8 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                         }
                     }
                     compute_mass_properties(b);
-                    if (b.type == ecs::BodyType::Dynamic) {
-                        wake_index(uid);
-                    }
+                    cache_prev_.invalidate_body(uid);
+                    wake_body_or_neighbors(uid);
                 }
 
                 // Update material/type parameters if changed
@@ -1657,14 +2070,29 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                     b.type = rb.type;
                     b.mass = rb.mass;
                     compute_mass_properties(b);
-                    if (b.type == ecs::BodyType::Dynamic) {
-                        wake_index(static_cast<uint32_t>(idx));
-                    }
+                    wake_body_or_neighbors(static_cast<uint32_t>(idx));
                 }
                 b.restitution = std::clamp(rb.restitution, 0.0f, 1.0f);
                 b.friction = std::max(rb.friction, 0.0f);
                 b.linear_damping = std::max(rb.linear_damping, 0.0f);
                 b.angular_damping = std::max(rb.angular_damping, 0.0f);
+                if (b.collision_layer != col.collision_layer ||
+                    b.collision_mask != col.collision_mask ||
+                    b.is_trigger != col.is_trigger ||
+                    b.enable_ccd != col.enable_ccd) {
+                    const bool filter_or_trigger_changed =
+                        (b.collision_layer != col.collision_layer) ||
+                        (b.collision_mask != col.collision_mask) ||
+                        (b.is_trigger != col.is_trigger);
+                    b.collision_layer = col.collision_layer;
+                    b.collision_mask = col.collision_mask;
+                    b.is_trigger = col.is_trigger;
+                    b.enable_ccd = col.enable_ccd;
+                    if (filter_or_trigger_changed) {
+                        cache_prev_.invalidate_body(static_cast<uint32_t>(idx));
+                        wake_body_or_neighbors(static_cast<uint32_t>(idx));
+                    }
+                }
 
                 const bool tf_changed = (tf.position != b.last_synced_pos) ||
                                         (tf.rotation != b.last_synced_rot);
@@ -1724,7 +2152,9 @@ void PhysicsWorld::sync_to_ecs(ecs::World& world) {
                     continue;
                 }
                 Body& b = slots_[static_cast<uint32_t>(idx)].body;
-                if (b.entity != entities[i] || b.type != ecs::BodyType::Dynamic || !b.dirty_to_ecs) {
+                if (b.entity != entities[i] ||
+                    (b.type != ecs::BodyType::Dynamic && b.type != ecs::BodyType::Kinematic) ||
+                    !b.dirty_to_ecs) {
                     continue;
                 }
 
@@ -1749,13 +2179,24 @@ void PhysicsWorld::clear() noexcept {
     free_indices_.clear();
     plane_indices_.clear();
     frame_force_indices_.clear();
+    joint_slots_.clear();
+    free_joint_indices_.clear();
+    active_joint_indices_.clear();
+    active_joint_rows_.clear();
     active_manifolds_.clear();
     active_points_.clear();
     solver_vels_.clear();
     solver_pseudos_.clear();
     cache_prev_.clear_all();
     cache_curr_.clear_all();
+    prev_active_pairs_.clear();
+    curr_active_pairs_.clear();
+    pending_destroy_exits_.clear();
+    last_step_events_.clear();
+    collision_callback_ = {};
+    trigger_callback_ = {};
     awake_dynamic_indices_.clear();
+    kinematic_indices_.clear();
     plane_infos_.clear();
     query_scratch_.clear();
     wake_queue_.clear();
@@ -1767,6 +2208,7 @@ void PhysicsWorld::clear() noexcept {
     accumulator_ = 0.0;
     sync_epoch_ = 0;
     in_fixed_step_ = false;
+    in_step_frame_scope_ = false;
     stats_ = PhysicsStats{};
 }
 
@@ -1821,6 +2263,21 @@ uint64_t PhysicsWorld::compute_state_hash() const noexcept {
         mix_vec3(b.linear_velocity);
         mix_vec3(b.angular_velocity);
         mix_u8(b.sleeping ? 1u : 0u);
+    }
+
+    uint32_t alive_joints = 0;
+    for (const JointSlot& js : joint_slots_) {
+        if (js.alive) {
+            ++alive_joints;
+        }
+    }
+    mix_u32(alive_joints);
+    for (uint32_t j = 0; j < joint_slots_.size(); ++j) {
+        const JointSlot& js = joint_slots_[j];
+        if (!js.alive) continue;
+        mix_u32(j);
+        mix_u8(static_cast<uint8_t>(js.joint.desc.type));
+        mix_u8(js.joint.broken ? 1u : 0u);
     }
     return h;
 }

@@ -168,6 +168,7 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
         std::string_view name;
         const ecs::TransformComponent* tf = nullptr;
         const ecs::RigidBodyDescComponent* rb = nullptr;
+        const ecs::CharacterControllerComponent* cc = nullptr;
     };
 
     std::vector<EntityHashEntry> entries;
@@ -183,6 +184,7 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
             }
             item.tf = &tf;
             item.rb = world.get<ecs::RigidBodyDescComponent>(e);
+            item.cc = world.get<ecs::CharacterControllerComponent>(e);
             entries.push_back(item);
         });
 
@@ -274,6 +276,20 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
                 fnv_mix_f32(h, av.z);
                 fnv_mix_u8(h, physics.is_sleeping(item.rb->body_handle) ? 1u : 0u);
             }
+        }
+
+        fnv_mix_u8(h, item.cc ? 1u : 0u);
+        if (item.cc) {
+            fnv_mix_u8(h, item.cc->grounded ? 1u : 0u);
+            fnv_mix_u8(h, item.cc->hit_ceiling ? 1u : 0u);
+            fnv_mix_u8(h, item.cc->hit_wall ? 1u : 0u);
+            fnv_mix_u8(h, item.cc->stepped_up ? 1u : 0u);
+            fnv_mix_f32(h, item.cc->velocity.x);
+            fnv_mix_f32(h, item.cc->velocity.y);
+            fnv_mix_f32(h, item.cc->velocity.z);
+            fnv_mix_f32(h, item.cc->ground_normal.x);
+            fnv_mix_f32(h, item.cc->ground_normal.y);
+            fnv_mix_f32(h, item.cc->ground_normal.z);
         }
     }
 

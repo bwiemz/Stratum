@@ -369,6 +369,37 @@ private:
         return f;
     }
 
+    Result<uint32_t> parse_u32() {
+        skip_ws_and_comments();
+        if (pos_ + 2 <= src_.size() && src_[pos_] == '0' &&
+            (src_[pos_ + 1] == 'x' || src_[pos_ + 1] == 'X')) {
+            pos_ += 2;
+            col_ += 2;
+            const size_t start = pos_;
+            while (pos_ < src_.size() && std::isxdigit(static_cast<unsigned char>(peek()))) {
+                advance();
+            }
+            if (pos_ == start) {
+                return fail("Expected hex digits after 0x");
+            }
+            uint32_t val = 0;
+            const char* first = src_.data() + start;
+            const char* last = src_.data() + pos_;
+            auto [ptr, ec] = std::from_chars(first, last, val, 16);
+            if (ec != std::errc{} || ptr != last) {
+                return fail("Invalid uint32 hex literal");
+            }
+            return val;
+        }
+        auto d = parse_number();
+        if (!d) return std::unexpected(d.error());
+        const double rounded = std::round(*d);
+        if (*d < 0.0 || std::abs(*d - rounded) > 1e-6 || rounded > 4294967295.0) {
+            return fail("Expected uint32 integer literal");
+        }
+        return static_cast<uint32_t>(rounded);
+    }
+
     Result<bool> parse_bool() {
         auto id = parse_ident();
         if (!id) return std::unexpected(id.error());
@@ -784,8 +815,61 @@ private:
                 auto v = parse_float();
                 if (!v) return std::unexpected(v.error());
                 phys.plane_offset = *v;
+            } else if (key == "collision_layer") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                phys.collision_layer = *v;
+            } else if (key == "collision_mask") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                phys.collision_mask = *v;
+            } else if (key == "is_trigger") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                phys.is_trigger = *v;
+            } else if (key == "enable_ccd") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                phys.enable_ccd = *v;
             } else {
                 return fail("Unknown physics field: " + key);
+            }
+            return {};
+        });
+    }
+
+    Status parse_character_controller(SceneCharacterController& cc) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "radius") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                cc.radius = *v;
+            } else if (key == "half_height") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                cc.half_height = *v;
+            } else if (key == "max_slope_deg") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                cc.max_slope_deg = *v;
+            } else if (key == "step_height") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                cc.step_height = *v;
+            } else if (key == "skin_width") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                cc.skin_width = *v;
+            } else if (key == "collision_layer") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                cc.collision_layer = *v;
+            } else if (key == "collision_mask") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                cc.collision_mask = *v;
+            } else {
+                return fail("Unknown character_controller field: " + key);
             }
             return {};
         });
@@ -1035,6 +1119,10 @@ private:
                 ScenePhysics phys;
                 if (auto st = parse_physics(phys); !st) return st;
                 ent.physics = phys;
+            } else if (key == "character_controller") {
+                SceneCharacterController cc;
+                if (auto st = parse_character_controller(cc); !st) return st;
+                ent.character_controller = cc;
             } else if (key == "skeleton") {
                 SceneSkeleton sk;
                 if (auto st = parse_skeleton(sk); !st) return st;
@@ -1310,6 +1398,33 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         if (std::abs(p.angular_damping - 0.05f) > 1e-6f) {
             out << ", angular_damping: " << format_float(p.angular_damping);
         }
+        if (p.collision_layer != 1u) {
+            out << ", collision_layer: " << p.collision_layer;
+        }
+        if (p.collision_mask != 0xFFFFFFFFu) {
+            out << ", collision_mask: " << p.collision_mask;
+        }
+        if (p.is_trigger) {
+            out << ", is_trigger: true";
+        }
+        if (p.enable_ccd) {
+            out << ", enable_ccd: true";
+        }
+        out << " }\n";
+    }
+    if (e.character_controller) {
+        const SceneCharacterController& cc = *e.character_controller;
+        out << inner << "character_controller: { radius: " << format_float(cc.radius)
+            << ", half_height: " << format_float(cc.half_height)
+            << ", max_slope_deg: " << format_float(cc.max_slope_deg)
+            << ", step_height: " << format_float(cc.step_height)
+            << ", skin_width: " << format_float(cc.skin_width);
+        if (cc.collision_layer != 1u) {
+            out << ", collision_layer: " << cc.collision_layer;
+        }
+        if (cc.collision_mask != 0xFFFFFFFFu) {
+            out << ", collision_mask: " << cc.collision_mask;
+        }
         out << " }\n";
     }
     if (e.skeleton) {
@@ -1538,7 +1653,22 @@ JsonValue entity_to_json(const SceneEntity& e) {
         pj.set("friction", e.physics->friction);
         pj.set("linear_damping", e.physics->linear_damping);
         pj.set("angular_damping", e.physics->angular_damping);
+        pj.set("collision_layer", e.physics->collision_layer);
+        pj.set("collision_mask", e.physics->collision_mask);
+        pj.set("is_trigger", e.physics->is_trigger);
+        pj.set("enable_ccd", e.physics->enable_ccd);
         ej.set("physics", std::move(pj));
+    }
+    if (e.character_controller) {
+        JsonValue ccj = JsonValue::make_object();
+        ccj.set("radius", e.character_controller->radius);
+        ccj.set("half_height", e.character_controller->half_height);
+        ccj.set("max_slope_deg", e.character_controller->max_slope_deg);
+        ccj.set("step_height", e.character_controller->step_height);
+        ccj.set("skin_width", e.character_controller->skin_width);
+        ccj.set("collision_layer", e.character_controller->collision_layer);
+        ccj.set("collision_mask", e.character_controller->collision_mask);
+        ej.set("character_controller", std::move(ccj));
     }
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
@@ -1705,7 +1835,54 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             if (!r) return std::unexpected(r.error());
             p.plane_offset = *r;
         }
+        if (const auto* v = pj->find("collision_layer"); v && v->is_number()) {
+            p.collision_layer = static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
+        }
+        if (const auto* v = pj->find("collision_mask"); v && v->is_number()) {
+            p.collision_mask = static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
+        }
+        if (const auto* v = pj->find("is_trigger"); v && v->is_bool()) {
+            p.is_trigger = v->bool_val;
+        }
+        if (const auto* v = pj->find("enable_ccd"); v && v->is_bool()) {
+            p.enable_ccd = v->bool_val;
+        }
         e.physics = p;
+    }
+    if (const auto* ccj = ej.find("character_controller"); ccj && ccj->is_object()) {
+        SceneCharacterController cc;
+        if (const auto* v = ccj->find("radius"); v) {
+            auto r = json_to_f1(v, "character_controller.radius");
+            if (!r) return std::unexpected(r.error());
+            cc.radius = *r;
+        }
+        if (const auto* v = ccj->find("half_height"); v) {
+            auto r = json_to_f1(v, "character_controller.half_height");
+            if (!r) return std::unexpected(r.error());
+            cc.half_height = *r;
+        }
+        if (const auto* v = ccj->find("max_slope_deg"); v) {
+            auto r = json_to_f1(v, "character_controller.max_slope_deg");
+            if (!r) return std::unexpected(r.error());
+            cc.max_slope_deg = *r;
+        }
+        if (const auto* v = ccj->find("step_height"); v) {
+            auto r = json_to_f1(v, "character_controller.step_height");
+            if (!r) return std::unexpected(r.error());
+            cc.step_height = *r;
+        }
+        if (const auto* v = ccj->find("skin_width"); v) {
+            auto r = json_to_f1(v, "character_controller.skin_width");
+            if (!r) return std::unexpected(r.error());
+            cc.skin_width = *r;
+        }
+        if (const auto* v = ccj->find("collision_layer"); v && v->is_number()) {
+            cc.collision_layer = static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
+        }
+        if (const auto* v = ccj->find("collision_mask"); v && v->is_number()) {
+            cc.collision_mask = static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
+        }
+        e.character_controller = cc;
     }
     if (const auto* skj = ej.find("skeleton")) {
         SceneSkeleton sk;
@@ -2361,6 +2538,17 @@ Status validate_scene(const SceneDocument& doc) {
                 (!is_finite_f3(p.plane_normal) || !(length_sq(Vec3(p.plane_normal)) > 1e-12f))) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                                                   "Plane normal must be finite and non-zero on entity: " + e.name));
+            }
+        }
+        if (e.character_controller) {
+            const SceneCharacterController& cc = *e.character_controller;
+            if (!std::isfinite(cc.radius) || cc.radius <= 0.0f ||
+                !std::isfinite(cc.half_height) || cc.half_height < 0.0f ||
+                !std::isfinite(cc.max_slope_deg) || cc.max_slope_deg <= 0.0f || cc.max_slope_deg >= 90.0f ||
+                !std::isfinite(cc.step_height) || cc.step_height < 0.0f ||
+                !std::isfinite(cc.skin_width) || cc.skin_width <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid character_controller parameters on entity: " + e.name));
             }
         }
     }

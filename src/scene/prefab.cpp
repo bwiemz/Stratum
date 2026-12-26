@@ -847,6 +847,10 @@ Status apply_prefab_override(SceneEntity& entity,
             entity.physics.reset();
             return {};
         }
+        if (fp == "character_controller") {
+            entity.character_controller.reset();
+            return {};
+        }
         if (fp == "audio") {
             entity.audio.reset();
             return {};
@@ -916,7 +920,7 @@ Status apply_prefab_override(SceneEntity& entity,
     }
 
     // Full component object replacement (e.g. field="material", value={...})
-    if (fp == "material" || fp == "physics" || fp == "audio" ||
+    if (fp == "material" || fp == "physics" || fp == "character_controller" || fp == "audio" ||
         fp == "script" || fp == "skeleton" || fp == "network") {
         JsonValue wrapper = JsonValue::make_object();
         wrapper.set("name", entity.name.empty() ? std::string("_") : entity.name);
@@ -928,6 +932,7 @@ Status apply_prefab_override(SceneEntity& entity,
         rebase_entity_uris(*parsed, override_base_dir, target_base_dir);
         if (fp == "material") entity.material = parsed->material;
         else if (fp == "physics") entity.physics = parsed->physics;
+        else if (fp == "character_controller") entity.character_controller = parsed->character_controller;
         else if (fp == "audio") entity.audio = parsed->audio;
         else if (fp == "script") entity.script = parsed->script;
         else if (fp == "skeleton") entity.skeleton = parsed->skeleton;
@@ -1058,7 +1063,68 @@ Status apply_prefab_override(SceneEntity& entity,
             entity.physics->plane_offset = *r;
             return {};
         }
+        if (sub == "collision_layer" && ov.value.is_number()) {
+            entity.physics->collision_layer = static_cast<uint32_t>(std::clamp(ov.value.number_val, 0.0, 4294967295.0));
+            return {};
+        }
+        if (sub == "collision_mask" && ov.value.is_number()) {
+            entity.physics->collision_mask = static_cast<uint32_t>(std::clamp(ov.value.number_val, 0.0, 4294967295.0));
+            return {};
+        }
+        if (sub == "is_trigger" && ov.value.is_bool()) {
+            entity.physics->is_trigger = ov.value.bool_val;
+            return {};
+        }
+        if (sub == "enable_ccd" && ov.value.is_bool()) {
+            entity.physics->enable_ccd = ov.value.bool_val;
+            return {};
+        }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown physics override field: " + std::string(fp)));
+    }
+
+    // CharacterController subfields
+    if (fp.starts_with("character_controller.")) {
+        if (!entity.character_controller) entity.character_controller = SceneCharacterController{};
+        const std::string_view sub = fp.substr(21);
+        if (sub == "radius") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.character_controller->radius = *r;
+            return {};
+        }
+        if (sub == "half_height") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.character_controller->half_height = *r;
+            return {};
+        }
+        if (sub == "max_slope_deg") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.character_controller->max_slope_deg = *r;
+            return {};
+        }
+        if (sub == "step_height") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.character_controller->step_height = *r;
+            return {};
+        }
+        if (sub == "skin_width") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.character_controller->skin_width = *r;
+            return {};
+        }
+        if (sub == "collision_layer" && ov.value.is_number()) {
+            entity.character_controller->collision_layer = static_cast<uint32_t>(std::clamp(ov.value.number_val, 0.0, 4294967295.0));
+            return {};
+        }
+        if (sub == "collision_mask" && ov.value.is_number()) {
+            entity.character_controller->collision_mask = static_cast<uint32_t>(std::clamp(ov.value.number_val, 0.0, 4294967295.0));
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown character_controller override field: " + std::string(fp)));
     }
 
     // Audio subfields

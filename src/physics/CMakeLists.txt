@@ -2,6 +2,9 @@ add_library(stratum_physics STATIC
     bvh.cpp
     narrowphase.cpp
     physics_world.cpp
+    queries.cpp
+    joints.cpp
+    character_controller.cpp
 )
 
 add_library(Stratum::stratum_physics ALIAS stratum_physics)
