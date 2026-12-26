@@ -162,35 +162,65 @@ void LiveSceneSync::reset() noexcept {
     dirty_ = false;
 }
 
-// Computes a composite content hash across a .stscene file AND every transitively
-// referenced .stprefab file (tolerant of partial/broken prefab writes so editing a broken
-// prefab still changes the hash for anti-thrash & recovery!).
+// Computes a composite content hash across a .stscene file, every transitively
+// referenced .stprefab file, and every file-backed mesh/texture asset referenced by them
+// (tolerant of partial/broken writes so editing a broken file or reimporting a GLB texture/mesh
+// always changes the hash for live reload & anti-thrash recovery!).
 uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
                                  const std::string& scene_bytes,
                                  const assets::AssetDatabase* db) {
     uint64_t h = fnv1a_64(scene_bytes);
     auto parsed = scene::parse_stscene(scene_bytes);
-    if (!parsed || parsed->prefab_instances.empty()) {
+    if (!parsed) {
         return h;
     }
 
     const std::filesystem::path base_dir = scene_path.parent_path();
-    std::unordered_set<std::string> visited;
+    std::unordered_set<std::string> visited_prefabs;
     std::vector<std::filesystem::path> stack;
+    std::unordered_set<std::string> visited_assets;
+    std::vector<std::filesystem::path> asset_paths;
 
-    auto push_uri = [&](std::string_view uri, const std::filesystem::path& cur_dir) {
+    auto push_prefab_uri = [&](std::string_view uri, const std::filesystem::path& cur_dir) {
         if (uri.empty()) return;
         const std::filesystem::path p = resolve_uri_path(uri, cur_dir, db);
         std::error_code ec;
         const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
         const std::filesystem::path eff = ec ? p.lexically_normal() : canon;
-        if (visited.insert(eff.generic_string()).second) {
+        if (visited_prefabs.insert(eff.generic_string()).second) {
             stack.push_back(eff);
         }
     };
 
+    auto push_asset_uri = [&](std::string_view uri, const std::filesystem::path& cur_dir) {
+        if (uri.empty() || uri.starts_with("proc://") || uri.starts_with("tex://") ||
+            uri.starts_with("audio://") || uri.starts_with("data:")) {
+            return;
+        }
+        const std::filesystem::path p = resolve_uri_path(uri, cur_dir, db);
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        const std::filesystem::path eff = ec ? p.lexically_normal() : canon;
+        if (visited_assets.insert(eff.generic_string()).second) {
+            asset_paths.push_back(eff);
+        }
+    };
+
+    auto collect_entity_assets = [&](const scene::SceneEntity& e, const std::filesystem::path& cur_dir) {
+        push_asset_uri(e.mesh, cur_dir);
+        if (e.material) {
+            push_asset_uri(e.material->albedo_tex, cur_dir);
+            push_asset_uri(e.material->normal_tex, cur_dir);
+            push_asset_uri(e.material->orm_tex, cur_dir);
+            push_asset_uri(e.material->emissive_tex, cur_dir);
+        }
+    };
+
+    for (const scene::SceneEntity& e : parsed->entities) {
+        collect_entity_assets(e, base_dir);
+    }
     for (const scene::ScenePrefabInstance& pi : parsed->prefab_instances) {
-        push_uri(pi.prefab_uri, base_dir);
+        push_prefab_uri(pi.prefab_uri, base_dir);
     }
 
     std::vector<std::pair<std::string, std::string>> prefab_payloads;
@@ -203,10 +233,13 @@ uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
             if (auto pdoc = scene::parse_stprefab(*pbytes)) {
                 const std::filesystem::path pdir = cur.parent_path();
                 if (!pdoc->base_uri.empty()) {
-                    push_uri(pdoc->base_uri, pdir);
+                    push_prefab_uri(pdoc->base_uri, pdir);
+                }
+                for (const scene::SceneEntity& pe : pdoc->entities) {
+                    collect_entity_assets(pe, pdir);
                 }
                 for (const scene::ScenePrefabInstance& npi : pdoc->prefab_instances) {
-                    push_uri(npi.prefab_uri, pdir);
+                    push_prefab_uri(npi.prefab_uri, pdir);
                 }
             }
         } else {
@@ -219,6 +252,20 @@ uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
     for (const auto& [k, bytes] : prefab_payloads) {
         h = hash_bytes(k.data(), k.size(), h);
         h = hash_bytes(bytes.data(), bytes.size(), h);
+    }
+
+    std::sort(asset_paths.begin(), asset_paths.end(),
+              [](const auto& a, const auto& b) { return a.generic_string() < b.generic_string(); });
+    for (const std::filesystem::path& ap : asset_paths) {
+        const std::string k = ap.generic_string();
+        h = hash_bytes(k.data(), k.size(), h);
+        if (auto ah = assets::hash_file_fnv1a(ap)) {
+            const uint64_t hv = *ah;
+            h = hash_bytes(&hv, sizeof(hv), h);
+        } else {
+            constexpr std::string_view kMissing = "<missing>";
+            h = hash_bytes(kMissing.data(), kMissing.size(), h);
+        }
     }
     return h;
 }
@@ -779,17 +826,134 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
         return false;
     }
 
+    // Refresh any already-cached disk-backed meshes/textures modified on disk (e.g. Blender Live Sync
+    // overwriting .stmesh / .sttex in place) with full atomic rollback if any reload or reconcile fails.
+    struct MeshBackup {
+        std::string uri;
+        assets::MeshData prev;
+        uint64_t id = 0;
+    };
+    struct TexBackup {
+        std::string uri;
+        assets::TextureData prev;
+        uint64_t id = 0;
+    };
+    std::vector<MeshBackup> mesh_backups;
+    std::vector<TexBackup> tex_backups;
+
+    auto rollback_reloaded_assets = [&]() {
+        for (auto& mb : mesh_backups) {
+            runtime.assets().register_mesh(mb.uri, std::move(mb.prev));
+        }
+        for (auto& tb : tex_backups) {
+            runtime.assets().register_texture(tb.uri, std::move(tb.prev));
+        }
+    };
+
+    const std::filesystem::path base_dir = bound_path_.parent_path();
+    if (auto resolved = scene::resolve_scene_prefabs(*parsed, base_dir, eff_db)) {
+        std::unordered_set<uint64_t> seen_meshes;
+        std::unordered_set<uint64_t> seen_tex;
+
+        auto maybe_reload_mesh = [&](const std::string& uri) -> Status {
+            if (uri.empty() || uri.starts_with("proc://")) return {};
+            auto id_opt = runtime.assets().find_id(uri, base_dir);
+            if (!id_opt || !seen_meshes.insert(*id_opt).second) return {};
+            const auto* cur_mesh = runtime.assets().get_mesh(*id_opt);
+            const auto* cur_uri = runtime.assets().get_uri(*id_opt);
+            if (!cur_mesh || !cur_uri) return {};
+            MeshBackup backup{*cur_uri, *cur_mesh, *id_opt};
+            auto r = runtime.assets().reload_mesh(uri, base_dir);
+            if (!r) {
+                return std::unexpected(r.error());
+            }
+            mesh_backups.push_back(std::move(backup));
+            return {};
+        };
+
+        auto maybe_reload_tex = [&](const std::string& uri, bool srgb) -> Status {
+            if (uri.empty() || uri.starts_with("tex://")) return {};
+            auto id_opt = runtime.assets().find_texture_id(uri, base_dir, srgb);
+            if (!id_opt || !seen_tex.insert(*id_opt).second) return {};
+            const auto* cur_tex = runtime.assets().get_texture(*id_opt);
+            const auto* cur_uri = runtime.assets().get_texture_uri(*id_opt);
+            if (!cur_tex || !cur_uri) return {};
+            TexBackup backup{*cur_uri, *cur_tex, *id_opt};
+            auto r = runtime.assets().reload_texture(uri, base_dir, srgb);
+            if (!r) {
+                return std::unexpected(r.error());
+            }
+            tex_backups.push_back(std::move(backup));
+            return {};
+        };
+
+        for (const scene::SceneEntity& e : resolved->expanded_doc.entities) {
+            if (auto st = maybe_reload_mesh(e.mesh); !st) {
+                rollback_reloaded_assets();
+                last_failed_hash_ = file_hash;
+                last_error_ = st.error().message;
+                last_mtime_ = mtime;
+                has_mtime_ = true;
+                return std::unexpected(st.error());
+            }
+            if (e.material) {
+                if (auto st = maybe_reload_tex(e.material->albedo_tex, true); !st) {
+                    rollback_reloaded_assets();
+                    last_failed_hash_ = file_hash;
+                    last_error_ = st.error().message;
+                    last_mtime_ = mtime;
+                    has_mtime_ = true;
+                    return std::unexpected(st.error());
+                }
+                if (auto st = maybe_reload_tex(e.material->normal_tex, false); !st) {
+                    rollback_reloaded_assets();
+                    last_failed_hash_ = file_hash;
+                    last_error_ = st.error().message;
+                    last_mtime_ = mtime;
+                    has_mtime_ = true;
+                    return std::unexpected(st.error());
+                }
+                if (auto st = maybe_reload_tex(e.material->orm_tex, false); !st) {
+                    rollback_reloaded_assets();
+                    last_failed_hash_ = file_hash;
+                    last_error_ = st.error().message;
+                    last_mtime_ = mtime;
+                    has_mtime_ = true;
+                    return std::unexpected(st.error());
+                }
+                if (auto st = maybe_reload_tex(e.material->emissive_tex, true); !st) {
+                    rollback_reloaded_assets();
+                    last_failed_hash_ = file_hash;
+                    last_error_ = st.error().message;
+                    last_mtime_ = mtime;
+                    has_mtime_ = true;
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+    }
+
     // Full transactional in-place reconciliation through EngineRuntime (stages meshes,
     // all 4 texture slots, skeletons, audio, scripts, and commits preserving surviving
     // entity handles, hierarchies, camera, and VM script state).
     auto st = runtime.load_scene_document_transactional(
-        *parsed, bound_path_.parent_path(), runtime::SceneTransitionMode::ReconcileInPlace, opts);
+        *parsed, base_dir, runtime::SceneTransitionMode::ReconcileInPlace, opts);
     if (!st) {
+        rollback_reloaded_assets();
         last_failed_hash_ = file_hash;
         last_error_ = st.error().message;
         last_mtime_ = mtime;
         has_mtime_ = true;
         return std::unexpected(st.error());
+    }
+
+    if (runtime.renderer().is_initialized()) {
+        for (const auto& mb : mesh_backups) {
+            (void)runtime.renderer().invalidate_mesh(mb.id);
+        }
+        for (const auto& tb : tex_backups) {
+            (void)runtime.renderer().invalidate_texture(tb.id);
+        }
     }
 
     last_loaded_hash_ = file_hash;

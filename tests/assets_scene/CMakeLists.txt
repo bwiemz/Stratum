@@ -26,3 +26,20 @@ target_link_libraries(test_prefabs
 )
 
 add_test(NAME test_prefabs COMMAND test_prefabs)
+
+add_executable(test_gltf_import
+    test_gltf_import.cpp
+)
+
+target_link_libraries(test_gltf_import
+    PRIVATE
+        stratum_scene_cli
+)
+
+target_compile_definitions(test_gltf_import
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME test_gltf_import COMMAND test_gltf_import)

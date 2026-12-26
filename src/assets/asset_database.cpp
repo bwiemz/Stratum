@@ -1,4 +1,5 @@
 #include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/gltf_scene.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -46,7 +47,7 @@ bool is_virtual_uri(std::string_view uri) noexcept {
            uri.starts_with("data:");
 }
 
-// Lightweight extractor for glTF 2.0 JSON: finds external buffer/image URIs and detects "skins".
+// Lightweight extractor for glTF 2.0 / GLB JSON: finds external buffer/image URIs and detects "skins".
 void inspect_gltf_file(const std::filesystem::path& gltf_path,
                        bool& out_has_skins,
                        std::vector<std::string>& out_deps) {
@@ -55,13 +56,20 @@ void inspect_gltf_file(const std::filesystem::path& gltf_path,
     if (!text_res) {
         return;
     }
-    const std::string& src = *text_res;
+    std::string_view src(*text_res);
+    if (text_res->size() >= 20u) {
+        const auto bytes = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(text_res->data()), text_res->size());
+        if (auto chunks = unpack_glb(bytes)) {
+            src = chunks->json;
+        }
+    }
 
     // Detect "skins": [ ... ] with at least one object
-    if (const size_t sp = src.find("\"skins\""); sp != std::string::npos) {
+    if (const size_t sp = src.find("\"skins\""); sp != std::string_view::npos) {
         const size_t lb = src.find('[', sp);
-        const size_t rb = (lb != std::string::npos) ? src.find(']', lb) : std::string::npos;
-        if (lb != std::string::npos && rb != std::string::npos) {
+        const size_t rb = (lb != std::string_view::npos) ? src.find(']', lb) : std::string_view::npos;
+        if (lb != std::string_view::npos && rb != std::string_view::npos) {
             for (size_t i = lb + 1; i < rb; ++i) {
                 if (src[i] == '{') {
                     out_has_skins = true;
@@ -73,7 +81,7 @@ void inspect_gltf_file(const std::filesystem::path& gltf_path,
 
     // Extract every `"uri": "..."` field (used by buffers[] and images[])
     size_t pos = 0;
-    while ((pos = src.find("\"uri\"", pos)) != std::string::npos) {
+    while ((pos = src.find("\"uri\"", pos)) != std::string_view::npos) {
         pos += 5;
         while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r')) {
             ++pos;
@@ -296,7 +304,7 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
         AssetType inferred = infer_asset_type_from_path(abs_p);
         std::vector<std::string> discovered_deps;
         const std::string ext = to_lower_ascii(abs_p.extension().string());
-        if (ext == ".gltf") {
+        if (ext == ".gltf" || ext == ".glb") {
             bool has_skins = false;
             inspect_gltf_file(abs_p, has_skins, discovered_deps);
             if (has_skins) {

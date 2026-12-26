@@ -4,6 +4,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/scene.hpp"
 
 #include <filesystem>
@@ -62,6 +63,9 @@ struct BuildOptions {
 
 [[nodiscard]] Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
                                                   const assets::CookOptions& options = {});
+
+[[nodiscard]] Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
+                                                         const scene::GltfImportOptions& options = {});
 
 [[nodiscard]] Result<std::string> cmd_assets_scan(const std::filesystem::path& dir,
                                                   bool json_output = false);

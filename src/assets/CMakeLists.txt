@@ -2,6 +2,7 @@ add_library(stratum_assets STATIC
     asset_meta.cpp
     asset_database.cpp
     asset_cooker.cpp
+    gltf_scene.cpp
     mesh.cpp
     meshlet.cpp
     texture.cpp

@@ -162,7 +162,7 @@ Result<MeshData> load_source_mesh_file(const std::filesystem::path& p) {
     const std::string ext = to_lower_ascii(p.extension().string());
     if (ext == ".stmesh") return load_stmesh(p);
     if (ext == ".obj")    return load_obj(p);
-    if (ext == ".gltf")   return load_gltf(p);
+    if (ext == ".gltf" || ext == ".glb") return load_gltf(p);
     return std::unexpected(make_error(ErrorCode::Unsupported,
                                       "Unsupported mesh file for cooking: " + p.string()));
 }

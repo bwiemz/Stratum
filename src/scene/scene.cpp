@@ -553,6 +553,10 @@ private:
                 auto v = parse_float3();
                 if (!v) return std::unexpected(v.error());
                 light.dir = *v;
+            } else if (key == "pos") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                light.pos = *v;
             } else if (key == "color") {
                 auto v = parse_float3();
                 if (!v) return std::unexpected(v.error());
@@ -561,6 +565,18 @@ private:
                 auto v = parse_float();
                 if (!v) return std::unexpected(v.error());
                 light.intensity = *v;
+            } else if (key == "range") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                light.range = *v;
+            } else if (key == "inner_cone") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                light.inner_cone_deg = *v;
+            } else if (key == "outer_cone") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                light.outer_cone_deg = *v;
             } else {
                 return fail("Unknown light field: " + key);
             }
@@ -1567,10 +1583,21 @@ std::string format_stscene(const SceneDocument& doc) {
     for (const SceneLight& l : doc.lights) {
         out << "  light " << escape_st_string(l.name)
             << " { type: " << l.type
-            << ", dir: " << format_f3(l.dir)
-            << ", color: " << format_f3(l.color)
-            << ", intensity: " << format_float(l.intensity)
-            << " }\n";
+            << ", dir: " << format_f3(l.dir);
+        if (l.type != "directional" ||
+            std::abs(l.pos.x) > 1e-6f || std::abs(l.pos.y) > 1e-6f || std::abs(l.pos.z) > 1e-6f) {
+            out << ", pos: " << format_f3(l.pos);
+        }
+        out << ", color: " << format_f3(l.color)
+            << ", intensity: " << format_float(l.intensity);
+        if (l.range > 0.0f) {
+            out << ", range: " << format_float(l.range);
+        }
+        if (l.type == "spot") {
+            out << ", inner_cone: " << format_float(l.inner_cone_deg)
+                << ", outer_cone: " << format_float(l.outer_cone_deg);
+        }
+        out << " }\n";
     }
 
     for (const SceneEntity& e : doc.entities) {
@@ -2110,8 +2137,19 @@ JsonValue scene_to_json(const SceneDocument& doc) {
         lj.set("name", l.name);
         lj.set("type", l.type);
         lj.set("dir", f3_to_json(l.dir));
+        if (l.type != "directional" ||
+            std::abs(l.pos.x) > 1e-6f || std::abs(l.pos.y) > 1e-6f || std::abs(l.pos.z) > 1e-6f) {
+            lj.set("pos", f3_to_json(l.pos));
+        }
         lj.set("color", f3_to_json(l.color));
         lj.set("intensity", l.intensity);
+        if (l.range > 0.0f) {
+            lj.set("range", l.range);
+        }
+        if (l.type == "spot") {
+            lj.set("inner_cone", l.inner_cone_deg);
+            lj.set("outer_cone", l.outer_cone_deg);
+        }
         lights_j.push_back(std::move(lj));
     }
     root.set("lights", std::move(lights_j));
@@ -2225,6 +2263,11 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
                 if (!r) return std::unexpected(r.error());
                 l.dir = *r;
             }
+            if (const auto* v = lj.find("pos")) {
+                auto r = json_to_f3(v, "light.pos");
+                if (!r) return std::unexpected(r.error());
+                l.pos = *r;
+            }
             if (const auto* v = lj.find("color")) {
                 auto r = json_to_f3(v, "light.color");
                 if (!r) return std::unexpected(r.error());
@@ -2234,6 +2277,21 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
                 auto r = json_to_f1(v, "light.intensity");
                 if (!r) return std::unexpected(r.error());
                 l.intensity = *r;
+            }
+            if (const auto* v = lj.find("range"); v) {
+                auto r = json_to_f1(v, "light.range");
+                if (!r) return std::unexpected(r.error());
+                l.range = *r;
+            }
+            if (const auto* v = lj.find("inner_cone"); v) {
+                auto r = json_to_f1(v, "light.inner_cone");
+                if (!r) return std::unexpected(r.error());
+                l.inner_cone_deg = *r;
+            }
+            if (const auto* v = lj.find("outer_cone"); v) {
+                auto r = json_to_f1(v, "light.outer_cone");
+                if (!r) return std::unexpected(r.error());
+                l.outer_cone_deg = *r;
             }
             doc.lights.push_back(std::move(l));
         }

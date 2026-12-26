@@ -210,9 +210,10 @@ public:
     void set_overlay_callback(OverlayCallback cb, void* user_data) noexcept;
 
     // Rank 3: GPU texture lifecycle — evict textures removed from AssetRegistry & recycle
-    // bindless slots cleanly, or invalidate a single texture for live reimport.
+    // bindless slots cleanly, or invalidate a single texture/mesh for live reimport.
     uint32_t evict_unused_textures(const assets::AssetRegistry& assets);
     bool invalidate_texture(uint64_t texture_asset_id);
+    bool invalidate_mesh(uint64_t mesh_asset_id);
     [[nodiscard]] size_t uploaded_texture_count() const noexcept { return asset_to_bindless_slot_.size(); }
     [[nodiscard]] std::optional<uint32_t> texture_bindless_slot(uint64_t texture_asset_id) const noexcept;
     [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;

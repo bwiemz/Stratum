@@ -89,7 +89,7 @@ Result<MeshData> load_mesh_from_disk(const std::filesystem::path& path, float me
         loaded = load_stmesh(path);
     } else if (ext == ".obj") {
         loaded = load_obj(path);
-    } else if (ext == ".gltf") {
+    } else if (ext == ".gltf" || ext == ".glb") {
         loaded = load_gltf(path);
     }
     if (!loaded) {
@@ -317,6 +317,61 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
     return register_mesh(canonical_uri, std::move(*loaded));
 }
 
+Result<uint64_t> AssetRegistry::reload_mesh(std::string_view uri,
+                                            const std::filesystem::path& base_dir) {
+    if (uri.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty mesh URI"));
+    }
+    if (uri.starts_with("proc://")) {
+        return load_mesh(uri, base_dir);
+    }
+
+    const bool is_asset_uuid = uri.starts_with("asset://");
+    if (!is_asset_uuid) {
+        if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
+            if (uri.substr(0, scheme) != "file") {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Unsupported mesh URI scheme: " + std::string(uri)));
+            }
+        }
+    }
+
+    std::string canonical_uri;
+    std::filesystem::path resolved_path;
+    float mesh_scale = 1.0f;
+
+    if (is_asset_uuid) {
+        auto u = AssetUuid::parse(uri);
+        if (!u) return std::unexpected(u.error());
+        canonical_uri = u->to_uri();
+        if (!asset_db_) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Cannot resolve asset:// URI without AssetDatabase: " + canonical_uri));
+        }
+        const AssetRecord* rec = asset_db_->find_by_uuid(*u);
+        if (!rec) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Asset UUID not found in AssetDatabase: " + canonical_uri));
+        }
+        resolved_path = rec->abs_path;
+        mesh_scale = rec->meta.mesh.mesh_scale;
+    } else {
+        canonical_uri = canonicalize_asset_uri(uri, base_dir, "proc://");
+        resolved_path = resolve_uri_path(uri, base_dir);
+        if (asset_db_) {
+            if (const AssetRecord* rec = asset_db_->find_by_path(resolved_path)) {
+                mesh_scale = rec->meta.mesh.mesh_scale;
+            }
+        }
+    }
+
+    auto loaded = load_mesh_from_disk(resolved_path, mesh_scale);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return register_mesh(canonical_uri, std::move(*loaded));
+}
+
 uint64_t AssetRegistry::register_mesh(std::string_view uri, MeshData mesh) {
     const uint64_t id = compute_asset_id(uri);
     uint32_t prev_refs = 0;
@@ -478,6 +533,70 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
     loaded->srgb = (loaded->format == TextureFormat::BC5) ? false : srgb;
     const uint64_t id = register_texture(canonical_uri, std::move(*loaded));
     // If BC5 forced linear while caller requested srgb=true, also alias caller's cache key
+    const std::string requested_key = make_texture_cache_key(canonical_uri, srgb);
+    tex_uri_to_id_[requested_key] = id;
+    return id;
+}
+
+Result<uint64_t> AssetRegistry::reload_texture(std::string_view uri,
+                                               const std::filesystem::path& base_dir,
+                                               bool srgb) {
+    if (uri.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty texture URI"));
+    }
+    if (uri.starts_with("tex://")) {
+        return load_texture(uri, base_dir, srgb);
+    }
+
+    const bool is_asset_uuid = uri.starts_with("asset://");
+    if (!is_asset_uuid) {
+        if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
+            if (uri.substr(0, scheme) != "file") {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Unsupported texture URI scheme: " + std::string(uri)));
+            }
+        }
+    }
+
+    std::string canonical_uri;
+    std::filesystem::path resolved_path;
+    std::optional<TextureImportSettings> meta_tex_settings;
+
+    if (is_asset_uuid) {
+        auto u = AssetUuid::parse(uri);
+        if (!u) return std::unexpected(u.error());
+        canonical_uri = u->to_uri();
+        if (!asset_db_) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Cannot resolve asset:// URI without AssetDatabase: " + canonical_uri));
+        }
+        const AssetRecord* rec = asset_db_->find_by_uuid(*u);
+        if (!rec) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Asset UUID not found in AssetDatabase: " + canonical_uri));
+        }
+        resolved_path = rec->abs_path;
+        if (rec->type == AssetType::Texture) {
+            meta_tex_settings = rec->meta.texture;
+        }
+    } else {
+        canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
+        resolved_path = resolve_uri_path(uri, base_dir);
+        if (asset_db_) {
+            if (const AssetRecord* rec = asset_db_->find_by_path(resolved_path);
+                rec && rec->type == AssetType::Texture) {
+                meta_tex_settings = rec->meta.texture;
+            }
+        }
+    }
+
+    auto loaded = load_texture_from_disk(resolved_path, srgb,
+                                         meta_tex_settings ? &(*meta_tex_settings) : nullptr);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    loaded->srgb = (loaded->format == TextureFormat::BC5) ? false : srgb;
+    const uint64_t id = register_texture(canonical_uri, std::move(*loaded));
     const std::string requested_key = make_texture_cache_key(canonical_uri, srgb);
     tex_uri_to_id_[requested_key] = id;
     return id;

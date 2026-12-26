@@ -56,9 +56,11 @@ public:
     void set_asset_database(const AssetDatabase* db) noexcept { asset_db_ = db; }
     [[nodiscard]] const AssetDatabase* asset_database() const noexcept { return asset_db_; }
 
-    // Synchronous mesh loading (`proc://...`, `asset://<uuid>`, `file://...`, or `.obj`/`.gltf`/`.stmesh`)
+    // Synchronous mesh loading (`proc://...`, `asset://<uuid>`, `file://...`, or `.obj`/`.gltf`/`.glb`/`.stmesh`)
     [[nodiscard]] Result<uint64_t> load_mesh(std::string_view uri,
                                              const std::filesystem::path& base_dir = {});
+    [[nodiscard]] Result<uint64_t> reload_mesh(std::string_view uri,
+                                               const std::filesystem::path& base_dir = {});
     uint64_t register_mesh(std::string_view uri, MeshData mesh);
 
     [[nodiscard]] const MeshData* get_mesh(uint64_t id) const noexcept;
@@ -80,6 +82,9 @@ public:
     [[nodiscard]] Result<uint64_t> load_texture(std::string_view uri,
                                                 const std::filesystem::path& base_dir = {},
                                                 bool srgb = true);
+    [[nodiscard]] Result<uint64_t> reload_texture(std::string_view uri,
+                                                  const std::filesystem::path& base_dir = {},
+                                                  bool srgb = true);
     uint64_t register_texture(std::string_view uri, TextureData texture);
 
     [[nodiscard]] const TextureData* get_texture(uint64_t id) const noexcept;

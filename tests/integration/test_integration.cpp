@@ -1,6 +1,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/gltf_scene.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
@@ -13,6 +14,7 @@
 #include "stratum/physics/queries.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
@@ -3271,6 +3273,451 @@ scene "Rank7Arena" {
         app.shutdown();
     }
     expect_valid_nonuniform_ppm(ed_ppm, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank8_blender_gltf_prefab_build_render_and_live_reload) {
+    TempDir tmp("stratum_integ_rank8");
+    const fs::path src_glb = tmp.path / "blender_exports" / "BlenderCrate.glb";
+    const fs::path proj_dir = tmp.path / "project";
+    const fs::path dist_dir = tmp.path / "dist";
+    const fs::path moved_dir = tmp.path / "moved_dist";
+    const fs::path direct_ppm = tmp.path / "rank8_direct.ppm";
+    const fs::path bundle_ppm = tmp.path / "rank8_bundle.ppm";
+    const fs::path editor_ppm = tmp.path / "rank8_editor.ppm";
+
+    // Minimal valid RGBA8 stored-DEFLATE PNG & GLB builder for a textured cube prop
+    auto encode_solid_png = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t i = 0; i < len; ++i) {
+                crc ^= data[i];
+                for (int bit = 0; bit < 8; ++bit) {
+                    crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+                }
+            }
+            return ~crc;
+        };
+        auto adler32 = [](const uint8_t* data, size_t len) -> uint32_t {
+            uint32_t s1 = 1u, s2 = 0u;
+            for (size_t i = 0; i < len; ++i) {
+                s1 = (s1 + data[i]) % 65521u;
+                s2 = (s2 + s1) % 65521u;
+            }
+            return (s2 << 16) | s1;
+        };
+        auto push_be = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_chunk = [&](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+            push_be(out, static_cast<uint32_t>(payload.size()));
+            const size_t off = out.size();
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            push_be(out, crc32(out.data() + off, 4u + payload.size()));
+        };
+
+        std::vector<uint8_t> png = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        std::vector<uint8_t> ihdr;
+        push_be(ihdr, w);
+        push_be(ihdr, h);
+        ihdr.insert(ihdr.end(), {8u, 6u, 0u, 0u, 0u});
+        push_chunk(png, "IHDR", ihdr);
+
+        std::vector<uint8_t> raw;
+        raw.reserve(static_cast<size_t>(h) * (1u + static_cast<size_t>(w) * 4u));
+        for (uint32_t y = 0; y < h; ++y) {
+            raw.push_back(0u);
+            for (uint32_t x = 0; x < w; ++x) {
+                raw.insert(raw.end(), {r, g, b, a});
+            }
+        }
+        std::vector<uint8_t> idat = {0x78u, 0x01u, 0x01u};
+        const uint16_t len16 = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        idat.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        idat.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
+        idat.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        idat.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
+        idat.insert(idat.end(), raw.begin(), raw.end());
+        push_be(idat, adler32(raw.data(), raw.size()));
+        push_chunk(png, "IDAT", idat);
+        push_chunk(png, "IEND", {});
+        return png;
+    };
+
+    auto write_crate_glb = [&](const fs::path& dst, float roughness,
+                               uint8_t alb_r, uint8_t alb_g, uint8_t alb_b) {
+        std::vector<uint8_t> bin;
+        struct BV { size_t off; size_t len; };
+        std::vector<BV> bvs;
+        auto add_bv = [&](const void* data, size_t len) -> size_t {
+            while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+            const size_t off = bin.size();
+            const auto* p = static_cast<const uint8_t*>(data);
+            bin.insert(bin.end(), p, p + len);
+            bvs.push_back(BV{off, len});
+            return bvs.size() - 1u;
+        };
+
+        // Build full 6-face unit cube from procedural cube geometry
+        const stratum::assets::MeshData cube = stratum::assets::make_cube_mesh();
+        std::vector<float> pos;
+        std::vector<float> uvs;
+        pos.reserve(cube.vertices.size() * 3u);
+        uvs.reserve(cube.vertices.size() * 2u);
+        for (const auto& v : cube.vertices) {
+            pos.push_back(v.pos[0]);
+            pos.push_back(v.pos[1]);
+            pos.push_back(v.pos[2]);
+            uvs.push_back(stratum::assets::f16_to_float(v.uv[0]));
+            uvs.push_back(stratum::assets::f16_to_float(v.uv[1]));
+        }
+        std::vector<uint16_t> idx;
+        idx.reserve(cube.indices.size());
+        for (uint32_t iv : cube.indices) idx.push_back(static_cast<uint16_t>(iv));
+
+        const size_t bv_pos = add_bv(pos.data(), pos.size() * sizeof(float));
+        const size_t bv_uv  = add_bv(uvs.data(), uvs.size() * sizeof(float));
+        const size_t bv_idx = add_bv(idx.data(), idx.size() * sizeof(uint16_t));
+
+        const auto png_alb = encode_solid_png(16, 16, alb_r, alb_g, alb_b, 255u);
+        const auto png_nrm = encode_solid_png(16, 16, 128u, 128u, 255u, 255u);
+        const auto png_occ = encode_solid_png(16, 16, 220u, 0u, 0u, 255u);
+        const auto png_mr  = encode_solid_png(16, 16, 255u, 160u, 32u, 255u);
+
+        const size_t bv_alb = add_bv(png_alb.data(), png_alb.size());
+        const size_t bv_nrm = add_bv(png_nrm.data(), png_nrm.size());
+        const size_t bv_occ = add_bv(png_occ.data(), png_occ.size());
+        const size_t bv_mr  = add_bv(png_mr.data(), png_mr.size());
+
+        std::ostringstream js;
+        js << "{\n"
+           << "  \"asset\": { \"version\": \"2.0\" },\n"
+           << "  \"scene\": 0,\n"
+           << "  \"scenes\": [{ \"name\": \"BlenderCrate\", \"nodes\": [0] }],\n"
+           << "  \"nodes\": [{ \"name\": \"CrateBody\", \"mesh\": 0 }],\n"
+           << "  \"meshes\": [{ \"name\": \"CrateMesh\", \"primitives\": [{ "
+           << "\"attributes\": { \"POSITION\": 0, \"TEXCOORD_0\": 1 }, \"indices\": 2, \"material\": 0 }] }],\n"
+           << "  \"materials\": [{\n"
+           << "    \"name\": \"CratePBR\",\n"
+           << "    \"pbrMetallicRoughness\": {\n"
+           << "      \"baseColorFactor\": [1, 1, 1, 1],\n"
+           << "      \"metallicFactor\": 0.6,\n"
+           << "      \"roughnessFactor\": " << roughness << ",\n"
+           << "      \"baseColorTexture\": { \"index\": 0 },\n"
+           << "      \"metallicRoughnessTexture\": { \"index\": 3 }\n"
+           << "    },\n"
+           << "    \"normalTexture\": { \"index\": 1 },\n"
+           << "    \"occlusionTexture\": { \"index\": 2, \"strength\": 1.0 }\n"
+           << "  }],\n"
+           << "  \"textures\": [{ \"source\": 0 }, { \"source\": 1 }, { \"source\": 2 }, { \"source\": 3 }],\n"
+           << "  \"images\": [\n"
+           << "    { \"bufferView\": " << bv_alb << ", \"mimeType\": \"image/png\" },\n"
+           << "    { \"bufferView\": " << bv_nrm << ", \"mimeType\": \"image/png\" },\n"
+           << "    { \"bufferView\": " << bv_occ << ", \"mimeType\": \"image/png\" },\n"
+           << "    { \"bufferView\": " << bv_mr  << ", \"mimeType\": \"image/png\" }\n"
+           << "  ],\n"
+           << "  \"buffers\": [{ \"byteLength\": " << bin.size() << " }],\n"
+           << "  \"bufferViews\": [\n";
+        for (size_t i = 0; i < bvs.size(); ++i) {
+            if (i > 0) js << ",\n";
+            js << "    { \"buffer\": 0, \"byteOffset\": " << bvs[i].off
+               << ", \"byteLength\": " << bvs[i].len << " }";
+        }
+        js << "\n  ],\n"
+           << "  \"accessors\": [\n"
+           << "    { \"bufferView\": " << bv_pos << ", \"componentType\": 5126, \"count\": " << cube.vertices.size() << ", \"type\": \"VEC3\" },\n"
+           << "    { \"bufferView\": " << bv_uv  << ", \"componentType\": 5126, \"count\": " << cube.vertices.size() << ", \"type\": \"VEC2\" },\n"
+           << "    { \"bufferView\": " << bv_idx << ", \"componentType\": 5123, \"count\": " << idx.size() << ", \"type\": \"SCALAR\" }\n"
+           << "  ]\n"
+           << "}\n";
+
+        std::string jstr = js.str();
+        while ((jstr.size() % 4u) != 0u) jstr.push_back(' ');
+        while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+
+        auto push_le32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        const uint32_t total = 12u + 8u + static_cast<uint32_t>(jstr.size()) + 8u + static_cast<uint32_t>(bin.size());
+        std::vector<uint8_t> glb;
+        glb.reserve(total);
+        push_le32(glb, stratum::assets::kGlbMagic);
+        push_le32(glb, stratum::assets::kGlbVersion2);
+        push_le32(glb, total);
+        push_le32(glb, static_cast<uint32_t>(jstr.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeJson);
+        glb.insert(glb.end(), jstr.begin(), jstr.end());
+        push_le32(glb, static_cast<uint32_t>(bin.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeBin);
+        glb.insert(glb.end(), bin.begin(), bin.end());
+
+        fs::create_directories(dst.parent_path());
+        std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    };
+
+    // 1. Export synthetic BlenderCrate.glb (v1) and run CLI `stratum import --as prefab --json`
+    write_crate_glb(src_glb, 0.40f, 220u, 130u, 70u);
+
+    std::string imp1_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "import", src_glb.string(),
+        "--out", proj_dir.string(),
+        "--as", "prefab",
+        "--name", "BlenderCrate",
+        "--json"
+    }, {}, &imp1_out), 0);
+
+    auto imp1_json = stratum::scene::parse_json(imp1_out);
+    STRATUM_EXPECT_TRUE(imp1_json.has_value());
+    if (!imp1_json) return;
+    STRATUM_EXPECT_TRUE(imp1_json->find("ok") && imp1_json->find("ok")->bool_val);
+    STRATUM_EXPECT_EQ(static_cast<uint32_t>(imp1_json->find("mesh_count")->number_val), 1u);
+    STRATUM_EXPECT_EQ(static_cast<uint32_t>(imp1_json->find("texture_count")->number_val), 3u); // albedo, normal, ORM
+    const std::string prefab_uuid_v1 = imp1_json->find("output_uuid")->string_val;
+    STRATUM_EXPECT_FALSE(prefab_uuid_v1.empty());
+
+    const fs::path prefab_path = proj_dir / "BlenderCrate.stprefab";
+    auto pdoc1 = stratum::scene::load_stprefab(prefab_path);
+    STRATUM_EXPECT_TRUE(pdoc1.has_value());
+    if (!pdoc1) return;
+    STRATUM_EXPECT_EQ(pdoc1->entities.size(), 1u);
+    const stratum::scene::EntityId crate_local_id = pdoc1->entities[0].id;
+    STRATUM_EXPECT_TRUE(crate_local_id.is_valid());
+
+    // 2. Author v2 scene combining Rank 8 imported prefab + Rank 6 EntityId override + Rank 7 physics/CC!
+    const fs::path main_scene = proj_dir / "main.stscene";
+    {
+        stratum::scene::SceneDocument sdoc{};
+        sdoc.schema_version = stratum::scene::kCurrentSceneSchemaVersion;
+        sdoc.name = "Rank8ChainedScene";
+        sdoc.settings.gravity = {0.0f, -9.81f, 0.0f};
+        sdoc.settings.ambient = {0.16f, 0.18f, 0.22f};
+        sdoc.cameras.push_back(stratum::scene::SceneCamera{
+            .name = "MainCam",
+            .pos = {0.0f, 2.2f, 5.5f},
+            .look_at = {0.0f, 0.8f, 0.0f},
+            .fov = 55.0f,
+            .near_z = 0.1f,
+            .far_z = 200.0f,
+            .primary = true
+        });
+        {
+            stratum::scene::SceneLight sun{};
+            sun.name = "Sun";
+            sun.type = "directional";
+            sun.dir = {-0.4f, -1.0f, -0.3f};
+            sun.color = {1.0f, 0.96f, 0.9f};
+            sun.intensity = 3.5f;
+            sdoc.lights.push_back(std::move(sun));
+        }
+
+        stratum::scene::SceneEntity floor{};
+        floor.id = stratum::scene::EntityId::from_path("Rank8ChainedScene", "Rank8Floor");
+        floor.name = "Floor";
+        floor.pos = {0.0f, -0.25f, 0.0f};
+        floor.scale = {10.0f, 0.5f, 10.0f};
+        floor.mesh = "proc://cube";
+        {
+            stratum::scene::SceneMaterial m{};
+            m.albedo = {0.35f, 0.38f, 0.42f, 1.0f};
+            m.roughness = 0.7f;
+            m.metallic = 0.05f;
+            floor.material = std::move(m);
+        }
+        {
+            stratum::scene::ScenePhysics p{};
+            p.body = stratum::ecs::BodyType::Static;
+            p.mass = 0.0f;
+            p.shape = stratum::ecs::ShapeType::Box;
+            p.half_extents = {5.0f, 0.25f, 5.0f};
+            floor.physics = p;
+        }
+        sdoc.entities.push_back(std::move(floor));
+
+        stratum::scene::SceneEntity hero{};
+        hero.id = stratum::scene::EntityId::from_path("Rank8ChainedScene", "Rank8Hero");
+        hero.name = "Hero";
+        hero.pos = {-2.2f, 1.0f, 0.0f};
+        hero.mesh = "proc://capsule";
+        {
+            stratum::scene::SceneMaterial m{};
+            m.albedo = {0.25f, 0.65f, 0.95f, 1.0f};
+            m.roughness = 0.35f;
+            m.metallic = 0.1f;
+            hero.material = std::move(m);
+        }
+        {
+            stratum::scene::SceneCharacterController cc{};
+            cc.radius = 0.35f;
+            cc.half_height = 0.55f;
+            cc.max_slope_deg = 45.0f;
+            cc.step_height = 0.35f;
+            cc.skin_width = 0.02f;
+            hero.character_controller = cc;
+        }
+        sdoc.entities.push_back(std::move(hero));
+
+        stratum::scene::ScenePrefabInstance inst{};
+        inst.instance_id = stratum::scene::EntityId::from_path("Rank8ChainedScene", "HeroCrateInst");
+        inst.name = "HeroCrate";
+        inst.prefab_uri = "BlenderCrate.stprefab";
+        inst.pos = {0.5f, 0.9f, 0.0f};
+        inst.scale = {1.4f, 1.4f, 1.4f};
+        stratum::scene::PrefabOverride ov{};
+        ov.target_local_id = crate_local_id;
+        ov.target_path = "CrateBody";
+        ov.field_path = "material.metallic";
+        ov.value = stratum::scene::JsonValue(0.25);
+        inst.overrides.push_back(std::move(ov));
+        sdoc.prefab_instances.push_back(std::move(inst));
+
+        STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(main_scene, sdoc).has_value());
+    }
+
+    // 3. Chain Ranks 2, 5, 6, 8: EditorApp live-reload on Blender GLB reimport + Play/Stop isolation!
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = main_scene;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        const auto crate_e1 = app.entity_map().entities.at("HeroCrate");
+        STRATUM_EXPECT_NEAR(app.world().get<stratum::ecs::MaterialComponent>(crate_e1)->roughness, 0.40f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<stratum::ecs::MaterialComponent>(crate_e1)->metallic, 0.25f, 1e-4f);
+
+        // Render Editor viewport BEFORE Blender texture repaint
+        const fs::path editor_before_ppm = tmp.path / "rank8_editor_before.ppm";
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(editor_before_ppm).has_value());
+
+        // Simulate Blender Live Sync updating ONLY the embedded albedo PNG (copper -> vibrant teal,
+        // keeping roughness=0.40 identical so BlenderCrate.stprefab text does NOT change!) & reimporting!
+        write_crate_glb(src_glb, 0.40f, 30u, 225u, 210u);
+        std::string imp_tex_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "import", src_glb.string(),
+            "--out", proj_dir.string(),
+            "--as", "prefab",
+            "--name", "BlenderCrate",
+            "--json"
+        }, {}, &imp_tex_out), 0);
+        auto polled_tex = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(polled_tex.has_value() && *polled_tex);
+        const fs::path editor_after_tex_ppm = tmp.path / "rank8_editor_after_tex.ppm";
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(editor_after_tex_ppm).has_value());
+        // Repainted GLB texture MUST propagate to GPU bindless texture and visibly change viewport pixels!
+        auto live_cmp = stratum::test::compare_ppm(editor_after_tex_ppm, editor_before_ppm);
+        STRATUM_EXPECT_TRUE(live_cmp.has_value() && live_cmp->ssim < 0.995);
+
+        // Now also update BlenderCrate.glb material roughness (0.40 -> 0.75) & reimport -> verify UUID + EntityId stability!
+        write_crate_glb(src_glb, 0.75f, 65u, 200u, 180u);
+        std::string imp2_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "import", src_glb.string(),
+            "--out", proj_dir.string(),
+            "--as", "prefab",
+            "--name", "BlenderCrate",
+            "--json"
+        }, {}, &imp2_out), 0);
+
+        auto imp2_json = stratum::scene::parse_json(imp2_out);
+        STRATUM_EXPECT_TRUE(imp2_json.has_value());
+        STRATUM_EXPECT_TRUE(imp2_json->find("was_reimport") && imp2_json->find("was_reimport")->bool_val);
+        STRATUM_EXPECT_EQ(imp2_json->find("output_uuid")->string_val, prefab_uuid_v1);
+
+        auto pdoc2 = stratum::scene::load_stprefab(prefab_path);
+        STRATUM_EXPECT_TRUE(pdoc2.has_value());
+        STRATUM_EXPECT_EQ(pdoc2->entities[0].id, crate_local_id);
+
+        // LiveSceneSync detects modified BlenderCrate.stprefab and hot-reloads in EditorApp!
+        auto polled = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(polled.has_value() && *polled);
+        const auto crate_e2 = app.entity_map().entities.at("HeroCrate");
+        STRATUM_EXPECT_NEAR(app.world().get<stratum::ecs::MaterialComponent>(crate_e2)->roughness, 0.75f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<stratum::ecs::MaterialComponent>(crate_e2)->metallic, 0.25f, 1e-4f);
+
+        // Verify Play/Stop isolation preserves scene document & prefab entity transforms
+        const auto pre_play_doc = app.scene_doc();
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        for (int f = 0; f < 8; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(editor_ppm).has_value());
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(editor_ppm, 640, 480);
+
+    // 4. Chain Ranks 3 & 4: Direct render vs relocated `stratum build --compress bc3` bundle (sources deleted!) -> SSIM >= 0.995!
+    std::string direct_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", main_scene.string(),
+        "--headless", "--nextgen", "--frames", "6",
+        "--width", "320", "--height", "240",
+        "--dump-ppm", direct_ppm.string()
+    }, {}, &direct_out), 0);
+    STRATUM_EXPECT_TRUE(direct_out.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(direct_ppm, 320, 240);
+
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", main_scene.string(),
+        "--out", dist_dir.string(), "--compress", "bc3"
+    }), 0);
+    {
+        std::error_code ec;
+        fs::rename(dist_dir, moved_dir, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(src_glb.parent_path(), ec);
+        fs::remove_all(proj_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_glb));
+        STRATUM_EXPECT_FALSE(fs::exists(proj_dir));
+    }
+
+    std::string bundle_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", (moved_dir / "main.stscene").string(),
+        "--headless", "--nextgen", "--frames", "6",
+        "--width", "320", "--height", "240",
+        "--dump-ppm", bundle_ppm.string()
+    }, {}, &bundle_out), 0);
+    STRATUM_EXPECT_TRUE(bundle_out.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(bundle_ppm, 320, 240);
+
+    auto cmp = stratum::test::compare_ppm(bundle_ppm, direct_ppm);
+    STRATUM_EXPECT_TRUE(cmp.has_value());
+    if (cmp) {
+        STRATUM_EXPECT_TRUE(cmp->dimensions_match);
+        STRATUM_EXPECT_TRUE(cmp->ssim >= 0.995);
+    }
+
+    // 5. Verify Blender 4.x/5.x addon compiles cleanly and passes pure-Python self-test
+    const fs::path blender_addon = fs::path(STRATUM_SOURCE_DIR) / "tools" / "blender" / "stratum_bridge.py";
+    STRATUM_EXPECT_TRUE(fs::exists(blender_addon));
+    const fs::path tmp_pyc = tmp.path / "stratum_bridge.pyc";
+    STRATUM_EXPECT_EQ(run_process({"python3", "-B", "-c",
+                                   "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
+                                   blender_addon.string(), tmp_pyc.string()}), 0);
+    STRATUM_EXPECT_EQ(run_process({"python3", "-B", blender_addon.string(), "--self-test"}), 0);
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }

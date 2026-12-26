@@ -43,8 +43,12 @@ struct SceneLight {
     std::string name = "Sun";
     std::string type = "directional";
     Float3 dir{-0.4f, -1.0f, -0.3f};
+    Float3 pos{0.0f, 0.0f, 0.0f};
     Float3 color{1.0f, 1.0f, 1.0f};
     float intensity = 3.0f;
+    float range = 0.0f;
+    float inner_cone_deg = 0.0f;
+    float outer_cone_deg = 45.0f;
 
     bool operator==(const SceneLight&) const = default;
 };

@@ -1608,6 +1608,11 @@ Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
     return cooker.cook_scene(db, scene_rec->uuid, eff);
 }
 
+Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
+                                           const scene::GltfImportOptions& options) {
+    return scene::import_gltf_asset(input_path, options);
+}
+
 Result<std::string> cmd_assets_scan(const std::filesystem::path& dir, bool json_output) {
     assets::AssetDatabase db;
     db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
@@ -1788,6 +1793,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  set <scene.stscene> <entity> <key> <value>\n"
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
+            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
             "  build <scene.stscene> [--out <dir>]\n");
         return 1;
     }
@@ -1802,6 +1808,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  set <scene.stscene> <entity> <key> <value>\n"
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
+            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
             "  build <scene.stscene> [--out <dir>]\n");
         return 0;
     }
@@ -2084,6 +2091,169 @@ int run_authoring_cli(int argc, char** argv) {
         }
         const std::filesystem::path resolved_out = resolve_build_out_dir(argv[2], opts.out_dir);
         std::printf("Built scene bundle at %s\n", resolved_out.string().c_str());
+        return 0;
+    }
+
+    if (cmd == "import") {
+        std::filesystem::path input_path;
+        scene::GltfImportOptions opts{};
+        bool json_out = false;
+        std::string parse_err;
+
+        // Pre-scan argv so `--json` anywhere in the command formats flag/argument errors as JSON
+        for (int i = 2; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--json") {
+                json_out = true;
+                break;
+            }
+        }
+
+        auto emit_import_json_error = [&](ErrorCode code, std::string_view message) {
+            scene::JsonValue err_obj = scene::JsonValue::make_object();
+            err_obj.set("code", to_string(code));
+            err_obj.set("message", message);
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", false);
+            root.set("error", std::move(err_obj));
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        };
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            auto need_v = [&](std::string_view fl) -> const char* {
+                if (i + 1 >= argc) {
+                    parse_err = "Missing value for " + std::string(fl);
+                    return nullptr;
+                }
+                return argv[++i];
+            };
+            if (arg == "--help" || arg == "-h") {
+                std::printf(
+                    "Usage: stratum import <input.gltf|glb> [options]\n"
+                    "  --out <dir>                       Output directory (default: input parent dir)\n"
+                    "  --as <prefab|scene>               Emit .stprefab (default) or standalone .stscene\n"
+                    "  --name <Name>                     Override imported asset/output base name\n"
+                    "  --compress <none|bc1|bc3|bc5>     Block-compress cooked .sttex textures\n"
+                    "  --max-size <N>                    Optional max texture dimension\n"
+                    "  --no-meta                         Skip writing .stmeta UUID sidecars\n"
+                    "  --json                            Emit structured JSON import summary\n");
+                return 0;
+            } else if (arg == "--out") {
+                const char* v = need_v(arg); if (!v) break;
+                opts.out_dir = v;
+            } else if (arg == "--as") {
+                const char* v = need_v(arg); if (!v) break;
+                const std::string_view mode(v);
+                if (mode == "prefab") {
+                    opts.target = scene::GltfImportTarget::Prefab;
+                } else if (mode == "scene") {
+                    opts.target = scene::GltfImportTarget::Scene;
+                } else {
+                    parse_err = "Invalid --as value (expected 'prefab' or 'scene'): " + std::string(mode);
+                    break;
+                }
+            } else if (arg == "--name") {
+                const char* v = need_v(arg); if (!v) break;
+                opts.asset_name = v;
+            } else if (arg == "--compress" || arg == "--compression") {
+                const char* v = need_v(arg); if (!v) break;
+                auto comp = assets::parse_texture_compression(v);
+                if (!comp) {
+                    parse_err = comp.error().message;
+                    break;
+                }
+                opts.compression = *comp;
+            } else if (arg == "--max-size") {
+                const char* v = need_v(arg); if (!v) break;
+                uint32_t ms = 0;
+                const std::string_view sv(v);
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ms);
+                if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+                    parse_err = "Invalid --max-size value: " + std::string(v);
+                    break;
+                }
+                opts.max_texture_size = ms;
+            } else if (arg == "--no-meta") {
+                opts.write_meta = false;
+            } else if (arg == "--json") {
+                json_out = true;
+            } else if (!arg.empty() && arg.front() == '-') {
+                parse_err = "Unknown flag for import: " + std::string(arg);
+                break;
+            } else if (input_path.empty()) {
+                input_path = arg;
+            } else {
+                parse_err = "Unexpected positional argument for import: " + std::string(arg);
+                break;
+            }
+        }
+
+        if (!parse_err.empty()) {
+            if (json_out) emit_import_json_error(ErrorCode::InvalidArgument, parse_err);
+            else std::fprintf(stderr, "import failed: %s\n", parse_err.c_str());
+            return 1;
+        }
+        if (input_path.empty()) {
+            constexpr std::string_view msg = "import requires <input.gltf|glb>";
+            if (json_out) emit_import_json_error(ErrorCode::InvalidArgument, msg);
+            else std::fprintf(stderr, "%.*s\n", static_cast<int>(msg.size()), msg.data());
+            return 1;
+        }
+
+        auto res = cmd_import(input_path, opts);
+        if (!res) {
+            if (json_out) emit_import_json_error(res.error().code, res.error().message);
+            else std::fprintf(stderr, "import failed: %s\n", res.error().message.c_str());
+            return 1;
+        }
+
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", true);
+            root.set("output_path", res->output_path.generic_string());
+            if (res->output_uuid.is_valid()) {
+                root.set("output_uuid", res->output_uuid.to_string());
+            }
+            root.set("target", res->target == scene::GltfImportTarget::Scene ? "scene" : "prefab");
+            root.set("asset_name", res->asset_name);
+            root.set("was_reimport", res->was_reimport);
+            root.set("entity_count", static_cast<uint64_t>(res->entity_count));
+            root.set("mesh_count", static_cast<uint64_t>(res->mesh_count));
+            root.set("texture_count", static_cast<uint64_t>(res->texture_count));
+            root.set("camera_count", static_cast<uint64_t>(res->camera_count));
+            root.set("light_count", static_cast<uint64_t>(res->light_count));
+            root.set("skin_count", static_cast<uint64_t>(res->skin_count));
+            root.set("animation_count", static_cast<uint64_t>(res->animation_count));
+
+            scene::JsonValue mf = scene::JsonValue::make_array();
+            for (const auto& p : res->mesh_files) mf.push_back(p.generic_string());
+            root.set("mesh_files", std::move(mf));
+
+            scene::JsonValue tf = scene::JsonValue::make_array();
+            for (const auto& p : res->texture_files) tf.push_back(p.generic_string());
+            root.set("texture_files", std::move(tf));
+
+            scene::JsonValue sf = scene::JsonValue::make_array();
+            for (const auto& p : res->skeleton_files) sf.push_back(p.generic_string());
+            root.set("skeleton_files", std::move(sf));
+
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf("Imported %s -> %s (entities=%u, meshes=%u, textures=%u, cameras=%u, lights=%u, skins=%u%s)\n",
+                        input_path.filename().string().c_str(),
+                        res->output_path.string().c_str(),
+                        res->entity_count,
+                        res->mesh_count,
+                        res->texture_count,
+                        res->camera_count,
+                        res->light_count,
+                        res->skin_count,
+                        res->was_reimport ? ", reimport" : "");
+        }
         return 0;
     }
 

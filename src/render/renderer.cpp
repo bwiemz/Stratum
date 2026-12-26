@@ -2893,6 +2893,21 @@ uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
     return static_cast<uint32_t>(to_evict.size());
 }
 
+bool Renderer::invalidate_mesh(uint64_t mesh_asset_id) {
+    if (!initialized_) {
+        return false;
+    }
+    auto it = asset_to_gpu_mesh_.find(mesh_asset_id);
+    if (it == asset_to_gpu_mesh_.end()) {
+        return false;
+    }
+    if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
+    asset_to_gpu_mesh_.erase(it);
+    return true;
+}
+
 bool Renderer::invalidate_texture(uint64_t texture_asset_id) {
     if (!initialized_) {
         return false;

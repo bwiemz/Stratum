@@ -1,4 +1,5 @@
 #include "stratum/assets/mesh.hpp"
+#include "stratum/assets/gltf_scene.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1181,6 +1182,44 @@ Result<MeshData> load_obj(const std::filesystem::path& path) {
 }
 
 Result<MeshData> load_gltf(const std::filesystem::path& path) {
+    // Handle binary .glb containers via full glTF 2.0 / GLB loader
+    {
+        std::string ext = path.extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        bool is_glb = (ext == ".glb");
+        if (!is_glb) {
+            std::ifstream probe(path, std::ios::binary);
+            uint32_t magic = 0;
+            if (probe.is_open() && probe.read(reinterpret_cast<char*>(&magic), 4) && magic == kGlbMagic) {
+                is_glb = true;
+            }
+        }
+        if (is_glb) {
+            auto scene_res = load_gltf_scene(path);
+            if (!scene_res) {
+                return std::unexpected(scene_res.error());
+            }
+            MeshData merged{};
+            for (const GltfMesh& gm : scene_res->meshes) {
+                for (const GltfPrimitive& prim : gm.primitives) {
+                    const uint32_t base_v = static_cast<uint32_t>(merged.vertices.size());
+                    merged.vertices.insert(merged.vertices.end(),
+                                           prim.mesh.vertices.begin(),
+                                           prim.mesh.vertices.end());
+                    merged.indices.reserve(merged.indices.size() + prim.mesh.indices.size());
+                    for (uint32_t idx : prim.mesh.indices) {
+                        merged.indices.push_back(base_v + idx);
+                    }
+                }
+            }
+            if (merged.vertices.empty() || merged.indices.empty()) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "GLB contains no mesh geometry"));
+            }
+            compute_mesh_bounds(merged);
+            return merged;
+        }
+    }
+
     auto text = read_text_file(path);
     if (!text) {
         return std::unexpected(text.error());
