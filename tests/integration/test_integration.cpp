@@ -1049,6 +1049,152 @@ scene "Chain0345NextGen" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_0_2_to_0_6_atomic_instantiation_reload_and_build) {
+    TempDir tmp("stratum_integ_chain_02_06");
+    const fs::path src_dir = tmp.path / "src";
+    const fs::path dist_dir = tmp.path / "dist";
+    fs::create_directories(src_dir / "dir_a");
+    fs::create_directories(src_dir / "dir_b");
+
+    auto write_solid_ppm = [](const fs::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    };
+    write_solid_ppm(src_dir / "dir_a" / "tex.ppm", 215, 95, 35);
+    write_solid_ppm(src_dir / "dir_b" / "tex.ppm", 128, 128, 255);
+
+    {
+        stratum::ecs::World world;
+        stratum::assets::AssetRegistry reg;
+
+        // Pre-populate world and AssetRegistry to verify zero collateral damage on failed instantiation
+        auto pre_plane = reg.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(pre_plane.has_value());
+        const stratum::ecs::Entity existing = world.create_entity();
+        world.add_component(existing, stratum::ecs::TransformComponent{.position = {7.0f, 8.0f, 9.0f}});
+        const uint64_t bytes_before = reg.tracked_bytes();
+
+        // 1. Broken variant (0.6 + 0.4 + 0.5): entity 1 loads dir_a/tex.ppm as BOTH sRGB & linear,
+        //    entity 2 fails on missing dir_b/missing.ppm -> zero leaked entities or assets!
+        const std::string broken_src = R"stscene(
+scene "Broken0206" {
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "GoodCrate" {
+    mesh: "proc://cube"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm" }
+  }
+  entity "BadCrate" {
+    parent: "GoodCrate"
+    mesh: "proc://sphere"
+    material: { albedo: [1, 1, 1], normal_tex: "dir_b/missing.ppm" }
+  }
+}
+)stscene";
+        auto broken_doc = stratum::scene::parse_stscene(broken_src);
+        STRATUM_EXPECT_TRUE(broken_doc.has_value());
+        auto fail_emap = stratum::scene::instantiate_scene(*broken_doc, world, reg, src_dir);
+        STRATUM_EXPECT_FALSE(fail_emap.has_value());
+        STRATUM_EXPECT_EQ(world.alive_count(), 1u);
+        STRATUM_EXPECT_TRUE(world.is_alive(existing));
+        STRATUM_EXPECT_EQ(reg.mesh_count(), 1u);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 0u);
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_before);
+
+        // 2. Valid variant instantiates cleanly with 3 distinct textures (0.4 + 0.5 + 0.6)
+        const fs::path valid_scene = src_dir / "valid.stscene";
+        write_file_text(valid_scene, R"stscene(
+scene "Valid0206" {
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "GoodCrate" {
+    mesh: "proc://cube"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm" }
+  }
+  entity "ChildOrb" {
+    parent: "GoodCrate"
+    mesh: "proc://sphere"
+    material: { albedo: [1, 1, 1], normal_tex: "dir_b/tex.ppm" }
+  }
+}
+)stscene");
+        auto valid_doc_res = stratum::scene::load_stscene(valid_scene);
+        STRATUM_EXPECT_TRUE(valid_doc_res.has_value());
+        stratum::scene::SceneDocument doc = *valid_doc_res;
+        auto emap_res = stratum::scene::instantiate_scene(doc, world, reg, src_dir);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        stratum::scene::EntityMap emap = std::move(*emap_res);
+
+        const stratum::ecs::Entity crate_ent = emap.entities.at("GoodCrate");
+        const stratum::ecs::Entity child_ent = emap.entities.at("ChildOrb");
+        STRATUM_EXPECT_EQ(reg.texture_count(), 3u);
+        const auto* mc1 = world.get<stratum::ecs::MaterialComponent>(crate_ent);
+        const auto* mc2 = world.get<stratum::ecs::MaterialComponent>(child_ent);
+        STRATUM_EXPECT_TRUE(mc1 && mc2);
+        STRATUM_EXPECT_NE(mc1->albedo_tex_id, mc1->orm_tex_id);
+        STRATUM_EXPECT_NE(mc1->orm_tex_id, mc2->normal_tex_id);
+        STRATUM_EXPECT_TRUE(reg.get_texture(mc1->albedo_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(mc1->orm_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(mc2->normal_tex_id)->srgb);
+
+        // 3. Build bundle (0.3) before breaking disk file for 0.2 reload check
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "build", valid_scene.string(), "--out", dist_dir.string()
+        }), 0);
+
+        // 4. Failed LiveSceneSync reload preserves active world, handles & registry (0.2)
+        stratum::editor::LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(valid_scene).has_value());
+        const uint64_t bytes_valid = reg.tracked_bytes();
+        write_file_text(valid_scene, broken_src);
+        {
+            std::error_code ec;
+            fs::last_write_time(valid_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        auto poll = sync.poll_disk_changes(doc, world, reg, emap, src_dir);
+        STRATUM_EXPECT_FALSE(poll.has_value());
+        STRATUM_EXPECT_EQ(doc.entities.size(), 2u);
+        STRATUM_EXPECT_EQ(emap.entities.size(), 2u);
+        STRATUM_EXPECT_TRUE(world.is_alive(crate_ent));
+        STRATUM_EXPECT_TRUE(world.is_alive(child_ent));
+        STRATUM_EXPECT_EQ(reg.texture_count(), 3u);
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_valid);
+
+        // 5. Delete source dir & load built bundle into fresh AssetRegistry (0.3 + 0.4 + 0.5)
+        {
+            std::error_code ec;
+            fs::remove_all(src_dir, ec);
+            STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+        }
+        auto built_doc = stratum::scene::load_stscene(dist_dir / "main.stscene");
+        STRATUM_EXPECT_TRUE(built_doc.has_value());
+        stratum::ecs::World fresh_w;
+        stratum::assets::AssetRegistry fresh_reg;
+        auto fresh_emap = stratum::scene::instantiate_scene(*built_doc, fresh_w, fresh_reg, dist_dir);
+        STRATUM_EXPECT_TRUE(fresh_emap.has_value());
+        STRATUM_EXPECT_EQ(fresh_reg.texture_count(), 3u);
+        const auto* fmc1 = fresh_w.get<stratum::ecs::MaterialComponent>(fresh_emap->entities.at("GoodCrate"));
+        const auto* fmc2 = fresh_w.get<stratum::ecs::MaterialComponent>(fresh_emap->entities.at("ChildOrb"));
+        STRATUM_EXPECT_TRUE(fmc1 && fmc2);
+        STRATUM_EXPECT_NE(fmc1->albedo_tex_id, fmc1->orm_tex_id);
+        STRATUM_EXPECT_NE(fmc1->orm_tex_id, fmc2->normal_tex_id);
+        STRATUM_EXPECT_TRUE(fresh_reg.get_texture(fmc1->albedo_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(fresh_reg.get_texture(fmc1->orm_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(fresh_reg.get_texture(fmc2->normal_tex_id)->srgb);
+        STRATUM_EXPECT_EQ(fresh_reg.get_texture(fmc1->albedo_tex_id)->rgba8[0], 215u);
+        STRATUM_EXPECT_EQ(fresh_reg.get_texture(fmc2->normal_tex_id)->rgba8[2], 255u);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

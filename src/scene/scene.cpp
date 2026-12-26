@@ -1823,10 +1823,177 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
         return std::unexpected(st.error());
     }
 
+    struct ResolvedSceneEntityAssets {
+        bool has_mesh = false;
+        uint64_t mesh_id = 0;
+        Float3 bounds_min{0.0f, 0.0f, 0.0f};
+        Float3 bounds_max{0.0f, 0.0f, 0.0f};
+
+        uint64_t albedo_tex_id = 0;
+        uint64_t normal_tex_id = 0;
+        uint64_t orm_tex_id = 0;
+        uint64_t emissive_tex_id = 0;
+    };
+
+    class AssetRollbackGuard {
+    public:
+        explicit AssetRollbackGuard(assets::AssetRegistry& reg) : registry_(&reg) {
+            const auto mesh_ids = reg.all_mesh_ids();
+            existing_meshes_.reserve(mesh_ids.size());
+            for (uint64_t id : mesh_ids) {
+                existing_meshes_.insert(id);
+            }
+            const auto tex_ids = reg.all_texture_ids();
+            existing_textures_.reserve(tex_ids.size());
+            for (uint64_t id : tex_ids) {
+                existing_textures_.insert(id);
+            }
+        }
+
+        ~AssetRollbackGuard() noexcept {
+            rollback();
+        }
+
+        AssetRollbackGuard(const AssetRollbackGuard&) = delete;
+        AssetRollbackGuard& operator=(const AssetRollbackGuard&) = delete;
+
+        void record_mesh(uint64_t id) {
+            if (existing_meshes_.insert(id).second) {
+                new_meshes_.push_back(id);
+            }
+        }
+
+        void record_texture(uint64_t id) {
+            if (existing_textures_.insert(id).second) {
+                new_textures_.push_back(id);
+            }
+        }
+
+        void dismiss() noexcept { armed_ = false; }
+
+        void rollback() noexcept {
+            if (!armed_ || !registry_) {
+                return;
+            }
+            armed_ = false;
+            for (uint64_t id : new_meshes_) {
+                (void)registry_->unload_mesh(id);
+            }
+            for (uint64_t id : new_textures_) {
+                (void)registry_->unload_texture(id);
+            }
+        }
+
+    private:
+        assets::AssetRegistry* registry_ = nullptr;
+        std::unordered_set<uint64_t> existing_meshes_;
+        std::unordered_set<uint64_t> existing_textures_;
+        std::vector<uint64_t> new_meshes_;
+        std::vector<uint64_t> new_textures_;
+        bool armed_ = true;
+    };
+
+    class WorldRollbackGuard {
+    public:
+        explicit WorldRollbackGuard(ecs::World& w, size_t reserve_count) : world_(&w) {
+            created_.reserve(reserve_count);
+        }
+
+        ~WorldRollbackGuard() noexcept {
+            rollback();
+        }
+
+        WorldRollbackGuard(const WorldRollbackGuard&) = delete;
+        WorldRollbackGuard& operator=(const WorldRollbackGuard&) = delete;
+
+        void track(ecs::Entity e) {
+            created_.push_back(e);
+        }
+
+        void dismiss() noexcept { armed_ = false; }
+
+        void rollback() noexcept {
+            if (!armed_ || !world_) {
+                return;
+            }
+            armed_ = false;
+            for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
+                if (world_->is_alive(*it)) {
+                    world_->destroy_entity(*it);
+                }
+            }
+        }
+
+    private:
+        ecs::World* world_ = nullptr;
+        std::vector<ecs::Entity> created_;
+        bool armed_ = true;
+    };
+
+    // Phase 1: Resolve all meshes and material texture slots BEFORE touching `world`.
+    // On any failure, AssetRollbackGuard unloads newly added assets and `world` stays untouched.
+    AssetRollbackGuard asset_rollback(registry);
+    std::vector<ResolvedSceneEntityAssets> resolved_entities;
+    resolved_entities.reserve(doc.entities.size());
+
+    for (const SceneEntity& se : doc.entities) {
+        ResolvedSceneEntityAssets resolved{};
+
+        if (!se.mesh.empty()) {
+            auto asset_res = registry.load_mesh(se.mesh, base_dir);
+            if (!asset_res) {
+                return std::unexpected(asset_res.error());
+            }
+            asset_rollback.record_mesh(*asset_res);
+            resolved.has_mesh = true;
+            resolved.mesh_id = *asset_res;
+            if (const assets::MeshData* mesh_ptr = registry.get_mesh(*asset_res)) {
+                resolved.bounds_min = mesh_ptr->aabb_min;
+                resolved.bounds_max = mesh_ptr->aabb_max;
+            }
+        }
+
+        if (se.material) {
+            auto load_tex = [&](const std::string& uri, bool srgb, uint64_t& out_id) -> Status {
+                if (uri.empty()) {
+                    out_id = 0;
+                    return {};
+                }
+                auto tex = registry.load_texture(uri, base_dir, srgb);
+                if (!tex) {
+                    return std::unexpected(tex.error());
+                }
+                asset_rollback.record_texture(*tex);
+                out_id = *tex;
+                return {};
+            };
+
+            if (auto st = load_tex(se.material->albedo_tex, true, resolved.albedo_tex_id); !st) {
+                return std::unexpected(st.error());
+            }
+            if (auto st = load_tex(se.material->normal_tex, false, resolved.normal_tex_id); !st) {
+                return std::unexpected(st.error());
+            }
+            if (auto st = load_tex(se.material->orm_tex, false, resolved.orm_tex_id); !st) {
+                return std::unexpected(st.error());
+            }
+            if (auto st = load_tex(se.material->emissive_tex, true, resolved.emissive_tex_id); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+
+        resolved_entities.push_back(resolved);
+    }
+
+    // Phase 2: Commit entities & components into `world` under defense-in-depth WorldRollbackGuard.
+    WorldRollbackGuard world_rollback(
+        world, doc.cameras.size() + doc.lights.size() + doc.entities.size());
     EntityMap out;
 
     for (const SceneCamera& cam : doc.cameras) {
         const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+
         ecs::NameComponent nc;
         nc.set_name(cam.name);
         world.add_component(e, nc);
@@ -1850,6 +2017,8 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
 
     for (const SceneLight& l : doc.lights) {
         const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+
         ecs::NameComponent nc;
         nc.set_name(l.name);
         world.add_component(e, nc);
@@ -1867,8 +2036,13 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
         out.lights.emplace(l.name, e);
     }
 
-    for (const SceneEntity& se : doc.entities) {
+    for (size_t i = 0; i < doc.entities.size(); ++i) {
+        const SceneEntity& se = doc.entities[i];
+        const ResolvedSceneEntityAssets& resolved = resolved_entities[i];
+
         const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+
         ecs::NameComponent nc;
         nc.set_name(se.name);
         world.add_component(e, nc);
@@ -1880,18 +2054,11 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
         tf.dirty = true;
         world.add_component(e, tf);
 
-        if (!se.mesh.empty()) {
-            auto asset_res = registry.load_mesh(se.mesh, base_dir);
-            if (!asset_res) {
-                return std::unexpected(asset_res.error());
-            }
-            const assets::MeshData* mesh_ptr = registry.get_mesh(*asset_res);
+        if (resolved.has_mesh) {
             ecs::MeshRendererComponent mr;
-            mr.mesh_asset_id = *asset_res;
-            if (mesh_ptr) {
-                mr.bounds_min = mesh_ptr->aabb_min;
-                mr.bounds_max = mesh_ptr->aabb_max;
-            }
+            mr.mesh_asset_id = resolved.mesh_id;
+            mr.bounds_min = resolved.bounds_min;
+            mr.bounds_max = resolved.bounds_max;
             mr.visible = se.visible;
             world.add_component(e, mr);
         }
@@ -1903,28 +2070,12 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
             mc.roughness = se.material->roughness;
             mc.emissive = se.material->emissive;
             mc.flags = se.material->flags;
-            if (!se.material->albedo_tex.empty()) {
-                auto tex = registry.load_texture(se.material->albedo_tex, base_dir, true);
-                if (!tex) return std::unexpected(tex.error());
-                mc.albedo_tex_id = *tex;
-            }
-            if (!se.material->normal_tex.empty()) {
-                auto tex = registry.load_texture(se.material->normal_tex, base_dir, false);
-                if (!tex) return std::unexpected(tex.error());
-                mc.normal_tex_id = *tex;
-            }
-            if (!se.material->orm_tex.empty()) {
-                auto tex = registry.load_texture(se.material->orm_tex, base_dir, false);
-                if (!tex) return std::unexpected(tex.error());
-                mc.orm_tex_id = *tex;
-            }
-            if (!se.material->emissive_tex.empty()) {
-                auto tex = registry.load_texture(se.material->emissive_tex, base_dir, true);
-                if (!tex) return std::unexpected(tex.error());
-                mc.emissive_tex_id = *tex;
-            }
+            mc.albedo_tex_id = resolved.albedo_tex_id;
+            mc.normal_tex_id = resolved.normal_tex_id;
+            mc.orm_tex_id = resolved.orm_tex_id;
+            mc.emissive_tex_id = resolved.emissive_tex_id;
             world.add_component(e, mc);
-        } else if (!se.mesh.empty() || se.skeleton.has_value()) {
+        } else if (resolved.has_mesh || se.skeleton.has_value()) {
             world.add_component(e, ecs::MaterialComponent{});
         }
 
@@ -1938,7 +2089,7 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
             sk.looping = se.skeleton->looping;
             world.add_component(e, sk);
 
-            if (se.mesh.empty()) {
+            if (!resolved.has_mesh) {
                 ecs::MeshRendererComponent mr;
                 mr.mesh_asset_id = skel_id;
                 mr.visible = se.visible;
@@ -2053,6 +2204,8 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
     }
 
     ecs::propagate_transforms(world);
+    world_rollback.dismiss();
+    asset_rollback.dismiss();
     return out;
 }
 

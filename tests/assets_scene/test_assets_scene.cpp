@@ -1689,6 +1689,148 @@ STRATUM_TEST(asset_registry_srgb_and_linear_color_space_isolation) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
 }
 
+STRATUM_TEST(instantiate_scene_atomic_rollback_on_failure) {
+    using namespace stratum::assets;
+    using namespace stratum::ecs;
+    using namespace stratum::scene;
+    TempDirGuard tmp("scene_atomic_inst_06");
+
+    {
+        // 1. Empty world + multi-entity scene failing on missing mesh on entity 2
+        {
+            auto doc_res = SceneBuilder("FailEmptyWorld")
+                .camera("MainCam", {0.0f, 3.0f, 8.0f}, {0.0f, 0.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("GoodFirst")
+                    .pos(1.0f, 2.0f, 3.0f)
+                    .mesh("proc://cube")
+                    .pbr({0.8f, 0.2f, 0.1f}, 0.4f, 0.1f)
+                .entity("BadSecond")
+                    .mesh("does_not_exist_mesh.obj")
+                .build();
+            STRATUM_EXPECT_TRUE(doc_res.has_value());
+            doc_res->entities[0].material->albedo_tex = "tex://checker";
+
+            World world;
+            AssetRegistry registry;
+            auto res = instantiate_scene(*doc_res, world, registry, tmp.path);
+            STRATUM_EXPECT_FALSE(res.has_value());
+            STRATUM_EXPECT_EQ(world.alive_count(), 0u);
+            STRATUM_EXPECT_EQ(world.slot_capacity(), 0u);
+            STRATUM_EXPECT_EQ(registry.mesh_count(), 0u);
+            STRATUM_EXPECT_EQ(registry.texture_count(), 0u);
+            STRATUM_EXPECT_EQ(registry.tracked_bytes(), 0u);
+        }
+
+        // 2. Empty world + validation failures (missing parent & cycle)
+        {
+            SceneDocument missing_parent{};
+            missing_parent.name = "MissingParent";
+            SceneEntity e1{};
+            e1.name = "Orphan";
+            e1.parent = "NonExistentParent";
+            e1.mesh = "proc://cube";
+            missing_parent.entities.push_back(e1);
+
+            World world;
+            AssetRegistry registry;
+            auto res1 = instantiate_scene(missing_parent, world, registry, tmp.path);
+            STRATUM_EXPECT_FALSE(res1.has_value());
+            STRATUM_EXPECT_EQ(world.alive_count(), 0u);
+            STRATUM_EXPECT_EQ(registry.mesh_count(), 0u);
+
+            SceneDocument cycle{};
+            cycle.name = "Cycle";
+            SceneEntity a{}; a.name = "A"; a.parent = "B"; a.mesh = "proc://cube";
+            SceneEntity b{}; b.name = "B"; b.parent = "A"; b.mesh = "proc://sphere";
+            cycle.entities.push_back(a);
+            cycle.entities.push_back(b);
+
+            auto res2 = instantiate_scene(cycle, world, registry, tmp.path);
+            STRATUM_EXPECT_FALSE(res2.has_value());
+            STRATUM_EXPECT_EQ(world.alive_count(), 0u);
+            STRATUM_EXPECT_EQ(registry.mesh_count(), 0u);
+        }
+
+        // 3. Pre-populated world + pre-cached assets + failure on later entity's missing texture
+        {
+            World world;
+            AssetRegistry registry;
+
+            auto pre_mesh = registry.load_mesh("proc://cube");
+            auto pre_tex = registry.load_texture("tex://checker", {}, true);
+            STRATUM_EXPECT_TRUE(pre_mesh.has_value() && pre_tex.has_value());
+
+            const Entity anchor = world.create_entity();
+            NameComponent anc{}; anc.set_name("ExistingAnchor");
+            world.add_component(anchor, anc);
+            world.add_component(anchor, TransformComponent{.position = {10.0f, 20.0f, 30.0f}});
+
+            const Entity anchor_child = world.create_entity();
+            NameComponent cnc{}; cnc.set_name("ExistingChild");
+            world.add_component(anchor_child, cnc);
+            world.add_component(anchor_child, TransformComponent{.position = {1.0f, 0.0f, 0.0f}});
+            attach_child(world, anchor_child, anchor);
+            propagate_transforms(world);
+
+            const uint32_t alive_before = world.alive_count();
+            const uint32_t slot_cap_before = world.slot_capacity();
+            const size_t mesh_before = registry.mesh_count();
+            const size_t tex_before = registry.texture_count();
+            const uint64_t bytes_before = registry.tracked_bytes();
+            STRATUM_EXPECT_EQ(alive_before, 2u);
+            STRATUM_EXPECT_EQ(mesh_before, 1u);
+            STRATUM_EXPECT_EQ(tex_before, 1u);
+
+            auto doc_res = SceneBuilder("FailNonEmptyWorld")
+                .camera("MainCam", {0.0f, 3.0f, 8.0f}, {0.0f, 0.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("NewParent")
+                    .mesh("proc://torus")
+                    .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.1f)
+                .entity("NewChild")
+                    .parent("NewParent")
+                    .mesh("proc://cylinder")
+                    .pbr({0.5f, 0.6f, 0.7f}, 0.4f, 0.2f)
+                .build();
+            STRATUM_EXPECT_TRUE(doc_res.has_value());
+            doc_res->entities[0].material->albedo_tex = "tex://white";
+            doc_res->entities[0].material->orm_tex = "tex://checker"; // linear (new entry alongside pre-cached sRGB)
+            doc_res->entities[1].material->normal_tex = "missing_normal_map.png";
+
+            auto res = instantiate_scene(*doc_res, world, registry, tmp.path);
+            STRATUM_EXPECT_FALSE(res.has_value());
+
+            // Pre-existing world entities, handles, transforms, hierarchy & pre-cached assets untouched
+            STRATUM_EXPECT_EQ(world.alive_count(), alive_before);
+            STRATUM_EXPECT_EQ(world.slot_capacity(), slot_cap_before);
+            STRATUM_EXPECT_TRUE(world.is_alive(anchor));
+            STRATUM_EXPECT_TRUE(world.is_alive(anchor_child));
+            STRATUM_EXPECT_EQ(world.get<HierarchyComponent>(anchor_child)->parent, anchor);
+            STRATUM_EXPECT_NEAR(world.get<TransformComponent>(anchor)->position.x, 10.0f, 1e-5);
+            STRATUM_EXPECT_EQ(registry.mesh_count(), mesh_before);
+            STRATUM_EXPECT_EQ(registry.texture_count(), tex_before);
+            STRATUM_EXPECT_EQ(registry.tracked_bytes(), bytes_before);
+            STRATUM_EXPECT_TRUE(registry.get_mesh(*pre_mesh) != nullptr);
+            STRATUM_EXPECT_TRUE(registry.get_texture(*pre_tex) != nullptr);
+            STRATUM_EXPECT_TRUE(registry.get_texture(*pre_tex)->srgb);
+
+            // Recovery: fix the missing texture -> instantiates cleanly alongside existing entities
+            doc_res->entities[1].material->normal_tex = "tex://brick_normal";
+            auto ok_res = instantiate_scene(*doc_res, world, registry, tmp.path);
+            STRATUM_EXPECT_TRUE(ok_res.has_value());
+            STRATUM_EXPECT_EQ(world.alive_count(), alive_before + 4u); // cam + sun + 2 entities
+            STRATUM_EXPECT_TRUE(world.is_alive(anchor));
+            STRATUM_EXPECT_TRUE(world.is_alive(anchor_child));
+            STRATUM_EXPECT_TRUE(registry.get_mesh(*pre_mesh) != nullptr);
+            STRATUM_EXPECT_TRUE(registry.get_texture(*pre_tex) != nullptr);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Assets).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {
