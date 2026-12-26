@@ -25,6 +25,7 @@ enum class MemoryTag : uint8_t {
     UI,
     Navigation,
     Particles,
+    Terrain,
     Count
 };
 

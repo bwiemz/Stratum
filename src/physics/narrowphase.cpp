@@ -1,4 +1,5 @@
 #include "stratum/physics/narrowphase.hpp"
+#include "stratum/physics/heightfield.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -354,6 +355,8 @@ AABB compute_shape_aabb(const ColliderShape& shape, Vec3 pos, Quat rot) noexcept
         const Vec3 r(std::max(shape.radius, 0.0f));
         return AABB{min(p0, p1) - r, max(p0, p1) + r};
     }
+    case ecs::ShapeType::Heightfield:
+        return shape.heightfield ? compute_heightfield_aabb(*shape.heightfield, pos) : AABB::empty();
     case ecs::ShapeType::Plane:
     default:
         return AABB::empty();
@@ -1382,6 +1385,31 @@ bool compute_contact_manifold(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
         }
     }
     if (a.type == ecs::ShapeType::Plane) {
+        if (compute_contact_manifold(b, pos_b, rot_b, a, pos_a, rot_a, out_manifold)) {
+            flip_manifold(out_manifold);
+            return true;
+        }
+        return false;
+    }
+
+    // Handle Heightfield combinations (Heightfield-Heightfield has no dynamic collision)
+    if (a.type == ecs::ShapeType::Heightfield && b.type == ecs::ShapeType::Heightfield) {
+        return false;
+    }
+    if (b.type == ecs::ShapeType::Heightfield) {
+        if (!b.heightfield || !b.heightfield->is_valid()) return false;
+        switch (a.type) {
+        case ecs::ShapeType::Sphere:
+            return collide_sphere_heightfield(a, pos_a, *b.heightfield, pos_b, out_manifold);
+        case ecs::ShapeType::Box:
+            return collide_box_heightfield(a, pos_a, rot_a, *b.heightfield, pos_b, out_manifold);
+        case ecs::ShapeType::Capsule:
+            return collide_capsule_heightfield(a, pos_a, rot_a, *b.heightfield, pos_b, out_manifold);
+        default:
+            return false;
+        }
+    }
+    if (a.type == ecs::ShapeType::Heightfield) {
         if (compute_contact_manifold(b, pos_b, rot_b, a, pos_a, rot_a, out_manifold)) {
             flip_manifold(out_manifold);
             return true;

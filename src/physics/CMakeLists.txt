@@ -1,6 +1,7 @@
 add_library(stratum_physics STATIC
     bvh.cpp
     narrowphase.cpp
+    heightfield.cpp
     physics_world.cpp
     queries.cpp
     joints.cpp
@@ -19,4 +20,5 @@ target_link_libraries(stratum_physics
     PUBLIC
         stratum_core
         stratum_ecs
+        stratum_terrain_core
 )

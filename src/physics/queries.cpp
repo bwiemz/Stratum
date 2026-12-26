@@ -1,4 +1,5 @@
 #include "stratum/physics/queries.hpp"
+#include "stratum/physics/heightfield.hpp"
 #include "stratum/physics/physics_world.hpp"
 
 #include <algorithm>
@@ -650,12 +651,25 @@ bool sweep_shape_against_shape(const ColliderShape& moving_shape,
                                Vec3& out_point,
                                Vec3& out_normal,
                                bool& out_started_overlapping) noexcept {
-    if (max_dist <= 1e-8f || max_toi < 0.0f || moving_shape.type == ecs::ShapeType::Plane) {
+    if (max_dist <= 1e-8f || max_toi < 0.0f ||
+        moving_shape.type == ecs::ShapeType::Plane ||
+        moving_shape.type == ecs::ShapeType::Heightfield) {
         return false;
     }
 
     const Quat norm_mrot = moving_rot.normalized();
     const Quat norm_trot = target_rot.normalized();
+
+    // 0. Exact convex sweep against Heightfield
+    if (target_shape.type == ecs::ShapeType::Heightfield) {
+        if (!target_shape.heightfield || !target_shape.heightfield->is_valid()) {
+            return false;
+        }
+        return sweep_shape_against_heightfield(
+            moving_shape, start_pos, norm_mrot, unit_dir, max_dist,
+            *target_shape.heightfield, target_pos, max_toi,
+            out_toi, out_point, out_normal, out_started_overlapping);
+    }
 
     // 1. Analytic exact sweep against infinite plane
     if (target_shape.type == ecs::ShapeType::Plane) {
@@ -876,7 +890,7 @@ SweepHit sweep_shape(const PhysicsWorld& world,
     SweepHit best{};
     const float dir_len_sq = length_sq(dir);
     if (dir_len_sq <= 1e-16f || max_dist <= 0.0f || !std::isfinite(max_dist) ||
-        shape.type == ecs::ShapeType::Plane) {
+        shape.type == ecs::ShapeType::Plane || shape.type == ecs::ShapeType::Heightfield) {
         return best;
     }
 
@@ -972,6 +986,14 @@ RaycastHit raycast_filtered(const PhysicsWorld& world,
         case ecs::ShapeType::Capsule:
             hit = ray_capsule_q(origin, unit_dir, cur_max_t, view.position, view.rotation,
                                 view.collider.radius, view.collider.half_height, t, n);
+            break;
+        case ecs::ShapeType::Heightfield:
+            if (view.collider.heightfield && view.collider.heightfield->is_valid()) {
+                Vec3 hp{};
+                hit = raycast_heightfield(origin, unit_dir, cur_max_t,
+                                          *view.collider.heightfield, view.position,
+                                          t, hp, n);
+            }
             break;
         default:
             break;

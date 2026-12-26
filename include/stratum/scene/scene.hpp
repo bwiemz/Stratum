@@ -253,6 +253,53 @@ struct SceneParticleEmitter {
     bool operator==(const SceneParticleEmitter&) const = default;
 };
 
+struct SceneTerrain {
+    std::string heightmap_uri;
+    uint32_t width = 65u;
+    uint32_t depth = 65u;
+    float world_size_x = 64.0f;
+    float world_size_z = 64.0f;
+    float height_scale = 12.0f;
+
+    uint32_t procedural_seed = 1337u;
+    uint32_t procedural_octaves = 5u;
+    float procedural_frequency = 0.035f;
+    float procedural_lacunarity = 2.05f;
+    float procedural_gain = 0.5f;
+    float procedural_ridge = 0.25f;
+    float flat_center_radius = 0.0f;
+    float flat_center_blend = 0.0f;
+    float flat_center_height = 0.0f;
+    Float2 flat_center_xz{0.0f, 0.0f};
+
+    float rock_slope_deg = 32.0f;
+    float snow_height_frac = 0.72f;
+    float dirt_height_frac = 0.25f;
+
+    std::array<Float3, 4> layer_albedo{
+        Float3{0.24f, 0.42f, 0.18f},
+        Float3{0.42f, 0.31f, 0.20f},
+        Float3{0.40f, 0.41f, 0.44f},
+        Float3{0.88f, 0.91f, 0.95f}
+    };
+    std::array<float, 4> layer_roughness{0.88f, 0.90f, 0.78f, 0.58f};
+    std::array<float, 4> layer_metallic{0.0f, 0.0f, 0.05f, 0.0f};
+    std::array<float, 4> layer_tiling{14.0f, 12.0f, 10.0f, 10.0f};
+    std::array<std::string, 4> layer_albedo_uri{};
+
+    uint32_t lod_max_depth = 4u;
+    uint32_t leaf_grid_cells = 16u;
+    float lod_distance_scale = 2.0f;
+    float geometric_error_threshold = 0.08f;
+    float skirt_depth = 0.75f;
+
+    bool visible = true;
+    bool cast_shadows = true;
+    bool enable_collider = true;
+
+    bool operator==(const SceneTerrain&) const = default;
+};
+
 struct SceneEntity {
     EntityId id{};
     std::string name;
@@ -268,6 +315,7 @@ struct SceneEntity {
     std::optional<SceneNavAgent> nav_agent;
     std::optional<SceneNavObstacle> nav_obstacle;
     std::optional<SceneParticleEmitter> particle_emitter;
+    std::optional<SceneTerrain> terrain;
     std::optional<SceneSkeleton> skeleton;
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;

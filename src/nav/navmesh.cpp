@@ -309,6 +309,50 @@ void NavGeometryInput::add_mesh(const assets::MeshData& mesh, const Mat4& world_
     }
 }
 
+void NavGeometryInput::add_terrain(const terrain::TerrainData& terrain,
+                                   Vec3 world_offset,
+                                   uint32_t stride) {
+    if (!terrain.is_valid()) return;
+    const uint32_t step = std::max(1u, stride);
+    const uint32_t w = terrain.width();
+    const uint32_t d = terrain.depth();
+
+    std::vector<uint32_t> xs;
+    std::vector<uint32_t> zs;
+    for (uint32_t x = 0u; x + 1u < w; x += step) xs.push_back(x);
+    xs.push_back(w - 1u);
+    for (uint32_t z = 0u; z + 1u < d; z += step) zs.push_back(z);
+    zs.push_back(d - 1u);
+
+    const uint32_t nx = static_cast<uint32_t>(xs.size());
+    const uint32_t nz = static_cast<uint32_t>(zs.size());
+    if (nx < 2u || nz < 2u) return;
+
+    const uint32_t base = static_cast<uint32_t>(vertices.size());
+    vertices.reserve(vertices.size() + static_cast<size_t>(nx) * nz);
+    for (uint32_t gz = 0u; gz < nz; ++gz) {
+        for (uint32_t gx = 0u; gx < nx; ++gx) {
+            vertices.push_back(terrain.vertex_world_pos(xs[gx], zs[gz], world_offset));
+        }
+    }
+    indices.reserve(indices.size() + static_cast<size_t>(nx - 1u) * (nz - 1u) * 6u);
+    for (uint32_t gz = 0u; gz + 1u < nz; ++gz) {
+        for (uint32_t gx = 0u; gx + 1u < nx; ++gx) {
+            const uint32_t i00 = base + gz * nx + gx;
+            const uint32_t i10 = i00 + 1u;
+            const uint32_t i01 = base + (gz + 1u) * nx + gx;
+            const uint32_t i11 = i01 + 1u;
+            // Exact CCW +Y winding matching TerrainData
+            indices.push_back(i00);
+            indices.push_back(i01);
+            indices.push_back(i11);
+            indices.push_back(i00);
+            indices.push_back(i11);
+            indices.push_back(i10);
+        }
+    }
+}
+
 NavGeometryInput collect_nav_geometry(const ecs::World& world,
                                       const assets::AssetRegistry& registry,
                                       bool include_colliders) {
@@ -335,6 +379,15 @@ NavGeometryInput collect_nav_geometry(const ecs::World& world,
             if (mat->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend) &&
                 !world.has<ecs::ColliderDescComponent>(ent)) {
                 return;
+            }
+        }
+
+        if (const auto* tc = world.get<ecs::TerrainComponent>(ent)) {
+            if (tc->visible || (include_colliders && tc->enable_collider)) {
+                auto td = terrain::terrain_data_from_component(*tc);
+                if (td && td->is_valid()) {
+                    out.add_terrain(*td, Vec3(tf.position), 1u);
+                }
             }
         }
 

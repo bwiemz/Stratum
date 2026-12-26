@@ -2444,6 +2444,148 @@ scene "EditorProfScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank17_editor_terrain_sculpt_paint_undo_redo_and_play_stop_isolation) {
+    TempDirGuard tmp("editor_rank17_terrain");
+    const fs::path scene_path = tmp.path / "terrain_edit.stscene";
+    const fs::path ppm_before = tmp.path / "terrain_before.ppm";
+    const fs::path ppm_after = tmp.path / "terrain_after.ppm";
+
+    write_text(scene_path, R"stscene(
+scene "EditorTerrainScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.16, 0.18, 0.22] }
+  camera "MainCam" { pos: [0, 8, 16], look_at: [0, 1, 0], fov: 58, near: 0.1, far: 250, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 0.96, 0.9], intensity: 3.0 }
+  entity "EditLandscape" {
+    pos: [0, 0, 0]
+    terrain: {
+      width: 33, depth: 33, world_size_x: 32.0, world_size_z: 32.0, height_scale: 8.0,
+      procedural_seed: 17, procedural_octaves: 3, procedural_frequency: 0.04,
+      flat_center_radius: 12.0, flat_center_blend: 3.0, flat_center_height: 0.0, flat_center_xz: [0, 0],
+      lod_max_depth: 3, leaf_grid_cells: 8, lod_distance_scale: 1.5, skirt_depth: 0.5,
+      visible: true, cast_shadows: true, enable_collider: true
+    }
+  }
+  entity "TestBall" {
+    pos: [0, 7.0, 0], scale: [0.8, 0.8, 0.8]
+    mesh: "proc://sphere"
+    material: { albedo: [0.95, 0.35, 0.2, 1.0], roughness: 0.3, metallic: 0.2 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.4, restitution: 0.1, friction: 0.6 }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 540;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_before).has_value());
+
+        auto get_terrain_data = [&]() -> std::shared_ptr<terrain::TerrainData> {
+            auto it = app.entity_map().entities.find("EditLandscape");
+            if (it == app.entity_map().entities.end()) return nullptr;
+            const auto* tc = app.world().get<ecs::TerrainComponent>(it->second);
+            return tc ? terrain::terrain_data_from_component(*tc) : nullptr;
+        };
+
+        auto td0 = get_terrain_data();
+        STRATUM_EXPECT_TRUE(td0 != nullptr);
+        const uint64_t orig_checksum = td0->compute_checksum();
+        STRATUM_EXPECT_NEAR(td0->sample_height(0.0f, 0.0f), 0.0f, 1e-3f);
+
+        // 1. Sculpt Raise mound + Paint Snow layer at origin via UndoStack
+        terrain::TerrainBrushParams raise_p{terrain::TerrainBrushMode::Raise, 5.0f, 3.5f, 0.5f, 0.0f, 0u};
+        STRATUM_EXPECT_TRUE(app.apply_terrain_brush("EditLandscape", Vec3(0.0f, 0.0f, 0.0f), raise_p).has_value());
+        terrain::TerrainBrushParams paint_p{terrain::TerrainBrushMode::SplatPaint, 4.5f, 1.0f, 0.25f, 0.0f, 3u};
+        STRATUM_EXPECT_TRUE(app.apply_terrain_brush("EditLandscape", Vec3(0.0f, 0.0f, 0.0f), paint_p).has_value());
+
+        const float sculpted_h = get_terrain_data()->sample_height(0.0f, 0.0f);
+        STRATUM_EXPECT_TRUE(sculpted_h > 3.0f);
+        STRATUM_EXPECT_TRUE(get_terrain_data()->sample_splat_local(0.0f, 0.0f).w > 0.9f);
+        const uint64_t sculpted_checksum = get_terrain_data()->compute_checksum();
+
+        // Physics heightfield collider MUST immediately reflect sculpted mound!
+        // Start ray at y=5.5 (below TestBall at y=7.0, above sculpted peak at y=3.5).
+        const auto ray_sculpt = app.physics().raycast(Vec3(0.0f, 5.5f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 20.0f);
+        STRATUM_EXPECT_TRUE(ray_sculpt.hit);
+        STRATUM_EXPECT_NEAR(ray_sculpt.point.y, sculpted_h, 0.05f);
+
+        // Regression #3: Adding an unrelated entity triggers StagedScene::commit_reconcile and
+        // MUST preserve live sculpted terrain data AND heightfield collider (never reset to 0.0m)!
+        {
+            scene::SceneEntity prop{};
+            prop.name = "PropCube";
+            prop.pos = Float3{8.0f, 1.0f, 0.0f};
+            prop.mesh = "proc://cube";
+            STRATUM_EXPECT_TRUE(app.add_entity(prop).has_value());
+            STRATUM_EXPECT_EQ(get_terrain_data()->compute_checksum(), sculpted_checksum);
+            STRATUM_EXPECT_NEAR(get_terrain_data()->sample_height(0.0f, 0.0f), sculpted_h, 1e-4f);
+            const auto ray_after_add = app.physics().raycast(Vec3(0.0f, 5.5f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 20.0f);
+            STRATUM_EXPECT_TRUE(ray_after_add.hit);
+            STRATUM_EXPECT_NEAR(ray_after_add.point.y, sculpted_h, 0.05f);
+            // Undo PropCube addition so remaining undo checks cleanly test the 2 terrain strokes
+            STRATUM_EXPECT_TRUE(app.undo().has_value());
+            STRATUM_EXPECT_EQ(get_terrain_data()->compute_checksum(), sculpted_checksum);
+        }
+
+        // GPU terrain renderer MUST rebuild & visibly reflect mound + snow splat!
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_after).has_value());
+        auto cmp = stratum::test::compare_ppm(ppm_before, ppm_after);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_TRUE(cmp->ssim < 0.999);
+        }
+
+        // 2. Enter Play mode -> brush MUST be locked; dynamic ball settles ON TOP of sculpted mound!
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_terrain_brush("EditLandscape", Vec3(0.0f, 0.0f, 0.0f), raise_p).has_value());
+        for (int f = 0; f < 90; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        const auto ball_it = app.entity_map().entities.find("TestBall");
+        STRATUM_EXPECT_TRUE(ball_it != app.entity_map().entities.end());
+        if (ball_it != app.entity_map().entities.end()) {
+            const float by = app.world().get<ecs::TransformComponent>(ball_it->second)->position.y;
+            STRATUM_EXPECT_TRUE(by > 2.5f); // Rested on the 3.5m sculpted hill, NOT fallen to y=0!
+        }
+
+        // Stop Play mode -> exact sculpted Edit-mode terrain preserved, TestBall back at y=7.0!
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(get_terrain_data()->compute_checksum(), sculpted_checksum);
+        const auto ball_after = app.entity_map().entities.find("TestBall");
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(ball_after->second)->position.y, 7.0f, 1e-3f);
+
+        // 3. Undo both brush edits -> exact pre-sculpt checksum & raycast height restored!
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(get_terrain_data()->compute_checksum(), orig_checksum);
+        const auto ray_undone = app.physics().raycast(Vec3(0.0f, 5.5f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 20.0f);
+        STRATUM_EXPECT_TRUE(ray_undone.hit);
+        STRATUM_EXPECT_NEAR(ray_undone.point.y, 0.0f, 0.05f);
+
+        // Redo restores sculpted hill!
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(get_terrain_data()->compute_checksum(), sculpted_checksum);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Terrain).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

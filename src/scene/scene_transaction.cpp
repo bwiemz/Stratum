@@ -269,6 +269,12 @@ Status verify_entity_external_deps(const SceneEntity& se,
         }
     }
 
+    if (se.terrain && !se.terrain->heightmap_uri.empty()) {
+        if (auto st = verify_readable_file(se.terrain->heightmap_uri, base_dir, "terrain_heightmap", db); !st) {
+            return st;
+        }
+    }
+
     return {};
 }
 
@@ -328,6 +334,76 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         }
         tracker.record_texture(*tex_res);
         resolved.particle_tex_id = *tex_res;
+    }
+
+    if (se.terrain) {
+        const SceneTerrain& tr = *se.terrain;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (!tr.layer_albedo_uri[i].empty()) {
+                auto tex_res = assets.load_texture(tr.layer_albedo_uri[i], base_dir, true);
+                if (!tex_res) {
+                    return std::unexpected(tex_res.error());
+                }
+                tracker.record_texture(*tex_res);
+                resolved.terrain_layer_tex_ids[i] = *tex_res;
+            }
+        }
+
+        terrain::TerrainAutoSplatParams sp{};
+        sp.rock_slope_deg = tr.rock_slope_deg;
+        sp.snow_height_frac = tr.snow_height_frac;
+        sp.dirt_height_frac = tr.dirt_height_frac;
+
+        auto td = std::make_shared<terrain::TerrainData>();
+        if (!tr.heightmap_uri.empty()) {
+            std::filesystem::path hm_path;
+            if (tr.heightmap_uri.starts_with("asset://") && assets.asset_database()) {
+                auto r = assets.asset_database()->resolve_uri(tr.heightmap_uri, base_dir);
+                if (!r) {
+                    return std::unexpected(make_error(
+                        ErrorCode::NotFound, "Unresolved terrain heightmap URI: " + tr.heightmap_uri));
+                }
+                hm_path = *r;
+            } else {
+                std::string_view raw = tr.heightmap_uri;
+                if (raw.starts_with("file://")) raw = raw.substr(7);
+                hm_path = std::filesystem::path(raw);
+                if (hm_path.is_relative() && !base_dir.empty()) {
+                    hm_path = base_dir / hm_path;
+                }
+            }
+            auto loaded = terrain::TerrainData::load_heightmap_image(
+                hm_path, tr.world_size_x, tr.world_size_z, tr.height_scale, sp);
+            if (!loaded) {
+                return std::unexpected(loaded.error());
+            }
+            *td = std::move(*loaded);
+        } else {
+            terrain::TerrainProceduralParams pp{};
+            pp.seed = tr.procedural_seed;
+            pp.octaves = tr.procedural_octaves;
+            pp.frequency = tr.procedural_frequency;
+            pp.lacunarity = tr.procedural_lacunarity;
+            pp.gain = tr.procedural_gain;
+            pp.ridge_weight = tr.procedural_ridge;
+            pp.flat_center_radius = tr.flat_center_radius;
+            pp.flat_center_blend = tr.flat_center_blend;
+            pp.flat_center_height = tr.flat_center_height;
+            pp.flat_center_xz = tr.flat_center_xz;
+            if (auto st = td->generate_procedural(tr.width, tr.depth, tr.world_size_x, tr.world_size_z,
+                                                  tr.height_scale, pp, sp); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            td->layers()[i].albedo = tr.layer_albedo[i];
+            td->layers()[i].roughness = tr.layer_roughness[i];
+            td->layers()[i].metallic = tr.layer_metallic[i];
+            td->layers()[i].tiling = tr.layer_tiling[i];
+            td->layers()[i].albedo_tex = tr.layer_albedo_uri[i];
+            td->layers()[i].albedo_tex_id = resolved.terrain_layer_tex_ids[i];
+        }
+        resolved.terrain_data = std::move(td);
     }
 
     return resolved;
@@ -769,6 +845,84 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.add_component(target, std::move(pe));
     } else if (world.has<ecs::ParticleEmitterComponent>(target)) {
         world.remove_component<ecs::ParticleEmitterComponent>(target);
+    }
+
+    if (se.terrain) {
+        const SceneTerrain& tr = *se.terrain;
+        const uint32_t target_w = resolved.terrain_data ? resolved.terrain_data->width() : tr.width;
+        const uint32_t target_d = resolved.terrain_data ? resolved.terrain_data->depth() : tr.depth;
+
+        const ecs::TerrainComponent* existing_tc = world.get<ecs::TerrainComponent>(target);
+        const bool preserve_existing_data =
+            existing_tc != nullptr &&
+            existing_tc->terrain_data != nullptr &&
+            existing_tc->heightmap_uri == tr.heightmap_uri &&
+            existing_tc->width == target_w &&
+            existing_tc->depth == target_d &&
+            existing_tc->world_size_x == tr.world_size_x &&
+            existing_tc->world_size_z == tr.world_size_z &&
+            existing_tc->height_scale == tr.height_scale &&
+            existing_tc->procedural_seed == tr.procedural_seed &&
+            existing_tc->procedural_octaves == tr.procedural_octaves &&
+            existing_tc->procedural_frequency == tr.procedural_frequency &&
+            existing_tc->procedural_lacunarity == tr.procedural_lacunarity &&
+            existing_tc->procedural_gain == tr.procedural_gain &&
+            existing_tc->procedural_ridge == tr.procedural_ridge &&
+            existing_tc->flat_center_radius == tr.flat_center_radius &&
+            existing_tc->flat_center_blend == tr.flat_center_blend &&
+            existing_tc->flat_center_height == tr.flat_center_height &&
+            existing_tc->flat_center_xz == tr.flat_center_xz &&
+            existing_tc->rock_slope_deg == tr.rock_slope_deg &&
+            existing_tc->snow_height_frac == tr.snow_height_frac &&
+            existing_tc->dirt_height_frac == tr.dirt_height_frac;
+
+        ecs::TerrainComponent tc{};
+        tc.heightmap_uri = tr.heightmap_uri;
+        tc.width = target_w;
+        tc.depth = target_d;
+        tc.world_size_x = tr.world_size_x;
+        tc.world_size_z = tr.world_size_z;
+        tc.height_scale = tr.height_scale;
+        tc.procedural_seed = tr.procedural_seed;
+        tc.procedural_octaves = tr.procedural_octaves;
+        tc.procedural_frequency = tr.procedural_frequency;
+        tc.procedural_lacunarity = tr.procedural_lacunarity;
+        tc.procedural_gain = tr.procedural_gain;
+        tc.procedural_ridge = tr.procedural_ridge;
+        tc.flat_center_radius = tr.flat_center_radius;
+        tc.flat_center_blend = tr.flat_center_blend;
+        tc.flat_center_height = tr.flat_center_height;
+        tc.flat_center_xz = tr.flat_center_xz;
+        tc.rock_slope_deg = tr.rock_slope_deg;
+        tc.snow_height_frac = tr.snow_height_frac;
+        tc.dirt_height_frac = tr.dirt_height_frac;
+        tc.layer_albedo = tr.layer_albedo;
+        tc.layer_roughness = tr.layer_roughness;
+        tc.layer_metallic = tr.layer_metallic;
+        tc.layer_tiling = tr.layer_tiling;
+        tc.layer_albedo_uri = tr.layer_albedo_uri;
+        tc.layer_albedo_tex_id = resolved.terrain_layer_tex_ids;
+        tc.lod_max_depth = tr.lod_max_depth;
+        tc.leaf_grid_cells = tr.leaf_grid_cells;
+        tc.lod_distance_scale = tr.lod_distance_scale;
+        tc.geometric_error_threshold = tr.geometric_error_threshold;
+        tc.skirt_depth = tr.skirt_depth;
+        tc.visible = tr.visible;
+        tc.cast_shadows = tr.cast_shadows;
+        tc.enable_collider = tr.enable_collider;
+        if (preserve_existing_data) {
+            // Preserve live sculpted/painted TerrainData and synced heightfield collider handle
+            // across unrelated scene reconciles (e.g. adding/editing sibling entities).
+            tc.terrain_data = existing_tc->terrain_data;
+            tc.physics_body_handle = existing_tc->physics_body_handle;
+            tc.synced_physics_revision = existing_tc->synced_physics_revision;
+        } else if (resolved.terrain_data) {
+            // Deep clone per instantiation so Play/Stop or multiple worlds never alias mutable heights
+            tc.terrain_data = resolved.terrain_data->clone();
+        }
+        world.add_component(target, std::move(tc));
+    } else if (world.has<ecs::TerrainComponent>(target)) {
+        world.remove_component<ecs::TerrainComponent>(target);
     }
 }
 

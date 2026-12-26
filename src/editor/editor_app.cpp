@@ -432,6 +432,17 @@ EditorCommandContext EditorApp::make_command_context() {
             runtime::SceneTransitionMode::ReconcileInPlace,
             scene::ReconcileOptions{true, true});
     };
+    ctx.on_terrain_edited = [this](ecs::Entity ent, const AABB& dirty_aabb) {
+        if (auto* tc = runtime_.world().get<ecs::TerrainComponent>(ent)) {
+            auto td = terrain::terrain_data_from_component(*tc);
+            if (tc->physics_body_handle != UINT32_MAX) {
+                runtime_.physics().refresh_heightfield_body(tc->physics_body_handle, &dirty_aabb);
+                if (td) tc->synced_physics_revision = td->revision();
+            } else {
+                runtime_.physics().sync_from_ecs(runtime_.world());
+            }
+        }
+    };
     return ctx;
 }
 
@@ -549,6 +560,16 @@ Status EditorApp::enter_play_mode() {
 
     play_snapshot_ = PlayModeSnapshot{};
     play_snapshot_.authoring_doc = runtime_.scene_doc();
+    for (const auto& [ename, ent] : runtime_.entity_map().entities) {
+        if (!runtime_.world().is_alive(ent)) continue;
+        if (auto* tc = runtime_.world().get<ecs::TerrainComponent>(ent)) {
+            if (auto td = terrain::terrain_data_from_component(*tc); td && td->is_valid()) {
+                play_snapshot_.terrain_snapshots.emplace(ename, td->clone());
+                tc->terrain_data = td->clone();
+                tc->synced_physics_revision = 0u;
+            }
+        }
+    }
     play_snapshot_.selected_names = selected_names_;
     play_snapshot_.primary_selected = selected_entity_name_;
     play_snapshot_.vp_target = viewport_.target;
@@ -626,6 +647,19 @@ Status EditorApp::stop_play_mode() {
         if (!st) {
             status_message_ = "Stop restore failed: " + st.error().message;
             return st;
+        }
+
+        if (!snap.terrain_snapshots.empty()) {
+            for (const auto& [ename, saved_td] : snap.terrain_snapshots) {
+                auto it = runtime_.entity_map().entities.find(ename);
+                if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+                    if (auto* tc = runtime_.world().get<ecs::TerrainComponent>(it->second)) {
+                        tc->terrain_data = saved_td->clone();
+                        tc->synced_physics_revision = 0u;
+                    }
+                }
+            }
+            runtime_.physics().sync_from_ecs(runtime_.world());
         }
 
         viewport_.target = snap.vp_target;
@@ -1987,6 +2021,57 @@ Status EditorApp::export_profiler_trace(const std::filesystem::path& out_path) {
     return {};
 }
 
+Status EditorApp::apply_terrain_brush(std::string_view entity_name,
+                                      Vec3 world_hit_pos,
+                                      const terrain::TerrainBrushParams& params,
+                                      uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot sculpt terrain during Play mode"));
+    }
+    auto it = runtime_.entity_map().entities.find(std::string(entity_name));
+    if (it == runtime_.entity_map().entities.end() || !runtime_.world().is_alive(it->second)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Terrain entity not found: " + std::string(entity_name)));
+    }
+    ecs::Entity ent = it->second;
+    auto* tc = runtime_.world().get<ecs::TerrainComponent>(ent);
+    auto* tf = runtime_.world().get<ecs::TransformComponent>(ent);
+    if (!tc) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Entity has no TerrainComponent: " + std::string(entity_name)));
+    }
+    auto td = terrain::terrain_data_from_component(*tc);
+    if (!td || !td->is_valid()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid TerrainData"));
+    }
+
+    const Vec3 origin = tf ? Vec3(tf->position) : Vec3::zero();
+    terrain::TerrainBrushDelta delta{};
+    if (!terrain::apply_terrain_brush(*td, origin, world_hit_pos, params, &delta)) {
+        return {};
+    }
+    // Revert to pre-stroke state so execute_undoable() applies forward through UndoStack uniformly
+    terrain::apply_terrain_delta(*td, delta, false);
+
+    const char* mode_lbl = "Terrain Sculpt";
+    switch (params.mode) {
+        case terrain::TerrainBrushMode::Raise:      mode_lbl = "Terrain Raise"; break;
+        case terrain::TerrainBrushMode::Lower:      mode_lbl = "Terrain Lower"; break;
+        case terrain::TerrainBrushMode::Smooth:     mode_lbl = "Terrain Smooth"; break;
+        case terrain::TerrainBrushMode::Flatten:    mode_lbl = "Terrain Flatten"; break;
+        case terrain::TerrainBrushMode::SplatPaint: mode_lbl = "Terrain Paint"; break;
+    }
+    return execute_undoable(
+        std::make_unique<TerrainBrushCommand>(
+            std::string(entity_name), std::move(delta), merge_token, mode_lbl),
+        mode_lbl);
+}
+
 void EditorApp::build_profiler_overlay_ui() {
     if (!profiler_overlay_visible_) {
         return;
@@ -2107,7 +2192,7 @@ void EditorApp::build_profiler_overlay_ui() {
 
     static constexpr const char* kTagNames[] = {
         "Core", "ECS", "Render", "Phys", "Assets", "Scene", "Temp", "Anim",
-        "Editor", "Audio", "Script", "Net", "UI", "Nav", "Part"
+        "Editor", "Audio", "Script", "Net", "UI", "Nav", "Part", "Terr"
     };
     const uint64_t total_live = std::max<uint64_t>(1ULL, MemoryTracker::total_live_bytes());
     std::string tag_summary = "Tags:";
@@ -2472,6 +2557,8 @@ void EditorApp::shutdown() noexcept {
     play_state_ = EditorPlayState::Edit;
     pending_recovery_doc_.reset();
 
+    play_snapshot_.terrain_snapshots.clear();
+    undo_stack_.clear();
     collapsed_nodes_.clear();
     selected_entity_ = ecs::Entity::null();
     selected_entity_name_.clear();

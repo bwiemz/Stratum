@@ -40,6 +40,7 @@ std::string shape_type_to_string(ecs::ShapeType s) {
         case ecs::ShapeType::Box: return "box";
         case ecs::ShapeType::Capsule: return "capsule";
         case ecs::ShapeType::Plane: return "plane";
+        case ecs::ShapeType::Heightfield: return "heightfield";
     }
     return "box";
 }
@@ -49,6 +50,7 @@ Result<ecs::ShapeType> shape_type_from_string(std::string_view s) {
     if (s == "box") return ecs::ShapeType::Box;
     if (s == "capsule") return ecs::ShapeType::Capsule;
     if (s == "plane") return ecs::ShapeType::Plane;
+    if (s == "heightfield") return ecs::ShapeType::Heightfield;
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid physics shape type: " + std::string(s)));
 }
@@ -1389,6 +1391,213 @@ private:
         return {};
     }
 
+    Status parse_terrain(SceneTerrain& t) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "heightmap_uri" || key == "heightmap") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                t.heightmap_uri = std::move(*v);
+            } else if (key == "width") {
+                auto v = parse_number();
+                if (!v || *v < 2.0 || *v > 4096.0) return fail("Invalid terrain.width");
+                t.width = static_cast<uint32_t>(*v);
+            } else if (key == "depth") {
+                auto v = parse_number();
+                if (!v || *v < 2.0 || *v > 4096.0) return fail("Invalid terrain.depth");
+                t.depth = static_cast<uint32_t>(*v);
+            } else if (key == "world_size_x") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.world_size_x = static_cast<float>(*v);
+            } else if (key == "world_size_z") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.world_size_z = static_cast<float>(*v);
+            } else if (key == "height_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.height_scale = static_cast<float>(*v);
+            } else if (key == "procedural_seed" || key == "seed") {
+                auto v = parse_number();
+                if (!v || *v < 0.0) return fail("Invalid terrain.procedural_seed");
+                t.procedural_seed = static_cast<uint32_t>(*v);
+            } else if (key == "procedural_octaves" || key == "octaves") {
+                auto v = parse_number();
+                if (!v || *v < 1.0 || *v > 10.0) return fail("Invalid terrain.procedural_octaves");
+                t.procedural_octaves = static_cast<uint32_t>(*v);
+            } else if (key == "procedural_frequency" || key == "frequency") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.procedural_frequency = static_cast<float>(*v);
+            } else if (key == "procedural_lacunarity") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.procedural_lacunarity = static_cast<float>(*v);
+            } else if (key == "procedural_gain") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.procedural_gain = static_cast<float>(*v);
+            } else if (key == "procedural_ridge" || key == "ridge_weight") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.procedural_ridge = static_cast<float>(*v);
+            } else if (key == "flat_center_radius") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.flat_center_radius = static_cast<float>(*v);
+            } else if (key == "flat_center_blend") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.flat_center_blend = static_cast<float>(*v);
+            } else if (key == "flat_center_height") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.flat_center_height = static_cast<float>(*v);
+            } else if (key == "flat_center_xz") {
+                auto v = parse_float2();
+                if (!v) return std::unexpected(v.error());
+                t.flat_center_xz = *v;
+            } else if (key == "rock_slope_deg") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.rock_slope_deg = static_cast<float>(*v);
+            } else if (key == "snow_height_frac") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.snow_height_frac = static_cast<float>(*v);
+            } else if (key == "dirt_height_frac") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.dirt_height_frac = static_cast<float>(*v);
+            } else if (key == "layer_albedo") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for terrain.layer_albedo");
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    if (i > 0u) {
+                        (void)consume(',');
+                        skip_ws_and_comments();
+                    }
+                    auto c = parse_float3();
+                    if (!c) return std::unexpected(c.error());
+                    t.layer_albedo[i] = *c;
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                }
+                skip_ws_and_comments();
+                if (!consume(']')) return fail("Expected ']' for terrain.layer_albedo");
+            } else if (key == "layer_roughness") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for terrain.layer_roughness");
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    if (i > 0u) {
+                        (void)consume(',');
+                        skip_ws_and_comments();
+                    }
+                    auto n = parse_number();
+                    if (!n) return std::unexpected(n.error());
+                    t.layer_roughness[i] = static_cast<float>(*n);
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                }
+                skip_ws_and_comments();
+                if (!consume(']')) return fail("Expected ']' for terrain.layer_roughness");
+            } else if (key == "layer_metallic") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for terrain.layer_metallic");
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    if (i > 0u) {
+                        (void)consume(',');
+                        skip_ws_and_comments();
+                    }
+                    auto n = parse_number();
+                    if (!n) return std::unexpected(n.error());
+                    t.layer_metallic[i] = static_cast<float>(*n);
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                }
+                skip_ws_and_comments();
+                if (!consume(']')) return fail("Expected ']' for terrain.layer_metallic");
+            } else if (key == "layer_tiling") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for terrain.layer_tiling");
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    if (i > 0u) {
+                        (void)consume(',');
+                        skip_ws_and_comments();
+                    }
+                    auto n = parse_number();
+                    if (!n) return std::unexpected(n.error());
+                    t.layer_tiling[i] = static_cast<float>(*n);
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                }
+                skip_ws_and_comments();
+                if (!consume(']')) return fail("Expected ']' for terrain.layer_tiling");
+            } else if (key == "layer_albedo_uri") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for terrain.layer_albedo_uri");
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    if (i > 0u) {
+                        (void)consume(',');
+                        skip_ws_and_comments();
+                    }
+                    auto s = parse_string();
+                    if (!s) return std::unexpected(s.error());
+                    t.layer_albedo_uri[i] = std::move(*s);
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                }
+                skip_ws_and_comments();
+                if (!consume(']')) return fail("Expected ']' for terrain.layer_albedo_uri");
+            } else if (key == "lod_max_depth") {
+                auto v = parse_number();
+                if (!v || *v < 1.0 || *v > 6.0) return fail("Invalid terrain.lod_max_depth");
+                t.lod_max_depth = static_cast<uint32_t>(*v);
+            } else if (key == "leaf_grid_cells") {
+                auto v = parse_number();
+                if (!v || *v < 4.0 || *v > 256.0) return fail("Invalid terrain.leaf_grid_cells");
+                t.leaf_grid_cells = static_cast<uint32_t>(*v);
+            } else if (key == "lod_distance_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.lod_distance_scale = static_cast<float>(*v);
+            } else if (key == "geometric_error_threshold") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.geometric_error_threshold = static_cast<float>(*v);
+            } else if (key == "skirt_depth") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                t.skirt_depth = static_cast<float>(*v);
+            } else if (key == "visible") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                t.visible = *v;
+            } else if (key == "cast_shadows") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                t.cast_shadows = *v;
+            } else if (key == "enable_collider") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                t.enable_collider = *v;
+            } else {
+                return fail("Unknown terrain field: " + key);
+            }
+            return {};
+        });
+    }
+
     Result<uint32_t> parse_schema_version() {
         auto d = parse_number();
         if (!d) return std::unexpected(d.error());
@@ -1649,6 +1858,10 @@ private:
                 SceneParticleEmitter pe;
                 if (auto st = parse_particle_emitter(pe); !st) return st;
                 ent.particle_emitter = std::move(pe);
+            } else if (key == "terrain") {
+                SceneTerrain tr;
+                if (auto st = parse_terrain(tr); !st) return st;
+                ent.terrain = std::move(tr);
             } else if (key == "skeleton") {
                 SceneSkeleton sk;
                 if (auto st = parse_skeleton(sk); !st) return st;
@@ -2162,6 +2375,65 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         if (!pe.use_gpu_compute) out << ", use_gpu_compute: false";
         out << " }\n";
     }
+    if (e.terrain) {
+        const SceneTerrain& tr = *e.terrain;
+        out << inner << "terrain: { ";
+        if (!tr.heightmap_uri.empty()) {
+            out << "heightmap_uri: " << escape_st_string(tr.heightmap_uri) << ", ";
+        }
+        out << "width: " << tr.width
+            << ", depth: " << tr.depth
+            << ", world_size_x: " << format_float(tr.world_size_x)
+            << ", world_size_z: " << format_float(tr.world_size_z)
+            << ", height_scale: " << format_float(tr.height_scale)
+            << ", procedural_seed: " << tr.procedural_seed
+            << ", procedural_octaves: " << tr.procedural_octaves
+            << ", procedural_frequency: " << format_float(tr.procedural_frequency)
+            << ", procedural_lacunarity: " << format_float(tr.procedural_lacunarity)
+            << ", procedural_gain: " << format_float(tr.procedural_gain)
+            << ", procedural_ridge: " << format_float(tr.procedural_ridge);
+        if (tr.flat_center_radius > 0.0f || tr.flat_center_blend > 0.0f ||
+            tr.flat_center_height != 0.0f ||
+            tr.flat_center_xz.x != 0.0f || tr.flat_center_xz.y != 0.0f) {
+            out << ", flat_center_radius: " << format_float(tr.flat_center_radius)
+                << ", flat_center_blend: " << format_float(tr.flat_center_blend)
+                << ", flat_center_height: " << format_float(tr.flat_center_height)
+                << ", flat_center_xz: [" << format_float(tr.flat_center_xz.x) << ", "
+                << format_float(tr.flat_center_xz.y) << "]";
+        }
+        out << ", rock_slope_deg: " << format_float(tr.rock_slope_deg)
+            << ", snow_height_frac: " << format_float(tr.snow_height_frac)
+            << ", dirt_height_frac: " << format_float(tr.dirt_height_frac)
+            << ", layer_albedo: [" << format_f3(tr.layer_albedo[0]) << ", "
+            << format_f3(tr.layer_albedo[1]) << ", " << format_f3(tr.layer_albedo[2]) << ", "
+            << format_f3(tr.layer_albedo[3]) << "]"
+            << ", layer_roughness: [" << format_float(tr.layer_roughness[0]) << ", "
+            << format_float(tr.layer_roughness[1]) << ", " << format_float(tr.layer_roughness[2]) << ", "
+            << format_float(tr.layer_roughness[3]) << "]"
+            << ", layer_metallic: [" << format_float(tr.layer_metallic[0]) << ", "
+            << format_float(tr.layer_metallic[1]) << ", " << format_float(tr.layer_metallic[2]) << ", "
+            << format_float(tr.layer_metallic[3]) << "]"
+            << ", layer_tiling: [" << format_float(tr.layer_tiling[0]) << ", "
+            << format_float(tr.layer_tiling[1]) << ", " << format_float(tr.layer_tiling[2]) << ", "
+            << format_float(tr.layer_tiling[3]) << "]";
+        if (!tr.layer_albedo_uri[0].empty() || !tr.layer_albedo_uri[1].empty() ||
+            !tr.layer_albedo_uri[2].empty() || !tr.layer_albedo_uri[3].empty()) {
+            out << ", layer_albedo_uri: ["
+                << escape_st_string(tr.layer_albedo_uri[0]) << ", "
+                << escape_st_string(tr.layer_albedo_uri[1]) << ", "
+                << escape_st_string(tr.layer_albedo_uri[2]) << ", "
+                << escape_st_string(tr.layer_albedo_uri[3]) << "]";
+        }
+        out << ", lod_max_depth: " << tr.lod_max_depth
+            << ", leaf_grid_cells: " << tr.leaf_grid_cells
+            << ", lod_distance_scale: " << format_float(tr.lod_distance_scale)
+            << ", geometric_error_threshold: " << format_float(tr.geometric_error_threshold)
+            << ", skirt_depth: " << format_float(tr.skirt_depth)
+            << ", visible: " << (tr.visible ? "true" : "false")
+            << ", cast_shadows: " << (tr.cast_shadows ? "true" : "false")
+            << ", enable_collider: " << (tr.enable_collider ? "true" : "false")
+            << " }\n";
+    }
     if (e.skeleton) {
         const SceneSkeleton& sk = *e.skeleton;
         out << inner << "skeleton: { uri: " << escape_st_string(sk.uri)
@@ -2553,6 +2825,55 @@ JsonValue entity_to_json(const SceneEntity& e) {
         pej.set("enabled", pe.enabled);
         pej.set("use_gpu_compute", pe.use_gpu_compute);
         ej.set("particle_emitter", std::move(pej));
+    }
+    if (e.terrain) {
+        const SceneTerrain& tr = *e.terrain;
+        JsonValue tj = JsonValue::make_object();
+        if (!tr.heightmap_uri.empty()) tj.set("heightmap_uri", tr.heightmap_uri);
+        tj.set("width", tr.width);
+        tj.set("depth", tr.depth);
+        tj.set("world_size_x", tr.world_size_x);
+        tj.set("world_size_z", tr.world_size_z);
+        tj.set("height_scale", tr.height_scale);
+        tj.set("procedural_seed", tr.procedural_seed);
+        tj.set("procedural_octaves", tr.procedural_octaves);
+        tj.set("procedural_frequency", tr.procedural_frequency);
+        tj.set("procedural_lacunarity", tr.procedural_lacunarity);
+        tj.set("procedural_gain", tr.procedural_gain);
+        tj.set("procedural_ridge", tr.procedural_ridge);
+        tj.set("flat_center_radius", tr.flat_center_radius);
+        tj.set("flat_center_blend", tr.flat_center_blend);
+        tj.set("flat_center_height", tr.flat_center_height);
+        tj.set("flat_center_xz", f2_to_json(tr.flat_center_xz));
+        tj.set("rock_slope_deg", tr.rock_slope_deg);
+        tj.set("snow_height_frac", tr.snow_height_frac);
+        tj.set("dirt_height_frac", tr.dirt_height_frac);
+        JsonValue la = JsonValue::make_array();
+        JsonValue lr = JsonValue::make_array();
+        JsonValue lm = JsonValue::make_array();
+        JsonValue lt = JsonValue::make_array();
+        JsonValue lu = JsonValue::make_array();
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            la.push_back(f3_to_json(tr.layer_albedo[i]));
+            lr.push_back(tr.layer_roughness[i]);
+            lm.push_back(tr.layer_metallic[i]);
+            lt.push_back(tr.layer_tiling[i]);
+            lu.push_back(tr.layer_albedo_uri[i]);
+        }
+        tj.set("layer_albedo", std::move(la));
+        tj.set("layer_roughness", std::move(lr));
+        tj.set("layer_metallic", std::move(lm));
+        tj.set("layer_tiling", std::move(lt));
+        tj.set("layer_albedo_uri", std::move(lu));
+        tj.set("lod_max_depth", tr.lod_max_depth);
+        tj.set("leaf_grid_cells", tr.leaf_grid_cells);
+        tj.set("lod_distance_scale", tr.lod_distance_scale);
+        tj.set("geometric_error_threshold", tr.geometric_error_threshold);
+        tj.set("skirt_depth", tr.skirt_depth);
+        tj.set("visible", tr.visible);
+        tj.set("cast_shadows", tr.cast_shadows);
+        tj.set("enable_collider", tr.enable_collider);
+        ej.set("terrain", std::move(tj));
     }
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
@@ -3007,6 +3328,75 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = pej->find("enabled"); v && v->is_bool()) pe.enabled = v->bool_val;
         if (const auto* v = pej->find("use_gpu_compute"); v && v->is_bool()) pe.use_gpu_compute = v->bool_val;
         e.particle_emitter = std::move(pe);
+    }
+    if (const auto* tj = ej.find("terrain"); tj && tj->is_object()) {
+        SceneTerrain tr{};
+        auto safe_u32 = [](const JsonValue* v) -> uint32_t {
+            if (!v || !v->is_number() || !std::isfinite(v->number_val) || v->number_val < 0.0) return 0u;
+            const double d = std::min(v->number_val, static_cast<double>(UINT32_MAX));
+            return static_cast<uint32_t>(d);
+        };
+        if (const auto* v = tj->find("heightmap_uri"); v && v->is_string()) tr.heightmap_uri = v->string_val;
+        if (const auto* v = tj->find("width"); v && v->is_number()) tr.width = safe_u32(v);
+        if (const auto* v = tj->find("depth"); v && v->is_number()) tr.depth = safe_u32(v);
+        if (const auto* v = tj->find("world_size_x"); v) { auto r = json_to_f1(v, "terrain.world_size_x"); if (!r) return std::unexpected(r.error()); tr.world_size_x = *r; }
+        if (const auto* v = tj->find("world_size_z"); v) { auto r = json_to_f1(v, "terrain.world_size_z"); if (!r) return std::unexpected(r.error()); tr.world_size_z = *r; }
+        if (const auto* v = tj->find("height_scale"); v) { auto r = json_to_f1(v, "terrain.height_scale"); if (!r) return std::unexpected(r.error()); tr.height_scale = *r; }
+        if (const auto* v = tj->find("procedural_seed"); v && v->is_number()) tr.procedural_seed = safe_u32(v);
+        if (const auto* v = tj->find("procedural_octaves"); v && v->is_number()) tr.procedural_octaves = safe_u32(v);
+        if (const auto* v = tj->find("procedural_frequency"); v) { auto r = json_to_f1(v, "terrain.procedural_frequency"); if (!r) return std::unexpected(r.error()); tr.procedural_frequency = *r; }
+        if (const auto* v = tj->find("procedural_lacunarity"); v) { auto r = json_to_f1(v, "terrain.procedural_lacunarity"); if (!r) return std::unexpected(r.error()); tr.procedural_lacunarity = *r; }
+        if (const auto* v = tj->find("procedural_gain"); v) { auto r = json_to_f1(v, "terrain.procedural_gain"); if (!r) return std::unexpected(r.error()); tr.procedural_gain = *r; }
+        if (const auto* v = tj->find("procedural_ridge"); v) { auto r = json_to_f1(v, "terrain.procedural_ridge"); if (!r) return std::unexpected(r.error()); tr.procedural_ridge = *r; }
+        if (const auto* v = tj->find("flat_center_radius"); v) { auto r = json_to_f1(v, "terrain.flat_center_radius"); if (!r) return std::unexpected(r.error()); tr.flat_center_radius = *r; }
+        if (const auto* v = tj->find("flat_center_blend"); v) { auto r = json_to_f1(v, "terrain.flat_center_blend"); if (!r) return std::unexpected(r.error()); tr.flat_center_blend = *r; }
+        if (const auto* v = tj->find("flat_center_height"); v) { auto r = json_to_f1(v, "terrain.flat_center_height"); if (!r) return std::unexpected(r.error()); tr.flat_center_height = *r; }
+        if (const auto* v = tj->find("flat_center_xz"); v) { auto r = json_to_f2(v, "terrain.flat_center_xz"); if (!r) return std::unexpected(r.error()); tr.flat_center_xz = *r; }
+        if (const auto* v = tj->find("rock_slope_deg"); v) { auto r = json_to_f1(v, "terrain.rock_slope_deg"); if (!r) return std::unexpected(r.error()); tr.rock_slope_deg = *r; }
+        if (const auto* v = tj->find("snow_height_frac"); v) { auto r = json_to_f1(v, "terrain.snow_height_frac"); if (!r) return std::unexpected(r.error()); tr.snow_height_frac = *r; }
+        if (const auto* v = tj->find("dirt_height_frac"); v) { auto r = json_to_f1(v, "terrain.dirt_height_frac"); if (!r) return std::unexpected(r.error()); tr.dirt_height_frac = *r; }
+        if (const auto* v = tj->find("layer_albedo"); v && v->is_array()) {
+            for (size_t i = 0u; i < std::min<size_t>(4u, v->array_val.size()); ++i) {
+                auto r = json_to_f3(&v->array_val[i], "terrain.layer_albedo");
+                if (!r) return std::unexpected(r.error());
+                tr.layer_albedo[i] = *r;
+            }
+        }
+        if (const auto* v = tj->find("layer_roughness"); v && v->is_array()) {
+            for (size_t i = 0u; i < std::min<size_t>(4u, v->array_val.size()); ++i) {
+                auto r = json_to_f1(&v->array_val[i], "terrain.layer_roughness");
+                if (!r) return std::unexpected(r.error());
+                tr.layer_roughness[i] = *r;
+            }
+        }
+        if (const auto* v = tj->find("layer_metallic"); v && v->is_array()) {
+            for (size_t i = 0u; i < std::min<size_t>(4u, v->array_val.size()); ++i) {
+                auto r = json_to_f1(&v->array_val[i], "terrain.layer_metallic");
+                if (!r) return std::unexpected(r.error());
+                tr.layer_metallic[i] = *r;
+            }
+        }
+        if (const auto* v = tj->find("layer_tiling"); v && v->is_array()) {
+            for (size_t i = 0u; i < std::min<size_t>(4u, v->array_val.size()); ++i) {
+                auto r = json_to_f1(&v->array_val[i], "terrain.layer_tiling");
+                if (!r) return std::unexpected(r.error());
+                tr.layer_tiling[i] = *r;
+            }
+        }
+        if (const auto* v = tj->find("layer_albedo_uri"); v && v->is_array()) {
+            for (size_t i = 0u; i < std::min<size_t>(4u, v->array_val.size()); ++i) {
+                if (v->array_val[i].is_string()) tr.layer_albedo_uri[i] = v->array_val[i].string_val;
+            }
+        }
+        if (const auto* v = tj->find("lod_max_depth"); v && v->is_number()) tr.lod_max_depth = safe_u32(v);
+        if (const auto* v = tj->find("leaf_grid_cells"); v && v->is_number()) tr.leaf_grid_cells = safe_u32(v);
+        if (const auto* v = tj->find("lod_distance_scale"); v) { auto r = json_to_f1(v, "terrain.lod_distance_scale"); if (!r) return std::unexpected(r.error()); tr.lod_distance_scale = *r; }
+        if (const auto* v = tj->find("geometric_error_threshold"); v) { auto r = json_to_f1(v, "terrain.geometric_error_threshold"); if (!r) return std::unexpected(r.error()); tr.geometric_error_threshold = *r; }
+        if (const auto* v = tj->find("skirt_depth"); v) { auto r = json_to_f1(v, "terrain.skirt_depth"); if (!r) return std::unexpected(r.error()); tr.skirt_depth = *r; }
+        if (const auto* v = tj->find("visible"); v && v->is_bool()) tr.visible = v->bool_val;
+        if (const auto* v = tj->find("cast_shadows"); v && v->is_bool()) tr.cast_shadows = v->bool_val;
+        if (const auto* v = tj->find("enable_collider"); v && v->is_bool()) tr.enable_collider = v->bool_val;
+        e.terrain = std::move(tr);
     }
     if (const auto* skj = ej.find("skeleton")) {
         SceneSkeleton sk;
@@ -3893,6 +4283,42 @@ Status validate_scene(const SceneDocument& doc) {
                                                   "Invalid particle_emitter parameters on entity: " + e.name));
             }
         }
+        if (e.terrain) {
+            const SceneTerrain& tr = *e.terrain;
+            if (tr.width < 2u || tr.width > 4096u || tr.depth < 2u || tr.depth > 4096u ||
+                !std::isfinite(tr.world_size_x) || tr.world_size_x <= 0.0f ||
+                !std::isfinite(tr.world_size_z) || tr.world_size_z <= 0.0f ||
+                !std::isfinite(tr.height_scale) || tr.height_scale <= 0.0f ||
+                tr.procedural_octaves < 1u || tr.procedural_octaves > 10u ||
+                !std::isfinite(tr.procedural_frequency) || tr.procedural_frequency <= 0.0f ||
+                !std::isfinite(tr.procedural_lacunarity) || tr.procedural_lacunarity <= 0.0f ||
+                !std::isfinite(tr.procedural_gain) || tr.procedural_gain < 0.0f ||
+                !std::isfinite(tr.procedural_ridge) || tr.procedural_ridge < 0.0f || tr.procedural_ridge > 1.0f ||
+                !std::isfinite(tr.flat_center_radius) || tr.flat_center_radius < 0.0f ||
+                !std::isfinite(tr.flat_center_blend) || tr.flat_center_blend < 0.0f ||
+                !std::isfinite(tr.flat_center_height) ||
+                !std::isfinite(tr.flat_center_xz.x) || !std::isfinite(tr.flat_center_xz.y) ||
+                !std::isfinite(tr.rock_slope_deg) || tr.rock_slope_deg <= 0.0f || tr.rock_slope_deg >= 90.0f ||
+                !std::isfinite(tr.snow_height_frac) || tr.snow_height_frac < 0.0f || tr.snow_height_frac > 1.0f ||
+                !std::isfinite(tr.dirt_height_frac) || tr.dirt_height_frac < 0.0f || tr.dirt_height_frac > 1.0f ||
+                tr.lod_max_depth < 1u || tr.lod_max_depth > 6u ||
+                tr.leaf_grid_cells < 4u || tr.leaf_grid_cells > 256u ||
+                !std::isfinite(tr.lod_distance_scale) || tr.lod_distance_scale <= 0.0f ||
+                !std::isfinite(tr.geometric_error_threshold) || tr.geometric_error_threshold < 0.0f ||
+                !std::isfinite(tr.skirt_depth) || tr.skirt_depth < 0.0f) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid terrain parameters on entity: " + e.name));
+            }
+            for (uint32_t li = 0u; li < 4u; ++li) {
+                if (!is_finite_f3(tr.layer_albedo[li]) ||
+                    !std::isfinite(tr.layer_roughness[li]) || tr.layer_roughness[li] < 0.0f || tr.layer_roughness[li] > 1.0f ||
+                    !std::isfinite(tr.layer_metallic[li]) || tr.layer_metallic[li] < 0.0f || tr.layer_metallic[li] > 1.0f ||
+                    !std::isfinite(tr.layer_tiling[li]) || tr.layer_tiling[li] <= 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                      "Invalid terrain layer PBR parameters on entity: " + e.name));
+                }
+            }
+        }
     }
 
     // Validate prefab instances and include them in the shared name/parent namespace
@@ -4010,6 +4436,11 @@ void collect_world_asset_refs(const ecs::World& world,
     world.each<ecs::ParticleEmitterComponent>([&](ecs::Entity, const ecs::ParticleEmitterComponent& pe) {
         if (pe.texture_asset_id != 0) out_textures.insert(pe.texture_asset_id);
     });
+    world.each<ecs::TerrainComponent>([&](ecs::Entity, const ecs::TerrainComponent& tc) {
+        for (uint64_t tid : tc.layer_albedo_tex_id) {
+            if (tid != 0u) out_textures.insert(tid);
+        }
+    });
 }
 
 std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
@@ -4046,6 +4477,12 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
         }
         if (e.particle_emitter) {
             add_dep(e.particle_emitter->texture_uri);
+        }
+        if (e.terrain) {
+            add_dep(e.terrain->heightmap_uri);
+            for (const std::string& luri : e.terrain->layer_albedo_uri) {
+                add_dep(luri);
+            }
         }
     }
     for (const ScenePrefabInstance& pi : doc.prefab_instances) {

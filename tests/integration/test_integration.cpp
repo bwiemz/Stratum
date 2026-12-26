@@ -5515,6 +5515,104 @@ STRATUM_TEST(chained_rank16_profiler_live_citadel_demo_chrome_trace_and_replay_e
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank17_terrain_live_citadel_demo_ab_profile_and_replay_e2e) {
+    TempDir tmp("stratum_integ_rank17_terrain");
+    const fs::path ppm_on = tmp.path / "citadel_terrain_on.ppm";
+    const fs::path ppm_off = tmp.path / "citadel_terrain_off.ppm";
+    const fs::path ppm_rep = tmp.path / "citadel_terrain_replay.ppm";
+    const fs::path replay_file = tmp.path / "citadel_terrain.streplay";
+    const fs::path trace_file = tmp.path / "citadel_terrain_trace.json";
+
+    auto extract_metric = [](const std::string& text, const std::string& key, double& out) -> bool {
+        const std::string pat = key + "=";
+        const size_t pos = text.find(pat);
+        if (pos == std::string::npos) return false;
+        const char* start = text.c_str() + pos + pat.size();
+        char* end = nullptr;
+        out = std::strtod(start, &end);
+        return end != start;
+    };
+
+    // 1. Live `stratum_demo` with Rank 17 CDLOD Citadel Landscape + Ranks 1..16 + Chrome Trace + Replay
+    {
+        std::string out_on;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--dump-ppm", ppm_on.string(),
+            "--replay-out", replay_file.string(),
+            "--profile-trace", trace_file.string()
+        }, {}, &out_on), 0);
+
+        STRATUM_EXPECT_TRUE(out_on.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("live_bytes=0") != std::string::npos);
+
+        double t_chunks = 0.0, t_lods = 0.0, t_height = 0.0, prof_frames = 0.0, nav_polys = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "terrain_chunks", t_chunks));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "terrain_lods", t_lods));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "terrain_height", t_height));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "prof_frames", prof_frames));
+        STRATUM_EXPECT_TRUE(extract_metric(out_on, "nav_polys", nav_polys));
+
+        STRATUM_EXPECT_TRUE(t_chunks >= 4.0);
+        STRATUM_EXPECT_TRUE(t_lods >= 2.0);
+        STRATUM_EXPECT_TRUE(t_height > 0.2);
+        STRATUM_EXPECT_EQ(prof_frames, 60.0);
+        STRATUM_EXPECT_TRUE(nav_polys >= 50.0);
+        STRATUM_EXPECT_TRUE(fs::exists(trace_file) && fs::file_size(trace_file) > 1024u);
+        expect_valid_nonuniform_ppm(ppm_on, 640, 360);
+    }
+
+    // 2. Visual A/B comparison against `--no-terrain`: landscape MUST visibly transform the scene!
+    {
+        std::string out_off;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--no-terrain",
+            "--dump-ppm", ppm_off.string()
+        }, {}, &out_off), 0);
+
+        STRATUM_EXPECT_TRUE(out_off.find("terrain_chunks=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(ppm_off, 640, 360);
+
+        auto cmp_ab = stratum::test::compare_ppm(ppm_on, ppm_off);
+        STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+        if (cmp_ab) {
+            STRATUM_EXPECT_TRUE(cmp_ab->dimensions_match);
+            STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.95);
+        }
+    }
+
+    // 3. Bit-exact `.streplay` playback parity with Rank 17 terrain active!
+    {
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-in", replay_file.string(),
+            "--dump-ppm", ppm_rep.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_rep = stratum::test::compare_ppm(ppm_on, ppm_rep);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/terrain_brush.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,10 @@ struct EditorCommandContext {
 
     // Optional selection list updated by add/delete/duplicate/paste commands if provided.
     std::vector<std::string>* selected_names = nullptr;
+
+    // Optional callback invoked after TerrainBrushCommand mutates a TerrainComponent in-place
+    // (allows EditorApp/Runtime to refresh PhysicsWorld heightfield AABB & wake sleeping bodies).
+    std::function<void(ecs::Entity entity, const AABB& dirty_world_aabb)> on_terrain_edited;
 };
 
 [[nodiscard]] std::string generate_unique_entity_name(const scene::SceneDocument& doc,
@@ -348,6 +353,29 @@ public:
 private:
     std::string label_;
     std::vector<std::unique_ptr<IEditorCommand>> children_;
+};
+
+class TerrainBrushCommand final : public IEditorCommand {
+public:
+    TerrainBrushCommand(std::string entity_name,
+                        terrain::TerrainBrushDelta delta,
+                        uint64_t merge_token = 0u,
+                        std::string action_label = "Terrain Brush");
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const terrain::TerrainBrushDelta& delta() const noexcept { return delta_; }
+
+private:
+    [[nodiscard]] Status apply_direction(EditorCommandContext& ctx, bool use_after);
+
+    std::string entity_name_;
+    terrain::TerrainBrushDelta delta_{};
+    uint64_t merge_token_ = 0u;
+    std::string label_;
+    std::weak_ptr<const terrain::TerrainData> last_applied_data_{};
 };
 
 } // namespace stratum::editor

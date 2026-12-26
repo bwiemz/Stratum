@@ -935,6 +935,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, std::string> packed_buffer_filenames;
     std::unordered_map<std::string, PackedAssetInfo> packed_audio;
     std::unordered_map<std::string, PackedAssetInfo> packed_scripts;
+    std::unordered_map<std::string, PackedAssetInfo> packed_terrain;
     std::unordered_map<std::string, PackedAssetInfo> packed_prefabs;
     std::vector<PackedAssetInfo> packed_list;
 
@@ -1369,6 +1370,16 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         }
         if (e.script && !e.script->uri.empty()) {
             if (auto st = pack_copied_dep(e.script->uri, "script", packed_scripts, cur_base_dir, strip_assets_prefix); !st) return st;
+        }
+        if (e.terrain) {
+            if (!e.terrain->heightmap_uri.empty()) {
+                if (auto st = pack_copied_dep(e.terrain->heightmap_uri, "terrain", packed_terrain, cur_base_dir, strip_assets_prefix); !st) return st;
+            }
+            for (std::string& luri : e.terrain->layer_albedo_uri) {
+                if (!luri.empty()) {
+                    if (auto st = pack_texture_slot(luri, true, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+            }
         }
         return {};
     };

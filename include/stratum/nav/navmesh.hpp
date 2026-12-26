@@ -7,6 +7,7 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/json.hpp"
+#include "stratum/terrain/terrain_data.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -98,6 +99,9 @@ struct NavGeometryInput {
     void add_box(Vec3 center, Vec3 half_extents, Quat rotation = Quat::identity());
     void add_cylinder(Vec3 base_center, float radius, float height, uint32_t segments = 16u);
     void add_mesh(const assets::MeshData& mesh, const Mat4& world_matrix);
+    void add_terrain(const terrain::TerrainData& terrain,
+                     Vec3 world_offset = Vec3::zero(),
+                     uint32_t stride = 1u);
 };
 
 // Collects static walkable geometry and static solid obstacles from ECS world + AssetRegistry,

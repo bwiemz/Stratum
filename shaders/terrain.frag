@@ -1,0 +1,438 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(location = 0) in vec3 in_world_pos;
+layout(location = 1) in vec3 in_world_normal;
+layout(location = 2) in vec2 in_uv;
+layout(location = 3) in vec4 in_splat;
+layout(location = 4) in vec4 in_curr_clip;
+layout(location = 5) in vec4 in_prev_clip;
+
+layout(location = 0) out vec4 out_hdr_color;
+layout(location = 1) out vec2 out_velocity;
+layout(location = 2) out vec4 out_normal_roughness;
+
+const uint kMaxCascades = 4u;
+const uint kMaxLocalShadowSlots = 16u;
+const float PI = 3.14159265359;
+
+struct GpuLightData {
+    vec4 pos_range;
+    vec4 dir_type;
+    vec4 color_intensity;
+    vec4 spot_area_params;
+    vec4 area_right;
+    vec4 area_up;
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(set = 0, binding = 4) uniform sampler2D shadow_map;
+layout(set = 0, binding = 5) uniform sampler3D gi_probes;
+
+layout(std140, set = 0, binding = 7) uniform LightingUBO {
+    mat4 csm_view_proj[kMaxCascades];
+    vec4 csm_splits;
+    mat4 local_shadow_vp[kMaxLocalShadowSlots];
+    vec4 local_shadow_uv[kMaxLocalShadowSlots];
+    vec4 fog_params;      // x=density, y=height_falloff, z=start_dist, w=ibl_intensity
+    vec4 fog_color;       // xyz=color, w=max_opacity
+    vec4 cluster_params;  // x=near, y=far, z=grid_x, w=grid_y
+    uint cluster_z;
+    uint light_count;
+    uint csm_enabled;
+    uint ibl_enabled;
+    uint local_shadow_count;
+    uint csm_shadow_res;
+    uint atlas_shadow_res;
+    uint pad;
+} lgt;
+
+layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
+    GpuLightData lights[];
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer ClusterHeaderBuffer {
+    uvec4 cluster_headers[];
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer ClusterIndexBuffer {
+    uint cluster_indices[];
+};
+
+layout(set = 0, binding = 11) uniform sampler2DArray csm_shadow_map;
+layout(set = 0, binding = 12) uniform sampler2D local_shadow_atlas;
+layout(set = 0, binding = 13) uniform samplerCube ibl_irradiance;
+layout(set = 0, binding = 14) uniform samplerCube ibl_prefilter;
+layout(set = 0, binding = 15) uniform sampler2D ibl_brdf_lut;
+
+layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
+
+layout(std140, set = 2, binding = 0) uniform TerrainUBO {
+    mat4 model;
+    vec4 layer_albedo[4];
+    vec4 layer_pbr[4]; // x=roughness, y=metallic, z=tiling, w=float(bindless_tex_slot)
+} terrain_ubo;
+
+float distribution_ggx(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotH2 = NdotH * NdotH;
+    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return a2 / max(PI * denom * denom, 1e-5);
+}
+
+float geometry_schlick_ggx(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+}
+
+float geometry_smith(vec3 N, vec3 V, vec3 L, float roughness) {
+    return geometry_schlick_ggx(max(dot(N, V), 0.0), roughness) *
+           geometry_schlick_ggx(max(dot(N, L), 0.0), roughness);
+}
+
+vec3 fresnel_schlick(float cos_theta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnel_schlick_roughness(float cos_theta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+vec3 eval_terrain_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance,
+                       vec3 albedo, float metallic, float roughness) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 H_raw = V + L;
+    float H_len_sq = dot(H_raw, H_raw);
+    vec3 H = (H_len_sq > 1e-8) ? (H_raw * inversesqrt(H_len_sq)) : N;
+    float VdotH = max(dot(V, H), 0.0);
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float NDF = distribution_ggx(N, H, roughness);
+    float G = geometry_smith(N, V, L, roughness);
+    vec3 F = fresnel_schlick(VdotH, F0);
+    vec3 spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI + spec) * radiance * NdotL;
+}
+
+float sample_shadow_pcf4_single(vec3 world_pos, vec3 N, vec3 L) {
+    vec4 light_clip = ubo.light_view_proj * vec4(world_pos, 1.0);
+    if (light_clip.w <= 0.0) return 1.0;
+    vec3 proj_coords = light_clip.xyz / light_clip.w;
+    vec2 uv = proj_coords.xy * 0.5 + 0.5;
+    float current_depth = proj_coords.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || current_depth < 0.0 || current_depth > 1.0) {
+        return 1.0;
+    }
+    float base_bias = ubo.sun_color.w;
+    float bias = max(base_bias * (1.0 - max(dot(N, L), 0.0)), base_bias * 0.25);
+    vec2 texel = vec2(1.0 / float(max(ubo.shadow_res, 1u)));
+    const vec2 offsets[4] = vec2[4](
+        vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(-0.5, 0.5), vec2(0.5, 0.5)
+    );
+    float vis = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float d = texture(shadow_map, uv + offsets[i] * texel).r;
+        vis += (current_depth - bias <= d) ? 1.0 : 0.0;
+    }
+    return vis * 0.25;
+}
+
+float sample_csm_shadow(vec3 world_pos, float linear_depth, vec3 N, vec3 L) {
+    if (lgt.csm_enabled == 2u) return 1.0;
+    if (lgt.csm_enabled == 0u) return sample_shadow_pcf4_single(world_pos, N, L);
+
+    uint cascade = 3u;
+    if (linear_depth <= lgt.csm_splits.x) cascade = 0u;
+    else if (linear_depth <= lgt.csm_splits.y) cascade = 1u;
+    else if (linear_depth <= lgt.csm_splits.z) cascade = 2u;
+
+    vec4 light_clip = lgt.csm_view_proj[cascade] * vec4(world_pos, 1.0);
+    if (light_clip.w <= 0.0) return 1.0;
+    vec3 proj_coords = light_clip.xyz / light_clip.w;
+    vec2 uv = proj_coords.xy * 0.5 + 0.5;
+    float current_depth = proj_coords.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || current_depth < 0.0 || current_depth > 1.0) {
+        return 1.0;
+    }
+    float base_bias = ubo.sun_color.w * (1.0 + float(cascade) * 0.45);
+    float bias = max(base_bias * (1.0 - max(dot(N, L), 0.0)), base_bias * 0.25);
+    vec2 texel = vec2(1.0 / float(max(lgt.csm_shadow_res, 1u)));
+    const vec2 offsets[4] = vec2[4](
+        vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(-0.5, 0.5), vec2(0.5, 0.5)
+    );
+    float vis = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float d = texture(csm_shadow_map, vec3(uv + offsets[i] * texel, float(cascade))).r;
+        vis += (current_depth - bias <= d) ? 1.0 : 0.0;
+    }
+    return vis * 0.25;
+}
+
+float sample_local_atlas_shadow(uint slot, vec3 world_pos, vec3 N, vec3 L, float base_bias) {
+    if (slot >= kMaxLocalShadowSlots || slot >= lgt.local_shadow_count) return 1.0;
+    vec4 clip = lgt.local_shadow_vp[slot] * vec4(world_pos, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    float depth = ndc.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) return 1.0;
+    vec4 rect = lgt.local_shadow_uv[slot];
+    vec2 texel = vec2(1.0 / float(max(lgt.atlas_shadow_res, 1u)));
+    vec2 min_uv = rect.xy + texel;
+    vec2 max_uv = rect.xy + rect.zw - texel;
+    vec2 atlas_uv = clamp(rect.xy + uv * rect.zw, min_uv, max_uv);
+    float bias = max(base_bias * (1.0 - max(dot(N, L), 0.0)), base_bias * 0.25);
+    const vec2 offsets[4] = vec2[4](
+        vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(-0.5, 0.5), vec2(0.5, 0.5)
+    );
+    float vis = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 suv = clamp(atlas_uv + offsets[i] * texel, min_uv, max_uv);
+        float d = texture(local_shadow_atlas, suv).r;
+        vis += (depth - bias <= d) ? 1.0 : 0.0;
+    }
+    return vis * 0.25;
+}
+
+uint select_point_shadow_face(vec3 light_to_frag) {
+    vec3 a = abs(light_to_frag);
+    if (a.x >= a.y && a.x >= a.z) return light_to_frag.x >= 0.0 ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return light_to_frag.y >= 0.0 ? 2u : 3u;
+    return light_to_frag.z >= 0.0 ? 4u : 5u;
+}
+
+float smooth_dist_atten(float dist, float range) {
+    if (range <= 1e-5 || dist >= range) return 0.0;
+    float r = dist / range;
+    float r2 = r * r;
+    float w = max(1.0 - r2 * r2, 0.0);
+    return (w * w) / (dist * dist + 1.0);
+}
+
+float eval_height_fog(vec3 cam_pos, vec3 world_pos) {
+    float density = lgt.fog_params.x;
+    if (density <= 0.0) return 0.0;
+    vec3 delta = world_pos - cam_pos;
+    float dist = length(delta);
+    float start_d = max(lgt.fog_params.z, 0.0);
+    if (dist <= start_d || dist <= 1e-5) return 0.0;
+
+    float eff_dist = dist - start_d;
+    float falloff = max(lgt.fog_params.y, 0.0);
+    float ray_y = delta.y / dist;
+    float start_y = cam_pos.y + ray_y * start_d;
+
+    float optical_depth = 0.0;
+    if (falloff <= 1e-5) {
+        optical_depth = density * eff_dist;
+    } else {
+        float exp_start = exp(-clamp(falloff * start_y, -40.0, 40.0));
+        float dy_scaled = falloff * (ray_y * eff_dist);
+        if (abs(dy_scaled) < 1e-4) {
+            optical_depth = density * exp_start * eff_dist;
+        } else {
+            float factor = (1.0 - exp(-clamp(dy_scaled, -40.0, 40.0))) / dy_scaled;
+            optical_depth = density * exp_start * eff_dist * factor;
+        }
+    }
+    return clamp(1.0 - exp(-max(optical_depth, 0.0)), 0.0, clamp(lgt.fog_color.w, 0.0, 1.0));
+}
+
+// Deterministic multi-scale surface micro-variation for rich untextured terrain layers
+float procedural_micro_detail(vec2 uv, float seed) {
+    vec2 p = uv * 6.2831853 + vec2(seed * 13.7, seed * 7.3);
+    float g1 = sin(p.x) * cos(p.y);
+    float g2 = sin(p.x * 2.3 + p.y * 1.7 + seed) * 0.5;
+    return clamp(0.92 + 0.08 * (g1 * 0.65 + g2 * 0.35), 0.80, 1.08);
+}
+
+void main() {
+    // Normalize 4-layer splat weights
+    vec4 w = max(in_splat, vec4(0.0));
+    float wsum = w.x + w.y + w.z + w.w;
+    w = (wsum > 1e-5) ? (w / wsum) : vec4(1.0, 0.0, 0.0, 0.0);
+
+    vec3 albedo = vec3(0.0);
+    float roughness = 0.0;
+    float metallic = 0.0;
+
+    float weights[4] = float[4](w.x, w.y, w.z, w.w);
+    for (int i = 0; i < 4; ++i) {
+        float wi = weights[i];
+        if (wi <= 1e-4) continue;
+        vec4 lp = terrain_ubo.layer_pbr[i];
+        vec2 luv = in_uv * max(lp.z, 0.1);
+        vec3 la = terrain_ubo.layer_albedo[i].rgb;
+        uint tex_slot = uint(max(lp.w, 0.0) + 0.5);
+        if (tex_slot > 0u) {
+            la *= texture(bindless_textures[nonuniformEXT(tex_slot)], luv).rgb;
+        } else {
+            la *= procedural_micro_detail(luv, float(i) + 1.0);
+        }
+        albedo += la * wi;
+        roughness += clamp(lp.x, 0.05, 1.0) * wi;
+        metallic += clamp(lp.y, 0.0, 1.0) * wi;
+    }
+
+    roughness = clamp(roughness, 0.05, 1.0);
+    metallic = clamp(metallic, 0.0, 1.0);
+
+    vec3 N = normalize(in_world_normal);
+    vec3 V = normalize(ubo.camera_pos.xyz - in_world_pos);
+    vec3 R = reflect(-V, N);
+
+    vec3 view_pos = (ubo.view * vec4(in_world_pos, 1.0)).xyz;
+    float linear_depth = max(-view_pos.z, lgt.cluster_params.x);
+
+    // 1. Directional Sun + 4-Cascade CSM / Shadow Map
+    vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+    float sun_shadow = sample_csm_shadow(in_world_pos, linear_depth, N, L_sun);
+    vec3 sun_radiance = ubo.sun_color.rgb * ubo.sun_dir.w * sun_shadow;
+    vec3 direct = eval_terrain_brdf(N, V, L_sun, sun_radiance, albedo, metallic, roughness);
+
+    // 2. Clustered Forward+ Local Lights (Point, Spot, Rectangular Area)
+    if (lgt.light_count > 0u) {
+        uint gx = uint(max(lgt.cluster_params.z, 1.0));
+        uint gy = uint(max(lgt.cluster_params.w, 1.0));
+        uint gz = max(lgt.cluster_z, 1u);
+        uint cx = clamp(uint(gl_FragCoord.x / float(max(ubo.width, 1u)) * float(gx)), 0u, gx - 1u);
+        uint cy = clamp(uint(gl_FragCoord.y / float(max(ubo.height, 1u)) * float(gy)), 0u, gy - 1u);
+        float near_z = max(lgt.cluster_params.x, 0.01);
+        float far_z = max(lgt.cluster_params.y, near_z + 0.1);
+        float z_norm = log(clamp(linear_depth, near_z, far_z) / near_z) / max(log(far_z / near_z), 1e-5);
+        uint cz = clamp(uint(floor(z_norm * float(gz))), 0u, gz - 1u);
+
+        uint cidx = cx + cy * gx + cz * (gx * gy);
+        uvec4 hdr = cluster_headers[cidx];
+
+        for (uint i = 0u; i < hdr.y; ++i) {
+            uint li = cluster_indices[hdr.x + i];
+            GpuLightData ld = lights[li];
+            uint ltype = uint(ld.dir_type.w + 0.5);
+            vec3 light_col = ld.color_intensity.rgb * ld.color_intensity.w;
+            int shadow_slot = int(floor(ld.area_right.w + 0.5));
+
+            if (ltype == 0u) {
+                vec3 to_l = ld.pos_range.xyz - in_world_pos;
+                float dist = length(to_l);
+                float atten = smooth_dist_atten(dist, ld.pos_range.w);
+                if (atten > 1e-5) {
+                    vec3 L = to_l / max(dist, 1e-5);
+                    float vis = 1.0;
+                    if (shadow_slot >= 0) {
+                        uint face = select_point_shadow_face(in_world_pos - ld.pos_range.xyz);
+                        vis = sample_local_atlas_shadow(uint(shadow_slot) + face, in_world_pos, N, L, ld.area_up.w);
+                    }
+                    direct += eval_terrain_brdf(N, V, L, light_col * atten * vis, albedo, metallic, roughness);
+                }
+            } else if (ltype == 1u) {
+                vec3 to_l = ld.pos_range.xyz - in_world_pos;
+                float dist = length(to_l);
+                float atten = smooth_dist_atten(dist, ld.pos_range.w);
+                if (atten > 1e-5) {
+                    vec3 L = to_l / max(dist, 1e-5);
+                    float cd = dot(-L, normalize(ld.dir_type.xyz));
+                    float cos_outer = ld.spot_area_params.y;
+                    float cos_inner = max(ld.spot_area_params.x, cos_outer + 1e-4);
+                    float cone_t = clamp((cd - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+                    float cone = cone_t * cone_t * (3.0 - 2.0 * cone_t);
+                    if (cone > 1e-5) {
+                        float vis = 1.0;
+                        if (shadow_slot >= 0) {
+                            vis = sample_local_atlas_shadow(uint(shadow_slot), in_world_pos, N, L, ld.area_up.w);
+                        }
+                        direct += eval_terrain_brdf(N, V, L, light_col * atten * cone * vis, albedo, metallic, roughness);
+                    }
+                }
+            } else {
+                vec3 ln = normalize(ld.dir_type.xyz);
+                vec3 lr = normalize(ld.area_right.xyz);
+                vec3 lu = normalize(ld.area_up.xyz);
+                float hw = max(ld.spot_area_params.x * 0.5, 0.01);
+                float hh = max(ld.spot_area_params.y * 0.5, 0.01);
+                vec3 local_pt = in_world_pos - ld.pos_range.xyz;
+                vec3 rep_pt = ld.pos_range.xyz +
+                              lr * clamp(dot(local_pt, lr), -hw, hw) +
+                              lu * clamp(dot(local_pt, lu), -hh, hh);
+                vec3 to_rep = rep_pt - in_world_pos;
+                float dist = length(to_rep);
+                vec3 L = to_rep / max(dist, 1e-5);
+                float emit_facing = max(dot(ln, -L), 0.15);
+                float area_scale = clamp(ld.spot_area_params.x * ld.spot_area_params.y * 0.35, 0.25, 4.0);
+                float atten = smooth_dist_atten(dist, ld.pos_range.w) * emit_facing * area_scale;
+                if (atten > 1e-5) {
+                    direct += eval_terrain_brdf(N, V, L, light_col * atten, albedo, metallic, roughness);
+                }
+            }
+        }
+    }
+
+    // 3. Ambient / Split-Sum IBL + Optional GI Probes
+    vec3 ambient = vec3(0.0);
+    if (lgt.ibl_enabled != 0u && lgt.fog_params.w > 0.0) {
+        float NdotV = max(dot(N, V), 0.001);
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 F_ibl = fresnel_schlick_roughness(NdotV, F0, roughness);
+        vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
+        vec3 irradiance = texture(ibl_irradiance, N).rgb;
+        if ((ubo.nextgen_flags & 4u) != 0u) {
+            vec3 gi_uvw = clamp((in_world_pos - ubo.gi_origin.xyz) / max(ubo.gi_extent.xyz, vec3(1e-3)), vec3(0.0), vec3(1.0));
+            vec3 gi_irrad = texture(gi_probes, gi_uvw).rgb;
+            irradiance = mix(irradiance, gi_irrad, 0.45);
+        }
+        vec3 prefiltered = textureLod(ibl_prefilter, R, roughness * 4.0).rgb;
+        vec2 brdf = texture(ibl_brdf_lut, vec2(NdotV, roughness)).rg;
+        ambient = (kD_ibl * irradiance * albedo + prefiltered * (F_ibl * brdf.x + brdf.y)) * lgt.fog_params.w;
+    } else {
+        float hemi = 0.5 * N.y + 0.5;
+        vec3 ambient_light = mix(ubo.ambient_color.rgb * 0.45, ubo.ambient_color.rgb * 1.45, hemi);
+        ambient = ambient_light * albedo * (1.0 - metallic * 0.5);
+    }
+
+    vec3 color = ambient + direct;
+
+    // 4. Analytical Exponential Height Fog
+    float fog_f = eval_height_fog(ubo.camera_pos.xyz, in_world_pos);
+    color = mix(color, lgt.fog_color.rgb, fog_f);
+
+    out_hdr_color = vec4(color, 1.0);
+    //TERRAIN_NEXTGEN_OUTPUTS_BEGIN
+    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);
+    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);
+    out_velocity = (curr_ndc - prev_ndc) * 0.5;
+    out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);
+    //TERRAIN_NEXTGEN_OUTPUTS_END
+}

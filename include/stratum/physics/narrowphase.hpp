@@ -2,9 +2,11 @@
 
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/terrain/terrain_data.hpp"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 namespace stratum::physics {
 
@@ -17,6 +19,7 @@ struct ColliderShape {
     float half_height = 0.5f;
     Vec3 plane_normal{0.0f, 1.0f, 0.0f};
     float plane_offset = 0.0f;
+    std::shared_ptr<const terrain::TerrainData> heightfield{};
 
     [[nodiscard]] static inline ColliderShape from_desc(const ecs::ColliderDescComponent& d) noexcept {
         ColliderShape s;
@@ -29,21 +32,21 @@ struct ColliderShape {
         return s;
     }
 
-    [[nodiscard]] static constexpr ColliderShape sphere(float r) noexcept {
+    [[nodiscard]] static inline ColliderShape sphere(float r) noexcept {
         ColliderShape s;
         s.type = ecs::ShapeType::Sphere;
         s.radius = r;
         return s;
     }
 
-    [[nodiscard]] static constexpr ColliderShape box(Vec3 he) noexcept {
+    [[nodiscard]] static inline ColliderShape box(Vec3 he) noexcept {
         ColliderShape s;
         s.type = ecs::ShapeType::Box;
         s.half_extents = he;
         return s;
     }
 
-    [[nodiscard]] static constexpr ColliderShape capsule(float r, float hh) noexcept {
+    [[nodiscard]] static inline ColliderShape capsule(float r, float hh) noexcept {
         ColliderShape s;
         s.type = ecs::ShapeType::Capsule;
         s.radius = r;
@@ -51,11 +54,19 @@ struct ColliderShape {
         return s;
     }
 
-    [[nodiscard]] static constexpr ColliderShape plane(Vec3 n, float offset = 0.0f) noexcept {
+    [[nodiscard]] static inline ColliderShape plane(Vec3 n, float offset = 0.0f) noexcept {
         ColliderShape s;
         s.type = ecs::ShapeType::Plane;
         s.plane_normal = n;
         s.plane_offset = offset;
+        return s;
+    }
+
+    [[nodiscard]] static inline ColliderShape heightfield_shape(
+        std::shared_ptr<const terrain::TerrainData> data) noexcept {
+        ColliderShape s;
+        s.type = ecs::ShapeType::Heightfield;
+        s.heightfield = std::move(data);
         return s;
     }
 };

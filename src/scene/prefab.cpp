@@ -84,6 +84,14 @@ void rebase_entity_uris(SceneEntity& e,
     if (e.particle_emitter && !e.particle_emitter->texture_uri.empty()) {
         e.particle_emitter->texture_uri = rebase_relative_uri(e.particle_emitter->texture_uri, from_dir, to_dir);
     }
+    if (e.terrain) {
+        if (!e.terrain->heightmap_uri.empty()) {
+            e.terrain->heightmap_uri = rebase_relative_uri(e.terrain->heightmap_uri, from_dir, to_dir);
+        }
+        for (std::string& luri : e.terrain->layer_albedo_uri) {
+            if (!luri.empty()) luri = rebase_relative_uri(luri, from_dir, to_dir);
+        }
+    }
 }
 
 Result<std::filesystem::path> resolve_prefab_uri_path(std::string_view uri,
@@ -1356,6 +1364,29 @@ Status apply_prefab_override(SceneEntity& entity,
         if (sub == "enabled" && ov.value.is_bool()) { entity.particle_emitter->enabled = ov.value.bool_val; return {}; }
         if (sub == "use_gpu_compute" && ov.value.is_bool()) { entity.particle_emitter->use_gpu_compute = ov.value.bool_val; return {}; }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown particle_emitter override field: " + std::string(fp)));
+    }
+
+    // Terrain subfields
+    if (fp == "terrain") {
+        if (ov.remove_component) {
+            entity.terrain.reset();
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Use terrain.<field> overrides for terrain properties"));
+    }
+    if (fp.starts_with("terrain.")) {
+        if (!entity.terrain) entity.terrain = SceneTerrain{};
+        const std::string_view sub = fp.substr(8);
+        if (sub == "heightmap_uri" && ov.value.is_string()) { entity.terrain->heightmap_uri = maybe_rebase(ov.value.string_val); return {}; }
+        if (sub == "height_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.terrain->height_scale = *r; return {}; }
+        if (sub == "world_size_x") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.terrain->world_size_x = *r; return {}; }
+        if (sub == "world_size_z") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.terrain->world_size_z = *r; return {}; }
+        if (sub == "lod_distance_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.terrain->lod_distance_scale = *r; return {}; }
+        if (sub == "skirt_depth") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.terrain->skirt_depth = *r; return {}; }
+        if (sub == "visible" && ov.value.is_bool()) { entity.terrain->visible = ov.value.bool_val; return {}; }
+        if (sub == "cast_shadows" && ov.value.is_bool()) { entity.terrain->cast_shadows = ov.value.bool_val; return {}; }
+        if (sub == "enable_collider" && ov.value.is_bool()) { entity.terrain->enable_collider = ov.value.bool_val; return {}; }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown terrain override field: " + std::string(fp)));
     }
 
     // Audio subfields

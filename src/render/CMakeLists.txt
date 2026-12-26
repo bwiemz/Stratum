@@ -23,6 +23,7 @@ if(NOT STRATUM_NO_VULKAN)
         ../rhi/vk_device.cpp
         render_graph.cpp
         particles.cpp
+        terrain_renderer.cpp
         renderer.cpp
     )
 
@@ -43,6 +44,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_platform
             stratum_lighting_core
             stratum_particles_core
+            stratum_terrain_core
     )
     if(NOT WIN32)
         target_link_libraries(stratum_render PRIVATE dl)
@@ -76,6 +78,27 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "bindless_textures[pc.tex_slot]" "bindless_textures[min(63u, pc.tex_slot)]" _part_bb_src "${_part_bb_src}")
     file(WRITE "${_part_bb_fallback_frag}" "${_part_bb_src}")
 
+    set(_terrain_frag "${CMAKE_SOURCE_DIR}/shaders/terrain.frag")
+    set(_terrain_fallback_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/terrain_fallback.frag")
+    set(_terrain_base_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/terrain_base.frag")
+    set(_terrain_base_fallback_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/terrain_base_fallback.frag")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_terrain_frag}")
+    file(READ "${_terrain_frag}" _terrain_src)
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _terrain_fb "${_terrain_src}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _terrain_fb "${_terrain_fb}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _terrain_fb "${_terrain_fb}")
+    file(WRITE "${_terrain_fallback_frag}" "${_terrain_fb}")
+
+    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _terrain_base "${_terrain_src}")
+    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _terrain_base "${_terrain_base}")
+    string(REGEX REPLACE "//TERRAIN_NEXTGEN_OUTPUTS_BEGIN.*//TERRAIN_NEXTGEN_OUTPUTS_END" "" _terrain_base "${_terrain_base}")
+    file(WRITE "${_terrain_base_frag}" "${_terrain_base}")
+
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _terrain_base_fb "${_terrain_base}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _terrain_base_fb "${_terrain_base_fb}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _terrain_base_fb "${_terrain_base_fb}")
+    file(WRITE "${_terrain_base_fallback_frag}" "${_terrain_base_fb}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -97,6 +120,12 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.vert"
             "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.frag"
             "${_part_bb_fallback_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/terrain.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/terrain.frag"
+            "${_terrain_fallback_frag}"
+            "${_terrain_base_frag}"
+            "${_terrain_base_fallback_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/terrain_shadow.vert"
             "${CMAKE_SOURCE_DIR}/shaders/gi_probe.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"

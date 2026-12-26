@@ -8,6 +8,7 @@
 #include "stratum/render/lighting.hpp"
 #include "stratum/render/particles.hpp"
 #include "stratum/render/render_graph.hpp"
+#include "stratum/render/terrain_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -224,6 +225,12 @@ public:
         return particle_renderer_.gpu_stats();
     }
 
+    // Rank 17 Terrain GPU hooks
+    void reset_terrains() noexcept;
+    [[nodiscard]] const TerrainGpuStats& terrain_gpu_stats() const noexcept {
+        return terrain_renderer_.gpu_stats();
+    }
+
     // M2 skinning extension hooks
     void set_skinning_callback(SkinningCallback cb, void* user_data) noexcept;
     [[nodiscard]] Result<SkinnedTargetSlice> allocate_skinned_mesh_instance(uint64_t entity_packed,
@@ -292,6 +299,7 @@ private:
         uint32_t submitted_nextgen_mask = 0;
         bool submitted_sun_cast_shadows = true;
         bool submitted_csm_active = false;
+        Mat4 submitted_light_vp{Mat4::identity()};
         std::array<Mat4, kMaxCascades> submitted_csm_vp{};
         std::array<Frustum, kMaxCascades> submitted_csm_frustums{};
         std::vector<LocalShadowSlotDesc> submitted_local_shadows;
@@ -586,6 +594,7 @@ private:
     uint32_t legacy_overlay_handle_ = 0u;
 
     ParticleRenderer particle_renderer_{};
+    TerrainRenderer terrain_renderer_{};
     bool has_explicit_particle_step_ = false;
     uint32_t particle_step_ticks_ = 1u;
     float particle_step_dt_ = 1.0f / 60.0f;

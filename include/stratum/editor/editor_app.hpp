@@ -204,9 +204,22 @@ public:
         return last_profiler_trace_path_;
     }
 
+    // Rank 17 Terrain Sculpt & Splat Paint Brushes (routed through UndoStack with live physics/GPU refresh)
+    void set_terrain_brush_params(const terrain::TerrainBrushParams& params) noexcept {
+        terrain_brush_params_ = params;
+    }
+    [[nodiscard]] const terrain::TerrainBrushParams& terrain_brush_params() const noexcept {
+        return terrain_brush_params_;
+    }
+    [[nodiscard]] Status apply_terrain_brush(std::string_view entity_name,
+                                             Vec3 world_hit_pos,
+                                             const terrain::TerrainBrushParams& params,
+                                             uint64_t merge_token = 0u);
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
+        std::unordered_map<std::string, std::shared_ptr<terrain::TerrainData>> terrain_snapshots;
         std::vector<std::string> selected_names;
         std::string primary_selected;
         Vec3 vp_target{0.0f, 0.0f, 0.0f};
@@ -308,6 +321,7 @@ private:
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;
+    terrain::TerrainBrushParams terrain_brush_params_{};
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;
     std::filesystem::path last_profiler_trace_path_;

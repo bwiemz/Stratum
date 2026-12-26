@@ -21,6 +21,7 @@ target_link_libraries(stratum_scene
         stratum_core
         stratum_ecs
         stratum_assets
+        stratum_terrain_core
 )
 
 add_library(stratum_scene_cli STATIC

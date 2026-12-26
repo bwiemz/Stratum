@@ -196,6 +196,7 @@ const char* shape_type_str(ecs::ShapeType t) noexcept {
         case ecs::ShapeType::Sphere: return "sphere";
         case ecs::ShapeType::Capsule: return "capsule";
         case ecs::ShapeType::Plane: return "plane";
+        case ecs::ShapeType::Heightfield: return "heightfield";
     }
     return "box";
 }
@@ -205,6 +206,7 @@ bool parse_shape_type(std::string_view s, ecs::ShapeType& out) noexcept {
     if (s == "sphere") { out = ecs::ShapeType::Sphere; return true; }
     if (s == "capsule") { out = ecs::ShapeType::Capsule; return true; }
     if (s == "plane") { out = ecs::ShapeType::Plane; return true; }
+    if (s == "heightfield") { out = ecs::ShapeType::Heightfield; return true; }
     return false;
 }
 
@@ -276,6 +278,7 @@ std::string_view memory_tag_name(MemoryTag tag) noexcept {
         case MemoryTag::UI: return "UI";
         case MemoryTag::Navigation: return "Navigation";
         case MemoryTag::Particles: return "Particles";
+        case MemoryTag::Terrain: return "Terrain";
         case MemoryTag::Count: return "Count";
     }
     return "Unknown";
@@ -768,6 +771,106 @@ Status parse_particle_emitter_patch(scene::SceneParticleEmitter& pe, const JsonV
     return {};
 }
 
+Status parse_terrain_patch(scene::SceneTerrain& tr, const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "terrain patch must be an object"));
+    }
+    for (const auto& [k, val] : j.object_val) {
+        const JsonValue* v = &val;
+        if (k == "heightmap_uri") {
+            if (!try_get_str(v, tr.heightmap_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.heightmap_uri"));
+        } else if (k == "width") {
+            if (!try_get_u32(v, tr.width) || tr.width < 2u || tr.width > 4096u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.width"));
+        } else if (k == "depth") {
+            if (!try_get_u32(v, tr.depth) || tr.depth < 2u || tr.depth > 4096u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.depth"));
+        } else if (k == "world_size_x") {
+            if (!try_get_f32(v, tr.world_size_x) || tr.world_size_x <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.world_size_x"));
+        } else if (k == "world_size_z") {
+            if (!try_get_f32(v, tr.world_size_z) || tr.world_size_z <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.world_size_z"));
+        } else if (k == "height_scale") {
+            if (!try_get_f32(v, tr.height_scale) || tr.height_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.height_scale"));
+        } else if (k == "procedural_seed") {
+            if (!try_get_u32(v, tr.procedural_seed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_seed"));
+        } else if (k == "procedural_octaves") {
+            if (!try_get_u32(v, tr.procedural_octaves) || tr.procedural_octaves < 1u || tr.procedural_octaves > 10u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_octaves"));
+        } else if (k == "procedural_frequency") {
+            if (!try_get_f32(v, tr.procedural_frequency) || tr.procedural_frequency <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_frequency"));
+        } else if (k == "procedural_lacunarity") {
+            if (!try_get_f32(v, tr.procedural_lacunarity) || tr.procedural_lacunarity <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_lacunarity"));
+        } else if (k == "procedural_gain") {
+            if (!try_get_f32(v, tr.procedural_gain) || tr.procedural_gain < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_gain"));
+        } else if (k == "procedural_ridge") {
+            if (!try_get_f32(v, tr.procedural_ridge) || tr.procedural_ridge < 0.0f || tr.procedural_ridge > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.procedural_ridge"));
+        } else if (k == "flat_center_radius") {
+            if (!try_get_f32(v, tr.flat_center_radius) || tr.flat_center_radius < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.flat_center_radius"));
+        } else if (k == "flat_center_blend") {
+            if (!try_get_f32(v, tr.flat_center_blend) || tr.flat_center_blend < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.flat_center_blend"));
+        } else if (k == "flat_center_height") {
+            if (!try_get_f32(v, tr.flat_center_height)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.flat_center_height"));
+        } else if (k == "flat_center_xz") {
+            if (!try_get_float2(v, tr.flat_center_xz)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.flat_center_xz"));
+        } else if (k == "rock_slope_deg") {
+            if (!try_get_f32(v, tr.rock_slope_deg) || tr.rock_slope_deg <= 0.0f || tr.rock_slope_deg >= 90.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.rock_slope_deg"));
+        } else if (k == "snow_height_frac") {
+            if (!try_get_f32(v, tr.snow_height_frac) || tr.snow_height_frac < 0.0f || tr.snow_height_frac > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.snow_height_frac"));
+        } else if (k == "dirt_height_frac") {
+            if (!try_get_f32(v, tr.dirt_height_frac) || tr.dirt_height_frac < 0.0f || tr.dirt_height_frac > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.dirt_height_frac"));
+        } else if (k == "layer_albedo") {
+            if (!v->is_array() || v->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_albedo"));
+            for (size_t li = 0u; li < v->array_val.size(); ++li) {
+                if (!try_get_float3(&v->array_val[li], tr.layer_albedo[li])) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_albedo entry"));
+            }
+        } else if (k == "layer_roughness") {
+            if (!v->is_array() || v->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_roughness"));
+            for (size_t li = 0u; li < v->array_val.size(); ++li) {
+                if (!try_get_f32(&v->array_val[li], tr.layer_roughness[li]) || tr.layer_roughness[li] < 0.0f || tr.layer_roughness[li] > 1.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_roughness entry"));
+                }
+            }
+        } else if (k == "layer_metallic") {
+            if (!v->is_array() || v->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_metallic"));
+            for (size_t li = 0u; li < v->array_val.size(); ++li) {
+                if (!try_get_f32(&v->array_val[li], tr.layer_metallic[li]) || tr.layer_metallic[li] < 0.0f || tr.layer_metallic[li] > 1.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_metallic entry"));
+                }
+            }
+        } else if (k == "layer_tiling") {
+            if (!v->is_array() || v->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_tiling"));
+            for (size_t li = 0u; li < v->array_val.size(); ++li) {
+                if (!try_get_f32(&v->array_val[li], tr.layer_tiling[li]) || tr.layer_tiling[li] <= 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_tiling entry"));
+                }
+            }
+        } else if (k == "layer_albedo_uri") {
+            if (!v->is_array() || v->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_albedo_uri"));
+            for (size_t li = 0u; li < v->array_val.size(); ++li) {
+                if (!try_get_str(&v->array_val[li], tr.layer_albedo_uri[li])) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.layer_albedo_uri entry"));
+                }
+            }
+        } else if (k == "lod_max_depth") {
+            if (!try_get_u32(v, tr.lod_max_depth) || tr.lod_max_depth < 1u || tr.lod_max_depth > 6u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.lod_max_depth"));
+        } else if (k == "leaf_grid_cells") {
+            if (!try_get_u32(v, tr.leaf_grid_cells) || tr.leaf_grid_cells < 4u || tr.leaf_grid_cells > 256u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.leaf_grid_cells"));
+        } else if (k == "lod_distance_scale") {
+            if (!try_get_f32(v, tr.lod_distance_scale) || tr.lod_distance_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.lod_distance_scale"));
+        } else if (k == "geometric_error_threshold") {
+            if (!try_get_f32(v, tr.geometric_error_threshold) || tr.geometric_error_threshold < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.geometric_error_threshold"));
+        } else if (k == "skirt_depth") {
+            if (!try_get_f32(v, tr.skirt_depth) || tr.skirt_depth < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.skirt_depth"));
+        } else if (k == "visible") {
+            if (!try_get_bool(v, tr.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.visible"));
+        } else if (k == "cast_shadows") {
+            if (!try_get_bool(v, tr.cast_shadows)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.cast_shadows"));
+        } else if (k == "enable_collider") {
+            if (!try_get_bool(v, tr.enable_collider)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid terrain.enable_collider"));
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown terrain field: " + k));
+        }
+    }
+    return {};
+}
+
 bool is_valid_ui_widget_kind(std::string_view kind) noexcept {
     return kind == "panel" ||
            kind == "label" ||
@@ -947,6 +1050,10 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         if (!e.particle_emitter) e.particle_emitter = scene::SceneParticleEmitter{};
         return parse_particle_emitter_patch(*e.particle_emitter, val);
     }
+    if (field == "terrain") {
+        if (!e.terrain) e.terrain = scene::SceneTerrain{};
+        return parse_terrain_patch(*e.terrain, val);
+    }
     if (field.starts_with("material.")) {
         if (!e.material) e.material = scene::SceneMaterial{};
         JsonValue wrap = JsonValue::make_object();
@@ -983,6 +1090,12 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         wrap.set(field.substr(17), val);
         return parse_particle_emitter_patch(*e.particle_emitter, wrap);
     }
+    if (field.starts_with("terrain.")) {
+        if (!e.terrain) e.terrain = scene::SceneTerrain{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(8), val);
+        return parse_terrain_patch(*e.terrain, wrap);
+    }
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unsupported set field: " + std::string(field)));
 }
@@ -995,6 +1108,7 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "nav_agent") return e.nav_agent.has_value();
     if (comp == "nav_obstacle") return e.nav_obstacle.has_value();
     if (comp == "particle_emitter") return e.particle_emitter.has_value();
+    if (comp == "terrain") return e.terrain.has_value();
     if (comp == "skeleton") return e.skeleton.has_value();
     if (comp == "audio") return e.audio.has_value();
     if (comp == "script") return e.script.has_value();
@@ -1012,6 +1126,7 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.nav_agent) arr.push_back("nav_agent");
     if (e.nav_obstacle) arr.push_back("nav_obstacle");
     if (e.particle_emitter) arr.push_back("particle_emitter");
+    if (e.terrain) arr.push_back("terrain");
     if (e.skeleton) arr.push_back("skeleton");
     if (e.audio) arr.push_back("audio");
     if (e.script) arr.push_back("script");
@@ -1393,6 +1508,7 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.nav_agent != e.nav_agent) fields.push_back("nav_agent");
             if (prev.nav_obstacle != e.nav_obstacle) fields.push_back("nav_obstacle");
             if (prev.particle_emitter != e.particle_emitter) fields.push_back("particle_emitter");
+            if (prev.terrain != e.terrain) fields.push_back("terrain");
             if (prev.skeleton != e.skeleton) fields.push_back("skeleton");
             if (prev.audio != e.audio) fields.push_back("audio");
             if (prev.script != e.script) fields.push_back("script");
@@ -1667,6 +1783,9 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             } else if (comp == "particle_emitter") {
                 if (!target->particle_emitter) target->particle_emitter = scene::SceneParticleEmitter{};
                 if (auto st = parse_particle_emitter_patch(*target->particle_emitter, data); !st) return std::unexpected(st.error());
+            } else if (comp == "terrain") {
+                if (!target->terrain) target->terrain = scene::SceneTerrain{};
+                if (auto st = parse_terrain_patch(*target->terrain, data); !st) return std::unexpected(st.error());
             } else if (comp == "mesh") {
                 std::string uri = "proc://cube";
                 if (const auto* u = data.find("uri")) {
@@ -1791,6 +1910,7 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             else if (comp == "nav_agent") target->nav_agent.reset();
             else if (comp == "nav_obstacle") target->nav_obstacle.reset();
             else if (comp == "particle_emitter") target->particle_emitter.reset();
+            else if (comp == "terrain") target->terrain.reset();
             else if (comp == "skeleton") target->skeleton.reset();
             else if (comp == "audio") target->audio.reset();
             else if (comp == "script") target->script.reset();
@@ -2329,7 +2449,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
         p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
         p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
-        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|skeleton|audio|script|network)"));
+        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|skeleton|audio|script|network)"));
         p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
         p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
         p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
@@ -3514,6 +3634,18 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             pej.set("ribbon_enabled", pec->ribbon_enabled);
             pej.set("ribbon_max_points", pec->ribbon_max_points);
             ej.set("particle_emitter", std::move(pej));
+        }
+        if (const auto* tc = w.get<ecs::TerrainComponent>(e)) {
+            JsonValue tj = JsonValue::make_object();
+            tj.set("width", tc->width);
+            tj.set("depth", tc->depth);
+            tj.set("world_size_x", tc->world_size_x);
+            tj.set("world_size_z", tc->world_size_z);
+            tj.set("height_scale", tc->height_scale);
+            tj.set("visible", tc->visible);
+            tj.set("cast_shadows", tc->cast_shadows);
+            tj.set("enable_collider", tc->enable_collider);
+            ej.set("terrain", std::move(tj));
         }
         if (const auto* mr = w.get<ecs::MeshRendererComponent>(e)) {
             ej.set("visible", mr->visible);

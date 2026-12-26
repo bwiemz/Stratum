@@ -99,6 +99,10 @@ public:
 
     void set_body_transform(BodyHandle handle, Vec3 position, Quat rotation);
 
+    // Refreshes a Heightfield body's BVH AABB, invalidates cached contacts, and wakes sleeping
+    // bodies overlapping `dirty_world_aabb` (or full terrain bounds if null) after live sculpting.
+    void refresh_heightfield_body(BodyHandle handle, const AABB* dirty_world_aabb = nullptr);
+
     // Collision filtering, triggers, and CCD configuration
     void set_collision_filter(BodyHandle handle, uint32_t layer, uint32_t mask);
     void set_is_trigger(BodyHandle handle, bool is_trigger);

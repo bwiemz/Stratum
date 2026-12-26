@@ -193,7 +193,10 @@ int32_t PhysicsWorld::resolve_index(uint32_t handle) const noexcept {
 }
 
 void PhysicsWorld::compute_mass_properties(Body& b) noexcept {
-    if (b.type != ecs::BodyType::Dynamic || b.collider.type == ecs::ShapeType::Plane || b.mass <= 0.0f) {
+    if (b.type != ecs::BodyType::Dynamic ||
+        b.collider.type == ecs::ShapeType::Plane ||
+        b.collider.type == ecs::ShapeType::Heightfield ||
+        b.mass <= 0.0f) {
         b.inv_mass = 0.0f;
         b.inertia_local = Vec3::zero();
         b.inv_inertia_local = Vec3::zero();
@@ -318,12 +321,12 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) {
 
     Body& b = slot.body;
     b = Body{};
-    b.type = desc.type;
+    b.type = (desc.collider.type == ecs::ShapeType::Heightfield) ? ecs::BodyType::Static : desc.type;
     b.collider = desc.collider;
     b.position = desc.position;
     b.rotation = desc.rotation.normalized();
-    b.linear_velocity = (desc.type == ecs::BodyType::Static) ? Vec3::zero() : desc.linear_velocity;
-    b.angular_velocity = (desc.type == ecs::BodyType::Static) ? Vec3::zero() : desc.angular_velocity;
+    b.linear_velocity = (b.type == ecs::BodyType::Static) ? Vec3::zero() : desc.linear_velocity;
+    b.angular_velocity = (b.type == ecs::BodyType::Static) ? Vec3::zero() : desc.angular_velocity;
     b.mass = desc.mass;
     b.restitution = std::clamp(desc.restitution, 0.0f, 1.0f);
     b.friction = std::max(desc.friction, 0.0f);
@@ -334,7 +337,7 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) {
     b.is_trigger = desc.is_trigger;
     b.enable_ccd = desc.enable_ccd;
     b.entity = desc.entity;
-    b.sleeping = (desc.type == ecs::BodyType::Static);
+    b.sleeping = (b.type == ecs::BodyType::Static);
     b.sleep_timer = 0.0f;
 
     compute_mass_properties(b);
@@ -353,6 +356,32 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) {
         ++stats_.awake_count;
     }
     return pack_handle(idx, slot.generation);
+}
+
+void PhysicsWorld::refresh_heightfield_body(BodyHandle handle, const AABB* dirty_world_aabb) {
+    const int32_t idx_i = resolve_index(handle);
+    if (idx_i < 0) return;
+    const uint32_t idx = static_cast<uint32_t>(idx_i);
+    Body& b = slots_[idx].body;
+    if (b.collider.type != ecs::ShapeType::Heightfield) return;
+
+    const AABB old_box = b.tight_aabb;
+    b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
+    if (b.bvh_node >= 0) {
+        bvh_.update(b.bvh_node, b.tight_aabb);
+    }
+    cache_prev_.invalidate_body(idx);
+
+    if (dirty_world_aabb != nullptr && !dirty_world_aabb->is_empty()) {
+        AABB wake = *dirty_world_aabb;
+        wake.expand(0.25f);
+        wake_bodies_in_aabb(wake);
+    } else {
+        AABB wake = old_box;
+        wake.merge(b.tight_aabb);
+        wake.expand(0.25f);
+        wake_bodies_in_aabb(wake);
+    }
 }
 
 void PhysicsWorld::destroy_body(uint32_t handle) {
@@ -2178,6 +2207,66 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
             }
         });
 
+    // Sync TerrainComponent heightfield colliders (static 1-BVH-node heightfield bodies)
+    world.each<ecs::TransformComponent, ecs::TerrainComponent>(
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, ecs::TerrainComponent& tc) {
+            auto hf = terrain::terrain_data_from_component(tc);
+            if (!tc.enable_collider || !hf || !hf->is_valid()) {
+                if (tc.physics_body_handle != UINT32_MAX) {
+                    destroy_body(tc.physics_body_handle);
+                    tc.physics_body_handle = UINT32_MAX;
+                    tc.synced_physics_revision = 0u;
+                }
+                return;
+            }
+
+            const Vec3 ecs_pos(tf.position);
+            int32_t idx = resolve_index(tc.physics_body_handle);
+            if (idx >= 0 && slots_[static_cast<uint32_t>(idx)].body.entity != e) {
+                idx = -1;
+            }
+
+            if (idx < 0) {
+                BodyDesc desc{};
+                desc.type = ecs::BodyType::Static;
+                desc.collider = ColliderShape::heightfield_shape(hf);
+                desc.position = ecs_pos;
+                desc.rotation = Quat::identity();
+                desc.mass = 0.0f;
+                desc.restitution = 0.15f;
+                desc.friction = 0.75f;
+                desc.collision_layer = 1u;
+                desc.collision_mask = 0xFFFFFFFFu;
+                desc.entity = e;
+
+                tc.physics_body_handle = create_body(desc);
+                tc.synced_physics_revision = hf->revision();
+                idx = resolve_index(tc.physics_body_handle);
+                Body& b = slots_[static_cast<uint32_t>(idx)].body;
+                b.sync_epoch = epoch;
+                b.last_synced_pos = tf.position;
+                b.last_synced_rot = Quat::identity();
+                return;
+            }
+
+            Body& b = slots_[static_cast<uint32_t>(idx)].body;
+            b.sync_epoch = epoch;
+
+            bool needs_refresh = (b.collider.heightfield.get() != hf.get()) ||
+                                 (tc.synced_physics_revision != hf->revision());
+            if (b.collider.heightfield.get() != hf.get()) {
+                b.collider = ColliderShape::heightfield_shape(hf);
+            }
+            if (tf.position != b.last_synced_pos) {
+                set_body_transform(tc.physics_body_handle, ecs_pos, Quat::identity());
+                b.last_synced_pos = tf.position;
+            }
+            if (needs_refresh) {
+                refresh_heightfield_body(tc.physics_body_handle, nullptr);
+                tc.synced_physics_revision = hf->revision();
+            }
+        });
+
     // Destroy bodies whose ECS entity was destroyed or lost physics components
     for (uint32_t i = 0; i < static_cast<uint32_t>(slots_.size()); ++i) {
         const BodySlot& slot = slots_[i];
@@ -2313,6 +2402,13 @@ uint64_t PhysicsWorld::compute_state_hash() const noexcept {
         mix_vec3(b.linear_velocity);
         mix_vec3(b.angular_velocity);
         mix_u8(b.sleeping ? 1u : 0u);
+        if (b.collider.type == ecs::ShapeType::Heightfield && b.collider.heightfield) {
+            mix_u32(b.collider.heightfield->width());
+            mix_u32(b.collider.heightfield->depth());
+            const uint64_t rev = b.collider.heightfield->revision();
+            mix_u32(static_cast<uint32_t>(rev & 0xFFFFFFFFULL));
+            mix_u32(static_cast<uint32_t>(rev >> 32u));
+        }
     }
 
     uint32_t alive_joints = 0;

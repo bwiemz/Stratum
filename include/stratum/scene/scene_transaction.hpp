@@ -6,9 +6,12 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/terrain_data.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 namespace stratum::scene {
@@ -24,6 +27,8 @@ struct ResolvedEntityAssets {
     uint64_t orm_tex_id = 0;
     uint64_t emissive_tex_id = 0;
     uint64_t particle_tex_id = 0;
+    std::array<uint64_t, 4> terrain_layer_tex_ids{0u, 0u, 0u, 0u};
+    std::shared_ptr<terrain::TerrainData> terrain_data{};
 };
 
 struct ReconcileOptions {

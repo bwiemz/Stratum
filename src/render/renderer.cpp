@@ -271,6 +271,21 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    {
+        TerrainRendererInit tinit{};
+        tinit.ctx = &ctx_;
+        tinit.pbr_nextgen_set_layout = pbr_nextgen_set_layout_;
+        tinit.bindless_set_layout = bindless_set_layout_;
+        tinit.hdr_format = hdr_img_.format;
+        tinit.velocity_format = velocity_img_.format;
+        tinit.normal_roughness_format = normal_roughness_img_.format;
+        tinit.depth_format = depth_img_.format;
+        if (auto st = terrain_renderer_.init(tinit); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -2846,6 +2861,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     fr.count_buf.buffer, 4, fr.draw_cmd_capacity,
                     sizeof(VkDrawIndexedIndirectCommand));
             }
+            if (fr.submitted_sun_cast_shadows && terrain_renderer_.is_initialized()) {
+                terrain_renderer_.record_shadow_draws(
+                    cmd, fr.slot_index, fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
+            }
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
         });
@@ -2905,6 +2924,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                                     item.first_index, item.vertex_offset, item.inst_idx);
                             }
                         }
+                    }
+                    if (terrain_renderer_.is_initialized()) {
+                        terrain_renderer_.record_shadow_draws(
+                            cmd, fr.slot_index, fr.submitted_csm_vp[c], csm_shadow_img_.width, csm_shadow_img_.height);
                     }
                     vk.cmd_end_rendering(cmd);
                 }
@@ -3074,6 +3097,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     cmd, fr.main_indirect_buf.buffer, 0,
                     fr.count_buf.buffer, 0, fr.draw_cmd_capacity,
                     sizeof(VkDrawIndexedIndirectCommand));
+            }
+            if (terrain_renderer_.is_initialized()) {
+                terrain_renderer_.record_pbr_draws(
+                    cmd, fr.slot_index, fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
+                    hdr_img_.width, hdr_img_.height);
             }
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
@@ -4148,6 +4176,12 @@ void Renderer::reset_particles() noexcept {
     external_cpu_particles_ = nullptr;
 }
 
+void Renderer::reset_terrains() noexcept {
+    if (terrain_renderer_.is_initialized()) {
+        terrain_renderer_.reset_terrains();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -4350,8 +4384,10 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
-    // Begin command buffer so optional M2 skinning callback can record directly into vertex_buf_
-    vk.reset_fences(dev, 1, &fr.in_flight_fence);
+    // Begin command buffer so optional M2 skinning callback can record directly into vertex_buf_.
+    // Note: defer vkResetFences until immediately before vkQueueSubmit so any fallible prep step
+    // (ensure_frame_capacity, terrain_renderer_.prepare_frame, particle_renderer_.prepare_frame)
+    // returning an error cannot leave in_flight_fence unsignaled and deadlock subsequent waits.
     vk.reset_command_pool(dev, fr.cmd_pool, 0);
 
     VkCommandBufferBeginInfo cbbi{};
@@ -4813,6 +4849,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.submitted_opaque_instances = opaque_count;
     fr.submitted_nextgen_mask = ng_mask;
     fr.submitted_sun_cast_shadows = sun_cast_shadows;
+    fr.submitted_light_vp = ubo.light_view_proj;
+
+    // Prepare Rank 17 CDLOD Terrain quadtree selection & GPU chunk buffers for this frame
+    if (terrain_renderer_.is_initialized()) {
+        if (auto tst = terrain_renderer_.prepare_frame(world, slot, cam_pos, asset_to_bindless_slot_); !tst) {
+            return std::unexpected(tst.error());
+        }
+    }
 
     // Prepare Rank 15 GPU compute particle simulation + ribbon strip buffers for this frame
     if (particle_renderer_.is_initialized()) {
@@ -5159,6 +5203,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         si.pSignalSemaphores = &fr.render_finished_sem;
     }
 
+    if (const VkResult rr = vk.reset_fences(dev, 1, &fr.in_flight_fence); rr != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "vkResetFences failed"));
+    }
     if (const VkResult r = vk.queue_submit(ctx_.graphics_queue(), 1, &si, fr.in_flight_fence); r != VK_SUCCESS) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkQueueSubmit failed"));
     }
@@ -5354,6 +5401,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    terrain_renderer_.shutdown();
     particle_renderer_.shutdown();
     destroy_frame_resources();
     destroy_pipelines();

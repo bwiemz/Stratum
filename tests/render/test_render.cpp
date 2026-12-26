@@ -10,6 +10,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 #include "stratum/ui/ui_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -2430,6 +2431,144 @@ STRATUM_TEST(rank15_gpu_regression_parent_rot_inflight_stats_cross_target_and_bu
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Particles).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank17_vulkan_cdlod_terrain_splatmap_csm_and_fog) {
+    const auto dir = core::os_temp_dir() / ("stratum_rank17_terrain_" + std::to_string(core::os_pid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const auto ppm_on_a = dir / "terrain_on_a.ppm";
+    const auto ppm_on_b = dir / "terrain_on_b.ppm";
+    const auto ppm_off = dir / "terrain_off.ppm";
+
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto tex_id = assets.load_texture("tex://checker");
+        STRATUM_EXPECT_TRUE(tex_id.has_value());
+
+        ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {-22.0f, 10.0f, 24.0f},
+            .rotation = Quat::from_axis_angle(Vec3::unit_y(), radians(-38.0f)) *
+                        Quat::from_axis_angle(Vec3::unit_x(), radians(-20.0f))
+        });
+        world.add_component(cam, ecs::CameraComponent{.fov_y_deg = 58.0f, .near_z = 0.1f, .far_z = 300.0f, .primary = true});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -1.0f, -0.35f},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 3.2f,
+            .cast_shadows = true
+        });
+
+        ecs::Entity pt = world.create_entity();
+        world.add_component(pt, ecs::TransformComponent{.position = {0.0f, 8.0f, 0.0f}});
+        world.add_component(pt, ecs::PointLightComponent{
+            .color = {1.0f, 0.55f, 0.22f}, .intensity = 28.0f, .range = 30.0f, .cast_shadows = false
+        });
+
+        ecs::Entity env = world.create_entity();
+        world.add_component(env, ecs::EnvironmentComponent{
+            .sky_hdr_uri = "proc://sky_day",
+            .ibl_intensity = 1.15f,
+            .fog_density = 0.018f,
+            .fog_height_falloff = 0.12f,
+            .fog_start = 4.0f,
+            .fog_color = {0.50f, 0.64f, 0.82f}
+        });
+
+        // Procedural 4-layer splatmap CDLOD terrain (zero mesh entities -> verifies terrain-only viewport/scissor!)
+        auto td = std::make_shared<terrain::TerrainData>();
+        terrain::TerrainProceduralParams pp{};
+        pp.seed = 1717u;
+        pp.octaves = 5u;
+        pp.frequency = 0.055f;
+        pp.ridge_weight = 0.40f;
+        STRATUM_EXPECT_TRUE(td->generate_procedural(65u, 65u, 80.0f, 80.0f, 14.0f, pp).has_value());
+
+        ecs::Entity tent = world.create_entity();
+        world.add_component(tent, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}});
+        ecs::TerrainComponent tc{};
+        tc.width = 65u;
+        tc.depth = 65u;
+        tc.world_size_x = 80.0f;
+        tc.world_size_z = 80.0f;
+        tc.height_scale = 14.0f;
+        tc.lod_max_depth = 4u;
+        tc.leaf_grid_cells = 8u;
+        tc.lod_distance_scale = 1.25f;
+        tc.skirt_depth = 0.8f;
+        tc.layer_albedo_tex_id[0] = tex_id ? *tex_id : 0u;
+        tc.terrain_data = td;
+        world.add_component(tent, std::move(tc));
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 384;
+        cfg.height = 216;
+        cfg.enable_validation = true;
+        cfg.enable_bindless_textures = true;
+        cfg.enable_advanced_lighting = true;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_on_a).has_value());
+
+        const TerrainGpuStats tstats = renderer.terrain_gpu_stats();
+        STRATUM_EXPECT_EQ(tstats.terrain_count, 1u);
+        STRATUM_EXPECT_TRUE(tstats.active_chunks >= 4u);
+        STRATUM_EXPECT_TRUE(tstats.active_lod_levels >= 2u);
+        STRATUM_EXPECT_TRUE(tstats.total_triangles > 100u);
+
+        // Repeat determinism check
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_on_b).has_value());
+
+        // Toggle terrain off for A/B visual difference check
+        world.get<ecs::TerrainComponent>(tent)->visible = false;
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_off).has_value());
+        STRATUM_EXPECT_EQ(renderer.terrain_gpu_stats().active_chunks, 0u);
+
+        // Regression #2: Repeated reset_terrains() (>128 cycles) must recycle descriptor sets without
+        // exhausting desc_pool_ (VK_ERROR_OUT_OF_POOL_MEMORY) and without deadlocking fences!
+        world.get<ecs::TerrainComponent>(tent)->visible = true;
+        for (uint32_t cyc = 0u; cyc < 140u; ++cyc) {
+            renderer.reset_terrains();
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_EQ(renderer.terrain_gpu_stats().terrain_count, 1u);
+
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+    }
+
+    auto cmp_det = stratum::test::compare_ppm(ppm_on_a, ppm_on_b);
+    STRATUM_EXPECT_TRUE(cmp_det.has_value());
+    if (cmp_det) {
+        STRATUM_EXPECT_NEAR(cmp_det->ssim, 1.0, 1e-9);
+        STRATUM_EXPECT_EQ(cmp_det->max_channel_diff, 0u);
+    }
+
+    auto cmp_ab = stratum::test::compare_ppm(ppm_on_a, ppm_off);
+    STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+    if (cmp_ab) {
+        STRATUM_EXPECT_TRUE(cmp_ab->dimensions_match);
+        STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.95);
+    }
+
+    std::filesystem::remove_all(dir, ec);
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Terrain).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

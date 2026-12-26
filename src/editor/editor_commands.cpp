@@ -1049,4 +1049,72 @@ Status CompoundCommand::undo(EditorCommandContext& ctx) {
     return {};
 }
 
+// --- TerrainBrushCommand ---
+
+TerrainBrushCommand::TerrainBrushCommand(std::string entity_name,
+                                         terrain::TerrainBrushDelta delta,
+                                         uint64_t merge_token,
+                                         std::string action_label)
+    : entity_name_(std::move(entity_name)),
+      delta_(std::move(delta)),
+      merge_token_(merge_token),
+      label_(std::move(action_label)) {}
+
+Status TerrainBrushCommand::apply_direction(EditorCommandContext& ctx, bool use_after) {
+    if (!ctx.world || !ctx.entity_map) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "TerrainBrushCommand requires world and entity_map"));
+    }
+    auto it = ctx.entity_map->entities.find(entity_name_);
+    if (it == ctx.entity_map->entities.end() || !ctx.world->is_alive(it->second)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Terrain entity not found: " + entity_name_));
+    }
+    ecs::Entity ent = it->second;
+    auto* tc = ctx.world->get<ecs::TerrainComponent>(ent);
+    auto* tf = ctx.world->get<ecs::TransformComponent>(ent);
+    if (!tc) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Entity has no TerrainComponent: " + entity_name_));
+    }
+    auto td = terrain::terrain_data_from_component(*tc);
+    if (!td || !td->is_valid()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "TerrainComponent has invalid TerrainData"));
+    }
+    terrain::apply_terrain_delta(*td, delta_, use_after);
+    last_applied_data_ = td;
+
+    if (ctx.on_terrain_edited) {
+        const Vec3 origin = tf ? Vec3(tf->position) : Vec3::zero();
+        const AABB dirty = terrain::terrain_delta_world_aabb(*td, origin, delta_);
+        ctx.on_terrain_edited(ent, dirty);
+    }
+    return {};
+}
+
+Status TerrainBrushCommand::execute(EditorCommandContext& ctx) {
+    return apply_direction(ctx, true);
+}
+
+Status TerrainBrushCommand::undo(EditorCommandContext& ctx) {
+    return apply_direction(ctx, false);
+}
+
+bool TerrainBrushCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) return false;
+    auto locked_self = last_applied_data_.lock();
+    if (!locked_self || !locked_self->is_valid()) return false;
+    const auto* other = dynamic_cast<const TerrainBrushCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->entity_name_ != entity_name_) {
+        return false;
+    }
+    auto locked_other = other->last_applied_data_.lock();
+    if (!locked_other || locked_other.get() != locked_self.get()) {
+        return false;
+    }
+    terrain::merge_terrain_deltas(*locked_self, delta_, other->delta_);
+    return true;
+}
+
 } // namespace stratum::editor

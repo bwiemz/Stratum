@@ -277,6 +277,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         particles_.clear();
         if (renderer_.is_initialized()) {
             renderer_.reset_particles();
+            renderer_.reset_terrains();
         }
     }
     if (config_.enable_particles) {
@@ -743,6 +744,7 @@ void EngineRuntime::unload_active_scene() noexcept {
     }
     if (renderer_.is_initialized()) {
         renderer_.reset_particles();
+        renderer_.reset_terrains();
     }
 
     particles_.clear();

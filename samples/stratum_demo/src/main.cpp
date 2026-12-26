@@ -20,6 +20,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@ struct DemoOptions {
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
+    bool no_terrain = false;
     bool frames_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
@@ -69,6 +71,7 @@ void print_usage(const char* argv0) {
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
+                 "  --no-terrain          Disable Rank 17 Citadel landscape terrain for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -102,6 +105,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_morph = true;
         } else if (arg == "--no-particles") {
             opts.no_particles = true;
+        } else if (arg == "--no-terrain") {
+            opts.no_terrain = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.frames)) return false;
             opts.frames_specified = true;
@@ -211,6 +216,9 @@ int main(int argc, char** argv) {
     uint64_t prof_frames = 0u;
     size_t prof_cpu_zones = 0u;
     uint64_t prof_gpu_spans = 0u;
+    uint32_t terrain_chunks = 0u;
+    uint32_t terrain_lods = 0u;
+    float terrain_height = 0.0f;
     const bool enable_profiler = !opts.profile_trace_path.empty();
 
     struct ProfilerSessionGuard {
@@ -309,6 +317,21 @@ int main(int argc, char** argv) {
                 render::RendererConfig rcfg = r.renderer().config();
                 rcfg.enable_advanced_lighting = false;
                 (void)r.renderer().set_config(rcfg);
+            }
+
+            if (opts.no_terrain) {
+                r.world().each<ecs::TerrainComponent>([](ecs::Entity, ecs::TerrainComponent& tc) {
+                    tc.visible = false;
+                    tc.enable_collider = false;
+                });
+                r.physics().sync_from_ecs(r.world());
+            } else {
+                // Probe live Rank 17 terrain elevation on eastern flanking hill via PhysicsWorld raycast
+                const physics::RaycastHit thit = r.physics().raycast(
+                    Vec3(15.0f, 30.0f, -4.0f), Vec3(0.0f, -1.0f, 0.0f), 60.0f);
+                if (thit.hit) {
+                    terrain_height = thit.point.y;
+                }
             }
 
             // Register procedural spatial 3D footstep + checkpoint audio clips
@@ -450,6 +473,8 @@ int main(int argc, char** argv) {
                 nav_cfg.max_slope_deg = 45.0f;
                 nav_cfg.max_climb_height = 0.45f;
                 nav_cfg.tile_size_cells = 16;
+                nav_cfg.bounds_min = Float3{-20.0f, -2.0f, -14.0f};
+                nav_cfg.bounds_max = Float3{20.0f, 12.0f, 10.0f};
 
                 if (auto st = navmesh.build(nav_geom, nav_cfg); st) {
                     const Vec3 probe_a(-2.6f, 0.0f, -0.6f);
@@ -826,6 +851,12 @@ int main(int argc, char** argv) {
         sub_emits = pstats.sub_emits;
         ribbon_verts = pstats.ribbon_verts;
 
+        if (rt.renderer().is_initialized()) {
+            const render::TerrainGpuStats tstats = rt.renderer().terrain_gpu_stats();
+            terrain_chunks = tstats.active_chunks;
+            terrain_lods = tstats.active_lod_levels;
+        }
+
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
         crowd.clear();
@@ -840,7 +871,8 @@ int main(int argc, char** argv) {
         "ik2_err=%.5f | fabrik_err=%.5f | anim_events=%u | audio_voices=%u | morph_w=%.2f | "
         "checkpoint=%s | replay_ok=%s | nav_polys=%u | nav_detour=%s | crowd_agents=%u | "
         "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
-        "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | live_bytes=%llu\n",
+        "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
+        "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -863,6 +895,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(prof_frames),
         prof_cpu_zones,
         static_cast<unsigned long long>(prof_gpu_spans),
+        terrain_chunks,
+        terrain_lods,
+        terrain_height,
         static_cast<unsigned long long>(live_bytes));
     if (live_bytes != 0ULL || !replay_verified) {
         if (live_bytes != 0ULL) {

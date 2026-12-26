@@ -22,10 +22,30 @@ scene "StratumDemoCitadel" {
 
   # Courtyard Architecture (shadow receivers & casters)
   entity "CourtyardFloor" {
-    pos: [0, 0, 0], scale: [40, 1, 40]
+    pos: [0, 0, 0], scale: [16, 1, 16]
     mesh: "proc://plane"
     material: { albedo: [0.30, 0.33, 0.38, 1.0], metallic: 0.08, roughness: 0.62 }
     physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.15, friction: 0.8 }
+  }
+
+  # Rank 17 Surrounding Citadel Landscape (CDLOD Quadtree + 4-Layer Grass/Dirt/Rock/Snow Splatmap + Heightfield Collider)
+  entity "CitadelLandscape" {
+    pos: [0, 0, -6]
+    terrain: {
+      width: 65, depth: 65,
+      world_size_x: 96.0, world_size_z: 96.0, height_scale: 13.5,
+      procedural_seed: 1701, procedural_octaves: 5, procedural_frequency: 0.048,
+      procedural_lacunarity: 2.05, procedural_gain: 0.52, procedural_ridge: 0.38,
+      flat_center_radius: 9.5, flat_center_blend: 7.5, flat_center_height: -0.02, flat_center_xz: [0, 6],
+      rock_slope_deg: 28.0, snow_height_frac: 0.62, dirt_height_frac: 0.22,
+      layer_albedo: [[0.20, 0.44, 0.16], [0.46, 0.32, 0.19], [0.40, 0.42, 0.46], [0.90, 0.93, 0.98]],
+      layer_roughness: [0.88, 0.90, 0.76, 0.54],
+      layer_metallic: [0.0, 0.0, 0.05, 0.0],
+      layer_tiling: [16.0, 14.0, 12.0, 10.0],
+      lod_max_depth: 4, leaf_grid_cells: 8, lod_distance_scale: 0.78,
+      geometric_error_threshold: 0.55, skirt_depth: 0.85,
+      visible: true, cast_shadows: true, enable_collider: true
+    }
   }
   entity "CitadelBackWall" {
     pos: [0, 4.0, -9.0], scale: [24, 8, 0.8]
