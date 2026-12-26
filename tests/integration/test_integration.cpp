@@ -3722,6 +3722,370 @@ STRATUM_TEST(chained_rank8_blender_gltf_prefab_build_render_and_live_reload) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank9_gltf_prefab_controller_hud_pause_tween_replay_and_render) {
+    TempDir tmp("stratum_integ_rank9");
+    const fs::path src_glb = tmp.path / "prop.glb";
+    const fs::path proj_dir = tmp.path / "proj";
+    const fs::path scene_path = proj_dir / "arena_hud.stscene";
+    const fs::path replay_path = tmp.path / "rank9_hud.streplay";
+    const fs::path ppm_play = tmp.path / "rank9_play.ppm";
+    const fs::path ppm_pause = tmp.path / "rank9_pause.ppm";
+
+    // 1. Chain Rank 8: Emit minimal binary GLB prop -> `import_gltf_asset(..., Prefab)` -> Rank 6 .stprefab
+    {
+        const stratum::assets::MeshData cube = stratum::assets::make_cube_mesh();
+        std::vector<float> pos;
+        std::vector<uint16_t> idx;
+        pos.reserve(cube.vertices.size() * 3u);
+        for (const auto& v : cube.vertices) {
+            pos.push_back(v.pos[0]);
+            pos.push_back(v.pos[1]);
+            pos.push_back(v.pos[2]);
+        }
+        for (uint32_t iv : cube.indices) idx.push_back(static_cast<uint16_t>(iv));
+
+        std::vector<uint8_t> bin;
+        const size_t pos_bytes = pos.size() * sizeof(float);
+        bin.insert(bin.end(), reinterpret_cast<const uint8_t*>(pos.data()),
+                   reinterpret_cast<const uint8_t*>(pos.data()) + pos_bytes);
+        while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+        const size_t idx_off = bin.size();
+        const size_t idx_bytes = idx.size() * sizeof(uint16_t);
+        bin.insert(bin.end(), reinterpret_cast<const uint8_t*>(idx.data()),
+                   reinterpret_cast<const uint8_t*>(idx.data()) + idx_bytes);
+        while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+
+        std::ostringstream js;
+        js << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+           << R"("nodes":[{"name":"GoalBeacon","mesh":0}],)"
+           << R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],)"
+           << R"("materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.95,0.65,0.2,1],"metallicFactor":0.3,"roughnessFactor":0.35}}],)"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" << pos_bytes << "},"
+           << "{\"buffer\":0,\"byteOffset\":" << idx_off << ",\"byteLength\":" << idx_bytes << "}],"
+           << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":" << cube.vertices.size() << ",\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5123,\"count\":" << idx.size() << ",\"type\":\"SCALAR\"}]}";
+        std::string jstr = js.str();
+        while ((jstr.size() % 4u) != 0u) jstr.push_back(' ');
+
+        auto push_le32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        const uint32_t total = 12u + 8u + static_cast<uint32_t>(jstr.size()) + 8u + static_cast<uint32_t>(bin.size());
+        std::vector<uint8_t> glb;
+        push_le32(glb, stratum::assets::kGlbMagic);
+        push_le32(glb, stratum::assets::kGlbVersion2);
+        push_le32(glb, total);
+        push_le32(glb, static_cast<uint32_t>(jstr.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeJson);
+        glb.insert(glb.end(), jstr.begin(), jstr.end());
+        push_le32(glb, static_cast<uint32_t>(bin.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeBin);
+        glb.insert(glb.end(), bin.begin(), bin.end());
+        std::ofstream ofs(src_glb, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    }
+
+    stratum::scene::GltfImportOptions iopts{};
+    iopts.out_dir = proj_dir;
+    iopts.target = stratum::scene::GltfImportTarget::Prefab;
+    iopts.asset_name = "GoalBeacon";
+    auto imp = stratum::scene::import_gltf_asset(src_glb, iopts);
+    STRATUM_EXPECT_TRUE(imp.has_value());
+    if (!imp) return;
+
+    // 2. Author v2 scene combining Rank 8 prefab + Rank 7 CharacterController + floor
+    write_file_text(scene_path, R"stscene(
+scene "Rank9HudArena" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.16, 0.18, 0.24] }
+  camera "MainCam" { pos: [0, 3.0, 8.5], look_at: [0, 1.0, 0], fov: 58, near: 0.1, far: 200 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -0.25, 0], scale: [14, 0.5, 14]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.40, 0.48], roughness: 0.65, metallic: 0.05 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [7.0, 0.25, 7.0] }
+  }
+  entity "Player" {
+    pos: [-2.0, 1.2, 0], mesh: "proc://capsule"
+    material: { albedo: [0.22, 0.72, 0.95], roughness: 0.35, metallic: 0.15 }
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02 }
+  }
+  prefab_instance "Beacon" {
+    prefab: "GoalBeacon.stprefab"
+    pos: [2.2, 0.75, 0], scale: [1.2, 1.2, 1.2]
+  }
+}
+)stscene");
+
+    // 3. Run EngineRuntime with live Vulkan HUD + CharacterController + ReplayRecorder + Pause Menu Tweens & Controller Nav!
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_ui = true;
+        cfg.nextgen = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.defer_input_begin_frame = true;
+
+        stratum::physics::CharacterController cc;
+        stratum::ecs::Entity player_e = stratum::ecs::Entity::null();
+        stratum::ui::UiNodeId health_bar{};
+        stratum::ui::UiNodeId hud_label{};
+        stratum::ui::UiNodeId pause_panel{};
+        stratum::ui::UiNodeId btn_resume{};
+        stratum::ui::UiNodeId sld_volume{};
+        stratum::ui::UiNodeId tgl_vsync{};
+        stratum::ui::UiNodeId scaled_badge{};
+
+        int resume_clicks = 0;
+        float volume_val = 0.5f;
+        bool vsync_val = false;
+        int pause_tween_done = 0;
+        float hp = 1.0f;
+
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+            player_e = r.entity_map().entities.at("Player");
+            auto* tf = r.world().get<stratum::ecs::TransformComponent>(player_e);
+            auto* cc_comp = r.world().get<stratum::ecs::CharacterControllerComponent>(player_e);
+            cc.configure(stratum::physics::CharacterControllerDesc::from_component(*cc_comp, player_e));
+            cc.set_position(stratum::Vec3(tf->position));
+
+            // Load UI texture through AssetRegistry
+            auto badge_tex = r.assets().load_texture("tex://checker");
+            STRATUM_EXPECT_TRUE(badge_tex.has_value());
+
+            auto& ui = r.ui();
+            ui.scaler().reference_resolution = {640.0f, 480.0f};
+            ui.scaler().mode = stratum::ui::ScaleMode::ScaleWithScreenMin;
+
+            // Top-left NineSlice HUD frame + SDF title + live health ProgressBar + badge Image
+            stratum::ui::UiNineSlice ns{};
+            ns.border_px = {10, 10, 10, 10};
+            ns.border_uv = {0.25f, 0.25f, 0.25f, 0.25f};
+            ns.texture_id = badge_tex ? *badge_tex : 0ULL;
+            ns.tint = stratum::ui::UiColor::from_rgba8(180, 200, 230, 225);
+            const auto hud_frame = ui.tree().create_nineslice("HudFrame", ns);
+            if (auto* n = ui.tree().get(hud_frame)) {
+                n->layout.offset_min = {14, 14};
+                n->layout.size = {260, 100};
+                n->layout.padding = stratum::ui::UiEdges::all(12.0f);
+                n->layout.flex_direction = stratum::ui::FlexDirection::Column;
+                n->layout.gap = 8.0f;
+            }
+            hud_label = ui.tree().create_label("HudLabel", "HP: 100%", 18.0f, hud_frame);
+            health_bar = ui.tree().create_progress_bar("HealthBar", 1.0f, hud_frame);
+            ui.tree().get(health_bar)->layout.size = {230, 22};
+
+            scaled_badge = ui.tree().create_image("Badge", badge_tex ? *badge_tex : 0ULL);
+            if (auto* n = ui.tree().get(scaled_badge)) {
+                n->layout.anchor_min = {1.0f, 0.0f};
+                n->layout.anchor_max = {1.0f, 0.0f};
+                n->layout.pivot = {1.0f, 0.0f};
+                n->layout.offset_min = {-14, 14};
+                n->layout.size = {56, 56};
+            }
+
+            // Centered Pause Menu (hidden until paused!)
+            pause_panel = ui.tree().create_panel("PauseMenu");
+            if (auto* n = ui.tree().get(pause_panel)) {
+                n->visible = false;
+                n->anim_opacity = 0.0f;
+                n->anim_offset = {0.0f, -60.0f};
+                n->layout.anchor_min = {0.5f, 0.5f};
+                n->layout.anchor_max = {0.5f, 0.5f};
+                n->layout.pivot = {0.5f, 0.5f};
+                n->layout.size = {300, 220};
+                n->layout.padding = stratum::ui::UiEdges::all(16.0f);
+                n->layout.flex_direction = stratum::ui::FlexDirection::Column;
+                n->layout.gap = 12.0f;
+                n->layout.z_order = 10;
+                n->style.bg_color = stratum::ui::UiColor::from_rgba8(20, 28, 44, 245);
+            }
+            const auto ptitle = ui.tree().create_label("PauseTitle", "PAUSED", 22.0f, pause_panel);
+            ui.tree().get(ptitle)->style.text_color = stratum::ui::UiColor::from_rgba8(255, 210, 80, 255);
+
+            btn_resume = ui.tree().create_button("BtnResume", "Resume", pause_panel);
+            ui.tree().get(btn_resume)->layout.size = {260, 38};
+            ui.tree().get(btn_resume)->on_click = [&](stratum::ui::UiNodeId) { ++resume_clicks; };
+
+            sld_volume = ui.tree().create_slider("SldVolume", 0.0f, 1.0f, 0.5f, pause_panel);
+            ui.tree().get(sld_volume)->layout.size = {260, 28};
+            ui.tree().get(sld_volume)->step = 0.1f;
+            ui.tree().get(sld_volume)->on_value_changed = [&](stratum::ui::UiNodeId, float v) { volume_val = v; };
+
+            tgl_vsync = ui.tree().create_toggle("TglVsync", "VSync", false, pause_panel);
+            ui.tree().get(tgl_vsync)->layout.size = {260, 30};
+            ui.tree().get(tgl_vsync)->on_toggled = [&](stratum::ui::UiNodeId, bool c) { vsync_val = c; };
+        };
+
+        hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float fixed_dt) {
+            const auto res = cc.move(r.physics(), stratum::Vec3(2.5f, -3.0f, 0.0f), fixed_dt);
+            if (auto* tf = r.world().get<stratum::ecs::TransformComponent>(player_e)) {
+                tf->position = res.final_pos.to_float3();
+                tf->dirty = true;
+            }
+            hp = std::max(0.25f, hp - 0.02f);
+            if (auto* hb = r.ui().tree().get(health_bar)) {
+                hb->value = hp;
+            }
+            if (auto* hl = r.ui().tree().get(hud_label)) {
+                hl->text = "HP: " + std::to_string(static_cast<int>(std::lround(hp * 100.0f))) + "%";
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+
+        stratum::runtime::ReplayRecorder rec;
+        rec.begin(99u, rt.clock().fixed_dt(), stratum::runtime::compute_text_hash("Rank9HudArena"), 1u);
+        rt.set_replay_recorder(&rec);
+
+        // Run 30 active gameplay frames at 60 FPS -> player advances, HUD updates, replay records 30 ticks
+        for (int f = 0; f < 30; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 30u);
+        STRATUM_EXPECT_TRUE(rt.world().get<stratum::ecs::TransformComponent>(player_e)->position.x > -1.0f);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_play).has_value());
+        expect_valid_nonuniform_ppm(ppm_play, 640, 480);
+
+        rec.finish();
+        STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), 30u);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+        rt.set_replay_recorder(nullptr);
+
+        // 4. Pause Rank 1 SimulationClock -> trigger UNSCALED pause menu fade+slide tween + SCALED badge tween!
+        rt.clock().set_paused(true);
+        rt.ui().tree().get(pause_panel)->visible = true;
+
+        stratum::ui::UiTweenDesc fade{};
+        fade.target = pause_panel;
+        fade.property = stratum::ui::UiTweenProperty::Opacity;
+        fade.from_value = 0.0f;
+        fade.to_value = 1.0f;
+        fade.duration = 0.25f;
+        fade.easing = stratum::ui::UiEasing::EaseOutQuad;
+        fade.use_unscaled_time = true;
+        fade.on_complete = [&](stratum::ui::UiNodeId) { ++pause_tween_done; };
+        (void)rt.ui().animator().start(fade);
+
+        stratum::ui::UiTweenDesc slide{};
+        slide.target = pause_panel;
+        slide.property = stratum::ui::UiTweenProperty::OffsetY;
+        slide.from_value = -60.0f;
+        slide.to_value = 0.0f;
+        slide.duration = 0.25f;
+        slide.easing = stratum::ui::UiEasing::EaseOutBack;
+        slide.use_unscaled_time = true;
+        (void)rt.ui().animator().start(slide);
+
+        stratum::ui::UiTweenDesc scaled_tw{};
+        scaled_tw.target = scaled_badge;
+        scaled_tw.property = stratum::ui::UiTweenProperty::OffsetX;
+        scaled_tw.from_value = 0.0f;
+        scaled_tw.to_value = -100.0f;
+        scaled_tw.duration = 0.25f;
+        scaled_tw.easing = stratum::ui::UiEasing::Linear;
+        scaled_tw.use_unscaled_time = false; // MUST stay frozen while paused!
+        (void)rt.ui().animator().start(scaled_tw);
+
+        for (int f = 0; f < 20; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        // Zero sim ticks ran while paused, scaled tween stayed frozen, unscaled pause menu finished!
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 30u);
+        STRATUM_EXPECT_EQ(pause_tween_done, 1);
+        STRATUM_EXPECT_NEAR(rt.ui().tree().get(pause_panel)->anim_opacity, 1.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(rt.ui().tree().get(pause_panel)->anim_offset.y, 0.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(rt.ui().tree().get(scaled_badge)->anim_offset.x, 0.0f, 1e-5f);
+
+        // 5. Drive pause menu via synthetic keyboard/controller inputs:
+        // Focus BtnResume -> Down (SldVolume) -> Right x2 (0.5 -> 0.7) -> Down (TglVsync) -> Confirm (true) -> Up x2 -> Confirm (Resume click!)
+        rt.ui().input_router().set_focus(rt.ui().tree(), btn_resume);
+
+        auto step_key_tap = [&](int sc) {
+            rt.input().inject_key(sc, true);
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            rt.input().inject_key(sc, false);
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        };
+        step_key_tap(stratum::platform::scancode::kDown);  // -> SldVolume
+        step_key_tap(stratum::platform::scancode::kRight); // 0.6
+        step_key_tap(stratum::platform::scancode::kRight); // 0.7
+        step_key_tap(stratum::platform::scancode::kDown);  // -> TglVsync
+        step_key_tap(stratum::platform::scancode::kReturn);// toggle true
+        step_key_tap(stratum::platform::scancode::kUp);    // -> SldVolume
+        step_key_tap(stratum::platform::scancode::kUp);    // -> BtnResume
+        step_key_tap(stratum::platform::scancode::kReturn);// click Resume!
+
+        STRATUM_EXPECT_NEAR(volume_val, 0.7f, 1e-4f);
+        STRATUM_EXPECT_TRUE(vsync_val);
+        STRATUM_EXPECT_EQ(resume_clicks, 1);
+
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_pause).has_value());
+        expect_valid_nonuniform_ppm(ppm_pause, 640, 480);
+
+        auto hud_cmp = stratum::test::compare_ppm(ppm_pause, ppm_play);
+        STRATUM_EXPECT_TRUE(hud_cmp.has_value());
+        STRATUM_EXPECT_TRUE(hud_cmp->ssim < 0.98); // Pause menu clearly composited over HUD + 3D scene!
+
+        rt.shutdown();
+    }
+
+    // 6. Chain Rank 4: Playback recorded replay at 120 FPS (headless CPU) -> bit-exact hash parity!
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_ui = true;
+        cfg.scene_path = scene_path;
+
+        stratum::physics::CharacterController cc;
+        stratum::ecs::Entity player_e = stratum::ecs::Entity::null();
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+            player_e = r.entity_map().entities.at("Player");
+            auto* tf = r.world().get<stratum::ecs::TransformComponent>(player_e);
+            auto* cc_comp = r.world().get<stratum::ecs::CharacterControllerComponent>(player_e);
+            cc.configure(stratum::physics::CharacterControllerDesc::from_component(*cc_comp, player_e));
+            cc.set_position(stratum::Vec3(tf->position));
+        };
+        hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float fixed_dt) {
+            const auto res = cc.move(r.physics(), stratum::Vec3(2.5f, -3.0f, 0.0f), fixed_dt);
+            if (auto* tf = r.world().get<stratum::ecs::TransformComponent>(player_e)) {
+                tf->position = res.final_pos.to_float3();
+                tf->dirty = true;
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        stratum::runtime::ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        rt.set_replay_player(&player);
+
+        for (int f = 0; f < 60; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 120.0f).has_value());
+        }
+        const auto& vrep = player.verify_result();
+        STRATUM_EXPECT_TRUE(vrep.matched);
+        STRATUM_EXPECT_EQ(vrep.checkpoints_checked, 30u);
+        STRATUM_EXPECT_EQ(vrep.first_diverging_tick, 0ULL);
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::UI).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

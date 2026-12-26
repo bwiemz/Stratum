@@ -206,8 +206,12 @@ public:
                                                                             uint64_t base_mesh_asset_id,
                                                                             uint32_t vertex_count);
 
-    // M3 overlay extension hook
+    // M3 / Rank 9 overlay extension hooks (ordered ascending by `order`; set_overlay_callback
+    // remains 100% backward-compatible and registers at order = 100 above runtime HUDs at order = 0).
     void set_overlay_callback(OverlayCallback cb, void* user_data) noexcept;
+    [[nodiscard]] uint32_t add_overlay_callback(OverlayCallback cb, void* user_data, int32_t order = 0);
+    void remove_overlay_callback(uint32_t handle) noexcept;
+    void clear_overlay_callbacks() noexcept;
 
     // Rank 3: GPU texture lifecycle — evict textures removed from AssetRegistry & recycle
     // bindless slots cleanly, or invalidate a single texture/mesh for live reimport.
@@ -486,10 +490,18 @@ private:
     Mat4 prev_view_proj_{Mat4::identity()};
     bool has_prev_frame_ = false;
 
+    struct OverlayEntry {
+        uint32_t handle = 0;
+        int32_t order = 0;
+        OverlayCallback cb = nullptr;
+        void* user_data = nullptr;
+    };
+
     SkinningCallback skinning_cb_ = nullptr;
     void* skinning_user_data_ = nullptr;
-    OverlayCallback overlay_cb_ = nullptr;
-    void* overlay_user_data_ = nullptr;
+    std::vector<OverlayEntry> overlay_callbacks_;
+    uint32_t next_overlay_handle_ = 1u;
+    uint32_t legacy_overlay_handle_ = 0u;
 
     uint64_t frame_index_ = 0;
     uint32_t last_submitted_slot_ = 0;

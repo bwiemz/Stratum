@@ -59,6 +59,7 @@ set(_stratum_subdirs
     src/audio
     src/scripting
     src/network
+    src/ui
     src/runtime
     src/editor
 )
@@ -77,6 +78,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/audio
         src/scripting
         src/network
+        src/ui
         src/runtime
         src/editor
         src/cli
@@ -93,6 +95,7 @@ list(APPEND _stratum_subdirs
     tests/audio
     tests/scripting
     tests/network
+    tests/ui
     tests/runtime
     tests/editor
 )

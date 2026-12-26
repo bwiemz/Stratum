@@ -3050,8 +3050,43 @@ Result<SkinnedTargetSlice> Renderer::allocate_skinned_mesh_instance(uint64_t ent
 }
 
 void Renderer::set_overlay_callback(OverlayCallback cb, void* user_data) noexcept {
-    overlay_cb_ = cb;
-    overlay_user_data_ = user_data;
+    if (legacy_overlay_handle_ != 0u) {
+        remove_overlay_callback(legacy_overlay_handle_);
+        legacy_overlay_handle_ = 0u;
+    }
+    if (cb != nullptr) {
+        legacy_overlay_handle_ = add_overlay_callback(cb, user_data, 100);
+    }
+}
+
+uint32_t Renderer::add_overlay_callback(OverlayCallback cb, void* user_data, int32_t order) {
+    if (cb == nullptr) {
+        return 0u;
+    }
+    const uint32_t h = next_overlay_handle_++;
+    if (next_overlay_handle_ == 0u) next_overlay_handle_ = 1u;
+    overlay_callbacks_.push_back(OverlayEntry{h, order, cb, user_data});
+    std::stable_sort(overlay_callbacks_.begin(), overlay_callbacks_.end(),
+                     [](const OverlayEntry& a, const OverlayEntry& b) {
+                         return a.order < b.order;
+                     });
+    return h;
+}
+
+void Renderer::remove_overlay_callback(uint32_t handle) noexcept {
+    if (handle == 0u) return;
+    overlay_callbacks_.erase(
+        std::remove_if(overlay_callbacks_.begin(), overlay_callbacks_.end(),
+                       [handle](const OverlayEntry& e) { return e.handle == handle; }),
+        overlay_callbacks_.end());
+    if (legacy_overlay_handle_ == handle) {
+        legacy_overlay_handle_ = 0u;
+    }
+}
+
+void Renderer::clear_overlay_callbacks() noexcept {
+    overlay_callbacks_.clear();
+    legacy_overlay_handle_ = 0u;
 }
 
 Result<FrameStats> Renderer::render_world(const ecs::World& world,
@@ -3494,9 +3529,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         taa_history_imgs_[slot].layout = taa_history_states_[slot].layout;
     }
 
-    // M3 Overlay Hook + Windowed Blit
+    // M3 / Rank 9 Overlay Hooks + Windowed Blit
     if (config_.headless) {
-        if (overlay_cb_ != nullptr) {
+        if (!overlay_callbacks_.empty()) {
             VkImageMemoryBarrier2 bars[2]{};
             uint32_t bar_cnt = 0;
 
@@ -3543,7 +3578,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 depth_img_.view, depth_img_.format,
                 config_.width, config_.height, view_proj
             };
-            overlay_cb_(octx, overlay_user_data_);
+            for (const OverlayEntry& ov : overlay_callbacks_) {
+                if (ov.cb) {
+                    ov.cb(octx, ov.user_data);
+                }
+            }
 
             VkImageMemoryBarrier2 to_src{};
             to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -3621,7 +3660,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         };
         ldr_img_.layout = ldr_state_.layout;
 
-        if (overlay_cb_ != nullptr) {
+        if (!overlay_callbacks_.empty()) {
             VkImageMemoryBarrier2 bars[2]{};
             uint32_t bar_cnt = 0;
 
@@ -3668,7 +3707,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 depth_img_.view, depth_img_.format,
                 swapchain_extent_.width, swapchain_extent_.height, view_proj
             };
-            overlay_cb_(octx, overlay_user_data_);
+            for (const OverlayEntry& ov : overlay_callbacks_) {
+                if (ov.cb) {
+                    ov.cb(octx, ov.user_data);
+                }
+            }
 
             VkImageMemoryBarrier2 to_pres{};
             to_pres.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -4027,6 +4070,7 @@ void Renderer::shutdown() noexcept {
     last_alias_savings_bytes_ = 0;
     last_aliased_bytes_ = 0;
     last_unaliased_bytes_ = 0;
+    clear_overlay_callbacks();
     initialized_ = false;
 }
 

@@ -567,6 +567,24 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         }
     }
 
+    if (config_.enable_ui) {
+        ui_ = std::make_unique<ui::UiContext>();
+        if (auto st = ui_->init(); !st) {
+            initial_staged.rollback();
+            shutdown();
+            return st;
+        }
+        if (config_.enable_renderer && renderer_.is_initialized()) {
+            ui_renderer_ = std::make_unique<ui::UiRenderer>();
+            auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer_.context());
+            if (auto st = ui_renderer_->init(vk_ctx, ui_->font()); !st) {
+                initial_staged.rollback();
+                shutdown();
+                return st;
+            }
+        }
+    }
+
     initialized_ = true;
 
     if (have_initial_scene) {
@@ -955,6 +973,20 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     if (hooks_.on_variable_update) {
         hooks_.on_variable_update(*this, raw_dt, clock_.interpolation_alpha());
     }
+    if (ui_ && ui_->is_initialized()) {
+        uint32_t ui_w = std::max(1u, config_.width);
+        uint32_t ui_h = std::max(1u, config_.height);
+        if (config_.enable_renderer && renderer_.is_initialized()) {
+            if (!config_.headless && window_.is_initialized() && window_.width() > 0u && window_.height() > 0u) {
+                ui_w = window_.width();
+                ui_h = window_.height();
+            } else {
+                ui_w = renderer_.config().width;
+                ui_h = renderer_.config().height;
+            }
+        }
+        ui_->update(input_, ui_w, ui_h, vis_dt, raw_dt);
+    }
     if (anim_ && vis_dt > 0.0f) {
         anim_->update(world_, vis_dt);
     }
@@ -970,6 +1002,19 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     // 5. Render
     render::FrameStats stats{};
     if (config_.enable_renderer && renderer_.is_initialized()) {
+        const bool has_ui_draws = (ui_ && ui_renderer_ && ui_renderer_->is_initialized() && !ui_->draw_list().empty());
+        if (has_ui_draws) {
+            if (auto st = ui_renderer_->prepare_textures(ui_->draw_list(), &assets_); !st) {
+                return std::unexpected(st.error());
+            }
+            if (ui_overlay_handle_ == 0u) {
+                ui_overlay_handle_ = renderer_.add_overlay_callback(&EngineRuntime::ui_overlay_callback, this, 0);
+            }
+        } else if (ui_overlay_handle_ != 0u) {
+            renderer_.remove_overlay_callback(ui_overlay_handle_);
+            ui_overlay_handle_ = 0u;
+        }
+
         auto rres = renderer_.render_world(world_, assets_);
         if (config_.defer_input_begin_frame) {
             input_.begin_frame();
@@ -1043,6 +1088,18 @@ Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
     return renderer_.dump_ppm(out_path);
 }
 
+void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {
+    auto* self = static_cast<EngineRuntime*>(user_data);
+    if (!self || !self->ui_ || !self->ui_renderer_ || !self->ui_renderer_->is_initialized()) {
+        return;
+    }
+    if (self->ui_->draw_list().empty()) {
+        return;
+    }
+    const uint32_t slot = static_cast<uint32_t>(self->renderer_.frame_index() % ui::UiRenderer::kMaxFramesInFlight);
+    (void)self->ui_renderer_->render(ctx, self->ui_->draw_list(), slot);
+}
+
 void EngineRuntime::shutdown() noexcept {
     if (has_scene_ && hooks_.on_scene_unloading) {
         hooks_.on_scene_unloading(*this);
@@ -1051,6 +1108,19 @@ void EngineRuntime::shutdown() noexcept {
     if (renderer_.is_initialized() && renderer_.context().is_initialized() &&
         renderer_.context().vk().device_wait_idle) {
         renderer_.context().vk().device_wait_idle(renderer_.context().device());
+    }
+
+    if (ui_overlay_handle_ != 0u && renderer_.is_initialized()) {
+        renderer_.remove_overlay_callback(ui_overlay_handle_);
+        ui_overlay_handle_ = 0u;
+    }
+    if (ui_renderer_) {
+        ui_renderer_->shutdown();
+        ui_renderer_.reset();
+    }
+    if (ui_) {
+        ui_->shutdown();
+        ui_.reset();
     }
 
     if (scripts_) {
@@ -1067,7 +1137,7 @@ void EngineRuntime::shutdown() noexcept {
         anim_.reset();
     }
     if (renderer_.is_initialized()) {
-        renderer_.set_overlay_callback(nullptr, nullptr);
+        renderer_.clear_overlay_callbacks();
         renderer_.shutdown();
     }
 

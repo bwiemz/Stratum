@@ -17,6 +17,8 @@
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scripting/script_system.hpp"
+#include "stratum/ui/ui_context.hpp"
+#include "stratum/ui/ui_renderer.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -44,6 +46,7 @@ struct RuntimeConfig {
     bool enable_animation = true;
     bool enable_scripts = true;
     bool enable_job_system = false;
+    bool enable_ui = true;
 
     bool start_paused = false;
     bool defer_input_begin_frame = false;
@@ -179,6 +182,11 @@ public:
     [[nodiscard]] const audio::AudioSystem* audio() const noexcept { return audio_.get(); }
     [[nodiscard]] scripting::ScriptSystem* scripts() noexcept { return scripts_.get(); }
     [[nodiscard]] const scripting::ScriptSystem* scripts() const noexcept { return scripts_.get(); }
+    [[nodiscard]] ui::UiContext* ui_context() noexcept { return ui_.get(); }
+    [[nodiscard]] const ui::UiContext* ui_context() const noexcept { return ui_.get(); }
+    [[nodiscard]] ui::UiContext& ui() noexcept { return *ui_; }
+    [[nodiscard]] const ui::UiContext& ui() const noexcept { return *ui_; }
+    [[nodiscard]] ui::UiRenderer* ui_renderer() noexcept { return ui_renderer_.get(); }
     [[nodiscard]] core::JobSystem* job_system() noexcept { return job_system_.get(); }
 
     [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return scene_doc_; }
@@ -234,9 +242,14 @@ private:
     physics::PhysicsWorld physics_{};
     render::Renderer renderer_{};
 
+    static void ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);
+
     std::unique_ptr<animation::AnimationSystem> anim_;
     std::unique_ptr<audio::AudioSystem> audio_;
     std::unique_ptr<scripting::ScriptSystem> scripts_;
+    std::unique_ptr<ui::UiContext> ui_;
+    std::unique_ptr<ui::UiRenderer> ui_renderer_;
+    uint32_t ui_overlay_handle_ = 0u;
 
     scene::SceneDocument scene_doc_{};
     scene::EntityMap entity_map_{};

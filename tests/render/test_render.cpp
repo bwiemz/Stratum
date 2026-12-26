@@ -9,6 +9,8 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/ui/ui_context.hpp"
+#include "stratum/ui/ui_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/test/image_regression.hpp"
@@ -1344,6 +1346,201 @@ STRATUM_TEST(rank4_image_regression_repeat_determinism_and_visual_diff) {
     STRATUM_EXPECT_EQ(loaded_diff->width, 320u);
     STRATUM_EXPECT_EQ(loaded_diff->height, 240u);
 
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(runtime_ui_vulkan_overlay_sdf_nineslice_texture_scissor_and_determinism) {
+    TempDirGuard tmp("render_runtime_ui");
+    const auto ppm_no_ui = tmp.path / "no_ui.ppm";
+    const auto ppm_ui_a  = tmp.path / "ui_a.ppm";
+    const auto ppm_ui_b  = tmp.path / "ui_b.ppm";
+
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto checker_tex = assets.load_texture("tex://checker");
+        STRATUM_EXPECT_TRUE(cube_id.has_value() && plane_id.has_value() && checker_tex.has_value());
+
+        const ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent cam_tf{};
+        cam_tf.position = {0.0f, 2.2f, 5.0f};
+        cam_tf.rotation = make_look_at_quat(cam_tf.position, {0.0f, 0.8f, 0.0f});
+        world.add_component(cam, cam_tf);
+        world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+
+        const ecs::Entity cube = world.create_entity();
+        ecs::TransformComponent cube_tf{};
+        cube_tf.position = {0.0f, 0.8f, 0.0f};
+        cube_tf.scale = {1.2f, 1.2f, 1.2f};
+        world.add_component(cube, cube_tf);
+        world.add_component(cube, ecs::MeshRendererComponent{*cube_id, {-0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, 0.5f}, true});
+        world.add_component(cube, ecs::MaterialComponent{{0.3f, 0.55f, 0.85f, 1.0f}, 0.2f, 0.4f, 0.0f, 0u});
+        ecs::propagate_transforms(world);
+
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.enable_validation = false;
+        cfg.enable_bindless_textures = true;
+
+        Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        // 1. Baseline 3D render WITHOUT UI
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_no_ui).has_value());
+
+        // 2. Build Runtime UI HUD: NineSlice + textured Image + ProgressBar + SDF Label + Scissor Clip!
+        ui::UiContext ui_ctx;
+        STRATUM_EXPECT_TRUE(ui_ctx.init().has_value());
+        ui_ctx.scaler().reference_resolution = {640.0f, 480.0f};
+        ui_ctx.scaler().mode = ui::ScaleMode::ConstantPixel;
+
+        ui::UiNineSlice ns{};
+        ns.border_px = {12.0f, 12.0f, 12.0f, 12.0f};
+        ns.border_uv = {0.25f, 0.25f, 0.25f, 0.25f};
+        ns.texture_id = *checker_tex;
+        ns.tint = ui::UiColor::from_rgba8(220, 230, 245, 235);
+        const ui::UiNodeId hud_frame = ui_ctx.tree().create_nineslice("HudFrame", ns);
+        if (auto* n = ui_ctx.tree().get(hud_frame)) {
+            n->layout.offset_min = {16.0f, 16.0f};
+            n->layout.size = {280.0f, 130.0f};
+            n->layout.padding = ui::UiEdges::all(14.0f);
+            n->layout.flex_direction = ui::FlexDirection::Column;
+            n->layout.gap = 8.0f;
+        }
+
+        const ui::UiNodeId title = ui_ctx.tree().create_label("HudTitle", "STRATUM HUD 100", 20.0f, hud_frame);
+        ui_ctx.tree().get(title)->style.text_color = ui::UiColor::from_rgba8(255, 240, 120, 255);
+
+        const ui::UiNodeId hp = ui_ctx.tree().create_progress_bar("HealthBar", 0.75f, hud_frame);
+        if (auto* n = ui_ctx.tree().get(hp)) {
+            n->layout.size = {240.0f, 24.0f};
+            n->style.fill_color = ui::UiColor::from_rgba8(40, 220, 95, 255);
+            n->text = "75 / 100";
+            n->font_size = 14.0f;
+        }
+
+        const ui::UiNodeId badge = ui_ctx.tree().create_image("Badge", *checker_tex);
+        if (auto* n = ui_ctx.tree().get(badge)) {
+            n->layout.anchor_min = {1.0f, 0.0f};
+            n->layout.anchor_max = {1.0f, 0.0f};
+            n->layout.pivot = {1.0f, 0.0f};
+            n->layout.offset_min = {-16.0f, 16.0f};
+            n->layout.size = {72.0f, 72.0f};
+            n->tint = ui::UiColor::from_rgba8(255, 180, 70, 255);
+        }
+
+        // Clipped container testing GPU vkCmdSetScissor
+        const ui::UiNodeId clip_box = ui_ctx.tree().create_panel("ClipBox");
+        if (auto* n = ui_ctx.tree().get(clip_box)) {
+            n->layout.offset_min = {16.0f, 380.0f};
+            n->layout.size = {120.0f, 60.0f};
+            n->layout.clip_children = true;
+        }
+        const ui::UiNodeId big_child = ui_ctx.tree().create_panel("BigChild", clip_box);
+        if (auto* n = ui_ctx.tree().get(big_child)) {
+            n->layout.offset_min = {0.0f, 0.0f};
+            n->layout.size = {500.0f, 200.0f}; // overflows ClipBox -> clipped by vkCmdSetScissor!
+            n->style.bg_color = ui::UiColor::from_rgba8(230, 50, 90, 255);
+        }
+
+        ui_ctx.layout_and_build(640u, 480u);
+        STRATUM_EXPECT_FALSE(ui_ctx.draw_list().empty());
+
+        ui::UiRenderer ui_ren;
+        auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer.context());
+        STRATUM_EXPECT_TRUE(ui_ren.init(vk_ctx, ui_ctx.font()).has_value());
+        STRATUM_EXPECT_TRUE(ui_ren.prepare_textures(ui_ctx.draw_list(), &assets).has_value());
+        STRATUM_EXPECT_EQ(ui_ren.cached_texture_count(), 1u);
+
+        struct UiOverlayPayload {
+            ui::UiRenderer* ren;
+            const ui::UiDrawList* dl;
+            uint32_t frame;
+            std::vector<int>* order_log;
+        } payload{&ui_ren, &ui_ctx.draw_list(), 0u, nullptr};
+
+        std::vector<int> overlay_order;
+        payload.order_log = &overlay_order;
+
+        const uint32_t ov_handle = renderer.add_overlay_callback(
+            [](const OverlayRenderContext& ctx, void* ud) {
+                auto* p = static_cast<UiOverlayPayload*>(ud);
+                if (p->order_log) p->order_log->push_back(0);
+                (void)p->ren->render(ctx, *p->dl, p->frame++);
+            },
+            &payload, 0);
+        STRATUM_EXPECT_TRUE(ov_handle != 0u);
+
+        // Verify multi-overlay ordering: legacy set_overlay_callback (order=100) runs AFTER order=0,
+        // and clearing legacy callback does NOT remove add_overlay_callback entries!
+        renderer.set_overlay_callback(
+            [](const OverlayRenderContext&, void* ud) {
+                static_cast<std::vector<int>*>(ud)->push_back(100);
+            },
+            &overlay_order);
+
+        // Render twice to verify UI compositing + repeat-render determinism + ordered multi-overlay
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_EQ(overlay_order.size(), 2u);
+        STRATUM_EXPECT_EQ(overlay_order[0], 0);
+        STRATUM_EXPECT_EQ(overlay_order[1], 100);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_ui_a).has_value());
+
+        renderer.set_overlay_callback(nullptr, nullptr);
+        overlay_order.clear();
+
+        // Also verify invalidate_texture recycles descriptor set cleanly on re-prepare!
+        STRATUM_EXPECT_TRUE(ui_ren.invalidate_texture(*checker_tex));
+        STRATUM_EXPECT_EQ(ui_ren.cached_texture_count(), 0u);
+        STRATUM_EXPECT_TRUE(ui_ren.prepare_textures(ui_ctx.draw_list(), &assets).has_value());
+        STRATUM_EXPECT_EQ(ui_ren.cached_texture_count(), 1u);
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_EQ(overlay_order.size(), 1u);
+        STRATUM_EXPECT_EQ(overlay_order[0], 0);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_ui_b).has_value());
+
+        // Cleanup GPU UI resources BEFORE Renderer::shutdown()
+        renderer.remove_overlay_callback(ov_handle);
+        ui_ren.shutdown();
+        ui_ctx.shutdown();
+        renderer.shutdown();
+    }
+
+    auto cmp_vs_no_ui = stratum::test::compare_ppm(ppm_ui_a, ppm_no_ui);
+    STRATUM_EXPECT_TRUE(cmp_vs_no_ui.has_value());
+    STRATUM_EXPECT_TRUE(cmp_vs_no_ui->dimensions_match);
+    STRATUM_EXPECT_TRUE(cmp_vs_no_ui->ssim < 0.98); // HUD clearly composited over 3D scene!
+
+    auto cmp_repeat = stratum::test::compare_ppm(ppm_ui_a, ppm_ui_b);
+    STRATUM_EXPECT_TRUE(cmp_repeat.has_value());
+    STRATUM_EXPECT_NEAR(cmp_repeat->ssim, 1.0, 1e-9);
+    STRATUM_EXPECT_EQ(cmp_repeat->max_channel_diff, 0u);
+
+    // Verify ClipBox scissor clipped BigChild: pixel at (300, 410) outside ClipBox must match no_ui!
+    auto img_no_ui = stratum::test::load_ppm(ppm_no_ui);
+    auto img_ui = stratum::test::load_ppm(ppm_ui_a);
+    STRATUM_EXPECT_TRUE(img_no_ui.has_value() && img_ui.has_value());
+    if (img_no_ui && img_ui) {
+        const size_t outside_idx = (410u * 640u + 300u) * 3u;
+        STRATUM_EXPECT_EQ(img_ui->rgb[outside_idx + 0], img_no_ui->rgb[outside_idx + 0]);
+        STRATUM_EXPECT_EQ(img_ui->rgb[outside_idx + 1], img_no_ui->rgb[outside_idx + 1]);
+        STRATUM_EXPECT_EQ(img_ui->rgb[outside_idx + 2], img_no_ui->rgb[outside_idx + 2]);
+        // Inside ClipBox at (60, 410) MUST be red/pink from BigChild!
+        const size_t inside_idx = (410u * 640u + 60u) * 3u;
+        STRATUM_EXPECT_TRUE(img_ui->rgb[inside_idx + 0] > 180u);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::UI).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

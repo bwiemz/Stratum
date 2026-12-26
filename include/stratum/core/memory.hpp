@@ -22,6 +22,7 @@ enum class MemoryTag : uint8_t {
     Audio,
     Scripting,
     Network,
+    UI,
     Count
 };
 

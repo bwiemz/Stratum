@@ -45,5 +45,6 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_audio
             stratum_scripting
             stratum_network
+            stratum_ui
     )
 endif()
