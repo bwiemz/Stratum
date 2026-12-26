@@ -9,6 +9,7 @@
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scene/scene_transaction.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
@@ -1829,6 +1830,158 @@ STRATUM_TEST(instantiate_scene_atomic_rollback_on_failure) {
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Assets).current_bytes, 0u);
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
+}
+
+STRATUM_TEST(staged_scene_transactional_stage_rollback_and_reconcile) {
+    using namespace stratum::assets;
+    using namespace stratum::ecs;
+    using namespace stratum::scene;
+    TempDirGuard tmp("staged_scene_tx");
+
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        return out;
+    };
+
+    {
+        fs::create_directories(tmp.path / "dir_a");
+        fs::create_directories(tmp.path / "dir_b");
+        write_bytes(tmp.path / "dir_a" / "tex.ppm", make_ppm(240, 60, 40));
+        write_bytes(tmp.path / "dir_b" / "tex.ppm", make_ppm(40, 210, 90));
+        write_file(tmp.path / "valid.stscript", "on_update { add_pos(0.0, 0.0, 0.0) }\n");
+        write_file(tmp.path / "rig.gltf", "{\"asset\":{\"version\":\"2.0\"}}\n");
+
+        AssetRegistry reg;
+        World world;
+
+        auto base_doc_res = SceneBuilder("TxBase")
+            .camera("MainCam", {0.0f, 3.0f, 9.0f}, {0.0f, 0.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f})
+            .entity("Parent")
+                .pos(1.0f, 2.0f, 3.0f)
+                .mesh("proc://cube")
+                .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.1f)
+            .entity("Child")
+                .parent("Parent")
+                .pos(0.0f, 1.5f, 0.0f)
+                .mesh("proc://sphere")
+                .pbr({0.4f, 0.8f, 0.9f}, 0.3f, 0.2f)
+            .build();
+        STRATUM_EXPECT_TRUE(base_doc_res.has_value());
+        SceneDocument active_doc = *base_doc_res;
+        active_doc.entities[0].material->albedo_tex = "dir_a/tex.ppm";
+        active_doc.entities[0].material->orm_tex = "dir_a/tex.ppm"; // sRGB + linear dual cache (0.5)
+        active_doc.entities[0].script = SceneScript{.uri = "valid.stscript", .kind = "vm", .enabled = true};
+
+        auto staged0 = StagedScene::stage_document(active_doc, reg, tmp.path, true);
+        STRATUM_EXPECT_TRUE(staged0.has_value());
+        auto emap_res = staged0->commit_instantiate(world);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        EntityMap emap = std::move(*emap_res);
+
+        const Entity parent_h = emap.entities.at("Parent");
+        const Entity child_h = emap.entities.at("Child");
+        const Entity cam_h = emap.cameras.at("MainCam");
+        const size_t meshes_before = reg.mesh_count();
+        const size_t tex_before = reg.texture_count();
+        const uint64_t bytes_before = reg.tracked_bytes();
+        STRATUM_EXPECT_EQ(tex_before, 2u); // dir_a/tex.ppm sRGB + linear
+
+        // 1. Uncommitted StagedScene RAII rollback unloads ONLY newly staged assets
+        {
+            SceneDocument temp_doc = active_doc;
+            SceneEntity extra{};
+            extra.name = "TempTorus";
+            extra.mesh = "proc://torus";
+            SceneMaterial mat{};
+            mat.albedo_tex = "dir_b/tex.ppm";
+            extra.material = mat;
+            temp_doc.entities.push_back(extra);
+
+            auto temp_staged = StagedScene::stage_document(temp_doc, reg, tmp.path, true);
+            STRATUM_EXPECT_TRUE(temp_staged.has_value());
+            STRATUM_EXPECT_EQ(temp_staged->newly_loaded_meshes().size(), 1u);
+            STRATUM_EXPECT_EQ(temp_staged->newly_loaded_textures().size(), 1u);
+            STRATUM_EXPECT_EQ(reg.mesh_count(), meshes_before + 1u);
+            STRATUM_EXPECT_EQ(reg.texture_count(), tex_before + 1u);
+            // Destroy without committing -> RAII rolls back only TempTorus assets
+        }
+        STRATUM_EXPECT_EQ(reg.mesh_count(), meshes_before);
+        STRATUM_EXPECT_EQ(reg.texture_count(), tex_before);
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_before);
+
+        // 2. External dependency verification rejects missing mesh/tex/skeleton/audio/script with 0 leaks
+        auto expect_stage_fail = [&](auto mutate_fn) {
+            SceneDocument bad = active_doc;
+            SceneEntity newcomer{};
+            newcomer.name = "NewTorus";
+            newcomer.mesh = "proc://torus";
+            SceneMaterial mat{};
+            mat.albedo_tex = "dir_b/tex.ppm";
+            newcomer.material = mat;
+            bad.entities.push_back(newcomer);
+            mutate_fn(bad);
+
+            auto res = StagedScene::stage_document(bad, reg, tmp.path, true);
+            STRATUM_EXPECT_FALSE(res.has_value());
+            STRATUM_EXPECT_EQ(reg.mesh_count(), meshes_before);
+            STRATUM_EXPECT_EQ(reg.texture_count(), tex_before);
+            STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_before);
+        };
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().mesh = "missing.obj"; });
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().material->normal_tex = "missing_nrm.png"; });
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().skeleton = SceneSkeleton{.uri = "missing.gltf"}; });
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().audio = SceneAudio{.uri = "missing.wav"}; });
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().audio = SceneAudio{.uri = "audio://unknown_wave"}; });
+        expect_stage_fail([](SceneDocument& d) { d.entities.back().script = SceneScript{.uri = "missing.stscript", .kind = "vm"}; });
+
+        // 3. In-place reconciliation preserves surviving handles, camera, hierarchy, & updates bindings
+        SceneDocument updated = active_doc;
+        updated.entities[0].pos = {5.0f, 2.0f, -1.0f};
+        updated.entities[0].material->normal_tex = "dir_b/tex.ppm";
+        updated.entities[0].audio = SceneAudio{.uri = "audio://sine/440", .playing = true};
+        updated.entities[1].pos = {0.0f, 3.0f, 0.0f};
+        SceneEntity added{};
+        added.name = "GrandChild";
+        added.parent = "Child";
+        added.pos = {0.0f, 1.0f, 0.0f};
+        added.mesh = "proc://cylinder";
+        updated.entities.push_back(added);
+
+        auto staged_upd = StagedScene::stage_document(updated, reg, tmp.path, true);
+        STRATUM_EXPECT_TRUE(staged_upd.has_value());
+        STRATUM_EXPECT_TRUE(staged_upd->commit_reconcile(active_doc, world, emap).has_value());
+
+        STRATUM_EXPECT_EQ(emap.entities.at("Parent"), parent_h);
+        STRATUM_EXPECT_EQ(emap.entities.at("Child"), child_h);
+        STRATUM_EXPECT_EQ(emap.cameras.at("MainCam"), cam_h);
+        STRATUM_EXPECT_TRUE(world.is_alive(parent_h) && world.is_alive(child_h) && world.is_alive(cam_h));
+        STRATUM_EXPECT_TRUE(emap.entities.contains("GrandChild"));
+        const Entity gc_h = emap.entities.at("GrandChild");
+        STRATUM_EXPECT_EQ(world.get<HierarchyComponent>(child_h)->parent, parent_h);
+        STRATUM_EXPECT_EQ(world.get<HierarchyComponent>(gc_h)->parent, child_h);
+        // World Y = Parent(2.0) + Child(3.0) + GrandChild(1.0) = 6.0
+        STRATUM_EXPECT_NEAR(world.get<TransformComponent>(gc_h)->world_matrix.cols[3].y, 6.0f, 1e-4f);
+        STRATUM_EXPECT_EQ(emap.audio_bindings.size(), 1u);
+        STRATUM_EXPECT_EQ(emap.script_bindings.size(), 1u);
+        STRATUM_EXPECT_TRUE(world.has<AudioListenerComponent>(cam_h));
+        // Distinct multi-dir normal_tex vs sRGB albedo_tex & linear orm_tex
+        const auto* pmc = world.get<MaterialComponent>(parent_h);
+        STRATUM_EXPECT_TRUE(pmc != nullptr);
+        STRATUM_EXPECT_NE(pmc->albedo_tex_id, pmc->orm_tex_id);
+        STRATUM_EXPECT_NE(pmc->orm_tex_id, pmc->normal_tex_id);
+        STRATUM_EXPECT_TRUE(reg.get_texture(pmc->albedo_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(pmc->orm_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(pmc->normal_tex_id)->srgb);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 int main() {

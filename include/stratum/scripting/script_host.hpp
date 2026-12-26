@@ -106,6 +106,19 @@ public:
     // Instance lifecycle
     [[nodiscard]] Result<uint32_t> create_instance(uint64_t entity_packed);
     void destroy_instance(uint32_t handle) noexcept;
+    template <typename KeepPred>
+    void destroy_instances_if_not(KeepPred&& keep_pred) noexcept {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(instances_.size()); ++i) {
+            const InstanceSlot& slot = instances_[i];
+            if (!slot.alive) {
+                continue;
+            }
+            const uint32_t handle = pack_handle(i, slot.generation);
+            if (!keep_pred(slot.entity_packed, handle)) {
+                destroy_instance(handle);
+            }
+        }
+    }
     void update_instance(uint32_t handle, float dt);
     void update_all(float dt);
     [[nodiscard]] bool is_valid_instance(uint32_t handle) const noexcept;

@@ -13,6 +13,7 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scripting/script_system.hpp"
 
 #include <cstdint>
@@ -68,6 +69,11 @@ struct RuntimeHooks {
     std::function<void(EngineRuntime&)> on_scene_unloading;
 };
 
+enum class SceneTransitionMode : uint8_t {
+    ReplaceWorld = 0,
+    ReconcileInPlace = 1,
+};
+
 // Unified deterministic application runtime shared across CLI (`stratum run`),
 // `orbital_foundry`, `stratum init` projects, standalone games, and `EditorApp`.
 class EngineRuntime {
@@ -83,15 +89,39 @@ public:
 
     void set_hooks(RuntimeHooks hooks) noexcept { hooks_ = std::move(hooks); }
 
-    // Loads and activates a scene immediately (safe at init or outside fixed substeps).
+    // Two-phase transactional scene loading (Stage meshes/textures/skeletons/audio/scripts
+    // before mutating active state; rollback cleanly with zero leaks on any error).
+    [[nodiscard]] Status load_scene_transactional(
+        const std::filesystem::path& scene_path,
+        SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
+        const scene::ReconcileOptions& reconcile_opts = {});
+
+    [[nodiscard]] Status load_scene_document_transactional(
+        const scene::SceneDocument& doc,
+        const std::filesystem::path& base_dir = {},
+        SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
+        const scene::ReconcileOptions& reconcile_opts = {});
+
+    // Transactionally reloads the active `scene_path()` from disk (preserving surviving
+    // entity handles, hierarchies, and script VM variables in `ReconcileInPlace` mode).
+    [[nodiscard]] Status reload_scene_transactional(
+        SceneTransitionMode mode = SceneTransitionMode::ReconcileInPlace,
+        const scene::ReconcileOptions& reconcile_opts = {});
+
+    // Loads and activates a scene immediately (transactional ReplaceWorld).
     [[nodiscard]] Status load_scene(const std::filesystem::path& scene_path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
 
-    // Schedules a deferred scene transition committed cleanly at the start of the next frame.
-    void request_scene_transition(std::filesystem::path next_scene_path);
+    // Schedules a deferred transactional scene transition committed cleanly at the start
+    // of the next frame (never mid-substep).
+    void request_scene_transition(std::filesystem::path next_scene_path,
+                                  SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
+                                  const scene::ReconcileOptions& reconcile_opts = {});
     void request_scene_transition(scene::SceneDocument next_doc,
-                                  std::filesystem::path base_dir = {});
+                                  std::filesystem::path base_dir = {},
+                                  SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
+                                  const scene::ReconcileOptions& reconcile_opts = {});
     [[nodiscard]] bool has_pending_scene_transition() const noexcept {
         return pending_transition_.active;
     }
@@ -150,16 +180,27 @@ private:
     struct PendingSceneTransition {
         bool active = false;
         bool has_doc = false;
+        SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld;
+        scene::ReconcileOptions reconcile_opts{};
         std::filesystem::path scene_path;
         std::filesystem::path base_dir;
         scene::SceneDocument doc{};
     };
 
+    struct StagedSubsystems;
+
     void unload_active_scene() noexcept;
-    [[nodiscard]] Status bind_scene_subsystems(const std::filesystem::path& base_dir);
+    [[nodiscard]] Result<StagedSubsystems> stage_scene_subsystems(
+        const scene::SceneDocument& doc,
+        const std::filesystem::path& base_dir,
+        bool initialize_missing_systems);
+    [[nodiscard]] Status commit_staged_subsystems(StagedSubsystems& staged,
+                                                  SceneTransitionMode mode);
     [[nodiscard]] Status load_scene_document_internal(const scene::SceneDocument& doc,
                                                       const std::filesystem::path& base_dir,
-                                                      const std::filesystem::path& source_path);
+                                                      const std::filesystem::path& source_path,
+                                                      SceneTransitionMode mode,
+                                                      const scene::ReconcileOptions& reconcile_opts);
 
     RuntimeConfig config_{};
     RuntimeHooks hooks_{};

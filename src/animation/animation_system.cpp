@@ -208,17 +208,14 @@ void AnimationSystem::unbind_entity(ecs::Entity entity) noexcept {
     entities_.erase(it);
 }
 
-void AnimationSystem::update(ecs::World& world, float dt) {
-    last_world_ = &world;
-
-    // Reclaim animation state for dead entities
+void AnimationSystem::reclaim_orphaned_entities(const ecs::World& world) noexcept {
     for (auto it = entities_.begin(); it != entities_.end();) {
         const uint64_t packed = it->first;
         const ecs::Entity e{
             static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
             static_cast<uint32_t>(packed >> 32)
         };
-        if (!world.is_alive(e)) {
+        if (!world.is_alive(e) || !world.has<ecs::SkinnedMeshComponent>(e)) {
             MemoryTracker::record_free(MemoryTag::Animation, it->second.tracked_bytes);
             tracked_bytes_ -= it->second.tracked_bytes;
             it = entities_.erase(it);
@@ -226,6 +223,11 @@ void AnimationSystem::update(ecs::World& world, float dt) {
             ++it;
         }
     }
+}
+
+void AnimationSystem::update(ecs::World& world, float dt) {
+    last_world_ = &world;
+    reclaim_orphaned_entities(world);
 
     world.each<ecs::SkinnedMeshComponent>(
         [&](ecs::Entity e, ecs::SkinnedMeshComponent& sm) {

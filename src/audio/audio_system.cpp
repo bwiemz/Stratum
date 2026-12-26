@@ -70,6 +70,7 @@ void AudioSystem::shutdown() noexcept {
     stream_paths_.clear();
     uri_to_id_.clear();
     prev_entity_positions_.clear();
+    ecs_voices_.clear();
 
     initialized_ = false;
     headless_ = false;
@@ -90,6 +91,16 @@ Result<ClipId> AudioSystem::load_clip(std::string_view uri,
 
 ClipId AudioSystem::register_clip(std::string_view uri, AudioClip clip) {
     const ClipId id = compute_clip_id(uri);
+    if (auto it = clips_.find(id); it != clips_.end()) {
+        const AudioClip& existing = it->second;
+        if (existing.sample_rate == clip.sample_rate &&
+            existing.channels == clip.channels &&
+            existing.frame_count == clip.frame_count &&
+            existing.samples == clip.samples) {
+            uri_to_id_.insert_or_assign(std::string(uri), id);
+            return id;
+        }
+    }
     clips_.insert_or_assign(id, std::move(clip));
     uri_to_id_.insert_or_assign(std::string(uri), id);
     return id;
@@ -279,6 +290,38 @@ void AudioSystem::update(ecs::World& world, float dt) {
 
     cleanup_finished_streams();
 
+    // Reap ECS-owned voices whose entity died, lost AudioSourceComponent, or replaced its voice
+    for (auto it = ecs_voices_.begin(); it != ecs_voices_.end();) {
+        const uint64_t packed = it->first;
+        const ecs::Entity e{
+            static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(packed >> 32)
+        };
+        const auto* src = world.is_alive(e) ? world.get<ecs::AudioSourceComponent>(e) : nullptr;
+        if (!src || src->voice_handle != it->second) {
+            stop_voice(it->second);
+            it = ecs_voices_.erase(it);
+        } else if (!mixer_.is_voice_active(it->second)) {
+            it = ecs_voices_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Reap cached velocity positions for destroyed entities
+    for (auto it = prev_entity_positions_.begin(); it != prev_entity_positions_.end();) {
+        const uint64_t packed = it->first;
+        const ecs::Entity e{
+            static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(packed >> 32)
+        };
+        if (!world.is_alive(e)) {
+            it = prev_entity_positions_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     auto estimate_velocity = [&](ecs::Entity e, const ecs::TransformComponent& tf) -> Vec3 {
         if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(e)) {
             prev_entity_positions_[e.packed()] = Vec3(tf.position);
@@ -349,6 +392,7 @@ void AudioSystem::update(ecs::World& world, float dt) {
                                                src.max_distance);
                         if (res) {
                             src.voice_handle = *res;
+                            ecs_voices_[e.packed()] = src.voice_handle;
                         } else {
                             src.playing = false;
                         }
@@ -367,14 +411,17 @@ void AudioSystem::update(ecs::World& world, float dt) {
                                                     src.max_distance);
                     if (h != kInvalidVoice) {
                         src.voice_handle = h;
+                        ecs_voices_[e.packed()] = src.voice_handle;
                     } else {
                         src.playing = false;
                     }
                 }
             } else if (!mixer_.is_voice_active(src.voice_handle)) {
+                ecs_voices_.erase(e.packed());
                 src.voice_handle = kInvalidVoice;
                 src.playing = false;
             } else {
+                ecs_voices_[e.packed()] = src.voice_handle;
                 mixer_.update_voice_pose(src.voice_handle, pos, vel);
                 mixer_.update_voice_gain(src.voice_handle, src.volume, src.pitch);
                 mixer_.update_voice_spatial_bounds(src.voice_handle,
@@ -394,6 +441,7 @@ void AudioSystem::update(ecs::World& world, float dt) {
         } else {
             if (src.voice_handle != kInvalidVoice) {
                 stop_voice(src.voice_handle);
+                ecs_voices_.erase(e.packed());
                 src.voice_handle = kInvalidVoice;
             }
         }
@@ -401,7 +449,7 @@ void AudioSystem::update(ecs::World& world, float dt) {
 
     // 3. Prefetch streaming WAV chunks strictly on the main/update thread
     for (auto& entry : active_streams_) {
-        if (entry.source && entry.source->is_open()) {
+        if (entry.source && entry.source->is_open() && mixer_.is_voice_active(entry.handle)) {
             entry.source->prefetch();
         }
     }

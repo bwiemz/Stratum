@@ -11,9 +11,11 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -541,7 +543,6 @@ STRATUM_TEST(runtime_chained_0_1_and_0_7_frame_rate_parity_and_controls) {
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
-
 STRATUM_TEST(runtime_deferred_scene_transition_and_error_rollback) {
     TempDir tmp("rt_transitions");
     const fs::path scene_a_path = tmp.path / "scene_a.stscene";
@@ -698,6 +699,664 @@ scene "BrokenMesh" {
 
     expect_valid_ppm(ppm_a, 320u, 240u);
     expect_valid_ppm(ppm_b, 320u, 240u);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(runtime_transactional_all_subsystem_failures_and_in_place_reload) {
+    TempDir tmp("rt_rank2_tx");
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto make_pcm16_wav = []() {
+        std::vector<uint8_t> w(44u + 1600u, 0u);
+        auto w32 = [&](size_t o, uint32_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+            w[o + 2] = uint8_t((v >> 16) & 0xFFu); w[o + 3] = uint8_t((v >> 24) & 0xFFu);
+        };
+        auto w16 = [&](size_t o, uint16_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+        };
+        w[0] = 'R'; w[1] = 'I'; w[2] = 'F'; w[3] = 'F'; w32(4, uint32_t(w.size() - 8));
+        w[8] = 'W'; w[9] = 'A'; w[10] = 'V'; w[11] = 'E';
+        w[12] = 'f'; w[13] = 'm'; w[14] = 't'; w[15] = ' '; w32(16, 16);
+        w16(20, 1); w16(22, 1); w32(24, 48000); w32(28, 96000); w16(32, 2); w16(34, 16);
+        w[36] = 'd'; w[37] = 'a'; w[38] = 't'; w[39] = 'a'; w32(40, 1600);
+        return w;
+    };
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) { out.push_back(r); out.push_back(g); out.push_back(b); }
+        return out;
+    };
+
+    fs::create_directories(tmp.path / "dir_a");
+    fs::create_directories(tmp.path / "dir_b");
+    write_bin(tmp.path / "dir_a" / "tex.ppm", make_ppm(220, 70, 50));
+    write_bin(tmp.path / "dir_b" / "tex.ppm", make_ppm(50, 210, 90));
+    write_bin(tmp.path / "beep.wav", make_pcm16_wav());
+    write_text(tmp.path / "corrupt.wav", "NOT_A_VALID_RIFF_WAV_FILE");
+    write_text(tmp.path / "broken_rig.gltf", R"({"asset":{"version":"2.0"},"buffers":[{"uri":"missing_buf.bin","byteLength":16}]})");
+    write_text(tmp.path / "bad_script.stscript", "on_update { this_syntax_is_invalid((( }\n");
+    // Script with persistent VM variable `counter`
+    write_text(tmp.path / "counter.stscript",
+               "var counter = 0.0\n"
+               "on_update {\n"
+               "  counter = counter + 1.0\n"
+               "  set_pos(counter, 0.0, 0.0)\n"
+               "}\n");
+
+    const fs::path active_scene = tmp.path / "active.stscene";
+    write_text(active_scene, R"stscene(
+scene "ActiveTxScene" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.12] }
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "RootActor" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm" }
+    audio: { uri: "beep.wav", volume: 0.4, playing: true }
+    script: { uri: "counter.stscript", kind: "vm", enabled: true }
+  }
+  entity "ChildOrb" {
+    parent: "RootActor"
+    pos: [0, 2, 0]
+    mesh: "proc://sphere"
+  }
+}
+)stscene");
+
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = true;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.scene_path = active_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        // Advance 5 ticks so `counter` == 5.0 and RootActor.x == 5.0
+        for (int i = 0; i < 5; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        const ecs::Entity root_h = rt.entity_map().entities.at("RootActor");
+        const ecs::Entity child_h = rt.entity_map().entities.at("ChildOrb");
+        STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(root_h)->position.x, 5.0f, 1e-4f);
+
+        const uint64_t ticks_before = rt.clock().fixed_tick();
+        const double sim_before = rt.clock().sim_time();
+        const size_t meshes_before = rt.assets().mesh_count();
+        const size_t tex_before = rt.assets().texture_count();
+        const uint64_t asset_bytes_before = rt.assets().tracked_bytes();
+
+        // Test EVERY subsystem failure mode via deferred transition & direct load_scene_transactional
+        auto expect_tx_fail = [&](const std::string& label, const std::string& body) {
+            const fs::path bad_path = tmp.path / ("fail_" + label + ".stscene");
+            write_text(bad_path, body);
+            rt.request_scene_transition(bad_path);
+            auto st = rt.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_FALSE(st.has_value());
+
+            // Active scene, path, clock, handles, hierarchy, assets, and tracked bytes 100% untouched
+            STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("ActiveTxScene"));
+            STRATUM_EXPECT_EQ(rt.scene_path(), active_scene);
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), ticks_before);
+            STRATUM_EXPECT_NEAR(rt.clock().sim_time(), sim_before, 1e-9);
+            STRATUM_EXPECT_EQ(rt.entity_map().entities.at("RootActor"), root_h);
+            STRATUM_EXPECT_EQ(rt.entity_map().entities.at("ChildOrb"), child_h);
+            STRATUM_EXPECT_TRUE(rt.world().is_alive(root_h) && rt.world().is_alive(child_h));
+            STRATUM_EXPECT_EQ(rt.world().get<ecs::HierarchyComponent>(child_h)->parent, root_h);
+            STRATUM_EXPECT_EQ(rt.assets().mesh_count(), meshes_before);
+            STRATUM_EXPECT_EQ(rt.assets().texture_count(), tex_before);
+            STRATUM_EXPECT_EQ(rt.assets().tracked_bytes(), asset_bytes_before);
+        };
+
+        expect_tx_fail("mesh", R"stscene(
+scene "FailMesh" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Good" { mesh: "proc://torus", material: { albedo: [1,1,1], albedo_tex: "dir_b/tex.ppm" } }
+  entity "Bad" { mesh: "no_such_mesh.obj" }
+}
+)stscene");
+
+        expect_tx_fail("texture", R"stscene(
+scene "FailTex" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Good" { mesh: "proc://torus", material: { albedo: [1,1,1], albedo_tex: "dir_b/tex.ppm" } }
+  entity "Bad" { mesh: "proc://cube", material: { albedo: [1,1,1], normal_tex: "missing_norm.png" } }
+}
+)stscene");
+
+        expect_tx_fail("skeleton", R"stscene(
+scene "FailSkel" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Good" { mesh: "proc://torus", material: { albedo: [1,1,1], albedo_tex: "dir_b/tex.ppm" } }
+  entity "BadSkel" { mesh: "proc://cube", skeleton: { uri: "broken_rig.gltf", clip: 0 } }
+}
+)stscene");
+
+        expect_tx_fail("audio_corrupt", R"stscene(
+scene "FailAudio" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Good" { mesh: "proc://torus", material: { albedo: [1,1,1], albedo_tex: "dir_b/tex.ppm" } }
+  entity "BadAud" { mesh: "proc://cube", audio: { uri: "corrupt.wav" } }
+}
+)stscene");
+
+        expect_tx_fail("audio_stream_missing", R"stscene(
+scene "FailStream" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "BadStream" { mesh: "proc://cube", audio: { uri: "missing_stream.wav", streamed: true } }
+}
+)stscene");
+
+        expect_tx_fail("script_compile_err", R"stscene(
+scene "FailScript" {
+  camera "C" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Good" { mesh: "proc://torus", material: { albedo: [1,1,1], albedo_tex: "dir_b/tex.ppm" } }
+  entity "BadScript" { mesh: "proc://cube", script: { uri: "bad_script.stscript", kind: "vm", enabled: true } }
+}
+)stscene");
+
+        // Active script STILL runs cleanly after all 6 failed transitions (tick 6 -> counter == 6)
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(root_h)->position.x, 6.0f, 1e-4f);
+
+        // Live in-place transactional hot reload preserves entity handles, hierarchy, AND VM `counter`!
+        write_text(tmp.path / "counter.stscript",
+                   "var counter = 0.0\n"
+                   "on_update {\n"
+                   "  counter = counter + 10.0\n"
+                   "  set_pos(counter, 1.0, 0.0)\n"
+                   "}\n");
+        write_text(active_scene, R"stscene(
+scene "ActiveTxScene" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.12] }
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "RootActor" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm", normal_tex: "dir_b/tex.ppm" }
+    audio: { uri: "beep.wav", volume: 0.4, playing: true }
+    script: { uri: "counter.stscript", kind: "vm", enabled: true }
+  }
+  entity "ChildOrb" {
+    parent: "RootActor"
+    pos: [0, 3, 0]
+    mesh: "proc://sphere"
+  }
+  entity "AddedMarker" {
+    parent: "ChildOrb"
+    pos: [0, 1, 0]
+    mesh: "proc://cylinder"
+  }
+}
+)stscene");
+
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_EQ(rt.entity_map().entities.at("RootActor"), root_h);
+        STRATUM_EXPECT_EQ(rt.entity_map().entities.at("ChildOrb"), child_h);
+        STRATUM_EXPECT_TRUE(rt.entity_map().entities.contains("AddedMarker"));
+        STRATUM_EXPECT_EQ(
+            rt.world().get<ecs::HierarchyComponent>(rt.entity_map().entities.at("AddedMarker"))->parent,
+            child_h);
+
+        // Next tick runs updated script with preserved counter (6.0 + 10.0 == 16.0, y == 1.0)!
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(root_h)->position.x, 16.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(root_h)->position.y, 1.0f, 1e-4f);
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(runtime_rank2_audio_anim_and_native_script_reconcile_regressions) {
+    TempDir tmp("rt_rank2_regressions");
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto make_pcm16_wav = [](uint32_t sample_count) {
+        const uint32_t data_bytes = sample_count * 2u;
+        std::vector<uint8_t> w(44u + data_bytes, 0u);
+        auto w32 = [&](size_t o, uint32_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+            w[o + 2] = uint8_t((v >> 16) & 0xFFu); w[o + 3] = uint8_t((v >> 24) & 0xFFu);
+        };
+        auto w16 = [&](size_t o, uint16_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+        };
+        w[0] = 'R'; w[1] = 'I'; w[2] = 'F'; w[3] = 'F'; w32(4, uint32_t(w.size() - 8));
+        w[8] = 'W'; w[9] = 'A'; w[10] = 'V'; w[11] = 'E';
+        w[12] = 'f'; w[13] = 'm'; w[14] = 't'; w[15] = ' '; w32(16, 16);
+        w16(20, 1); w16(22, 1); w32(24, 48000); w32(28, 96000); w16(32, 2); w16(34, 16);
+        w[36] = 'd'; w[37] = 'a'; w[38] = 't'; w[39] = 'a'; w32(40, data_bytes);
+        return w;
+    };
+    auto base64_encode = [](const std::vector<uint8_t>& data) {
+        static constexpr char kChars[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0;
+        while (i < data.size()) {
+            const uint32_t b0 = data[i++];
+            const bool has1 = i < data.size();
+            const uint32_t b1 = has1 ? data[i++] : 0;
+            const bool has2 = i < data.size();
+            const uint32_t b2 = has2 ? data[i++] : 0;
+            const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(kChars[(triple >> 18) & 0x3Fu]);
+            out.push_back(kChars[(triple >> 12) & 0x3Fu]);
+            out.push_back(has1 ? kChars[(triple >> 6) & 0x3Fu] : '=');
+            out.push_back(has2 ? kChars[triple & 0x3Fu] : '=');
+        }
+        return out;
+    };
+    auto make_rigged_gltf = [&]() {
+        std::vector<uint8_t> bin;
+        auto append_bytes = [&](const void* ptr, size_t sz) -> size_t {
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            bin.insert(bin.end(), b, b + sz);
+            return off;
+        };
+        const float pos[12] = {-0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 2.0f, 0.0f, -0.5f, 2.0f, 0.0f};
+        const float norm[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        const uint8_t joints0[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
+        const float weights0[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0.5f, 0.5f, 0, 0};
+        const uint16_t indices[6] = {0, 1, 2, 0, 2, 3};
+        const Mat4 ibm0 = Mat4::identity();
+        const Mat4 ibm1 = Mat4::trs(Vec3(0.0f, -1.0f, 0.0f), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+        float ibms[32]{};
+        std::memcpy(ibms, &ibm0.cols[0].x, 16 * sizeof(float));
+        std::memcpy(ibms + 16, &ibm1.cols[0].x, 16 * sizeof(float));
+        const float times[2] = {0.0f, 1.0f};
+        const Quat q_id = Quat::identity();
+        const Quat q_rot = Quat::from_axis_angle(Vec3(0, 0, 1), std::numbers::pi_v<float> * 0.5f);
+        const float rots[8] = {q_id.x, q_id.y, q_id.z, q_id.w, q_rot.x, q_rot.y, q_rot.z, q_rot.w};
+        const size_t off_pos = append_bytes(pos, sizeof(pos));
+        const size_t off_norm = append_bytes(norm, sizeof(norm));
+        const size_t off_joints = append_bytes(joints0, sizeof(joints0));
+        const size_t off_weights = append_bytes(weights0, sizeof(weights0));
+        const size_t off_idx = append_bytes(indices, sizeof(indices));
+        while (bin.size() % 4 != 0) bin.push_back(0);
+        const size_t off_ibm = append_bytes(ibms, sizeof(ibms));
+        const size_t off_time = append_bytes(times, sizeof(times));
+        const size_t off_rot = append_bytes(rots, sizeof(rots));
+        const std::string data_uri = "data:application/octet-stream;base64," + base64_encode(bin);
+        return std::string(R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": ")") + data_uri + R"(", "byteLength": )" + std::to_string(bin.size()) + R"( }],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_pos) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_norm) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_joints) + R"(, "byteLength": 16 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_weights) + R"(, "byteLength": 64 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_idx) + R"(, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_ibm) + R"(, "byteLength": 128 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_time) + R"(, "byteLength": 8 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_rot) + R"(, "byteLength": 32 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+    { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4" },
+    { "bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4" },
+    { "bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR" },
+    { "bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4" },
+    { "bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR" },
+    { "bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC4" }
+  ],
+  "nodes": [
+    { "name": "Root", "children": [1] },
+    { "name": "Upper", "translation": [0.0, 1.0, 0.0] },
+    { "name": "MeshNode", "mesh": 0, "skin": 0 }
+  ],
+  "skins": [{ "name": "Rig", "inverseBindMatrices": 5, "joints": [0, 1] }],
+  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }, "indices": 4 }] }],
+  "animations": [{ "name": "Spin", "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }], "samplers": [{ "input": 6, "interpolation": "LINEAR", "output": 7 }] }]
+})";
+    };
+
+    write_bin(tmp.path / "loop_a.wav", make_pcm16_wav(4800u));
+    write_bin(tmp.path / "loop_b.wav", make_pcm16_wav(4800u));
+    write_text(tmp.path / "rig.gltf", make_rigged_gltf());
+    write_text(tmp.path / "vm.stscript",
+               "var acc = 0.0\n"
+               "on_update {\n"
+               "  acc = acc + 1.0\n"
+               "  set_pos(acc, 0.0, 0.0)\n"
+               "}\n");
+    std::error_code copy_ec;
+    fs::copy_file(STRATUM_TEST_MODULE_V1, tmp.path / "mod_a.so", fs::copy_options::overwrite_existing, copy_ec);
+    fs::copy_file(STRATUM_TEST_MODULE_V2, tmp.path / "mod_b.so", fs::copy_options::overwrite_existing, copy_ec);
+    STRATUM_EXPECT_FALSE(static_cast<bool>(copy_ec));
+
+    // --- 1 & 2: P0 initial audio playback (voice_handle == kInvalidVoice) + zombie voice cleanup ---
+    {
+        const fs::path audio_scene = tmp.path / "audio_reconcile.stscene";
+        write_text(audio_scene, R"stscene(
+scene "AudioReconcile" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.1] }
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "ClipEmitter" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    audio: { uri: "loop_a.wav", volume: 0.5, looping: true, spatial: false, playing: true, streamed: false }
+  }
+  entity "StreamEmitter" {
+    pos: [1, 0, 0]
+    mesh: "proc://sphere"
+    audio: { uri: "loop_b.wav", volume: 0.5, looping: true, spatial: false, playing: true, streamed: true }
+  }
+}
+)stscene");
+
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = true;
+        cfg.scene_path = audio_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        // Regression #1: playing: true audio MUST start on tick 1 (not muted by voice_handle == 0)
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.audio() != nullptr);
+        const ecs::Entity clip_e = rt.entity_map().entities.at("ClipEmitter");
+        const ecs::Entity stream_e = rt.entity_map().entities.at("StreamEmitter");
+        STRATUM_EXPECT_TRUE(rt.world().get<ecs::AudioSourceComponent>(clip_e)->playing);
+        STRATUM_EXPECT_NE(rt.world().get<ecs::AudioSourceComponent>(clip_e)->voice_handle, audio::kInvalidVoice);
+        STRATUM_EXPECT_TRUE(rt.world().get<ecs::AudioSourceComponent>(stream_e)->playing);
+        STRATUM_EXPECT_NE(rt.world().get<ecs::AudioSourceComponent>(stream_e)->voice_handle, audio::kInvalidVoice);
+        STRATUM_EXPECT_EQ(rt.audio()->stats().active_voices, 2u);
+        STRATUM_EXPECT_EQ(rt.audio()->stats().streaming_voices, 1u);
+
+        // Regression #2a: switching clip URI & flipping streamed: true->false stops old voices cleanly
+        write_text(audio_scene, R"stscene(
+scene "AudioReconcile" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.1] }
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "ClipEmitter" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    audio: { uri: "audio://sine/440", volume: 0.5, looping: true, spatial: false, playing: true, streamed: false }
+  }
+  entity "StreamEmitter" {
+    pos: [1, 0, 0]
+    mesh: "proc://sphere"
+    audio: { uri: "loop_b.wav", volume: 0.5, looping: true, spatial: false, playing: true, streamed: false }
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.audio()->stats().active_voices, 2u);
+        STRATUM_EXPECT_EQ(rt.audio()->stats().streaming_voices, 0u);
+
+        // Regression #2b: removing audio from ClipEmitter and deleting StreamEmitter stops all voices
+        write_text(audio_scene, R"stscene(
+scene "AudioReconcile" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.1] }
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "ClipEmitter" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.audio()->stats().active_voices, 0u);
+        STRATUM_EXPECT_EQ(rt.audio()->stats().streaming_voices, 0u);
+
+        rt.shutdown();
+    }
+
+    // --- 5: AnimationSystem reclaims skinning state when surviving entity loses SkinnedMeshComponent ---
+    {
+        const fs::path anim_scene = tmp.path / "anim_reconcile.stscene";
+        write_text(anim_scene, R"stscene(
+scene "AnimReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "GuardA" {
+    pos: [-1, 0, 0]
+    skeleton: { uri: "rig.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+  entity "GuardB" {
+    pos: [1, 0, 0]
+    skeleton: { uri: "rig.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+}
+)stscene");
+
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_animation = true;
+        cfg.scene_path = anim_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+
+        const ecs::Entity guard_a = rt.entity_map().entities.at("GuardA");
+        const ecs::Entity guard_b = rt.entity_map().entities.at("GuardB");
+        STRATUM_EXPECT_TRUE(rt.animation() != nullptr);
+        STRATUM_EXPECT_FALSE(rt.animation()->entity_skin_matrices(guard_a).empty());
+        STRATUM_EXPECT_FALSE(rt.animation()->entity_skin_matrices(guard_b).empty());
+        const uint64_t bytes_with_two = rt.animation()->tracked_bytes();
+
+        // Remove skeleton from surviving GuardB while GuardA keeps its skeleton
+        write_text(anim_scene, R"stscene(
+scene "AnimReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "GuardA" {
+    pos: [-1, 0, 0]
+    skeleton: { uri: "rig.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+  entity "GuardB" {
+    pos: [1, 0, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.world().is_alive(guard_b));
+        STRATUM_EXPECT_FALSE(rt.world().has<ecs::SkinnedMeshComponent>(guard_b));
+        STRATUM_EXPECT_TRUE(rt.animation()->entity_skin_matrices(guard_b).empty());
+        STRATUM_EXPECT_FALSE(rt.animation()->entity_skin_matrices(guard_a).empty());
+        const uint64_t bytes_with_one = rt.animation()->tracked_bytes();
+        STRATUM_EXPECT_TRUE(bytes_with_one < bytes_with_two);
+
+        // Direct component removal outside reconcile is also reclaimed on AnimationSystem::update()
+        rt.world().remove_component<ecs::SkinnedMeshComponent>(guard_a);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.animation()->entity_skin_matrices(guard_a).empty());
+        STRATUM_EXPECT_TRUE(rt.animation()->tracked_bytes() < bytes_with_one);
+
+        rt.shutdown();
+    }
+
+    // --- 3: Native .so orphaned instance cleanup + same-URI vm <-> module kind switching ---
+    {
+        const fs::path script_scene = tmp.path / "script_reconcile.stscene";
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "mod_a.so", kind: "module", enabled: true }
+  }
+  entity "Agent2" {
+    pos: [1, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "mod_a.so", kind: "module", enabled: true }
+  }
+  entity "Agent3" {
+    pos: [2, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "mod_a.so", kind: "module", enabled: true }
+  }
+}
+)stscene");
+
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_scripts = true;
+        cfg.scene_path = script_scene;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 3u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 1u);
+
+        // Delete Agent3, remove script from Agent2, keep Agent1 on mod_a.so -> count drops 3 -> 1
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "mod_a.so", kind: "module", enabled: true }
+  }
+  entity "Agent2" {
+    pos: [1, 0, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 1u);
+
+        // Switch Agent1 mod_a.so -> mod_b.so -> count stays 1, unused mod_a unloaded
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "mod_b.so", kind: "module", enabled: true }
+  }
+  entity "Agent2" {
+    pos: [1, 0, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 1u);
+
+        // Switch Agent1 mod_b.so -> vm.stscript -> count stays 1, module_count == 0, vm_script_count == 1
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "vm.stscript", kind: "vm", enabled: true }
+  }
+  entity "Agent2" {
+    pos: [1, 0, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 0u);
+        STRATUM_EXPECT_EQ(rt.scripts()->vm_script_count(), 1u);
+
+        // Same-URI vm -> module -> vm kind switching on ReconcileInPlace without ID collision
+        const fs::path dual_path = tmp.path / "dual_logic.bin";
+        write_text(dual_path, "var n = 0.0\non_update { n = n + 1.0\n set_pos(n, 0.0, 0.0) }\n");
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "dual_logic.bin", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->vm_script_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 0u);
+
+        // Overwrite dual_logic.bin with native module .so and flip kind: "vm" -> "module"
+        fs::copy_file(STRATUM_TEST_MODULE_V1, dual_path, fs::copy_options::overwrite_existing, copy_ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(copy_ec));
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "dual_logic.bin", kind: "module", enabled: true }
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->vm_script_count(), 0u);
+
+        // Overwrite dual_logic.bin back to VM script and flip kind: "module" -> "vm"
+        write_text(dual_path, "var n = 0.0\non_update { n = n + 2.0\n set_pos(n, 0.0, 0.0) }\n");
+        write_text(script_scene, R"stscene(
+scene "ScriptReconcile" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "Agent1" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    script: { uri: "dual_logic.bin", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+        STRATUM_EXPECT_TRUE(rt.reload_scene_transactional(SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+        STRATUM_EXPECT_EQ(rt.scripts()->module_count(), 0u);
+        STRATUM_EXPECT_EQ(rt.scripts()->vm_script_count(), 1u);
+
+        // Conflicting kinds for same URI within a single incoming document fails in Phase 1
+        const fs::path conflict_scene = tmp.path / "conflict.stscene";
+        write_text(conflict_scene, R"stscene(
+scene "Conflict" {
+  camera "MainCam" { pos: [0, 2, 8], look_at: [0, 0, 0] }
+  entity "A" { mesh: "proc://cube", script: { uri: "dual_logic.bin", kind: "vm", enabled: true } }
+  entity "B" { mesh: "proc://cube", script: { uri: "dual_logic.bin", kind: "module", enabled: true } }
+}
+)stscene");
+        STRATUM_EXPECT_FALSE(
+            rt.load_scene_transactional(conflict_scene, SceneTransitionMode::ReconcileInPlace).has_value());
+        STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("ScriptReconcile"));
+        STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 1u);
+
+        rt.shutdown();
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

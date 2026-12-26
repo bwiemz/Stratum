@@ -843,6 +843,313 @@ STRATUM_TEST(chained_editor_failed_reload_and_fixed_step_play) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(editor_transactional_hot_reload_subsystems_and_antithrash) {
+    TempDirGuard tmp("editor_rank2_tx");
+    const fs::path scene_path = tmp.path / "tx_editor.stscene";
+    const fs::path good_script = tmp.path / "good.stscript";
+    const fs::path bad_script = tmp.path / "bad.stscript";
+    const fs::path bad_wav = tmp.path / "bad.wav";
+
+    auto write_text = [](const fs::path& p, std::string_view s) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    auto write_ppm = [](const fs::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs << "P6\n2 2\n255\n";
+        for (int i = 0; i < 4; ++i) {
+            ofs.put(static_cast<char>(r));
+            ofs.put(static_cast<char>(g));
+            ofs.put(static_cast<char>(b));
+        }
+    };
+
+    write_ppm(tmp.path / "dir_a" / "tex.ppm", 230, 60, 40);
+    write_ppm(tmp.path / "dir_b" / "tex.ppm", 40, 210, 80);
+    write_text(good_script, "var step_v = 1.0\non_update { add_pos(step_v * dt, 0.0, 0.0) }\n");
+    write_text(bad_script, "on_update { invalid_syntax((( }\n");
+    write_text(bad_wav, "NOT_A_WAV_FILE");
+
+    write_text(scene_path, R"stscene(
+scene "EditorTxReload" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.12, 0.14] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "ParentCrate" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.3, 0.2], roughness: 0.4, metallic: 0.1, albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm" }
+    script: { uri: "good.stscript", kind: "vm", enabled: true }
+  }
+  entity "ChildSphere" {
+    parent: "ParentCrate"
+    pos: [0, 2, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.8, 0.9], roughness: 0.3, metallic: 0.2 }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.select_entity("ChildSphere");
+        app.viewport().yaw = 0.85f;
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const ecs::Entity parent_h = app.entity_map().entities.at("ParentCrate");
+        const ecs::Entity child_h = app.selected_entity();
+        const size_t meshes_before = app.assets().mesh_count();
+        const size_t tex_before = app.assets().texture_count();
+        const uint64_t bytes_before = app.assets().tracked_bytes();
+        STRATUM_EXPECT_EQ(tex_before, 2u); // sRGB + linear dir_a/tex.ppm
+
+        // 1. Broken .stscript external edit fails atomically & sets anti-thrash hash
+        write_text(scene_path, R"stscene(
+scene "EditorTxReload" {
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0.5, 0] }
+  entity "NewTorus" {
+    mesh: "proc://torus"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_b/tex.ppm" }
+    script: { uri: "bad.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+
+        auto fail1 = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(fail1.has_value());
+        STRATUM_EXPECT_TRUE(app.status_message().find("Reload failed:") != std::string::npos);
+        STRATUM_EXPECT_NE(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_FALSE(app.sync().last_error().empty());
+
+        // Selection, handles, hierarchy, camera, and AssetRegistry completely undamaged
+        STRATUM_EXPECT_EQ(app.selected_entity(), child_h);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.at("ParentCrate"), parent_h);
+        STRATUM_EXPECT_EQ(app.world().get<ecs::HierarchyComponent>(child_h)->parent, parent_h);
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.85f, 1e-5f);
+        STRATUM_EXPECT_EQ(app.assets().mesh_count(), meshes_before);
+        STRATUM_EXPECT_EQ(app.assets().texture_count(), tex_before);
+        STRATUM_EXPECT_EQ(app.assets().tracked_bytes(), bytes_before);
+
+        // 2. Anti-thrash: unchanged broken file returns false on subsequent frame so editor keeps rendering
+        auto poll_same_broken = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll_same_broken.has_value() && !*poll_same_broken);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // 3. Corrupt audio WAV edit also fails atomically with 0 asset leaks
+        write_text(scene_path, R"stscene(
+scene "EditorTxReload" {
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0.5, 0] }
+  entity "BadAudio" {
+    mesh: "proc://capsule"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_b/tex.ppm" }
+    audio: { uri: "bad.wav" }
+  }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        STRATUM_EXPECT_FALSE(app.poll_disk_changes().has_value());
+        STRATUM_EXPECT_EQ(app.selected_entity(), child_h);
+        STRATUM_EXPECT_EQ(app.assets().mesh_count(), meshes_before);
+        STRATUM_EXPECT_EQ(app.assets().texture_count(), tex_before);
+        STRATUM_EXPECT_EQ(app.assets().tracked_bytes(), bytes_before);
+
+        // 4. Valid external edit recovers cleanly, preserving handles, selection, & camera
+        write_text(scene_path, R"stscene(
+scene "EditorTxReload" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.12, 0.14] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "ParentCrate" {
+    pos: [3, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.3, 0.2], roughness: 0.4, metallic: 0.1, albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm", normal_tex: "dir_b/tex.ppm" }
+    script: { uri: "good.stscript", kind: "vm", enabled: true }
+  }
+  entity "ChildSphere" {
+    parent: "ParentCrate"
+    pos: [0, 2.5, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.8, 0.9], roughness: 0.3, metallic: 0.2 }
+  }
+  entity "NewBeacon" {
+    pos: [-2, 1, 0]
+    mesh: "proc://cylinder"
+  }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(3), ec);
+        }
+
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Reloaded from disk"));
+        STRATUM_EXPECT_EQ(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.at("ParentCrate"), parent_h);
+        STRATUM_EXPECT_EQ(app.selected_entity(), child_h);
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("ChildSphere"));
+        STRATUM_EXPECT_EQ(app.world().get<ecs::HierarchyComponent>(child_h)->parent, parent_h);
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.85f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("NewBeacon"));
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(child_h)->world_matrix.cols[3].x, 3.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(child_h)->world_matrix.cols[3].y, 3.5f, 1e-4f);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(editor_step_frame_survives_broken_reload_and_revert_clears_failed_hash) {
+    TempDirGuard tmp("editor_rank2_revert");
+    const fs::path scene_path = tmp.path / "revert.stscene";
+
+    auto write_text = [](const fs::path& p, std::string_view s) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+
+    const std::string valid_v1 = R"stscene(
+scene "RevertScene" {
+  settings { gravity: [0, 0, 0], ambient: [0.1, 0.1, 0.12] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Anchor" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.8, 0.4, 0.2], roughness: 0.4, metallic: 0.1 }
+  }
+}
+)stscene";
+
+    const std::string broken_b1 = R"stscene(
+scene "RevertScene" {
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0, 0] }
+  entity "BrokenMesh" {
+    mesh: "definitely_missing_mesh.obj"
+  }
+}
+)stscene";
+
+    // 1. EditorApp::step_frame() survives broken external edit & V1 -> B1 -> V1 -> B1 clears failed hash
+    {
+        write_text(scene_path, valid_v1);
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        app.select_entity("Anchor");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const ecs::Entity anchor_h = app.selected_entity();
+        const size_t meshes_before = app.assets().mesh_count();
+
+        // Write broken B1 and call step_frame() DIRECTLY (simulating EditorApp::run())
+        write_text(scene_path, broken_b1);
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+
+        // Regression #4: step_frame() MUST NOT return error/abort run() on broken external edit
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.status_message().starts_with("Reload failed:"));
+        STRATUM_EXPECT_NE(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_FALSE(app.sync().last_error().empty());
+        STRATUM_EXPECT_EQ(app.selected_entity(), anchor_h);
+        STRATUM_EXPECT_EQ(app.assets().mesh_count(), meshes_before);
+
+        // Anti-thrash: unchanged B1 returns false and keeps "Reload failed:" banner
+        auto poll_unchanged = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll_unchanged.has_value() && !*poll_unchanged);
+        STRATUM_EXPECT_NE(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_TRUE(app.status_message().starts_with("Reload failed:"));
+
+        // Regression #6: Reverting file back to original valid V1 clears last_failed_hash, last_error, & banner
+        write_text(scene_path, valid_v1);
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        auto poll_reverted = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll_reverted.has_value() && !*poll_reverted);
+        STRATUM_EXPECT_EQ(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_TRUE(app.sync().last_error().empty());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Ready"));
+
+        // Re-introducing identical broken B1 MUST diagnose failure again (NOT silently suppressed!)
+        write_text(scene_path, broken_b1);
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(3), ec);
+        }
+        auto poll_rebroken = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(poll_rebroken.has_value());
+        STRATUM_EXPECT_NE(app.sync().last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_TRUE(app.status_message().starts_with("Reload failed:"));
+        STRATUM_EXPECT_EQ(app.selected_entity(), anchor_h);
+
+        app.shutdown();
+    }
+
+    // 2. Standalone LiveSceneSync::poll_disk_changes(doc, world, assets, emap, base_dir) revert clearing
+    {
+        write_text(scene_path, valid_v1);
+        auto doc_res = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        scene::SceneDocument doc = *doc_res;
+        ecs::World world;
+        assets::AssetRegistry assets;
+        auto emap_res = scene::instantiate_scene(doc, world, assets, tmp.path);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        scene::EntityMap emap = std::move(*emap_res);
+
+        LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(scene_path).has_value());
+
+        write_text(scene_path, broken_b1);
+        STRATUM_EXPECT_FALSE(sync.poll_disk_changes(doc, world, assets, emap, tmp.path).has_value());
+        STRATUM_EXPECT_NE(sync.last_failed_hash(), 0ULL);
+
+        // Revert to valid V1 clears failed hash & error
+        write_text(scene_path, valid_v1);
+        auto rev = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(rev.has_value() && !*rev);
+        STRATUM_EXPECT_EQ(sync.last_failed_hash(), 0ULL);
+        STRATUM_EXPECT_TRUE(sync.last_error().empty());
+
+        // Re-introducing broken B1 fails again cleanly
+        write_text(scene_path, broken_b1);
+        STRATUM_EXPECT_FALSE(sync.poll_disk_changes(doc, world, assets, emap, tmp.path).has_value());
+        STRATUM_EXPECT_NE(sync.last_failed_hash(), 0ULL);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

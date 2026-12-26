@@ -469,26 +469,44 @@ Result<uint64_t> ScriptSystem::load_script_file(std::string_view name,
     if (!prog) {
         return std::unexpected(prog.error());
     }
+    return register_script(name, std::move(*prog), path);
+}
 
-    std::error_code ec;
-    const auto mtime = std::filesystem::last_write_time(path, ec);
+Result<uint64_t> ScriptSystem::register_script(std::string_view name,
+                                               ScriptProgram program,
+                                               const std::filesystem::path& file_path) {
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Script name cannot be empty"));
+    }
+    const uint64_t id = compute_script_id(name);
+    if (modules_.contains(id)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Script ID collision with native module: " + std::string(name)));
+    }
+
+    std::filesystem::file_time_type mtime{};
+    if (!file_path.empty()) {
+        std::error_code ec;
+        mtime = std::filesystem::last_write_time(file_path, ec);
+    }
 
     auto it = vm_scripts_.find(id);
     if (it != vm_scripts_.end()) {
         const ScriptProgram old_prog = std::move(it->second.program);
         for (VmInstanceSlot& slot : vm_instances_) {
             if (slot.alive && slot.script_id == id) {
-                slot.vm_inst.preserve_from(old_prog, *prog);
+                slot.vm_inst.preserve_from(old_prog, program);
             }
         }
-        it->second.program = std::move(*prog);
-        it->second.file_path = path;
+        it->second.program = std::move(program);
+        it->second.file_path = file_path;
         it->second.last_mtime = mtime;
         ++it->second.reload_count;
     } else {
         VmScriptEntry entry;
-        entry.program = std::move(*prog);
-        entry.file_path = path;
+        entry.program = std::move(program);
+        entry.file_path = file_path;
         entry.last_mtime = mtime;
         vm_scripts_.emplace(id, std::move(entry));
     }
@@ -680,13 +698,14 @@ void ScriptSystem::unbind_entity(ecs::World& world, ecs::Entity entity) noexcept
 }
 
 void ScriptSystem::cleanup_orphaned_instances(ecs::World& world) noexcept {
+    // 1. Reclaim orphaned VM script instances
     for (uint32_t i = 0; i < static_cast<uint32_t>(vm_instances_.size()); ++i) {
         VmInstanceSlot& slot = vm_instances_[i];
         if (!slot.alive) {
             continue;
         }
         const ecs::Entity e = unpack_entity(slot.entity_packed);
-        const auto* sc = world.get<ecs::ScriptComponent>(e);
+        const auto* sc = world.is_alive(e) ? world.get<ecs::ScriptComponent>(e) : nullptr;
         if (!sc || sc->script_id != slot.script_id ||
             sc->instance_handle != pack_vm_handle(i, slot.generation)) {
             slot.alive = false;
@@ -697,6 +716,68 @@ void ScriptSystem::cleanup_orphaned_instances(ecs::World& world) noexcept {
                 slot.generation = 1;
             }
             free_vm_indices_.push_back(i);
+        }
+    }
+
+    // 2. Reclaim orphaned native C++23 module instances
+    ecs::World* prev_world = host_ctx_.world;
+    host_ctx_.world = &world;
+    for (auto& [script_id, host] : modules_) {
+        if (!host) {
+            continue;
+        }
+        host->destroy_instances_if_not(
+            [&](uint64_t entity_packed, uint32_t handle) noexcept -> bool {
+                const ecs::Entity e = unpack_entity(entity_packed);
+                if (!world.is_alive(e)) {
+                    return false;
+                }
+                const auto* sc = world.get<ecs::ScriptComponent>(e);
+                return sc != nullptr &&
+                       sc->script_id == script_id &&
+                       sc->instance_handle == handle;
+            });
+    }
+    host_ctx_.world = prev_world;
+}
+
+void ScriptSystem::prune_unused_scripts(std::span<const uint64_t> keep_ids) noexcept {
+    auto is_kept = [&](uint64_t id) noexcept {
+        for (uint64_t kid : keep_ids) {
+            if (kid == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (auto it = modules_.begin(); it != modules_.end();) {
+        if (!is_kept(it->first) && (!it->second || it->second->live_instance_count() == 0)) {
+            if (it->second) {
+                it->second->unload();
+            }
+            it = modules_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (auto it = vm_scripts_.begin(); it != vm_scripts_.end();) {
+        if (is_kept(it->first)) {
+            ++it;
+            continue;
+        }
+        bool has_live = false;
+        for (const VmInstanceSlot& slot : vm_instances_) {
+            if (slot.alive && slot.script_id == it->first) {
+                has_live = true;
+                break;
+            }
+        }
+        if (!has_live) {
+            it = vm_scripts_.erase(it);
+        } else {
+            ++it;
         }
     }
 }

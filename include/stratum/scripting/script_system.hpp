@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -55,6 +56,9 @@ public:
                                                std::string_view source_text);
     [[nodiscard]] Result<uint64_t> load_script_file(std::string_view name,
                                                     const std::filesystem::path& path);
+    [[nodiscard]] Result<uint64_t> register_script(std::string_view name,
+                                                   ScriptProgram program,
+                                                   const std::filesystem::path& file_path = {});
     [[nodiscard]] Status reload_script(uint64_t script_id,
                                        std::string_view new_source_text);
     [[nodiscard]] Status reload_script_file(uint64_t script_id,
@@ -64,6 +68,13 @@ public:
     // Entity binding
     [[nodiscard]] Status bind_entity(ecs::World& world, ecs::Entity entity, uint64_t script_id);
     void unbind_entity(ecs::World& world, ecs::Entity entity) noexcept;
+
+    // Reclaims orphaned VM and native module instances whose ECS entity died, lost
+    // ScriptComponent, or switched script_id/instance_handle.
+    void cleanup_orphaned_instances(ecs::World& world) noexcept;
+
+    // Unloads any native module or VM script not in `keep_ids` that has zero live instances.
+    void prune_unused_scripts(std::span<const uint64_t> keep_ids) noexcept;
 
     // Executes all enabled ScriptComponent instances (both native modules and .stscript VMs).
     // `audio` may be nullptr for audio-less/headless callers.
@@ -134,7 +145,6 @@ private:
     [[nodiscard]] int32_t resolve_vm_index(uint32_t handle) const noexcept;
     [[nodiscard]] Result<uint32_t> create_vm_instance(uint64_t script_id, uint64_t entity_packed);
     void destroy_vm_instance(uint32_t handle) noexcept;
-    void cleanup_orphaned_instances(ecs::World& world) noexcept;
 
     HostContext host_ctx_{};
     StratumScriptHostApi host_api_{};

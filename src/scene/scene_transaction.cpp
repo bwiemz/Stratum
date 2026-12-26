@@ -1,0 +1,879 @@
+#include "stratum/scene/scene_transaction.hpp"
+
+#include "stratum/core/hash.hpp"
+#include "stratum/ecs/components.hpp"
+
+#include <cmath>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+
+namespace stratum::scene {
+
+namespace {
+
+Quat quat_from_basis(Vec3 col0, Vec3 col1, Vec3 col2) noexcept {
+    const float m00 = col0.x, m01 = col1.x, m02 = col2.x;
+    const float m10 = col0.y, m11 = col1.y, m12 = col2.y;
+    const float m20 = col0.z, m21 = col1.z, m22 = col2.z;
+
+    const float trace = m00 + m11 + m22;
+    Quat q;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    return q.normalized();
+}
+
+Quat look_at_rotation(Float3 pos, Float3 target) noexcept {
+    Vec3 fwd = Vec3(target) - Vec3(pos);
+    if (length_sq(fwd) <= 1e-12f) {
+        return Quat::identity();
+    }
+    fwd = normalize(fwd);
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    if (std::abs(dot(fwd, up)) > 0.999f) {
+        up = Vec3(0.0f, 0.0f, -1.0f);
+    }
+    const Vec3 right = normalize(cross(fwd, up));
+    const Vec3 cam_up = cross(right, fwd);
+    return quat_from_basis(right, cam_up, -fwd);
+}
+
+class WorldRollbackGuard {
+public:
+    explicit WorldRollbackGuard(ecs::World& w, size_t reserve_count) : world_(&w) {
+        created_.reserve(reserve_count);
+    }
+
+    ~WorldRollbackGuard() noexcept {
+        rollback();
+    }
+
+    WorldRollbackGuard(const WorldRollbackGuard&) = delete;
+    WorldRollbackGuard& operator=(const WorldRollbackGuard&) = delete;
+
+    void track(ecs::Entity e) {
+        created_.push_back(e);
+    }
+
+    void dismiss() noexcept { armed_ = false; }
+
+    void rollback() noexcept {
+        if (!armed_ || !world_) {
+            return;
+        }
+        armed_ = false;
+        for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
+            if (world_->is_alive(*it)) {
+                world_->destroy_entity(*it);
+            }
+        }
+    }
+
+private:
+    ecs::World* world_ = nullptr;
+    std::vector<ecs::Entity> created_;
+    bool armed_ = true;
+};
+
+class ScopedAssetTracker {
+public:
+    explicit ScopedAssetTracker(assets::AssetRegistry& registry) : registry_(&registry) {
+        const auto mesh_ids = registry.all_mesh_ids();
+        existing_meshes_.reserve(mesh_ids.size());
+        for (uint64_t id : mesh_ids) {
+            existing_meshes_.insert(id);
+        }
+        const auto tex_ids = registry.all_texture_ids();
+        existing_textures_.reserve(tex_ids.size());
+        for (uint64_t id : tex_ids) {
+            existing_textures_.insert(id);
+        }
+    }
+
+    ~ScopedAssetTracker() noexcept {
+        rollback();
+    }
+
+    ScopedAssetTracker(const ScopedAssetTracker&) = delete;
+    ScopedAssetTracker& operator=(const ScopedAssetTracker&) = delete;
+
+    void record_mesh(uint64_t id) {
+        if (existing_meshes_.insert(id).second) {
+            new_meshes_.push_back(id);
+        }
+    }
+
+    void record_texture(uint64_t id) {
+        if (existing_textures_.insert(id).second) {
+            new_textures_.push_back(id);
+        }
+    }
+
+    void transfer_to(std::vector<uint64_t>& out_meshes,
+                     std::vector<uint64_t>& out_textures) noexcept {
+        out_meshes = std::move(new_meshes_);
+        out_textures = std::move(new_textures_);
+        armed_ = false;
+    }
+
+    void dismiss() noexcept { armed_ = false; }
+
+    void rollback() noexcept {
+        if (!armed_ || !registry_) {
+            return;
+        }
+        armed_ = false;
+        for (uint64_t id : new_meshes_) {
+            (void)registry_->unload_mesh(id);
+        }
+        for (uint64_t id : new_textures_) {
+            (void)registry_->unload_texture(id);
+        }
+    }
+
+private:
+    assets::AssetRegistry* registry_ = nullptr;
+    std::unordered_set<uint64_t> existing_meshes_;
+    std::unordered_set<uint64_t> existing_textures_;
+    std::vector<uint64_t> new_meshes_;
+    std::vector<uint64_t> new_textures_;
+    bool armed_ = true;
+};
+
+Status verify_readable_file(std::string_view uri,
+                            const std::filesystem::path& base_dir,
+                            std::string_view dep_kind) {
+    if (uri.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            std::string("Empty ") + std::string(dep_kind) + " URI"));
+    }
+
+    std::string_view raw = uri;
+    if (raw.starts_with("file://")) {
+        raw.remove_prefix(7);
+    } else if (raw.find("://") != std::string_view::npos) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            std::string("Unsupported ") + std::string(dep_kind) + " URI scheme: " + std::string(uri)));
+    }
+
+    if (raw.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            std::string("Empty ") + std::string(dep_kind) + " file path"));
+    }
+
+    std::filesystem::path p(raw);
+    if (p.is_relative() && !base_dir.empty()) {
+        p = base_dir / p;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec) || ec ||
+        !std::filesystem::is_regular_file(p, ec) || ec) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            std::string("Missing ") + std::string(dep_kind) + " dependency: " + p.string()));
+    }
+
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            std::string("Unreadable ") + std::string(dep_kind) + " dependency: " + p.string()));
+    }
+    return {};
+}
+
+Status verify_entity_external_deps(const SceneEntity& se,
+                                   const std::filesystem::path& base_dir) {
+    if (se.skeleton) {
+        if (auto st = verify_readable_file(se.skeleton->uri, base_dir, "skeleton"); !st) {
+            return st;
+        }
+    }
+
+    if (se.audio) {
+        if (se.audio->uri.starts_with("audio://")) {
+            if (se.audio->streamed) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Procedural audio:// URI cannot be streamed: " + se.audio->uri));
+            }
+            const std::string_view spec = std::string_view(se.audio->uri).substr(8);
+            const bool valid_proc =
+                spec == "sine" || spec.starts_with("sine/") ||
+                spec == "pulse" || spec.starts_with("pulse/") ||
+                spec == "noise";
+            if (!valid_proc) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Unknown procedural audio URI: " + se.audio->uri));
+            }
+        } else {
+            if (auto st = verify_readable_file(se.audio->uri, base_dir, "audio"); !st) {
+                return st;
+            }
+        }
+    }
+
+    if (se.script) {
+        if (auto st = verify_readable_file(se.script->uri, base_dir, "script"); !st) {
+            return st;
+        }
+    }
+
+    return {};
+}
+
+Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se,
+                                                           assets::AssetRegistry& assets,
+                                                           const std::filesystem::path& base_dir,
+                                                           ScopedAssetTracker& tracker) {
+    ResolvedEntityAssets resolved{};
+
+    if (!se.mesh.empty()) {
+        auto asset_res = assets.load_mesh(se.mesh, base_dir);
+        if (!asset_res) {
+            return std::unexpected(asset_res.error());
+        }
+        tracker.record_mesh(*asset_res);
+        resolved.has_mesh = true;
+        resolved.mesh_id = *asset_res;
+        if (const assets::MeshData* md = assets.get_mesh(*asset_res)) {
+            resolved.bounds_min = md->aabb_min;
+            resolved.bounds_max = md->aabb_max;
+        }
+    }
+
+    if (se.material) {
+        auto load_tex = [&](const std::string& uri, bool srgb, uint64_t& out_id) -> Status {
+            if (uri.empty()) {
+                out_id = 0;
+                return {};
+            }
+            auto tex_res = assets.load_texture(uri, base_dir, srgb);
+            if (!tex_res) {
+                return std::unexpected(tex_res.error());
+            }
+            tracker.record_texture(*tex_res);
+            out_id = *tex_res;
+            return {};
+        };
+
+        if (auto st = load_tex(se.material->albedo_tex, true, resolved.albedo_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->normal_tex, false, resolved.normal_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->orm_tex, false, resolved.orm_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->emissive_tex, true, resolved.emissive_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    return resolved;
+}
+
+void ensure_audio_listener_on_primary_camera(ecs::World& world, const EntityMap& emap) {
+    if (emap.audio_bindings.empty() || emap.cameras.empty()) {
+        return;
+    }
+    ecs::Entity listener_cam = ecs::Entity::null();
+    for (const auto& [cname, ce] : emap.cameras) {
+        (void)cname;
+        if (!world.is_alive(ce)) continue;
+        if (const auto* cc = world.get<ecs::CameraComponent>(ce); cc && cc->primary) {
+            listener_cam = ce;
+            break;
+        }
+    }
+    if (!listener_cam.is_valid()) {
+        for (const auto& [cname, ce] : emap.cameras) {
+            (void)cname;
+            if (world.is_alive(ce)) {
+                listener_cam = ce;
+                break;
+            }
+        }
+    }
+    if (listener_cam.is_valid() && !world.get<ecs::AudioListenerComponent>(listener_cam)) {
+        world.add_component(listener_cam, ecs::AudioListenerComponent{});
+    }
+}
+
+} // namespace
+
+StagedScene::~StagedScene() noexcept {
+    rollback();
+}
+
+StagedScene::StagedScene(StagedScene&& other) noexcept
+    : assets_(std::exchange(other.assets_, nullptr)),
+      doc_(std::move(other.doc_)),
+      source_path_(std::move(other.source_path_)),
+      base_dir_(std::move(other.base_dir_)),
+      resolved_entities_(std::move(other.resolved_entities_)),
+      newly_loaded_meshes_(std::move(other.newly_loaded_meshes_)),
+      newly_loaded_textures_(std::move(other.newly_loaded_textures_)),
+      committed_(std::exchange(other.committed_, true)) {}
+
+StagedScene& StagedScene::operator=(StagedScene&& other) noexcept {
+    if (this != &other) {
+        rollback();
+        assets_ = std::exchange(other.assets_, nullptr);
+        doc_ = std::move(other.doc_);
+        source_path_ = std::move(other.source_path_);
+        base_dir_ = std::move(other.base_dir_);
+        resolved_entities_ = std::move(other.resolved_entities_);
+        newly_loaded_meshes_ = std::move(other.newly_loaded_meshes_);
+        newly_loaded_textures_ = std::move(other.newly_loaded_textures_);
+        committed_ = std::exchange(other.committed_, true);
+    }
+    return *this;
+}
+
+void StagedScene::rollback() noexcept {
+    if (committed_ || !assets_) {
+        newly_loaded_meshes_.clear();
+        newly_loaded_textures_.clear();
+        assets_ = nullptr;
+        committed_ = true;
+        return;
+    }
+    for (uint64_t id : newly_loaded_meshes_) {
+        (void)assets_->unload_mesh(id);
+    }
+    for (uint64_t id : newly_loaded_textures_) {
+        (void)assets_->unload_texture(id);
+    }
+    newly_loaded_meshes_.clear();
+    newly_loaded_textures_.clear();
+    assets_ = nullptr;
+    committed_ = true;
+}
+
+Result<ResolvedEntityAssets> StagedScene::resolve_single_entity_assets(
+    const SceneEntity& entity_desc,
+    assets::AssetRegistry& assets,
+    const std::filesystem::path& base_dir,
+    std::vector<uint64_t>* out_new_meshes,
+    std::vector<uint64_t>* out_new_textures) {
+    ScopedAssetTracker tracker(assets);
+    auto res = resolve_entity_assets_tracked(entity_desc, assets, base_dir, tracker);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    if (out_new_meshes && out_new_textures) {
+        tracker.transfer_to(*out_new_meshes, *out_new_textures);
+    } else {
+        tracker.dismiss();
+    }
+    return *res;
+}
+
+void StagedScene::apply_entity_components(const SceneEntity& se,
+                                          const ResolvedEntityAssets& resolved,
+                                          ecs::World& world,
+                                          ecs::Entity target,
+                                          EntityMap* out_bindings) {
+    if (auto* nc = world.get<ecs::NameComponent>(target)) {
+        nc->set_name(se.name);
+    } else {
+        ecs::NameComponent n{};
+        n.set_name(se.name);
+        world.add_component(target, n);
+    }
+
+    {
+        const Quat rot = Quat::from_euler_xyz(
+            radians(se.rot.x), radians(se.rot.y), radians(se.rot.z));
+        if (auto* existing = world.get<ecs::TransformComponent>(target)) {
+            existing->position = se.pos;
+            existing->rotation = rot;
+            existing->scale = se.scale;
+            existing->dirty = true;
+        } else {
+            ecs::TransformComponent tf{};
+            tf.position = se.pos;
+            tf.rotation = rot;
+            tf.scale = se.scale;
+            tf.dirty = true;
+            world.add_component(target, tf);
+        }
+    }
+
+    if (resolved.has_mesh) {
+        if (auto* existing = world.get<ecs::MeshRendererComponent>(target)) {
+            existing->mesh_asset_id = resolved.mesh_id;
+            existing->bounds_min = resolved.bounds_min;
+            existing->bounds_max = resolved.bounds_max;
+            existing->visible = se.visible;
+        } else {
+            ecs::MeshRendererComponent mr{};
+            mr.mesh_asset_id = resolved.mesh_id;
+            mr.bounds_min = resolved.bounds_min;
+            mr.bounds_max = resolved.bounds_max;
+            mr.visible = se.visible;
+            world.add_component(target, mr);
+        }
+    } else if (!se.skeleton.has_value() && world.has<ecs::MeshRendererComponent>(target)) {
+        world.remove_component<ecs::MeshRendererComponent>(target);
+    }
+
+    if (se.material) {
+        ecs::MaterialComponent mc{};
+        if (const auto* old = world.get<ecs::MaterialComponent>(target)) {
+            mc = *old;
+        }
+        mc.base_color = se.material->albedo;
+        mc.metallic = se.material->metallic;
+        mc.roughness = se.material->roughness;
+        mc.emissive = se.material->emissive;
+        mc.flags = se.material->flags;
+        mc.albedo_tex_id = resolved.albedo_tex_id;
+        mc.normal_tex_id = resolved.normal_tex_id;
+        mc.orm_tex_id = resolved.orm_tex_id;
+        mc.emissive_tex_id = resolved.emissive_tex_id;
+        world.add_component(target, mc);
+    } else if (resolved.has_mesh || se.skeleton.has_value()) {
+        if (!world.has<ecs::MaterialComponent>(target)) {
+            world.add_component(target, ecs::MaterialComponent{});
+        }
+    } else if (world.has<ecs::MaterialComponent>(target)) {
+        world.remove_component<ecs::MaterialComponent>(target);
+    }
+
+    if (se.skeleton) {
+        const uint64_t skel_id = assets::AssetRegistry::compute_asset_id(se.skeleton->uri);
+        ecs::SkinnedMeshComponent sk{};
+        sk.skeleton_asset_id = skel_id;
+        sk.active_clip_index = se.skeleton->clip;
+        sk.speed = se.skeleton->speed;
+        sk.playing = se.skeleton->playing;
+        sk.looping = se.skeleton->looping;
+        world.add_component(target, sk);
+
+        if (!resolved.has_mesh) {
+            if (auto* existing = world.get<ecs::MeshRendererComponent>(target)) {
+                existing->mesh_asset_id = skel_id;
+                existing->visible = se.visible;
+            } else {
+                ecs::MeshRendererComponent mr{};
+                mr.mesh_asset_id = skel_id;
+                mr.visible = se.visible;
+                world.add_component(target, mr);
+            }
+        }
+
+        if (out_bindings) {
+            out_bindings->skeleton_bindings.push_back(SceneResourceBinding{
+                target,
+                se.skeleton->uri,
+                std::to_string(se.skeleton->clip),
+                se.skeleton->speed,
+                se.skeleton->playing
+            });
+        }
+    } else if (world.has<ecs::SkinnedMeshComponent>(target)) {
+        world.remove_component<ecs::SkinnedMeshComponent>(target);
+    }
+
+    if (se.audio) {
+        ecs::AudioSourceComponent ac{};
+        const auto* old_ac = world.get<ecs::AudioSourceComponent>(target);
+        if (old_ac) {
+            ac = *old_ac;
+        }
+        const uint64_t next_clip = fnv1a_64(se.audio->uri);
+        if (!old_ac || ac.clip_id != next_clip || ac.streamed != se.audio->streamed) {
+            ac.voice_handle = UINT32_MAX;
+        }
+        ac.clip_id = next_clip;
+        ac.volume = se.audio->volume;
+        ac.pitch = se.audio->pitch;
+        ac.min_distance = se.audio->min_distance;
+        ac.max_distance = se.audio->max_distance;
+        ac.looping = se.audio->looping;
+        ac.spatial = se.audio->spatial;
+        ac.playing = se.audio->playing;
+        ac.streamed = se.audio->streamed;
+        world.add_component(target, ac);
+
+        if (out_bindings) {
+            out_bindings->audio_bindings.push_back(SceneResourceBinding{
+                target,
+                se.audio->uri,
+                se.audio->streamed ? "stream" : "clip",
+                se.audio->volume,
+                se.audio->playing
+            });
+        }
+    } else if (world.has<ecs::AudioSourceComponent>(target)) {
+        world.remove_component<ecs::AudioSourceComponent>(target);
+    }
+
+    if (se.script) {
+        ecs::ScriptComponent sc{};
+        const uint64_t next_script_id = fnv1a_64(se.script->uri);
+        if (const auto* old_sc = world.get<ecs::ScriptComponent>(target)) {
+            if (old_sc->script_id == next_script_id) {
+                sc = *old_sc;
+            }
+        }
+        sc.script_id = next_script_id;
+        sc.enabled = se.script->enabled;
+        world.add_component(target, sc);
+
+        if (out_bindings) {
+            out_bindings->script_bindings.push_back(SceneResourceBinding{
+                target,
+                se.script->uri,
+                se.script->kind,
+                0.0f,
+                se.script->enabled
+            });
+        }
+    } else if (world.has<ecs::ScriptComponent>(target)) {
+        world.remove_component<ecs::ScriptComponent>(target);
+    }
+
+    if (se.network) {
+        ecs::NetworkIdentityComponent net{};
+        net.net_id = se.network->net_id;
+        net.owner_client_id = se.network->owner_client_id;
+        net.interest_radius = se.network->interest_radius;
+        net.authority = se.network->authority;
+        net.replicated = se.network->replicated;
+        world.add_component(target, net);
+    } else if (world.has<ecs::NetworkIdentityComponent>(target)) {
+        world.remove_component<ecs::NetworkIdentityComponent>(target);
+    }
+
+    if (se.physics) {
+        ecs::RigidBodyDescComponent rb{};
+        if (const auto* old_rb = world.get<ecs::RigidBodyDescComponent>(target)) {
+            rb = *old_rb;
+        }
+        rb.type = se.physics->body;
+        rb.mass = se.physics->mass;
+        rb.restitution = se.physics->restitution;
+        rb.friction = se.physics->friction;
+        rb.linear_damping = se.physics->linear_damping;
+        rb.angular_damping = se.physics->angular_damping;
+        world.add_component(target, rb);
+
+        ecs::ColliderDescComponent col{};
+        col.shape = se.physics->shape;
+        col.half_extents = se.physics->half_extents;
+        col.radius = se.physics->radius;
+        col.half_height = se.physics->half_height;
+        col.plane_normal = se.physics->plane_normal;
+        col.plane_offset = se.physics->plane_offset;
+        world.add_component(target, col);
+    } else {
+        if (world.has<ecs::RigidBodyDescComponent>(target)) {
+            world.remove_component<ecs::RigidBodyDescComponent>(target);
+        }
+        if (world.has<ecs::ColliderDescComponent>(target)) {
+            world.remove_component<ecs::ColliderDescComponent>(target);
+        }
+    }
+}
+
+Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
+                                                assets::AssetRegistry& assets,
+                                                const std::filesystem::path& base_dir,
+                                                bool verify_external_deps) {
+    if (auto st = validate_scene(doc); !st) {
+        return std::unexpected(st.error());
+    }
+
+    // Phase 1: Validate external subsystem file deps and resolve all meshes & 4 PBR textures
+    // under RAII rollback tracking so ANY failure unloads only newly added assets.
+    ScopedAssetTracker tracker(assets);
+    std::vector<ResolvedEntityAssets> resolved_entities;
+    resolved_entities.reserve(doc.entities.size());
+
+    for (const SceneEntity& se : doc.entities) {
+        if (verify_external_deps) {
+            if (auto dep_st = verify_entity_external_deps(se, base_dir); !dep_st) {
+                return std::unexpected(dep_st.error());
+            }
+        }
+        auto res = resolve_entity_assets_tracked(se, assets, base_dir, tracker);
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        resolved_entities.push_back(*res);
+    }
+
+    StagedScene staged;
+    staged.assets_ = &assets;
+    staged.doc_ = doc;
+    staged.base_dir_ = base_dir;
+    staged.resolved_entities_ = std::move(resolved_entities);
+    tracker.transfer_to(staged.newly_loaded_meshes_, staged.newly_loaded_textures_);
+    staged.committed_ = false;
+    return staged;
+}
+
+Result<StagedScene> StagedScene::stage_file(const std::filesystem::path& path,
+                                            assets::AssetRegistry& assets,
+                                            bool verify_external_deps) {
+    auto doc_res = load_stscene(path);
+    if (!doc_res) {
+        return std::unexpected(doc_res.error());
+    }
+    auto staged = stage_document(*doc_res, assets, path.parent_path(), verify_external_deps);
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    staged->source_path_ = path;
+    return staged;
+}
+
+Result<EntityMap> StagedScene::commit_instantiate(ecs::World& world) {
+    if (!assets_ || committed_) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "StagedScene is empty or already committed"));
+    }
+
+    WorldRollbackGuard world_rollback(
+        world, doc_.cameras.size() + doc_.lights.size() + doc_.entities.size());
+    EntityMap out;
+
+    for (const SceneCamera& cam : doc_.cameras) {
+        const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+
+        ecs::NameComponent nc{};
+        nc.set_name(cam.name);
+        world.add_component(e, nc);
+
+        ecs::TransformComponent tf{};
+        tf.position = cam.pos;
+        tf.rotation = look_at_rotation(cam.pos, cam.look_at);
+        tf.scale = {1.0f, 1.0f, 1.0f};
+        tf.dirty = true;
+        world.add_component(e, tf);
+
+        ecs::CameraComponent cc{};
+        cc.fov_y_deg = cam.fov;
+        cc.near_z = cam.near_z;
+        cc.far_z = cam.far_z;
+        cc.primary = cam.primary;
+        world.add_component(e, cc);
+
+        out.cameras.emplace(cam.name, e);
+    }
+
+    for (const SceneLight& l : doc_.lights) {
+        const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+
+        ecs::NameComponent nc{};
+        nc.set_name(l.name);
+        world.add_component(e, nc);
+
+        ecs::TransformComponent tf{};
+        tf.dirty = true;
+        world.add_component(e, tf);
+
+        ecs::DirectionalLightComponent dlc{};
+        dlc.direction = normalize(Vec3(l.dir)).to_float3();
+        dlc.color = l.color;
+        dlc.intensity = l.intensity;
+        world.add_component(e, dlc);
+
+        out.lights.emplace(l.name, e);
+    }
+
+    for (size_t i = 0; i < doc_.entities.size(); ++i) {
+        const ecs::Entity e = world.create_entity();
+        world_rollback.track(e);
+        apply_entity_components(doc_.entities[i], resolved_entities_[i], world, e, &out);
+        out.entities.emplace(doc_.entities[i].name, e);
+    }
+
+    // Wire parent-child hierarchy after all entities exist
+    for (const SceneEntity& se : doc_.entities) {
+        if (se.parent.empty()) continue;
+        auto child_it = out.entities.find(se.name);
+        auto parent_it = out.entities.find(se.parent);
+        if (child_it != out.entities.end() && parent_it != out.entities.end()) {
+            ecs::attach_child(world, child_it->second, parent_it->second);
+        }
+    }
+
+    ensure_audio_listener_on_primary_camera(world, out);
+    ecs::propagate_transforms(world);
+
+    world_rollback.dismiss();
+    committed_ = true;
+    return out;
+}
+
+Status StagedScene::commit_reconcile(SceneDocument& out_doc,
+                                     ecs::World& world,
+                                     EntityMap& entity_map,
+                                     const ReconcileOptions& opts) {
+    if (!assets_ || committed_) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "StagedScene is empty or already committed"));
+    }
+
+    std::unordered_set<std::string> incoming_names;
+    incoming_names.reserve(doc_.entities.size());
+    for (const SceneEntity& se : doc_.entities) {
+        incoming_names.insert(se.name);
+    }
+
+    // Detach existing hierarchy links cleanly before re-wiring
+    for (const auto& [name, ent] : entity_map.entities) {
+        (void)name;
+        if (world.is_alive(ent) && world.has<ecs::HierarchyComponent>(ent)) {
+            world.remove_component<ecs::HierarchyComponent>(ent);
+        }
+    }
+
+    // Destroy entities removed in incoming document
+    for (auto it = entity_map.entities.begin(); it != entity_map.entities.end();) {
+        if (incoming_names.find(it->first) == incoming_names.end()) {
+            if (world.is_alive(it->second)) {
+                world.destroy_entity(it->second);
+            }
+            it = entity_map.entities.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Rebuild resource binding vectors cleanly from reconciled entities
+    entity_map.skeleton_bindings.clear();
+    entity_map.audio_bindings.clear();
+    entity_map.script_bindings.clear();
+
+    // Update surviving entities in place (preserving ecs::Entity handle) or create new ones
+    for (size_t i = 0; i < doc_.entities.size(); ++i) {
+        const SceneEntity& se = doc_.entities[i];
+        auto it = entity_map.entities.find(se.name);
+        ecs::Entity target = ecs::Entity::null();
+        if (it != entity_map.entities.end() && world.is_alive(it->second)) {
+            target = it->second;
+        } else {
+            target = world.create_entity();
+            entity_map.entities[se.name] = target;
+        }
+        apply_entity_components(se, resolved_entities_[i], world, target, &entity_map);
+    }
+
+    // Re-wire parent-child hierarchy links
+    for (const SceneEntity& se : doc_.entities) {
+        if (se.parent.empty()) continue;
+        auto cit = entity_map.entities.find(se.name);
+        auto pit = entity_map.entities.find(se.parent);
+        if (cit != entity_map.entities.end() && pit != entity_map.entities.end() &&
+            world.is_alive(cit->second) && world.is_alive(pit->second)) {
+            ecs::attach_child(world, cit->second, pit->second);
+        }
+    }
+
+    if (!opts.preserve_cameras) {
+        for (const auto& [cname, cent] : entity_map.cameras) {
+            (void)cname;
+            if (world.is_alive(cent)) {
+                world.destroy_entity(cent);
+            }
+        }
+        entity_map.cameras.clear();
+        for (const SceneCamera& cam : doc_.cameras) {
+            const ecs::Entity ce = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name(cam.name);
+            world.add_component(ce, nc);
+
+            ecs::TransformComponent tf{};
+            tf.position = cam.pos;
+            tf.rotation = look_at_rotation(cam.pos, cam.look_at);
+            tf.scale = {1.0f, 1.0f, 1.0f};
+            tf.dirty = true;
+            world.add_component(ce, tf);
+
+            ecs::CameraComponent cc{};
+            cc.fov_y_deg = cam.fov;
+            cc.near_z = cam.near_z;
+            cc.far_z = cam.far_z;
+            cc.primary = cam.primary;
+            world.add_component(ce, cc);
+
+            entity_map.cameras.emplace(cam.name, ce);
+        }
+    }
+
+    if (opts.update_lights) {
+        for (const auto& [lname, lent] : entity_map.lights) {
+            (void)lname;
+            if (world.is_alive(lent)) {
+                world.destroy_entity(lent);
+            }
+        }
+        entity_map.lights.clear();
+        for (const SceneLight& l : doc_.lights) {
+            const ecs::Entity le = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name(l.name);
+            world.add_component(le, nc);
+            ecs::TransformComponent tf{};
+            tf.dirty = true;
+            world.add_component(le, tf);
+            ecs::DirectionalLightComponent dlc{};
+            dlc.direction = normalize(Vec3(l.dir)).to_float3();
+            dlc.color = l.color;
+            dlc.intensity = l.intensity;
+            world.add_component(le, dlc);
+            entity_map.lights.emplace(l.name, le);
+        }
+    }
+
+    ensure_audio_listener_on_primary_camera(world, entity_map);
+    ecs::propagate_transforms(world);
+
+    out_doc = doc_;
+    committed_ = true;
+    return {};
+}
+
+} // namespace stratum::scene

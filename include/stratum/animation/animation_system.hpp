@@ -49,6 +49,7 @@ public:
     [[nodiscard]] AnimationStateMachine* get_state_machine(ecs::Entity entity) noexcept;
     [[nodiscard]] const AnimationStateMachine* get_state_machine(ecs::Entity entity) const noexcept;
     void unbind_entity(ecs::Entity entity) noexcept;
+    void reclaim_orphaned_entities(const ecs::World& world) noexcept;
 
     // Advances animation clips / state machines and evaluates CPU skinning matrices.
     void update(ecs::World& world, float dt);

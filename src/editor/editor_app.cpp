@@ -240,20 +240,18 @@ Result<bool> EditorApp::poll_disk_changes() {
     if (config_.scene_path.empty()) {
         return false;
     }
-    auto res = sync_.poll_disk_changes(
-        runtime_.scene_doc(), runtime_.world(), runtime_.assets(), runtime_.entity_map(),
-        config_.scene_path.parent_path());
+    auto res = sync_.poll_disk_changes(runtime_, scene::ReconcileOptions{true, true});
     if (!res) {
         status_message_ = "Reload failed: " + res.error().message;
+        log_warn("Editor", "{}", status_message_);
         return res;
     }
     if (*res) {
         resolve_selection_after_reconcile();
         ensure_editor_camera();
-        if (sim_running()) {
-            runtime_.physics().sync_from_ecs(runtime_.world());
-        }
         status_message_ = "Reloaded from disk";
+    } else if (sync_.last_failed_hash() == 0 && status_message_.starts_with("Reload failed:")) {
+        status_message_ = "Ready";
     }
     return res;
 }
@@ -629,10 +627,10 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
     }
 
     if (config_.poll_disk && !config_.scene_path.empty()) {
-        auto poll_res = poll_disk_changes();
-        if (!poll_res) {
-            return std::unexpected(poll_res.error());
-        }
+        // Keep the editor alive on failed external disk reloads: poll_disk_changes()
+        // preserves the undamaged scene/selection, sets the "Reload failed: ..." status
+        // banner, and latches last_failed_hash_ for anti-thrash.
+        (void)poll_disk_changes();
     }
 
     auto rres = runtime_.step_frame(dt);

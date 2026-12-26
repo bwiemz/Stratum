@@ -1621,6 +1621,281 @@ scene "Rank1SceneB" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank2_transactional_transitions_and_live_hot_reload) {
+    TempDir tmp("stratum_integ_rank2");
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) { out.push_back(r); out.push_back(g); out.push_back(b); }
+        return out;
+    };
+    auto make_wav = []() {
+        std::vector<uint8_t> w(44u + 1600u, 0u);
+        auto w32 = [&](size_t o, uint32_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+            w[o + 2] = uint8_t((v >> 16) & 0xFFu); w[o + 3] = uint8_t((v >> 24) & 0xFFu);
+        };
+        auto w16 = [&](size_t o, uint16_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+        };
+        w[0] = 'R'; w[1] = 'I'; w[2] = 'F'; w[3] = 'F'; w32(4, uint32_t(w.size() - 8));
+        w[8] = 'W'; w[9] = 'A'; w[10] = 'V'; w[11] = 'E';
+        w[12] = 'f'; w[13] = 'm'; w[14] = 't'; w[15] = ' '; w32(16, 16);
+        w16(20, 1); w16(22, 1); w32(24, 48000); w32(28, 96000); w16(32, 2); w16(34, 16);
+        w[36] = 'd'; w[37] = 'a'; w[38] = 't'; w[39] = 'a'; w32(40, 1600);
+        return w;
+    };
+
+    write_bin(tmp.path / "dir_a" / "tex.ppm", make_ppm(235, 65, 40));
+    write_bin(tmp.path / "dir_b" / "tex.ppm", make_ppm(35, 210, 95));
+    write_bin(tmp.path / "ok.wav", make_wav());
+    write_file_text(tmp.path / "bad.wav", "CORRUPT_WAV");
+    write_file_text(tmp.path / "rig.gltf", build_minimal_rigged_gltf_json());
+    write_file_text(tmp.path / "bad_rig.gltf", R"({"asset":{"version":"2.0"},"buffers":[{"uri":"nope.bin","byteLength":8}]})");
+    write_file_text(tmp.path / "ok.stscript", "var hits = 0.0\non_update { hits = hits + 1.0 }\n");
+    write_file_text(tmp.path / "bad.stscript", "on_update { broken_expr( }\n");
+
+    const fs::path level1 = tmp.path / "level1.stscene";
+    const fs::path level2 = tmp.path / "level2.stscene";
+    const fs::path broken_script_scene = tmp.path / "broken_script.stscene";
+    const fs::path broken_rig_scene = tmp.path / "broken_rig.stscene";
+    const fs::path broken_wav_scene = tmp.path / "broken_wav.stscene";
+
+    const std::string level1_txt = R"stscene(
+scene "Level1" {
+  settings { gravity: [0, 0, 0], ambient: [0.10, 0.12, 0.16] }
+  camera "MainCamera" { pos: [0, 3.0, 9.5], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -2.0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.65, metallic: 0.05 }
+  }
+  entity "DrivenCapsule" {
+    pos: [-2.2, 0.5, -1.0], rot: [20, 30, -15]
+    mesh: "proc://capsule"
+    material: { albedo: [0.95, 0.35, 0.25], roughness: 0.3, metallic: 0.2, albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm", normal_tex: "dir_b/tex.ppm" }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.6, restitution: 0.3, friction: 0.2, linear_damping: 0.0, angular_damping: 0.0 }
+    audio: { uri: "ok.wav", volume: 0.4, playing: true }
+    script: { uri: "ok.stscript", kind: "vm", enabled: true }
+  }
+  entity "TargetSphere" {
+    pos: [-0.4, 0.5, -1.0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.95, 0.8, 0.2], roughness: 0.25, metallic: 0.4 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 0.3, friction: 0.2, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+  entity "SkinnedGuard" {
+    pos: [2.5, 0.0, -1.0], scale: [1.2, 1.2, 1.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.85, 0.35], roughness: 0.4, metallic: 0.1 }
+    skeleton: { uri: "rig.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+}
+)stscene";
+    write_file_text(level1, level1_txt);
+
+    write_file_text(level2, R"stscene(
+scene "Level2" {
+  settings { gravity: [0, 0, 0], ambient: [0.16, 0.20, 0.14] }
+  camera "MainCamera" { pos: [0, 2.5, 7.5], look_at: [0, 0.8, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [0.4, -1.0, -0.3], color: [0.92, 1.0, 0.9], intensity: 3.5 }
+  entity "Floor2" {
+    pos: [0, -1.0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.2, 0.45, 0.3], roughness: 0.5, metallic: 0.05, albedo_tex: "dir_b/tex.ppm" }
+  }
+  entity "EmeraldOrb" {
+    pos: [0, 0.8, 0], scale: [1.8, 1.8, 1.8]
+    mesh: "proc://sphere"
+    material: { albedo: [0.15, 0.95, 0.3], roughness: 0.2, metallic: 0.3 }
+  }
+}
+)stscene");
+
+    write_file_text(broken_script_scene, R"stscene(
+scene "BrokenScript" {
+  camera "MainCamera" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "A" { mesh: "proc://torus", script: { uri: "bad.stscript", kind: "vm", enabled: true } }
+}
+)stscene");
+    write_file_text(broken_rig_scene, R"stscene(
+scene "BrokenRig" {
+  camera "MainCamera" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "A" { mesh: "proc://torus", skeleton: { uri: "bad_rig.gltf", clip: 0 } }
+}
+)stscene");
+    write_file_text(broken_wav_scene, R"stscene(
+scene "BrokenWav" {
+  camera "MainCamera" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "A" { mesh: "proc://torus", audio: { uri: "bad.wav" } }
+}
+)stscene");
+
+    // 1. Headless Vulkan EngineRuntime: failed transitions (script/rig/wav) preserve Level1,
+    //    then valid Level1 -> Level2 -> Level1 transitions render distinct valid PPMs.
+    const fs::path ppm_l1 = tmp.path / "level1.ppm";
+    const fs::path ppm_l2 = tmp.path / "level2.ppm";
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.enable_audio = true;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.scene_path = level1;
+
+        uint32_t cap_h = 0;
+        uint32_t sph_h = 0;
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+            if (r.scene_doc().name == "Level1") {
+                cap_h = r.world().get<stratum::ecs::RigidBodyDescComponent>(
+                    r.entity_map().entities.at("DrivenCapsule"))->body_handle;
+                sph_h = r.world().get<stratum::ecs::RigidBodyDescComponent>(
+                    r.entity_map().entities.at("TargetSphere"))->body_handle;
+            }
+        };
+        hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+            if (r.scene_doc().name == "Level1") {
+                r.physics().apply_force(cap_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+
+        const stratum::ecs::Entity cap_ent = rt.entity_map().entities.at("DrivenCapsule");
+        const size_t meshes_l1 = rt.assets().mesh_count();
+        const size_t tex_l1 = rt.assets().texture_count();
+        const uint64_t bytes_l1 = rt.assets().tracked_bytes();
+        STRATUM_EXPECT_EQ(tex_l1, 3u); // dir_a sRGB + dir_a linear + dir_b linear
+
+        // Step 15 frames at 30 FPS (0.5 s)
+        for (int f = 0; f < 15; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 30.0f).has_value());
+        }
+        const uint64_t ticks_mid = rt.clock().fixed_tick();
+
+        // Failed deferred transitions leave Level1, clock, entity handles, & assets 100% untouched
+        for (const fs::path& bad : {broken_script_scene, broken_rig_scene, broken_wav_scene}) {
+            rt.request_scene_transition(bad);
+            STRATUM_EXPECT_FALSE(rt.step_frame(1.0f / 30.0f).has_value());
+            STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Level1"));
+            STRATUM_EXPECT_EQ(rt.scene_path(), level1);
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), ticks_mid);
+            STRATUM_EXPECT_EQ(rt.entity_map().entities.at("DrivenCapsule"), cap_ent);
+            STRATUM_EXPECT_TRUE(rt.world().is_alive(cap_ent));
+            STRATUM_EXPECT_EQ(rt.assets().mesh_count(), meshes_l1);
+            STRATUM_EXPECT_EQ(rt.assets().texture_count(), tex_l1);
+            STRATUM_EXPECT_EQ(rt.assets().tracked_bytes(), bytes_l1);
+        }
+
+        // Complete the remaining 0.5 s -> exact 0.1 + 0.7 momentum conservation (10.0 m/s)
+        for (int f = 0; f < 15; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(rt.physics().body_linear_velocity(sph_h).x > 2.0f);
+        STRATUM_EXPECT_NEAR(
+            rt.physics().body_linear_velocity(cap_h).x + rt.physics().body_linear_velocity(sph_h).x,
+            10.0f, 1e-2f);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_l1).has_value());
+
+        // Valid Level1 -> Level2 -> Level1 round-trip
+        rt.request_scene_transition(level2);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Level2"));
+        STRATUM_EXPECT_EQ(rt.scene_path(), level2);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_l2).has_value());
+
+        rt.request_scene_transition(level1);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Level1"));
+        STRATUM_EXPECT_EQ(rt.scene_path(), level1);
+        rt.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ppm_l1, 640, 480);
+    expect_valid_nonuniform_ppm(ppm_l2, 640, 480);
+    STRATUM_EXPECT_NE(read_file_text(ppm_l1), read_file_text(ppm_l2));
+
+    // 2. Headless EditorApp: failed broken-script hot reload preserves handles/selection/camera,
+    //    valid edit recovers preserving surviving handle, Play mode runs 0.1+0.7 fixed-step cleanly.
+    const fs::path ed_ppm = tmp.path / "editor_rank2.ppm";
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 640;
+        ecfg.height = 480;
+        ecfg.scene_path = level1;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        app.select_entity("DrivenCapsule");
+        app.viewport().yaw = 0.42f;
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const stratum::ecs::Entity cap_h = app.selected_entity();
+        const uint64_t bytes_before = app.assets().tracked_bytes();
+
+        // Write broken script scene over level1
+        write_file_text(level1, read_file_text(broken_script_scene));
+        {
+            std::error_code ec;
+            fs::last_write_time(level1, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+        STRATUM_EXPECT_FALSE(app.poll_disk_changes().has_value());
+        STRATUM_EXPECT_EQ(app.selected_entity(), cap_h);
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.42f, 1e-5f);
+        STRATUM_EXPECT_EQ(app.assets().tracked_bytes(), bytes_before);
+        // Anti-thrash: next step_frame renders smoothly without repeating the same error
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // Restore valid Level1 + extra marker entity
+        std::string updated_l1 = level1_txt;
+        const size_t brace = updated_l1.rfind('}');
+        updated_l1.insert(brace, "  entity \"HotAdded\" { pos: [0, 3, -1], mesh: \"proc://cylinder\" }\n");
+        write_file_text(level1, updated_l1);
+        {
+            std::error_code ec;
+            fs::last_write_time(level1, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Reloaded from disk"));
+        STRATUM_EXPECT_EQ(app.selected_entity(), cap_h);
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("HotAdded"));
+
+        // Enter Play mode -> 30 FPS fixed-step 10 N force -> momentum conservation
+        app.set_sim_running(true);
+        const uint32_t cap_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(cap_h)->body_handle;
+        const uint32_t sph_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(
+            app.entity_map().entities.at("TargetSphere"))->body_handle;
+        for (int f = 0; f < 30; ++f) {
+            app.physics().apply_force(cap_body, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.physics().body_linear_velocity(sph_body).x > 2.0f);
+        STRATUM_EXPECT_NEAR(
+            app.physics().body_linear_velocity(cap_body).x + app.physics().body_linear_velocity(sph_body).x,
+            10.0f, 1e-2f);
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ed_ppm).has_value());
+
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ed_ppm, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

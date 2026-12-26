@@ -6,10 +6,16 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_transaction.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
+
+namespace stratum::runtime {
+class EngineRuntime;
+}
 
 namespace stratum::editor {
 
@@ -35,6 +41,9 @@ public:
                                                  assets::AssetRegistry& assets,
                                                  scene::EntityMap& entity_map,
                                                  const std::filesystem::path& base_dir = {});
+
+    [[nodiscard]] Result<bool> poll_disk_changes(runtime::EngineRuntime& runtime,
+                                                 const scene::ReconcileOptions& opts = {});
 
     [[nodiscard]] static Status add_entity(scene::SceneDocument& doc,
                                            ecs::World& world,
@@ -68,6 +77,12 @@ public:
 
     [[nodiscard]] uint64_t last_written_hash() const noexcept { return last_written_hash_; }
     [[nodiscard]] uint64_t last_loaded_hash() const noexcept { return last_loaded_hash_; }
+    [[nodiscard]] uint64_t last_failed_hash() const noexcept { return last_failed_hash_; }
+    [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
+    void clear_failed_hash() noexcept {
+        last_failed_hash_ = 0;
+        last_error_.clear();
+    }
     [[nodiscard]] bool is_dirty() const noexcept { return dirty_; }
     void mark_dirty() noexcept { dirty_ = true; }
     [[nodiscard]] const std::filesystem::path& bound_path() const noexcept { return bound_path_; }
@@ -78,6 +93,8 @@ private:
     bool has_mtime_ = false;
     uint64_t last_written_hash_ = 0;
     uint64_t last_loaded_hash_ = 0;
+    uint64_t last_failed_hash_ = 0;
+    std::string last_error_;
     bool dirty_ = false;
 };
 

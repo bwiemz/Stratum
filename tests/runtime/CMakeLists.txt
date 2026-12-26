@@ -2,11 +2,22 @@ add_executable(test_runtime
     test_runtime.cpp
 )
 
+add_dependencies(test_runtime
+    test_module_v1
+    test_module_v2
+)
+
 target_compile_features(test_runtime PRIVATE cxx_std_23)
 
 target_link_libraries(test_runtime
     PRIVATE
         stratum_runtime
+)
+
+target_compile_definitions(test_runtime
+    PRIVATE
+        STRATUM_TEST_MODULE_V1="$<TARGET_FILE:test_module_v1>"
+        STRATUM_TEST_MODULE_V2="$<TARGET_FILE:test_module_v2>"
 )
 
 add_test(NAME test_runtime COMMAND test_runtime)

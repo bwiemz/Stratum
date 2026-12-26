@@ -111,6 +111,7 @@ private:
     std::unordered_map<std::string, ClipId> uri_to_id_;
     std::vector<StreamVoiceEntry> active_streams_;
     std::unordered_map<uint64_t, Vec3> prev_entity_positions_;
+    std::unordered_map<uint64_t, VoiceHandle> ecs_voices_;
 };
 
 } // namespace stratum::audio

@@ -2,6 +2,7 @@ add_library(stratum_scene STATIC
     json.cpp
     scene.cpp
     scene_builder.cpp
+    scene_transaction.cpp
 )
 
 add_library(Stratum::stratum_scene ALIAS stratum_scene)

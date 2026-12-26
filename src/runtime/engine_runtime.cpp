@@ -1,16 +1,421 @@
 #include "stratum/runtime/engine_runtime.hpp"
 
+#include "stratum/animation/gltf_skin.hpp"
+#include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scripting/script_host.hpp"
+#include "stratum/scripting/script_vm.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace stratum::runtime {
 
+namespace {
+
+std::filesystem::path resolve_uri_path(std::string_view uri,
+                                       const std::filesystem::path& base_dir) {
+    std::string_view raw = uri;
+    if (raw.starts_with("file://")) {
+        raw.remove_prefix(7);
+    }
+    std::filesystem::path p(raw);
+    if (p.is_relative() && !base_dir.empty()) {
+        p = base_dir / p;
+    }
+    return p;
+}
+
+bool is_native_script_module(std::string_view kind, const std::filesystem::path& path) noexcept {
+    if (kind == "vm" || kind == "script" || kind == "stscript") {
+        return false;
+    }
+    return kind == "module" || kind == "native" || path.extension() == ".so";
+}
+
+} // namespace
+
+struct EngineRuntime::StagedSubsystems {
+    struct StagedSkeleton {
+        std::string uri;
+        animation::SkinnedMeshAsset asset;
+    };
+
+    struct StagedAudioClip {
+        std::string uri;
+        audio::AudioClip clip;
+    };
+
+    struct StagedAudioStream {
+        std::string uri;
+        std::filesystem::path base_dir;
+    };
+
+    struct StagedScript {
+        std::string uri;
+        std::filesystem::path resolved_path;
+        bool is_module = false;
+        scripting::ScriptProgram program;
+    };
+
+    std::vector<StagedSkeleton> skeletons;
+    std::vector<StagedAudioClip> audio_clips;
+    std::vector<StagedAudioStream> audio_streams;
+    std::vector<StagedScript> scripts;
+    bool need_audio = false;
+
+    std::unique_ptr<animation::AnimationSystem> pending_anim;
+    std::unique_ptr<audio::AudioSystem> pending_audio;
+};
+
 EngineRuntime::~EngineRuntime() {
     shutdown();
+}
+
+Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
+    const scene::SceneDocument& doc,
+    const std::filesystem::path& base_dir,
+    bool initialize_missing_systems) {
+    StagedSubsystems staged{};
+
+    std::unordered_set<std::string> seen_skeletons;
+    std::unordered_set<std::string> seen_audio;
+    std::unordered_map<std::string, bool> seen_scripts;
+
+    bool has_audio_binding = false;
+    bool has_script_binding = false;
+
+    for (const scene::SceneEntity& se : doc.entities) {
+        if (config_.enable_animation && se.skeleton) {
+            if (seen_skeletons.insert(se.skeleton->uri).second) {
+                const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir);
+                auto sk_res = animation::load_gltf_skinned(p);
+                if (!sk_res) {
+                    return std::unexpected(sk_res.error());
+                }
+                staged.skeletons.push_back(StagedSubsystems::StagedSkeleton{
+                    se.skeleton->uri,
+                    std::move(*sk_res)
+                });
+            }
+        }
+
+        if (se.audio) {
+            has_audio_binding = true;
+            const std::string key = (se.audio->streamed ? "S:" : "C:") + se.audio->uri;
+            if (seen_audio.insert(key).second) {
+                if (se.audio->streamed) {
+                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir);
+                    audio::StreamingAudioSource probe;
+                    if (auto st = probe.open(p); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    probe.close();
+                    staged.audio_streams.push_back(StagedSubsystems::StagedAudioStream{
+                        se.audio->uri,
+                        base_dir
+                    });
+                } else {
+                    auto clip_res = audio::load_audio_clip(se.audio->uri, base_dir);
+                    if (!clip_res) {
+                        return std::unexpected(clip_res.error());
+                    }
+                    staged.audio_clips.push_back(StagedSubsystems::StagedAudioClip{
+                        se.audio->uri,
+                        std::move(*clip_res)
+                    });
+                }
+            }
+        }
+
+        if (config_.enable_scripts && se.script) {
+            has_script_binding = true;
+            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir);
+            const bool is_mod = is_native_script_module(se.script->kind, p);
+            auto [it, inserted] = seen_scripts.emplace(se.script->uri, is_mod);
+            if (!inserted) {
+                if (it->second != is_mod) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Conflicting script kinds (vm vs module) for URI: " + se.script->uri));
+                }
+            } else {
+                if (is_mod) {
+                    StratumScriptHostApi probe_api{};
+                    probe_api.abi_version = STRATUM_SCRIPT_ABI_VERSION;
+                    scripting::ScriptModuleHost probe;
+                    if (auto st = probe.load(p, &probe_api, nullptr); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    probe.unload();
+                    staged.scripts.push_back(StagedSubsystems::StagedScript{
+                        se.script->uri,
+                        p,
+                        true,
+                        scripting::ScriptProgram{}
+                    });
+                } else {
+                    auto prog_res = scripting::ScriptVm::compile_file(p);
+                    if (!prog_res) {
+                        return std::unexpected(prog_res.error());
+                    }
+                    staged.scripts.push_back(StagedSubsystems::StagedScript{
+                        se.script->uri,
+                        p,
+                        false,
+                        std::move(*prog_res)
+                    });
+                }
+            }
+        }
+    }
+
+    staged.need_audio = config_.enable_audio || has_audio_binding || has_script_binding;
+
+    if (initialize_missing_systems) {
+        if (!staged.skeletons.empty() && !anim_) {
+            auto next_anim = std::make_unique<animation::AnimationSystem>();
+            if (renderer_.is_initialized()) {
+                if (auto st = next_anim->init(renderer_); !st) {
+                    return std::unexpected(st.error());
+                }
+            }
+            staged.pending_anim = std::move(next_anim);
+        }
+
+        if (staged.need_audio && !audio_) {
+            auto next_audio = std::make_unique<audio::AudioSystem>();
+            audio::AudioConfig acfg{};
+            acfg.headless = config_.headless;
+            if (auto st = next_audio->init(acfg); !st) {
+                if (staged.pending_anim) {
+                    staged.pending_anim->shutdown();
+                    staged.pending_anim.reset();
+                }
+                return std::unexpected(st.error());
+            }
+            staged.pending_audio = std::move(next_audio);
+        }
+    }
+
+    return staged;
+}
+
+Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
+                                               SceneTransitionMode mode) {
+    physics_.set_gravity(Vec3(scene_doc_.settings.gravity));
+    physics_.sync_from_ecs(world_);
+
+    // 1. Animation subsystem
+    if (!staged.skeletons.empty()) {
+        if (!anim_) {
+            if (staged.pending_anim) {
+                anim_ = std::move(staged.pending_anim);
+            } else {
+                anim_ = std::make_unique<animation::AnimationSystem>();
+                if (renderer_.is_initialized()) {
+                    if (auto st = anim_->init(renderer_); !st) {
+                        anim_.reset();
+                        return st;
+                    }
+                }
+            }
+        }
+
+        if (mode == SceneTransitionMode::ReconcileInPlace &&
+            renderer_.is_initialized() && renderer_.context().is_initialized() &&
+            renderer_.context().vk().device_wait_idle) {
+            renderer_.context().vk().device_wait_idle(renderer_.context().device());
+        }
+
+        std::unordered_map<std::string, uint64_t> uri_to_id;
+        uri_to_id.reserve(staged.skeletons.size());
+        for (auto& sk : staged.skeletons) {
+            const uint64_t id = anim_->register_skinned_asset(sk.uri, std::move(sk.asset), &assets_);
+            uri_to_id.emplace(sk.uri, id);
+        }
+
+        for (const auto& b : entity_map_.skeleton_bindings) {
+            auto it = uri_to_id.find(b.uri);
+            if (it == uri_to_id.end()) {
+                continue;
+            }
+            const uint64_t sk_id = it->second;
+            if (auto* mr = world_.get<ecs::MeshRendererComponent>(b.entity)) {
+                mr->mesh_asset_id = sk_id;
+                if (const auto* md = assets_.get_mesh(sk_id)) {
+                    mr->bounds_min = md->aabb_min;
+                    mr->bounds_max = md->aabb_max;
+                }
+            }
+            (void)anim_->bind_entity(b.entity, sk_id);
+        }
+
+        if (mode == SceneTransitionMode::ReconcileInPlace) {
+            anim_->reclaim_orphaned_entities(world_);
+        }
+
+        if (renderer_.is_initialized()) {
+            anim_->register_with_renderer(renderer_, &world_);
+        }
+    } else if (anim_) {
+        if (renderer_.is_initialized() && renderer_.context().is_initialized() &&
+            renderer_.context().vk().device_wait_idle) {
+            renderer_.context().vk().device_wait_idle(renderer_.context().device());
+        }
+        anim_->detach_renderer();
+        anim_->shutdown();
+        anim_.reset();
+    }
+
+    // 2. Audio subsystem
+    if (staged.need_audio) {
+        if (!audio_) {
+            if (staged.pending_audio) {
+                audio_ = std::move(staged.pending_audio);
+            } else {
+                audio_ = std::make_unique<audio::AudioSystem>();
+                audio::AudioConfig acfg{};
+                acfg.headless = config_.headless;
+                if (auto st = audio_->init(acfg); !st) {
+                    audio_.reset();
+                    return st;
+                }
+            }
+        }
+        for (auto& clip : staged.audio_clips) {
+            (void)audio_->register_clip(clip.uri, std::move(clip.clip));
+        }
+        for (const auto& stream : staged.audio_streams) {
+            if (auto st = audio_->register_stream_asset(stream.uri, stream.base_dir); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+    } else if (audio_ && mode == SceneTransitionMode::ReplaceWorld) {
+        audio_->shutdown();
+        audio_.reset();
+    }
+
+    // 3. Scripting subsystem (preserves VM variables via `preserve_from` on ReconcileInPlace)
+    if (config_.enable_scripts && !staged.scripts.empty()) {
+        if (!scripts_) {
+            scripts_ = std::make_unique<scripting::ScriptSystem>();
+        }
+
+        if (mode == SceneTransitionMode::ReconcileInPlace) {
+            // Unload opposite script kind before load/register when a URI switches vm <-> module
+            for (const auto& sc : staged.scripts) {
+                const uint64_t sid = scripting::ScriptSystem::compute_script_id(sc.uri);
+                const bool was_vm = (scripts_->get_vm_program(sid) != nullptr);
+                const bool was_mod = (scripts_->get_module_host(sid) != nullptr);
+                if ((sc.is_module && was_vm) || (!sc.is_module && was_mod)) {
+                    world_.each<ecs::ScriptComponent>(
+                        [&](ecs::Entity, ecs::ScriptComponent& comp) {
+                            if (comp.script_id == sid) {
+                                comp.instance_handle = UINT32_MAX;
+                            }
+                        });
+                    if (was_vm) {
+                        scripts_->unload_script(sid);
+                    }
+                    if (was_mod) {
+                        scripts_->unload_module(sid);
+                    }
+                }
+            }
+
+            // Reclaim orphaned VM & native module instances BEFORE reload_module migrates state
+            scripts_->cleanup_orphaned_instances(world_);
+
+            std::vector<uint64_t> keep_ids;
+            keep_ids.reserve(staged.scripts.size());
+            for (const auto& sc : staged.scripts) {
+                keep_ids.push_back(scripting::ScriptSystem::compute_script_id(sc.uri));
+            }
+            scripts_->prune_unused_scripts(keep_ids);
+        }
+
+        std::unordered_map<std::string, uint64_t> uri_to_script_id;
+        uri_to_script_id.reserve(staged.scripts.size());
+
+        for (auto& sc : staged.scripts) {
+            if (sc.is_module) {
+                const uint64_t existing_id = scripting::ScriptSystem::compute_script_id(sc.uri);
+                if (mode == SceneTransitionMode::ReconcileInPlace &&
+                    scripts_->get_module_host(existing_id) != nullptr) {
+                    if (auto st = scripts_->reload_module(existing_id, sc.resolved_path); !st) {
+                        return st;
+                    }
+                    uri_to_script_id.emplace(sc.uri, existing_id);
+                } else {
+                    auto mres = scripts_->load_module(sc.uri, sc.resolved_path);
+                    if (!mres) {
+                        return std::unexpected(mres.error());
+                    }
+                    uri_to_script_id.emplace(sc.uri, *mres);
+                }
+            } else {
+                auto sres = scripts_->register_script(sc.uri, std::move(sc.program), sc.resolved_path);
+                if (!sres) {
+                    return std::unexpected(sres.error());
+                }
+                uri_to_script_id.emplace(sc.uri, *sres);
+            }
+        }
+
+        for (const auto& b : entity_map_.script_bindings) {
+            auto it = uri_to_script_id.find(b.uri);
+            if (it == uri_to_script_id.end()) {
+                continue;
+            }
+            const uint64_t sid = it->second;
+            auto* existing_sc = world_.get<ecs::ScriptComponent>(b.entity);
+            const bool already_bound_same_script =
+                (mode == SceneTransitionMode::ReconcileInPlace) &&
+                existing_sc != nullptr &&
+                existing_sc->script_id == sid &&
+                existing_sc->instance_handle != UINT32_MAX;
+
+            if (!already_bound_same_script) {
+                if (auto st = scripts_->bind_entity(world_, b.entity, sid); !st) {
+                    return st;
+                }
+            }
+            if (auto* sc = world_.get<ecs::ScriptComponent>(b.entity)) {
+                sc->enabled = b.flag;
+            }
+        }
+    } else if (scripts_) {
+        scripts_->clear();
+        scripts_.reset();
+    }
+
+    // 4. Renderer settings sync (ambient color & bindless texture enablement)
+    if (renderer_.is_initialized()) {
+        render::RendererConfig rcfg = renderer_.config();
+        bool changed = false;
+        if (rcfg.ambient_color != scene_doc_.settings.ambient) {
+            rcfg.ambient_color = scene_doc_.settings.ambient;
+            changed = true;
+        }
+        if (assets_.texture_count() > 0 && !rcfg.enable_bindless_textures) {
+            rcfg.enable_bindless_textures = true;
+            changed = true;
+        }
+        if (changed) {
+            if (auto st = renderer_.set_config(rcfg); !st) {
+                return st;
+            }
+        }
+    }
+
+    ecs::propagate_transforms(world_);
+    return {};
 }
 
 Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
@@ -34,33 +439,35 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         job_system_ = std::make_unique<core::JobSystem>();
     }
 
-    // Pre-load initial scene document (if configured) so window title and renderer ambient
-    // color / bindless texture flags are configured accurately on first init.
-    bool have_initial_doc = false;
-    scene::SceneDocument initial_doc{};
-    std::filesystem::path initial_base_dir;
+    // Phase 1: Stage initial scene & all external subsystem payloads before creating
+    // window / Vulkan device so broken initial scenes fail fast with zero leaks.
+    bool have_initial_scene = false;
+    scene::StagedScene initial_staged;
+    StagedSubsystems initial_subsystems;
     if (!config_.scene_path.empty()) {
-        auto doc_res = scene::load_stscene(config_.scene_path);
-        if (!doc_res) {
+        auto staged_res = scene::StagedScene::stage_file(config_.scene_path, assets_, true);
+        if (!staged_res) {
             shutdown();
-            return std::unexpected(doc_res.error());
+            return std::unexpected(staged_res.error());
         }
-        if (auto st = scene::validate_scene(*doc_res); !st) {
+        auto sub_res = stage_scene_subsystems(
+            staged_res->document(), staged_res->base_dir(), false);
+        if (!sub_res) {
+            staged_res->rollback();
             shutdown();
-            return st;
+            return std::unexpected(sub_res.error());
         }
-        initial_doc = std::move(*doc_res);
-        initial_base_dir = config_.scene_path.parent_path();
-        scene_path_ = config_.scene_path;
-        have_initial_doc = true;
+        initial_staged = std::move(*staged_res);
+        initial_subsystems = std::move(*sub_res);
+        have_initial_scene = true;
     }
 
     if (config_.enable_renderer) {
         platform::WindowDesc wdesc{};
         if (!config_.title.empty()) {
             wdesc.title = config_.title;
-        } else if (have_initial_doc) {
-            wdesc.title = "Stratum - " + initial_doc.name;
+        } else if (have_initial_scene) {
+            wdesc.title = "Stratum - " + initial_staged.document().name;
         } else {
             wdesc.title = "Stratum";
         }
@@ -70,26 +477,11 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         wdesc.resizable = config_.resizable;
 
         if (auto st = window_.init(wdesc); !st) {
+            initial_staged.rollback();
             shutdown();
             return st;
         }
-    }
 
-    // Instantiate initial scene before renderer init so AssetRegistry texture count can
-    // automatically enable bindless textures even when --nextgen is false.
-    if (have_initial_doc) {
-        auto map_res = scene::instantiate_scene(initial_doc, world_, assets_, initial_base_dir);
-        if (!map_res) {
-            shutdown();
-            return std::unexpected(map_res.error());
-        }
-        scene_doc_ = std::move(initial_doc);
-        entity_map_ = std::move(*map_res);
-        scene_base_dir_ = initial_base_dir;
-        has_scene_ = true;
-    }
-
-    if (config_.enable_renderer) {
         render::RendererConfig rcfg{};
         rcfg.headless = config_.headless;
         rcfg.width = config_.width;
@@ -97,8 +489,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_validation = config_.enable_validation;
         rcfg.shadow_map_size = config_.shadow_map_size;
         rcfg.exposure = config_.exposure;
-        if (has_scene_) {
-            rcfg.ambient_color = scene_doc_.settings.ambient;
+        if (have_initial_scene) {
+            rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
         rcfg.window = &window_;
         if (config_.nextgen) {
@@ -108,6 +500,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         }
 
         if (auto st = renderer_.init(rcfg); !st) {
+            initial_staged.rollback();
             shutdown();
             return st;
         }
@@ -115,8 +508,21 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 
     initialized_ = true;
 
-    if (has_scene_) {
-        if (auto st = bind_scene_subsystems(scene_base_dir_); !st) {
+    if (have_initial_scene) {
+        scene_doc_ = initial_staged.document();
+        scene_path_ = initial_staged.source_path();
+        scene_base_dir_ = initial_staged.base_dir();
+
+        auto map_res = initial_staged.commit_instantiate(world_);
+        if (!map_res) {
+            initial_staged.rollback();
+            shutdown();
+            return std::unexpected(map_res.error());
+        }
+        entity_map_ = std::move(*map_res);
+        has_scene_ = true;
+
+        if (auto st = commit_staged_subsystems(initial_subsystems, SceneTransitionMode::ReplaceWorld); !st) {
             shutdown();
             return st;
         }
@@ -171,117 +577,9 @@ void EngineRuntime::unload_active_scene() noexcept {
     has_scene_ = false;
 }
 
-Status EngineRuntime::bind_scene_subsystems(const std::filesystem::path& base_dir) {
-    physics_.set_gravity(Vec3(scene_doc_.settings.gravity));
-    physics_.sync_from_ecs(world_);
-
-    if (config_.enable_animation && !entity_map_.skeleton_bindings.empty() && renderer_.is_initialized()) {
-        anim_ = std::make_unique<animation::AnimationSystem>();
-        if (auto st = anim_->init(renderer_); !st) {
-            anim_.reset();
-            return st;
-        }
-        for (const auto& b : entity_map_.skeleton_bindings) {
-            auto sk_res = anim_->load_skinned_asset(b.uri, base_dir, &assets_);
-            if (!sk_res) {
-                anim_->shutdown();
-                anim_.reset();
-                return std::unexpected(sk_res.error());
-            }
-            if (auto* mr = world_.get<ecs::MeshRendererComponent>(b.entity)) {
-                mr->mesh_asset_id = *sk_res;
-                if (const auto* md = assets_.get_mesh(*sk_res)) {
-                    mr->bounds_min = md->aabb_min;
-                    mr->bounds_max = md->aabb_max;
-                }
-            }
-            (void)anim_->bind_entity(b.entity, *sk_res);
-        }
-        anim_->register_with_renderer(renderer_, &world_);
-    }
-
-    const bool need_audio =
-        config_.enable_audio || !entity_map_.audio_bindings.empty() || !entity_map_.script_bindings.empty();
-    if (need_audio) {
-        audio_ = std::make_unique<audio::AudioSystem>();
-        audio::AudioConfig acfg{};
-        acfg.headless = config_.headless;
-        if (auto st = audio_->init(acfg); !st) {
-            audio_.reset();
-            return st;
-        }
-        for (const auto& b : entity_map_.audio_bindings) {
-            if (b.extra == "stream") {
-                if (auto st = audio_->register_stream_asset(b.uri, base_dir); !st) {
-                    audio_->shutdown();
-                    audio_.reset();
-                    return std::unexpected(st.error());
-                }
-            } else {
-                if (auto st = audio_->load_clip(b.uri, base_dir); !st) {
-                    audio_->shutdown();
-                    audio_.reset();
-                    return std::unexpected(st.error());
-                }
-            }
-        }
-    }
-
-    if (config_.enable_scripts && !entity_map_.script_bindings.empty()) {
-        scripts_ = std::make_unique<scripting::ScriptSystem>();
-        for (const auto& b : entity_map_.script_bindings) {
-            std::string_view raw = b.uri;
-            if (raw.starts_with("file://")) {
-                raw.remove_prefix(7);
-            }
-            std::filesystem::path p(raw);
-            if (p.is_relative() && !base_dir.empty()) {
-                p = base_dir / p;
-            }
-            const bool is_module =
-                (b.extra == "module" || b.extra == "native" || p.extension() == ".so");
-            auto sres = is_module
-                ? scripts_->load_module(b.uri, p)
-                : scripts_->load_script_file(b.uri, p);
-            if (!sres) {
-                scripts_->clear();
-                scripts_.reset();
-                return std::unexpected(sres.error());
-            }
-            if (auto st = scripts_->bind_entity(world_, b.entity, *sres); !st) {
-                scripts_->clear();
-                scripts_.reset();
-                return st;
-            }
-            if (auto* sc = world_.get<ecs::ScriptComponent>(b.entity)) {
-                sc->enabled = b.flag;
-            }
-        }
-    }
-
-    if (renderer_.is_initialized()) {
-        render::RendererConfig rcfg = renderer_.config();
-        bool changed = false;
-        if (rcfg.ambient_color != scene_doc_.settings.ambient) {
-            rcfg.ambient_color = scene_doc_.settings.ambient;
-            changed = true;
-        }
-        if (assets_.texture_count() > 0 && !rcfg.enable_bindless_textures) {
-            rcfg.enable_bindless_textures = true;
-            changed = true;
-        }
-        if (changed) {
-            if (auto st = renderer_.set_config(rcfg); !st) {
-                return st;
-            }
-        }
-    }
-
-    ecs::propagate_transforms(world_);
-    return {};
-}
-
-Status EngineRuntime::load_scene(const std::filesystem::path& scene_path) {
+Status EngineRuntime::load_scene_transactional(const std::filesystem::path& scene_path,
+                                               SceneTransitionMode mode,
+                                               const scene::ReconcileOptions& reconcile_opts) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
@@ -289,44 +587,149 @@ Status EngineRuntime::load_scene(const std::filesystem::path& scene_path) {
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
-    return load_scene_document_internal(*doc_res, scene_path.parent_path(), scene_path);
+    return load_scene_document_internal(
+        *doc_res, scene_path.parent_path(), scene_path, mode, reconcile_opts);
+}
+
+Status EngineRuntime::load_scene_document_transactional(const scene::SceneDocument& doc,
+                                                        const std::filesystem::path& base_dir,
+                                                        SceneTransitionMode mode,
+                                                        const scene::ReconcileOptions& reconcile_opts) {
+    return load_scene_document_internal(doc, base_dir, {}, mode, reconcile_opts);
+}
+
+Status EngineRuntime::reload_scene_transactional(SceneTransitionMode mode,
+                                                 const scene::ReconcileOptions& reconcile_opts) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    if (scene_path_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "No active scene_path to reload"));
+    }
+    const std::filesystem::path path_copy = scene_path_;
+    return load_scene_transactional(path_copy, mode, reconcile_opts);
+}
+
+Status EngineRuntime::load_scene(const std::filesystem::path& scene_path) {
+    return load_scene_transactional(scene_path, SceneTransitionMode::ReplaceWorld);
 }
 
 Status EngineRuntime::load_scene_document(const scene::SceneDocument& doc,
                                           const std::filesystem::path& base_dir) {
-    return load_scene_document_internal(doc, base_dir, {});
+    return load_scene_document_transactional(doc, base_dir, SceneTransitionMode::ReplaceWorld);
 }
 
 Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& doc,
                                                    const std::filesystem::path& base_dir,
-                                                   const std::filesystem::path& source_path) {
+                                                   const std::filesystem::path& source_path,
+                                                   SceneTransitionMode mode,
+                                                   const scene::ReconcileOptions& reconcile_opts) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    if (auto st = scene::validate_scene(doc); !st) {
-        return st;
+
+    // Phase 1 (Stage): Validate document, resolve all meshes & 4 PBR textures under RAII
+    // asset rollback, and dry-stage ALL subsystem payloads (skeletons, audio clips/streams,
+    // compiled VM scripts / native modules, and subsystem initialization) BEFORE touching
+    // the active world, clock, entity handles, or active subsystems.
+    auto staged_scene_res = scene::StagedScene::stage_document(doc, assets_, base_dir, true);
+    if (!staged_scene_res) {
+        return std::unexpected(staged_scene_res.error());
     }
 
-    // Stage into a fresh World first (using atomic instantiate_scene) so failed loads
-    // never destroy the active world, clobber scene_path_, or leak newly loaded assets.
-    ecs::World next_world;
-    auto map_res = scene::instantiate_scene(doc, next_world, assets_, base_dir);
-    if (!map_res) {
-        return std::unexpected(map_res.error());
+    auto staged_subs_res = stage_scene_subsystems(
+        staged_scene_res->document(), base_dir, true);
+    if (!staged_subs_res) {
+        staged_scene_res->rollback();
+        return std::unexpected(staged_subs_res.error());
     }
 
-    unload_active_scene();
+    const bool do_reconcile = (mode == SceneTransitionMode::ReconcileInPlace) && has_scene_;
 
-    world_ = std::move(next_world);
-    entity_map_ = std::move(*map_res);
-    scene_doc_ = doc;
-    scene_path_ = source_path;
-    scene_base_dir_ = base_dir;
-    has_scene_ = true;
+    // Phase 2 (Commit): Swap or reconcile active world + commit pre-staged subsystems.
+    if (do_reconcile) {
+        struct ActiveAudioSnapshot {
+            ecs::Entity entity = ecs::Entity::null();
+            uint64_t clip_id = 0;
+            bool streamed = false;
+            audio::VoiceHandle voice_handle = audio::kInvalidVoice;
+        };
+        std::vector<ActiveAudioSnapshot> prev_audio_voices;
+        if (audio_) {
+            world_.each<ecs::AudioSourceComponent>(
+                [&](ecs::Entity e, const ecs::AudioSourceComponent& ac) {
+                    if (ac.voice_handle != audio::kInvalidVoice) {
+                        prev_audio_voices.push_back(ActiveAudioSnapshot{
+                            e, ac.clip_id, ac.streamed, ac.voice_handle
+                        });
+                    }
+                });
+        }
 
-    if (auto st = bind_scene_subsystems(scene_base_dir_); !st) {
+        if (auto st = staged_scene_res->commit_reconcile(
+                scene_doc_, world_, entity_map_, reconcile_opts); !st) {
+            return st;
+        }
+
+        // Stop any previously active voices whose entity died, lost AudioSourceComponent,
+        // changed clip_id/streamed, or stopped playing.
+        if (audio_) {
+            for (const ActiveAudioSnapshot& snap : prev_audio_voices) {
+                bool still_using_voice = false;
+                if (world_.is_alive(snap.entity)) {
+                    if (const auto* cur = world_.get<ecs::AudioSourceComponent>(snap.entity)) {
+                        still_using_voice =
+                            cur->playing &&
+                            cur->clip_id == snap.clip_id &&
+                            cur->streamed == snap.streamed &&
+                            cur->voice_handle == snap.voice_handle;
+                    }
+                }
+                if (!still_using_voice) {
+                    audio_->stop_voice(snap.voice_handle);
+                    if (world_.is_alive(snap.entity)) {
+                        if (auto* cur = world_.get<ecs::AudioSourceComponent>(snap.entity)) {
+                            if (cur->voice_handle == snap.voice_handle) {
+                                cur->voice_handle = audio::kInvalidVoice;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!source_path.empty()) {
+            scene_path_ = source_path;
+        }
+        scene_base_dir_ = base_dir;
+        has_scene_ = true;
+
+        if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReconcileInPlace); !st) {
+            return st;
+        }
+    } else {
+        // Instantiate into a fresh World before tearing down the old world so even any
+        // unexpected failure before swap never leaves a destroyed active world.
+        ecs::World next_world;
+        auto map_res = staged_scene_res->commit_instantiate(next_world);
+        if (!map_res) {
+            return std::unexpected(map_res.error());
+        }
+
         unload_active_scene();
-        return st;
+
+        world_ = std::move(next_world);
+        entity_map_ = std::move(*map_res);
+        scene_doc_ = doc;
+        scene_path_ = source_path;
+        scene_base_dir_ = base_dir;
+        has_scene_ = true;
+
+        if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReplaceWorld); !st) {
+            unload_active_scene();
+            return st;
+        }
     }
 
     if (hooks_.on_scene_loaded) {
@@ -335,18 +738,26 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
     return {};
 }
 
-void EngineRuntime::request_scene_transition(std::filesystem::path next_scene_path) {
+void EngineRuntime::request_scene_transition(std::filesystem::path next_scene_path,
+                                             SceneTransitionMode mode,
+                                             const scene::ReconcileOptions& reconcile_opts) {
     pending_transition_.active = true;
     pending_transition_.has_doc = false;
+    pending_transition_.mode = mode;
+    pending_transition_.reconcile_opts = reconcile_opts;
     pending_transition_.scene_path = std::move(next_scene_path);
     pending_transition_.base_dir.clear();
     pending_transition_.doc = scene::SceneDocument{};
 }
 
 void EngineRuntime::request_scene_transition(scene::SceneDocument next_doc,
-                                             std::filesystem::path base_dir) {
+                                             std::filesystem::path base_dir,
+                                             SceneTransitionMode mode,
+                                             const scene::ReconcileOptions& reconcile_opts) {
     pending_transition_.active = true;
     pending_transition_.has_doc = true;
+    pending_transition_.mode = mode;
+    pending_transition_.reconcile_opts = reconcile_opts;
     pending_transition_.scene_path.clear();
     pending_transition_.base_dir = std::move(base_dir);
     pending_transition_.doc = std::move(next_doc);
@@ -357,13 +768,13 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
-    // 1. Deferred scene transition boundary (never mid-substep)
+    // 1. Deferred transactional scene transition boundary (never mid-substep)
     if (pending_transition_.active) {
         PendingSceneTransition tr = std::move(pending_transition_);
         pending_transition_ = {};
         Status st = tr.has_doc
-            ? load_scene_document(tr.doc, tr.base_dir)
-            : load_scene(tr.scene_path);
+            ? load_scene_document_transactional(tr.doc, tr.base_dir, tr.mode, tr.reconcile_opts)
+            : load_scene_transactional(tr.scene_path, tr.mode, tr.reconcile_opts);
         if (!st) {
             return std::unexpected(st.error());
         }
