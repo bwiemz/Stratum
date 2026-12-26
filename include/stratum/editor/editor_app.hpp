@@ -10,8 +10,8 @@
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
-#include "stratum/platform/window.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/scene.hpp"
 
 #include <cstdint>
@@ -64,8 +64,10 @@ public:
 
     void shutdown() noexcept;
 
-    [[nodiscard]] platform::InputSystem& input() noexcept { return input_; }
-    [[nodiscard]] const platform::InputSystem& input() const noexcept { return input_; }
+    [[nodiscard]] runtime::EngineRuntime& runtime() noexcept { return runtime_; }
+    [[nodiscard]] const runtime::EngineRuntime& runtime() const noexcept { return runtime_; }
+    [[nodiscard]] platform::InputSystem& input() noexcept { return runtime_.input(); }
+    [[nodiscard]] const platform::InputSystem& input() const noexcept { return runtime_.input(); }
     [[nodiscard]] EditorViewport& viewport() noexcept { return viewport_; }
     [[nodiscard]] const EditorViewport& viewport() const noexcept { return viewport_; }
     [[nodiscard]] TransformGizmo& gizmo() noexcept { return gizmo_; }
@@ -74,21 +76,21 @@ public:
     [[nodiscard]] const UiCanvas& ui() const noexcept { return ui_; }
     [[nodiscard]] LiveSceneSync& sync() noexcept { return sync_; }
     [[nodiscard]] const LiveSceneSync& sync() const noexcept { return sync_; }
-    [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return doc_; }
-    [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return doc_; }
-    [[nodiscard]] ecs::World& world() noexcept { return world_; }
-    [[nodiscard]] const ecs::World& world() const noexcept { return world_; }
-    [[nodiscard]] physics::PhysicsWorld& physics() noexcept { return physics_; }
-    [[nodiscard]] const physics::PhysicsWorld& physics() const noexcept { return physics_; }
-    [[nodiscard]] assets::AssetRegistry& assets() noexcept { return assets_; }
-    [[nodiscard]] const scene::EntityMap& entity_map() const noexcept { return entity_map_; }
-    [[nodiscard]] const render::Renderer& renderer() const noexcept { return renderer_; }
+    [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return runtime_.scene_doc(); }
+    [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return runtime_.scene_doc(); }
+    [[nodiscard]] ecs::World& world() noexcept { return runtime_.world(); }
+    [[nodiscard]] const ecs::World& world() const noexcept { return runtime_.world(); }
+    [[nodiscard]] physics::PhysicsWorld& physics() noexcept { return runtime_.physics(); }
+    [[nodiscard]] const physics::PhysicsWorld& physics() const noexcept { return runtime_.physics(); }
+    [[nodiscard]] assets::AssetRegistry& assets() noexcept { return runtime_.assets(); }
+    [[nodiscard]] const scene::EntityMap& entity_map() const noexcept { return runtime_.entity_map(); }
+    [[nodiscard]] const render::Renderer& renderer() const noexcept { return runtime_.renderer(); }
     [[nodiscard]] ecs::Entity selected_entity() const noexcept { return selected_entity_; }
     [[nodiscard]] const std::string& selected_entity_name() const noexcept { return selected_entity_name_; }
     [[nodiscard]] const std::string& status_message() const noexcept { return status_message_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] uint64_t frame_count() const noexcept { return frame_count_; }
-    [[nodiscard]] bool sim_running() const noexcept { return sim_running_; }
+    [[nodiscard]] bool sim_running() const noexcept { return initialized_ && !runtime_.clock().is_paused(); }
     void set_sim_running(bool running);
 
 private:
@@ -106,14 +108,7 @@ private:
     [[nodiscard]] scene::SceneEntity* find_doc_entity(std::string_view name) noexcept;
 
     EditorConfig config_{};
-    platform::PlatformWindow window_{};
-    platform::InputSystem input_{};
-    assets::AssetRegistry assets_{};
-    ecs::World world_{};
-    physics::PhysicsWorld physics_{};
-    render::Renderer renderer_{};
-    scene::SceneDocument doc_{};
-    scene::EntityMap entity_map_{};
+    runtime::EngineRuntime runtime_{};
     EditorViewport viewport_{};
     TransformGizmo gizmo_{};
     UiCanvas ui_{};
@@ -130,7 +125,6 @@ private:
     float inspector_scroll_y_ = 0.0f;
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
-    bool sim_running_ = false;
     bool initialized_ = false;
 };
 

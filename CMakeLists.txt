@@ -31,6 +31,7 @@ set(_stratum_subdirs
     src/audio
     src/scripting
     src/network
+    src/runtime
     src/editor
     src/cli
     samples/orbital_foundry
@@ -44,6 +45,7 @@ set(_stratum_subdirs
     tests/audio
     tests/scripting
     tests/network
+    tests/runtime
     tests/editor
     tests/integration
 )

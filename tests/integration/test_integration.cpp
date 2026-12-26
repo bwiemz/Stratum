@@ -1,9 +1,11 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/editor/editor_app.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/physics/physics_world.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -1402,6 +1404,218 @@ scene "BrokenChain0107" {
         STRATUM_EXPECT_EQ(emap.entities.size(), 4u);
         STRATUM_EXPECT_TRUE(w.is_alive(cap_ent));
         STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_before);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank1_unified_runtime_all_consumers_and_transitions) {
+    TempDir tmp("stratum_integ_rank1");
+    const fs::path scene_a = tmp.path / "rank1_scene_a.stscene";
+    const fs::path scene_b = tmp.path / "rank1_scene_b.stscene";
+    const fs::path jump_script = tmp.path / "jump_impulse.stscript";
+
+    write_file_text(jump_script, "on_action(\"Jump\") { add_pos(0.0, 1.5, 0.0) }\n");
+    write_file_text(scene_a, R"stscene(
+scene "Rank1SceneA" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCamera" { pos: [0, 3.0, 9.5], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -2.0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.65, metallic: 0.05 }
+  }
+  entity "ForceCrate" {
+    pos: [-4.0, 0.5, 2.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.25, 0.18], roughness: 0.35, metallic: 0.15 }
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5], restitution: 0.0, friction: 0.0, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+  entity "DrivenCapsule" {
+    pos: [-2.2, 0.5, -1.5], rot: [20, 30, -15]
+    mesh: "proc://capsule"
+    material: { albedo: [0.25, 0.72, 0.95], roughness: 0.3, metallic: 0.2 }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.6, restitution: 0.3, friction: 0.2, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+  entity "TargetSphere" {
+    pos: [-0.4, 0.5, -1.5]
+    mesh: "proc://sphere"
+    material: { albedo: [0.95, 0.8, 0.2], roughness: 0.25, metallic: 0.4 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 0.3, friction: 0.2, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+}
+)stscene");
+
+    write_file_text(scene_b, R"stscene(
+scene "Rank1SceneB" {
+  settings { gravity: [0, 0, 0], ambient: [0.14, 0.18, 0.14] }
+  camera "MainCamera" { pos: [0, 2.5, 8.0], look_at: [0, 1.0, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [0.3, -1.0, -0.4], color: [0.95, 1.0, 0.92], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -1.0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.25, 0.45, 0.3], roughness: 0.6, metallic: 0.0, albedo_tex: "tex://checker" }
+  }
+  entity "ScriptedOrb" {
+    pos: [0, 0.5, 0], scale: [1.4, 1.4, 1.4]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.9, 0.35], roughness: 0.25, metallic: 0.3 }
+    script: { uri: "jump_impulse.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+
+    // 1. Direct EngineRuntime: headless Vulkan SceneA (0.1 + 0.7 fixed-step) -> SceneB (input-latched script) -> SceneA
+    const fs::path rt_ppm_a = tmp.path / "rt_scene_a.ppm";
+    const fs::path rt_ppm_b = tmp.path / "rt_scene_b.ppm";
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_a;
+
+        uint32_t crate_h = 0;
+        uint32_t cap_h = 0;
+        uint32_t sph_h = 0;
+        uint32_t b_frame = 0;
+
+        stratum::runtime::RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+            if (r.scene_doc().name == "Rank1SceneA") {
+                crate_h = r.world().get<stratum::ecs::RigidBodyDescComponent>(
+                    r.entity_map().entities.at("ForceCrate"))->body_handle;
+                cap_h = r.world().get<stratum::ecs::RigidBodyDescComponent>(
+                    r.entity_map().entities.at("DrivenCapsule"))->body_handle;
+                sph_h = r.world().get<stratum::ecs::RigidBodyDescComponent>(
+                    r.entity_map().entities.at("TargetSphere"))->body_handle;
+            } else {
+                b_frame = 0;
+            }
+        };
+        hooks.on_frame_input = [&](stratum::runtime::EngineRuntime& r, float) {
+            if (r.scene_doc().name == "Rank1SceneB") {
+                r.input().inject_action(stratum::platform::ActionId::Jump, b_frame == 1u);
+                ++b_frame;
+            }
+        };
+        hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+            if (r.scene_doc().name == "Rank1SceneA") {
+                r.physics().apply_force(crate_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+                r.physics().apply_force(cap_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+
+        // Simulate 1.0 s at 30 FPS (2 substeps/frame) on SceneA -> exact 10.0 m/s & capsule-sphere hit
+        for (int f = 0; f < 30; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_NEAR(rt.physics().body_linear_velocity(crate_h).x, 10.0f, 1e-3f);
+        STRATUM_EXPECT_TRUE(rt.physics().body_linear_velocity(sph_h).x > 2.0f);
+        STRATUM_EXPECT_NEAR(
+            rt.physics().body_linear_velocity(cap_h).x + rt.physics().body_linear_velocity(sph_h).x,
+            10.0f, 1e-2f);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(rt_ppm_a).has_value());
+
+        // Deferred transition SceneA -> SceneB, drive 240 FPS 1-frame Jump tap into .stscript
+        rt.request_scene_transition(scene_b);
+        for (int f = 0; f < 16; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 240.0f).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Rank1SceneB"));
+        const stratum::ecs::Entity orb = rt.entity_map().entities.at("ScriptedOrb");
+        STRATUM_EXPECT_NEAR(rt.world().get<stratum::ecs::TransformComponent>(orb)->position.y, 2.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(rt_ppm_b).has_value());
+
+        // Deferred transition SceneB -> SceneA roundtrip
+        rt.request_scene_transition(scene_a);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Rank1SceneA"));
+        rt.shutdown();
+    }
+    expect_valid_nonuniform_ppm(rt_ppm_a, 640, 480);
+    expect_valid_nonuniform_ppm(rt_ppm_b, 640, 480);
+
+    // 2. Consumer 1 (`stratum run`) running on EngineRuntime
+    {
+        const fs::path run_ppm = tmp.path / "cli_run.ppm";
+        std::string stdout_str;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", scene_a.string(),
+            "--headless", "--frames", "10",
+            "--width", "640", "--height", "480",
+            "--dump-ppm", run_ppm.string()
+        }, {}, &stdout_str), 0);
+        STRATUM_EXPECT_TRUE(stdout_str.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(run_ppm, 640, 480);
+    }
+
+    // 3. Consumer 2 (`orbital_foundry`) running on EngineRuntime
+    {
+        const fs::path foundry_ppm = tmp.path / "foundry_rt.ppm";
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_ORBITAL_FOUNDRY_BIN,
+            "--headless", "--frames", "15",
+            "--width", "640", "--height", "480",
+            "--dump-ppm", foundry_ppm.string()
+        }), 0);
+        expect_valid_nonuniform_ppm(foundry_ppm, 640, 480);
+    }
+
+    // 4. Consumer 3 (`stratum init`) template uses EngineRuntime
+    {
+        const fs::path init_dir = tmp.path / "init_runtime_check";
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "init", init_dir.string(), "--name", "RuntimeTemplateCheck"
+        }), 0);
+        const std::string generated_main = read_file_text(init_dir / "src" / "main.cpp");
+        STRATUM_EXPECT_TRUE(generated_main.find("stratum/runtime/engine_runtime.hpp") != std::string::npos);
+        STRATUM_EXPECT_TRUE(generated_main.find("EngineRuntime") != std::string::npos);
+    }
+
+    // 5. Consumer 4 (`EditorApp`) running on EngineRuntime: Pause -> Play (30 FPS 10 N -> 10 m/s) -> Pause
+    {
+        const fs::path editor_ppm = tmp.path / "editor_rt.ppm";
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 640;
+        ecfg.height = 480;
+        ecfg.scene_path = scene_a;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+        STRATUM_EXPECT_FALSE(app.sim_running());
+        STRATUM_EXPECT_TRUE(app.runtime().clock().is_paused());
+
+        const stratum::ecs::Entity crate = app.entity_map().entities.at("ForceCrate");
+        const uint32_t crate_h = app.world().get<stratum::ecs::RigidBodyDescComponent>(crate)->body_handle;
+
+        // While paused, force & frames must not advance body velocity
+        for (int f = 0; f < 5; ++f) {
+            app.physics().apply_force(crate_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(crate_h).x, 0.0f, 1e-6f);
+
+        // Play mode at 30 FPS for 1.0 s -> exact 10.0 m/s
+        app.set_sim_running(true);
+        STRATUM_EXPECT_FALSE(app.runtime().clock().is_paused());
+        for (int f = 0; f < 30; ++f) {
+            app.physics().apply_force(crate_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(crate_h).x, 10.0f, 1e-3f);
+        STRATUM_EXPECT_TRUE(app.dump_ppm(editor_ppm).has_value());
+
+        app.set_sim_running(false);
+        STRATUM_EXPECT_TRUE(app.runtime().clock().is_paused());
+        app.shutdown();
+        expect_valid_nonuniform_ppm(editor_ppm, 640, 480);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

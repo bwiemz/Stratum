@@ -920,8 +920,12 @@ uint32_t PhysicsWorld::step(float dt) {
 }
 
 void PhysicsWorld::step_fixed(float dt) {
+    step_fixed_keep_frame_forces(dt);
+    clear_frame_forces();
+}
+
+void PhysicsWorld::step_fixed_keep_frame_forces(float dt) {
     if (!std::isfinite(dt) || dt <= 0.0f) {
-        clear_frame_forces();
         clear_step_forces();
         stats_.last_substeps = 0;
         stats_.step_ms = 0.0f;
@@ -929,10 +933,13 @@ void PhysicsWorld::step_fixed(float dt) {
     }
     const auto t_start = std::chrono::steady_clock::now();
     step_substep(dt);
-    clear_frame_forces();
     const auto t_end = std::chrono::steady_clock::now();
     stats_.last_substeps = 1;
     stats_.step_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();
+}
+
+void PhysicsWorld::clear_pending_frame_forces() noexcept {
+    clear_frame_forces();
 }
 
 void PhysicsWorld::step_substep(float dt) {

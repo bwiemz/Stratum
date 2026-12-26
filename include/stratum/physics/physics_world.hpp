@@ -127,6 +127,18 @@ public:
     // the frame-time accumulator.
     void step_fixed(float dt = kFixedTimestep);
 
+    // Executes a single fixed simulation step driven by an external fixed-step clock:
+    // routes apply_force/apply_torque calls inside `on_pre_step` to per-substep forces
+    // (cleared after this substep) while keeping pre-frame forces intact across multiple
+    // substeps until `clear_pending_frame_forces()` is called at the end of the frame.
+    template <typename PreStepFn>
+        requires std::invocable<PreStepFn&, float>
+    void step_fixed_with_callback(float dt, PreStepFn&& on_pre_step);
+
+    // Clears any pending pre-frame forces/torques after an external fixed-step loop finishes
+    // (must be called once per rendered frame even if 0 substeps executed).
+    void clear_pending_frame_forces() noexcept;
+
     [[nodiscard]] double accumulator() const noexcept { return accumulator_ > 0.0 ? accumulator_ : 0.0; }
     [[nodiscard]] float interpolation_alpha() const noexcept;
     void reset_accumulator() noexcept { accumulator_ = 0.0; }
@@ -326,6 +338,7 @@ private:
     [[nodiscard]] bool try_begin_substep(uint32_t substeps_so_far) noexcept;
     void clear_frame_forces() noexcept;
     void clear_step_forces() noexcept;
+    void step_fixed_keep_frame_forces(float dt);
     void step_substep(float dt);
     void build_islands_and_sleep(float dt);
 
@@ -394,6 +407,24 @@ uint32_t PhysicsWorld::step(float dt, PreStepFn&& on_pre_step, PostStepFn&& on_p
     }
 
     return scope.substeps;
+}
+
+template <typename PreStepFn>
+    requires std::invocable<PreStepFn&, float>
+void PhysicsWorld::step_fixed_with_callback(float dt, PreStepFn&& on_pre_step) {
+    {
+        struct FixedStepGuard {
+            PhysicsWorld* w;
+            explicit FixedStepGuard(PhysicsWorld* world) noexcept : w(world) {
+                w->in_fixed_step_ = true;
+            }
+            ~FixedStepGuard() noexcept {
+                w->in_fixed_step_ = false;
+            }
+        } guard(this);
+        on_pre_step(dt);
+    }
+    step_fixed_keep_frame_forces(dt);
 }
 
 } // namespace stratum::physics

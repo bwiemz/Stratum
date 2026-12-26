@@ -23,81 +23,80 @@ Status EditorApp::init(const EditorConfig& config) {
 
     config_ = config;
 
-    if (!config_.scene_path.empty()) {
-        auto doc_res = scene::load_stscene(config_.scene_path);
-        if (!doc_res) {
-            return std::unexpected(doc_res.error());
+    runtime::RuntimeConfig rcfg{};
+    rcfg.headless = config_.headless;
+    rcfg.enable_renderer = true;
+    rcfg.width = config_.width;
+    rcfg.height = config_.height;
+    rcfg.title = "Stratum Editor";
+    rcfg.resizable = true;
+    rcfg.enable_validation = config_.enable_validation;
+    rcfg.nextgen = config_.nextgen_rendering;
+    rcfg.enable_audio = false;
+    rcfg.enable_animation = true;
+    rcfg.enable_scripts = true;
+    rcfg.start_paused = true;
+    rcfg.defer_input_begin_frame = true;
+    rcfg.quit_on_escape = false;
+    rcfg.scene_path = config_.scene_path;
+
+    runtime::RuntimeHooks hooks{};
+    hooks.on_frame_input = [this](runtime::EngineRuntime& rt, float raw_dt) {
+        build_ui();
+        handle_viewport_interaction(raw_dt);
+        viewport_.sync_to_camera_entity(rt.world(), editor_camera_entity_);
+    };
+    hooks.on_variable_update = [this](runtime::EngineRuntime& rt, float /*raw_dt*/, float /*alpha*/) {
+        if (rt.clock().last_substeps() > 0) {
+            for (scene::SceneEntity& se : rt.scene_doc().entities) {
+                auto it = rt.entity_map().entities.find(se.name);
+                if (it != rt.entity_map().entities.end()) {
+                    LiveSceneSync::sync_ecs_transform_to_doc(rt.world(), it->second, se);
+                }
+            }
         }
-        if (auto st = scene::validate_scene(*doc_res); !st) {
-            return st;
-        }
-        doc_ = std::move(*doc_res);
-    } else {
-        doc_ = scene::SceneDocument{};
-        doc_.name = "EditorScene";
+        current_frame_slot_ = static_cast<uint32_t>(
+            rt.renderer().frame_index() % render::Renderer::kMaxFramesInFlight);
+    };
+
+    if (auto st = runtime_.init(rcfg, std::move(hooks)); !st) {
+        shutdown();
+        return st;
+    }
+
+    if (config_.scene_path.empty()) {
+        scene::SceneDocument default_doc{};
+        default_doc.name = "EditorScene";
         scene::SceneCamera cam{};
         cam.name = "EditorCamera";
         cam.pos = Float3{6.0f, 5.0f, 10.0f};
         cam.look_at = Float3{0.0f, 0.0f, 0.0f};
         cam.primary = true;
-        doc_.cameras.push_back(cam);
+        default_doc.cameras.push_back(cam);
 
         scene::SceneLight sun{};
         sun.name = "Sun";
-        doc_.lights.push_back(sun);
+        default_doc.lights.push_back(sun);
+
+        if (auto st = runtime_.load_scene_document(default_doc); !st) {
+            shutdown();
+            return st;
+        }
     }
 
-    const std::filesystem::path base_dir = config_.scene_path.parent_path();
-    auto map_res = scene::instantiate_scene(doc_, world_, assets_, base_dir);
-    if (!map_res) {
-        shutdown();
-        return std::unexpected(map_res.error());
-    }
-    entity_map_ = std::move(*map_res);
-
-    physics_.set_gravity(Vec3(doc_.settings.gravity));
-    physics_.sync_from_ecs(world_);
-
-    platform::WindowDesc wdesc{};
-    wdesc.title = "Stratum Editor - " + doc_.name;
-    wdesc.width = config_.width;
-    wdesc.height = config_.height;
-    wdesc.headless = config_.headless;
-    wdesc.resizable = true;
-
-    if (auto st = window_.init(wdesc); !st) {
-        shutdown();
-        return st;
-    }
-
-    render::RendererConfig rcfg{};
-    rcfg.headless = config_.headless;
-    rcfg.width = config_.width;
-    rcfg.height = config_.height;
-    rcfg.enable_validation = config_.enable_validation;
-    rcfg.ambient_color = doc_.settings.ambient;
-    rcfg.window = &window_;
-    if (config_.nextgen_rendering) {
-        rcfg.enable_nextgen_defaults();
-    }
-
-    if (auto st = renderer_.init(rcfg); !st) {
-        shutdown();
-        return st;
-    }
-    renderer_.set_overlay_callback(&EditorApp::overlay_callback, this);
+    runtime_.renderer().set_overlay_callback(&EditorApp::overlay_callback, this);
 
     // Initialize viewport from primary SceneCamera (if present) and bind editor camera entity
-    for (const scene::SceneCamera& sc : doc_.cameras) {
+    for (const scene::SceneCamera& sc : runtime_.scene_doc().cameras) {
         if (sc.primary) {
             viewport_.sync_from_scene_camera(sc);
             break;
         }
     }
     ensure_editor_camera();
-    viewport_.sync_to_camera_entity(world_, editor_camera_entity_);
+    viewport_.sync_to_camera_entity(runtime_.world(), editor_camera_entity_);
 
-    auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer_.context());
+    auto* vk_ctx = const_cast<rhi::VkContext*>(&runtime_.renderer().context());
     const VkFormat color_fmt = config_.headless ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
     if (auto st = ui_.init(vk_ctx, color_fmt); !st) {
         shutdown();
@@ -115,16 +114,16 @@ Status EditorApp::init(const EditorConfig& config) {
     selected_entity_ = ecs::Entity::null();
     selected_entity_name_.clear();
     frame_count_ = 0;
-    sim_running_ = false;
     status_message_ = "Ready";
     initialized_ = true;
     return {};
 }
 
 void EditorApp::ensure_editor_camera() {
+    auto& world = runtime_.world();
     ecs::Entity found_primary = ecs::Entity::null();
     ecs::Entity found_any = ecs::Entity::null();
-    world_.each<ecs::CameraComponent, ecs::TransformComponent>(
+    world.each<ecs::CameraComponent, ecs::TransformComponent>(
         [&](ecs::Entity e, const ecs::CameraComponent& cc, const ecs::TransformComponent&) {
             if (!found_any.is_valid()) {
                 found_any = e;
@@ -139,21 +138,21 @@ void EditorApp::ensure_editor_camera() {
         return;
     }
     if (found_any.is_valid()) {
-        if (auto* cc = world_.get<ecs::CameraComponent>(found_any)) {
+        if (auto* cc = world.get<ecs::CameraComponent>(found_any)) {
             cc->primary = true;
         }
         editor_camera_entity_ = found_any;
         return;
     }
 
-    editor_camera_entity_ = world_.create_entity();
+    editor_camera_entity_ = world.create_entity();
     ecs::NameComponent nc{};
     nc.set_name("__EditorCamera");
-    world_.add_component(editor_camera_entity_, nc);
-    world_.add_component(editor_camera_entity_, ecs::TransformComponent{});
+    world.add_component(editor_camera_entity_, nc);
+    world.add_component(editor_camera_entity_, ecs::TransformComponent{});
     ecs::CameraComponent cc{};
     cc.primary = true;
-    world_.add_component(editor_camera_entity_, cc);
+    world.add_component(editor_camera_entity_, cc);
 }
 
 UiRect EditorApp::viewport_rect() const noexcept {
@@ -167,7 +166,7 @@ UiRect EditorApp::viewport_rect() const noexcept {
 }
 
 scene::SceneEntity* EditorApp::find_doc_entity(std::string_view name) noexcept {
-    for (scene::SceneEntity& se : doc_.entities) {
+    for (scene::SceneEntity& se : runtime_.scene_doc().entities) {
         if (se.name == name) {
             return &se;
         }
@@ -176,8 +175,8 @@ scene::SceneEntity* EditorApp::find_doc_entity(std::string_view name) noexcept {
 }
 
 void EditorApp::select_entity(std::string_view name) {
-    auto it = entity_map_.entities.find(std::string(name));
-    if (it != entity_map_.entities.end() && world_.is_alive(it->second)) {
+    auto it = runtime_.entity_map().entities.find(std::string(name));
+    if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
         selected_entity_ = it->second;
         selected_entity_name_ = std::string(name);
     } else {
@@ -186,18 +185,18 @@ void EditorApp::select_entity(std::string_view name) {
 }
 
 void EditorApp::select_entity(ecs::Entity entity) {
-    if (!world_.is_alive(entity)) {
+    if (!runtime_.world().is_alive(entity)) {
         clear_selection();
         return;
     }
-    for (const auto& [name, ent] : entity_map_.entities) {
+    for (const auto& [name, ent] : runtime_.entity_map().entities) {
         if (ent == entity) {
             selected_entity_ = entity;
             selected_entity_name_ = name;
             return;
         }
     }
-    if (const auto* nc = world_.get<ecs::NameComponent>(entity)) {
+    if (const auto* nc = runtime_.world().get<ecs::NameComponent>(entity)) {
         selected_entity_ = entity;
         selected_entity_name_ = std::string(nc->view());
         return;
@@ -216,8 +215,8 @@ void EditorApp::resolve_selection_after_reconcile() {
         clear_selection();
         return;
     }
-    auto it = entity_map_.entities.find(selected_entity_name_);
-    if (it != entity_map_.entities.end() && world_.is_alive(it->second)) {
+    auto it = runtime_.entity_map().entities.find(selected_entity_name_);
+    if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
         selected_entity_ = it->second;
     } else {
         clear_selection();
@@ -228,11 +227,11 @@ Status EditorApp::save_scene() {
     if (config_.scene_path.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene_path configured for EditorApp"));
     }
-    if (auto st = scene::validate_scene(doc_); !st) {
+    if (auto st = scene::validate_scene(runtime_.scene_doc()); !st) {
         status_message_ = "Invalid scene: " + st.error().message;
         return st;
     }
-    Status st = sync_.save_atomic(config_.scene_path, doc_);
+    Status st = sync_.save_atomic(config_.scene_path, runtime_.scene_doc());
     status_message_ = st ? "Saved scene" : ("Save failed: " + st.error().message);
     return st;
 }
@@ -241,7 +240,9 @@ Result<bool> EditorApp::poll_disk_changes() {
     if (config_.scene_path.empty()) {
         return false;
     }
-    auto res = sync_.poll_disk_changes(doc_, world_, assets_, entity_map_, config_.scene_path.parent_path());
+    auto res = sync_.poll_disk_changes(
+        runtime_.scene_doc(), runtime_.world(), runtime_.assets(), runtime_.entity_map(),
+        config_.scene_path.parent_path());
     if (!res) {
         status_message_ = "Reload failed: " + res.error().message;
         return res;
@@ -249,8 +250,8 @@ Result<bool> EditorApp::poll_disk_changes() {
     if (*res) {
         resolve_selection_after_reconcile();
         ensure_editor_camera();
-        if (sim_running_) {
-            physics_.sync_from_ecs(world_);
+        if (sim_running()) {
+            runtime_.physics().sync_from_ecs(runtime_.world());
         }
         status_message_ = "Reloaded from disk";
     }
@@ -259,7 +260,8 @@ Result<bool> EditorApp::poll_disk_changes() {
 
 Status EditorApp::add_entity(const scene::SceneEntity& desc) {
     Status st = LiveSceneSync::add_entity(
-        doc_, world_, assets_, entity_map_, desc, config_.scene_path.parent_path());
+        runtime_.scene_doc(), runtime_.world(), runtime_.assets(), runtime_.entity_map(),
+        desc, config_.scene_path.parent_path());
     if (!st) {
         status_message_ = st.error().message;
         return st;
@@ -278,7 +280,8 @@ Status EditorApp::remove_selected_entity() {
     }
     const std::string target = selected_entity_name_;
     clear_selection();
-    Status st = LiveSceneSync::remove_entity(doc_, world_, entity_map_, target);
+    Status st = LiveSceneSync::remove_entity(
+        runtime_.scene_doc(), runtime_.world(), runtime_.entity_map(), target);
     if (!st) {
         status_message_ = st.error().message;
         return st;
@@ -291,7 +294,8 @@ Status EditorApp::remove_selected_entity() {
 }
 
 Status EditorApp::reparent_entity(std::string_view child, std::string_view new_parent) {
-    Status st = LiveSceneSync::reparent_entity(doc_, world_, entity_map_, child, new_parent);
+    Status st = LiveSceneSync::reparent_entity(
+        runtime_.scene_doc(), runtime_.world(), runtime_.entity_map(), child, new_parent);
     if (!st) {
         status_message_ = st.error().message;
         return st;
@@ -305,7 +309,7 @@ Status EditorApp::reparent_entity(std::string_view child, std::string_view new_p
 
 Status EditorApp::commit_inspector_mutation() {
     return sync_.apply_editor_mutation(
-        doc_, world_, assets_, entity_map_,
+        runtime_.scene_doc(), runtime_.world(), runtime_.assets(), runtime_.entity_map(),
         config_.scene_path, config_.scene_path.parent_path(),
         config_.auto_save && !config_.scene_path.empty());
 }
@@ -333,8 +337,9 @@ void EditorApp::build_toolbar_ui() {
         gizmo_.snap_enabled = !gizmo_.snap_enabled;
     }
     x += 88.0f;
-    if (ui_.button("tb_sim", sim_running_ ? "Pause" : "Play", x, 4.0f, 64.0f, 24.0f, sim_running_)) {
-        set_sim_running(!sim_running_);
+    const bool running = sim_running();
+    if (ui_.button("tb_sim", running ? "Pause" : "Play", x, 4.0f, 64.0f, 24.0f, running)) {
+        set_sim_running(!running);
     }
     x += 72.0f;
     if (ui_.button("tb_save", "Save", x, 4.0f, 60.0f, 24.0f, sync_.is_dirty())) {
@@ -375,18 +380,19 @@ void EditorApp::build_hierarchy_ui() {
         uint32_t depth = 0;
         bool has_children = false;
     };
+    const auto& doc = runtime_.scene_doc();
     std::vector<TreeEntry> rows;
-    rows.reserve(doc_.entities.size());
+    rows.reserve(doc.entities.size());
 
     auto has_child_fn = [&](std::string_view name) {
-        for (const scene::SceneEntity& se : doc_.entities) {
+        for (const scene::SceneEntity& se : doc.entities) {
             if (se.parent == name) return true;
         }
         return false;
     };
 
     auto append_children = [&](auto& self, std::string_view parent_name, uint32_t depth) -> void {
-        for (const scene::SceneEntity& se : doc_.entities) {
+        for (const scene::SceneEntity& se : doc.entities) {
             if (se.parent != parent_name) continue;
             const bool hc = has_child_fn(se.name);
             rows.push_back(TreeEntry{&se, depth, hc});
@@ -539,7 +545,7 @@ void EditorApp::build_inspector_ui() {
 }
 
 void EditorApp::build_ui() {
-    ui_.begin_frame(config_.width, config_.height, input_, &window_);
+    ui_.begin_frame(config_.width, config_.height, runtime_.input(), &runtime_.window());
     build_toolbar_ui();
     build_hierarchy_ui();
     build_inspector_ui();
@@ -547,8 +553,11 @@ void EditorApp::build_ui() {
 }
 
 void EditorApp::handle_viewport_interaction(float dt) {
+    auto& input = runtime_.input();
+    auto& world = runtime_.world();
+
     const UiRect vp = viewport_rect();
-    const Float2 mpos = input_.mouse_position();
+    const Float2 mpos = input.mouse_position();
     const bool in_vp = vp.contains(mpos.x, mpos.y);
     const bool vp_hovered = in_vp && !ui_.wants_mouse();
 
@@ -556,24 +565,24 @@ void EditorApp::handle_viewport_interaction(float dt) {
 
     // Update gizmo hover / drag
     if (gizmo_.dragging) {
-        if (input_.is_mouse_button_pressed(1)) {
-            if (gizmo_.update_drag(ray, world_, selected_entity_)) {
+        if (input.is_mouse_button_pressed(1)) {
+            if (gizmo_.update_drag(ray, world, selected_entity_)) {
                 if (scene::SceneEntity* se = find_doc_entity(selected_entity_name_)) {
-                    LiveSceneSync::sync_ecs_transform_to_doc(world_, selected_entity_, *se);
+                    LiveSceneSync::sync_ecs_transform_to_doc(world, selected_entity_, *se);
                 }
             }
         }
-        if (input_.just_mouse_button_released(1) || !input_.is_mouse_button_pressed(1)) {
+        if (input.just_mouse_button_released(1) || !input.is_mouse_button_pressed(1)) {
             gizmo_.end_drag();
             if (scene::SceneEntity* se = find_doc_entity(selected_entity_name_)) {
-                LiveSceneSync::sync_ecs_transform_to_doc(world_, selected_entity_, *se);
+                LiveSceneSync::sync_ecs_transform_to_doc(world, selected_entity_, *se);
                 (void)commit_inspector_mutation();
             }
         }
     } else {
         gizmo_.hovered_axis = GizmoAxis::None;
-        if (vp_hovered && selected_entity_.is_valid() && world_.is_alive(selected_entity_)) {
-            if (const auto* tf = world_.get<ecs::TransformComponent>(selected_entity_)) {
+        if (vp_hovered && selected_entity_.is_valid() && world.is_alive(selected_entity_)) {
+            if (const auto* tf = world.get<ecs::TransformComponent>(selected_entity_)) {
                 const Mat4 wm = tf->dirty
                     ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
                     : tf->world_matrix;
@@ -583,13 +592,13 @@ void EditorApp::handle_viewport_interaction(float dt) {
             }
         }
 
-        if (vp_hovered && input_.just_mouse_button_pressed(1)) {
+        if (vp_hovered && input.just_mouse_button_pressed(1)) {
             bool started_gizmo = false;
-            if (selected_entity_.is_valid() && world_.is_alive(selected_entity_)) {
-                started_gizmo = gizmo_.begin_drag(ray, world_, selected_entity_, viewport_.camera_position());
+            if (selected_entity_.is_valid() && world.is_alive(selected_entity_)) {
+                started_gizmo = gizmo_.begin_drag(ray, world, selected_entity_, viewport_.camera_position());
             }
             if (!started_gizmo) {
-                const PickResult pick = viewport_.pick_entity(world_, ray);
+                const PickResult pick = viewport_.pick_entity(world, ray);
                 if (pick.hit) {
                     select_entity(pick.entity);
                 } else {
@@ -599,27 +608,24 @@ void EditorApp::handle_viewport_interaction(float dt) {
         }
     }
 
-    viewport_.update(input_, dt, vp_hovered, ui_.wants_mouse() || gizmo_.dragging);
+    viewport_.update(input, dt, vp_hovered, ui_.wants_mouse() || gizmo_.dragging);
 }
 
 void EditorApp::set_sim_running(bool running) {
-    if (sim_running_ == running) {
+    const bool currently_running = !runtime_.clock().is_paused();
+    if (currently_running == running) {
         return;
     }
-    sim_running_ = running;
-    physics_.reset_accumulator();
-    if (sim_running_) {
-        physics_.sync_from_ecs(world_);
+    runtime_.clock().set_paused(!running);
+    runtime_.physics().reset_accumulator();
+    if (running) {
+        runtime_.physics().sync_from_ecs(runtime_.world());
     }
 }
 
 Result<render::FrameStats> EditorApp::step_frame(float dt) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
-    }
-
-    if (!config_.headless) {
-        window_.poll_events(input_);
     }
 
     if (config_.poll_disk && !config_.scene_path.empty()) {
@@ -629,37 +635,7 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
         }
     }
 
-    build_ui();
-    handle_viewport_interaction(dt);
-    viewport_.sync_to_camera_entity(world_, editor_camera_entity_);
-
-    if (sim_running_) {
-        const uint32_t substeps = physics_.step(
-            dt,
-            [&](float /*fixed_dt*/) {
-                physics_.sync_from_ecs(world_);
-            },
-            [&](float /*fixed_dt*/) {
-                physics_.sync_to_ecs(world_);
-            });
-        if (substeps > 0) {
-            for (scene::SceneEntity& se : doc_.entities) {
-                auto it = entity_map_.entities.find(se.name);
-                if (it != entity_map_.entities.end()) {
-                    LiveSceneSync::sync_ecs_transform_to_doc(world_, it->second, se);
-                }
-            }
-        }
-    }
-
-    ecs::propagate_transforms(world_);
-
-    current_frame_slot_ = static_cast<uint32_t>(
-        renderer_.frame_index() % render::Renderer::kMaxFramesInFlight);
-
-    auto rres = renderer_.render_world(world_, assets_);
-    input_.begin_frame();
-
+    auto rres = runtime_.step_frame(dt);
     if (!rres) {
         return std::unexpected(rres.error());
     }
@@ -673,19 +649,19 @@ Status EditorApp::run() {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
     }
 
-    constexpr float kFixedDt = physics::PhysicsWorld::kFixedTimestep;
+    const float fixed_dt = runtime_.clock().fixed_dt_f32();
     auto prev_tick = std::chrono::steady_clock::now();
-    while (!window_.should_close()) {
-        if (input_.is_pressed(platform::ActionId::Quit)) {
+    while (!runtime_.window().should_close()) {
+        if (runtime_.input().is_pressed(platform::ActionId::Quit)) {
             break;
         }
-        float frame_dt = kFixedDt;
+        float frame_dt = fixed_dt;
         if (!config_.headless) {
             const auto now = std::chrono::steady_clock::now();
             frame_dt = std::clamp(
                 std::chrono::duration<float>(now - prev_tick).count(),
                 0.0f,
-                0.1f);
+                runtime_.clock().max_frame_dt());
             prev_tick = now;
         }
         auto rres = step_frame(frame_dt);
@@ -703,7 +679,7 @@ Status EditorApp::dump_ppm(const std::filesystem::path& out_path) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
     }
-    return renderer_.dump_ppm(out_path);
+    return runtime_.dump_ppm(out_path);
 }
 
 void EditorApp::overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {
@@ -713,9 +689,12 @@ void EditorApp::overlay_callback(const render::OverlayRenderContext& ctx, void* 
 }
 
 void EditorApp::render_overlay(const render::OverlayRenderContext& ctx) {
+    auto& world = runtime_.world();
+    auto& renderer = runtime_.renderer();
+
     bool drew_gizmo = false;
-    if (selected_entity_.is_valid() && world_.is_alive(selected_entity_)) {
-        if (const auto* tf = world_.get<ecs::TransformComponent>(selected_entity_)) {
+    if (selected_entity_.is_valid() && world.is_alive(selected_entity_)) {
+        if (const auto* tf = world.get<ecs::TransformComponent>(selected_entity_)) {
             const Mat4 wm = tf->dirty
                 ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
                 : tf->world_matrix;
@@ -726,7 +705,7 @@ void EditorApp::render_overlay(const render::OverlayRenderContext& ctx) {
         }
     }
 
-    if (drew_gizmo && renderer_.context().is_initialized()) {
+    if (drew_gizmo && renderer.context().is_initialized()) {
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -737,31 +716,28 @@ void EditorApp::render_overlay(const render::OverlayRenderContext& ctx) {
         dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         dep.memoryBarrierCount = 1;
         dep.pMemoryBarriers = &mb;
-        renderer_.context().vk().cmd_pipeline_barrier2(ctx.cmd, &dep);
+        renderer.context().vk().cmd_pipeline_barrier2(ctx.cmd, &dep);
     }
 
     (void)ui_.render(ctx, current_frame_slot_);
 }
 
 void EditorApp::shutdown() noexcept {
-    if (renderer_.is_initialized() && renderer_.context().is_initialized() &&
-        renderer_.context().vk().device_wait_idle) {
-        renderer_.context().vk().device_wait_idle(renderer_.context().device());
+    if (runtime_.renderer().is_initialized() && runtime_.renderer().context().is_initialized() &&
+        runtime_.renderer().context().vk().device_wait_idle) {
+        runtime_.renderer().context().vk().device_wait_idle(runtime_.renderer().context().device());
     }
 
-    // Destroy GPU resources owned by gizmo & UI BEFORE Renderer destroys VkDevice
+    // Destroy GPU resources owned by gizmo & UI BEFORE EngineRuntime destroys VkDevice
     gizmo_.shutdown();
     ui_.shutdown();
+    if (runtime_.renderer().is_initialized()) {
+        runtime_.renderer().set_overlay_callback(nullptr, nullptr);
+    }
 
-    renderer_.shutdown();
-    physics_.clear();
-    world_.clear();
-    assets_.clear();
-    window_.shutdown();
+    runtime_.shutdown();
     sync_.reset();
 
-    doc_ = scene::SceneDocument{};
-    entity_map_ = scene::EntityMap{};
     collapsed_nodes_.clear();
     selected_entity_ = ecs::Entity::null();
     selected_entity_name_.clear();
@@ -772,7 +748,6 @@ void EditorApp::shutdown() noexcept {
     inspector_scroll_y_ = 0.0f;
     frame_count_ = 0;
     current_frame_slot_ = 0;
-    sim_running_ = false;
     initialized_ = false;
 }
 

@@ -399,18 +399,10 @@ target_compile_definitions({0} PRIVATE STRATUM_PROJECT_SOURCE_DIR="${{CMAKE_CURR
     }
 
     const std::string main_cpp =
-R"(#include "stratum/assets/asset_registry.hpp"
-#include "stratum/core/log.hpp"
+R"(#include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
-#include "stratum/ecs/world.hpp"
-#include "stratum/physics/physics_world.hpp"
-#include "stratum/platform/input.hpp"
-#include "stratum/platform/window.hpp"
-#include "stratum/render/renderer.hpp"
-#include "stratum/scene/scene.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
 
-#include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -463,123 +455,69 @@ int main(int argc, char** argv) {
         else if (arg == "--dump-ppm" && i + 1 < argc) ppm_out = argv[++i];
     }
 
-    const std::filesystem::path scene_path = resolve_scene_path(argc > 0 ? argv[0] : nullptr);
-    auto scene_doc = stratum::scene::load_stscene(scene_path);
-    if (!scene_doc) {
-        std::fprintf(stderr, "Failed to load scene: %s\n", scene_doc.error().message.c_str());
-        return 1;
-    }
+    stratum::runtime::RuntimeConfig cfg{};
+    cfg.headless = headless;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.max_frames = (!headless && !frames_explicit) ? 0u : max_frames;
+    cfg.scene_path = resolve_scene_path(argc > 0 ? argv[0] : nullptr);
 
-    stratum::ecs::World world;
-    stratum::assets::AssetRegistry assets;
-    auto entity_map = stratum::scene::instantiate_scene(*scene_doc, world, assets, scene_path.parent_path());
-    if (!entity_map) {
-        std::fprintf(stderr, "Failed to instantiate scene: %s\n", entity_map.error().message.c_str());
-        return 1;
-    }
+    stratum::ecs::Entity player = stratum::ecs::Entity::null();
+    uint32_t frame_index = 0;
 
-    stratum::physics::PhysicsWorld physics;
-    physics.set_gravity(stratum::Vec3(scene_doc->settings.gravity));
-    physics.sync_from_ecs(world);
-
-    stratum::platform::PlatformWindow window;
-    stratum::platform::WindowDesc wdesc{};
-    wdesc.title = scene_doc->name;
-    wdesc.width = 1280;
-    wdesc.height = 720;
-    wdesc.headless = headless;
-    if (auto st = window.init(wdesc); !st) {
-        std::fprintf(stderr, "Window init failed: %s\n", st.error().message.c_str());
-        return 1;
-    }
-
-    stratum::render::Renderer renderer;
-    stratum::render::RendererConfig rcfg{};
-    rcfg.headless = headless;
-    rcfg.width = window.width();
-    rcfg.height = window.height();
-    rcfg.window = &window;
-    if (auto st = renderer.init(rcfg); !st) {
-        std::fprintf(stderr, "Renderer init failed: %s\n", st.error().message.c_str());
-        window.shutdown();
-        return 1;
-    }
-
-    stratum::platform::InputSystem input;
-    const stratum::ecs::Entity player = entity_map->entities["PlayerCrate"];
-    constexpr float kFixedDt = stratum::physics::PhysicsWorld::kFixedTimestep;
-    bool pending_jump = false;
-    auto wall_prev = std::chrono::steady_clock::now();
-
-    for (uint32_t frame = 0; (!headless && !frames_explicit) || frame < max_frames; ++frame) {
-        float frame_dt = kFixedDt;
-        if (!headless) {
-            const auto now = std::chrono::steady_clock::now();
-            frame_dt = std::clamp(
-                std::chrono::duration<float>(now - wall_prev).count(),
-                0.0f,
-                0.1f);
-            wall_prev = now;
+    stratum::runtime::RuntimeHooks hooks{};
+    hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& rt) {
+        auto it = rt.entity_map().entities.find("PlayerCrate");
+        if (it != rt.entity_map().entities.end()) {
+            player = it->second;
         }
-
-        input.begin_frame();
-        window.poll_events(input);
-        if (window.should_close() || input.is_pressed(stratum::platform::ActionId::Quit)) {
-            break;
-        }
-
+    };
+    hooks.on_frame_input = [&](stratum::runtime::EngineRuntime& rt, float /*raw_dt*/) {
         if (headless) {
-            if (frame == 5) {
-                input.inject_action(stratum::platform::ActionId::Jump, true);
-            } else if (frame == 6) {
-                input.inject_action(stratum::platform::ActionId::Jump, false);
+            if (frame_index == 5) {
+                rt.input().inject_action(stratum::platform::ActionId::Jump, true);
+            } else if (frame_index == 6) {
+                rt.input().inject_action(stratum::platform::ActionId::Jump, false);
             }
         }
-
-        if (input.just_pressed(stratum::platform::ActionId::Jump)) {
-            pending_jump = true;
-        }
-
-        physics.step(
-            frame_dt,
-            [&](float /*fixed_dt*/) {
-                const bool do_jump = std::exchange(pending_jump, false);
-                if (auto* rb = world.get<stratum::ecs::RigidBodyDescComponent>(player)) {
-                    if (physics.is_valid_body(rb->body_handle)) {
-                        const float mx = input.axis(stratum::platform::AxisId::MoveX);
-                        const float my = input.axis(stratum::platform::AxisId::MoveY);
-                        const stratum::Vec3 move(mx, 0.0f, -my);
-                        const float move_len_sq = stratum::length_sq(move);
-                        if (move_len_sq > 1e-4f) {
-                            const stratum::Vec3 dir = move * (1.0f / std::sqrt(move_len_sq));
-                            physics.apply_force(rb->body_handle, dir * 24.0f);
-                        }
-                        if (do_jump) {
-                            physics.apply_impulse(rb->body_handle, stratum::Vec3(0.0f, 12.0f, 0.0f));
-                        }
-                    }
+        ++frame_index;
+    };
+    hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& rt, float /*fixed_dt*/) {
+        if (auto* rb = rt.world().get<stratum::ecs::RigidBodyDescComponent>(player)) {
+            if (rt.physics().is_valid_body(rb->body_handle)) {
+                const float mx = rt.input_buffer().axis(stratum::platform::AxisId::MoveX);
+                const float my = rt.input_buffer().axis(stratum::platform::AxisId::MoveY);
+                const stratum::Vec3 move(mx, 0.0f, -my);
+                const float move_len_sq = stratum::length_sq(move);
+                if (move_len_sq > 1e-4f) {
+                    const stratum::Vec3 dir = move * (1.0f / std::sqrt(move_len_sq));
+                    rt.physics().apply_force(rb->body_handle, dir * 24.0f);
                 }
-                physics.sync_from_ecs(world);
-            },
-            [&](float /*fixed_dt*/) {
-                physics.sync_to_ecs(world);
-            });
-        stratum::ecs::propagate_transforms(world);
+                if (rt.input_buffer().consume_pressed(stratum::platform::ActionId::Jump)) {
+                    rt.physics().apply_impulse(rb->body_handle, stratum::Vec3(0.0f, 12.0f, 0.0f));
+                }
+            }
+        }
+    };
 
-        if (auto res = renderer.render_world(world, assets); !res) {
-            std::fprintf(stderr, "Render error: %s\n", res.error().message.c_str());
-            break;
+    stratum::runtime::EngineRuntime runtime;
+    if (auto st = runtime.init(cfg, std::move(hooks)); !st) {
+        std::fprintf(stderr, "Runtime init failed: %s\n", st.error().message.c_str());
+        return 1;
+    }
+
+    if (!frames_explicit || max_frames > 0) {
+        if (auto st = runtime.run(); !st) {
+            std::fprintf(stderr, "Runtime error: %s\n", st.error().message.c_str());
+            runtime.shutdown();
+            return 1;
         }
     }
 
     if (!ppm_out.empty()) {
-        (void)renderer.dump_ppm(ppm_out);
+        (void)runtime.dump_ppm(ppm_out);
     }
-    renderer.shutdown();
-    physics.clear();
-    world.clear();
-    assets.clear();
-    window.shutdown();
+    runtime.shutdown();
     return 0;
 }
 )";

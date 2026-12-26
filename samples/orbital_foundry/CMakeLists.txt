@@ -4,15 +4,7 @@ add_executable(orbital_foundry
 
 target_link_libraries(orbital_foundry
     PRIVATE
-        stratum_core
-        stratum_ecs
-        stratum_platform
-        stratum_assets
-        stratum_scene
-        stratum_render
-        stratum_physics
-        stratum_animation
-        stratum_audio
+        stratum_runtime
 )
 
 target_compile_features(orbital_foundry PRIVATE cxx_std_23)

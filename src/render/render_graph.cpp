@@ -157,17 +157,19 @@ void RenderGraph::release_transient_vk_resources(rhi::VkContext* ctx) noexcept {
                 if (img.vk_image != VK_NULL_HANDLE && vk.destroy_image) {
                     vk.destroy_image(dev, img.vk_image, nullptr);
                 }
+                img.vk_view = VK_NULL_HANDLE;
+                img.vk_image = VK_NULL_HANDLE;
+                img.owns_vk_handles = false;
             }
-            img.vk_view = VK_NULL_HANDLE;
-            img.vk_image = VK_NULL_HANDLE;
-            img.owns_vk_handles = false;
         }
         for (BufferResource& buf : buffers_) {
-            if (buf.owns_vk_handles && buf.vk_buffer != VK_NULL_HANDLE && vk.destroy_buffer) {
-                vk.destroy_buffer(dev, buf.vk_buffer, nullptr);
+            if (buf.owns_vk_handles) {
+                if (buf.vk_buffer != VK_NULL_HANDLE && vk.destroy_buffer) {
+                    vk.destroy_buffer(dev, buf.vk_buffer, nullptr);
+                }
+                buf.vk_buffer = VK_NULL_HANDLE;
+                buf.owns_vk_handles = false;
             }
-            buf.vk_buffer = VK_NULL_HANDLE;
-            buf.owns_vk_handles = false;
         }
 
         if (transient_image_heap_.is_valid()) {

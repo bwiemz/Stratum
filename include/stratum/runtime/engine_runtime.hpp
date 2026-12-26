@@ -1,0 +1,193 @@
+#pragma once
+
+#include "stratum/animation/animation_system.hpp"
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/audio/audio_system.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/job_system.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/physics/physics_world.hpp"
+#include "stratum/platform/input.hpp"
+#include "stratum/platform/window.hpp"
+#include "stratum/render/renderer.hpp"
+#include "stratum/runtime/fixed_step_clock.hpp"
+#include "stratum/runtime/input_buffer.hpp"
+#include "stratum/scene/scene.hpp"
+#include "stratum/scripting/script_system.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace stratum::runtime {
+
+class EngineRuntime;
+
+struct RuntimeConfig {
+    bool headless = true;
+    bool enable_renderer = true;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    std::string title;
+    bool resizable = true;
+    bool enable_validation = false;
+    bool nextgen = false;
+    uint32_t shadow_map_size = 2048;
+    float exposure = 1.0f;
+
+    bool enable_audio = false;
+    bool enable_animation = true;
+    bool enable_scripts = true;
+    bool enable_job_system = false;
+
+    bool start_paused = false;
+    bool defer_input_begin_frame = false;
+    bool quit_on_escape = true;
+    uint32_t max_frames = 0;
+
+    SimulationClockConfig clock{};
+    float input_buffer_window_sec = 0.0f;
+
+    std::filesystem::path scene_path;
+};
+
+struct RuntimeHooks {
+    // Runs once per rendered frame after polling platform events and before latching the input buffer.
+    std::function<void(EngineRuntime&, float raw_dt)> on_frame_input;
+    // Runs on every fixed simulation substep after scripts and before physics integration.
+    std::function<void(EngineRuntime&, float fixed_dt)> on_fixed_update;
+    // Runs on every fixed simulation substep immediately after physics sync_to_ecs().
+    std::function<void(EngineRuntime&, float fixed_dt)> on_post_physics;
+    // Runs once per rendered frame after fixed substeps and before transform propagation & rendering.
+    std::function<void(EngineRuntime&, float raw_dt, float alpha)> on_variable_update;
+    // Runs after a scene has been loaded and its subsystems bound.
+    std::function<void(EngineRuntime&)> on_scene_loaded;
+    // Runs right before an active scene is unloaded or runtime shuts down.
+    std::function<void(EngineRuntime&)> on_scene_unloading;
+};
+
+// Unified deterministic application runtime shared across CLI (`stratum run`),
+// `orbital_foundry`, `stratum init` projects, standalone games, and `EditorApp`.
+class EngineRuntime {
+public:
+    EngineRuntime() = default;
+    ~EngineRuntime();
+
+    EngineRuntime(const EngineRuntime&) = delete;
+    EngineRuntime& operator=(const EngineRuntime&) = delete;
+
+    [[nodiscard]] Status init(const RuntimeConfig& config, RuntimeHooks hooks = {});
+    void shutdown() noexcept;
+
+    void set_hooks(RuntimeHooks hooks) noexcept { hooks_ = std::move(hooks); }
+
+    // Loads and activates a scene immediately (safe at init or outside fixed substeps).
+    [[nodiscard]] Status load_scene(const std::filesystem::path& scene_path);
+    [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
+                                             const std::filesystem::path& base_dir = {});
+
+    // Schedules a deferred scene transition committed cleanly at the start of the next frame.
+    void request_scene_transition(std::filesystem::path next_scene_path);
+    void request_scene_transition(scene::SceneDocument next_doc,
+                                  std::filesystem::path base_dir = {});
+    [[nodiscard]] bool has_pending_scene_transition() const noexcept {
+        return pending_transition_.active;
+    }
+
+    // Executes one complete deterministic runtime frame (transition -> input -> fixed steps ->
+    // variable update -> render).
+    [[nodiscard]] Result<render::FrameStats> step_frame(float raw_dt);
+
+    // Executes the main frame loop until `max_frames`, window close, or quit request.
+    [[nodiscard]] Status run();
+
+    [[nodiscard]] Status flush_and_readback_stats(render::FrameStats& out_stats);
+    [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
+
+    void request_quit() noexcept { quit_requested_ = true; }
+    [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] bool has_scene() const noexcept { return has_scene_; }
+
+    [[nodiscard]] const RuntimeConfig& config() const noexcept { return config_; }
+    [[nodiscard]] SimulationClock& clock() noexcept { return clock_; }
+    [[nodiscard]] const SimulationClock& clock() const noexcept { return clock_; }
+    [[nodiscard]] FixedStepInputBuffer& input_buffer() noexcept { return input_buffer_; }
+    [[nodiscard]] const FixedStepInputBuffer& input_buffer() const noexcept { return input_buffer_; }
+
+    [[nodiscard]] platform::PlatformWindow& window() noexcept { return window_; }
+    [[nodiscard]] const platform::PlatformWindow& window() const noexcept { return window_; }
+    [[nodiscard]] platform::InputSystem& input() noexcept { return input_; }
+    [[nodiscard]] const platform::InputSystem& input() const noexcept { return input_; }
+    [[nodiscard]] assets::AssetRegistry& assets() noexcept { return assets_; }
+    [[nodiscard]] const assets::AssetRegistry& assets() const noexcept { return assets_; }
+    [[nodiscard]] ecs::World& world() noexcept { return world_; }
+    [[nodiscard]] const ecs::World& world() const noexcept { return world_; }
+    [[nodiscard]] physics::PhysicsWorld& physics() noexcept { return physics_; }
+    [[nodiscard]] const physics::PhysicsWorld& physics() const noexcept { return physics_; }
+    [[nodiscard]] render::Renderer& renderer() noexcept { return renderer_; }
+    [[nodiscard]] const render::Renderer& renderer() const noexcept { return renderer_; }
+
+    [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
+    [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }
+    [[nodiscard]] audio::AudioSystem* audio() noexcept { return audio_.get(); }
+    [[nodiscard]] const audio::AudioSystem* audio() const noexcept { return audio_.get(); }
+    [[nodiscard]] scripting::ScriptSystem* scripts() noexcept { return scripts_.get(); }
+    [[nodiscard]] const scripting::ScriptSystem* scripts() const noexcept { return scripts_.get(); }
+    [[nodiscard]] core::JobSystem* job_system() noexcept { return job_system_.get(); }
+
+    [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return scene_doc_; }
+    [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return scene_doc_; }
+    [[nodiscard]] scene::EntityMap& entity_map() noexcept { return entity_map_; }
+    [[nodiscard]] const scene::EntityMap& entity_map() const noexcept { return entity_map_; }
+    [[nodiscard]] const std::filesystem::path& scene_path() const noexcept { return scene_path_; }
+    [[nodiscard]] const std::filesystem::path& scene_base_dir() const noexcept { return scene_base_dir_; }
+    [[nodiscard]] const render::FrameStats& last_frame_stats() const noexcept { return last_stats_; }
+
+private:
+    struct PendingSceneTransition {
+        bool active = false;
+        bool has_doc = false;
+        std::filesystem::path scene_path;
+        std::filesystem::path base_dir;
+        scene::SceneDocument doc{};
+    };
+
+    void unload_active_scene() noexcept;
+    [[nodiscard]] Status bind_scene_subsystems(const std::filesystem::path& base_dir);
+    [[nodiscard]] Status load_scene_document_internal(const scene::SceneDocument& doc,
+                                                      const std::filesystem::path& base_dir,
+                                                      const std::filesystem::path& source_path);
+
+    RuntimeConfig config_{};
+    RuntimeHooks hooks_{};
+    SimulationClock clock_{};
+    FixedStepInputBuffer input_buffer_{};
+
+    std::unique_ptr<core::JobSystem> job_system_;
+    platform::PlatformWindow window_{};
+    platform::InputSystem input_{};
+    assets::AssetRegistry assets_{};
+    ecs::World world_{};
+    physics::PhysicsWorld physics_{};
+    render::Renderer renderer_{};
+
+    std::unique_ptr<animation::AnimationSystem> anim_;
+    std::unique_ptr<audio::AudioSystem> audio_;
+    std::unique_ptr<scripting::ScriptSystem> scripts_;
+
+    scene::SceneDocument scene_doc_{};
+    scene::EntityMap entity_map_{};
+    std::filesystem::path scene_path_;
+    std::filesystem::path scene_base_dir_;
+    PendingSceneTransition pending_transition_{};
+
+    render::FrameStats last_stats_{};
+    bool has_scene_ = false;
+    bool quit_requested_ = false;
+    bool initialized_ = false;
+};
+
+} // namespace stratum::runtime

@@ -17,13 +17,7 @@ target_compile_features(stratum_editor PUBLIC cxx_std_23)
 
 target_link_libraries(stratum_editor
     PUBLIC
-        stratum_core
-        stratum_ecs
-        stratum_assets
-        stratum_scene
-        stratum_platform
-        stratum_render
-        stratum_physics
+        stratum_runtime
 )
 
 stratum_compile_shaders(

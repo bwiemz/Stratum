@@ -1,29 +1,18 @@
-#include "stratum/animation/animation_system.hpp"
-#include "stratum/assets/asset_registry.hpp"
-#include "stratum/audio/audio_system.hpp"
 #include "stratum/bench/benchmark_suite.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/log.hpp"
-#include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
-#include "stratum/ecs/components.hpp"
-#include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
-#include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
-#include "stratum/platform/window.hpp"
 #include "stratum/render/renderer.hpp"
-#include "stratum/scene/scene.hpp"
-#include "stratum/scripting/script_system.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
 
-#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <string>
 #include <string_view>
 
@@ -197,280 +186,66 @@ int cmd_run_scene(int argc, char** argv) {
     std::string scene_name;
 
     {
-        auto doc_res = stratum::scene::load_stscene(scene_path);
-        if (!doc_res) {
-            std::fprintf(stderr, "Failed to load scene '%s': %s\n",
-                         scene_path.string().c_str(), doc_res.error().message.c_str());
-            return 1;
-        }
-        if (auto st = stratum::scene::validate_scene(*doc_res); !st) {
-            std::fprintf(stderr, "Scene validation failed: %s\n", st.error().message.c_str());
-            return 1;
-        }
-        scene_name = doc_res->name;
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = headless;
+        cfg.enable_renderer = true;
+        cfg.width = width;
+        cfg.height = height;
+        cfg.resizable = true;
+        cfg.enable_validation = false;
+        cfg.nextgen = nextgen;
+        cfg.enable_audio = false; // auto-enabled if scene has audio or script bindings
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.quit_on_escape = true;
+        cfg.max_frames = has_frame_limit ? frames : 0u;
+        cfg.scene_path = scene_path;
 
-        stratum::ecs::World world;
-        stratum::assets::AssetRegistry assets;
-        const std::filesystem::path base_dir = scene_path.parent_path();
-        auto entity_map = stratum::scene::instantiate_scene(*doc_res, world, assets, base_dir);
-        if (!entity_map) {
-            std::fprintf(stderr, "Failed to instantiate scene: %s\n",
-                         entity_map.error().message.c_str());
-            return 1;
-        }
-        entity_count = static_cast<uint32_t>(entity_map->entities.size());
-
-        stratum::platform::PlatformWindow window;
-        stratum::platform::WindowDesc wdesc{};
-        wdesc.title = "Stratum - " + doc_res->name;
-        wdesc.width = width;
-        wdesc.height = height;
-        wdesc.headless = headless;
-        wdesc.resizable = true;
-
-        if (auto st = window.init(wdesc); !st) {
-            std::fprintf(stderr, "Window init failed: %s\n", st.error().message.c_str());
+        if (auto st = rt.init(cfg); !st) {
+            std::fprintf(stderr, "Failed to run scene '%s': %s\n",
+                         scene_path.string().c_str(), st.error().message.c_str());
             return 1;
         }
 
-        stratum::platform::InputSystem input;
+        scene_name = rt.scene_doc().name;
+        entity_count = static_cast<uint32_t>(rt.entity_map().entities.size());
 
-        stratum::physics::PhysicsWorld physics;
-        physics.set_gravity(stratum::Vec3(doc_res->settings.gravity));
-        physics.sync_from_ecs(world);
-
-        stratum::render::Renderer renderer;
-        stratum::render::RendererConfig rcfg{};
-        rcfg.headless = headless;
-        rcfg.width = width;
-        rcfg.height = height;
-        rcfg.enable_validation = false;
-        rcfg.ambient_color = doc_res->settings.ambient;
-        rcfg.window = &window;
-        if (nextgen) {
-            rcfg.enable_nextgen_defaults();
-        } else if (assets.texture_count() > 0) {
-            rcfg.enable_bindless_textures = true;
-        }
-
-        if (auto st = renderer.init(rcfg); !st) {
-            std::fprintf(stderr, "Renderer init failed: %s\n", st.error().message.c_str());
-            window.shutdown();
-            return 1;
-        }
-
-        std::unique_ptr<stratum::animation::AnimationSystem> anim;
-        if (!entity_map->skeleton_bindings.empty()) {
-            anim = std::make_unique<stratum::animation::AnimationSystem>();
-            if (auto st = anim->init(renderer); !st) {
-                std::fprintf(stderr, "AnimationSystem init failed: %s\n", st.error().message.c_str());
-                renderer.shutdown();
-                window.shutdown();
-                return 1;
-            }
-            for (const auto& b : entity_map->skeleton_bindings) {
-                auto sk_res = anim->load_skinned_asset(b.uri, base_dir, &assets);
-                if (!sk_res) {
-                    std::fprintf(stderr, "Failed to load skeleton '%s': %s\n",
-                                 b.uri.c_str(), sk_res.error().message.c_str());
-                    anim->shutdown();
-                    renderer.shutdown();
-                    window.shutdown();
-                    return 1;
-                }
-                if (auto* mr = world.get<stratum::ecs::MeshRendererComponent>(b.entity)) {
-                    mr->mesh_asset_id = *sk_res;
-                    if (const auto* md = assets.get_mesh(*sk_res)) {
-                        mr->bounds_min = md->aabb_min;
-                        mr->bounds_max = md->aabb_max;
-                    }
-                }
-                (void)anim->bind_entity(b.entity, *sk_res);
-            }
-            anim->register_with_renderer(renderer, &world);
-        }
-
-        std::unique_ptr<stratum::audio::AudioSystem> audio;
-        if (!entity_map->audio_bindings.empty() || !entity_map->script_bindings.empty()) {
-            audio = std::make_unique<stratum::audio::AudioSystem>();
-            stratum::audio::AudioConfig acfg{};
-            acfg.headless = headless;
-            if (auto st = audio->init(acfg); !st) {
-                std::fprintf(stderr, "AudioSystem init failed: %s\n", st.error().message.c_str());
-                if (anim) { anim->detach_renderer(); anim->shutdown(); }
-                renderer.shutdown();
-                window.shutdown();
-                return 1;
-            }
-            for (const auto& b : entity_map->audio_bindings) {
-                if (b.extra == "stream") {
-                    if (auto st = audio->register_stream_asset(b.uri, base_dir); !st) {
-                        std::fprintf(stderr, "Failed to register audio stream '%s': %s\n",
-                                     b.uri.c_str(), st.error().message.c_str());
-                        audio->shutdown();
-                        if (anim) { anim->detach_renderer(); anim->shutdown(); }
-                        renderer.shutdown();
-                        window.shutdown();
-                        return 1;
-                    }
-                } else {
-                    if (auto st = audio->load_clip(b.uri, base_dir); !st) {
-                        std::fprintf(stderr, "Failed to load audio clip '%s': %s\n",
-                                     b.uri.c_str(), st.error().message.c_str());
-                        audio->shutdown();
-                        if (anim) { anim->detach_renderer(); anim->shutdown(); }
-                        renderer.shutdown();
-                        window.shutdown();
-                        return 1;
-                    }
-                }
-            }
-        }
-
-        std::unique_ptr<stratum::scripting::ScriptSystem> scripts;
-        if (!entity_map->script_bindings.empty()) {
-            scripts = std::make_unique<stratum::scripting::ScriptSystem>();
-            for (const auto& b : entity_map->script_bindings) {
-                std::string_view raw = b.uri;
-                if (raw.starts_with("file://")) {
-                    raw.remove_prefix(7);
-                }
-                std::filesystem::path p(raw);
-                if (p.is_relative() && !base_dir.empty()) {
-                    p = base_dir / p;
-                }
-                const bool is_module =
-                    (b.extra == "module" || b.extra == "native" || p.extension() == ".so");
-                auto sres = is_module
-                    ? scripts->load_module(b.uri, p)
-                    : scripts->load_script_file(b.uri, p);
-                if (!sres) {
-                    std::fprintf(stderr, "Failed to load script '%s': %s\n",
-                                 b.uri.c_str(), sres.error().message.c_str());
-                    scripts->clear();
-                    if (audio) audio->shutdown();
-                    if (anim) { anim->detach_renderer(); anim->shutdown(); }
-                    renderer.shutdown();
-                    window.shutdown();
-                    return 1;
-                }
-                if (auto st = scripts->bind_entity(world, b.entity, *sres); !st) {
-                    std::fprintf(stderr, "Failed to bind script '%s': %s\n",
-                                 b.uri.c_str(), st.error().message.c_str());
-                    scripts->clear();
-                    if (audio) audio->shutdown();
-                    if (anim) { anim->detach_renderer(); anim->shutdown(); }
-                    renderer.shutdown();
-                    window.shutdown();
-                    return 1;
-                }
-                if (auto* sc = world.get<stratum::ecs::ScriptComponent>(b.entity)) {
-                    sc->enabled = b.flag;
-                }
-            }
-        }
-
-        constexpr float kFixedDt = stratum::physics::PhysicsWorld::kFixedTimestep;
-        stratum::render::FrameStats last_stats{};
         const auto loop_start = std::chrono::steady_clock::now();
-        auto prev_tick = loop_start;
-
-        while (true) {
-            if (has_frame_limit && executed_frames >= frames) {
-                break;
-            }
-            if (!headless && window.should_close()) {
-                break;
-            }
-
-            float dt = kFixedDt;
-            if (!headless) {
-                const auto now = std::chrono::steady_clock::now();
-                dt = std::clamp(
-                    std::chrono::duration<float>(now - prev_tick).count(),
-                    0.0f,
-                    0.1f);
-                prev_tick = now;
-            }
-
-            window.poll_events(input);
-            if (input.is_pressed(stratum::platform::ActionId::Quit)) {
-                break;
-            }
-
-            physics.step(
-                dt,
-                [&](float fixed_dt) {
-                    if (scripts) {
-                        scripts->update(world, physics, input, audio.get(), fixed_dt);
-                    }
-                    physics.sync_from_ecs(world);
-                    input.begin_frame();
-                },
-                [&](float /*fixed_dt*/) {
-                    physics.sync_to_ecs(world);
-                });
-            if (anim) {
-                anim->update(world, dt);
-            }
-            stratum::ecs::propagate_transforms(world);
-            if (audio) {
-                audio->update(world, dt);
-            }
-
-            auto rres = renderer.render_world(world, assets);
-            if (!rres) {
-                std::fprintf(stderr, "Render failed on frame %u: %s\n",
-                             executed_frames, rres.error().message.c_str());
+        if (!has_frame_limit || frames > 0) {
+            if (auto st = rt.run(); !st) {
+                std::fprintf(stderr, "Runtime execution failed: %s\n", st.error().message.c_str());
                 exit_code = 1;
-                break;
             }
-            last_stats = *rres;
-            ++executed_frames;
         }
-
         const auto loop_end = std::chrono::steady_clock::now();
+
+        executed_frames = static_cast<uint32_t>(rt.clock().render_frame());
         const double total_ms = std::chrono::duration<double, std::milli>(loop_end - loop_start).count();
         avg_frame_ms = executed_frames > 0 ? (total_ms / static_cast<double>(executed_frames)) : 0.0;
 
         if (exit_code == 0) {
+            stratum::render::FrameStats last_stats = rt.last_frame_stats();
             if (executed_frames > 0) {
-                if (auto st = renderer.flush_and_readback_stats(last_stats); !st) {
+                if (auto st = rt.flush_and_readback_stats(last_stats); !st) {
                     stratum::log_warn("StratumCLI", "Timestamp readback warning: {}", st.error().message);
                 }
             }
             gpu_ms = static_cast<double>(last_stats.total_gpu_ms);
 
             if (!dump_ppm_path.empty()) {
-                if (auto st = renderer.dump_ppm(dump_ppm_path); !st) {
+                if (auto st = rt.dump_ppm(dump_ppm_path); !st) {
                     std::fprintf(stderr, "Failed to dump PPM '%s': %s\n",
                                  dump_ppm_path.string().c_str(), st.error().message.c_str());
                     exit_code = 1;
                 }
             }
 
-            const stratum::rhi::VramStats vstats = renderer.vram_stats();
+            const stratum::rhi::VramStats vstats = rt.renderer().vram_stats();
             vram_mb = static_cast<double>(vstats.tracked_used_bytes) / (1024.0 * 1024.0);
         }
 
-        if (scripts) {
-            scripts->clear();
-            scripts.reset();
-        }
-        if (audio) {
-            audio->shutdown();
-            audio.reset();
-        }
-        if (anim) {
-            anim->detach_renderer();
-            anim->shutdown();
-            anim.reset();
-        }
-        renderer.shutdown();
-        physics.clear();
-        world.clear();
-        assets.clear();
-        window.shutdown();
+        rt.shutdown();
     }
 
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
