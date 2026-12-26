@@ -1,0 +1,313 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/editor/editor_commands.hpp"
+#include "stratum/physics/character_controller.hpp"
+#include "stratum/physics/physics_world.hpp"
+#include "stratum/platform/input.hpp"
+#include "stratum/runtime/fixed_step_clock.hpp"
+#include "stratum/runtime/input_buffer.hpp"
+#include "stratum/runtime/replay.hpp"
+#include "stratum/scene/json.hpp"
+#include "stratum/scene/scene.hpp"
+#include "stratum/ui/ui_context.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::mcp {
+
+struct ToolDefinition {
+    std::string name;
+    std::string description;
+    scene::JsonValue input_schema;
+};
+
+struct UiWidgetSpec {
+    std::string kind;   // "panel" | "label" | "button" | "slider" | "toggle" | "progress_bar" | "image" | "nineslice"
+    std::string name;
+    std::string parent;
+    std::string text;
+    std::string texture_uri;
+    Float2 pos{16.0f, 16.0f};
+    Float2 size{200.0f, 40.0f};
+    Float2 anchor_min{0.0f, 0.0f};
+    Float2 anchor_max{0.0f, 0.0f};
+    Float2 pivot{0.0f, 0.0f};
+    Float4 color{0.12f, 0.16f, 0.24f, 0.90f};
+    float font_size = 18.0f;
+    float value = 0.5f;
+    float min_value = 0.0f;
+    float max_value = 1.0f;
+    bool checked = false;
+    bool visible = true;
+    int32_t z_order = 0;
+
+    bool operator==(const UiWidgetSpec&) const = default;
+};
+
+struct PatchBuildResult {
+    scene::SceneDocument candidate_doc{};
+    std::vector<UiWidgetSpec> candidate_ui{};
+    uint32_t ops_applied = 0;
+    std::string label;
+    scene::JsonValue diff{};
+    bool ui_modified = false;
+};
+
+// Atomic transactional UndoStack command applying a complete SceneDocument transition.
+// Shared between AuthoringSession (CLI / MCP) and EditorApp so all frontends use the
+// exact same StagedScene + UndoStack semantics.
+class ScenePatchCommand final : public editor::IEditorCommand {
+public:
+    ScenePatchCommand(scene::SceneDocument before_doc,
+                      scene::SceneDocument after_doc,
+                      std::string action_label = "Scene Patch");
+
+    [[nodiscard]] Status execute(editor::EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(editor::EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+
+    [[nodiscard]] const scene::SceneDocument& before_doc() const noexcept { return before_doc_; }
+    [[nodiscard]] const scene::SceneDocument& after_doc() const noexcept { return after_doc_; }
+
+private:
+    [[nodiscard]] Status apply_doc(editor::EditorCommandContext& ctx,
+                                   const scene::SceneDocument& target_doc) const;
+
+    scene::SceneDocument before_doc_;
+    scene::SceneDocument after_doc_;
+    std::string label_;
+};
+
+// --- Shared Pure-CPU Scene Query / Diff / Patch Helpers (used by MCP, CLI, and EditorApp) ---
+
+[[nodiscard]] Result<scene::JsonValue> query_scene_document(
+    const scene::SceneDocument& doc,
+    const scene::JsonValue& args,
+    const ecs::World* live_world = nullptr,
+    const scene::EntityMap* live_map = nullptr);
+
+[[nodiscard]] scene::JsonValue diff_scene_documents(
+    const scene::SceneDocument& before,
+    const scene::SceneDocument& after);
+
+[[nodiscard]] Result<PatchBuildResult> build_scene_patch(
+    const scene::SceneDocument& current_doc,
+    const scene::JsonValue& args,
+    std::unique_ptr<editor::IEditorCommand>* out_cmd = nullptr,
+    const std::vector<UiWidgetSpec>* current_ui = nullptr);
+
+// --- Optional Headless GPU Backend Interface (implemented in stratum_mcp when Vulkan enabled) ---
+
+struct RenderCaptureRequest {
+    std::filesystem::path out_path;
+    std::string camera_name;
+    bool has_custom_pose = false;
+    Float3 pos{0.0f, 3.0f, 8.0f};
+    Float3 look_at{0.0f, 0.0f, 0.0f};
+    float fov = 60.0f;
+    float near_z = 0.1f;
+    float far_z = 500.0f;
+    uint32_t width = 640u;
+    uint32_t height = 480u;
+    bool nextgen = false;
+    std::filesystem::path reference_path;
+    std::filesystem::path diff_out_path;
+};
+
+struct RenderCaptureResponse {
+    std::filesystem::path output_path;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string camera_used;
+    bool has_ui_overlay = false;
+    bool has_diff = false;
+    bool dimensions_match = false;
+    double ssim = 0.0;
+    double psnr_db = 0.0;
+    double mae = 0.0;
+    uint8_t max_channel_diff = 0;
+};
+
+struct GpuProfileSample {
+    bool gpu_active = false;
+    uint32_t frames = 0;
+    double avg_frame_ms = 0.0;
+    double avg_gpu_ms = 0.0;
+    uint32_t main_draws = 0;
+    uint32_t shadow_draws = 0;
+    uint64_t vram_used_bytes = 0;
+    uint64_t vram_budget_bytes = 0;
+};
+
+class IMcpGpuBackend {
+public:
+    virtual ~IMcpGpuBackend() = default;
+
+    [[nodiscard]] virtual Result<RenderCaptureResponse> capture_render(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        const RenderCaptureRequest& req) = 0;
+
+    [[nodiscard]] virtual Result<GpuProfileSample> profile_frames(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        uint32_t frames,
+        uint32_t width,
+        uint32_t height,
+        bool nextgen) = 0;
+};
+
+// --- AuthoringSession (owns scene state, UndoStack, checkpoints, isolated Play mode, and all 14 tools) ---
+
+struct AuthoringSessionConfig {
+    std::filesystem::path project_dir;
+    std::filesystem::path scene_path;
+    bool auto_save = false;
+    bool headless = true;
+    bool allow_missing_scene = false;
+};
+
+class AuthoringSession {
+public:
+    AuthoringSession() = default;
+    ~AuthoringSession() { shutdown(); }
+
+    AuthoringSession(const AuthoringSession&) = delete;
+    AuthoringSession& operator=(const AuthoringSession&) = delete;
+
+    [[nodiscard]] Status init(const AuthoringSessionConfig& cfg = {});
+    void shutdown() noexcept;
+
+    void set_gpu_backend(std::unique_ptr<IMcpGpuBackend> backend) noexcept {
+        gpu_backend_ = std::move(backend);
+    }
+    [[nodiscard]] bool has_gpu_backend() const noexcept { return gpu_backend_ != nullptr; }
+
+    [[nodiscard]] Status load_scene(const std::filesystem::path& path);
+    [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
+                                             const std::filesystem::path& base_dir = {});
+    [[nodiscard]] Status save_scene(const std::filesystem::path& path = {});
+
+    // Dispatches any of the 14 structured authoring & debugging tools.
+    [[nodiscard]] Result<scene::JsonValue> call_tool(std::string_view tool_name,
+                                                     const scene::JsonValue& args);
+
+    [[nodiscard]] static std::vector<ToolDefinition> tool_definitions();
+    [[nodiscard]] static bool is_known_tool(std::string_view tool_name) noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] bool is_playing() const noexcept { return play_.active; }
+    [[nodiscard]] const std::filesystem::path& project_dir() const noexcept { return project_dir_; }
+    [[nodiscard]] const std::filesystem::path& scene_path() const noexcept { return scene_path_; }
+    [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return doc_; }
+    [[nodiscard]] const editor::UndoStack& undo_stack() const noexcept { return undo_stack_; }
+    [[nodiscard]] const ui::UiContext& ui() const noexcept { return play_.active ? play_.ui : edit_ui_; }
+
+private:
+    struct CheckpointSnapshot {
+        scene::SceneDocument doc{};
+        std::vector<UiWidgetSpec> ui_specs;
+        bool verify_external_deps = true;
+    };
+
+    struct RecordedPhysicsEvent {
+        uint64_t tick = 0;
+        physics::ContactEventType type = physics::ContactEventType::Enter;
+        physics::BodyHandle body_a = physics::kInvalidBody;
+        physics::BodyHandle body_b = physics::kInvalidBody;
+        std::string entity_a;
+        std::string entity_b;
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 point{0.0f, 0.0f, 0.0f};
+        float impulse = 0.0f;
+        bool is_trigger = false;
+    };
+
+    struct PlaySession {
+        bool active = false;
+        bool paused = false;
+        double time_scale = 1.0;
+        scene::SceneDocument authoring_snapshot{};
+        ecs::World world{};
+        assets::AssetRegistry assets{};
+        scene::EntityMap entity_map{};
+        physics::PhysicsWorld physics{};
+        runtime::SimulationClock clock{};
+        platform::InputSystem input{};
+        runtime::FixedStepInputBuffer input_buffer{};
+        ui::UiContext ui{};
+        std::unordered_map<std::string, physics::CharacterController> controllers;
+        std::unordered_map<std::string, float> controller_vy;
+        std::vector<RecordedPhysicsEvent> events;
+        runtime::ReplayRecorder replay_recorder{};
+        std::filesystem::path replay_path;
+
+        void reset() noexcept;
+    };
+
+    [[nodiscard]] std::filesystem::path resolve_base_dir() const;
+    void reset_session_state() noexcept;
+    [[nodiscard]] editor::EditorCommandContext make_command_context();
+    [[nodiscard]] Status rebuild_edit_world_from_doc(const scene::SceneDocument& next_doc,
+                                                     bool verify_external_deps = true);
+    void sync_edit_physics_from_world();
+    void rebuild_ui_context(ui::UiContext& ctx,
+                            assets::AssetRegistry& assets,
+                            const std::vector<UiWidgetSpec>& specs,
+                            uint32_t width = 640u,
+                            uint32_t height = 480u);
+    [[nodiscard]] std::string entity_name_for(const ecs::World& world,
+                                              ecs::Entity e) const;
+
+    // 14 exact tool handlers
+    [[nodiscard]] Result<scene::JsonValue> tool_scene_query(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_scene_patch(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_scene_diff(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_scene_rollback(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_asset_import(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_runtime_play(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_runtime_step(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_runtime_inspect(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_runtime_assert(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_render_capture(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_physics_debug(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_profiler_capture(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_editor_undo(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_project_package(const scene::JsonValue& args);
+
+    bool initialized_ = false;
+    bool auto_save_ = false;
+    bool headless_ = true;
+    bool edit_verify_external_deps_ = true;
+    std::filesystem::path project_dir_;
+    std::filesystem::path scene_path_;
+
+    scene::SceneDocument doc_{};
+    ecs::World edit_world_{};
+    assets::AssetRegistry edit_assets_{};
+    scene::EntityMap edit_entity_map_{};
+    physics::PhysicsWorld edit_physics_{};
+    ui::UiContext edit_ui_{};
+    std::vector<UiWidgetSpec> ui_specs_;
+
+    editor::UndoStack undo_stack_{};
+    std::unordered_map<std::string, CheckpointSnapshot> checkpoints_;
+    PlaySession play_{};
+    std::unique_ptr<IMcpGpuBackend> gpu_backend_;
+};
+
+} // namespace stratum::mcp

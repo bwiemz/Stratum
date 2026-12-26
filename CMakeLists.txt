@@ -62,6 +62,7 @@ set(_stratum_subdirs
     src/ui
     src/runtime
     src/editor
+    src/mcp
 )
 
 if(NOT STRATUM_NO_VULKAN)
@@ -81,6 +82,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/ui
         src/runtime
         src/editor
+        src/mcp
         src/cli
         samples/orbital_foundry
         benchmarks
@@ -98,6 +100,7 @@ list(APPEND _stratum_subdirs
     tests/ui
     tests/runtime
     tests/editor
+    tests/mcp
 )
 
 if(NOT STRATUM_NO_VULKAN)

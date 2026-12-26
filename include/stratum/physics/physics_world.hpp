@@ -248,6 +248,40 @@ public:
         return std::span<const uint32_t>(plane_indices_.data(), plane_indices_.size());
     }
 
+    // Read-only debug snapshots for diagnostics / physics.debug tooling.
+    struct BodyDebugInfo {
+        BodyHandle handle = kInvalidBody;
+        ecs::Entity entity = ecs::Entity::null();
+        ecs::BodyType type = ecs::BodyType::Static;
+        ecs::ShapeType shape_type = ecs::ShapeType::Box;
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        Quat rotation{Quat::identity()};
+        Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
+        Vec3 angular_velocity{0.0f, 0.0f, 0.0f};
+        Vec3 aabb_min{0.0f, 0.0f, 0.0f};
+        Vec3 aabb_max{0.0f, 0.0f, 0.0f};
+        float mass = 0.0f;
+        uint32_t collision_layer = 1u;
+        uint32_t collision_mask = 0xFFFFFFFFu;
+        bool sleeping = false;
+        bool is_trigger = false;
+        bool enable_ccd = false;
+    };
+
+    struct JointDebugInfo {
+        JointHandle handle = kInvalidJoint;
+        JointType type = JointType::Fixed;
+        BodyHandle body_a = kInvalidBody;
+        BodyHandle body_b = kInvalidBody;
+        bool broken = false;
+        bool enable_limits = false;
+        bool enable_motor = false;
+        float break_force = 0.0f;
+    };
+
+    void collect_debug_bodies(std::vector<BodyDebugInfo>& out) const;
+    void collect_debug_joints(std::vector<JointDebugInfo>& out) const;
+
 private:
     struct Mat3 {
         Vec3 cols[3]{

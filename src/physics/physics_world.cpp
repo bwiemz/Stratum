@@ -664,6 +664,54 @@ bool PhysicsWorld::query_body_by_slot(uint32_t slot_idx, QueryBodyView& out) con
     return true;
 }
 
+void PhysicsWorld::collect_debug_bodies(std::vector<BodyDebugInfo>& out) const {
+    out.clear();
+    out.reserve(stats_.body_count);
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        const BodySlot& slot = slots_[i];
+        if (!slot.alive) continue;
+        const Body& b = slot.body;
+        BodyDebugInfo info{};
+        info.handle = pack_handle(i, slot.generation);
+        info.entity = b.entity;
+        info.type = b.type;
+        info.shape_type = b.collider.type;
+        info.position = b.position;
+        info.rotation = b.rotation;
+        info.linear_velocity = b.linear_velocity;
+        info.angular_velocity = b.angular_velocity;
+        info.aabb_min = b.tight_aabb.min;
+        info.aabb_max = b.tight_aabb.max;
+        info.mass = b.mass;
+        info.collision_layer = b.collision_layer;
+        info.collision_mask = b.collision_mask;
+        info.sleeping = b.sleeping;
+        info.is_trigger = b.is_trigger;
+        info.enable_ccd = b.enable_ccd;
+        out.push_back(info);
+    }
+}
+
+void PhysicsWorld::collect_debug_joints(std::vector<JointDebugInfo>& out) const {
+    out.clear();
+    out.reserve(stats_.joint_count);
+    for (uint32_t i = 0; i < joint_slots_.size(); ++i) {
+        const JointSlot& slot = joint_slots_[i];
+        if (!slot.alive) continue;
+        const JointRecord& jr = slot.joint;
+        JointDebugInfo info{};
+        info.handle = pack_handle(i, slot.generation);
+        info.type = jr.desc.type;
+        info.body_a = jr.desc.body_a;
+        info.body_b = jr.desc.body_b;
+        info.broken = jr.broken;
+        info.enable_limits = jr.desc.enable_limits;
+        info.enable_motor = jr.desc.enable_motor;
+        info.break_force = jr.desc.break_force;
+        out.push_back(info);
+    }
+}
+
 void PhysicsWorld::apply_force(uint32_t handle, Vec3 force) {
     const int32_t idx_i = resolve_index(handle);
     if (idx_i < 0) return;

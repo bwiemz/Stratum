@@ -1,0 +1,702 @@
+#include "stratum/core/memory.hpp"
+#include "stratum/mcp/authoring_api.hpp"
+#include "stratum/mcp/mcp_server.hpp"
+#include "stratum/scene/json.hpp"
+#include "stratum/scene/scene.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <unistd.h>
+#include <vector>
+
+using namespace stratum;
+using namespace stratum::mcp;
+using stratum::scene::JsonValue;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempDir {
+    fs::path path;
+    explicit TempDir(const char* prefix) {
+        static uint64_t counter = 0;
+        path = fs::temp_directory_path() /
+               (std::string("stratum_") + prefix + "_" +
+                std::to_string(static_cast<long long>(::getpid())) + "_" +
+                std::to_string(++counter));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+void write_text_file(const fs::path& p, std::string_view s) {
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+// Writes a minimal valid binary .glb with 1 triangle mesh for asset.import testing.
+void write_minimal_glb(const fs::path& out_path) {
+    std::vector<uint8_t> bin;
+    auto push_bytes = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        bin.insert(bin.end(), b, b + n);
+    };
+    const float pos[9] = {0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f};
+    const float nrm[9] = {0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f};
+    const float uv[6]  = {0.0f, 0.0f,        1.0f, 0.0f,        0.0f, 1.0f};
+    const uint16_t idx[3] = {0, 1, 2};
+    push_bytes(pos, sizeof(pos)); // 0..36
+    push_bytes(nrm, sizeof(nrm)); // 36..72
+    push_bytes(uv, sizeof(uv));   // 72..96
+    push_bytes(idx, sizeof(idx)); // 96..102
+    while (bin.size() % 4u != 0u) bin.push_back(0u);
+
+    std::string json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+        "\"nodes\":[{\"name\":\"Beacon\",\"mesh\":0}],"
+        "\"meshes\":[{\"name\":\"BeaconMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],"
+        "\"materials\":[{\"name\":\"BeaconMat\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,1.0],\"metallicFactor\":0.2,\"roughnessFactor\":0.5}}],"
+        "\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+        "{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+    while (json.size() % 4u != 0u) json.push_back(' ');
+
+    const uint32_t total_len = 12u + 8u + static_cast<uint32_t>(json.size()) + 8u + static_cast<uint32_t>(bin.size());
+    std::vector<uint8_t> glb;
+    auto push_u32 = [&](uint32_t v) {
+        uint8_t b[4];
+        std::memcpy(b, &v, 4);
+        glb.insert(glb.end(), b, b + 4);
+    };
+    push_u32(0x46546C67u); // "glTF"
+    push_u32(2u);
+    push_u32(total_len);
+    push_u32(static_cast<uint32_t>(json.size()));
+    push_u32(0x4E4F534Au); // "JSON"
+    glb.insert(glb.end(), json.begin(), json.end());
+    push_u32(static_cast<uint32_t>(bin.size()));
+    push_u32(0x004E4942u); // "BIN\0"
+    glb.insert(glb.end(), bin.begin(), bin.end());
+
+    if (out_path.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+}
+
+JsonValue parse_ok(std::string_view text) {
+    auto r = scene::parse_json(text);
+    STRATUM_EXPECT_TRUE(r.has_value());
+    return r ? *r : JsonValue{};
+}
+
+} // namespace
+
+STRATUM_TEST(scene_query_patch_atomicity_diff_rollback_and_undo) {
+    TempDir tmp("mcp_scene_ops");
+    const fs::path scene_path = tmp.path / "arena.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "McpArena" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.12, 0.16] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [20, 1, 20]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [10, 0.5, 10] }
+  }
+}
+)stscene");
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. scene.query baseline
+        auto q0 = sess.call_tool("scene.query", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q0.has_value());
+        STRATUM_EXPECT_EQ(q0->find("entity_count")->number_val, 1.0);
+        STRATUM_EXPECT_EQ(q0->find("schema_version")->number_val, 2.0);
+
+        // 2. Create named checkpoint before patching
+        auto cp_res = sess.call_tool("scene.rollback", parse_ok(R"({"action":"create","checkpoint":"base"})"));
+        STRATUM_EXPECT_TRUE(cp_res.has_value());
+
+        // 3. Dry-run scene.patch validates & previews diff without mutating live scene!
+        auto dry = sess.call_tool("scene.patch", parse_ok(R"({
+            "dry_run": true,
+            "label": "DryTest",
+            "ops": [
+                {"op": "add", "name": "Ghost", "pos": [1, 2, 3], "mesh": "proc://cube"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(dry.has_value());
+        STRATUM_EXPECT_FALSE(dry->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(dry->find("dry_run")->bool_val);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 1u); // untouched!
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 0u);
+
+        // 4. Atomic rollback on invalid patch (valid add + broken missing mesh -> ZERO mutation!)
+        auto bad_patch = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "BrokenBatch",
+            "ops": [
+                {"op": "add", "name": "GoodCube", "pos": [0, 2, 0], "mesh": "proc://cube"},
+                {"op": "add_ui", "kind": "label", "name": "HudText", "text": "SHOULD NOT APPLY"},
+                {"op": "add", "name": "BrokenMesh", "pos": [2, 2, 0], "mesh": "missing_file_xyz.obj"}
+            ]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_patch.has_value());
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 1u); // GoodCube NOT leaked!
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 0u);
+        STRATUM_EXPECT_FALSE(sess.ui().is_initialized()); // UI op NOT leaked!
+
+        // 5. Valid multi-op atomic scene.patch (entity + child + component + HUD + light)
+        auto good = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddCrateAndHud",
+            "ops": [
+                {"op": "add", "name": "Crate", "pos": [0, 2, 0], "mesh": "proc://cube",
+                 "physics": {"body": "dynamic", "mass": 2.0, "shape": "box", "half_extents": [0.5, 0.5, 0.5]}},
+                {"op": "add", "name": "CrateTop", "parent": "Crate", "pos": [0, 1, 0], "mesh": "proc://sphere"},
+                {"op": "add_component", "entity": "Crate", "component": "material", "data": {"roughness": 0.25, "metallic": 0.6}},
+                {"op": "add_light", "name": "FillLight", "type": "point", "pos": [3, 4, 2], "intensity": 5.0, "range": 15.0},
+                {"op": "add_ui", "kind": "panel", "name": "HudPanel", "pos": [10, 10], "size": [200, 60]},
+                {"op": "add_ui", "kind": "label", "name": "HudTitle", "parent": "HudPanel", "text": "SCORE 100"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(good.has_value());
+        STRATUM_EXPECT_TRUE(good->find("applied")->bool_val);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 3u);
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_TRUE(sess.ui().is_initialized());
+
+        // 6. Reparent cycle rejection
+        auto cyc = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "reparent", "entity": "Crate", "parent": "CrateTop"}]
+        })"));
+        STRATUM_EXPECT_FALSE(cyc.has_value());
+        STRATUM_EXPECT_EQ(cyc.error().code, ErrorCode::ValidationError);
+
+        // 6b. Strict UI & add_component validation (unknown kind & wrong JSON types rejected!)
+        auto bad_ui_kind = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_ui", "kind": "nonexistent_widget_xyz", "name": "BadW"}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_ui_kind.has_value());
+        STRATUM_EXPECT_EQ(bad_ui_kind.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_ui_font = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_ui", "kind": "label", "name": "BadFont", "font_size": "not_a_number"}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_ui_font.has_value());
+        STRATUM_EXPECT_EQ(bad_ui_font.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_ui_vis = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_ui", "kind": "panel", "name": "BadVis", "visible": "yes"}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_ui_vis.has_value());
+        STRATUM_EXPECT_EQ(bad_ui_vis.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_comp_audio = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_component", "entity": "Crate", "component": "audio", "data": {"volume": "loud"}}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_comp_audio.has_value());
+        STRATUM_EXPECT_EQ(bad_comp_audio.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_comp_script = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_component", "entity": "Crate", "component": "script", "data": {"enabled": "yes"}}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_comp_script.has_value());
+        STRATUM_EXPECT_EQ(bad_comp_script.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_comp_net = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_component", "entity": "Crate", "component": "network", "data": {"net_id": "abc"}}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_comp_net.has_value());
+        STRATUM_EXPECT_EQ(bad_comp_net.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_comp_skel = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_component", "entity": "Crate", "component": "skeleton", "data": {"clip": -1}}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_comp_skel.has_value());
+        STRATUM_EXPECT_EQ(bad_comp_skel.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_comp_mesh = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "add_component", "entity": "Crate", "component": "mesh", "data": {"uri": 42}}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_comp_mesh.has_value());
+        STRATUM_EXPECT_EQ(bad_comp_mesh.error().code, ErrorCode::InvalidArgument);
+
+        // 6c. Relaxed verify_external_deps=false survives editor.undo/redo, scene.rollback(restore), AND runtime.play!
+        auto relaxed_patch = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddPlaceholderScript",
+            "verify_external_deps": false,
+            "ops": [
+                {"op": "add_component", "entity": "Crate", "component": "script", "data": {"uri": "scripts/placeholder_todo.stscript", "kind": "stscript", "enabled": true}},
+                {"op": "add_component", "entity": "Crate", "component": "audio", "data": {"uri": "audio/placeholder_todo.wav", "volume": 0.75, "looping": false}}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(relaxed_patch.has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.rollback", parse_ok(R"({"action": "create", "checkpoint": "relaxed_cp"})")).has_value());
+
+        // Second relaxed patch on top -> 2-step undo + 2-step redo must succeed cleanly!
+        auto relaxed_patch2 = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddPlaceholderSkeleton",
+            "verify_external_deps": false,
+            "ops": [
+                {"op": "add_component", "entity": "Crate", "component": "skeleton", "data": {"uri": "models/placeholder_rig.glb", "clip": 0, "playing": true}}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(relaxed_patch2.has_value());
+
+        auto u_rel = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 2})"));
+        STRATUM_EXPECT_TRUE(u_rel.has_value());
+        STRATUM_EXPECT_EQ(u_rel->find("executed_steps")->number_val, 2.0);
+        auto r_rel = sess.call_tool("editor.undo", parse_ok(R"({"direction": "redo", "steps": 2})"));
+        STRATUM_EXPECT_TRUE(r_rel.has_value());
+        STRATUM_EXPECT_EQ(r_rel->find("executed_steps")->number_val, 2.0);
+
+        // Rollback to relaxed checkpoint also succeeds cleanly!
+        auto u_rel2 = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 2})"));
+        STRATUM_EXPECT_TRUE(u_rel2.has_value());
+        auto rb_rel = sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "relaxed_cp"})"));
+        STRATUM_EXPECT_TRUE(rb_rel.has_value());
+        STRATUM_EXPECT_TRUE(rb_rel->find("restored")->bool_val);
+
+        // runtime.play also respects relaxed dep state on already-committed scene!
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", JsonValue::make_object()).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"stop": true})")).has_value());
+
+        // Restore back to strict baseline before continuing tests
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "base"})")).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddCrateAndHud",
+            "ops": [
+                {"op": "add", "name": "Crate", "pos": [0, 2, 0], "mesh": "proc://cube",
+                 "physics": {"body": "dynamic", "mass": 2.0, "shape": "box", "half_extents": [0.5, 0.5, 0.5]}},
+                {"op": "add", "name": "CrateTop", "parent": "Crate", "pos": [0, 1, 0], "mesh": "proc://sphere"},
+                {"op": "add_component", "entity": "Crate", "component": "material", "data": {"roughness": 0.25, "metallic": 0.6}},
+                {"op": "add_light", "name": "FillLight", "type": "point", "pos": [3, 4, 2], "intensity": 5.0, "range": 15.0},
+                {"op": "add_ui", "kind": "panel", "name": "HudPanel", "pos": [10, 10], "size": [200, 60]},
+                {"op": "add_ui", "kind": "label", "name": "HudTitle", "parent": "HudPanel", "text": "SCORE 100"}
+            ]
+        })")).has_value());
+
+        // 7. scene.query filtering by component & bounds
+        auto q_phys = sess.call_tool("scene.query", parse_ok(R"({"component": "physics"})"));
+        STRATUM_EXPECT_TRUE(q_phys.has_value());
+        STRATUM_EXPECT_EQ(q_phys->find("entity_count")->number_val, 2.0); // Floor + Crate
+
+        auto q_bounds = sess.call_tool("scene.query", parse_ok(R"({"bounds_min": [-1, 1.5, -1], "bounds_max": [1, 2.5, 1]})"));
+        STRATUM_EXPECT_TRUE(q_bounds.has_value());
+        STRATUM_EXPECT_EQ(q_bounds->find("entity_count")->number_val, 1.0); // Crate at world (0,2,0); CrateTop at world (0,3,0) excluded!
+
+        auto q_bounds_obj = sess.call_tool("scene.query", parse_ok(R"({"bounds": {"min": [-1, 1.5, -1], "max": [1, 2.5, 1]}})"));
+        STRATUM_EXPECT_TRUE(q_bounds_obj.has_value());
+        STRATUM_EXPECT_EQ(q_bounds_obj->find("entity_count")->number_val, 1.0);
+
+        // 8. scene.diff against disk and checkpoint
+        auto diff_disk = sess.call_tool("scene.diff", parse_ok(R"({"against": "disk"})"));
+        STRATUM_EXPECT_TRUE(diff_disk.has_value());
+        STRATUM_EXPECT_TRUE(diff_disk->find("has_changes")->bool_val);
+        STRATUM_EXPECT_EQ(diff_disk->find("added_entities")->array_val.size(), 2u);
+
+        // 9. editor.undo & redo (including atomic UI undo/redo!)
+        auto u1 = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1})"));
+        STRATUM_EXPECT_TRUE(u1.has_value());
+        STRATUM_EXPECT_EQ(u1->find("executed_steps")->number_val, 1.0);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 1u);
+        STRATUM_EXPECT_FALSE(sess.ui().is_initialized());
+
+        auto r1 = sess.call_tool("editor.undo", parse_ok(R"({"direction": "redo", "steps": 1})"));
+        STRATUM_EXPECT_TRUE(r1.has_value());
+        STRATUM_EXPECT_EQ(r1->find("executed_steps")->number_val, 1.0);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 3u);
+        STRATUM_EXPECT_TRUE(sess.ui().is_initialized());
+
+        // 10. scene.rollback restore checkpoint + disk rollback + missing scene error check
+        auto rb = sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "base"})"));
+        STRATUM_EXPECT_TRUE(rb.has_value());
+        STRATUM_EXPECT_TRUE(rb->find("restored")->bool_val);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities.size(), 1u);
+        STRATUM_EXPECT_FALSE(sess.ui().is_initialized());
+
+        // Disk rollback also clears unsaved UI widgets cleanly
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", parse_ok(R"({"ops":[{"op":"add_ui","kind":"panel","name":"UnsavedUi"}]})")).has_value());
+        STRATUM_EXPECT_TRUE(sess.ui().is_initialized());
+        auto rbd = sess.call_tool("scene.rollback", parse_ok(R"({"action": "disk"})"));
+        STRATUM_EXPECT_TRUE(rbd.has_value());
+        STRATUM_EXPECT_FALSE(sess.ui().is_initialized());
+
+        // 11. render.capture returns ErrorCode::Unsupported cleanly in CPU-only session
+        auto cap = sess.call_tool("render.capture", parse_ok(R"({"out_path": "out.ppm"})"));
+        STRATUM_EXPECT_FALSE(cap.has_value());
+        STRATUM_EXPECT_EQ(cap.error().code, ErrorCode::Unsupported);
+
+        // Missing explicit scene path returns ErrorCode::NotFound
+        AuthoringSession missing_sess;
+        AuthoringSessionConfig mcfg{};
+        mcfg.scene_path = tmp.path / "does_not_exist.stscene";
+        auto mst = missing_sess.init(mcfg);
+        STRATUM_EXPECT_FALSE(mst.has_value());
+        STRATUM_EXPECT_EQ(mst.error().code, ErrorCode::NotFound);
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(runtime_play_step_inspect_assert_physics_debug_profiler_import_and_package) {
+    TempDir tmp("mcp_runtime_full");
+    const fs::path glb_path = tmp.path / "raw" / "beacon.glb";
+    const fs::path scene_path = tmp.path / "play_arena.stscene";
+    const fs::path replay_path = tmp.path / "session.streplay";
+    const fs::path dist_dir = tmp.path / "dist_bundle";
+    write_minimal_glb(glb_path);
+
+    write_text_file(scene_path, R"stscene(
+scene "PlayArena" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.15] }
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Ground" {
+    pos: [0, -0.5, 0], scale: [30, 1, 30]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [15, 0.5, 15] }
+  }
+  entity "Ball" {
+    pos: [-3, 1.5, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, mass: 1.0, linear_damping: 0.0, shape: sphere, radius: 0.5 }
+  }
+  entity "Player" {
+    pos: [0, 1.2, 0]
+    mesh: "proc://cube"
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35 }
+  }
+  entity "GoalZone" {
+    pos: [1.5, 1.0, 0]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [0.8, 1.0, 1.0], is_trigger: true }
+  }
+}
+)stscene");
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. asset.import synthetic .glb -> .stprefab + .stmeta UUID + reimport UUID stability
+        JsonValue imp_args = JsonValue::make_object();
+        imp_args.set("path", glb_path.string());
+        imp_args.set("out_dir", (tmp.path / "imported").string());
+        imp_args.set("target", "prefab");
+        imp_args.set("name", "Beacon");
+        auto imp1 = sess.call_tool("asset.import", imp_args);
+        STRATUM_EXPECT_TRUE(imp1.has_value());
+        const std::string uuid1 = imp1->find("output_uuid")->string_val;
+        STRATUM_EXPECT_FALSE(uuid1.empty());
+        STRATUM_EXPECT_TRUE(imp1->find("total_cooked_bytes")->number_val > 0.0);
+        STRATUM_EXPECT_TRUE(fs::exists(imp1->find("output_path")->string_val));
+        STRATUM_EXPECT_TRUE(fs::exists(imp1->find("meta_path")->string_val));
+
+        auto imp2 = sess.call_tool("asset.import", imp_args);
+        STRATUM_EXPECT_TRUE(imp2.has_value());
+        STRATUM_EXPECT_EQ(imp2->find("output_uuid")->string_val, uuid1);
+        STRATUM_EXPECT_TRUE(imp2->find("was_reimport")->bool_val);
+
+        // Patch imported prefab into scene + apply sparse prefab override!
+        JsonValue patch_pf = JsonValue::make_object();
+        JsonValue ops = JsonValue::make_array();
+        JsonValue op_pi = JsonValue::make_object();
+        op_pi.set("op", "add_prefab_instance");
+        op_pi.set("name", "BeaconInst");
+        op_pi.set("prefab_uri", "imported/Beacon.stprefab");
+        op_pi.set("pos", JsonValue::Array{4.0, 0.0, 0.0});
+        ops.push_back(std::move(op_pi));
+        JsonValue op_ov = JsonValue::make_object();
+        op_ov.set("op", "set_prefab_override");
+        op_ov.set("instance", "BeaconInst");
+        op_ov.set("target_path", "Beacon");
+        op_ov.set("field_path", "scale");
+        op_ov.set("value", JsonValue::Array{2.0, 2.0, 2.0});
+        ops.push_back(std::move(op_ov));
+        patch_pf.set("ops", std::move(ops));
+        patch_pf.set("save", true);
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", patch_pf).has_value());
+
+        auto q_prefab = sess.call_tool("scene.query", parse_ok(R"({"prefab": "Beacon"})"));
+        STRATUM_EXPECT_TRUE(q_prefab.has_value());
+        STRATUM_EXPECT_EQ(q_prefab->find("prefab_instance_count")->number_val, 1.0);
+
+        // 2. Validate out-of-range fixed_dt and time_scale rejected cleanly (no silent clamping mismatch!)
+        auto bad_dt = sess.call_tool("runtime.play", parse_ok(R"({"fixed_dt": 0.0002})"));
+        STRATUM_EXPECT_FALSE(bad_dt.has_value());
+        STRATUM_EXPECT_EQ(bad_dt.error().code, ErrorCode::InvalidArgument);
+        auto bad_ts = sess.call_tool("runtime.play", parse_ok(R"({"time_scale": 50.0})"));
+        STRATUM_EXPECT_FALSE(bad_ts.has_value());
+        STRATUM_EXPECT_EQ(bad_ts.error().code, ErrorCode::InvalidArgument);
+
+        // Exact N-tick stepping at fixed_dt=0.01 (5000 ticks + residual dt accumulator -> ZERO float32 drift!)
+        auto exact_play = sess.call_tool("runtime.play", parse_ok(R"({"fixed_dt": 0.01, "time_scale": 1.0})"));
+        STRATUM_EXPECT_TRUE(exact_play.has_value());
+        STRATUM_EXPECT_NEAR(exact_play->find("fixed_dt")->number_val, 0.01, 1e-12);
+        STRATUM_EXPECT_NEAR(exact_play->find("time_scale")->number_val, 1.0, 1e-12);
+        // Leave fractional residual accumulator (0.005 < 0.01) then step 5000 exact ticks
+        auto frac_step = sess.call_tool("runtime.step", parse_ok(R"({"dt": 0.005})"));
+        STRATUM_EXPECT_TRUE(frac_step.has_value());
+        STRATUM_EXPECT_EQ(frac_step->find("ticks_executed")->number_val, 0.0);
+        auto big_step = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 5000})"));
+        STRATUM_EXPECT_TRUE(big_step.has_value());
+        STRATUM_EXPECT_EQ(big_step->find("ticks_executed")->number_val, 5000.0);
+        STRATUM_EXPECT_EQ(big_step->find("fixed_tick")->number_val, 5000.0);
+        STRATUM_EXPECT_NEAR(big_step->find("sim_time")->number_val, 50.0, 1e-6);
+        auto bad_step_ts = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 1, "time_scale": 50.0})"));
+        STRATUM_EXPECT_FALSE(bad_step_ts.has_value());
+        STRATUM_EXPECT_EQ(bad_step_ts.error().code, ErrorCode::InvalidArgument);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"stop": true})")).has_value());
+
+        // 2b. Enter isolated Play mode with ReplayRecorder
+        JsonValue play_args = JsonValue::make_object();
+        play_args.set("record_replay", replay_path.string());
+        auto play_res = sess.call_tool("runtime.play", play_args);
+        STRATUM_EXPECT_TRUE(play_res.has_value());
+        STRATUM_EXPECT_TRUE(play_res->find("playing")->bool_val);
+        STRATUM_EXPECT_EQ(play_res->find("character_controller_count")->number_val, 1.0);
+
+        // Authoring mutations MUST be blocked during Play mode!
+        auto blocked = sess.call_tool("scene.patch", parse_ok(R"({"ops":[{"op":"add","name":"Nope"}]})"));
+        STRATUM_EXPECT_FALSE(blocked.has_value());
+        STRATUM_EXPECT_EQ(blocked.error().code, ErrorCode::EditorError);
+
+        // 3. Step 60 fixed ticks: drive Player horizontally into GoalZone trigger & let Ball drop + receive 10N force!
+        auto step_res = sess.call_tool("runtime.step", parse_ok(R"({
+            "ticks": 60,
+            "inputs": [
+                {"entity": "Player", "move_vel": [2.0, -4.0, 0.0]},
+                {"entity": "Ball", "force": [10.0, 0.0, 0.0]}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(step_res.has_value());
+        STRATUM_EXPECT_EQ(step_res->find("fixed_tick")->number_val, 60.0);
+        const std::string state_hash = step_res->find("state_hash")->string_val;
+        STRATUM_EXPECT_TRUE(state_hash.starts_with("0x"));
+
+        // Live pause via runtime.play({paused:true}) preserves fixed_tick and freezes stepping!
+        auto pause_r = sess.call_tool("runtime.play", parse_ok(R"({"paused": true})"));
+        STRATUM_EXPECT_TRUE(pause_r.has_value());
+        STRATUM_EXPECT_EQ(pause_r->find("fixed_tick")->number_val, 60.0);
+        auto paused_step = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 10})"));
+        STRATUM_EXPECT_TRUE(paused_step.has_value());
+        STRATUM_EXPECT_EQ(paused_step->find("ticks_executed")->number_val, 0.0);
+        STRATUM_EXPECT_EQ(paused_step->find("fixed_tick")->number_val, 60.0);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"paused": false})")).has_value());
+
+        // Exact tick count works even at low time_scale (0.1) without max_frame_dt clamping!
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"time_scale": 0.1})")).has_value());
+        auto slow_step = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 5})"));
+        STRATUM_EXPECT_TRUE(slow_step.has_value());
+        STRATUM_EXPECT_EQ(slow_step->find("ticks_executed")->number_val, 5.0);
+        STRATUM_EXPECT_EQ(slow_step->find("fixed_tick")->number_val, 65.0);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"time_scale": 1.0})")).has_value());
+
+        // dt stepping > max_frame_dt slices cleanly without dropping frames
+        auto dt_step = sess.call_tool("runtime.step", parse_ok(R"({"dt": 0.25})"));
+        STRATUM_EXPECT_TRUE(dt_step.has_value());
+        STRATUM_EXPECT_EQ(dt_step->find("ticks_executed")->number_val, 15.0);
+        STRATUM_EXPECT_EQ(dt_step->find("fixed_tick")->number_val, 80.0);
+        const std::string state_hash_80 = dt_step->find("state_hash")->string_val;
+
+        // Zero-direction raycast rejected cleanly
+        auto bad_ray = sess.call_tool("physics.debug", parse_ok(R"({"raycast": {"origin": [0, 5, 0], "dir": [0, 0, 0]}})"));
+        STRATUM_EXPECT_FALSE(bad_ray.has_value());
+        STRATUM_EXPECT_EQ(bad_ray.error().code, ErrorCode::InvalidArgument);
+
+        // 4. physics.debug: dump bodies + controllers + on-demand raycast/sweep/overlap
+        auto pdbg = sess.call_tool("physics.debug", parse_ok(R"({
+            "raycast": {"origin": [0, 5, 0], "dir": [0, -1, 0], "max_dist": 20},
+            "sweep": {"shape": "sphere", "radius": 0.4, "start_pos": [0, 5, 0], "dir": [0, -1, 0], "max_dist": 20},
+            "overlap": {"shape": "box", "half_extents": [1, 1, 1], "pos": [0, 0, 0]}
+        })"));
+        STRATUM_EXPECT_TRUE(pdbg.has_value());
+        STRATUM_EXPECT_TRUE(pdbg->find("bodies")->array_val.size() >= 3u);
+        STRATUM_EXPECT_TRUE(pdbg->find("raycast_result")->find("hit")->bool_val);
+        STRATUM_EXPECT_EQ(pdbg->find("raycast_result")->find("entity")->string_val, std::string("Ground"));
+        STRATUM_EXPECT_TRUE(pdbg->find("sweep_result")->find("hit")->bool_val);
+        STRATUM_EXPECT_TRUE(pdbg->find("overlap_results")->array_val.size() >= 1u);
+
+        // 5. runtime.inspect
+        auto insp = sess.call_tool("runtime.inspect", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(insp.has_value());
+        STRATUM_EXPECT_EQ(insp->find("mode")->string_val, std::string("play"));
+        STRATUM_EXPECT_TRUE(insp->find("memory")->find("per_tag")->is_object());
+
+        // 6. runtime.assert: check entity_exists, grounded, contact_occurred, trigger_occurred, state_hash_eq!
+        JsonValue assert_args = parse_ok(R"({
+            "assertions": [
+                {"type": "entity_exists", "entity": "Player"},
+                {"type": "grounded", "entity": "Player", "expected": true},
+                {"type": "contact_occurred", "entity": "Ball", "expected": true},
+                {"type": "trigger_occurred", "entity": "GoalZone", "expected": true}
+            ]
+        })");
+        JsonValue hash_a = JsonValue::make_object();
+        hash_a.set("type", "state_hash_eq");
+        hash_a.set("hash", state_hash_80);
+        assert_args.find("assertions")->push_back(std::move(hash_a));
+
+        auto ares = sess.call_tool("runtime.assert", assert_args);
+        STRATUM_EXPECT_TRUE(ares.has_value());
+        STRATUM_EXPECT_TRUE(ares->find("passed")->bool_val);
+        STRATUM_EXPECT_EQ(ares->find("failed_count")->number_val, 0.0);
+
+        // 7. profiler.capture (CPU-only path: timings + MemoryTracker + process RSS)
+        auto prof = sess.call_tool("profiler.capture", parse_ok(R"({"frames": 5})"));
+        STRATUM_EXPECT_TRUE(prof.has_value());
+        STRATUM_EXPECT_FALSE(prof->find("gpu")->find("gpu_active")->bool_val);
+        STRATUM_EXPECT_TRUE(prof->find("process")->find("rss_bytes")->number_val > 0.0);
+
+        // 8. Stop Play mode: authoring SceneDocument preserved untouched + .streplay saved!
+        auto stop_res = sess.call_tool("runtime.play", parse_ok(R"({"stop": true})"));
+        STRATUM_EXPECT_TRUE(stop_res.has_value());
+        STRATUM_EXPECT_FALSE(stop_res->find("playing")->bool_val);
+        STRATUM_EXPECT_TRUE(stop_res->find("authoring_preserved")->bool_val);
+        STRATUM_EXPECT_TRUE(stop_res->find("replay_saved")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_path));
+
+        // 9. project.package -> relocatable standalone bundle!
+        JsonValue pkg_args = JsonValue::make_object();
+        pkg_args.set("out_dir", dist_dir.string());
+        auto pkg = sess.call_tool("project.package", pkg_args);
+        STRATUM_EXPECT_TRUE(pkg.has_value());
+        STRATUM_EXPECT_TRUE(pkg->find("relocatable")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "manifest.json"));
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
+    {
+        AuthoringSession sess;
+        STRATUM_EXPECT_TRUE(sess.init().has_value());
+        McpServer server(sess);
+
+        // 1. Test NDJSON framing: initialize + notification (0 output!) + ping + tools/list + error codes
+        std::string nd_in =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+            "{broken json\n"
+            "{\"jsonrpc\":\"1.0\",\"id\":4,\"method\":\"ping\"}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"unknown/method\"}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"no.such.tool\"}}\n";
+
+        std::istringstream iss(nd_in);
+        std::ostringstream oss;
+        STRATUM_EXPECT_EQ(server.serve(iss, oss), 0);
+
+        std::istringstream resp_in(oss.str());
+        std::vector<JsonValue> resps;
+        std::string line;
+        while (std::getline(resp_in, line)) {
+            if (line.empty()) continue;
+            resps.push_back(parse_ok(line));
+        }
+        // 7 responses (notification emitted NO response!)
+        STRATUM_EXPECT_EQ(resps.size(), 7u);
+        STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
+        STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
+        // tools/list MUST expose all 14 exact tools with object inputSchema!
+        const auto* tools = resps[2].find("result")->find("tools");
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 14u);
+        std::unordered_set<std::string> names;
+        for (const auto& t : tools->array_val) {
+            names.insert(t.find("name")->string_val);
+            STRATUM_EXPECT_EQ(t.find("inputSchema")->find("type")->string_val, std::string("object"));
+        }
+        for (const char* req : {"scene.query", "scene.patch", "scene.diff", "scene.rollback",
+                                "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
+                                "runtime.assert", "render.capture", "physics.debug",
+                                "profiler.capture", "editor.undo", "project.package"}) {
+            STRATUM_EXPECT_TRUE(names.contains(req));
+        }
+        // Standard JSON-RPC 2.0 error codes
+        STRATUM_EXPECT_EQ(resps[3].find("error")->find("code")->number_val, -32700.0); // Parse error
+        STRATUM_EXPECT_EQ(resps[4].find("error")->find("code")->number_val, -32600.0); // Invalid Request
+        STRATUM_EXPECT_EQ(resps[5].find("error")->find("code")->number_val, -32601.0); // Method not found
+        STRATUM_EXPECT_EQ(resps[6].find("error")->find("code")->number_val, -32602.0); // Invalid params (unknown tool)
+
+        // 2. Test LSP-style Content-Length framing (including Content-Type before Content-Length & null arguments)!
+        const std::string body = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"scene.query\",\"arguments\":null}}";
+        const std::string cl_in =
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::istringstream iss_cl(cl_in);
+        std::ostringstream oss_cl;
+        STRATUM_EXPECT_EQ(server.serve(iss_cl, oss_cl), 0);
+
+        const std::string cl_out = oss_cl.str();
+        STRATUM_EXPECT_TRUE(cl_out.starts_with("Content-Length: "));
+        const size_t sep = cl_out.find("\r\n\r\n");
+        STRATUM_EXPECT_TRUE(sep != std::string::npos);
+        const std::string resp_body = cl_out.substr(sep + 4u);
+        const JsonValue parsed_cl = parse_ok(resp_body);
+        STRATUM_EXPECT_EQ(parsed_cl.find("id")->number_val, 42.0);
+        STRATUM_EXPECT_FALSE(parsed_cl.find("result")->find("isError")->bool_val);
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0) {
+        std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}

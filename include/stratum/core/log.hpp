@@ -16,6 +16,11 @@ enum class LogLevel : uint8_t {
 void set_log_level(LogLevel level) noexcept;
 [[nodiscard]] LogLevel get_log_level() noexcept;
 
+// Forces all log levels (including Trace/Info) to stderr so stdout remains clean
+// for machine protocols such as stdio JSON-RPC 2.0 (stratum mcp).
+void set_log_stderr_only(bool enabled) noexcept;
+[[nodiscard]] bool is_log_stderr_only() noexcept;
+
 void log_message(LogLevel level, std::string_view category, std::string_view message);
 
 template <typename... Args>
@@ -51,10 +56,12 @@ inline void log_error(std::string_view category, std::format_string<Args...> fmt
 namespace stratum::core {
 using stratum::LogLevel;
 using stratum::get_log_level;
+using stratum::is_log_stderr_only;
 using stratum::log_error;
 using stratum::log_info;
 using stratum::log_message;
 using stratum::log_trace;
 using stratum::log_warn;
 using stratum::set_log_level;
+using stratum::set_log_stderr_only;
 } // namespace stratum::core

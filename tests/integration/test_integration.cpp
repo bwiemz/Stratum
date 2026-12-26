@@ -6,6 +6,9 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
+#include "stratum/mcp/authoring_api.hpp"
+#include "stratum/mcp/gpu_backend.hpp"
+#include "stratum/mcp/mcp_server.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
@@ -4083,6 +4086,125 @@ scene "Rank9HudArena" {
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::UI).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank10_mcp_authoring_api_gpu_capture_editor_and_cli_e2e) {
+    TempDir tmp("rank10_chained_e2e");
+    const fs::path scene_path = tmp.path / "mcp_chain.stscene";
+    const fs::path ppm_a = tmp.path / "mcp_cap_a.ppm";
+    const fs::path ppm_b = tmp.path / "mcp_cap_b.ppm";
+    const fs::path dist_dir = tmp.path / "mcp_dist";
+
+    write_file_text(scene_path, R"stscene(
+scene "Rank10Chain" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3.0, 9.0], look_at: [0, 0.6, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Ground" {
+    pos: [0, -0.5, 0], scale: [20, 1, 20]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.6 }
+    physics: { body: static, shape: box, half_extents: [10, 0.5, 10] }
+  }
+}
+)stscene");
+
+    // 1. CLI `stratum tool` shares exact AuthoringSession implementation
+    {
+        std::string tool_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "tool", "scene.query", "--scene", scene_path.string()
+        }, {}, &tool_out), 0);
+        auto parsed = stratum::scene::parse_json(tool_out);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        STRATUM_EXPECT_EQ(parsed->find("entity_count")->number_val, 1.0);
+    }
+
+    // 2. EditorApp shared structured authoring API (`apply_scene_patch` + `query_scene_structured`)
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 320;
+        ecfg.height = 240;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = true;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        auto patch = stratum::scene::parse_json(R"({
+            "label": "AddHeroAndController",
+            "ops": [
+                {"op": "add", "name": "Hero", "pos": [0, 1.2, 0], "mesh": "proc://cube",
+                 "material": {"albedo": [0.25, 0.75, 0.95, 1.0], "roughness": 0.35},
+                 "character_controller": {"radius": 0.35, "half_height": 0.55}}
+            ]
+        })");
+        STRATUM_EXPECT_TRUE(patch.has_value());
+        auto pr = app.apply_scene_patch(*patch);
+        STRATUM_EXPECT_TRUE(pr.has_value());
+        STRATUM_EXPECT_TRUE(pr->find("applied")->bool_val);
+
+        auto qr = app.query_scene_structured();
+        STRATUM_EXPECT_TRUE(qr.has_value());
+        STRATUM_EXPECT_EQ(qr->find("entity_count")->number_val, 2.0);
+        app.shutdown();
+    }
+
+    // 3. AuthoringSession with Vulkan GPU backend: HUD patch + Play/Step + Assert + GPU render.capture + package
+    {
+        stratum::mcp::AuthoringSession sess;
+        sess.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+        stratum::mcp::AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        auto hud_patch = stratum::scene::parse_json(R"({
+            "ops": [
+                {"op": "add_ui", "kind": "panel", "name": "TopHud", "pos": [10, 10], "size": [180, 44], "color": [0.1, 0.14, 0.22, 0.9]},
+                {"op": "add_ui", "kind": "label", "name": "TopTxt", "parent": "TopHud", "pos": [10, 12], "text": "CHAIN OK", "color": [1.0, 0.95, 0.4, 1.0]}
+            ]
+        })");
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", *hud_patch).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", stratum::scene::JsonValue::make_object()).has_value());
+
+        auto step_args = stratum::scene::parse_json(R"({"ticks": 30, "inputs": [{"entity": "Hero", "move_vel": [1.5, -3.0, 0.0]}]})");
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.step", *step_args).has_value());
+
+        auto asrt_args = stratum::scene::parse_json(R"({"assertions": [{"type": "grounded", "entity": "Hero", "expected": true}]})");
+        auto asrt = sess.call_tool("runtime.assert", *asrt_args);
+        STRATUM_EXPECT_TRUE(asrt.has_value() && asrt->find("passed")->bool_val);
+
+        stratum::scene::JsonValue c1 = stratum::scene::JsonValue::make_object();
+        c1.set("out_path", ppm_a.string());
+        c1.set("width", 320);
+        c1.set("height", 240);
+        auto r1 = sess.call_tool("render.capture", c1);
+        STRATUM_EXPECT_TRUE(r1.has_value() && r1->find("has_ui_overlay")->bool_val);
+
+        stratum::scene::JsonValue c2 = stratum::scene::JsonValue::make_object();
+        c2.set("out_path", ppm_b.string());
+        c2.set("width", 320);
+        c2.set("height", 240);
+        c2.set("reference_path", ppm_a.string());
+        auto r2 = sess.call_tool("render.capture", c2);
+        STRATUM_EXPECT_TRUE(r2.has_value());
+        STRATUM_EXPECT_NEAR(r2->find("diff")->find("ssim")->number_val, 1.0, 1e-6);
+
+        auto stop_args = stratum::scene::parse_json(R"({"stop": true})");
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", *stop_args).has_value());
+
+        stratum::scene::JsonValue pkg = stratum::scene::JsonValue::make_object();
+        pkg.set("out_dir", dist_dir.string());
+        auto pr = sess.call_tool("project.package", pkg);
+        STRATUM_EXPECT_TRUE(pr.has_value() && pr->find("relocatable")->bool_val);
+
+        sess.shutdown();
+    }
+
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 

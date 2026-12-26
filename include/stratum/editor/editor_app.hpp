@@ -126,6 +126,11 @@ public:
                                                std::string_view field_path);
     [[nodiscard]] Status commit_inspector_mutation();
 
+    // Rank 10 shared structured Authoring API hooks (identical StagedScene + UndoStack path as CLI/MCP)
+    [[nodiscard]] Result<scene::JsonValue> query_scene_structured(
+        const scene::JsonValue& args = scene::JsonValue::make_object()) const;
+    [[nodiscard]] Result<scene::JsonValue> apply_scene_patch(const scene::JsonValue& args);
+
     // Single & multi-selection + viewport marquee selection
     void select_entity(std::string_view name);
     void select_entity(ecs::Entity entity);

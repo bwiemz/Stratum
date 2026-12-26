@@ -1,0 +1,393 @@
+#include "stratum/mcp/gpu_backend.hpp"
+
+#include "stratum/ecs/components.hpp"
+#include "stratum/render/renderer.hpp"
+#include "stratum/test/image_regression.hpp"
+#include "stratum/ui/ui_renderer.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <vector>
+
+namespace stratum::mcp {
+
+namespace {
+
+Quat make_look_at_quat(Float3 pos, Float3 target) noexcept {
+    Vec3 fwd = Vec3(target) - Vec3(pos);
+    const float len = fwd.length();
+    if (len <= 1e-6f) {
+        return Quat::identity();
+    }
+    fwd = fwd * (1.0f / len);
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    if (std::abs(dot(fwd, up)) > 0.99f) {
+        up = Vec3(0.0f, 0.0f, -1.0f);
+    }
+    const Vec3 right = normalize(cross(fwd, up));
+    const Vec3 cam_up = cross(right, fwd);
+    const Vec3 z = -fwd;
+
+    const float m00 = right.x, m01 = cam_up.x, m02 = z.x;
+    const float m10 = right.y, m11 = cam_up.y, m12 = z.y;
+    const float m20 = right.z, m21 = cam_up.z, m22 = z.z;
+    const float tr = m00 + m11 + m22;
+    Quat q;
+    if (tr > 0.0f) {
+        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+        q = Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s);
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q = Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s);
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q = Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s);
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q = Quat((m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s);
+    }
+    return normalize(q);
+}
+
+class CameraOverrideGuard {
+public:
+    CameraOverrideGuard(ecs::World& world) noexcept : world_(world) {}
+
+    ~CameraOverrideGuard() noexcept {
+        if (temp_cam_.is_valid() && world_.is_alive(temp_cam_)) {
+            world_.destroy_entity(temp_cam_);
+        }
+        for (const auto& [e, prev_primary] : saved_primaries_) {
+            if (auto* cam = world_.get<ecs::CameraComponent>(e)) {
+                cam->primary = prev_primary;
+            }
+        }
+        ecs::propagate_transforms(world_);
+    }
+
+    Result<std::string> apply(const scene::SceneDocument& doc, const RenderCaptureRequest& req) {
+        // Save all existing camera primary flags
+        world_.each<ecs::CameraComponent>([&](ecs::Entity e, ecs::CameraComponent& c) {
+            saved_primaries_.emplace_back(e, c.primary);
+        });
+
+        if (req.has_custom_pose) {
+            for (const auto& [e, _] : saved_primaries_) {
+                if (auto* c = world_.get<ecs::CameraComponent>(e)) c->primary = false;
+            }
+            temp_cam_ = world_.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = req.pos;
+            tf.rotation = make_look_at_quat(req.pos, req.look_at);
+            tf.dirty = true;
+            world_.add_component(temp_cam_, tf);
+            world_.add_component(temp_cam_, ecs::CameraComponent{req.fov, req.near_z, req.far_z, true});
+            ecs::propagate_transforms(world_);
+            return "<custom>";
+        }
+
+        if (!req.camera_name.empty()) {
+            // Find matching camera entity by NameComponent
+            ecs::Entity found = ecs::Entity::null();
+            world_.each<ecs::CameraComponent>([&](ecs::Entity e, ecs::CameraComponent&) {
+                if (const auto* nc = world_.get<ecs::NameComponent>(e); nc && nc->name == req.camera_name) {
+                    found = e;
+                }
+            });
+            if (found.is_valid()) {
+                for (const auto& [e, _] : saved_primaries_) {
+                    if (auto* c = world_.get<ecs::CameraComponent>(e)) c->primary = (e == found);
+                }
+                ecs::propagate_transforms(world_);
+                return req.camera_name;
+            }
+            // Fallback: check SceneDocument cameras in case camera wasn't instantiated yet
+            for (const auto& sc : doc.cameras) {
+                if (sc.name == req.camera_name) {
+                    for (const auto& [e, _] : saved_primaries_) {
+                        if (auto* c = world_.get<ecs::CameraComponent>(e)) c->primary = false;
+                    }
+                    temp_cam_ = world_.create_entity();
+                    ecs::TransformComponent tf{};
+                    tf.position = sc.pos;
+                    tf.rotation = make_look_at_quat(sc.pos, sc.look_at);
+                    tf.dirty = true;
+                    world_.add_component(temp_cam_, tf);
+                    world_.add_component(temp_cam_, ecs::CameraComponent{sc.fov, sc.near_z, sc.far_z, true});
+                    ecs::propagate_transforms(world_);
+                    return sc.name;
+                }
+            }
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Camera not found: " + req.camera_name));
+        }
+
+        // Ensure at least one camera exists so capture never fails on an empty scene
+        if (saved_primaries_.empty()) {
+            temp_cam_ = world_.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = {0.0f, 3.0f, 8.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 0.0f, 0.0f});
+            tf.dirty = true;
+            world_.add_component(temp_cam_, tf);
+            world_.add_component(temp_cam_, ecs::CameraComponent{60.0f, 0.1f, 500.0f, true});
+            ecs::propagate_transforms(world_);
+            return "<default>";
+        }
+
+        for (const auto& [e, was_primary] : saved_primaries_) {
+            if (was_primary) {
+                if (const auto* nc = world_.get<ecs::NameComponent>(e)) {
+                    return nc->name;
+                }
+                return "PrimaryCamera";
+            }
+        }
+        // Fallback when cameras exist in the world but none had primary=true
+        const ecs::Entity first_cam = saved_primaries_.front().first;
+        if (auto* c = world_.get<ecs::CameraComponent>(first_cam)) {
+            c->primary = true;
+        }
+        if (const auto* nc = world_.get<ecs::NameComponent>(first_cam)) {
+            return nc->name;
+        }
+        return "PrimaryCamera";
+    }
+
+private:
+    ecs::World& world_;
+    std::vector<std::pair<ecs::Entity, bool>> saved_primaries_;
+    ecs::Entity temp_cam_ = ecs::Entity::null();
+};
+
+class VulkanMcpBackend final : public IMcpGpuBackend {
+public:
+    Result<RenderCaptureResponse> capture_render(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        const RenderCaptureRequest& req) override {
+        if (req.out_path.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "render.capture requires 'out_path'"));
+        }
+        const uint32_t w = std::clamp(req.width, 16u, 4096u);
+        const uint32_t h = std::clamp(req.height, 16u, 4096u);
+
+        CameraOverrideGuard cam_guard(world);
+        auto cam_res = cam_guard.apply(doc, req);
+        if (!cam_res) {
+            return std::unexpected(cam_res.error());
+        }
+        const std::string camera_used = std::move(*cam_res);
+
+        render::RendererConfig rcfg = req.nextgen
+            ? render::RendererConfig::nextgen_defaults()
+            : render::RendererConfig{};
+        rcfg.headless = true;
+        rcfg.width = w;
+        rcfg.height = h;
+        rcfg.enable_validation = false;
+        rcfg.enable_taa = false; // Deterministic static capture
+
+        render::Renderer renderer;
+        if (auto st = renderer.init(rcfg); !st) {
+            return std::unexpected(st.error());
+        }
+
+        ui::UiRenderer ui_ren;
+        uint32_t ov_handle = 0u;
+        bool has_ui_overlay = false;
+        struct UiOverlayBind {
+            ui::UiRenderer* ren;
+            const ui::UiDrawList* dl;
+            uint32_t frame;
+        } ui_bind{&ui_ren, nullptr, 0u};
+
+        if (ui_ctx && ui_ctx->is_initialized()) {
+            ui_ctx->layout_and_build(w, h);
+            if (!ui_ctx->draw_list().empty()) {
+                auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer.context());
+                if (auto st = ui_ren.init(vk_ctx, ui_ctx->font()); !st) {
+                    renderer.shutdown();
+                    return std::unexpected(st.error());
+                }
+                if (auto st = ui_ren.prepare_textures(ui_ctx->draw_list(), &assets); !st) {
+                    ui_ren.shutdown();
+                    renderer.shutdown();
+                    return std::unexpected(st.error());
+                }
+                ui_bind.dl = &ui_ctx->draw_list();
+                ov_handle = renderer.add_overlay_callback(
+                    [](const render::OverlayRenderContext& ctx, void* ud) {
+                        auto* b = static_cast<UiOverlayBind*>(ud);
+                        if (b && b->ren && b->dl) {
+                            (void)b->ren->render(ctx, *b->dl, b->frame++);
+                        }
+                    },
+                    &ui_bind, 0);
+                has_ui_overlay = (ov_handle != 0u);
+            }
+        }
+
+        const uint32_t warmup_frames = req.nextgen ? 2u : 1u;
+        Status render_st{};
+        for (uint32_t f = 0; f < warmup_frames; ++f) {
+            auto rres = renderer.render_world(world, assets);
+            if (!rres) {
+                render_st = std::unexpected(rres.error());
+                break;
+            }
+        }
+        if (render_st) {
+            if (req.out_path.has_parent_path()) {
+                std::error_code ec;
+                std::filesystem::create_directories(req.out_path.parent_path(), ec);
+            }
+            render_st = renderer.dump_ppm(req.out_path);
+        }
+
+        if (ov_handle != 0u) {
+            renderer.remove_overlay_callback(ov_handle);
+        }
+        ui_ren.shutdown();
+        renderer.shutdown();
+
+        if (!render_st) {
+            return std::unexpected(render_st.error());
+        }
+
+        RenderCaptureResponse resp{};
+        resp.output_path = req.out_path;
+        resp.width = w;
+        resp.height = h;
+        resp.camera_used = camera_used;
+        resp.has_ui_overlay = has_ui_overlay;
+
+        if (!req.reference_path.empty()) {
+            auto cmp = test::compare_ppm(req.out_path, req.reference_path);
+            if (!cmp) {
+                return std::unexpected(cmp.error());
+            }
+            resp.has_diff = true;
+            resp.dimensions_match = cmp->dimensions_match;
+            resp.ssim = cmp->ssim;
+            resp.psnr_db = cmp->psnr_db;
+            resp.mae = cmp->mae;
+            resp.max_channel_diff = cmp->max_channel_diff;
+
+            if (!req.diff_out_path.empty() && cmp->dimensions_match) {
+                auto a_img = test::load_ppm(req.out_path);
+                auto r_img = test::load_ppm(req.reference_path);
+                if (a_img && r_img) {
+                    (void)test::write_diff_ppm(req.diff_out_path, *a_img, *r_img);
+                }
+            }
+        }
+
+        return resp;
+    }
+
+    Result<GpuProfileSample> profile_frames(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        uint32_t frames,
+        uint32_t width,
+        uint32_t height,
+        bool nextgen) override {
+        const uint32_t w = std::clamp(width, 16u, 4096u);
+        const uint32_t h = std::clamp(height, 16u, 4096u);
+        const uint32_t n = std::clamp(frames, 1u, 300u);
+
+        // Ensure at least one camera exists even on empty scenes (restored cleanly on exit).
+        CameraOverrideGuard cam_guard(world);
+        RenderCaptureRequest def_req{};
+        if (auto cam_st = cam_guard.apply(doc, def_req); !cam_st) {
+            return std::unexpected(cam_st.error());
+        }
+
+        render::RendererConfig rcfg = nextgen
+            ? render::RendererConfig::nextgen_defaults()
+            : render::RendererConfig{};
+        rcfg.headless = true;
+        rcfg.width = w;
+        rcfg.height = h;
+        rcfg.enable_validation = false;
+
+        render::Renderer renderer;
+        if (auto st = renderer.init(rcfg); !st) {
+            return std::unexpected(st.error());
+        }
+
+        ui::UiRenderer ui_ren;
+        uint32_t ov_handle = 0u;
+        struct UiOverlayBind {
+            ui::UiRenderer* ren;
+            const ui::UiDrawList* dl;
+            uint32_t frame;
+        } ui_bind{&ui_ren, nullptr, 0u};
+
+        if (ui_ctx && ui_ctx->is_initialized()) {
+            ui_ctx->layout_and_build(w, h);
+            if (!ui_ctx->draw_list().empty()) {
+                auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer.context());
+                if (ui_ren.init(vk_ctx, ui_ctx->font()) &&
+                    ui_ren.prepare_textures(ui_ctx->draw_list(), &assets)) {
+                    ui_bind.dl = &ui_ctx->draw_list();
+                    ov_handle = renderer.add_overlay_callback(
+                        [](const render::OverlayRenderContext& ctx, void* ud) {
+                            auto* b = static_cast<UiOverlayBind*>(ud);
+                            if (b && b->ren && b->dl) {
+                                (void)b->ren->render(ctx, *b->dl, b->frame++);
+                            }
+                        },
+                        &ui_bind, 0);
+                }
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        render::FrameStats last_stats{};
+        for (uint32_t i = 0; i < n; ++i) {
+            auto rres = renderer.render_world(world, assets);
+            if (!rres) {
+                if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
+                ui_ren.shutdown();
+                renderer.shutdown();
+                return std::unexpected(rres.error());
+            }
+            last_stats = *rres;
+        }
+        (void)renderer.flush_and_readback_stats(last_stats);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        const rhi::VramStats vram = renderer.vram_stats();
+        if (ov_handle != 0u) {
+            renderer.remove_overlay_callback(ov_handle);
+        }
+        ui_ren.shutdown();
+        renderer.shutdown();
+
+        const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        GpuProfileSample sample{};
+        sample.gpu_active = true;
+        sample.frames = n;
+        sample.avg_frame_ms = total_ms / static_cast<double>(n);
+        sample.avg_gpu_ms = static_cast<double>(last_stats.total_gpu_ms);
+        sample.main_draws = last_stats.main_visible_draws;
+        sample.shadow_draws = last_stats.shadow_visible_draws;
+        sample.vram_used_bytes = vram.tracked_used_bytes;
+        sample.vram_budget_bytes = vram.driver_budget_bytes;
+        return sample;
+    }
+};
+
+} // namespace
+
+std::unique_ptr<IMcpGpuBackend> create_vulkan_mcp_backend() {
+    return std::make_unique<VulkanMcpBackend>();
+}
+
+} // namespace stratum::mcp

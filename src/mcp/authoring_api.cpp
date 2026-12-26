@@ -1,0 +1,3934 @@
+#include "stratum/mcp/authoring_api.hpp"
+
+#include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
+#include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/physics/queries.hpp"
+#include "stratum/platform/stats.hpp"
+#include "stratum/scene/gltf_import.hpp"
+#include "stratum/scene/prefab.hpp"
+#include "stratum/scene/scene_migration.hpp"
+#include "stratum/scene/scene_transaction.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <format>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <unordered_set>
+
+namespace stratum::mcp {
+
+namespace {
+
+using scene::JsonValue;
+
+// --- Safe JSON helpers (bounds + finiteness checked; zero float-cast-overflow UB) ---
+
+bool try_get_f64(const JsonValue* v, double& out) noexcept {
+    if (!v || !v->is_number() || !std::isfinite(v->number_val)) return false;
+    out = v->number_val;
+    return true;
+}
+
+bool try_get_f32(const JsonValue* v, float& out) noexcept {
+    double d = 0.0;
+    if (!try_get_f64(v, d)) return false;
+    if (d < -static_cast<double>(std::numeric_limits<float>::max()) ||
+        d >  static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
+    }
+    out = static_cast<float>(d);
+    return true;
+}
+
+bool try_get_u32(const JsonValue* v, uint32_t& out) noexcept {
+    double d = 0.0;
+    if (!try_get_f64(v, d)) return false;
+    if (d < 0.0 || d > static_cast<double>(std::numeric_limits<uint32_t>::max()) || std::floor(d) != d) {
+        return false;
+    }
+    out = static_cast<uint32_t>(d);
+    return true;
+}
+
+bool try_get_i32(const JsonValue* v, int32_t& out) noexcept {
+    double d = 0.0;
+    if (!try_get_f64(v, d)) return false;
+    if (d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        d > static_cast<double>(std::numeric_limits<int32_t>::max()) ||
+        std::floor(d) != d) {
+        return false;
+    }
+    out = static_cast<int32_t>(d);
+    return true;
+}
+
+bool try_get_u64(const JsonValue* v, uint64_t& out) noexcept {
+    if (!v) return false;
+    if (v->is_string()) {
+        std::string_view sv = v->string_val;
+        int base = 10;
+        if (sv.starts_with("0x") || sv.starts_with("0X")) {
+            sv.remove_prefix(2);
+            base = 16;
+        }
+        if (sv.empty()) return false;
+        uint64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed, base);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) return false;
+        out = parsed;
+        return true;
+    }
+    double d = 0.0;
+    if (!try_get_f64(v, d)) return false;
+    if (d < 0.0 || d > 9007199254740991.0 || std::floor(d) != d) return false;
+    out = static_cast<uint64_t>(d);
+    return true;
+}
+
+bool try_get_bool(const JsonValue* v, bool& out) noexcept {
+    if (!v || !v->is_bool()) return false;
+    out = v->bool_val;
+    return true;
+}
+
+bool try_get_str(const JsonValue* v, std::string& out) {
+    if (!v || !v->is_string()) return false;
+    out = v->string_val;
+    return true;
+}
+
+bool try_get_float2(const JsonValue* v, Float2& out) noexcept {
+    if (!v || !v->is_array() || v->array_val.size() != 2u) return false;
+    float x = 0.0f, y = 0.0f;
+    if (!try_get_f32(&v->array_val[0], x) || !try_get_f32(&v->array_val[1], y)) return false;
+    out = Float2{x, y};
+    return true;
+}
+
+bool try_get_float3(const JsonValue* v, Float3& out) noexcept {
+    if (!v || !v->is_array() || v->array_val.size() != 3u) return false;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!try_get_f32(&v->array_val[0], x) ||
+        !try_get_f32(&v->array_val[1], y) ||
+        !try_get_f32(&v->array_val[2], z)) {
+        return false;
+    }
+    out = Float3{x, y, z};
+    return true;
+}
+
+bool try_get_float4(const JsonValue* v, Float4& out) noexcept {
+    if (!v || !v->is_array() || (v->array_val.size() != 3u && v->array_val.size() != 4u)) return false;
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+    if (!try_get_f32(&v->array_val[0], x) ||
+        !try_get_f32(&v->array_val[1], y) ||
+        !try_get_f32(&v->array_val[2], z)) {
+        return false;
+    }
+    if (v->array_val.size() == 4u && !try_get_f32(&v->array_val[3], w)) return false;
+    out = Float4{x, y, z, w};
+    return true;
+}
+
+JsonValue float3_to_json(Float3 v) {
+    JsonValue a = JsonValue::make_array();
+    a.push_back(v.x);
+    a.push_back(v.y);
+    a.push_back(v.z);
+    return a;
+}
+
+JsonValue vec3_to_json(Vec3 v) {
+    return float3_to_json(v.to_float3());
+}
+
+JsonValue quat_to_json(Quat q) {
+    JsonValue a = JsonValue::make_array();
+    a.push_back(q.x);
+    a.push_back(q.y);
+    a.push_back(q.z);
+    a.push_back(q.w);
+    return a;
+}
+
+JsonValue float4_to_json(Float4 v) {
+    JsonValue a = JsonValue::make_array();
+    a.push_back(v.x);
+    a.push_back(v.y);
+    a.push_back(v.z);
+    a.push_back(v.w);
+    return a;
+}
+
+std::string hex_u64(uint64_t h) {
+    return std::format("0x{:016x}", h);
+}
+
+const char* body_type_str(ecs::BodyType t) noexcept {
+    switch (t) {
+        case ecs::BodyType::Static: return "static";
+        case ecs::BodyType::Dynamic: return "dynamic";
+        case ecs::BodyType::Kinematic: return "kinematic";
+    }
+    return "static";
+}
+
+bool parse_body_type(std::string_view s, ecs::BodyType& out) noexcept {
+    if (s == "static") { out = ecs::BodyType::Static; return true; }
+    if (s == "dynamic") { out = ecs::BodyType::Dynamic; return true; }
+    if (s == "kinematic") { out = ecs::BodyType::Kinematic; return true; }
+    return false;
+}
+
+const char* shape_type_str(ecs::ShapeType t) noexcept {
+    switch (t) {
+        case ecs::ShapeType::Box: return "box";
+        case ecs::ShapeType::Sphere: return "sphere";
+        case ecs::ShapeType::Capsule: return "capsule";
+        case ecs::ShapeType::Plane: return "plane";
+    }
+    return "box";
+}
+
+bool parse_shape_type(std::string_view s, ecs::ShapeType& out) noexcept {
+    if (s == "box") { out = ecs::ShapeType::Box; return true; }
+    if (s == "sphere") { out = ecs::ShapeType::Sphere; return true; }
+    if (s == "capsule") { out = ecs::ShapeType::Capsule; return true; }
+    if (s == "plane") { out = ecs::ShapeType::Plane; return true; }
+    return false;
+}
+
+const char* joint_type_str(physics::JointType t) noexcept {
+    switch (t) {
+        case physics::JointType::Fixed: return "fixed";
+        case physics::JointType::Distance: return "distance";
+        case physics::JointType::Hinge: return "hinge";
+        case physics::JointType::BallSocket: return "ball_socket";
+        case physics::JointType::Slider: return "slider";
+    }
+    return "fixed";
+}
+
+const char* event_type_str(physics::ContactEventType t) noexcept {
+    switch (t) {
+        case physics::ContactEventType::Enter: return "enter";
+        case physics::ContactEventType::Stay: return "stay";
+        case physics::ContactEventType::Exit: return "exit";
+    }
+    return "enter";
+}
+
+bool parse_compression(std::string_view s, assets::TextureCompression& out) noexcept {
+    if (s.empty() || s == "none" || s == "rgba8") { out = assets::TextureCompression::None; return true; }
+    if (s == "bc1") { out = assets::TextureCompression::BC1; return true; }
+    if (s == "bc3") { out = assets::TextureCompression::BC3; return true; }
+    if (s == "bc5") { out = assets::TextureCompression::BC5; return true; }
+    return false;
+}
+
+bool parse_action_id(std::string_view s, platform::ActionId& out) noexcept {
+    if (s == "MoveForward") { out = platform::ActionId::MoveForward; return true; }
+    if (s == "MoveBackward") { out = platform::ActionId::MoveBackward; return true; }
+    if (s == "MoveLeft") { out = platform::ActionId::MoveLeft; return true; }
+    if (s == "MoveRight") { out = platform::ActionId::MoveRight; return true; }
+    if (s == "Jump") { out = platform::ActionId::Jump; return true; }
+    if (s == "Fire") { out = platform::ActionId::Fire; return true; }
+    if (s == "Boost") { out = platform::ActionId::Boost; return true; }
+    if (s == "Quit") { out = platform::ActionId::Quit; return true; }
+    if (s == "Custom0") { out = platform::ActionId::Custom0; return true; }
+    if (s == "Custom1") { out = platform::ActionId::Custom1; return true; }
+    return false;
+}
+
+bool parse_axis_id(std::string_view s, platform::AxisId& out) noexcept {
+    if (s == "MoveX") { out = platform::AxisId::MoveX; return true; }
+    if (s == "MoveY") { out = platform::AxisId::MoveY; return true; }
+    if (s == "LookX") { out = platform::AxisId::LookX; return true; }
+    if (s == "LookY") { out = platform::AxisId::LookY; return true; }
+    if (s == "Zoom") { out = platform::AxisId::Zoom; return true; }
+    return false;
+}
+
+std::string_view memory_tag_name(MemoryTag tag) noexcept {
+    switch (tag) {
+        case MemoryTag::Core: return "Core";
+        case MemoryTag::ECS: return "ECS";
+        case MemoryTag::Render: return "Render";
+        case MemoryTag::Physics: return "Physics";
+        case MemoryTag::Assets: return "Assets";
+        case MemoryTag::Scene: return "Scene";
+        case MemoryTag::Temp: return "Temp";
+        case MemoryTag::Animation: return "Animation";
+        case MemoryTag::Editor: return "Editor";
+        case MemoryTag::Audio: return "Audio";
+        case MemoryTag::Scripting: return "Scripting";
+        case MemoryTag::Network: return "Network";
+        case MemoryTag::UI: return "UI";
+        case MemoryTag::Count: return "Count";
+    }
+    return "Unknown";
+}
+
+bool parse_memory_tag(std::string_view s, MemoryTag& out) noexcept {
+    for (size_t i = 0; i < static_cast<size_t>(MemoryTag::Count); ++i) {
+        const auto tag = static_cast<MemoryTag>(i);
+        if (memory_tag_name(tag) == s) {
+            out = tag;
+            return true;
+        }
+    }
+    return false;
+}
+
+JsonValue memory_tracker_to_json() {
+    JsonValue mem = JsonValue::make_object();
+    mem.set("total_live_bytes", MemoryTracker::total_live_bytes());
+    JsonValue per_tag = JsonValue::make_object();
+    for (size_t i = 0; i < static_cast<size_t>(MemoryTag::Count); ++i) {
+        const auto tag = static_cast<MemoryTag>(i);
+        const TagStats st = MemoryTracker::stats(tag);
+        JsonValue t = JsonValue::make_object();
+        t.set("current_bytes", st.current_bytes);
+        t.set("peak_bytes", st.peak_bytes);
+        t.set("alloc_count", st.total_allocs);
+        t.set("free_count", st.total_frees);
+        per_tag.set(memory_tag_name(tag), std::move(t));
+    }
+    mem.set("per_tag", std::move(per_tag));
+    return mem;
+}
+
+JsonValue camera_to_json(const scene::SceneCamera& c) {
+    JsonValue j = JsonValue::make_object();
+    j.set("name", c.name);
+    j.set("pos", float3_to_json(c.pos));
+    j.set("look_at", float3_to_json(c.look_at));
+    j.set("fov", c.fov);
+    j.set("near", c.near_z);
+    j.set("far", c.far_z);
+    j.set("primary", c.primary);
+    return j;
+}
+
+Result<scene::SceneCamera> camera_from_json(const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Camera definition must be an object"));
+    }
+    scene::SceneCamera c{};
+    if (!try_get_str(j.find("name"), c.name) || c.name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Camera requires non-empty 'name'"));
+    }
+    if (const auto* v = j.find("pos")) {
+        if (!try_get_float3(v, c.pos)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'pos'"));
+    }
+    if (const auto* v = j.find("look_at")) {
+        if (!try_get_float3(v, c.look_at)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'look_at'"));
+    }
+    if (const auto* v = j.find("fov")) {
+        if (!try_get_f32(v, c.fov) || c.fov <= 1.0f || c.fov >= 179.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'fov'"));
+        }
+    }
+    if (const auto* v = j.find("near")) {
+        if (!try_get_f32(v, c.near_z) || c.near_z <= 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'near'"));
+        }
+    }
+    if (const auto* v = j.find("far")) {
+        if (!try_get_f32(v, c.far_z) || c.far_z <= c.near_z) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'far'"));
+        }
+    }
+    if (const auto* v = j.find("primary")) {
+        if (!try_get_bool(v, c.primary)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid camera 'primary'"));
+        }
+    }
+    return c;
+}
+
+JsonValue light_to_json(const scene::SceneLight& l) {
+    JsonValue j = JsonValue::make_object();
+    j.set("name", l.name);
+    j.set("type", l.type);
+    j.set("dir", float3_to_json(l.dir));
+    j.set("pos", float3_to_json(l.pos));
+    j.set("color", float3_to_json(l.color));
+    j.set("intensity", l.intensity);
+    j.set("range", l.range);
+    j.set("inner_cone_deg", l.inner_cone_deg);
+    j.set("outer_cone_deg", l.outer_cone_deg);
+    return j;
+}
+
+Result<scene::SceneLight> light_from_json(const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Light definition must be an object"));
+    }
+    scene::SceneLight l{};
+    if (!try_get_str(j.find("name"), l.name) || l.name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Light requires non-empty 'name'"));
+    }
+    if (const auto* v = j.find("type")) {
+        if (!try_get_str(v, l.type)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'type'"));
+    }
+    if (const auto* v = j.find("dir")) {
+        if (!try_get_float3(v, l.dir)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'dir'"));
+    }
+    if (const auto* v = j.find("pos")) {
+        if (!try_get_float3(v, l.pos)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'pos'"));
+    }
+    if (const auto* v = j.find("color")) {
+        if (!try_get_float3(v, l.color)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'color'"));
+    }
+    if (const auto* v = j.find("intensity")) {
+        if (!try_get_f32(v, l.intensity) || l.intensity < 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'intensity'"));
+        }
+    }
+    if (const auto* v = j.find("range")) {
+        if (!try_get_f32(v, l.range) || l.range < 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'range'"));
+        }
+    }
+    if (const auto* v = j.find("inner_cone_deg")) {
+        if (!try_get_f32(v, l.inner_cone_deg)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'inner_cone_deg'"));
+        }
+    }
+    if (const auto* v = j.find("outer_cone_deg")) {
+        if (!try_get_f32(v, l.outer_cone_deg)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'outer_cone_deg'"));
+        }
+    }
+    return l;
+}
+
+Status parse_material_patch(scene::SceneMaterial& m, const JsonValue& j) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "material must be an object"));
+    if (const auto* v = j.find("albedo")) {
+        if (!try_get_float4(v, m.albedo)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.albedo"));
+    }
+    if (const auto* v = j.find("roughness")) {
+        if (!try_get_f32(v, m.roughness)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.roughness"));
+    }
+    if (const auto* v = j.find("metallic")) {
+        if (!try_get_f32(v, m.metallic)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.metallic"));
+    }
+    if (const auto* v = j.find("emissive")) {
+        if (!try_get_f32(v, m.emissive)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.emissive"));
+    }
+    if (const auto* v = j.find("flags")) {
+        if (!try_get_u32(v, m.flags)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.flags"));
+    }
+    if (const auto* v = j.find("albedo_tex")) {
+        if (!try_get_str(v, m.albedo_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.albedo_tex"));
+    }
+    if (const auto* v = j.find("normal_tex")) {
+        if (!try_get_str(v, m.normal_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.normal_tex"));
+    }
+    if (const auto* v = j.find("orm_tex")) {
+        if (!try_get_str(v, m.orm_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.orm_tex"));
+    }
+    if (const auto* v = j.find("emissive_tex")) {
+        if (!try_get_str(v, m.emissive_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.emissive_tex"));
+    }
+    return {};
+}
+
+Status parse_physics_patch(scene::ScenePhysics& p, const JsonValue& j) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "physics must be an object"));
+    if (const auto* v = j.find("body")) {
+        std::string s;
+        if (!try_get_str(v, s) || !parse_body_type(s, p.body)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.body"));
+        }
+    }
+    if (const auto* v = j.find("shape")) {
+        std::string s;
+        if (!try_get_str(v, s) || !parse_shape_type(s, p.shape)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.shape"));
+        }
+    }
+    if (const auto* v = j.find("mass")) {
+        if (!try_get_f32(v, p.mass) || p.mass < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.mass"));
+    }
+    if (const auto* v = j.find("restitution")) {
+        if (!try_get_f32(v, p.restitution)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.restitution"));
+    }
+    if (const auto* v = j.find("friction")) {
+        if (!try_get_f32(v, p.friction)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.friction"));
+    }
+    if (const auto* v = j.find("linear_damping")) {
+        if (!try_get_f32(v, p.linear_damping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.linear_damping"));
+    }
+    if (const auto* v = j.find("angular_damping")) {
+        if (!try_get_f32(v, p.angular_damping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.angular_damping"));
+    }
+    if (const auto* v = j.find("half_extents")) {
+        if (!try_get_float3(v, p.half_extents)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.half_extents"));
+    }
+    if (const auto* v = j.find("radius")) {
+        if (!try_get_f32(v, p.radius) || p.radius <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.radius"));
+    }
+    if (const auto* v = j.find("half_height")) {
+        if (!try_get_f32(v, p.half_height) || p.half_height < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.half_height"));
+    }
+    if (const auto* v = j.find("plane_normal")) {
+        if (!try_get_float3(v, p.plane_normal)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.plane_normal"));
+    }
+    if (const auto* v = j.find("plane_offset")) {
+        if (!try_get_f32(v, p.plane_offset)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.plane_offset"));
+    }
+    if (const auto* v = j.find("collision_layer")) {
+        if (!try_get_u32(v, p.collision_layer)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.collision_layer"));
+    }
+    if (const auto* v = j.find("collision_mask")) {
+        if (!try_get_u32(v, p.collision_mask)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.collision_mask"));
+    }
+    if (const auto* v = j.find("is_trigger")) {
+        if (!try_get_bool(v, p.is_trigger)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.is_trigger"));
+    }
+    if (const auto* v = j.find("enable_ccd")) {
+        if (!try_get_bool(v, p.enable_ccd)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid physics.enable_ccd"));
+    }
+    return {};
+}
+
+Status parse_cc_patch(scene::SceneCharacterController& cc, const JsonValue& j) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "character_controller must be an object"));
+    if (const auto* v = j.find("radius")) {
+        if (!try_get_f32(v, cc.radius) || cc.radius <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.radius"));
+    }
+    if (const auto* v = j.find("half_height")) {
+        if (!try_get_f32(v, cc.half_height) || cc.half_height < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.half_height"));
+    }
+    if (const auto* v = j.find("max_slope_deg")) {
+        if (!try_get_f32(v, cc.max_slope_deg)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.max_slope_deg"));
+    }
+    if (const auto* v = j.find("step_height")) {
+        if (!try_get_f32(v, cc.step_height) || cc.step_height < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.step_height"));
+    }
+    if (const auto* v = j.find("skin_width")) {
+        if (!try_get_f32(v, cc.skin_width) || cc.skin_width < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.skin_width"));
+    }
+    if (const auto* v = j.find("collision_layer")) {
+        if (!try_get_u32(v, cc.collision_layer)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.collision_layer"));
+    }
+    if (const auto* v = j.find("collision_mask")) {
+        if (!try_get_u32(v, cc.collision_mask)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid character_controller.collision_mask"));
+    }
+    return {};
+}
+
+bool is_valid_ui_widget_kind(std::string_view kind) noexcept {
+    return kind == "panel" ||
+           kind == "label" ||
+           kind == "button" ||
+           kind == "slider" ||
+           kind == "toggle" ||
+           kind == "progress_bar" ||
+           kind == "image" ||
+           kind == "nineslice";
+}
+
+Status parse_ui_spec(const JsonValue& j, UiWidgetSpec& out) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "UI op requires an object"));
+    if (const auto* kv = j.find("kind")) {
+        if (!try_get_str(kv, out.kind) || !is_valid_ui_widget_kind(out.kind)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Invalid UI 'kind' (expected panel|label|button|slider|toggle|progress_bar|image|nineslice)"));
+        }
+    } else {
+        out.kind = "panel";
+    }
+    if (!try_get_str(j.find("name"), out.name) || out.name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "add_ui requires non-empty 'name'"));
+    }
+    if (const auto* v = j.find("parent")) {
+        if (!try_get_str(v, out.parent)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'parent'"));
+    }
+    if (const auto* v = j.find("text")) {
+        if (!try_get_str(v, out.text)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'text'"));
+    }
+    if (const auto* v = j.find("texture_uri")) {
+        if (!try_get_str(v, out.texture_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'texture_uri'"));
+    }
+    if (const auto* v = j.find("pos")) {
+        if (!try_get_float2(v, out.pos)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'pos'"));
+    }
+    if (const auto* v = j.find("size")) {
+        if (!try_get_float2(v, out.size)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'size'"));
+    }
+    if (const auto* v = j.find("anchor_min")) {
+        if (!try_get_float2(v, out.anchor_min)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'anchor_min'"));
+    }
+    if (const auto* v = j.find("anchor_max")) {
+        if (!try_get_float2(v, out.anchor_max)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'anchor_max'"));
+    }
+    if (const auto* v = j.find("pivot")) {
+        if (!try_get_float2(v, out.pivot)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'pivot'"));
+    }
+    if (const auto* v = j.find("color")) {
+        if (!try_get_float4(v, out.color)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'color'"));
+    }
+    if (const auto* v = j.find("font_size")) {
+        if (!try_get_f32(v, out.font_size) || out.font_size <= 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'font_size'"));
+        }
+    }
+    if (const auto* v = j.find("value")) {
+        if (!try_get_f32(v, out.value)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'value'"));
+    }
+    if (const auto* v = j.find("min_value")) {
+        if (!try_get_f32(v, out.min_value)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'min_value'"));
+    }
+    if (const auto* v = j.find("max_value")) {
+        if (!try_get_f32(v, out.max_value)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'max_value'"));
+    }
+    if (const auto* v = j.find("checked")) {
+        if (!try_get_bool(v, out.checked)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'checked'"));
+    }
+    if (const auto* v = j.find("visible")) {
+        if (!try_get_bool(v, out.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'visible'"));
+    }
+    if (const auto* v = j.find("z_order")) {
+        if (!try_get_i32(v, out.z_order)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid UI 'z_order'"));
+    }
+    return {};
+}
+
+scene::SceneEntity* find_entity_mut(scene::SceneDocument& doc,
+                                    const std::string& name,
+                                    const std::string& id_str) {
+    if (!id_str.empty()) {
+        if (auto parsed = scene::EntityId::parse(id_str)) {
+            for (auto& e : doc.entities) {
+                if (e.id == *parsed) return &e;
+            }
+        }
+    }
+    if (!name.empty()) {
+        for (auto& e : doc.entities) {
+            if (e.name == name) return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool has_entity_or_prefab_name(const scene::SceneDocument& doc, std::string_view name) {
+    for (const auto& e : doc.entities) {
+        if (e.name == name) return true;
+    }
+    for (const auto& pi : doc.prefab_instances) {
+        if (pi.name == name) return true;
+    }
+    return false;
+}
+
+Status apply_single_field_set(scene::SceneDocument& doc,
+                              scene::SceneEntity& e,
+                              std::string_view field,
+                              const JsonValue& val) {
+    if (field == "pos" || field == "position") {
+        if (!try_get_float3(&val, e.pos)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'pos' vec3"));
+        return {};
+    }
+    if (field == "rot" || field == "rotation") {
+        if (!try_get_float3(&val, e.rot)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'rot' vec3"));
+        return {};
+    }
+    if (field == "scale") {
+        if (!try_get_float3(&val, e.scale)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'scale' vec3"));
+        return {};
+    }
+    if (field == "mesh") {
+        if (!try_get_str(&val, e.mesh)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'mesh' string"));
+        return {};
+    }
+    if (field == "visible") {
+        if (!try_get_bool(&val, e.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'visible' bool"));
+        return {};
+    }
+    if (field == "parent") {
+        std::string np;
+        if (!try_get_str(&val, np)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'parent' string"));
+        if (!np.empty() && editor::would_create_hierarchy_cycle(doc, e.name, np)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Reparent would create a cycle"));
+        }
+        e.parent = std::move(np);
+        return {};
+    }
+    if (field == "name") {
+        std::string nn;
+        if (!try_get_str(&val, nn) || nn.empty()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'name'"));
+        if (nn != e.name && has_entity_or_prefab_name(doc, nn)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Entity name already exists: " + nn));
+        }
+        const std::string old_name = e.name;
+        e.name = nn;
+        for (auto& other : doc.entities) {
+            if (other.parent == old_name) other.parent = nn;
+        }
+        for (auto& pi : doc.prefab_instances) {
+            if (pi.parent == old_name) pi.parent = nn;
+        }
+        return {};
+    }
+    if (field == "material") {
+        if (!e.material) e.material = scene::SceneMaterial{};
+        return parse_material_patch(*e.material, val);
+    }
+    if (field == "physics") {
+        if (!e.physics) e.physics = scene::ScenePhysics{};
+        return parse_physics_patch(*e.physics, val);
+    }
+    if (field == "character_controller") {
+        if (!e.character_controller) e.character_controller = scene::SceneCharacterController{};
+        return parse_cc_patch(*e.character_controller, val);
+    }
+    if (field.starts_with("material.")) {
+        if (!e.material) e.material = scene::SceneMaterial{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(9), val);
+        return parse_material_patch(*e.material, wrap);
+    }
+    if (field.starts_with("physics.")) {
+        if (!e.physics) e.physics = scene::ScenePhysics{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(8), val);
+        return parse_physics_patch(*e.physics, wrap);
+    }
+    if (field.starts_with("character_controller.")) {
+        if (!e.character_controller) e.character_controller = scene::SceneCharacterController{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(21), val);
+        return parse_cc_patch(*e.character_controller, wrap);
+    }
+    return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                      "Unsupported set field: " + std::string(field)));
+}
+
+bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) noexcept {
+    if (comp == "mesh") return !e.mesh.empty();
+    if (comp == "material") return e.material.has_value();
+    if (comp == "physics") return e.physics.has_value();
+    if (comp == "character_controller") return e.character_controller.has_value();
+    if (comp == "skeleton") return e.skeleton.has_value();
+    if (comp == "audio") return e.audio.has_value();
+    if (comp == "script") return e.script.has_value();
+    if (comp == "network") return e.network.has_value();
+    return false;
+}
+
+JsonValue entity_component_names_json(const scene::SceneEntity& e) {
+    JsonValue arr = JsonValue::make_array();
+    arr.push_back("transform");
+    if (!e.mesh.empty()) arr.push_back("mesh");
+    if (e.material) arr.push_back("material");
+    if (e.physics) arr.push_back("physics");
+    if (e.character_controller) arr.push_back("character_controller");
+    if (e.skeleton) arr.push_back("skeleton");
+    if (e.audio) arr.push_back("audio");
+    if (e.script) arr.push_back("script");
+    if (e.network) arr.push_back("network");
+    return arr;
+}
+
+Result<physics::ColliderShape> parse_query_shape(const JsonValue& j) {
+    std::string shape_s = "sphere";
+    if (const auto* sv = j.find("shape")) {
+        if (!try_get_str(sv, shape_s)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid query 'shape'"));
+        }
+    }
+    ecs::ShapeType st = ecs::ShapeType::Sphere;
+    if (!parse_shape_type(shape_s, st)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown shape: " + shape_s));
+    }
+    if (st == ecs::ShapeType::Sphere) {
+        float r = 0.5f;
+        if (const auto* rv = j.find("radius")) {
+            if (!try_get_f32(rv, r) || r <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid sphere radius"));
+        }
+        return physics::ColliderShape::sphere(r);
+    }
+    if (st == ecs::ShapeType::Box) {
+        Float3 he{0.5f, 0.5f, 0.5f};
+        if (const auto* hv = j.find("half_extents")) {
+            if (!try_get_float3(hv, he) || he.x <= 0.0f || he.y <= 0.0f || he.z <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid box half_extents"));
+            }
+        }
+        return physics::ColliderShape::box(Vec3(he));
+    }
+    if (st == ecs::ShapeType::Capsule) {
+        float r = 0.35f;
+        float hh = 0.55f;
+        if (const auto* rv = j.find("radius")) {
+            if (!try_get_f32(rv, r) || r <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid capsule radius"));
+        }
+        if (const auto* hv = j.find("half_height")) {
+            if (!try_get_f32(hv, hh) || hh < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid capsule half_height"));
+        }
+        return physics::ColliderShape::capsule(r, hh);
+    }
+    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Plane shape is not supported as moving query shape"));
+}
+
+physics::QueryFilter parse_query_filter(const JsonValue& j) {
+    physics::QueryFilter f{};
+    if (const auto* v = j.find("layer_mask")) (void)try_get_u32(v, f.layer_mask);
+    if (const auto* v = j.find("query_layer")) (void)try_get_u32(v, f.query_layer);
+    if (const auto* v = j.find("include_triggers")) (void)try_get_bool(v, f.include_triggers);
+    if (const auto* v = j.find("ignore_static")) (void)try_get_bool(v, f.ignore_static);
+    if (const auto* v = j.find("ignore_dynamic")) (void)try_get_bool(v, f.ignore_dynamic);
+    if (const auto* v = j.find("ignore_kinematic")) (void)try_get_bool(v, f.ignore_kinematic);
+    return f;
+}
+
+// Session-level atomic command syncing BOTH SceneDocument (with its exact dep-verification policy)
+// and UI widget specs on execute / undo / redo.
+class SessionPatchCommand final : public editor::IEditorCommand {
+public:
+    SessionPatchCommand(scene::SceneDocument before_doc,
+                        scene::SceneDocument after_doc,
+                        std::vector<UiWidgetSpec> before_ui,
+                        std::vector<UiWidgetSpec> after_ui,
+                        bool before_verify_deps,
+                        bool after_verify_deps,
+                        std::function<Status(const scene::SceneDocument&, bool)> commit_doc_cb,
+                        std::function<void(const std::vector<UiWidgetSpec>&)> apply_ui_cb,
+                        std::string action_label)
+        : doc_cmd_(std::move(before_doc), std::move(after_doc), std::move(action_label)),
+          before_ui_(std::move(before_ui)),
+          after_ui_(std::move(after_ui)),
+          before_verify_deps_(before_verify_deps),
+          after_verify_deps_(after_verify_deps),
+          commit_doc_cb_(std::move(commit_doc_cb)),
+          apply_ui_cb_(std::move(apply_ui_cb)) {}
+
+    Status execute(editor::EditorCommandContext& ctx) override {
+        if (commit_doc_cb_) {
+            if (auto st = commit_doc_cb_(doc_cmd_.after_doc(), after_verify_deps_); !st) return st;
+        } else {
+            if (auto st = doc_cmd_.execute(ctx); !st) return st;
+        }
+        if (apply_ui_cb_) apply_ui_cb_(after_ui_);
+        return {};
+    }
+
+    Status undo(editor::EditorCommandContext& ctx) override {
+        if (commit_doc_cb_) {
+            if (auto st = commit_doc_cb_(doc_cmd_.before_doc(), before_verify_deps_); !st) return st;
+        } else {
+            if (auto st = doc_cmd_.undo(ctx); !st) return st;
+        }
+        if (apply_ui_cb_) apply_ui_cb_(before_ui_);
+        return {};
+    }
+
+    std::string label() const override { return doc_cmd_.label(); }
+
+private:
+    ScenePatchCommand doc_cmd_;
+    std::vector<UiWidgetSpec> before_ui_;
+    std::vector<UiWidgetSpec> after_ui_;
+    bool before_verify_deps_ = true;
+    bool after_verify_deps_ = true;
+    std::function<Status(const scene::SceneDocument&, bool)> commit_doc_cb_;
+    std::function<void(const std::vector<UiWidgetSpec>&)> apply_ui_cb_;
+};
+
+JsonValue make_schema_prop(std::string_view type, std::string_view desc) {
+    JsonValue p = JsonValue::make_object();
+    p.set("type", type);
+    p.set("description", desc);
+    return p;
+}
+
+JsonValue make_tool_schema(JsonValue props, std::initializer_list<std::string_view> required = {}) {
+    JsonValue s = JsonValue::make_object();
+    s.set("type", "object");
+    s.set("properties", std::move(props));
+    if (required.size() > 0) {
+        JsonValue req = JsonValue::make_array();
+        for (std::string_view r : required) req.push_back(r);
+        s.set("required", std::move(req));
+    }
+    return s;
+}
+
+} // namespace
+
+// ============================================================================
+// ScenePatchCommand
+// ============================================================================
+
+ScenePatchCommand::ScenePatchCommand(scene::SceneDocument before_doc,
+                                     scene::SceneDocument after_doc,
+                                     std::string action_label)
+    : before_doc_(std::move(before_doc)),
+      after_doc_(std::move(after_doc)),
+      label_(std::move(action_label)) {}
+
+Status ScenePatchCommand::apply_doc(editor::EditorCommandContext& ctx,
+                                    const scene::SceneDocument& target_doc) const {
+    if (ctx.commit_doc) {
+        return ctx.commit_doc(target_doc);
+    }
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorCommandContext missing SceneDocument"));
+    }
+    if (ctx.world && ctx.assets && ctx.entity_map) {
+        auto staged = scene::StagedScene::stage_document(target_doc, *ctx.assets, ctx.base_dir, true);
+        if (!staged) return std::unexpected(staged.error());
+        scene::ReconcileOptions ropts{};
+        ropts.preserve_cameras = false;
+        ropts.update_lights = true;
+        return staged->commit_reconcile(*ctx.doc, *ctx.world, *ctx.entity_map, ropts);
+    }
+    *ctx.doc = target_doc;
+    return {};
+}
+
+Status ScenePatchCommand::execute(editor::EditorCommandContext& ctx) {
+    return apply_doc(ctx, after_doc_);
+}
+
+Status ScenePatchCommand::undo(editor::EditorCommandContext& ctx) {
+    return apply_doc(ctx, before_doc_);
+}
+
+// ============================================================================
+// Shared Pure-CPU Scene Query / Diff / Patch Helpers
+// ============================================================================
+
+Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
+                                       const JsonValue& args,
+                                       const ecs::World* live_world,
+                                       const scene::EntityMap* live_map) {
+    std::string filter_name;
+    std::string filter_contains;
+    std::string filter_id;
+    std::string filter_component;
+    std::string filter_prefab;
+    Float3 bounds_min{};
+    Float3 bounds_max{};
+    bool has_bounds = false;
+    bool include_cameras = true;
+    bool include_lights = true;
+    bool include_prefabs = true;
+    bool include_hierarchy = true;
+
+    if (args.is_object()) {
+        (void)try_get_str(args.find("name"), filter_name);
+        (void)try_get_str(args.find("name_contains"), filter_contains);
+        (void)try_get_str(args.find("id"), filter_id);
+        (void)try_get_str(args.find("component"), filter_component);
+        (void)try_get_str(args.find("prefab"), filter_prefab);
+        (void)try_get_bool(args.find("include_cameras"), include_cameras);
+        (void)try_get_bool(args.find("include_lights"), include_lights);
+        (void)try_get_bool(args.find("include_prefabs"), include_prefabs);
+        (void)try_get_bool(args.find("include_hierarchy"), include_hierarchy);
+        const auto* bmin = args.find("bounds_min");
+        const auto* bmax = args.find("bounds_max");
+        if (!bmin && !bmax) {
+            if (const auto* bobj = args.find("bounds"); bobj && bobj->is_object()) {
+                bmin = bobj->find("min");
+                bmax = bobj->find("max");
+            }
+        }
+        if (bmin || bmax) {
+            if (!try_get_float3(bmin, bounds_min) || !try_get_float3(bmax, bounds_max)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "bounds_min and bounds_max must both be [x,y,z] arrays"));
+            }
+            has_bounds = true;
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("scene_name", doc.name);
+    out.set("schema_version", doc.schema_version);
+
+    JsonValue settings = JsonValue::make_object();
+    settings.set("gravity", float3_to_json(doc.settings.gravity));
+    settings.set("ambient", float3_to_json(doc.settings.ambient));
+    out.set("settings", std::move(settings));
+
+    JsonValue entities_arr = JsonValue::make_array();
+    for (const auto& se : doc.entities) {
+        if (!filter_name.empty() && se.name != filter_name) continue;
+        if (!filter_contains.empty() && se.name.find(filter_contains) == std::string::npos) continue;
+        if (!filter_id.empty() && se.id.to_string() != filter_id) continue;
+        if (!filter_component.empty() && !entity_has_component(se, filter_component)) continue;
+        if (!filter_prefab.empty()) continue; // direct entities aren't prefab instances
+
+        Float3 eff_pos = se.pos;
+        if (live_world && live_map) {
+            if (auto it = live_map->entities.find(se.name); it != live_map->entities.end()) {
+                if (const auto* tf = live_world->get<ecs::TransformComponent>(it->second)) {
+                    eff_pos = Float3{tf->world_matrix.cols[3].x, tf->world_matrix.cols[3].y, tf->world_matrix.cols[3].z};
+                }
+            }
+        }
+        if (has_bounds) {
+            if (eff_pos.x < bounds_min.x || eff_pos.x > bounds_max.x ||
+                eff_pos.y < bounds_min.y || eff_pos.y > bounds_max.y ||
+                eff_pos.z < bounds_min.z || eff_pos.z > bounds_max.z) {
+                continue;
+            }
+        }
+
+        JsonValue ej = scene::entity_to_json(se);
+        ej.set("components", entity_component_names_json(se));
+        entities_arr.push_back(std::move(ej));
+    }
+
+    out.set("entity_count", static_cast<uint64_t>(entities_arr.array_val.size()));
+    out.set("entities", std::move(entities_arr));
+
+    if (include_prefabs) {
+        JsonValue p_arr = JsonValue::make_array();
+        for (const auto& pi : doc.prefab_instances) {
+            if (!filter_name.empty() && pi.name != filter_name) continue;
+            if (!filter_contains.empty() && pi.name.find(filter_contains) == std::string::npos) continue;
+            if (!filter_id.empty() && pi.instance_id.to_string() != filter_id) continue;
+            if (!filter_prefab.empty() &&
+                pi.name.find(filter_prefab) == std::string::npos &&
+                pi.prefab_uri.find(filter_prefab) == std::string::npos) {
+                continue;
+            }
+            if (has_bounds) {
+                if (pi.pos.x < bounds_min.x || pi.pos.x > bounds_max.x ||
+                    pi.pos.y < bounds_min.y || pi.pos.y > bounds_max.y ||
+                    pi.pos.z < bounds_min.z || pi.pos.z > bounds_max.z) {
+                    continue;
+                }
+            }
+            p_arr.push_back(scene::prefab_instance_to_json(pi));
+        }
+        out.set("prefab_instance_count", static_cast<uint64_t>(p_arr.array_val.size()));
+        out.set("prefab_instances", std::move(p_arr));
+    }
+
+    if (include_cameras) {
+        JsonValue cams = JsonValue::make_array();
+        for (const auto& c : doc.cameras) cams.push_back(camera_to_json(c));
+        out.set("cameras", std::move(cams));
+    }
+
+    if (include_lights) {
+        JsonValue lights = JsonValue::make_array();
+        for (const auto& l : doc.lights) lights.push_back(light_to_json(l));
+        out.set("lights", std::move(lights));
+    }
+
+    if (include_hierarchy) {
+        std::unordered_map<std::string, std::vector<std::string>> children_by_parent;
+        for (const auto& e : doc.entities) {
+            const std::string p = e.parent.empty() ? "<root>" : e.parent;
+            children_by_parent[p].push_back(e.name);
+        }
+        for (const auto& pi : doc.prefab_instances) {
+            const std::string p = pi.parent.empty() ? "<root>" : pi.parent;
+            children_by_parent[p].push_back(pi.name);
+        }
+        JsonValue hier = JsonValue::make_object();
+        std::vector<std::string> keys;
+        keys.reserve(children_by_parent.size());
+        for (const auto& [k, _] : children_by_parent) keys.push_back(k);
+        std::sort(keys.begin(), keys.end());
+        for (const auto& k : keys) {
+            JsonValue carr = JsonValue::make_array();
+            for (const auto& child : children_by_parent[k]) carr.push_back(child);
+            hier.set(k, std::move(carr));
+        }
+        out.set("hierarchy", std::move(hier));
+    }
+
+    return out;
+}
+
+JsonValue diff_scene_documents(const scene::SceneDocument& before,
+                               const scene::SceneDocument& after) {
+    JsonValue diff = JsonValue::make_object();
+    const bool settings_changed = (before.settings != after.settings);
+    const bool name_changed = (before.name != after.name);
+
+    // Match entities by EntityId first (survives renames), falling back to name when either
+    // document omitted explicit IDs (e.g. raw .stscene loaded directly from disk).
+    std::unordered_map<scene::EntityId, const scene::SceneEntity*> b_by_id;
+    std::unordered_map<std::string, const scene::SceneEntity*> b_by_name;
+    for (const auto& e : before.entities) {
+        if (e.id.is_valid()) b_by_id.emplace(e.id, &e);
+        b_by_name.emplace(e.name, &e);
+    }
+
+    std::unordered_set<const scene::SceneEntity*> matched_before;
+    JsonValue added_ents = JsonValue::make_array();
+    JsonValue removed_ents = JsonValue::make_array();
+    JsonValue modified_ents = JsonValue::make_array();
+
+    for (const auto& e : after.entities) {
+        const scene::SceneEntity* prev_ptr = nullptr;
+        if (e.id.is_valid()) {
+            if (auto it = b_by_id.find(e.id); it != b_by_id.end()) {
+                prev_ptr = it->second;
+            }
+        }
+        if (!prev_ptr) {
+            if (auto it = b_by_name.find(e.name); it != b_by_name.end() && !matched_before.contains(it->second)) {
+                prev_ptr = it->second;
+            }
+        }
+
+        if (!prev_ptr) {
+            added_ents.push_back(e.name);
+        } else {
+            matched_before.insert(prev_ptr);
+            const auto& prev = *prev_ptr;
+            JsonValue fields = JsonValue::make_array();
+            if (prev.name != e.name) fields.push_back("name");
+            if (prev.parent != e.parent) fields.push_back("parent");
+            if (prev.pos != e.pos) fields.push_back("pos");
+            if (prev.rot != e.rot) fields.push_back("rot");
+            if (prev.scale != e.scale) fields.push_back("scale");
+            if (prev.mesh != e.mesh) fields.push_back("mesh");
+            if (prev.visible != e.visible) fields.push_back("visible");
+            if (prev.material != e.material) fields.push_back("material");
+            if (prev.physics != e.physics) fields.push_back("physics");
+            if (prev.character_controller != e.character_controller) fields.push_back("character_controller");
+            if (prev.skeleton != e.skeleton) fields.push_back("skeleton");
+            if (prev.audio != e.audio) fields.push_back("audio");
+            if (prev.script != e.script) fields.push_back("script");
+            if (prev.network != e.network) fields.push_back("network");
+
+            if (!fields.array_val.empty()) {
+                JsonValue m = JsonValue::make_object();
+                m.set("name", e.name);
+                m.set("id", e.id.to_string());
+                m.set("changed_fields", std::move(fields));
+                modified_ents.push_back(std::move(m));
+            }
+        }
+    }
+    for (const auto& e : before.entities) {
+        if (!matched_before.contains(&e)) {
+            removed_ents.push_back(e.name);
+        }
+    }
+
+    // Prefab instances
+    std::unordered_map<std::string, const scene::ScenePrefabInstance*> b_pis;
+    std::unordered_map<std::string, const scene::ScenePrefabInstance*> a_pis;
+    for (const auto& pi : before.prefab_instances) b_pis.emplace(pi.name, &pi);
+    for (const auto& pi : after.prefab_instances) a_pis.emplace(pi.name, &pi);
+
+    JsonValue added_pis = JsonValue::make_array();
+    JsonValue removed_pis = JsonValue::make_array();
+    JsonValue modified_pis = JsonValue::make_array();
+    for (const auto& pi : after.prefab_instances) {
+        auto it = b_pis.find(pi.name);
+        if (it == b_pis.end()) added_pis.push_back(pi.name);
+        else if (*it->second != pi) modified_pis.push_back(pi.name);
+    }
+    for (const auto& pi : before.prefab_instances) {
+        if (!a_pis.contains(pi.name)) removed_pis.push_back(pi.name);
+    }
+
+    // Cameras
+    std::unordered_map<std::string, const scene::SceneCamera*> b_cams;
+    std::unordered_map<std::string, const scene::SceneCamera*> a_cams;
+    for (const auto& c : before.cameras) b_cams.emplace(c.name, &c);
+    for (const auto& c : after.cameras) a_cams.emplace(c.name, &c);
+
+    JsonValue added_cams = JsonValue::make_array();
+    JsonValue removed_cams = JsonValue::make_array();
+    JsonValue modified_cams = JsonValue::make_array();
+    for (const auto& c : after.cameras) {
+        auto it = b_cams.find(c.name);
+        if (it == b_cams.end()) added_cams.push_back(c.name);
+        else if (*it->second != c) modified_cams.push_back(c.name);
+    }
+    for (const auto& c : before.cameras) {
+        if (!a_cams.contains(c.name)) removed_cams.push_back(c.name);
+    }
+
+    // Lights
+    std::unordered_map<std::string, const scene::SceneLight*> b_lights;
+    std::unordered_map<std::string, const scene::SceneLight*> a_lights;
+    for (const auto& l : before.lights) b_lights.emplace(l.name, &l);
+    for (const auto& l : after.lights) a_lights.emplace(l.name, &l);
+
+    JsonValue added_lights = JsonValue::make_array();
+    JsonValue removed_lights = JsonValue::make_array();
+    JsonValue modified_lights = JsonValue::make_array();
+    for (const auto& l : after.lights) {
+        auto it = b_lights.find(l.name);
+        if (it == b_lights.end()) added_lights.push_back(l.name);
+        else if (*it->second != l) modified_lights.push_back(l.name);
+    }
+    for (const auto& l : before.lights) {
+        if (!a_lights.contains(l.name)) removed_lights.push_back(l.name);
+    }
+
+    const bool has_changes =
+        settings_changed || name_changed ||
+        !added_ents.array_val.empty() || !removed_ents.array_val.empty() || !modified_ents.array_val.empty() ||
+        !added_pis.array_val.empty() || !removed_pis.array_val.empty() || !modified_pis.array_val.empty() ||
+        !added_cams.array_val.empty() || !removed_cams.array_val.empty() || !modified_cams.array_val.empty() ||
+        !added_lights.array_val.empty() || !removed_lights.array_val.empty() || !modified_lights.array_val.empty();
+
+    diff.set("has_changes", has_changes);
+    diff.set("name_changed", name_changed);
+    diff.set("settings_changed", settings_changed);
+    diff.set("added_entities", std::move(added_ents));
+    diff.set("removed_entities", std::move(removed_ents));
+    diff.set("modified_entities", std::move(modified_ents));
+    diff.set("added_prefab_instances", std::move(added_pis));
+    diff.set("removed_prefab_instances", std::move(removed_pis));
+    diff.set("modified_prefab_instances", std::move(modified_pis));
+    diff.set("added_cameras", std::move(added_cams));
+    diff.set("removed_cameras", std::move(removed_cams));
+    diff.set("modified_cameras", std::move(modified_cams));
+    diff.set("added_lights", std::move(added_lights));
+    diff.set("removed_lights", std::move(removed_lights));
+    diff.set("modified_lights", std::move(modified_lights));
+    return diff;
+}
+
+Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_doc,
+                                           const JsonValue& args,
+                                           std::unique_ptr<editor::IEditorCommand>* out_cmd,
+                                           const std::vector<UiWidgetSpec>* current_ui) {
+    if (!args.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.patch requires an object"));
+    }
+
+    std::vector<const JsonValue*> ops_list;
+    if (const auto* ops_v = args.find("ops")) {
+        if (!ops_v->is_array() || ops_v->array_val.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.patch 'ops' must be a non-empty array"));
+        }
+        for (const auto& op : ops_v->array_val) ops_list.push_back(&op);
+    } else if (args.find("op")) {
+        ops_list.push_back(&args);
+    } else {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.patch requires 'ops' array"));
+    }
+
+    std::string label = "Scene Patch";
+    if (const auto* lv = args.find("label")) {
+        (void)try_get_str(lv, label);
+    }
+
+    PatchBuildResult res{};
+    res.candidate_doc = current_doc;
+    if (current_ui) res.candidate_ui = *current_ui;
+    res.label = label;
+
+    for (size_t i = 0; i < ops_list.size(); ++i) {
+        const JsonValue& opj = *ops_list[i];
+        if (!opj.is_object()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Patch op[{}] must be an object", i)));
+        }
+        std::string op;
+        if (!try_get_str(opj.find("op"), op) || op.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Patch op[{}] missing string 'op'", i)));
+        }
+
+        if (op == "add") {
+            const JsonValue& ent_src = opj.find("entity") && opj.find("entity")->is_object()
+                ? *opj.find("entity") : opj;
+            auto ent_res = scene::entity_from_json(ent_src);
+            if (!ent_res) return std::unexpected(ent_res.error());
+            scene::SceneEntity se = std::move(*ent_res);
+            if (se.name.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'add' requires non-empty entity 'name'"));
+            }
+            if (has_entity_or_prefab_name(res.candidate_doc, se.name)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Entity or prefab instance already exists: " + se.name));
+            }
+            if (!se.parent.empty() && !has_entity_or_prefab_name(res.candidate_doc, se.parent)) {
+                return std::unexpected(make_error(ErrorCode::NotFound,
+                                                  "Parent entity not found: " + se.parent));
+            }
+            if (!se.id.is_valid()) {
+                se.id = scene::EntityId::from_path(res.candidate_doc.name, se.name);
+            }
+            res.candidate_doc.entities.push_back(std::move(se));
+            ++res.ops_applied;
+        } else if (op == "remove") {
+            std::string name, id_str;
+            (void)try_get_str(opj.find("name"), name);
+            if (name.empty()) (void)try_get_str(opj.find("entity"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            bool include_desc = false;
+            (void)try_get_bool(opj.find("include_descendants"), include_desc);
+
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound,
+                                                  "Entity not found for remove: " + (name.empty() ? id_str : name)));
+            }
+            const std::string target_name = target->name;
+            std::unordered_set<std::string> to_remove;
+            to_remove.insert(target_name);
+            if (include_desc) {
+                const auto sub = editor::collect_subtree_entities(res.candidate_doc, {target_name});
+                for (const auto& s : sub) to_remove.insert(s.name);
+            }
+            res.candidate_doc.entities.erase(
+                std::remove_if(res.candidate_doc.entities.begin(), res.candidate_doc.entities.end(),
+                               [&](const scene::SceneEntity& e) { return to_remove.contains(e.name); }),
+                res.candidate_doc.entities.end());
+            for (auto& e : res.candidate_doc.entities) {
+                if (to_remove.contains(e.parent)) e.parent.clear();
+            }
+            for (auto& pi : res.candidate_doc.prefab_instances) {
+                if (to_remove.contains(pi.parent)) pi.parent.clear();
+            }
+            ++res.ops_applied;
+        } else if (op == "set") {
+            std::string name, id_str;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound,
+                                                  "Entity not found for set: " + (name.empty() ? id_str : name)));
+            }
+            bool did_any = false;
+            if (const auto* fv = opj.find("field")) {
+                std::string f;
+                if (!try_get_str(fv, f) || !opj.find("value")) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'set' with 'field' requires 'value'"));
+                }
+                if (auto st = apply_single_field_set(res.candidate_doc, *target, f, *opj.find("value")); !st) {
+                    return std::unexpected(st.error());
+                }
+                did_any = true;
+            }
+            if (const auto* fobj = opj.find("fields"); fobj && fobj->is_object()) {
+                for (const auto& [k, v] : fobj->object_val) {
+                    if (auto st = apply_single_field_set(res.candidate_doc, *target, k, v); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    did_any = true;
+                }
+            }
+            // Also allow direct inline fields (pos, rot, scale, mesh, visible, material, physics, character_controller)
+            for (const auto& [k, v] : opj.object_val) {
+                if (k == "op" || k == "entity" || k == "name" || k == "id" || k == "field" || k == "value" || k == "fields") {
+                    continue;
+                }
+                if (auto st = apply_single_field_set(res.candidate_doc, *target, k, v); !st) {
+                    return std::unexpected(st.error());
+                }
+                did_any = true;
+            }
+            if (!did_any) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'set' had no fields to update"));
+            }
+            ++res.ops_applied;
+        } else if (op == "add_component") {
+            std::string name, id_str, comp;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (!try_get_str(opj.find("component"), comp) || comp.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'add_component' requires 'component'"));
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for add_component"));
+            }
+            const JsonValue empty_obj = JsonValue::make_object();
+            if (const auto* dv = opj.find("data"); dv && !dv->is_object()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'add_component' field 'data' must be an object"));
+            }
+            const JsonValue& data = opj.find("data") ? *opj.find("data") : empty_obj;
+
+            if (comp == "material") {
+                if (!target->material) target->material = scene::SceneMaterial{};
+                if (auto st = parse_material_patch(*target->material, data); !st) return std::unexpected(st.error());
+            } else if (comp == "physics") {
+                if (!target->physics) target->physics = scene::ScenePhysics{};
+                if (auto st = parse_physics_patch(*target->physics, data); !st) return std::unexpected(st.error());
+            } else if (comp == "character_controller") {
+                if (!target->character_controller) target->character_controller = scene::SceneCharacterController{};
+                if (auto st = parse_cc_patch(*target->character_controller, data); !st) return std::unexpected(st.error());
+            } else if (comp == "mesh") {
+                std::string uri = "proc://cube";
+                if (const auto* u = data.find("uri")) {
+                    if (!try_get_str(u, uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid mesh.uri"));
+                } else if (const auto* u2 = opj.find("uri")) {
+                    if (!try_get_str(u2, uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid mesh.uri"));
+                }
+                target->mesh = std::move(uri);
+            } else if (comp == "audio") {
+                scene::SceneAudio a = target->audio.value_or(scene::SceneAudio{});
+                if (const auto* u = data.find("uri")) {
+                    if (!try_get_str(u, a.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.uri"));
+                } else if (const auto* u2 = opj.find("uri")) {
+                    if (!try_get_str(u2, a.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.uri"));
+                }
+                if (const auto* v = data.find("volume")) {
+                    if (!try_get_f32(v, a.volume) || a.volume < 0.0f) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.volume"));
+                    }
+                }
+                if (const auto* v = data.find("min_distance")) {
+                    if (!try_get_f32(v, a.min_distance) || a.min_distance < 0.0f) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.min_distance"));
+                    }
+                }
+                if (const auto* v = data.find("max_distance")) {
+                    if (!try_get_f32(v, a.max_distance) || a.max_distance < 0.0f) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.max_distance"));
+                    }
+                }
+                if (const auto* v = data.find("looping")) {
+                    if (!try_get_bool(v, a.looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.looping"));
+                }
+                if (const auto* v = data.find("spatial")) {
+                    if (!try_get_bool(v, a.spatial)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.spatial"));
+                }
+                if (const auto* v = data.find("playing")) {
+                    if (!try_get_bool(v, a.playing)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.playing"));
+                }
+                if (const auto* v = data.find("streamed")) {
+                    if (!try_get_bool(v, a.streamed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid audio.streamed"));
+                }
+                target->audio = std::move(a);
+            } else if (comp == "skeleton") {
+                scene::SceneSkeleton sk = target->skeleton.value_or(scene::SceneSkeleton{});
+                if (const auto* u = data.find("uri")) {
+                    if (!try_get_str(u, sk.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.uri"));
+                } else if (const auto* u2 = opj.find("uri")) {
+                    if (!try_get_str(u2, sk.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.uri"));
+                }
+                if (const auto* v = data.find("clip")) {
+                    if (!try_get_u32(v, sk.clip)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.clip"));
+                }
+                if (const auto* v = data.find("speed")) {
+                    if (!try_get_f32(v, sk.speed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.speed"));
+                }
+                if (const auto* v = data.find("playing")) {
+                    if (!try_get_bool(v, sk.playing)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.playing"));
+                }
+                if (const auto* v = data.find("looping")) {
+                    if (!try_get_bool(v, sk.looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.looping"));
+                }
+                target->skeleton = std::move(sk);
+            } else if (comp == "script") {
+                scene::SceneScript sc = target->script.value_or(scene::SceneScript{});
+                if (const auto* u = data.find("uri")) {
+                    if (!try_get_str(u, sc.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid script.uri"));
+                } else if (const auto* u2 = opj.find("uri")) {
+                    if (!try_get_str(u2, sc.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid script.uri"));
+                }
+                if (const auto* v = data.find("kind")) {
+                    if (!try_get_str(v, sc.kind)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid script.kind"));
+                }
+                if (const auto* v = data.find("enabled")) {
+                    if (!try_get_bool(v, sc.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid script.enabled"));
+                }
+                target->script = std::move(sc);
+            } else if (comp == "network") {
+                scene::SceneNetwork net = target->network.value_or(scene::SceneNetwork{});
+                if (const auto* v = data.find("net_id")) {
+                    if (!try_get_u32(v, net.net_id)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.net_id"));
+                }
+                if (const auto* v = data.find("owner_client_id")) {
+                    if (!try_get_u32(v, net.owner_client_id)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.owner_client_id"));
+                }
+                if (const auto* v = data.find("interest_radius")) {
+                    if (!try_get_f32(v, net.interest_radius) || net.interest_radius < 0.0f) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.interest_radius"));
+                    }
+                }
+                if (const auto* v = data.find("authority")) {
+                    uint32_t auth = 0u;
+                    if (!try_get_u32(v, auth) || auth > 255u) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.authority"));
+                    }
+                    net.authority = static_cast<uint8_t>(auth);
+                }
+                if (const auto* v = data.find("replicated")) {
+                    if (!try_get_bool(v, net.replicated)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.replicated"));
+                }
+                target->network = net;
+            } else {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown component kind: " + comp));
+            }
+            ++res.ops_applied;
+        } else if (op == "remove_component") {
+            std::string name, id_str, comp;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (!try_get_str(opj.find("component"), comp) || comp.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'remove_component' requires 'component'"));
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for remove_component"));
+            }
+            if (comp == "mesh") target->mesh.clear();
+            else if (comp == "material") target->material.reset();
+            else if (comp == "physics") target->physics.reset();
+            else if (comp == "character_controller") target->character_controller.reset();
+            else if (comp == "skeleton") target->skeleton.reset();
+            else if (comp == "audio") target->audio.reset();
+            else if (comp == "script") target->script.reset();
+            else if (comp == "network") target->network.reset();
+            else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown component kind: " + comp));
+            ++res.ops_applied;
+        } else if (op == "reparent") {
+            std::string name, id_str, new_parent;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (const auto* pv = opj.find("parent")) {
+                if (!try_get_str(pv, new_parent)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "reparent 'parent' must be a string"));
+                }
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for reparent"));
+            }
+            if (!new_parent.empty()) {
+                if (!has_entity_or_prefab_name(res.candidate_doc, new_parent)) {
+                    return std::unexpected(make_error(ErrorCode::NotFound, "New parent not found: " + new_parent));
+                }
+                if (editor::would_create_hierarchy_cycle(res.candidate_doc, target->name, new_parent)) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Reparent would create a hierarchy cycle"));
+                }
+            }
+            target->parent = std::move(new_parent);
+            ++res.ops_applied;
+        } else if (op == "add_prefab_instance") {
+            JsonValue pi_src = (opj.find("instance") && opj.find("instance")->is_object())
+                ? *opj.find("instance") : opj;
+            // Allow `prefab_uri` or shorthand `prefab`
+            if (!pi_src.find("prefab") && pi_src.find("prefab_uri")) {
+                pi_src.set("prefab", *pi_src.find("prefab_uri"));
+            }
+            auto pi_res = scene::prefab_instance_from_json(pi_src);
+            if (!pi_res) return std::unexpected(pi_res.error());
+            scene::ScenePrefabInstance pi = std::move(*pi_res);
+            if (pi.name.empty() || pi.prefab_uri.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "add_prefab_instance requires 'name' and 'prefab'/'prefab_uri'"));
+            }
+            if (has_entity_or_prefab_name(res.candidate_doc, pi.name)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Duplicate prefab instance/entity name: " + pi.name));
+            }
+            if (!pi.instance_id.is_valid()) {
+                pi.instance_id = scene::EntityId::from_path(res.candidate_doc.name, "prefab:" + pi.name);
+            }
+            res.candidate_doc.prefab_instances.push_back(std::move(pi));
+            ++res.ops_applied;
+        } else if (op == "remove_prefab_instance") {
+            std::string name;
+            (void)try_get_str(opj.find("name"), name);
+            if (name.empty()) (void)try_get_str(opj.find("instance"), name);
+            const size_t before_sz = res.candidate_doc.prefab_instances.size();
+            res.candidate_doc.prefab_instances.erase(
+                std::remove_if(res.candidate_doc.prefab_instances.begin(), res.candidate_doc.prefab_instances.end(),
+                               [&](const scene::ScenePrefabInstance& pi) { return pi.name == name; }),
+                res.candidate_doc.prefab_instances.end());
+            if (res.candidate_doc.prefab_instances.size() == before_sz) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Prefab instance not found: " + name));
+            }
+            ++res.ops_applied;
+        } else if (op == "set_prefab_override") {
+            std::string inst_name;
+            (void)try_get_str(opj.find("instance"), inst_name);
+            if (inst_name.empty()) (void)try_get_str(opj.find("name"), inst_name);
+            auto it = std::find_if(res.candidate_doc.prefab_instances.begin(),
+                                   res.candidate_doc.prefab_instances.end(),
+                                   [&](const scene::ScenePrefabInstance& pi) { return pi.name == inst_name; });
+            if (it == res.candidate_doc.prefab_instances.end()) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Prefab instance not found: " + inst_name));
+            }
+            JsonValue ov_src = (opj.find("override") && opj.find("override")->is_object())
+                ? *opj.find("override") : opj;
+            if (!ov_src.find("target") && ov_src.find("target_path")) {
+                ov_src.set("target", *ov_src.find("target_path"));
+            }
+            if (!ov_src.find("field") && ov_src.find("field_path")) {
+                ov_src.set("field", *ov_src.find("field_path"));
+            }
+            auto ov_res = scene::prefab_override_from_json(ov_src);
+            if (!ov_res) return std::unexpected(ov_res.error());
+            bool replaced = false;
+            for (auto& existing : it->overrides) {
+                if (existing.target_path == ov_res->target_path &&
+                    existing.field_path == ov_res->field_path &&
+                    existing.target_local_id == ov_res->target_local_id) {
+                    existing = *ov_res;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) it->overrides.push_back(std::move(*ov_res));
+            ++res.ops_applied;
+        } else if (op == "add_camera") {
+            const JsonValue& csrc = (opj.find("camera") && opj.find("camera")->is_object())
+                ? *opj.find("camera") : opj;
+            auto cam_res = camera_from_json(csrc);
+            if (!cam_res) return std::unexpected(cam_res.error());
+            if (cam_res->primary) {
+                for (auto& c : res.candidate_doc.cameras) c.primary = false;
+            }
+            bool updated = false;
+            for (auto& c : res.candidate_doc.cameras) {
+                if (c.name == cam_res->name) {
+                    c = *cam_res;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) res.candidate_doc.cameras.push_back(std::move(*cam_res));
+            ++res.ops_applied;
+        } else if (op == "remove_camera") {
+            std::string cname;
+            (void)try_get_str(opj.find("name"), cname);
+            const size_t before_sz = res.candidate_doc.cameras.size();
+            res.candidate_doc.cameras.erase(
+                std::remove_if(res.candidate_doc.cameras.begin(), res.candidate_doc.cameras.end(),
+                               [&](const scene::SceneCamera& c) { return c.name == cname; }),
+                res.candidate_doc.cameras.end());
+            if (res.candidate_doc.cameras.size() == before_sz) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Camera not found: " + cname));
+            }
+            ++res.ops_applied;
+        } else if (op == "add_light") {
+            const JsonValue& lsrc = (opj.find("light") && opj.find("light")->is_object())
+                ? *opj.find("light") : opj;
+            auto l_res = light_from_json(lsrc);
+            if (!l_res) return std::unexpected(l_res.error());
+            bool updated = false;
+            for (auto& l : res.candidate_doc.lights) {
+                if (l.name == l_res->name) {
+                    l = *l_res;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) res.candidate_doc.lights.push_back(std::move(*l_res));
+            ++res.ops_applied;
+        } else if (op == "remove_light") {
+            std::string lname;
+            (void)try_get_str(opj.find("name"), lname);
+            const size_t before_sz = res.candidate_doc.lights.size();
+            res.candidate_doc.lights.erase(
+                std::remove_if(res.candidate_doc.lights.begin(), res.candidate_doc.lights.end(),
+                               [&](const scene::SceneLight& l) { return l.name == lname; }),
+                res.candidate_doc.lights.end());
+            if (res.candidate_doc.lights.size() == before_sz) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Light not found: " + lname));
+            }
+            ++res.ops_applied;
+        } else if (op == "set_settings") {
+            const JsonValue& ssrc = (opj.find("settings") && opj.find("settings")->is_object())
+                ? *opj.find("settings") : opj;
+            if (const auto* g = ssrc.find("gravity")) {
+                if (!try_get_float3(g, res.candidate_doc.settings.gravity)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.gravity"));
+                }
+            }
+            if (const auto* a = ssrc.find("ambient")) {
+                if (!try_get_float3(a, res.candidate_doc.settings.ambient)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.ambient"));
+                }
+            }
+            ++res.ops_applied;
+        } else if (op == "add_ui") {
+            const JsonValue& usrc = (opj.find("widget") && opj.find("widget")->is_object())
+                ? *opj.find("widget") : opj;
+            UiWidgetSpec spec{};
+            if (auto st = parse_ui_spec(usrc, spec); !st) return std::unexpected(st.error());
+            bool replaced = false;
+            for (auto& existing : res.candidate_ui) {
+                if (existing.name == spec.name) {
+                    existing = spec;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) res.candidate_ui.push_back(std::move(spec));
+            res.ui_modified = true;
+            ++res.ops_applied;
+        } else if (op == "remove_ui") {
+            std::string uname;
+            (void)try_get_str(opj.find("name"), uname);
+            const size_t before_sz = res.candidate_ui.size();
+            res.candidate_ui.erase(
+                std::remove_if(res.candidate_ui.begin(), res.candidate_ui.end(),
+                               [&](const UiWidgetSpec& s) { return s.name == uname; }),
+                res.candidate_ui.end());
+            if (res.candidate_ui.size() == before_sz) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "UI widget not found: " + uname));
+            }
+            res.ui_modified = true;
+            ++res.ops_applied;
+        } else if (op == "clear_ui") {
+            res.candidate_ui.clear();
+            res.ui_modified = true;
+            ++res.ops_applied;
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Unknown scene.patch op: " + op));
+        }
+    }
+
+    if (auto vst = scene::validate_scene(res.candidate_doc); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    res.diff = diff_scene_documents(current_doc, res.candidate_doc);
+    if (out_cmd) {
+        *out_cmd = std::make_unique<ScenePatchCommand>(current_doc, res.candidate_doc, res.label);
+    }
+    return res;
+}
+
+// ============================================================================
+// AuthoringSession
+// ============================================================================
+
+void AuthoringSession::PlaySession::reset() noexcept {
+    if (replay_recorder.is_recording()) {
+        replay_recorder.finish();
+    }
+    replay_recorder.clear();
+    replay_path.clear();
+    controllers.clear();
+    controller_vy.clear();
+    events.clear();
+    ui.shutdown();
+    physics.clear();
+    world.clear();
+    assets.clear();
+    entity_map = scene::EntityMap{};
+    input_buffer.clear();
+    clock.reset();
+    authoring_snapshot = scene::SceneDocument{};
+    paused = false;
+    time_scale = 1.0;
+    active = false;
+}
+
+void AuthoringSession::reset_session_state() noexcept {
+    play_.reset();
+    edit_ui_.shutdown();
+    ui_specs_.clear();
+    edit_physics_.clear();
+    edit_world_.clear();
+    edit_assets_.clear();
+    edit_entity_map_ = scene::EntityMap{};
+    undo_stack_.clear();
+    checkpoints_.clear();
+    doc_ = scene::SceneDocument{};
+    edit_verify_external_deps_ = true;
+    initialized_ = false;
+}
+
+Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
+    // Preserve any GPU backend installed via set_gpu_backend() before init().
+    reset_session_state();
+    project_dir_ = cfg.project_dir;
+    scene_path_ = cfg.scene_path;
+    auto_save_ = cfg.auto_save;
+    headless_ = cfg.headless;
+
+    doc_ = scene::SceneDocument{};
+    doc_.name = "Untitled";
+    doc_.schema_version = scene::kCurrentSceneSchemaVersion;
+
+    if (!scene_path_.empty()) {
+        if (project_dir_.empty() && scene_path_.has_parent_path()) {
+            project_dir_ = scene_path_.parent_path();
+        }
+        if (std::filesystem::exists(scene_path_)) {
+            if (auto st = load_scene(scene_path_); !st) {
+                reset_session_state();
+                return st;
+            }
+        } else if (!cfg.allow_missing_scene) {
+            reset_session_state();
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Scene file not found: " + scene_path_.string()));
+        }
+    }
+
+    initialized_ = true;
+    return {};
+}
+
+void AuthoringSession::shutdown() noexcept {
+    reset_session_state();
+    gpu_backend_.reset();
+}
+
+std::filesystem::path AuthoringSession::resolve_base_dir() const {
+    if (!scene_path_.empty() && scene_path_.has_parent_path()) {
+        return scene_path_.parent_path();
+    }
+    if (!project_dir_.empty()) {
+        return project_dir_;
+    }
+    return std::filesystem::current_path();
+}
+
+editor::EditorCommandContext AuthoringSession::make_command_context() {
+    editor::EditorCommandContext ctx{};
+    ctx.doc = &doc_;
+    ctx.world = &edit_world_;
+    ctx.assets = &edit_assets_;
+    ctx.entity_map = &edit_entity_map_;
+    ctx.base_dir = resolve_base_dir();
+    ctx.commit_doc = [this](const scene::SceneDocument& next_doc) -> Status {
+        return rebuild_edit_world_from_doc(next_doc, edit_verify_external_deps_);
+    };
+    return ctx;
+}
+
+void AuthoringSession::sync_edit_physics_from_world() {
+    edit_physics_.clear();
+    edit_physics_.set_gravity(Vec3(doc_.settings.gravity));
+    edit_world_.each<ecs::RigidBodyDescComponent>([&](ecs::Entity, ecs::RigidBodyDescComponent& rb) {
+        rb.body_handle = physics::kInvalidBody;
+    });
+    edit_physics_.sync_from_ecs(edit_world_);
+}
+
+Status AuthoringSession::rebuild_edit_world_from_doc(const scene::SceneDocument& next_doc,
+                                                     bool verify_external_deps) {
+    auto staged = scene::StagedScene::stage_document(next_doc, edit_assets_, resolve_base_dir(), verify_external_deps);
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    scene::ReconcileOptions ropts{};
+    ropts.preserve_cameras = false;
+    ropts.update_lights = true;
+    if (auto st = staged->commit_reconcile(doc_, edit_world_, edit_entity_map_, ropts); !st) {
+        return st;
+    }
+    edit_verify_external_deps_ = verify_external_deps;
+    ecs::propagate_transforms(edit_world_);
+    sync_edit_physics_from_world();
+    return {};
+}
+
+void AuthoringSession::rebuild_ui_context(ui::UiContext& ctx,
+                                          assets::AssetRegistry& assets,
+                                          const std::vector<UiWidgetSpec>& specs,
+                                          uint32_t width,
+                                          uint32_t height) {
+    if (specs.empty()) {
+        ctx.shutdown();
+        return;
+    }
+    if (!ctx.is_initialized()) {
+        if (!ctx.init()) {
+            return;
+        }
+    } else {
+        ctx.clear_widgets();
+    }
+    ctx.scaler().reference_resolution = {static_cast<float>(width), static_cast<float>(height)};
+    ctx.scaler().mode = ui::ScaleMode::ScaleWithScreenMin;
+
+    std::unordered_map<std::string, ui::UiNodeId> created;
+    for (const UiWidgetSpec& sp : specs) {
+        ui::UiNodeId parent_id{};
+        if (!sp.parent.empty()) {
+            if (auto it = created.find(sp.parent); it != created.end()) {
+                parent_id = it->second;
+            }
+        }
+
+        uint64_t tex_id = 0ULL;
+        if (!sp.texture_uri.empty()) {
+            if (auto tres = assets.load_texture(sp.texture_uri, resolve_base_dir(), true)) {
+                tex_id = *tres;
+            }
+        }
+
+        ui::UiNodeId nid{};
+        if (sp.kind == "label") {
+            nid = ctx.tree().create_label(sp.name, sp.text, sp.font_size, parent_id);
+        } else if (sp.kind == "button") {
+            nid = ctx.tree().create_button(sp.name, sp.text, parent_id);
+        } else if (sp.kind == "slider") {
+            nid = ctx.tree().create_slider(sp.name, sp.min_value, sp.max_value, sp.value, parent_id);
+        } else if (sp.kind == "toggle") {
+            nid = ctx.tree().create_toggle(sp.name, sp.text, sp.checked, parent_id);
+        } else if (sp.kind == "progress_bar") {
+            nid = ctx.tree().create_progress_bar(sp.name, sp.value, parent_id);
+        } else if (sp.kind == "image") {
+            nid = ctx.tree().create_image(sp.name, tex_id, parent_id);
+        } else if (sp.kind == "nineslice") {
+            ui::UiNineSlice ns{};
+            ns.texture_id = tex_id;
+            ns.border_px = {10.0f, 10.0f, 10.0f, 10.0f};
+            ns.border_uv = {0.25f, 0.25f, 0.25f, 0.25f};
+            ns.tint = ui::UiColor{sp.color.x, sp.color.y, sp.color.z, sp.color.w};
+            nid = ctx.tree().create_nineslice(sp.name, ns, parent_id);
+        } else {
+            nid = ctx.tree().create_panel(sp.name, parent_id);
+        }
+
+        if (auto* n = ctx.tree().get(nid)) {
+            n->layout.offset_min = sp.pos;
+            if (sp.kind != "label" || (sp.size.x > 0.0f && sp.size.y > 0.0f)) {
+                n->layout.size = sp.size;
+            }
+            n->layout.anchor_min = sp.anchor_min;
+            n->layout.anchor_max = sp.anchor_max;
+            n->layout.pivot = sp.pivot;
+            n->layout.z_order = sp.z_order;
+            n->visible = sp.visible;
+            if (sp.kind == "label") {
+                n->style.text_color = ui::UiColor{sp.color.x, sp.color.y, sp.color.z, sp.color.w};
+            } else if (sp.kind == "image") {
+                n->tint = ui::UiColor{sp.color.x, sp.color.y, sp.color.z, sp.color.w};
+            } else if (sp.kind == "progress_bar") {
+                n->style.fill_color = ui::UiColor{sp.color.x, sp.color.y, sp.color.z, sp.color.w};
+                n->text = sp.text;
+                n->font_size = sp.font_size;
+            } else {
+                n->style.bg_color = ui::UiColor{sp.color.x, sp.color.y, sp.color.z, sp.color.w};
+            }
+        }
+        created.emplace(sp.name, nid);
+    }
+    ctx.layout_and_build(width, height);
+}
+
+std::string AuthoringSession::entity_name_for(const ecs::World& world, ecs::Entity e) const {
+    if (!e.is_valid()) return {};
+    if (const auto* nc = world.get<ecs::NameComponent>(e)) {
+        return nc->name;
+    }
+    return std::format("entity_{}", e.index);
+}
+
+Status AuthoringSession::load_scene(const std::filesystem::path& path) {
+    if (play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot load scene while in Play mode"));
+    }
+    auto loaded = scene::load_stscene(path);
+    if (!loaded) return std::unexpected(loaded.error());
+
+    const std::filesystem::path prev_path = scene_path_;
+    scene_path_ = path;
+    if (project_dir_.empty() && path.has_parent_path()) {
+        project_dir_ = path.parent_path();
+    }
+
+    if (auto st = rebuild_edit_world_from_doc(*loaded, true); !st) {
+        scene_path_ = prev_path;
+        return st;
+    }
+    undo_stack_.clear();
+    initialized_ = true;
+    return {};
+}
+
+Status AuthoringSession::load_scene_document(const scene::SceneDocument& doc,
+                                             const std::filesystem::path& base_dir) {
+    if (play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot load scene while in Play mode"));
+    }
+    if (!base_dir.empty()) {
+        project_dir_ = base_dir;
+    }
+    if (auto st = rebuild_edit_world_from_doc(doc, true); !st) {
+        return st;
+    }
+    undo_stack_.clear();
+    initialized_ = true;
+    return {};
+}
+
+Status AuthoringSession::save_scene(const std::filesystem::path& path) {
+    const std::filesystem::path target = path.empty() ? scene_path_ : path;
+    if (target.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene path configured for save"));
+    }
+    if (auto st = scene::save_stscene(target, doc_); !st) {
+        return st;
+    }
+    scene_path_ = target;
+    return {};
+}
+
+// ============================================================================
+// Tool Definitions & Dispatch
+// ============================================================================
+
+std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
+    std::vector<ToolDefinition> defs;
+    defs.reserve(14u);
+
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
+        p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
+        p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
+        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|skeleton|audio|script|network)"));
+        p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
+        p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
+        p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
+        p.set("include_cameras", make_schema_prop("boolean", "Include scene cameras (default true)"));
+        p.set("include_lights", make_schema_prop("boolean", "Include scene lights (default true)"));
+        p.set("include_hierarchy", make_schema_prop("boolean", "Include parent->children hierarchy map (default true)"));
+        defs.push_back({"scene.query", "Query entities, components, cameras, lights, prefabs, and hierarchy in the current scene", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("ops", make_schema_prop("array", "Atomic batch of patch operations (add, remove, set, add_component, remove_component, reparent, add_prefab_instance, remove_prefab_instance, set_prefab_override, add_camera, remove_camera, add_light, remove_light, set_settings, add_ui, remove_ui, clear_ui)"));
+        p.set("label", make_schema_prop("string", "UndoStack command label"));
+        p.set("dry_run", make_schema_prop("boolean", "Validate and stage patch without mutating live scene or UndoStack"));
+        p.set("save", make_schema_prop("boolean", "Save scene to disk after successful commit"));
+        p.set("verify_external_deps", make_schema_prop("boolean", "Verify external asset URIs exist during staging (default true)"));
+        defs.push_back({"scene.patch", "Apply multiple scene edits atomically via StagedScene and push a single UndoStack command", make_tool_schema(std::move(p), {"ops"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("against", make_schema_prop("string", "Diff baseline: disk | checkpoint | file | patch"));
+        p.set("checkpoint", make_schema_prop("string", "Named checkpoint when against=checkpoint"));
+        p.set("path", make_schema_prop("string", "Other .stscene file path when against=file"));
+        p.set("ops", make_schema_prop("array", "Proposed patch ops to preview diff when against=patch"));
+        defs.push_back({"scene.diff", "Compute a semantic structural diff against disk, another file, a checkpoint, or a proposed patch", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("action", make_schema_prop("string", "Checkpoint action: restore | create | list | disk"));
+        p.set("checkpoint", make_schema_prop("string", "Named checkpoint identifier for create/restore"));
+        defs.push_back({"scene.rollback", "Create, list, or restore named scene checkpoints or revert cleanly to disk via StagedScene", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .gltf/.glb or project asset file"));
+        p.set("out_dir", make_schema_prop("string", "Output directory for cooked assets and generated prefab/scene"));
+        p.set("target", make_schema_prop("string", "glTF import target: prefab | scene (default prefab)"));
+        p.set("name", make_schema_prop("string", "Override imported asset/prefab name"));
+        p.set("compression", make_schema_prop("string", "Texture compression: none | bc1 | bc3 | bc5"));
+        p.set("cook", make_schema_prop("boolean", "Also cook imported scene assets into cache"));
+        defs.push_back({"asset.import", "Import glTF/GLB or scan project assets via AssetDatabase, writing .stmeta UUIDs and cooked assets", make_tool_schema(std::move(p), {"path"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("stop", make_schema_prop("boolean", "Exit isolated Play mode and preserve authoring SceneDocument untouched"));
+        p.set("time_scale", make_schema_prop("number", "SimulationClock time scale (default 1.0)"));
+        p.set("fixed_dt", make_schema_prop("number", "Fixed simulation step in seconds (default 1/60)"));
+        p.set("paused", make_schema_prop("boolean", "Pause/unpause simulation clock"));
+        p.set("record_replay", make_schema_prop("string", "Optional output .streplay path to record deterministic simulation replay"));
+        defs.push_back({"runtime.play", "Enter or exit isolated Play mode without mutating the authoring SceneDocument", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("ticks", make_schema_prop("integer", "Exact number of fixed simulation ticks to advance (default 1)"));
+        p.set("dt", make_schema_prop("number", "Optional frame delta seconds stepped via SimulationClock instead of fixed tick count"));
+        p.set("inputs", make_schema_prop("array", "Optional synthetic inputs (action, key, axis, mouse, entity move_vel/force/impulse)"));
+        p.set("time_scale", make_schema_prop("number", "Optional updated time_scale"));
+        p.set("paused", make_schema_prop("boolean", "Optional updated paused flag"));
+        defs.push_back({"runtime.step", "Advance deterministic fixed simulation ticks with optional synthetic inputs and return state hash", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("entity", make_schema_prop("string", "Optional single entity name filter"));
+        p.set("include_physics", make_schema_prop("boolean", "Include physics stats and contact/trigger events (default true)"));
+        p.set("include_ui", make_schema_prop("boolean", "Include runtime UI tree & draw stats (default true)"));
+        p.set("include_memory", make_schema_prop("boolean", "Include MemoryTracker per-tag bytes (default true)"));
+        defs.push_back({"runtime.inspect", "Inspect live ECS transforms/velocities/components, physics events, UI state, and MemoryTracker bytes", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("assertions", make_schema_prop("array", "Array of declarative assertions (entity_exists, entity_count_eq, pos_near, vel_near, grounded, contact_occurred, trigger_occurred, live_bytes_zero, state_hash_eq)"));
+        defs.push_back({"runtime.assert", "Evaluate declarative gameplay/simulation assertions and return pass/fail breakdown", make_tool_schema(std::move(p), {"assertions"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("out_path", make_schema_prop("string", "Output P6 PPM path"));
+        p.set("camera", make_schema_prop("string", "Optional scene camera name"));
+        p.set("pos", make_schema_prop("array", "Optional custom camera world position [x,y,z]"));
+        p.set("look_at", make_schema_prop("array", "Optional custom camera look_at target [x,y,z]"));
+        p.set("fov", make_schema_prop("number", "Optional custom camera vertical FOV in degrees"));
+        p.set("width", make_schema_prop("integer", "Render width in pixels (default 640)"));
+        p.set("height", make_schema_prop("integer", "Render height in pixels (default 480)"));
+        p.set("nextgen", make_schema_prop("boolean", "Enable Next-Gen PBR rendering pipeline"));
+        p.set("reference_path", make_schema_prop("string", "Optional reference PPM path for SSIM/PSNR/MAE visual diff"));
+        p.set("diff_out_path", make_schema_prop("string", "Optional path to write amplified visual diff PPM"));
+        defs.push_back({"render.capture", "Capture a headless Vulkan camera view to PPM with optional SSIM/PSNR visual diff", make_tool_schema(std::move(p), {"out_path"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("include_bodies", make_schema_prop("boolean", "Include rigid body dump with AABBs & sleep state (default true)"));
+        p.set("include_joints", make_schema_prop("boolean", "Include active joints dump (default true)"));
+        p.set("include_events", make_schema_prop("boolean", "Include contact/trigger events (default true)"));
+        p.set("include_controllers", make_schema_prop("boolean", "Include character controller state (default true)"));
+        p.set("raycast", make_schema_prop("object", "Optional on-demand raycast query {origin, dir, max_dist, layer_mask?, include_triggers?}"));
+        p.set("sweep", make_schema_prop("object", "Optional on-demand sweep_shape query {shape, radius?, half_extents?, half_height?, start_pos, dir, max_dist}"));
+        p.set("overlap", make_schema_prop("object", "Optional on-demand overlap_shape query {shape, radius?, half_extents?, half_height?, pos}"));
+        defs.push_back({"physics.debug", "Dump bodies, AABBs, sleep/islands, contacts, triggers, joints, controllers, and run raycast/sweep/overlap queries", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("frames", make_schema_prop("integer", "Number of frames to profile (default 10)"));
+        p.set("width", make_schema_prop("integer", "GPU profile render width (default 640)"));
+        p.set("height", make_schema_prop("integer", "GPU profile render height (default 480)"));
+        p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active"));
+        p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
+        defs.push_back({"profiler.capture", "Capture N-frame CPU/GPU timings, MemoryTracker per-tag breakdown, VRAM stats, and process RSS", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("direction", make_schema_prop("string", "undo | redo (default undo)"));
+        p.set("steps", make_schema_prop("integer", "Number of undo/redo steps to execute (default 1)"));
+        defs.push_back({"editor.undo", "Execute UndoStack undo or redo operations and return stack depth and labels", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("scene_path", make_schema_prop("string", "Optional .stscene path (defaults to active scene)"));
+        p.set("out_dir", make_schema_prop("string", "Output directory for relocatable standalone bundle"));
+        p.set("compression", make_schema_prop("string", "Texture compression override: none | bc1 | bc3 | bc5"));
+        p.set("force_recook", make_schema_prop("boolean", "Force recooking all assets"));
+        defs.push_back({"project.package", "Build a relocatable standalone bundle via cmd_build and return manifest summary", make_tool_schema(std::move(p), {"out_dir"})});
+    }
+
+    return defs;
+}
+
+bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
+    static constexpr std::array<std::string_view, 14> kTools = {
+        "scene.query", "scene.patch", "scene.diff", "scene.rollback",
+        "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
+        "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
+        "editor.undo", "project.package"
+    };
+    return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
+}
+
+Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const JsonValue& args) {
+    if (!initialized_) {
+        if (auto st = init(); !st) return std::unexpected(st.error());
+    }
+    const JsonValue empty = JsonValue::make_object();
+    const JsonValue& a = args.is_object() ? args : empty;
+
+    if (tool_name == "scene.query") return tool_scene_query(a);
+    if (tool_name == "scene.patch") return tool_scene_patch(a);
+    if (tool_name == "scene.diff") return tool_scene_diff(a);
+    if (tool_name == "scene.rollback") return tool_scene_rollback(a);
+    if (tool_name == "asset.import") return tool_asset_import(a);
+    if (tool_name == "runtime.play") return tool_runtime_play(a);
+    if (tool_name == "runtime.step") return tool_runtime_step(a);
+    if (tool_name == "runtime.inspect") return tool_runtime_inspect(a);
+    if (tool_name == "runtime.assert") return tool_runtime_assert(a);
+    if (tool_name == "render.capture") return tool_render_capture(a);
+    if (tool_name == "physics.debug") return tool_physics_debug(a);
+    if (tool_name == "profiler.capture") return tool_profiler_capture(a);
+    if (tool_name == "editor.undo") return tool_editor_undo(a);
+    if (tool_name == "project.package") return tool_project_package(a);
+
+    return std::unexpected(make_error(ErrorCode::NotFound, "Unknown tool: " + std::string(tool_name)));
+}
+
+// ============================================================================
+// Tool 1: scene.query
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_scene_query(const JsonValue& args) {
+    const ecs::World* live_w = play_.active ? &play_.world : &edit_world_;
+    const scene::EntityMap* live_m = play_.active ? &play_.entity_map : &edit_entity_map_;
+    auto res = query_scene_document(doc_, args, live_w, live_m);
+    if (!res) return res;
+    res->set("scene_path", scene_path_.string());
+
+    JsonValue ui_arr = JsonValue::make_array();
+    for (const auto& sp : ui_specs_) {
+        JsonValue u = JsonValue::make_object();
+        u.set("name", sp.name);
+        u.set("kind", sp.kind);
+        u.set("parent", sp.parent);
+        u.set("text", sp.text);
+        u.set("visible", sp.visible);
+        ui_arr.push_back(std::move(u));
+    }
+    res->set("ui_widgets", std::move(ui_arr));
+    return res;
+}
+
+// ============================================================================
+// Tool 2: scene.patch
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
+    if (play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot apply scene.patch while in Play mode; stop Play mode first"));
+    }
+
+    bool dry_run = false;
+    bool save = auto_save_;
+    bool verify_external_deps = true;
+    if (const auto* v = args.find("dry_run")) {
+        if (!try_get_bool(v, dry_run)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'dry_run' (expected boolean)"));
+    }
+    if (const auto* v = args.find("save")) {
+        if (!try_get_bool(v, save)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'save' (expected boolean)"));
+    }
+    if (const auto* v = args.find("verify_external_deps")) {
+        if (!try_get_bool(v, verify_external_deps)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'verify_external_deps' (expected boolean)"));
+    }
+
+    auto built = build_scene_patch(doc_, args, nullptr, &ui_specs_);
+    if (!built) {
+        return std::unexpected(built.error());
+    }
+
+    // Phase 1: Stage candidate document atomically BEFORE touching live state or UndoStack!
+    auto staged = scene::StagedScene::stage_document(
+        built->candidate_doc, edit_assets_, resolve_base_dir(), verify_external_deps);
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+
+    if (dry_run) {
+        staged->rollback();
+        JsonValue out = JsonValue::make_object();
+        out.set("applied", false);
+        out.set("dry_run", true);
+        out.set("valid", true);
+        out.set("ops_applied", built->ops_applied);
+        out.set("label", built->label);
+        out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+        out.set("diff", std::move(built->diff));
+        return out;
+    }
+
+    // Roll back pre-stage probe before UndoStack executes the commit cleanly (no leaked assets)
+    staged->rollback();
+
+    const std::vector<UiWidgetSpec> before_ui = ui_specs_;
+    const std::vector<UiWidgetSpec> after_ui = built->candidate_ui;
+    const bool before_verify = edit_verify_external_deps_;
+    const bool after_verify = verify_external_deps;
+    auto commit_doc_cb = [this](const scene::SceneDocument& next_doc, bool verify_deps) -> Status {
+        return rebuild_edit_world_from_doc(next_doc, verify_deps);
+    };
+    auto apply_ui_cb = [this](const std::vector<UiWidgetSpec>& specs) {
+        ui_specs_ = specs;
+        rebuild_ui_context(edit_ui_, edit_assets_, ui_specs_);
+    };
+
+    auto cmd = std::make_unique<SessionPatchCommand>(
+        doc_,
+        built->candidate_doc,
+        before_ui,
+        after_ui,
+        before_verify,
+        after_verify,
+        std::move(commit_doc_cb),
+        std::move(apply_ui_cb),
+        built->label);
+
+    editor::EditorCommandContext ctx = make_command_context();
+
+    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+        return std::unexpected(st.error());
+    }
+
+    if (save && !scene_path_.empty()) {
+        if (auto st = save_scene(scene_path_); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("applied", true);
+    out.set("dry_run", false);
+    out.set("valid", true);
+    out.set("ops_applied", built->ops_applied);
+    out.set("label", built->label);
+    out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+    out.set("ui_widget_count", static_cast<uint64_t>(ui_specs_.size()));
+    out.set("diff", std::move(built->diff));
+    return out;
+}
+
+// ============================================================================
+// Tool 3: scene.diff
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_scene_diff(const JsonValue& args) {
+    std::string against = "disk";
+    (void)try_get_str(args.find("against"), against);
+    if (args.find("ops") && !args.find("against")) {
+        against = "patch";
+    } else if (args.find("checkpoint") && !args.find("against")) {
+        against = "checkpoint";
+    } else if (args.find("path") && !args.find("against")) {
+        against = "file";
+    }
+
+    if (against == "patch") {
+        auto built = build_scene_patch(doc_, args, nullptr, &ui_specs_);
+        if (!built) return std::unexpected(built.error());
+        JsonValue out = std::move(built->diff);
+        out.set("against", "patch");
+        return out;
+    }
+
+    if (against == "checkpoint") {
+        std::string cp;
+        if (!try_get_str(args.find("checkpoint"), cp) || cp.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.diff against='checkpoint' requires 'checkpoint'"));
+        }
+        auto it = checkpoints_.find(cp);
+        if (it == checkpoints_.end()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "Checkpoint not found: " + cp));
+        }
+        JsonValue out = diff_scene_documents(it->second.doc, doc_);
+        out.set("against", "checkpoint");
+        out.set("checkpoint", cp);
+        return out;
+    }
+
+    if (against == "file") {
+        std::string p;
+        if (!try_get_str(args.find("path"), p) || p.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.diff against='file' requires 'path'"));
+        }
+        auto other = scene::load_stscene(p);
+        if (!other) return std::unexpected(other.error());
+        JsonValue out = diff_scene_documents(*other, doc_);
+        out.set("against", "file");
+        out.set("path", p);
+        return out;
+    }
+
+    if (against == "disk") {
+        if (scene_path_.empty() || !std::filesystem::exists(scene_path_)) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "No scene file on disk to diff against"));
+        }
+        auto disk_doc = scene::load_stscene(scene_path_);
+        if (!disk_doc) return std::unexpected(disk_doc.error());
+        JsonValue out = diff_scene_documents(*disk_doc, doc_);
+        out.set("against", "disk");
+        out.set("path", scene_path_.string());
+        return out;
+    }
+
+    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown scene.diff 'against': " + against));
+}
+
+// ============================================================================
+// Tool 4: scene.rollback
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
+    std::string action;
+    std::string cp;
+    (void)try_get_str(args.find("action"), action);
+    (void)try_get_str(args.find("checkpoint"), cp);
+
+    if (action.empty()) {
+        action = cp.empty() ? "disk" : "restore";
+    }
+
+    if (action == "list") {
+        JsonValue arr = JsonValue::make_array();
+        std::vector<std::string> names;
+        names.reserve(checkpoints_.size());
+        for (const auto& [k, _] : checkpoints_) names.push_back(k);
+        std::sort(names.begin(), names.end());
+        for (const auto& k : names) arr.push_back(k);
+        JsonValue out = JsonValue::make_object();
+        out.set("action", "list");
+        out.set("checkpoints", std::move(arr));
+        return out;
+    }
+
+    if (action == "create") {
+        if (cp.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.rollback action='create' requires 'checkpoint' name"));
+        }
+        checkpoints_[cp] = CheckpointSnapshot{doc_, ui_specs_, edit_verify_external_deps_};
+        JsonValue out = JsonValue::make_object();
+        out.set("action", "create");
+        out.set("checkpoint", cp);
+        out.set("entity_count", static_cast<uint64_t>(doc_.entities.size()));
+        return out;
+    }
+
+    if (play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot rollback authoring scene while in Play mode; stop Play mode first"));
+    }
+
+    if (action == "restore") {
+        if (cp.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.rollback action='restore' requires 'checkpoint' name"));
+        }
+        auto it = checkpoints_.find(cp);
+        if (it == checkpoints_.end()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "Checkpoint not found: " + cp));
+        }
+        const JsonValue diff = diff_scene_documents(doc_, it->second.doc);
+        if (auto st = rebuild_edit_world_from_doc(it->second.doc, it->second.verify_external_deps); !st) {
+            return std::unexpected(st.error());
+        }
+        ui_specs_ = it->second.ui_specs;
+        rebuild_ui_context(edit_ui_, edit_assets_, ui_specs_);
+        undo_stack_.clear();
+
+        JsonValue out = JsonValue::make_object();
+        out.set("action", "restore");
+        out.set("checkpoint", cp);
+        out.set("restored", true);
+        out.set("entity_count", static_cast<uint64_t>(doc_.entities.size()));
+        out.set("diff", diff);
+        return out;
+    }
+
+    if (action == "disk") {
+        if (scene_path_.empty() || !std::filesystem::exists(scene_path_)) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "No scene file on disk to rollback to"));
+        }
+        auto disk_doc = scene::load_stscene(scene_path_);
+        if (!disk_doc) return std::unexpected(disk_doc.error());
+        const JsonValue diff = diff_scene_documents(doc_, *disk_doc);
+        if (auto st = rebuild_edit_world_from_doc(*disk_doc, true); !st) {
+            return std::unexpected(st.error());
+        }
+        ui_specs_.clear();
+        edit_ui_.shutdown();
+        undo_stack_.clear();
+
+        JsonValue out = JsonValue::make_object();
+        out.set("action", "disk");
+        out.set("path", scene_path_.string());
+        out.set("restored", true);
+        out.set("entity_count", static_cast<uint64_t>(doc_.entities.size()));
+        out.set("diff", diff);
+        return out;
+    }
+
+    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown scene.rollback action: " + action));
+}
+
+// ============================================================================
+// Tool 5: asset.import
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_asset_import(const JsonValue& args) {
+    std::string path_str;
+    if (!try_get_str(args.find("path"), path_str) || path_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "asset.import requires 'path'"));
+    }
+    std::filesystem::path input_path(path_str);
+    if (input_path.is_relative() && !std::filesystem::exists(input_path) && !project_dir_.empty()) {
+        const auto candidate = project_dir_ / input_path;
+        if (std::filesystem::exists(candidate)) {
+            input_path = candidate;
+        }
+    }
+    if (!std::filesystem::exists(input_path)) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Import source file not found: " + path_str));
+    }
+
+    std::string ext = input_path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    bool cook = false;
+    (void)try_get_bool(args.find("cook"), cook);
+
+    if (ext == ".gltf" || ext == ".glb") {
+        scene::GltfImportOptions opts{};
+        std::string out_dir_str, target_str, name_str, comp_str;
+        if (try_get_str(args.find("out_dir"), out_dir_str) && !out_dir_str.empty()) {
+            opts.out_dir = out_dir_str;
+        }
+        if (try_get_str(args.find("target"), target_str)) {
+            if (target_str == "scene") opts.target = scene::GltfImportTarget::Scene;
+            else if (target_str == "prefab") opts.target = scene::GltfImportTarget::Prefab;
+            else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid target (expected prefab|scene)"));
+        }
+        if (try_get_str(args.find("name"), name_str) && !name_str.empty()) {
+            opts.asset_name = name_str;
+        }
+        if (try_get_str(args.find("compression"), comp_str)) {
+            if (!parse_compression(comp_str, opts.compression)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid compression: " + comp_str));
+            }
+        }
+        if (const auto* wm = args.find("write_meta")) (void)try_get_bool(wm, opts.write_meta);
+
+        auto imp = scene::import_gltf_asset(input_path, opts);
+        if (!imp) return std::unexpected(imp.error());
+
+        // Scan output dir via AssetDatabase so .stmeta & dependency graph are immediately live
+        const std::filesystem::path scan_dir = imp->output_path.has_parent_path()
+            ? imp->output_path.parent_path() : resolve_base_dir();
+        assets::AssetDatabase db;
+        (void)db.scan(scan_dir);
+
+        JsonValue out = JsonValue::make_object();
+        out.set("output_path", imp->output_path.string());
+        out.set("output_uuid", imp->output_uuid.to_string());
+        out.set("meta_path", assets::meta_path_for(imp->output_path).string());
+        out.set("target", imp->target == scene::GltfImportTarget::Prefab ? "prefab" : "scene");
+        out.set("asset_name", imp->asset_name);
+        out.set("entity_count", imp->entity_count);
+        out.set("mesh_count", imp->mesh_count);
+        out.set("texture_count", imp->texture_count);
+        out.set("camera_count", imp->camera_count);
+        out.set("light_count", imp->light_count);
+        out.set("skin_count", imp->skin_count);
+        out.set("animation_count", imp->animation_count);
+        out.set("was_reimport", imp->was_reimport);
+
+        uint64_t generated_bytes = 0ULL;
+        auto add_file_size = [&](const std::filesystem::path& p) {
+            std::error_code sz_ec;
+            const auto sz = std::filesystem::file_size(p, sz_ec);
+            if (!sz_ec) generated_bytes += sz;
+        };
+        add_file_size(imp->output_path);
+
+        JsonValue meshes = JsonValue::make_array();
+        for (const auto& mf : imp->mesh_files) {
+            add_file_size(mf);
+            meshes.push_back(mf.string());
+        }
+        out.set("mesh_files", std::move(meshes));
+
+        JsonValue textures = JsonValue::make_array();
+        for (const auto& tf : imp->texture_files) {
+            add_file_size(tf);
+            textures.push_back(tf.string());
+        }
+        out.set("texture_files", std::move(textures));
+        out.set("total_cooked_bytes", generated_bytes);
+
+        JsonValue deps = JsonValue::make_array();
+        if (imp->target == scene::GltfImportTarget::Prefab) {
+            if (auto d = scene::extract_prefab_dependencies(imp->output_path)) {
+                for (const auto& uri : *d) deps.push_back(uri);
+            }
+        } else {
+            if (auto d = scene::extract_scene_dependencies(imp->output_path)) {
+                for (const auto& uri : *d) deps.push_back(uri);
+            }
+        }
+        out.set("dependencies", std::move(deps));
+
+        if (cook && imp->target == scene::GltfImportTarget::Scene) {
+            assets::CookOptions copts{};
+            copts.compression_override = opts.compression;
+            if (auto crep = cli::cmd_cook(imp->output_path, copts)) {
+                JsonValue cj = JsonValue::make_object();
+                cj.set("total_assets", crep->stats.total_assets);
+                cj.set("cooked_count", crep->stats.cooked_count);
+                cj.set("skipped_up_to_date", crep->stats.skipped_up_to_date);
+                cj.set("total_cooked_bytes", crep->stats.total_cooked_bytes);
+                out.set("cooked_stats", std::move(cj));
+            }
+        }
+        return out;
+    }
+
+    // Generic project asset registration via AssetDatabase + optional AssetCooker
+    const std::filesystem::path root_dir = input_path.has_parent_path()
+        ? input_path.parent_path() : resolve_base_dir();
+    assets::AssetDatabase db;
+    if (auto st = db.scan(root_dir); !st) return std::unexpected(st.error());
+
+    std::error_code ec;
+    const std::filesystem::path rel = std::filesystem::relative(input_path, root_dir, ec);
+    const assets::AssetRecord* rec = db.find_by_path(ec ? input_path.filename().string() : rel.generic_string());
+    if (!rec) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Asset not recognized by AssetDatabase: " + path_str));
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("output_path", input_path.string());
+    out.set("output_uuid", rec->meta.uuid.to_string());
+    out.set("meta_path", assets::meta_path_for(input_path).string());
+    out.set("asset_type", assets::asset_type_to_string(rec->meta.asset_type));
+    out.set("dependencies", JsonValue::make_array());
+    if (cook && ext == ".stscene") {
+        if (auto crep = cli::cmd_cook(input_path)) {
+            JsonValue cj = JsonValue::make_object();
+            cj.set("total_assets", crep->stats.total_assets);
+            cj.set("cooked_count", crep->stats.cooked_count);
+            cj.set("skipped_up_to_date", crep->stats.skipped_up_to_date);
+            cj.set("total_cooked_bytes", crep->stats.total_cooked_bytes);
+            out.set("cooked_stats", std::move(cj));
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Tool 6: runtime.play
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
+    bool stop = false;
+    if (const auto* v = args.find("stop")) {
+        if (!try_get_bool(v, stop)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'stop' (expected boolean)"));
+        }
+    }
+
+    if (stop) {
+        std::string saved_replay;
+        bool replay_saved = false;
+        if (play_.active && play_.replay_recorder.is_recording() && !play_.replay_path.empty()) {
+            play_.replay_recorder.finish();
+            if (auto st = play_.replay_recorder.save(play_.replay_path); !st) {
+                play_.reset();
+                undo_stack_.set_locked(false);
+                return std::unexpected(st.error());
+            }
+            saved_replay = play_.replay_path.string();
+            replay_saved = true;
+        }
+        const bool authoring_preserved = !play_.active || (doc_ == play_.authoring_snapshot);
+        play_.reset();
+        undo_stack_.set_locked(false);
+
+        JsonValue out = JsonValue::make_object();
+        out.set("playing", false);
+        out.set("authoring_preserved", authoring_preserved);
+        out.set("replay_saved", replay_saved);
+        if (!saved_replay.empty()) out.set("replay_path", saved_replay);
+        return out;
+    }
+
+    double time_scale = play_.active ? static_cast<double>(play_.clock.time_scale()) : 1.0;
+    double fixed_dt = play_.active ? play_.clock.fixed_dt() : runtime::SimulationClock::kDefaultFixedDt;
+    bool paused = play_.active ? play_.clock.is_paused() : false;
+    bool restart = false;
+    std::string replay_path_str;
+    if (const auto* v = args.find("time_scale")) {
+        if (!try_get_f64(v, time_scale)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'time_scale' (expected finite number)"));
+        }
+    }
+    if (const auto* v = args.find("fixed_dt")) {
+        if (!try_get_f64(v, fixed_dt)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'fixed_dt' (expected finite number)"));
+        }
+    }
+    if (const auto* v = args.find("paused")) {
+        if (!try_get_bool(v, paused)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'paused' (expected boolean)"));
+        }
+    }
+    if (const auto* v = args.find("restart")) {
+        if (!try_get_bool(v, restart)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'restart' (expected boolean)"));
+        }
+    }
+    if (const auto* v = args.find("record_replay")) {
+        if (!try_get_str(v, replay_path_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'record_replay' (expected string path)"));
+        }
+    }
+
+    if (time_scale < 0.0 ||
+        time_scale > static_cast<double>(runtime::SimulationClock::kMaxTimeScale) ||
+        fixed_dt < runtime::SimulationClock::kMinFixedDt ||
+        fixed_dt > runtime::SimulationClock::kMaxFixedDt) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            std::format("Out-of-range time_scale (must be in [0, {}]) or fixed_dt (must be in [{}, {}])",
+                        runtime::SimulationClock::kMaxTimeScale,
+                        runtime::SimulationClock::kMinFixedDt,
+                        runtime::SimulationClock::kMaxFixedDt)));
+    }
+
+    // If already in Play mode and caller is toggling pause/time_scale without restart, update in place!
+    if (play_.active && !restart && replay_path_str.empty()) {
+        if (args.find("fixed_dt") && std::abs(fixed_dt - play_.clock.fixed_dt()) > 1e-12) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Cannot change 'fixed_dt' while Play mode is active without 'restart': true"));
+        }
+        play_.clock.set_time_scale(static_cast<float>(time_scale));
+        play_.clock.set_paused(paused);
+        play_.time_scale = static_cast<double>(play_.clock.time_scale());
+        play_.paused = play_.clock.is_paused();
+
+        JsonValue out = JsonValue::make_object();
+        out.set("playing", true);
+        out.set("paused", play_.clock.is_paused());
+        out.set("time_scale", static_cast<double>(play_.clock.time_scale()));
+        out.set("fixed_dt", play_.clock.fixed_dt());
+        out.set("fixed_tick", play_.clock.fixed_tick());
+        out.set("sim_time", play_.clock.sim_time());
+        out.set("entity_count", static_cast<uint64_t>(play_.entity_map.entities.size()));
+        out.set("character_controller_count", static_cast<uint64_t>(play_.controllers.size()));
+        out.set("authoring_preserved", true);
+        return out;
+    }
+
+    // Start fresh isolated Play session from authoring SceneDocument
+    play_.reset();
+    play_.authoring_snapshot = doc_;
+
+    auto staged = scene::StagedScene::stage_document(doc_, play_.assets, resolve_base_dir(), edit_verify_external_deps_);
+    if (!staged) {
+        play_.reset();
+        return std::unexpected(staged.error());
+    }
+    auto emap = staged->commit_instantiate(play_.world);
+    if (!emap) {
+        play_.reset();
+        return std::unexpected(emap.error());
+    }
+    play_.entity_map = std::move(*emap);
+    ecs::propagate_transforms(play_.world);
+
+    play_.physics.set_gravity(Vec3(doc_.settings.gravity));
+    play_.physics.sync_from_ecs(play_.world);
+
+    // Record every physics collision & trigger event with resolved entity names
+    auto record_ev = [this](const physics::ContactEvent& ev) {
+        RecordedPhysicsEvent rec{};
+        rec.tick = play_.clock.fixed_tick();
+        rec.type = ev.type;
+        rec.body_a = ev.body_a;
+        rec.body_b = ev.body_b;
+        rec.entity_a = entity_name_for(play_.world, ev.entity_a);
+        rec.entity_b = entity_name_for(play_.world, ev.entity_b);
+        rec.normal = ev.normal;
+        rec.point = ev.point;
+        rec.impulse = ev.impulse;
+        rec.is_trigger = ev.is_trigger;
+        play_.events.push_back(std::move(rec));
+    };
+    play_.physics.set_collision_callback(record_ev);
+    play_.physics.set_trigger_callback(record_ev);
+
+    // Instantiate CharacterController for every entity with CharacterControllerComponent
+    play_.world.each<ecs::CharacterControllerComponent>(
+        [&](ecs::Entity e, ecs::CharacterControllerComponent& ccc) {
+            const std::string ename = entity_name_for(play_.world, e);
+            physics::CharacterController cc(physics::CharacterControllerDesc::from_component(ccc, e));
+            if (const auto* tf = play_.world.get<ecs::TransformComponent>(e)) {
+                cc.set_position(Vec3(tf->position));
+            }
+            if (const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(e);
+                rb && rb->body_handle != physics::kInvalidBody) {
+                cc.set_proxy_body(rb->body_handle);
+            }
+            cc.set_trigger_callback(record_ev);
+            play_.controllers.emplace(ename, std::move(cc));
+            play_.controller_vy.emplace(ename, 0.0f);
+        });
+
+    runtime::SimulationClockConfig ccfg{};
+    ccfg.fixed_dt = fixed_dt;
+    ccfg.max_frame_dt = std::max(0.1f, static_cast<float>(fixed_dt) * 2.0f);
+    ccfg.time_scale = static_cast<float>(time_scale);
+    play_.clock.configure(ccfg);
+    play_.clock.set_paused(paused);
+    play_.paused = play_.clock.is_paused();
+    play_.time_scale = static_cast<double>(play_.clock.time_scale());
+
+    if (!ui_specs_.empty()) {
+        rebuild_ui_context(play_.ui, play_.assets, ui_specs_);
+    }
+
+    if (!replay_path_str.empty()) {
+        play_.replay_path = replay_path_str;
+        const uint64_t scene_hash = runtime::compute_text_hash(scene::format_stscene(doc_));
+        play_.replay_recorder.begin(0ULL, play_.clock.fixed_dt(), scene_hash, 1u);
+    }
+
+    play_.active = true;
+    undo_stack_.set_locked(true);
+
+    JsonValue out = JsonValue::make_object();
+    out.set("playing", true);
+    out.set("paused", play_.clock.is_paused());
+    out.set("time_scale", static_cast<double>(play_.clock.time_scale()));
+    out.set("fixed_dt", play_.clock.fixed_dt());
+    out.set("fixed_tick", play_.clock.fixed_tick());
+    out.set("sim_time", play_.clock.sim_time());
+    out.set("entity_count", static_cast<uint64_t>(play_.entity_map.entities.size()));
+    out.set("character_controller_count", static_cast<uint64_t>(play_.controllers.size()));
+    out.set("authoring_preserved", true);
+    if (!play_.replay_path.empty()) out.set("replay_path", play_.replay_path.string());
+    return out;
+}
+
+// ============================================================================
+// Tool 7: runtime.step
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
+    if (!play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Call runtime.play before runtime.step"));
+    }
+
+    if (const auto* ts = args.find("time_scale")) {
+        double v = 1.0;
+        if (!try_get_f64(ts, v) || v < 0.0 || v > static_cast<double>(runtime::SimulationClock::kMaxTimeScale)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("Invalid time_scale (must be in [0, {}])", runtime::SimulationClock::kMaxTimeScale)));
+        }
+        play_.clock.set_time_scale(static_cast<float>(v));
+        play_.time_scale = static_cast<double>(play_.clock.time_scale());
+    }
+    if (const auto* pv = args.find("paused")) {
+        bool p = false;
+        if (!try_get_bool(pv, p)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid paused flag"));
+        }
+        play_.clock.set_paused(p);
+        play_.paused = play_.clock.is_paused();
+    }
+
+    uint32_t ticks = 1u;
+    bool use_dt = false;
+    double step_dt_sec = 0.0;
+    if (const auto* tv = args.find("ticks")) {
+        if (!try_get_u32(tv, ticks) || ticks > 60000u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'ticks' (must be in [0, 60000])"));
+        }
+    } else if (const auto* dv = args.find("dt")) {
+        if (!try_get_f64(dv, step_dt_sec) || step_dt_sec < 0.0 || step_dt_sec > 60.0) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'dt' (must be in [0, 60])"));
+        }
+        use_dt = true;
+    }
+
+    // Parse optional synthetic inputs
+    struct EntityDrive {
+        std::string entity;
+        bool has_move_vel = false;
+        Float3 move_vel{0.0f, 0.0f, 0.0f};
+        bool has_force = false;
+        Float3 force{0.0f, 0.0f, 0.0f};
+        bool has_impulse = false;
+        Float3 impulse{0.0f, 0.0f, 0.0f};
+    };
+    std::vector<EntityDrive> drives;
+
+    play_.input.begin_frame();
+    if (const auto* in_arr = args.find("inputs")) {
+        if (!in_arr->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "'inputs' must be an array"));
+        }
+        for (const auto& item : in_arr->array_val) {
+            if (!item.is_object()) continue;
+            if (const auto* act = item.find("action")) {
+                std::string aname;
+                platform::ActionId aid{};
+                bool pressed = true;
+                (void)try_get_bool(item.find("pressed"), pressed);
+                if (try_get_str(act, aname) && parse_action_id(aname, aid)) {
+                    play_.input.inject_action(aid, pressed);
+                }
+            }
+            if (const auto* key = item.find("key")) {
+                int32_t sc = 0;
+                bool pressed = true;
+                (void)try_get_bool(item.find("pressed"), pressed);
+                if (try_get_i32(key, sc) && sc >= 0 && sc < static_cast<int32_t>(platform::InputSystem::kMaxScancodes)) {
+                    play_.input.inject_key(sc, pressed);
+                }
+            }
+            if (const auto* ax = item.find("axis")) {
+                std::string aname;
+                platform::AxisId axid{};
+                float aval = 0.0f;
+                if (try_get_str(ax, aname) && parse_axis_id(aname, axid) && try_get_f32(item.find("value"), aval)) {
+                    play_.input.inject_axis(axid, aval);
+                }
+            }
+            float mx = 0.0f, my = 0.0f;
+            if (try_get_f32(item.find("mouse_x"), mx) && try_get_f32(item.find("mouse_y"), my)) {
+                play_.input.inject_mouse_position(mx, my);
+            }
+            uint32_t mb = 0u;
+            if (try_get_u32(item.find("mouse_button"), mb)) {
+                bool pressed = true;
+                (void)try_get_bool(item.find("pressed"), pressed);
+                play_.input.inject_mouse_button(static_cast<uint8_t>(mb), pressed);
+            }
+            std::string ename;
+            if (try_get_str(item.find("entity"), ename) && !ename.empty()) {
+                EntityDrive d{};
+                d.entity = ename;
+                if (const auto* mv = item.find("move_vel"); mv && try_get_float3(mv, d.move_vel)) {
+                    d.has_move_vel = true;
+                }
+                if (const auto* fv = item.find("force"); fv && try_get_float3(fv, d.force)) {
+                    d.has_force = true;
+                }
+                if (const auto* iv = item.find("impulse"); iv && try_get_float3(iv, d.impulse)) {
+                    d.has_impulse = true;
+                }
+                if (d.has_move_vel || d.has_force || d.has_impulse) {
+                    drives.push_back(std::move(d));
+                }
+            }
+        }
+    }
+
+    const size_t events_before = play_.events.size();
+    uint32_t ticks_executed = 0u;
+    bool impulses_applied = false;
+
+    auto run_one_tick = [&](float fdt) {
+        play_.input_buffer.begin_fixed_step(fdt);
+        const uint64_t tick = play_.clock.fixed_tick();
+        if (play_.replay_recorder.is_recording()) {
+            play_.replay_recorder.record_tick_input(tick, play_.input_buffer);
+        }
+
+        play_.physics.step_fixed_with_callback(fdt, [&](float step_dt) {
+            // Apply forces & one-shot impulses strictly on the fixed simulation step (Item 0.1!)
+            for (const auto& d : drives) {
+                auto eit = play_.entity_map.entities.find(d.entity);
+                if (eit == play_.entity_map.entities.end()) continue;
+                const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(eit->second);
+                if (!rb || rb->body_handle == physics::kInvalidBody) continue;
+                if (d.has_force) {
+                    play_.physics.apply_force(rb->body_handle, Vec3(d.force));
+                }
+                if (d.has_impulse && !impulses_applied) {
+                    play_.physics.apply_impulse(rb->body_handle, Vec3(d.impulse));
+                }
+            }
+            impulses_applied = true;
+
+            // Step every CharacterController deterministically
+            std::vector<std::string> cc_names;
+            cc_names.reserve(play_.controllers.size());
+            for (const auto& [k, _] : play_.controllers) cc_names.push_back(k);
+            std::sort(cc_names.begin(), cc_names.end());
+
+            for (const std::string& cname : cc_names) {
+                auto& cc = play_.controllers.at(cname);
+                bool has_explicit_vel = false;
+                Vec3 desired_vel = Vec3::zero();
+                for (const auto& d : drives) {
+                    if (d.entity == cname && d.has_move_vel) {
+                        desired_vel = Vec3(d.move_vel);
+                        has_explicit_vel = true;
+                        break;
+                    }
+                }
+                if (!has_explicit_vel) {
+                    float& vy = play_.controller_vy[cname];
+                    if (cc.is_grounded() && vy < 0.0f) {
+                        vy = -0.5f; // gentle ground stick
+                    } else {
+                        vy += play_.physics.gravity().y * step_dt;
+                    }
+                    desired_vel = Vec3(0.0f, vy, 0.0f);
+                }
+
+                const auto mres = cc.move(play_.physics, desired_vel, step_dt);
+                if (!has_explicit_vel && mres.grounded) {
+                    play_.controller_vy[cname] = 0.0f;
+                }
+                if (auto eit = play_.entity_map.entities.find(cname); eit != play_.entity_map.entities.end()) {
+                    auto* tf = play_.world.get<ecs::TransformComponent>(eit->second);
+                    auto* ccc = play_.world.get<ecs::CharacterControllerComponent>(eit->second);
+                    if (tf && ccc) {
+                        cc.sync_to_ecs(*tf, *ccc);
+                    }
+                }
+            }
+
+            play_.physics.sync_from_ecs(play_.world);
+        });
+
+        play_.physics.sync_to_ecs(play_.world);
+        ecs::propagate_transforms(play_.world);
+
+        if (play_.replay_recorder.is_recording()) {
+            play_.replay_recorder.record_checkpoint_if_due(tick, play_.world, play_.physics);
+        }
+        play_.input_buffer.end_fixed_step();
+        ++ticks_executed;
+    };
+
+    const double raw_dt_total = use_dt
+        ? step_dt_sec
+        : (static_cast<double>(ticks) * play_.clock.fixed_dt());
+
+    if (use_dt) {
+        const double max_raw_slice = std::max(0.005, static_cast<double>(play_.clock.max_frame_dt()) * 0.5);
+        const double scale_cap = (play_.time_scale > 1.0)
+            ? std::max(0.001, (play_.clock.fixed_dt() * static_cast<double>(play_.clock.max_substeps()) * 0.5) / play_.time_scale)
+            : max_raw_slice;
+        const double slice_limit = std::min(max_raw_slice, scale_cap);
+        double remaining = step_dt_sec;
+        if (remaining == 0.0) {
+            play_.input_buffer.latch_frame(play_.input, 0.0f);
+            (void)play_.clock.step(0.0f, run_one_tick);
+            play_.physics.clear_pending_frame_forces();
+        } else {
+            while (remaining > 1e-9) {
+                const double slice = std::min(remaining, slice_limit);
+                remaining -= slice;
+                play_.input_buffer.latch_frame(play_.input, static_cast<float>(slice));
+                (void)play_.clock.step(static_cast<float>(slice), run_one_tick);
+                play_.physics.clear_pending_frame_forces();
+            }
+        }
+    } else if (!play_.clock.is_paused() && play_.clock.time_scale() > 0.0f) {
+        const float fdt = play_.clock.fixed_dt_f32();
+        for (uint32_t i = 0; i < ticks; ++i) {
+            play_.input_buffer.latch_frame(play_.input, fdt);
+            (void)play_.clock.step_exact_ticks(1u, run_one_tick);
+            play_.physics.clear_pending_frame_forces();
+        }
+    }
+
+    if (play_.ui.is_initialized()) {
+        const float raw_f = static_cast<float>(raw_dt_total);
+        const float scaled_f = play_.clock.is_paused()
+            ? 0.0f
+            : static_cast<float>(raw_dt_total * static_cast<double>(play_.clock.time_scale()));
+        play_.ui.update(play_.input, 640u, 480u, scaled_f, raw_f);
+    }
+
+    const uint64_t hash = runtime::compute_simulation_state_hash(play_.world, play_.physics);
+
+    uint32_t new_contacts = 0u;
+    uint32_t new_triggers = 0u;
+    for (size_t i = events_before; i < play_.events.size(); ++i) {
+        if (play_.events[i].is_trigger) ++new_triggers;
+        else ++new_contacts;
+    }
+
+    JsonValue ents = JsonValue::make_array();
+    std::vector<std::string> enames;
+    enames.reserve(play_.entity_map.entities.size());
+    for (const auto& [k, _] : play_.entity_map.entities) enames.push_back(k);
+    std::sort(enames.begin(), enames.end());
+    for (const std::string& ename : enames) {
+        const ecs::Entity e = play_.entity_map.entities.at(ename);
+        JsonValue ej = JsonValue::make_object();
+        ej.set("name", ename);
+        if (const auto* tf = play_.world.get<ecs::TransformComponent>(e)) {
+            ej.set("pos", float3_to_json(tf->position));
+        }
+        if (const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(e);
+            rb && rb->body_handle != physics::kInvalidBody) {
+            ej.set("vel", vec3_to_json(play_.physics.body_linear_velocity(rb->body_handle)));
+        }
+        if (auto cit = play_.controllers.find(ename); cit != play_.controllers.end()) {
+            ej.set("grounded", cit->second.is_grounded());
+            ej.set("vel", vec3_to_json(cit->second.velocity()));
+        }
+        ents.push_back(std::move(ej));
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("fixed_tick", play_.clock.fixed_tick());
+    out.set("ticks_executed", ticks_executed);
+    out.set("sim_time", play_.clock.sim_time());
+    out.set("state_hash", hex_u64(hash));
+    out.set("contact_events_count", new_contacts);
+    out.set("trigger_events_count", new_triggers);
+    out.set("entities", std::move(ents));
+    return out;
+}
+
+// ============================================================================
+// Tool 8: runtime.inspect
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) {
+    std::string entity_filter;
+    bool include_physics = true;
+    bool include_ui = true;
+    bool include_memory = true;
+    (void)try_get_str(args.find("entity"), entity_filter);
+    (void)try_get_bool(args.find("include_physics"), include_physics);
+    (void)try_get_bool(args.find("include_ui"), include_ui);
+    (void)try_get_bool(args.find("include_memory"), include_memory);
+
+    const ecs::World& w = play_.active ? play_.world : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
+    const scene::EntityMap& emap = play_.active ? play_.entity_map : edit_entity_map_;
+    const ui::UiContext& uictx = play_.active ? play_.ui : edit_ui_;
+
+    JsonValue out = JsonValue::make_object();
+    out.set("mode", play_.active ? "play" : "edit");
+    out.set("fixed_tick", play_.active ? play_.clock.fixed_tick() : uint64_t{0});
+    out.set("sim_time", play_.active ? play_.clock.sim_time() : 0.0);
+    out.set("state_hash", hex_u64(runtime::compute_simulation_state_hash(w, phys)));
+
+    JsonValue ents = JsonValue::make_array();
+    std::vector<std::string> enames;
+    enames.reserve(emap.entities.size());
+    for (const auto& [k, _] : emap.entities) enames.push_back(k);
+    std::sort(enames.begin(), enames.end());
+
+    for (const std::string& ename : enames) {
+        if (!entity_filter.empty() && ename != entity_filter) continue;
+        const ecs::Entity e = emap.entities.at(ename);
+        JsonValue ej = JsonValue::make_object();
+        ej.set("name", ename);
+        if (const auto* pid = w.get<ecs::PersistentIdComponent>(e)) {
+            ej.set("id", scene::EntityId{pid->hi, pid->lo}.to_string());
+        }
+        if (const auto* tf = w.get<ecs::TransformComponent>(e)) {
+            ej.set("pos", float3_to_json(tf->position));
+            ej.set("rot_quat", quat_to_json(tf->rotation));
+            ej.set("scale", float3_to_json(tf->scale));
+        }
+        if (const auto* rb = w.get<ecs::RigidBodyDescComponent>(e)) {
+            JsonValue rj = JsonValue::make_object();
+            rj.set("type", body_type_str(rb->type));
+            rj.set("mass", rb->mass);
+            if (rb->body_handle != physics::kInvalidBody && phys.is_valid_body(rb->body_handle)) {
+                rj.set("linear_velocity", vec3_to_json(phys.body_linear_velocity(rb->body_handle)));
+                rj.set("angular_velocity", vec3_to_json(phys.body_angular_velocity(rb->body_handle)));
+                rj.set("sleeping", phys.is_sleeping(rb->body_handle));
+                rj.set("is_trigger", phys.body_is_trigger(rb->body_handle));
+            }
+            ej.set("rigid_body", std::move(rj));
+        }
+        if (const auto* ccc = w.get<ecs::CharacterControllerComponent>(e)) {
+            JsonValue cj = JsonValue::make_object();
+            cj.set("radius", ccc->radius);
+            cj.set("half_height", ccc->half_height);
+            cj.set("grounded", ccc->grounded);
+            cj.set("hit_wall", ccc->hit_wall);
+            cj.set("hit_ceiling", ccc->hit_ceiling);
+            cj.set("velocity", float3_to_json(ccc->velocity));
+            cj.set("ground_normal", float3_to_json(ccc->ground_normal));
+            if (play_.active) {
+                if (auto cit = play_.controllers.find(ename); cit != play_.controllers.end()) {
+                    cj.set("grounded", cit->second.is_grounded());
+                    cj.set("stepped_up", cit->second.stepped_up());
+                    cj.set("velocity", vec3_to_json(cit->second.velocity()));
+                }
+            }
+            ej.set("character_controller", std::move(cj));
+        }
+        if (const auto* mr = w.get<ecs::MeshRendererComponent>(e)) {
+            ej.set("visible", mr->visible);
+            ej.set("mesh_asset_id", mr->mesh_asset_id);
+        }
+        if (const auto* mat = w.get<ecs::MaterialComponent>(e)) {
+            JsonValue mj = JsonValue::make_object();
+            mj.set("base_color", float4_to_json(mat->base_color));
+            mj.set("roughness", mat->roughness);
+            mj.set("metallic", mat->metallic);
+            ej.set("material", std::move(mj));
+        }
+        if (const auto* au = w.get<ecs::AudioSourceComponent>(e)) {
+            JsonValue aj = JsonValue::make_object();
+            aj.set("volume", au->volume);
+            aj.set("playing", au->playing);
+            aj.set("looping", au->looping);
+            ej.set("audio", std::move(aj));
+        }
+        if (const auto* sk = w.get<ecs::SkinnedMeshComponent>(e)) {
+            JsonValue sj = JsonValue::make_object();
+            sj.set("clip_index", sk->active_clip_index);
+            sj.set("playing", sk->playing);
+            sj.set("playback_time", sk->time_sec);
+            ej.set("skeleton", std::move(sj));
+        }
+        ents.push_back(std::move(ej));
+    }
+    out.set("entities", std::move(ents));
+
+    if (include_physics) {
+        const physics::PhysicsStats ps = phys.stats();
+        JsonValue pj = JsonValue::make_object();
+        pj.set("body_count", ps.body_count);
+        pj.set("awake_count", ps.awake_count);
+        pj.set("sleeping_count", ps.sleeping_count);
+        pj.set("active_contacts", ps.active_contacts);
+        pj.set("active_triggers", ps.active_triggers);
+        pj.set("joint_count", ps.joint_count);
+        pj.set("island_count", ps.island_count);
+        pj.set("step_ms", ps.step_ms);
+
+        JsonValue evs = JsonValue::make_array();
+        if (play_.active) {
+            for (const auto& ev : play_.events) {
+                JsonValue ej = JsonValue::make_object();
+                ej.set("tick", ev.tick);
+                ej.set("type", event_type_str(ev.type));
+                ej.set("entity_a", ev.entity_a);
+                ej.set("entity_b", ev.entity_b);
+                ej.set("is_trigger", ev.is_trigger);
+                ej.set("impulse", ev.impulse);
+                ej.set("point", vec3_to_json(ev.point));
+                ej.set("normal", vec3_to_json(ev.normal));
+                evs.push_back(std::move(ej));
+            }
+        }
+        pj.set("events", std::move(evs));
+        out.set("physics", std::move(pj));
+    }
+
+    if (include_ui) {
+        JsonValue uj = JsonValue::make_object();
+        uj.set("initialized", uictx.is_initialized());
+        uj.set("widget_spec_count", static_cast<uint64_t>(ui_specs_.size()));
+        uj.set("live_node_count", uictx.is_initialized() ? static_cast<uint64_t>(uictx.tree().live_count()) : uint64_t{0});
+        uj.set("draw_command_count", uictx.is_initialized() ? static_cast<uint64_t>(uictx.draw_list().commands().size()) : uint64_t{0});
+        uj.set("vertex_count", uictx.is_initialized() ? static_cast<uint64_t>(uictx.draw_list().vertices().size()) : uint64_t{0});
+        std::string focused_name;
+        if (uictx.is_initialized()) {
+            if (const auto* fn = uictx.tree().get(uictx.input_router().focused_node())) {
+                focused_name = fn->name;
+            }
+        }
+        uj.set("focused_node", focused_name);
+        out.set("ui", std::move(uj));
+    }
+
+    if (include_memory) {
+        out.set("memory", memory_tracker_to_json());
+    }
+
+    return out;
+}
+
+// ============================================================================
+// Tool 9: runtime.assert
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_runtime_assert(const JsonValue& args) {
+    const auto* arr = args.find("assertions");
+    if (!arr || !arr->is_array()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "runtime.assert requires 'assertions' array"));
+    }
+
+    const ecs::World& w = play_.active ? play_.world : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
+    const scene::EntityMap& emap = play_.active ? play_.entity_map : edit_entity_map_;
+
+    JsonValue results = JsonValue::make_array();
+    uint32_t passed_cnt = 0u;
+    uint32_t failed_cnt = 0u;
+
+    for (size_t i = 0; i < arr->array_val.size(); ++i) {
+        const JsonValue& a = arr->array_val[i];
+        JsonValue r = JsonValue::make_object();
+        r.set("index", static_cast<uint64_t>(i));
+
+        std::string type;
+        if (!a.is_object() || !try_get_str(a.find("type"), type) || type.empty()) {
+            r.set("type", "");
+            r.set("passed", false);
+            r.set("message", "Assertion missing 'type'");
+            ++failed_cnt;
+            results.push_back(std::move(r));
+            continue;
+        }
+        r.set("type", type);
+
+        bool ok = false;
+        std::string msg;
+
+        if (type == "entity_exists") {
+            std::string ename;
+            bool expected = true;
+            (void)try_get_str(a.find("entity"), ename);
+            (void)try_get_bool(a.find("expected"), expected);
+            const bool exists = emap.entities.contains(ename);
+            ok = (exists == expected);
+            msg = ok ? "OK" : std::format("Entity '{}' exists={} (expected {})", ename, exists, expected);
+            r.set("actual", exists);
+            r.set("expected", expected);
+        } else if (type == "entity_count_eq") {
+            uint32_t exp = 0u;
+            const uint32_t act = static_cast<uint32_t>(emap.entities.size());
+            if (!try_get_u32(a.find("expected"), exp)) {
+                msg = "entity_count_eq requires uint 'expected'";
+            } else {
+                ok = (act == exp);
+                msg = ok ? "OK" : std::format("entity_count={} (expected {})", act, exp);
+                r.set("actual", act);
+                r.set("expected", exp);
+            }
+        } else if (type == "pos_near") {
+            std::string ename;
+            Float3 exp{};
+            float tol = 0.05f;
+            (void)try_get_str(a.find("entity"), ename);
+            (void)try_get_f32(a.find("tolerance"), tol);
+            if (!try_get_float3(a.find("expected"), exp)) {
+                msg = "pos_near requires [x,y,z] 'expected'";
+            } else if (auto it = emap.entities.find(ename); it == emap.entities.end()) {
+                msg = "Entity not found: " + ename;
+            } else if (const auto* tf = w.get<ecs::TransformComponent>(it->second)) {
+                const float dist = (Vec3(tf->position) - Vec3(exp)).length();
+                ok = (dist <= std::max(0.0f, tol));
+                msg = ok ? "OK" : std::format("Distance {:.4f} > tolerance {:.4f}", dist, tol);
+                r.set("actual", float3_to_json(tf->position));
+                r.set("expected", float3_to_json(exp));
+                r.set("distance", dist);
+            }
+        } else if (type == "vel_near") {
+            std::string ename;
+            Float3 exp{};
+            float tol = 0.05f;
+            (void)try_get_str(a.find("entity"), ename);
+            (void)try_get_f32(a.find("tolerance"), tol);
+            if (!try_get_float3(a.find("expected"), exp)) {
+                msg = "vel_near requires [x,y,z] 'expected'";
+            } else if (auto it = emap.entities.find(ename); it == emap.entities.end()) {
+                msg = "Entity not found: " + ename;
+            } else {
+                Vec3 act_v = Vec3::zero();
+                bool has_v = false;
+                if (const auto* rb = w.get<ecs::RigidBodyDescComponent>(it->second);
+                    rb && rb->body_handle != physics::kInvalidBody && phys.is_valid_body(rb->body_handle)) {
+                    act_v = phys.body_linear_velocity(rb->body_handle);
+                    has_v = true;
+                } else if (play_.active && play_.controllers.contains(ename)) {
+                    act_v = play_.controllers.at(ename).velocity();
+                    has_v = true;
+                }
+                if (!has_v) {
+                    msg = "Entity has no velocity source: " + ename;
+                } else {
+                    const float dist = (act_v - Vec3(exp)).length();
+                    ok = (dist <= std::max(0.0f, tol));
+                    msg = ok ? "OK" : std::format("Velocity delta {:.4f} > tolerance {:.4f}", dist, tol);
+                    r.set("actual", vec3_to_json(act_v));
+                    r.set("expected", float3_to_json(exp));
+                }
+            }
+        } else if (type == "grounded") {
+            std::string ename;
+            bool exp = true;
+            (void)try_get_str(a.find("entity"), ename);
+            (void)try_get_bool(a.find("expected"), exp);
+            bool act = false;
+            bool found = false;
+            if (play_.active && play_.controllers.contains(ename)) {
+                act = play_.controllers.at(ename).is_grounded();
+                found = true;
+            } else if (auto it = emap.entities.find(ename); it != emap.entities.end()) {
+                if (const auto* ccc = w.get<ecs::CharacterControllerComponent>(it->second)) {
+                    act = ccc->grounded;
+                    found = true;
+                }
+            }
+            if (!found) {
+                msg = "CharacterController not found on entity: " + ename;
+            } else {
+                ok = (act == exp);
+                msg = ok ? "OK" : std::format("grounded={} (expected {})", act, exp);
+                r.set("actual", act);
+                r.set("expected", exp);
+            }
+        } else if (type == "contact_occurred" || type == "trigger_occurred") {
+            const bool want_trigger = (type == "trigger_occurred");
+            std::string ea, eb;
+            bool exp = true;
+            (void)try_get_str(a.find("entity"), ea);
+            (void)try_get_str(a.find("other_entity"), eb);
+            (void)try_get_bool(a.find("expected"), exp);
+
+            bool matched = false;
+            if (play_.active) {
+                for (const auto& ev : play_.events) {
+                    if (ev.is_trigger != want_trigger) continue;
+                    const bool match_a = ea.empty() || ev.entity_a == ea || ev.entity_b == ea;
+                    const bool match_b = eb.empty() || ev.entity_a == eb || ev.entity_b == eb;
+                    if (match_a && match_b) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            ok = (matched == exp);
+            msg = ok ? "OK" : std::format("{}={} (expected {})", type, matched, exp);
+            r.set("actual", matched);
+            r.set("expected", exp);
+        } else if (type == "live_bytes_zero") {
+            std::string tag_name;
+            uint64_t bytes = MemoryTracker::total_live_bytes();
+            if (try_get_str(a.find("tag"), tag_name) && !tag_name.empty()) {
+                MemoryTag tag{};
+                if (parse_memory_tag(tag_name, tag)) {
+                    bytes = MemoryTracker::stats(tag).current_bytes;
+                } else {
+                    msg = "Unknown MemoryTag: " + tag_name;
+                    r.set("passed", false);
+                    r.set("message", msg);
+                    ++failed_cnt;
+                    results.push_back(std::move(r));
+                    continue;
+                }
+            }
+            ok = (bytes == 0ULL);
+            msg = ok ? "OK" : std::format("live_bytes={} (expected 0)", bytes);
+            r.set("actual", bytes);
+            r.set("expected", uint64_t{0});
+        } else if (type == "state_hash_eq") {
+            uint64_t exp_hash = 0ULL;
+            const JsonValue* hv = a.find("hash") ? a.find("hash") : a.find("expected");
+            if (!try_get_u64(hv, exp_hash)) {
+                msg = "state_hash_eq requires hex/uint64 'hash' or 'expected'";
+            } else {
+                const uint64_t act_hash = runtime::compute_simulation_state_hash(w, phys);
+                ok = (act_hash == exp_hash);
+                msg = ok ? "OK" : std::format("hash {} != expected {}", hex_u64(act_hash), hex_u64(exp_hash));
+                r.set("actual", hex_u64(act_hash));
+                r.set("expected", hex_u64(exp_hash));
+            }
+        } else {
+            msg = "Unknown assertion type: " + type;
+        }
+
+        r.set("passed", ok);
+        r.set("message", std::move(msg));
+        if (ok) ++passed_cnt;
+        else ++failed_cnt;
+        results.push_back(std::move(r));
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("passed", failed_cnt == 0u);
+    out.set("passed_count", passed_cnt);
+    out.set("failed_count", failed_cnt);
+    out.set("results", std::move(results));
+    return out;
+}
+
+// ============================================================================
+// Tool 10: render.capture
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
+    if (!gpu_backend_) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "render.capture requires Vulkan GPU backend (unavailable in CPU-only build)"));
+    }
+
+    RenderCaptureRequest req{};
+    std::string out_path_str;
+    if (!try_get_str(args.find("out_path"), out_path_str) || out_path_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "render.capture requires 'out_path'"));
+    }
+    req.out_path = out_path_str;
+
+    (void)try_get_str(args.find("camera"), req.camera_name);
+    if (const auto* pv = args.find("pos")) {
+        if (!try_get_float3(pv, req.pos)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'pos'"));
+        }
+        req.has_custom_pose = true;
+    }
+    if (const auto* lv = args.find("look_at")) {
+        if (!try_get_float3(lv, req.look_at)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'look_at'"));
+        }
+        req.has_custom_pose = true;
+    }
+    if (const auto* fv = args.find("fov")) {
+        if (!try_get_f32(fv, req.fov) || req.fov <= 1.0f || req.fov >= 179.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'fov'"));
+        }
+    }
+    if (const auto* wv = args.find("width")) {
+        if (!try_get_u32(wv, req.width) || req.width == 0u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'width'"));
+        }
+    }
+    if (const auto* hv = args.find("height")) {
+        if (!try_get_u32(hv, req.height) || req.height == 0u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'height'"));
+        }
+    }
+    (void)try_get_bool(args.find("nextgen"), req.nextgen);
+    std::string ref_str, diff_str;
+    if (try_get_str(args.find("reference_path"), ref_str)) req.reference_path = ref_str;
+    if (try_get_str(args.find("diff_out_path"), diff_str)) req.diff_out_path = diff_str;
+
+    ecs::World& w = play_.active ? play_.world : edit_world_;
+    assets::AssetRegistry& reg = play_.active ? play_.assets : edit_assets_;
+    ui::UiContext* uictx = play_.active ? &play_.ui : &edit_ui_;
+
+    auto cap = gpu_backend_->capture_render(doc_, w, reg, uictx, req);
+    if (!cap) return std::unexpected(cap.error());
+
+    JsonValue out = JsonValue::make_object();
+    out.set("output_path", cap->output_path.string());
+    out.set("width", cap->width);
+    out.set("height", cap->height);
+    out.set("camera_used", cap->camera_used);
+    out.set("has_ui_overlay", cap->has_ui_overlay);
+    if (cap->has_diff) {
+        JsonValue dj = JsonValue::make_object();
+        dj.set("dimensions_match", cap->dimensions_match);
+        dj.set("ssim", cap->ssim);
+        dj.set("psnr_db", std::isfinite(cap->psnr_db) ? JsonValue(cap->psnr_db) : JsonValue(999.0));
+        dj.set("mae", cap->mae);
+        dj.set("max_channel_diff", static_cast<uint32_t>(cap->max_channel_diff));
+        out.set("diff", std::move(dj));
+    }
+    return out;
+}
+
+// ============================================================================
+// Tool 11: physics.debug
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_physics_debug(const JsonValue& args) {
+    bool include_bodies = true;
+    bool include_joints = true;
+    bool include_events = true;
+    bool include_controllers = true;
+    (void)try_get_bool(args.find("include_bodies"), include_bodies);
+    (void)try_get_bool(args.find("include_joints"), include_joints);
+    (void)try_get_bool(args.find("include_events"), include_events);
+    (void)try_get_bool(args.find("include_controllers"), include_controllers);
+
+    const ecs::World& w = play_.active ? play_.world : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
+    const physics::PhysicsStats ps = phys.stats();
+
+    JsonValue out = JsonValue::make_object();
+    JsonValue sj = JsonValue::make_object();
+    sj.set("body_count", ps.body_count);
+    sj.set("awake_count", ps.awake_count);
+    sj.set("sleeping_count", ps.sleeping_count);
+    sj.set("active_contacts", ps.active_contacts);
+    sj.set("active_triggers", ps.active_triggers);
+    sj.set("joint_count", ps.joint_count);
+    sj.set("island_count", ps.island_count);
+    sj.set("step_ms", ps.step_ms);
+    sj.set("gravity", vec3_to_json(phys.gravity()));
+    out.set("stats", std::move(sj));
+
+    if (include_bodies) {
+        std::vector<physics::PhysicsWorld::BodyDebugInfo> bodies;
+        phys.collect_debug_bodies(bodies);
+        JsonValue barr = JsonValue::make_array();
+        for (const auto& b : bodies) {
+            JsonValue bj = JsonValue::make_object();
+            bj.set("handle", b.handle);
+            bj.set("entity", entity_name_for(w, b.entity));
+            bj.set("type", body_type_str(b.type));
+            bj.set("shape", shape_type_str(b.shape_type));
+            bj.set("pos", vec3_to_json(b.position));
+            bj.set("rot_quat", quat_to_json(b.rotation));
+            bj.set("linear_velocity", vec3_to_json(b.linear_velocity));
+            bj.set("angular_velocity", vec3_to_json(b.angular_velocity));
+            bj.set("aabb_min", vec3_to_json(b.aabb_min));
+            bj.set("aabb_max", vec3_to_json(b.aabb_max));
+            bj.set("mass", b.mass);
+            bj.set("sleeping", b.sleeping);
+            bj.set("is_trigger", b.is_trigger);
+            bj.set("enable_ccd", b.enable_ccd);
+            bj.set("collision_layer", b.collision_layer);
+            bj.set("collision_mask", b.collision_mask);
+            barr.push_back(std::move(bj));
+        }
+        out.set("bodies", std::move(barr));
+    }
+
+    if (include_joints) {
+        std::vector<physics::PhysicsWorld::JointDebugInfo> joints;
+        phys.collect_debug_joints(joints);
+        JsonValue jarr = JsonValue::make_array();
+        for (const auto& j : joints) {
+            JsonValue jj = JsonValue::make_object();
+            jj.set("handle", j.handle);
+            jj.set("type", joint_type_str(j.type));
+            jj.set("body_a", j.body_a);
+            jj.set("body_b", j.body_b);
+            jj.set("broken", j.broken);
+            jj.set("enable_limits", j.enable_limits);
+            jj.set("enable_motor", j.enable_motor);
+            jj.set("break_force", j.break_force);
+            jarr.push_back(std::move(jj));
+        }
+        out.set("joints", std::move(jarr));
+    }
+
+    if (include_events) {
+        JsonValue earr = JsonValue::make_array();
+        if (play_.active) {
+            for (const auto& ev : play_.events) {
+                JsonValue ej = JsonValue::make_object();
+                ej.set("tick", ev.tick);
+                ej.set("type", event_type_str(ev.type));
+                ej.set("entity_a", ev.entity_a);
+                ej.set("entity_b", ev.entity_b);
+                ej.set("is_trigger", ev.is_trigger);
+                ej.set("impulse", ev.impulse);
+                ej.set("point", vec3_to_json(ev.point));
+                ej.set("normal", vec3_to_json(ev.normal));
+                earr.push_back(std::move(ej));
+            }
+        }
+        out.set("events", std::move(earr));
+    }
+
+    if (include_controllers) {
+        JsonValue carr = JsonValue::make_array();
+        if (play_.active) {
+            for (const auto& [name, cc] : play_.controllers) {
+                JsonValue cj = JsonValue::make_object();
+                cj.set("entity", name);
+                cj.set("pos", vec3_to_json(cc.position()));
+                cj.set("velocity", vec3_to_json(cc.velocity()));
+                cj.set("grounded", cc.is_grounded());
+                cj.set("hit_wall", cc.hit_wall());
+                cj.set("hit_ceiling", cc.hit_ceiling());
+                cj.set("stepped_up", cc.stepped_up());
+                cj.set("ground_normal", vec3_to_json(cc.ground_normal()));
+                carr.push_back(std::move(cj));
+            }
+        }
+        out.set("character_controllers", std::move(carr));
+    }
+
+    // On-demand raycast query
+    if (const auto* rq = args.find("raycast"); rq && rq->is_object()) {
+        Float3 orig{}, dir{0.0f, -1.0f, 0.0f};
+        float max_dist = 100.0f;
+        if (!try_get_float3(rq->find("origin"), orig) || !try_get_float3(rq->find("dir"), dir)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "raycast requires 'origin' and 'dir' [x,y,z]"));
+        }
+        if (length_sq(Vec3(dir)) <= 1e-12f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "raycast 'dir' must be non-zero"));
+        }
+        if (const auto* md = rq->find("max_dist")) {
+            if (!try_get_f32(md, max_dist) || max_dist <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid raycast 'max_dist'"));
+            }
+        }
+        const physics::QueryFilter qf = parse_query_filter(*rq);
+        const physics::RaycastHit hit = phys.raycast(Vec3(orig), Vec3(dir), max_dist, qf);
+        JsonValue hj = JsonValue::make_object();
+        hj.set("hit", hit.hit);
+        if (hit.hit) {
+            hj.set("body_handle", hit.body_handle);
+            hj.set("entity", entity_name_for(w, hit.entity));
+            hj.set("distance", hit.distance);
+            hj.set("point", vec3_to_json(hit.point));
+            hj.set("normal", vec3_to_json(hit.normal));
+            hj.set("is_trigger", hit.is_trigger);
+        }
+        out.set("raycast_result", std::move(hj));
+    }
+
+    // On-demand sweep_shape query
+    if (const auto* sq = args.find("sweep"); sq && sq->is_object()) {
+        auto shape = parse_query_shape(*sq);
+        if (!shape) return std::unexpected(shape.error());
+        Float3 start_pos{}, dir{0.0f, -1.0f, 0.0f};
+        float max_dist = 50.0f;
+        if (!try_get_float3(sq->find("start_pos"), start_pos) || !try_get_float3(sq->find("dir"), dir)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "sweep requires 'start_pos' and 'dir' [x,y,z]"));
+        }
+        if (length_sq(Vec3(dir)) <= 1e-12f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "sweep 'dir' must be non-zero"));
+        }
+        if (const auto* md = sq->find("max_dist")) {
+            if (!try_get_f32(md, max_dist) || max_dist <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid sweep 'max_dist'"));
+            }
+        }
+        const physics::QueryFilter qf = parse_query_filter(*sq);
+        const physics::SweepHit hit = phys.sweep_shape(*shape, Vec3(start_pos), Quat::identity(), Vec3(dir), max_dist, qf);
+        JsonValue hj = JsonValue::make_object();
+        hj.set("hit", hit.hit);
+        if (hit.hit) {
+            hj.set("toi", hit.toi);
+            hj.set("distance", hit.distance);
+            hj.set("body_handle", hit.body_handle);
+            hj.set("entity", entity_name_for(w, hit.entity));
+            hj.set("point", vec3_to_json(hit.point));
+            hj.set("normal", vec3_to_json(hit.normal));
+            hj.set("started_overlapping", hit.started_overlapping);
+            hj.set("is_trigger", hit.is_trigger);
+        }
+        out.set("sweep_result", std::move(hj));
+    }
+
+    // On-demand overlap_shape query
+    if (const auto* oq = args.find("overlap"); oq && oq->is_object()) {
+        auto shape = parse_query_shape(*oq);
+        if (!shape) return std::unexpected(shape.error());
+        Float3 pos{};
+        if (!try_get_float3(oq->find("pos"), pos)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "overlap requires 'pos' [x,y,z]"));
+        }
+        const physics::QueryFilter qf = parse_query_filter(*oq);
+        std::vector<physics::OverlapHit> hits;
+        phys.overlap_shape(*shape, Vec3(pos), Quat::identity(), qf, hits);
+        JsonValue harr = JsonValue::make_array();
+        for (const auto& h : hits) {
+            JsonValue hj = JsonValue::make_object();
+            hj.set("body_handle", h.body_handle);
+            hj.set("entity", entity_name_for(w, h.entity));
+            hj.set("penetration", h.penetration);
+            hj.set("point", vec3_to_json(h.point));
+            hj.set("normal", vec3_to_json(h.normal));
+            hj.set("is_trigger", h.is_trigger);
+            harr.push_back(std::move(hj));
+        }
+        out.set("overlap_results", std::move(harr));
+    }
+
+    return out;
+}
+
+// ============================================================================
+// Tool 12: profiler.capture
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args) {
+    uint32_t frames = 10u;
+    uint32_t width = 640u;
+    uint32_t height = 480u;
+    bool nextgen = false;
+    bool include_gpu = true;
+    (void)try_get_u32(args.find("frames"), frames);
+    (void)try_get_u32(args.find("width"), width);
+    (void)try_get_u32(args.find("height"), height);
+    (void)try_get_bool(args.find("nextgen"), nextgen);
+    (void)try_get_bool(args.find("include_gpu"), include_gpu);
+    frames = std::clamp(frames, 1u, 300u);
+
+    JsonValue out = JsonValue::make_object();
+    out.set("frames", frames);
+
+    if (gpu_backend_ && include_gpu) {
+        ecs::World& w = play_.active ? play_.world : edit_world_;
+        assets::AssetRegistry& reg = play_.active ? play_.assets : edit_assets_;
+        ui::UiContext* uictx = play_.active ? &play_.ui : &edit_ui_;
+        auto gres = gpu_backend_->profile_frames(doc_, w, reg, uictx, frames, width, height, nextgen);
+        if (!gres) return std::unexpected(gres.error());
+
+        JsonValue gj = JsonValue::make_object();
+        gj.set("gpu_active", gres->gpu_active);
+        gj.set("avg_frame_ms", gres->avg_frame_ms);
+        gj.set("avg_gpu_ms", gres->avg_gpu_ms);
+        gj.set("main_draw_calls", gres->main_draws);
+        gj.set("shadow_draw_calls", gres->shadow_draws);
+        gj.set("vram_used_bytes", gres->vram_used_bytes);
+        gj.set("vram_budget_bytes", gres->vram_budget_bytes);
+        out.set("gpu", std::move(gj));
+    } else {
+        // Pure-CPU profile over N UI/transform ticks without mutating play simulation state
+        const auto t0 = std::chrono::steady_clock::now();
+        ecs::World& w = play_.active ? play_.world : edit_world_;
+        ui::UiContext& uictx = play_.active ? play_.ui : edit_ui_;
+        for (uint32_t i = 0; i < frames; ++i) {
+            ecs::propagate_transforms(w);
+            if (uictx.is_initialized()) {
+                uictx.layout_and_build(width, height);
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        JsonValue gj = JsonValue::make_object();
+        gj.set("gpu_active", false);
+        gj.set("avg_frame_ms", total_ms / static_cast<double>(frames));
+        gj.set("avg_gpu_ms", 0.0);
+        gj.set("main_draw_calls", 0u);
+        gj.set("shadow_draw_calls", 0u);
+        gj.set("vram_used_bytes", uint64_t{0});
+        gj.set("vram_budget_bytes", uint64_t{0});
+        out.set("gpu", std::move(gj));
+    }
+
+    out.set("memory", memory_tracker_to_json());
+
+    const platform::ProcessMemoryStats pm = platform::query_process_memory();
+    JsonValue proc = JsonValue::make_object();
+    proc.set("rss_bytes", pm.rss_bytes);
+    proc.set("peak_rss_bytes", pm.peak_rss_bytes);
+    proc.set("virtual_bytes", pm.virtual_bytes);
+    out.set("process", std::move(proc));
+
+    return out;
+}
+
+// ============================================================================
+// Tool 13: editor.undo
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
+    if (play_.active) {
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot undo/redo while in Play mode; stop Play mode first"));
+    }
+
+    std::string dir = "undo";
+    uint32_t steps = 1u;
+    (void)try_get_str(args.find("direction"), dir);
+    if (const auto* sv = args.find("steps")) {
+        if (!try_get_u32(sv, steps) || steps == 0u || steps > 256u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'steps' (must be in [1, 256])"));
+        }
+    }
+    if (dir != "undo" && dir != "redo") {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "direction must be 'undo' or 'redo'"));
+    }
+
+    editor::EditorCommandContext ctx = make_command_context();
+    uint32_t executed = 0u;
+    for (uint32_t i = 0; i < steps; ++i) {
+        if (dir == "undo") {
+            if (!undo_stack_.can_undo()) break;
+            if (auto st = undo_stack_.undo(ctx); !st) return std::unexpected(st.error());
+        } else {
+            if (!undo_stack_.can_redo()) break;
+            if (auto st = undo_stack_.redo(ctx); !st) return std::unexpected(st.error());
+        }
+        ++executed;
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("direction", dir);
+    out.set("executed_steps", executed);
+    out.set("can_undo", undo_stack_.can_undo());
+    out.set("can_redo", undo_stack_.can_redo());
+    out.set("undo_count", static_cast<uint64_t>(undo_stack_.undo_count()));
+    out.set("redo_count", static_cast<uint64_t>(undo_stack_.redo_count()));
+    out.set("undo_label", undo_stack_.undo_label());
+    out.set("redo_label", undo_stack_.redo_label());
+    return out;
+}
+
+// ============================================================================
+// Tool 14: project.package
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) {
+    std::string out_dir_str;
+    if (!try_get_str(args.find("out_dir"), out_dir_str) || out_dir_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "project.package requires 'out_dir'"));
+    }
+
+    std::string scene_str;
+    (void)try_get_str(args.find("scene_path"), scene_str);
+    std::filesystem::path target_scene = scene_str.empty() ? scene_path_ : std::filesystem::path(scene_str);
+    if (target_scene.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "project.package requires 'scene_path' or an active loaded scene"));
+    }
+
+    bool save_before = scene_str.empty();
+    (void)try_get_bool(args.find("save_before_package"), save_before);
+    if (save_before && !scene_path_.empty()) {
+        if (auto st = save_scene(scene_path_); !st) return std::unexpected(st.error());
+    }
+
+    cli::BuildOptions bopts{};
+    bopts.out_dir = out_dir_str;
+    std::string comp_str, cache_str;
+    if (try_get_str(args.find("compression"), comp_str) && !comp_str.empty()) {
+        assets::TextureCompression c = assets::TextureCompression::None;
+        if (!parse_compression(comp_str, c)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid compression: " + comp_str));
+        }
+        bopts.compression_override = c;
+    }
+    if (try_get_str(args.find("cache_dir"), cache_str) && !cache_str.empty()) {
+        bopts.cache_dir = cache_str;
+    }
+    (void)try_get_bool(args.find("force_recook"), bopts.force_recook);
+
+    if (auto st = cli::cmd_build(target_scene, bopts); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const std::filesystem::path out_dir(out_dir_str);
+    const std::filesystem::path manifest_path = out_dir / "manifest.json";
+    const std::filesystem::path main_scene = out_dir / "main.stscene";
+    if (!std::filesystem::exists(main_scene) || !std::filesystem::exists(manifest_path)) {
+        return std::unexpected(make_error(ErrorCode::IoError, "Packaged bundle missing main.stscene or manifest.json"));
+    }
+
+    std::ifstream ifs(manifest_path, std::ios::binary);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    auto manifest_json = scene::parse_json(ss.str());
+    if (!manifest_json) return std::unexpected(manifest_json.error());
+
+    // Verify relocatable bundle invariants (all asset entries use relative paths inside out_dir and exist on disk)
+    bool relocatable = true;
+    if (const auto* assets_arr = manifest_json->find("assets"); assets_arr && assets_arr->is_array()) {
+        for (const auto& entry : assets_arr->array_val) {
+            const JsonValue* bp = entry.find("packed_path");
+            if (!bp) bp = entry.find("bundle_path");
+            if (bp && bp->is_string()) {
+                const std::filesystem::path rel_p(bp->string_val);
+                if (rel_p.is_absolute()) {
+                    relocatable = false;
+                    break;
+                }
+                bool escapes = false;
+                for (const auto& part : rel_p) {
+                    if (part == "..") {
+                        escapes = true;
+                        break;
+                    }
+                }
+                if (escapes || !std::filesystem::exists(out_dir / rel_p)) {
+                    relocatable = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("out_dir", out_dir.string());
+    out.set("scene_output", main_scene.string());
+    out.set("manifest_path", manifest_path.string());
+    out.set("relocatable", relocatable);
+    out.set("manifest", std::move(*manifest_json));
+    return out;
+}
+
+} // namespace stratum::mcp

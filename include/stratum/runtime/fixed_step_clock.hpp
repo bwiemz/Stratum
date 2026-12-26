@@ -46,6 +46,27 @@ public:
         return substeps;
     }
 
+    // Advances exactly `ticks` fixed simulation steps directly (zero float32 raw_dt
+    // accumulation drift and independent of any residual fractional dt accumulator).
+    template <typename TickFn>
+        requires std::invocable<TickFn&, float>
+    uint32_t step_exact_ticks(uint32_t ticks, TickFn&& on_tick) {
+        if (ticks == 0u) {
+            return 0u;
+        }
+        const float dt_f32 = fixed_dt_f32();
+        for (uint32_t i = 0; i < ticks; ++i) {
+            ++render_frame_;
+            last_raw_dt_ = dt_f32;
+            last_scaled_dt_ = dt_f32;
+            last_substeps_ = 1u;
+            sim_time_ += fixed_dt_;
+            ++fixed_tick_;
+            on_tick(dt_f32);
+        }
+        return ticks;
+    }
+
     // Schedules exactly one fixed simulation tick on the next frame while paused.
     void step_single_tick() noexcept { pending_single_step_ = true; }
 

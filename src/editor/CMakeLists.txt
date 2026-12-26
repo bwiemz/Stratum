@@ -38,6 +38,7 @@ if(NOT STRATUM_NO_VULKAN)
         PUBLIC
             stratum_editor_core
             stratum_runtime
+            stratum_mcp_core
     )
 
     stratum_compile_shaders(

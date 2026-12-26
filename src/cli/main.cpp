@@ -4,6 +4,9 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/editor/editor_app.hpp"
+#include "stratum/mcp/authoring_api.hpp"
+#include "stratum/mcp/gpu_backend.hpp"
+#include "stratum/mcp/mcp_server.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
@@ -17,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -48,7 +52,11 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen]\n"
         "  bench [options]                        Run in-process engine benchmarks\n"
         "      [--scene empty|dense|physics|nextgen|all] [--frames N] [--warmup W]\n"
-        "      [--width W] [--height H] [--json <path>]\n\n"
+        "      [--width W] [--height H] [--json <path>]\n"
+        "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14 tools)\n"
+        "      [--project <dir>] [--scene <path>] [--headless]\n"
+        "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
+        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>]\n\n"
         "Options:\n"
         "  -h, --help                             Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
@@ -715,6 +723,216 @@ int cmd_bench(int argc, char** argv) {
     return 0;
 }
 
+void print_mcp_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s mcp [options]\n"
+        "  --project <dir>     Project root directory\n"
+        "  --scene <path>      Initial .stscene file to load into the session\n"
+        "  --headless          Run in headless mode (default true)\n"
+        "  -h, --help          Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+void print_tool_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s tool <tool_name> [options]\n"
+        "  --args <json>       JSON arguments object for the tool\n"
+        "  --args-file <path>  File containing JSON arguments object\n"
+        "  --project <dir>     Project root directory\n"
+        "  --scene <path>      Initial .stscene file to load into the session\n"
+        "  --list              List all available structured tools\n"
+        "  -h, --help          Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_mcp(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    stratum::mcp::AuthoringSessionConfig cfg{};
+    cfg.headless = true;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_mcp_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--project") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.project_dir = v;
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.scene_path = v;
+        } else if (arg == "--headless") {
+            cfg.headless = true;
+        } else {
+            std::fprintf(stderr, "Unknown option for mcp: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_mcp_usage(stderr, argv0);
+            return 2;
+        }
+    }
+
+    // Redirect ALL engine logs strictly to stderr so stdout carries 100% pure JSON-RPC 2.0!
+    stratum::set_log_stderr_only(true);
+
+    int rc = 0;
+    {
+        stratum::mcp::AuthoringSession session;
+        session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+        if (auto st = session.init(cfg); !st) {
+            std::fprintf(stderr, "MCP session init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+
+        stratum::mcp::McpServer server(session);
+        rc = server.serve(std::cin, std::cout);
+        session.shutdown();
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after MCP server teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+    return rc;
+}
+
+int cmd_tool(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    stratum::mcp::AuthoringSessionConfig cfg{};
+    cfg.headless = true;
+    std::string tool_name;
+    std::string args_json_str;
+    std::filesystem::path args_file;
+    bool list_only = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_tool_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--list") {
+            list_only = true;
+        } else if (arg == "--args") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            args_json_str = v;
+        } else if (arg == "--args-file") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            args_file = v;
+        } else if (arg == "--project") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.project_dir = v;
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.scene_path = v;
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::fprintf(stderr, "Unknown option for tool: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_tool_usage(stderr, argv0);
+            return 2;
+        } else if (tool_name.empty()) {
+            tool_name = std::string(arg);
+        } else {
+            std::fprintf(stderr, "Unexpected positional argument: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    stratum::set_log_stderr_only(true);
+
+    if (list_only) {
+        stratum::scene::JsonValue arr = stratum::scene::JsonValue::make_array();
+        for (const auto& def : stratum::mcp::AuthoringSession::tool_definitions()) {
+            stratum::scene::JsonValue o = stratum::scene::JsonValue::make_object();
+            o.set("name", def.name);
+            o.set("description", def.description);
+            arr.push_back(std::move(o));
+        }
+        const std::string out = stratum::scene::dump_json(arr, 2);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+        return 0;
+    }
+
+    if (tool_name.empty()) {
+        std::fprintf(stderr, "tool requires <tool_name> or --list\n");
+        print_tool_usage(stderr, argv0);
+        return 2;
+    }
+
+    if (!args_file.empty()) {
+        std::ifstream ifs(args_file, std::ios::binary);
+        if (!ifs.is_open()) {
+            std::fprintf(stderr, "Failed to open --args-file: %s\n", args_file.string().c_str());
+            return 1;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        args_json_str = ss.str();
+    }
+
+    stratum::scene::JsonValue args_val = stratum::scene::JsonValue::make_object();
+    if (!args_json_str.empty()) {
+        auto parsed = stratum::scene::parse_json(args_json_str);
+        if (!parsed || !parsed->is_object()) {
+            std::fprintf(stderr, "Invalid JSON object in --args\n");
+            return 2;
+        }
+        args_val = std::move(*parsed);
+    }
+
+    int exit_code = 0;
+    {
+        stratum::mcp::AuthoringSession session;
+        session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+        if (auto st = session.init(cfg); !st) {
+            std::fprintf(stderr, "Session init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+        auto res = session.call_tool(tool_name, args_val);
+        if (!res) {
+            std::fprintf(stderr, "Tool '%s' failed: %s\n", tool_name.c_str(), res.error().message.c_str());
+            exit_code = 1;
+        } else {
+            const std::string out = stratum::scene::dump_json(*res, 2);
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fputc('\n', stdout);
+        }
+        session.shutdown();
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after tool execution: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+    return exit_code;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -744,6 +962,14 @@ int main(int argc, char** argv) {
 
     if (cmd == "bench") {
         return cmd_bench(argc, argv);
+    }
+
+    if (cmd == "mcp") {
+        return cmd_mcp(argc, argv);
+    }
+
+    if (cmd == "tool") {
+        return cmd_tool(argc, argv);
     }
 
     std::fprintf(stderr, "Unknown command: %.*s\n", static_cast<int>(cmd.size()), cmd.data());

@@ -13,5 +13,6 @@ target_link_libraries(stratum_cli
         stratum_scene_cli
         stratum_runtime
         stratum_editor
+        stratum_mcp
         stratum_bench_lib
 )

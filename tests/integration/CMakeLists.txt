@@ -9,6 +9,7 @@ target_link_libraries(test_integration
         stratum_core
         stratum_scene
         stratum_editor
+        stratum_mcp
 )
 
 target_compile_definitions(test_integration

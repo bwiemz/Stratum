@@ -2,7 +2,9 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/mcp/authoring_api.hpp"
 #include "stratum/scene/prefab.hpp"
+#include "stratum/scene/scene_transaction.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2313,6 +2315,65 @@ void EditorApp::shutdown() noexcept {
     frame_count_ = 0;
     current_frame_slot_ = 0;
     initialized_ = false;
+}
+
+Result<scene::JsonValue> EditorApp::query_scene_structured(const scene::JsonValue& args) const {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    return mcp::query_scene_document(scene_doc(), args, &world(), &entity_map());
+}
+
+Result<scene::JsonValue> EditorApp::apply_scene_patch(const scene::JsonValue& args) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot mutate authoring scene during Play mode"));
+    }
+
+    bool dry_run = false;
+    if (const auto* dr = args.find("dry_run"); dr && dr->is_bool()) {
+        dry_run = dr->bool_val;
+    }
+
+    std::unique_ptr<IEditorCommand> cmd;
+    auto built = mcp::build_scene_patch(scene_doc(), args, &cmd);
+    if (!built) {
+        return std::unexpected(built.error());
+    }
+
+    if (dry_run) {
+        auto staged = scene::StagedScene::stage_document(built->candidate_doc, assets(), scene_base_dir(), true);
+        if (!staged) {
+            return std::unexpected(staged.error());
+        }
+        staged->rollback();
+        scene::JsonValue out = scene::JsonValue::make_object();
+        out.set("applied", false);
+        out.set("dry_run", true);
+        out.set("valid", true);
+        out.set("ops_applied", built->ops_applied);
+        out.set("label", built->label);
+        out.set("diff", std::move(built->diff));
+        return out;
+    }
+
+    if (auto st = execute_undoable(std::move(cmd), built->label); !st) {
+        return std::unexpected(st.error());
+    }
+
+    scene::JsonValue out = scene::JsonValue::make_object();
+    out.set("applied", true);
+    out.set("dry_run", false);
+    out.set("valid", true);
+    out.set("ops_applied", built->ops_applied);
+    out.set("label", built->label);
+    out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+    out.set("diff", std::move(built->diff));
+    return out;
 }
 
 } // namespace stratum::editor

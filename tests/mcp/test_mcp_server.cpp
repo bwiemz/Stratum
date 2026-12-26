@@ -1,0 +1,653 @@
+#include "stratum/core/memory.hpp"
+#include "stratum/editor/editor_app.hpp"
+#include "stratum/mcp/authoring_api.hpp"
+#include "stratum/mcp/gpu_backend.hpp"
+#include "stratum/scene/json.hpp"
+#include "stratum/test/image_regression.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+using namespace stratum;
+using stratum::scene::JsonValue;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempDir {
+    fs::path path;
+    explicit TempDir(const char* prefix) {
+        static uint64_t counter = 0;
+        path = fs::temp_directory_path() /
+               (std::string("stratum_") + prefix + "_" +
+                std::to_string(static_cast<long long>(::getpid())) + "_" +
+                std::to_string(++counter));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+void write_text_file(const fs::path& p, std::string_view s) {
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+void write_minimal_glb(const fs::path& out_path) {
+    std::vector<uint8_t> bin;
+    auto push_bytes = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        bin.insert(bin.end(), b, b + n);
+    };
+    const float pos[9] = {-0.6f, 0.0f, 0.0f,  0.6f, 0.0f, 0.0f,  0.0f, 1.4f, 0.0f};
+    const float nrm[9] = {0.0f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f};
+    const float uv[6]  = {0.0f, 0.0f,         1.0f, 0.0f,        0.5f, 1.0f};
+    const uint16_t idx[3] = {0, 1, 2};
+    push_bytes(pos, sizeof(pos));
+    push_bytes(nrm, sizeof(nrm));
+    push_bytes(uv, sizeof(uv));
+    push_bytes(idx, sizeof(idx));
+    while (bin.size() % 4u != 0u) bin.push_back(0u);
+
+    std::string json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+        "\"nodes\":[{\"name\":\"Tower\",\"mesh\":0}],"
+        "\"meshes\":[{\"name\":\"TowerMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],"
+        "\"materials\":[{\"name\":\"TowerMat\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.95,0.55,0.15,1.0],\"metallicFactor\":0.15,\"roughnessFactor\":0.45}}],"
+        "\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[-0.6,0,0],\"max\":[0.6,1.4,0]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+        "{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+    while (json.size() % 4u != 0u) json.push_back(' ');
+
+    const uint32_t total_len = 12u + 8u + static_cast<uint32_t>(json.size()) + 8u + static_cast<uint32_t>(bin.size());
+    std::vector<uint8_t> glb;
+    auto push_u32 = [&](uint32_t v) {
+        uint8_t b[4];
+        std::memcpy(b, &v, 4);
+        glb.insert(glb.end(), b, b + 4);
+    };
+    push_u32(0x46546C67u);
+    push_u32(2u);
+    push_u32(total_len);
+    push_u32(static_cast<uint32_t>(json.size()));
+    push_u32(0x4E4F534Au);
+    glb.insert(glb.end(), json.begin(), json.end());
+    push_u32(static_cast<uint32_t>(bin.size()));
+    push_u32(0x004E4942u);
+    glb.insert(glb.end(), bin.begin(), bin.end());
+
+    if (out_path.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+}
+
+int run_process_capture(const std::vector<std::string>& args,
+                        std::string* out_stdout = nullptr,
+                        std::string* out_stderr = nullptr) {
+    int out_pipe[2]{-1, -1};
+    int err_pipe[2]{-1, -1};
+    if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) return -1;
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        ::close(err_pipe[0]); ::close(err_pipe[1]);
+        std::vector<char*> argv;
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+
+    auto drain = [](int fd, std::string* dst) {
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+            if (dst) dst->append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+    };
+    drain(out_pipe[0], out_stdout);
+    drain(err_pipe[0], out_stderr);
+
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Persistent interactive stdio pipe client for `stratum mcp`
+class McpPipeClient {
+public:
+    ~McpPipeClient() { close_and_wait(); }
+
+    bool start(const std::vector<std::string>& args) {
+        int in_p[2]{-1, -1};
+        int out_p[2]{-1, -1};
+        int err_p[2]{-1, -1};
+        if (::pipe(in_p) != 0 || ::pipe(out_p) != 0 || ::pipe(err_p) != 0) return false;
+
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            ::dup2(in_p[0], STDIN_FILENO);
+            ::dup2(out_p[1], STDOUT_FILENO);
+            ::dup2(err_p[1], STDERR_FILENO);
+            ::close(in_p[0]); ::close(in_p[1]);
+            ::close(out_p[0]); ::close(out_p[1]);
+            ::close(err_p[0]); ::close(err_p[1]);
+            std::vector<char*> argv;
+            for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+            ::execv(argv[0], argv.data());
+            ::_exit(127);
+        }
+        ::close(in_p[0]);
+        ::close(out_p[1]);
+        ::close(err_p[1]);
+        stdin_fd_ = in_p[1];
+        stdout_fd_ = out_p[0];
+        stderr_fd_ = err_p[0];
+        return pid_ > 0;
+    }
+
+    bool write_all(std::string_view data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const ssize_t n = ::write(stdin_fd_, data.data() + sent, data.size() - sent);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    bool read_line(std::string& out_line) {
+        out_line.clear();
+        char ch = 0;
+        while (true) {
+            const ssize_t n = ::read(stdout_fd_, &ch, 1);
+            if (n <= 0) return !out_line.empty();
+            if (ch == '\n') return true;
+            if (ch != '\r') out_line.push_back(ch);
+        }
+    }
+
+    bool read_exact(size_t count, std::string& out) {
+        out.resize(count);
+        size_t got = 0;
+        while (got < count) {
+            const ssize_t n = ::read(stdout_fd_, out.data() + got, count - got);
+            if (n <= 0) return false;
+            got += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    // Send & receive using NDJSON framing
+    JsonValue rpc_ndjson(int id, std::string_view method, JsonValue params = JsonValue::make_object()) {
+        JsonValue req = JsonValue::make_object();
+        req.set("jsonrpc", "2.0");
+        req.set("id", id);
+        req.set("method", method);
+        req.set("params", std::move(params));
+        const std::string line = scene::dump_json(req, 0) + "\n";
+        STRATUM_EXPECT_TRUE(write_all(line));
+
+        std::string resp_line;
+        STRATUM_EXPECT_TRUE(read_line(resp_line));
+        auto parsed = scene::parse_json(resp_line);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        return parsed ? *parsed : JsonValue{};
+    }
+
+    // Send notification (must NOT produce any stdout bytes!)
+    void notify_ndjson(std::string_view method) {
+        JsonValue req = JsonValue::make_object();
+        req.set("jsonrpc", "2.0");
+        req.set("method", method);
+        const std::string line = scene::dump_json(req, 0) + "\n";
+        STRATUM_EXPECT_TRUE(write_all(line));
+    }
+
+    // Send & receive using LSP-style Content-Length framing
+    JsonValue rpc_content_length(int id, std::string_view method, JsonValue params = JsonValue::make_object()) {
+        JsonValue req = JsonValue::make_object();
+        req.set("jsonrpc", "2.0");
+        req.set("id", id);
+        req.set("method", method);
+        req.set("params", std::move(params));
+        const std::string body = scene::dump_json(req, 0);
+        const std::string frame = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        STRATUM_EXPECT_TRUE(write_all(frame));
+
+        std::string hdr;
+        STRATUM_EXPECT_TRUE(read_line(hdr));
+        STRATUM_EXPECT_TRUE(hdr.starts_with("Content-Length: "));
+        const size_t len = static_cast<size_t>(std::stoull(hdr.substr(16)));
+        std::string blank;
+        STRATUM_EXPECT_TRUE(read_line(blank));
+        STRATUM_EXPECT_TRUE(blank.empty());
+
+        std::string resp_body;
+        STRATUM_EXPECT_TRUE(read_exact(len, resp_body));
+        auto parsed = scene::parse_json(resp_body);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        return parsed ? *parsed : JsonValue{};
+    }
+
+    JsonValue call_tool(int id, std::string_view name, JsonValue arguments, bool expect_ok = true, bool use_cl = false) {
+        JsonValue p = JsonValue::make_object();
+        p.set("name", name);
+        p.set("arguments", std::move(arguments));
+        JsonValue resp = use_cl ? rpc_content_length(id, "tools/call", std::move(p))
+                                : rpc_ndjson(id, "tools/call", std::move(p));
+        STRATUM_EXPECT_TRUE(resp.find("result") != nullptr);
+        const auto* res = resp.find("result");
+        if (!res) return JsonValue{};
+        const bool is_err = res->find("isError") && res->find("isError")->bool_val;
+        if (expect_ok) {
+            STRATUM_EXPECT_FALSE(is_err);
+        } else {
+            STRATUM_EXPECT_TRUE(is_err);
+        }
+        const auto* sc = res->find("structuredContent");
+        return sc ? *sc : JsonValue{};
+    }
+
+    int close_and_wait(std::string* out_stderr = nullptr) {
+        if (pid_ <= 0) return exit_code_;
+        if (stdin_fd_ >= 0) { ::close(stdin_fd_); stdin_fd_ = -1; }
+        // Confirm ZERO stray bytes remain on stdout!
+        if (stdout_fd_ >= 0) {
+            char leftover[64];
+            const ssize_t rem = ::read(stdout_fd_, leftover, sizeof(leftover));
+            STRATUM_EXPECT_EQ(rem, 0);
+            ::close(stdout_fd_);
+            stdout_fd_ = -1;
+        }
+        if (stderr_fd_ >= 0) {
+            char buf[4096];
+            ssize_t n = 0;
+            while ((n = ::read(stderr_fd_, buf, sizeof(buf))) > 0) {
+                if (out_stderr) out_stderr->append(buf, static_cast<size_t>(n));
+            }
+            ::close(stderr_fd_);
+            stderr_fd_ = -1;
+        }
+        int status = 0;
+        ::waitpid(pid_, &status, 0);
+        pid_ = -1;
+        exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        return exit_code_;
+    }
+
+private:
+    pid_t pid_ = -1;
+    int stdin_fd_ = -1;
+    int stdout_fd_ = -1;
+    int stderr_fd_ = -1;
+    int exit_code_ = -1;
+};
+
+JsonValue parse_ok(std::string_view s) {
+    auto r = scene::parse_json(s);
+    STRATUM_EXPECT_TRUE(r.has_value());
+    return r ? *r : JsonValue{};
+}
+
+} // namespace
+
+STRATUM_TEST(subprocess_mcp_server_all_14_tools_ranks_1_through_10_e2e) {
+    TempDir tmp("mcp_subproc_e2e");
+    const fs::path proj_dir = tmp.path / "project";
+    const fs::path glb_path = proj_dir / "raw" / "tower.glb";
+    const fs::path scene_path = proj_dir / "scenes" / "arena.stscene";
+    const fs::path replay_path = tmp.path / "mcp_run.streplay";
+    const fs::path ppm_cam = tmp.path / "capture_cam.ppm";
+    const fs::path ppm_cam_repeat = tmp.path / "capture_cam_repeat.ppm";
+    const fs::path ppm_custom = tmp.path / "capture_custom.ppm";
+    const fs::path dist_dir = tmp.path / "dist_out";
+    const fs::path moved_dist = tmp.path / "moved_bundle";
+
+    write_minimal_glb(glb_path);
+    write_text_file(scene_path, R"stscene(
+scene "Rank10Arena" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3.2, 9.5], look_at: [0, 0.8, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [24, 1, 24]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.42, 0.48], roughness: 0.65, metallic: 0.1 }
+    physics: { body: static, shape: box, half_extents: [12, 0.5, 12] }
+  }
+}
+)stscene");
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", proj_dir.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        // 1. Initialize (Content-Length framing!) + notifications/initialized (NDJSON, 0 stdout!)
+        auto init_r = client.rpc_content_length(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
+        client.notify_ndjson("notifications/initialized");
+
+        // 2. tools/list -> assert all 14 tools exist!
+        auto list_r = client.rpc_ndjson(id++, "tools/list");
+        const auto* tools = list_r.find("result")->find("tools");
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 14u);
+
+        // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
+        JsonValue imp_args = JsonValue::make_object();
+        imp_args.set("path", glb_path.string());
+        imp_args.set("out_dir", (proj_dir / "assets" / "tower").string());
+        imp_args.set("target", "prefab");
+        imp_args.set("name", "Tower");
+        auto imp_res = client.call_tool(id++, "asset.import", std::move(imp_args));
+        STRATUM_EXPECT_FALSE(imp_res.find("output_uuid")->string_val.empty());
+
+        // 4. Tool #2: scene.patch — invalid batch MUST roll back atomically!
+        auto bad_p = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "ops": [
+                {"op": "add", "name": "TempOk", "mesh": "proc://cube"},
+                {"op": "add", "name": "TempBad", "mesh": "nonexistent_asset_404.obj"}
+            ]
+        })"), false);
+        STRATUM_EXPECT_FALSE(bad_p.find("ok")->bool_val);
+
+        // Valid atomic scene.patch: prefab instance + CharacterController + dynamic Ball + Trigger + HUD! (Ranks 2/6/7/9)
+        auto good_p = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "label": "BuildArenaAndHud",
+            "save": true,
+            "ops": [
+                {"op": "add_prefab_instance", "name": "TowerInst", "prefab_uri": "../assets/tower/Tower.stprefab", "pos": [2.8, 0.0, -1.0]},
+                {"op": "add", "name": "Player", "pos": [-1.5, 1.2, 0.0], "mesh": "proc://cube",
+                 "material": {"albedo": [0.2, 0.75, 0.95, 1.0], "roughness": 0.35},
+                 "character_controller": {"radius": 0.35, "half_height": 0.55, "max_slope_deg": 45, "step_height": 0.35}},
+                {"op": "add", "name": "Ball", "pos": [-3.5, 1.6, 0.0], "mesh": "proc://sphere",
+                 "material": {"albedo": [0.95, 0.3, 0.25, 1.0], "roughness": 0.3},
+                 "physics": {"body": "dynamic", "mass": 1.0, "linear_damping": 0.0, "shape": "sphere", "radius": 0.5}},
+                {"op": "add", "name": "FinishZone", "pos": [0.5, 1.0, 0.0], "mesh": "proc://cube",
+                 "physics": {"body": "static", "shape": "box", "half_extents": [0.8, 1.0, 1.0], "is_trigger": true}},
+                {"op": "add_ui", "kind": "panel", "name": "HudPanel", "pos": [14, 14], "size": [240, 82], "color": [0.08, 0.12, 0.20, 0.92]},
+                {"op": "add_ui", "kind": "label", "name": "HudLabel", "parent": "HudPanel", "pos": [12, 10], "text": "RANK 10 MCP HUD", "font_size": 16, "color": [1.0, 0.9, 0.3, 1.0]},
+                {"op": "add_ui", "kind": "progress_bar", "name": "HudHp", "parent": "HudPanel", "pos": [12, 42], "size": [210, 22], "value": 0.8, "color": [0.2, 0.85, 0.35, 1.0], "text": "80%"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(good_p.find("applied")->bool_val);
+
+        // 5. Tool #1: scene.query + Tool #4: scene.rollback (create checkpoint)
+        auto q_res = client.call_tool(id++, "scene.query", parse_ok(R"({})"));
+        STRATUM_EXPECT_EQ(q_res.find("entity_count")->number_val, 4.0);
+        STRATUM_EXPECT_EQ(q_res.find("prefab_instance_count")->number_val, 1.0);
+        (void)client.call_tool(id++, "scene.rollback", parse_ok(R"({"action": "create", "checkpoint": "built_arena"})"));
+
+        // 6. Tool #3: scene.diff (preview patch) + Tool #13: editor.undo & redo (Rank 5)
+        auto diff_r = client.call_tool(id++, "scene.diff", parse_ok(R"({
+            "against": "patch",
+            "ops": [{"op": "add", "name": "PreviewBox", "mesh": "proc://cube"}]
+        })"));
+        STRATUM_EXPECT_TRUE(diff_r.find("has_changes")->bool_val);
+        STRATUM_EXPECT_EQ(diff_r.find("added_entities")->array_val.size(), 1u);
+
+        auto undo_r = client.call_tool(id++, "editor.undo", parse_ok(R"({"direction": "undo", "steps": 1})"));
+        STRATUM_EXPECT_EQ(undo_r.find("executed_steps")->number_val, 1.0);
+        auto redo_r = client.call_tool(id++, "editor.undo", parse_ok(R"({"direction": "redo", "steps": 1})"));
+        STRATUM_EXPECT_EQ(redo_r.find("executed_steps")->number_val, 1.0);
+
+        // 7. Tool #6: runtime.play (isolated + ReplayRecorder)
+        JsonValue play_args = JsonValue::make_object();
+        play_args.set("record_replay", replay_path.string());
+        auto play_r = client.call_tool(id++, "runtime.play", std::move(play_args));
+        STRATUM_EXPECT_TRUE(play_r.find("playing")->bool_val);
+
+        // 8. Tool #7: runtime.step 60 fixed ticks (Rank 1 + 0.1 + 0.7)
+        auto step_r = client.call_tool(id++, "runtime.step", parse_ok(R"({
+            "ticks": 60,
+            "inputs": [
+                {"entity": "Player", "move_vel": [2.2, -3.5, 0.0]},
+                {"entity": "Ball", "force": [10.0, 0.0, 0.0]}
+            ]
+        })"));
+        STRATUM_EXPECT_EQ(step_r.find("fixed_tick")->number_val, 60.0);
+        const std::string sim_hash = step_r.find("state_hash")->string_val;
+
+        // 9. Tool #11: physics.debug (bodies, controllers, raycast, sweep, overlap)
+        auto pdbg_r = client.call_tool(id++, "physics.debug", parse_ok(R"({
+            "raycast": {"origin": [0, 5, 0], "dir": [0, -1, 0], "max_dist": 20},
+            "sweep": {"shape": "capsule", "radius": 0.35, "half_height": 0.55, "start_pos": [0, 5, 0], "dir": [0, -1, 0], "max_dist": 20},
+            "overlap": {"shape": "sphere", "radius": 1.0, "pos": [0, 0, 0]}
+        })"));
+        STRATUM_EXPECT_TRUE(pdbg_r.find("raycast_result")->find("hit")->bool_val);
+        STRATUM_EXPECT_TRUE(pdbg_r.find("sweep_result")->find("hit")->bool_val);
+
+        // 10. Tool #8: runtime.inspect (ECS + physics + UI + MemoryTracker)
+        auto insp_r = client.call_tool(id++, "runtime.inspect", parse_ok(R"({})"));
+        STRATUM_EXPECT_EQ(insp_r.find("mode")->string_val, std::string("play"));
+        STRATUM_EXPECT_TRUE(insp_r.find("ui")->find("initialized")->bool_val);
+        STRATUM_EXPECT_TRUE(insp_r.find("ui")->find("draw_command_count")->number_val >= 1.0);
+
+        // 11. Tool #9: runtime.assert
+        JsonValue assert_args = parse_ok(R"({
+            "assertions": [
+                {"type": "entity_exists", "entity": "Player"},
+                {"type": "grounded", "entity": "Player", "expected": true},
+                {"type": "contact_occurred", "entity": "Ball", "expected": true},
+                {"type": "trigger_occurred", "entity": "FinishZone", "expected": true}
+            ]
+        })");
+        JsonValue ha = JsonValue::make_object();
+        ha.set("type", "state_hash_eq");
+        ha.set("hash", sim_hash);
+        assert_args.find("assertions")->push_back(std::move(ha));
+        auto asrt_r = client.call_tool(id++, "runtime.assert", std::move(assert_args));
+        STRATUM_EXPECT_TRUE(asrt_r.find("passed")->bool_val);
+
+        // 12. Tool #10: render.capture (primary camera + HUD + repeat SSIM==1.0 + custom camera pose SSIM<0.98!)
+        JsonValue cap1_args = JsonValue::make_object();
+        cap1_args.set("out_path", ppm_cam.string());
+        cap1_args.set("camera", "MainCam");
+        cap1_args.set("width", 320);
+        cap1_args.set("height", 240);
+        auto cap1 = client.call_tool(id++, "render.capture", std::move(cap1_args), true, true); // Content-Length framing!
+        STRATUM_EXPECT_TRUE(cap1.find("has_ui_overlay")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(ppm_cam));
+
+        JsonValue cap2_args = JsonValue::make_object();
+        cap2_args.set("out_path", ppm_cam_repeat.string());
+        cap2_args.set("camera", "MainCam");
+        cap2_args.set("width", 320);
+        cap2_args.set("height", 240);
+        cap2_args.set("reference_path", ppm_cam.string());
+        auto cap2 = client.call_tool(id++, "render.capture", std::move(cap2_args));
+        STRATUM_EXPECT_NEAR(cap2.find("diff")->find("ssim")->number_val, 1.0, 1e-6);
+
+        JsonValue cap3_args = JsonValue::make_object();
+        cap3_args.set("out_path", ppm_custom.string());
+        cap3_args.set("pos", JsonValue::Array{8.0, 6.0, 8.0});
+        cap3_args.set("look_at", JsonValue::Array{0.0, 0.5, 0.0});
+        cap3_args.set("fov", 50.0);
+        cap3_args.set("width", 320);
+        cap3_args.set("height", 240);
+        cap3_args.set("reference_path", ppm_cam.string());
+        auto cap3 = client.call_tool(id++, "render.capture", std::move(cap3_args));
+        STRATUM_EXPECT_TRUE(cap3.find("diff")->find("ssim")->number_val < 0.98);
+
+        // Missing camera name fails cleanly without mutating scene
+        JsonValue bad_cam = JsonValue::make_object();
+        bad_cam.set("out_path", (tmp.path / "bad_cam.ppm").string());
+        bad_cam.set("camera", "NonExistentCam");
+        auto cap_bad = client.call_tool(id++, "render.capture", std::move(bad_cam), false);
+        STRATUM_EXPECT_FALSE(cap_bad.find("ok")->bool_val);
+
+        // 13. Tool #12: profiler.capture (real GPU FrameStats + VRAM + MemoryTracker + RSS!)
+        auto prof_r = client.call_tool(id++, "profiler.capture", parse_ok(R"({"frames": 4, "width": 320, "height": 240})"));
+        STRATUM_EXPECT_TRUE(prof_r.find("gpu")->find("gpu_active")->bool_val);
+        STRATUM_EXPECT_TRUE(prof_r.find("gpu")->find("vram_used_bytes")->number_val > 0.0);
+        STRATUM_EXPECT_TRUE(prof_r.find("process")->find("rss_bytes")->number_val > 0.0);
+
+        // 14. Stop Play mode (Rank 5 isolation) + scene.rollback restore + project.package (Rank 3)!
+        auto stop_r = client.call_tool(id++, "runtime.play", parse_ok(R"({"stop": true})"));
+        STRATUM_EXPECT_FALSE(stop_r.find("playing")->bool_val);
+        STRATUM_EXPECT_TRUE(stop_r.find("authoring_preserved")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_path));
+
+        // Mutate and rollback cleanly to named checkpoint
+        (void)client.call_tool(id++, "scene.patch", parse_ok(R"({"ops":[{"op":"add","name":"ExtraTemp","mesh":"proc://cube"}]})"));
+        auto rb_r = client.call_tool(id++, "scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "built_arena"})"));
+        STRATUM_EXPECT_TRUE(rb_r.find("restored")->bool_val);
+        STRATUM_EXPECT_EQ(rb_r.find("entity_count")->number_val, 4.0);
+
+        // Tool #14: project.package -> relocatable standalone bundle!
+        JsonValue pkg_args = JsonValue::make_object();
+        pkg_args.set("out_dir", dist_dir.string());
+        auto pkg_r = client.call_tool(id++, "project.package", std::move(pkg_args));
+        STRATUM_EXPECT_TRUE(pkg_r.find("relocatable")->bool_val);
+
+        // Clean server exit with 0 live bytes & ZERO stray bytes on stdout!
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    // Move standalone bundle, DELETE original source project directory, and run packaged bundle headless!
+    {
+        std::error_code ec;
+        fs::rename(dist_dir, moved_dist, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(proj_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(proj_dir));
+
+        std::string run_out, run_err;
+        const int run_rc = run_process_capture({
+            STRATUM_CLI_BIN, "run", (moved_dist / "main.stscene").string(),
+            "--headless", "--frames", "15", "--width", "320", "--height", "240"
+        }, &run_out, &run_err);
+        STRATUM_EXPECT_EQ(run_rc, 0);
+        STRATUM_EXPECT_TRUE(run_out.find("live_bytes=0") != std::string::npos);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(cli_tool_command_and_editor_app_shared_authoring_api_parity) {
+    TempDir tmp("mcp_cli_editor_parity");
+    const fs::path scene_path = tmp.path / "parity.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "ParityScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "BaseCube" {
+    pos: [0, 0.5, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+
+    // 1. CLI `stratum tool --list` and `stratum tool scene.query`
+    {
+        std::string list_out;
+        STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
+        auto parsed = scene::parse_json(list_out);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 14u);
+
+        std::string q_out;
+        STRATUM_EXPECT_EQ(run_process_capture({
+            STRATUM_CLI_BIN, "tool", "scene.query", "--scene", scene_path.string(),
+            "--args", R"({"name":"BaseCube"})"
+        }, &q_out), 0);
+        auto qp = scene::parse_json(q_out);
+        STRATUM_EXPECT_TRUE(qp.has_value());
+        STRATUM_EXPECT_EQ(qp->find("entity_count")->number_val, 1.0);
+    }
+
+    // 2. EditorApp shared structured authoring API (`apply_scene_patch` + `query_scene_structured` + Undo!)
+    {
+        editor::EditorApp app;
+        editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 320;
+        ecfg.height = 240;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        auto q0 = app.query_scene_structured();
+        STRATUM_EXPECT_TRUE(q0.has_value());
+        STRATUM_EXPECT_EQ(q0->find("entity_count")->number_val, 1.0);
+
+        auto p_res = app.apply_scene_patch(parse_ok(R"({
+            "label": "EditorSharedPatch",
+            "ops": [
+                {"op": "add", "name": "SharedSphere", "pos": [2, 1, 0], "mesh": "proc://sphere"},
+                {"op": "set", "entity": "BaseCube", "pos": [-1, 0.5, 0]}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(p_res.has_value());
+        STRATUM_EXPECT_TRUE(p_res->find("applied")->bool_val);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 2u);
+        STRATUM_EXPECT_TRUE(app.can_undo());
+
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 1u);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, 0.0f, 1e-4f);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0) {
+        std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}
