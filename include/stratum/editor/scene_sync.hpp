@@ -23,6 +23,8 @@ namespace stratum::editor {
 class LiveSceneSync {
 public:
     void reset() noexcept;
+    void set_asset_database(const assets::AssetDatabase* db) noexcept { asset_db_ = db; }
+    [[nodiscard]] const assets::AssetDatabase* asset_database() const noexcept { return asset_db_; }
 
     [[nodiscard]] Status bind_file(const std::filesystem::path& path);
 
@@ -98,6 +100,7 @@ public:
     [[nodiscard]] const std::filesystem::path& bound_path() const noexcept { return bound_path_; }
 
 private:
+    const assets::AssetDatabase* asset_db_ = nullptr;
     std::filesystem::path bound_path_;
     std::filesystem::file_time_type last_mtime_{};
     bool has_mtime_ = false;

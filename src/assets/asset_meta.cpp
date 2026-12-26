@@ -467,6 +467,7 @@ std::string_view asset_type_to_string(AssetType type) noexcept {
         case AssetType::Script:   return "script";
         case AssetType::Scene:    return "scene";
         case AssetType::Buffer:   return "buffer";
+        case AssetType::Prefab:   return "prefab";
         case AssetType::Unknown:
         default:                  return "unknown";
     }
@@ -481,6 +482,7 @@ AssetType parse_asset_type(std::string_view text) noexcept {
     if (lower == "script")   return AssetType::Script;
     if (lower == "scene")    return AssetType::Scene;
     if (lower == "buffer")   return AssetType::Buffer;
+    if (lower == "prefab")   return AssetType::Prefab;
     return AssetType::Unknown;
 }
 
@@ -492,6 +494,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".wav") return AssetType::Audio;
     if (ext == ".stscript" || ext == ".so") return AssetType::Script;
     if (ext == ".stscene") return AssetType::Scene;
+    if (ext == ".stprefab") return AssetType::Prefab;
     if (ext == ".bin") return AssetType::Buffer;
     return AssetType::Unknown;
 }

@@ -98,7 +98,7 @@ void inspect_gltf_file(const std::filesystem::path& gltf_path,
     }
 }
 
-// Built-in lightweight `.stscene` dependency scanner (works even without stratum_scene).
+// Built-in lightweight `.stscene` / `.stprefab` dependency scanner (works even without stratum_scene).
 std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::path& scene_path) {
     std::vector<std::string> deps;
     auto text_res = read_text_file(scene_path);
@@ -107,7 +107,7 @@ std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::pat
     }
     const std::string& src = *text_res;
     static constexpr std::string_view kKeys[] = {
-        "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri"
+        "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base"
     };
 
     size_t i = 0;
@@ -189,6 +189,10 @@ bool should_skip_directory(const std::filesystem::path& dir_path) noexcept {
 
 void AssetDatabase::set_scene_dependency_extractor(SceneDepExtractor fn) {
     scene_extractor_ = std::move(fn);
+}
+
+void AssetDatabase::set_prefab_dependency_extractor(SceneDepExtractor fn) {
+    prefab_extractor_ = std::move(fn);
 }
 
 void AssetDatabase::clear() noexcept {
@@ -301,6 +305,14 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
         } else if (ext == ".stscene") {
             if (scene_extractor_) {
                 if (auto dres = scene_extractor_(abs_p)) {
+                    discovered_deps = std::move(*dres);
+                }
+            } else {
+                discovered_deps = extract_stscene_deps_builtin(abs_p);
+            }
+        } else if (ext == ".stprefab") {
+            if (prefab_extractor_) {
+                if (auto dres = prefab_extractor_(abs_p)) {
                     discovered_deps = std::move(*dres);
                 }
             } else {

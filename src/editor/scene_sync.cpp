@@ -5,6 +5,7 @@
 #include "stratum/core/hash.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/scripting/script_vm.hpp"
 
@@ -150,6 +151,7 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
 } // namespace
 
 void LiveSceneSync::reset() noexcept {
+    asset_db_ = nullptr;
     bound_path_.clear();
     last_mtime_ = {};
     has_mtime_ = false;
@@ -160,8 +162,71 @@ void LiveSceneSync::reset() noexcept {
     dirty_ = false;
 }
 
+// Computes a composite content hash across a .stscene file AND every transitively
+// referenced .stprefab file (tolerant of partial/broken prefab writes so editing a broken
+// prefab still changes the hash for anti-thrash & recovery!).
+uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
+                                 const std::string& scene_bytes,
+                                 const assets::AssetDatabase* db) {
+    uint64_t h = fnv1a_64(scene_bytes);
+    auto parsed = scene::parse_stscene(scene_bytes);
+    if (!parsed || parsed->prefab_instances.empty()) {
+        return h;
+    }
+
+    const std::filesystem::path base_dir = scene_path.parent_path();
+    std::unordered_set<std::string> visited;
+    std::vector<std::filesystem::path> stack;
+
+    auto push_uri = [&](std::string_view uri, const std::filesystem::path& cur_dir) {
+        if (uri.empty()) return;
+        const std::filesystem::path p = resolve_uri_path(uri, cur_dir, db);
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        const std::filesystem::path eff = ec ? p.lexically_normal() : canon;
+        if (visited.insert(eff.generic_string()).second) {
+            stack.push_back(eff);
+        }
+    };
+
+    for (const scene::ScenePrefabInstance& pi : parsed->prefab_instances) {
+        push_uri(pi.prefab_uri, base_dir);
+    }
+
+    std::vector<std::pair<std::string, std::string>> prefab_payloads;
+    while (!stack.empty()) {
+        const std::filesystem::path cur = std::move(stack.back());
+        stack.pop_back();
+        const std::string key = cur.generic_string();
+        if (auto pbytes = read_file_bytes(cur)) {
+            prefab_payloads.emplace_back(key, *pbytes);
+            if (auto pdoc = scene::parse_stprefab(*pbytes)) {
+                const std::filesystem::path pdir = cur.parent_path();
+                if (!pdoc->base_uri.empty()) {
+                    push_uri(pdoc->base_uri, pdir);
+                }
+                for (const scene::ScenePrefabInstance& npi : pdoc->prefab_instances) {
+                    push_uri(npi.prefab_uri, pdir);
+                }
+            }
+        } else {
+            prefab_payloads.emplace_back(key, "<missing>");
+        }
+    }
+
+    std::sort(prefab_payloads.begin(), prefab_payloads.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [k, bytes] : prefab_payloads) {
+        h = hash_bytes(k.data(), k.size(), h);
+        h = hash_bytes(bytes.data(), bytes.size(), h);
+    }
+    return h;
+}
+
 Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
+    const assets::AssetDatabase* preserved_db = asset_db_;
     reset();
+    asset_db_ = preserved_db;
     bound_path_ = path;
     if (path.empty()) {
         return {};
@@ -172,7 +237,7 @@ Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
         last_mtime_ = std::filesystem::last_write_time(path, ec);
         has_mtime_ = !ec;
         if (auto bytes = read_file_bytes(path)) {
-            const uint64_t h = fnv1a_64(*bytes);
+            const uint64_t h = compute_scene_tree_hash(path, *bytes, asset_db_);
             last_loaded_hash_ = h;
             last_written_hash_ = h;
         }
@@ -196,7 +261,6 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
     }
 
     const std::string text = scene::format_stscene(doc);
-    const uint64_t hash = fnv1a_64(text);
 
     static std::atomic<uint64_t> s_tmp_counter{0};
     const uint64_t seq = s_tmp_counter.fetch_add(1, std::memory_order_relaxed);
@@ -231,6 +295,7 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
     // Clean explicit save supersedes any crash-recovery autosave sidecar
     remove_autosave(path);
 
+    const uint64_t hash = compute_scene_tree_hash(path, text, asset_db_);
     bound_path_ = path;
     last_written_hash_ = hash;
     last_loaded_hash_ = hash;
@@ -332,14 +397,18 @@ Result<std::optional<scene::SceneDocument>> LiveSceneSync::detect_pending_autosa
     if (!parsed) {
         return std::optional<scene::SceneDocument>{};
     }
+    if (auto mst = scene::migrate_scene_document(*parsed); !mst) {
+        return std::optional<scene::SceneDocument>{};
+    }
     if (auto vst = scene::validate_scene(*parsed); !vst) {
         return std::optional<scene::SceneDocument>{};
     }
 
-    // Compare against on-disk scene: if identical, delete redundant autosave and report none.
+    // Compare against on-disk scene (migrated): if identical, delete redundant autosave and report none.
     if (std::filesystem::exists(scene_path, ec) && !ec) {
         if (auto disk_bytes = read_file_bytes(scene_path)) {
             if (auto disk_doc = scene::parse_stscene(*disk_bytes)) {
+                (void)scene::migrate_scene_document(*disk_doc);
                 if (*disk_doc == *parsed) {
                     remove_autosave(scene_path);
                     return std::optional<scene::SceneDocument>{};
@@ -546,15 +615,16 @@ Status LiveSceneSync::apply_editor_mutation(scene::SceneDocument& doc,
     if (!staged) {
         return std::unexpected(staged.error());
     }
-    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir, assets.asset_database()); !sub_st) {
+    if (auto sub_st = validate_document_subsystems(staged->expanded_document(), base_dir, assets.asset_database()); !sub_st) {
         staged->rollback();
         return sub_st;
     }
 
-    // Phase 2: Infallible ECS commit for matching existing entities.
+    // Phase 2: Infallible ECS commit for matching existing entities (expanded entities).
     const auto& resolved_list = staged->resolved_entities();
-    for (size_t i = 0; i < doc.entities.size(); ++i) {
-        const scene::SceneEntity& se = doc.entities[i];
+    const auto& expanded_ents = staged->expanded_document().entities;
+    for (size_t i = 0; i < expanded_ents.size(); ++i) {
+        const scene::SceneEntity& se = expanded_ents[i];
         auto it = entity_map.entities.find(se.name);
         if (it != entity_map.entities.end() && world.is_alive(it->second)) {
             scene::StagedScene::apply_entity_components(
@@ -595,7 +665,8 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return false;
     }
 
-    const uint64_t file_hash = fnv1a_64(*bytes_res);
+    const assets::AssetDatabase* eff_db = assets.asset_database() ? assets.asset_database() : asset_db_;
+    const uint64_t file_hash = compute_scene_tree_hash(bound_path_, *bytes_res, eff_db);
     if (file_hash == last_written_hash_ || file_hash == last_loaded_hash_) {
         last_failed_hash_ = 0;
         last_error_.clear();
@@ -614,11 +685,14 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
     if (!parsed) {
         return false;
     }
+    if (auto mst = scene::migrate_scene_document(*parsed); !mst) {
+        return false;
+    }
     if (auto valid = scene::validate_scene(*parsed); !valid) {
         return false;
     }
 
-    // Phase 1: Stage & validate all meshes, 4 PBR texture slots, and subsystem payloads
+    // Phase 1: Stage & validate all prefabs, meshes, 4 PBR texture slots, and subsystem payloads
     // before mutating active doc/world/entity_map.
     auto staged = scene::StagedScene::stage_document(*parsed, assets, base_dir, true);
     if (!staged) {
@@ -629,7 +703,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return std::unexpected(staged.error());
     }
 
-    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir, assets.asset_database()); !sub_st) {
+    if (auto sub_st = validate_document_subsystems(staged->expanded_document(), base_dir, assets.asset_database()); !sub_st) {
         staged->rollback();
         last_failed_hash_ = file_hash;
         last_error_ = sub_st.error().message;
@@ -677,7 +751,9 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
         return false;
     }
 
-    const uint64_t file_hash = fnv1a_64(*bytes_res);
+    const assets::AssetDatabase* eff_db =
+        runtime.assets().asset_database() ? runtime.assets().asset_database() : asset_db_;
+    const uint64_t file_hash = compute_scene_tree_hash(bound_path_, *bytes_res, eff_db);
     if (file_hash == last_written_hash_ || file_hash == last_loaded_hash_) {
         last_failed_hash_ = 0;
         last_error_.clear();
@@ -694,6 +770,9 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     // Tolerate transient partial writes by ignoring parse/validation errors on disk poll
     auto parsed = scene::parse_stscene(*bytes_res);
     if (!parsed) {
+        return false;
+    }
+    if (auto mst = scene::migrate_scene_document(*parsed); !mst) {
         return false;
     }
     if (auto valid = scene::validate_scene(*parsed); !valid) {

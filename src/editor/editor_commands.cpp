@@ -73,6 +73,7 @@ std::vector<scene::SceneEntity> materialize_cloned_entities(
 
     for (const scene::SceneEntity& t : templates) {
         scene::SceneEntity clone = t;
+        clone.id = scene::EntityId::generate();
         clone.name = remap.at(t.name);
         const bool parent_inside_clone = !t.parent.empty() && template_names.contains(t.parent);
         if (parent_inside_clone) {
@@ -105,7 +106,9 @@ std::string generate_unique_entity_name(const scene::SceneDocument& doc,
     const std::string stem = base.empty() ? std::string("Entity") : std::string(base);
     auto exists = [&](std::string_view cand) {
         return std::any_of(doc.entities.begin(), doc.entities.end(),
-                           [&](const scene::SceneEntity& e) { return e.name == cand; });
+                           [&](const scene::SceneEntity& e) { return e.name == cand; }) ||
+               std::any_of(doc.prefab_instances.begin(), doc.prefab_instances.end(),
+                           [&](const scene::ScenePrefabInstance& p) { return p.name == cand; });
     };
     if (!exists(stem)) {
         return stem;
@@ -159,14 +162,17 @@ bool would_create_hierarchy_cycle(const scene::SceneDocument& doc,
         return true;
     }
     std::unordered_map<std::string_view, std::string_view> parent_of;
-    parent_of.reserve(doc.entities.size());
+    parent_of.reserve(doc.entities.size() + doc.prefab_instances.size());
     for (const scene::SceneEntity& e : doc.entities) {
         parent_of.emplace(e.name, e.parent);
+    }
+    for (const scene::ScenePrefabInstance& pi : doc.prefab_instances) {
+        parent_of.emplace(pi.name, pi.parent);
     }
 
     std::string_view cur = new_parent_name;
     size_t hops = 0;
-    const size_t max_hops = doc.entities.size() + 1;
+    const size_t max_hops = doc.entities.size() + doc.prefab_instances.size() + 1;
     while (!cur.empty() && hops <= max_hops) {
         if (cur == child_name) {
             return true;
@@ -284,6 +290,9 @@ Status AddEntityCommand::execute(EditorCommandContext& ctx) {
     if (!ctx.doc) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
     }
+    if (!entity_.id.is_valid()) {
+        entity_.id = scene::EntityId::generate();
+    }
     if (ctx.selected_names) {
         prev_selection_ = *ctx.selected_names;
     }
@@ -312,6 +321,11 @@ Status AddEntityCommand::undo(EditorCommandContext& ctx) {
     for (scene::SceneEntity& se : candidate.entities) {
         if (se.parent == entity_.name) {
             se.parent.clear();
+        }
+    }
+    for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+        if (pi.parent == entity_.name) {
+            pi.parent.clear();
         }
     }
     candidate.entities.erase(it);
@@ -374,7 +388,12 @@ Status DeleteEntitiesCommand::execute(EditorCommandContext& ctx) {
                 saved_entities_.push_back(SavedEntity{i, e});
                 deleted_names_.push_back(e.name);
             } else if (!e.parent.empty() && del_set.contains(e.parent)) {
-                reparented_children_.push_back(ReparentedChild{e.name, e.parent});
+                reparented_children_.push_back(ReparentedChild{e.name, e.parent, false});
+            }
+        }
+        for (const scene::ScenePrefabInstance& pi : ctx.doc->prefab_instances) {
+            if (!pi.parent.empty() && del_set.contains(pi.parent)) {
+                reparented_children_.push_back(ReparentedChild{pi.name, pi.parent, true});
             }
         }
         if (saved_entities_.empty()) {
@@ -397,6 +416,11 @@ Status DeleteEntitiesCommand::execute(EditorCommandContext& ctx) {
         kept.push_back(std::move(e));
     }
     candidate.entities = std::move(kept);
+    for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+        if (!pi.parent.empty() && del_set.contains(pi.parent)) {
+            pi.parent.clear();
+        }
+    }
 
     if (auto st = commit_candidate_doc(ctx, candidate); !st) {
         return st;
@@ -425,12 +449,21 @@ Status DeleteEntitiesCommand::undo(EditorCommandContext& ctx) {
         candidate.entities.insert(candidate.entities.begin() + static_cast<ptrdiff_t>(idx), se.entity);
     }
 
-    // Restore surviving children's prior parent links
+    // Restore surviving children's prior parent links (both entities and prefab instances)
     for (const ReparentedChild& rc : reparented_children_) {
-        for (scene::SceneEntity& e : candidate.entities) {
-            if (e.name == rc.child_name) {
-                e.parent = rc.previous_parent;
-                break;
+        if (rc.is_prefab_instance) {
+            for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+                if (pi.name == rc.child_name) {
+                    pi.parent = rc.previous_parent;
+                    break;
+                }
+            }
+        } else {
+            for (scene::SceneEntity& e : candidate.entities) {
+                if (e.name == rc.child_name) {
+                    e.parent = rc.previous_parent;
+                    break;
+                }
             }
         }
     }
@@ -768,6 +801,215 @@ Status PasteEntitiesCommand::undo(EditorCommandContext& ctx) {
         *ctx.selected_names = prev_selection_;
     }
     return {};
+}
+
+// --- AddPrefabInstanceCommand ---
+
+AddPrefabInstanceCommand::AddPrefabInstanceCommand(scene::ScenePrefabInstance instance)
+    : instance_(std::move(instance)) {}
+
+Status AddPrefabInstanceCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (!instance_.instance_id.is_valid()) {
+        instance_.instance_id = scene::EntityId::generate();
+    }
+    if (ctx.selected_names) {
+        prev_selection_ = *ctx.selected_names;
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    candidate.prefab_instances.push_back(instance_);
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = {instance_.name};
+    }
+    return {};
+}
+
+Status AddPrefabInstanceCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    auto it = std::find_if(candidate.prefab_instances.begin(), candidate.prefab_instances.end(),
+                           [&](const scene::ScenePrefabInstance& p) { return p.name == instance_.name; });
+    if (it == candidate.prefab_instances.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Cannot undo AddPrefabInstance: missing " + instance_.name));
+    }
+    for (scene::SceneEntity& se : candidate.entities) {
+        if (se.parent == instance_.name) se.parent.clear();
+    }
+    for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+        if (pi.parent == instance_.name) pi.parent.clear();
+    }
+    candidate.prefab_instances.erase(it);
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- DeletePrefabInstancesCommand ---
+
+DeletePrefabInstancesCommand::DeletePrefabInstancesCommand(std::vector<std::string> names)
+    : requested_names_(std::move(names)) {}
+
+std::string DeletePrefabInstancesCommand::label() const {
+    if (requested_names_.size() == 1) {
+        return "Delete Prefab " + requested_names_[0];
+    }
+    return std::format("Delete {} Prefabs", requested_names_.size());
+}
+
+Status DeletePrefabInstancesCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    std::unordered_set<std::string> to_delete(requested_names_.begin(), requested_names_.end());
+    if (!captured_) {
+        if (ctx.selected_names) {
+            prev_selection_ = *ctx.selected_names;
+        }
+        saved_.clear();
+        reparented_.clear();
+        for (size_t i = 0; i < ctx.doc->prefab_instances.size(); ++i) {
+            if (to_delete.contains(ctx.doc->prefab_instances[i].name)) {
+                saved_.push_back(SavedInstance{i, ctx.doc->prefab_instances[i]});
+            }
+        }
+        if (saved_.empty()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "No matching prefab instances to delete"));
+        }
+        for (const scene::SceneEntity& se : ctx.doc->entities) {
+            if (!se.parent.empty() && to_delete.contains(se.parent)) {
+                reparented_.push_back(ReparentedNode{se.name, se.parent, false});
+            }
+        }
+        for (const scene::ScenePrefabInstance& pi : ctx.doc->prefab_instances) {
+            if (!to_delete.contains(pi.name) && !pi.parent.empty() && to_delete.contains(pi.parent)) {
+                reparented_.push_back(ReparentedNode{pi.name, pi.parent, true});
+            }
+        }
+        captured_ = true;
+    }
+
+    scene::SceneDocument candidate = *ctx.doc;
+    for (scene::SceneEntity& se : candidate.entities) {
+        if (!se.parent.empty() && to_delete.contains(se.parent)) {
+            se.parent.clear();
+        }
+    }
+    for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+        if (!to_delete.contains(pi.name) && !pi.parent.empty() && to_delete.contains(pi.parent)) {
+            pi.parent.clear();
+        }
+    }
+    std::erase_if(candidate.prefab_instances,
+                  [&](const scene::ScenePrefabInstance& pi) { return to_delete.contains(pi.name); });
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        std::erase_if(*ctx.selected_names, [&](const std::string& n) { return to_delete.contains(n); });
+    }
+    return {};
+}
+
+Status DeletePrefabInstancesCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc || !captured_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "DeletePrefabInstancesCommand not executed"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    auto sorted = saved_;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const SavedInstance& a, const SavedInstance& b) noexcept {
+                  return a.original_index < b.original_index;
+              });
+    for (const SavedInstance& si : sorted) {
+        const size_t idx = std::min(si.original_index, candidate.prefab_instances.size());
+        candidate.prefab_instances.insert(
+            candidate.prefab_instances.begin() + static_cast<ptrdiff_t>(idx), si.instance);
+    }
+    for (const ReparentedNode& rn : reparented_) {
+        if (rn.is_prefab_instance) {
+            for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+                if (pi.name == rn.name) { pi.parent = rn.previous_parent; break; }
+            }
+        } else {
+            for (scene::SceneEntity& se : candidate.entities) {
+                if (se.name == rn.name) { se.parent = rn.previous_parent; break; }
+            }
+        }
+    }
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- ModifyPrefabInstanceCommand ---
+
+ModifyPrefabInstanceCommand::ModifyPrefabInstanceCommand(std::string instance_name,
+                                                         scene::ScenePrefabInstance before,
+                                                         scene::ScenePrefabInstance after,
+                                                         std::string action_label,
+                                                         uint64_t merge_token)
+    : instance_name_(std::move(instance_name)),
+      before_(std::move(before)),
+      after_(std::move(after)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token) {}
+
+Status ModifyPrefabInstanceCommand::apply_state(EditorCommandContext& ctx,
+                                                const scene::ScenePrefabInstance& state) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    bool found = false;
+    for (scene::ScenePrefabInstance& pi : candidate.prefab_instances) {
+        if (pi.name == instance_name_ || pi.name == state.name ||
+            (state.instance_id.is_valid() && pi.instance_id == state.instance_id)) {
+            pi = state;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "ModifyPrefabInstanceCommand target not found: " + instance_name_));
+    }
+    return commit_candidate_doc(ctx, candidate);
+}
+
+Status ModifyPrefabInstanceCommand::execute(EditorCommandContext& ctx) {
+    return apply_state(ctx, after_);
+}
+
+Status ModifyPrefabInstanceCommand::undo(EditorCommandContext& ctx) {
+    return apply_state(ctx, before_);
+}
+
+bool ModifyPrefabInstanceCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const ModifyPrefabInstanceCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->instance_name_ != instance_name_) {
+        return false;
+    }
+    after_ = other->after_;
+    return true;
 }
 
 // --- CompoundCommand ---

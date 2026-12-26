@@ -86,6 +86,10 @@ public:
     [[nodiscard]] bool is_valid() const noexcept { return assets_ != nullptr; }
     [[nodiscard]] bool is_committed() const noexcept { return committed_; }
     [[nodiscard]] const SceneDocument& document() const noexcept { return doc_; }
+    [[nodiscard]] const SceneDocument& expanded_document() const noexcept { return expanded_doc_; }
+    [[nodiscard]] const std::vector<std::filesystem::path>& prefab_files() const noexcept {
+        return prefab_files_;
+    }
     [[nodiscard]] const std::filesystem::path& source_path() const noexcept { return source_path_; }
     [[nodiscard]] const std::filesystem::path& base_dir() const noexcept { return base_dir_; }
     [[nodiscard]] const std::vector<ResolvedEntityAssets>& resolved_entities() const noexcept {
@@ -118,6 +122,8 @@ public:
 private:
     assets::AssetRegistry* assets_ = nullptr;
     SceneDocument doc_{};
+    SceneDocument expanded_doc_{};
+    std::vector<std::filesystem::path> prefab_files_;
     std::filesystem::path source_path_;
     std::filesystem::path base_dir_;
     std::vector<ResolvedEntityAssets> resolved_entities_;

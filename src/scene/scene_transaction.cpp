@@ -2,6 +2,7 @@
 
 #include "stratum/core/hash.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scene/prefab.hpp"
 
 #include <cmath>
 #include <fstream>
@@ -359,6 +360,8 @@ StagedScene::~StagedScene() noexcept {
 StagedScene::StagedScene(StagedScene&& other) noexcept
     : assets_(std::exchange(other.assets_, nullptr)),
       doc_(std::move(other.doc_)),
+      expanded_doc_(std::move(other.expanded_doc_)),
+      prefab_files_(std::move(other.prefab_files_)),
       source_path_(std::move(other.source_path_)),
       base_dir_(std::move(other.base_dir_)),
       resolved_entities_(std::move(other.resolved_entities_)),
@@ -371,6 +374,8 @@ StagedScene& StagedScene::operator=(StagedScene&& other) noexcept {
         rollback();
         assets_ = std::exchange(other.assets_, nullptr);
         doc_ = std::move(other.doc_);
+        expanded_doc_ = std::move(other.expanded_doc_);
+        prefab_files_ = std::move(other.prefab_files_);
         source_path_ = std::move(other.source_path_);
         base_dir_ = std::move(other.base_dir_);
         resolved_entities_ = std::move(other.resolved_entities_);
@@ -425,6 +430,12 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
                                           ecs::World& world,
                                           ecs::Entity target,
                                           EntityMap* out_bindings) {
+    if (se.id.is_valid()) {
+        world.add_component(target, ecs::PersistentIdComponent{se.id.hi, se.id.lo});
+    } else if (world.has<ecs::PersistentIdComponent>(target)) {
+        world.remove_component<ecs::PersistentIdComponent>(target);
+    }
+
     if (auto* nc = world.get<ecs::NameComponent>(target)) {
         nc->set_name(se.name);
     } else {
@@ -631,17 +642,31 @@ Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
                                                 assets::AssetRegistry& assets,
                                                 const std::filesystem::path& base_dir,
                                                 bool verify_external_deps) {
-    if (auto st = validate_scene(doc); !st) {
+    // Migrate v1 -> v2 and ensure persistent EntityIds on working authoring copy
+    SceneDocument authoring_doc = doc;
+    if (auto mst = migrate_scene_document(authoring_doc); !mst) {
+        return std::unexpected(mst.error());
+    }
+    ensure_scene_entity_ids(authoring_doc);
+
+    if (auto st = validate_scene(authoring_doc); !st) {
         return std::unexpected(st.error());
     }
+
+    // Expand all prefab_instances (inheritance, nesting, cycle check, deterministic derived IDs, overrides)
+    auto resolved_prefabs = resolve_scene_prefabs(authoring_doc, base_dir, assets.asset_database());
+    if (!resolved_prefabs) {
+        return std::unexpected(resolved_prefabs.error());
+    }
+    const SceneDocument& expanded = resolved_prefabs->expanded_doc;
 
     // Phase 1: Validate external subsystem file deps and resolve all meshes & 4 PBR textures
     // under RAII rollback tracking so ANY failure unloads only newly added assets.
     ScopedAssetTracker tracker(assets);
     std::vector<ResolvedEntityAssets> resolved_entities;
-    resolved_entities.reserve(doc.entities.size());
+    resolved_entities.reserve(expanded.entities.size());
 
-    for (const SceneEntity& se : doc.entities) {
+    for (const SceneEntity& se : expanded.entities) {
         if (verify_external_deps) {
             if (auto dep_st = verify_entity_external_deps(se, base_dir, assets.asset_database()); !dep_st) {
                 return std::unexpected(dep_st.error());
@@ -656,7 +681,9 @@ Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
 
     StagedScene staged;
     staged.assets_ = &assets;
-    staged.doc_ = doc;
+    staged.doc_ = std::move(authoring_doc);
+    staged.expanded_doc_ = std::move(resolved_prefabs->expanded_doc);
+    staged.prefab_files_ = std::move(resolved_prefabs->prefab_files);
     staged.base_dir_ = base_dir;
     staged.resolved_entities_ = std::move(resolved_entities);
     tracker.transfer_to(staged.newly_loaded_meshes_, staged.newly_loaded_textures_);
@@ -687,10 +714,10 @@ Result<EntityMap> StagedScene::commit_instantiate(ecs::World& world) {
     }
 
     WorldRollbackGuard world_rollback(
-        world, doc_.cameras.size() + doc_.lights.size() + doc_.entities.size());
+        world, expanded_doc_.cameras.size() + expanded_doc_.lights.size() + expanded_doc_.entities.size());
     EntityMap out;
 
-    for (const SceneCamera& cam : doc_.cameras) {
+    for (const SceneCamera& cam : expanded_doc_.cameras) {
         const ecs::Entity e = world.create_entity();
         world_rollback.track(e);
 
@@ -715,7 +742,7 @@ Result<EntityMap> StagedScene::commit_instantiate(ecs::World& world) {
         out.cameras.emplace(cam.name, e);
     }
 
-    for (const SceneLight& l : doc_.lights) {
+    for (const SceneLight& l : expanded_doc_.lights) {
         const ecs::Entity e = world.create_entity();
         world_rollback.track(e);
 
@@ -736,15 +763,19 @@ Result<EntityMap> StagedScene::commit_instantiate(ecs::World& world) {
         out.lights.emplace(l.name, e);
     }
 
-    for (size_t i = 0; i < doc_.entities.size(); ++i) {
+    for (size_t i = 0; i < expanded_doc_.entities.size(); ++i) {
+        const SceneEntity& se = expanded_doc_.entities[i];
         const ecs::Entity e = world.create_entity();
         world_rollback.track(e);
-        apply_entity_components(doc_.entities[i], resolved_entities_[i], world, e, &out);
-        out.entities.emplace(doc_.entities[i].name, e);
+        apply_entity_components(se, resolved_entities_[i], world, e, &out);
+        out.entities.emplace(se.name, e);
+        if (se.id.is_valid()) {
+            out.by_id.emplace(se.id, e);
+        }
     }
 
     // Wire parent-child hierarchy after all entities exist
-    for (const SceneEntity& se : doc_.entities) {
+    for (const SceneEntity& se : expanded_doc_.entities) {
         if (se.parent.empty()) continue;
         auto child_it = out.entities.find(se.name);
         auto parent_it = out.entities.find(se.parent);
@@ -771,53 +802,93 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
             "StagedScene is empty or already committed"));
     }
 
-    std::unordered_set<std::string> incoming_names;
-    incoming_names.reserve(doc_.entities.size());
-    for (const SceneEntity& se : doc_.entities) {
-        incoming_names.insert(se.name);
+    const size_t n_incoming = expanded_doc_.entities.size();
+    std::vector<ecs::Entity> matched_entities(n_incoming, ecs::Entity::null());
+    std::unordered_set<uint64_t> claimed_packed;
+    claimed_packed.reserve(n_incoming);
+
+    // Pass 1: Match surviving entities by persistent EntityId FIRST (preserves live
+    // ecs::Entity handles across renames, reparents, and prefab edits!).
+    for (size_t i = 0; i < n_incoming; ++i) {
+        const SceneEntity& se = expanded_doc_.entities[i];
+        if (!se.id.is_valid()) continue;
+        auto id_it = entity_map.by_id.find(se.id);
+        if (id_it != entity_map.by_id.end() && world.is_alive(id_it->second)) {
+            if (claimed_packed.insert(id_it->second.packed()).second) {
+                matched_entities[i] = id_it->second;
+            }
+        }
     }
 
-    // Detach existing hierarchy links cleanly before re-wiring
+    // Pass 2: Fallback match by name for legacy/unmatched entities whose handle wasn't claimed.
+    // Never steal a handle belonging to a distinct explicit PersistentId!
+    for (size_t i = 0; i < n_incoming; ++i) {
+        if (matched_entities[i].is_valid()) continue;
+        const SceneEntity& se = expanded_doc_.entities[i];
+        auto name_it = entity_map.entities.find(se.name);
+        if (name_it != entity_map.entities.end() && world.is_alive(name_it->second)) {
+            if (se.id.is_valid()) {
+                if (const auto* existing_pid = world.get<ecs::PersistentIdComponent>(name_it->second);
+                    existing_pid && existing_pid->is_valid() &&
+                    (existing_pid->hi != se.id.hi || existing_pid->lo != se.id.lo)) {
+                    continue;
+                }
+            }
+            if (claimed_packed.insert(name_it->second.packed()).second) {
+                matched_entities[i] = name_it->second;
+            }
+        }
+    }
+
+    // Collect all existing scene entities before tearing down unclaimed ones
+    std::unordered_set<uint64_t> seen_old;
+    std::vector<ecs::Entity> old_entities;
+    old_entities.reserve(entity_map.entities.size() + entity_map.by_id.size());
     for (const auto& [name, ent] : entity_map.entities) {
         (void)name;
-        if (world.is_alive(ent) && world.has<ecs::HierarchyComponent>(ent)) {
+        if (world.is_alive(ent) && seen_old.insert(ent.packed()).second) {
+            old_entities.push_back(ent);
+        }
+    }
+    for (const auto& [eid, ent] : entity_map.by_id) {
+        (void)eid;
+        if (world.is_alive(ent) && seen_old.insert(ent.packed()).second) {
+            old_entities.push_back(ent);
+        }
+    }
+
+    // Detach existing hierarchy links cleanly and destroy unclaimed removed entities
+    for (ecs::Entity ent : old_entities) {
+        if (!world.is_alive(ent)) continue;
+        if (world.has<ecs::HierarchyComponent>(ent)) {
             world.remove_component<ecs::HierarchyComponent>(ent);
         }
-    }
-
-    // Destroy entities removed in incoming document
-    for (auto it = entity_map.entities.begin(); it != entity_map.entities.end();) {
-        if (incoming_names.find(it->first) == incoming_names.end()) {
-            if (world.is_alive(it->second)) {
-                world.destroy_entity(it->second);
-            }
-            it = entity_map.entities.erase(it);
-        } else {
-            ++it;
+        if (!claimed_packed.contains(ent.packed())) {
+            world.destroy_entity(ent);
         }
     }
 
-    // Rebuild resource binding vectors cleanly from reconciled entities
+    // Rebuild entity maps & resource binding vectors cleanly from reconciled expanded entities
+    entity_map.entities.clear();
+    entity_map.by_id.clear();
     entity_map.skeleton_bindings.clear();
     entity_map.audio_bindings.clear();
     entity_map.script_bindings.clear();
 
-    // Update surviving entities in place (preserving ecs::Entity handle) or create new ones
-    for (size_t i = 0; i < doc_.entities.size(); ++i) {
-        const SceneEntity& se = doc_.entities[i];
-        auto it = entity_map.entities.find(se.name);
-        ecs::Entity target = ecs::Entity::null();
-        if (it != entity_map.entities.end() && world.is_alive(it->second)) {
-            target = it->second;
-        } else {
-            target = world.create_entity();
-            entity_map.entities[se.name] = target;
-        }
+    for (size_t i = 0; i < n_incoming; ++i) {
+        const SceneEntity& se = expanded_doc_.entities[i];
+        ecs::Entity target = matched_entities[i].is_valid()
+            ? matched_entities[i]
+            : world.create_entity();
         apply_entity_components(se, resolved_entities_[i], world, target, &entity_map);
+        entity_map.entities.emplace(se.name, target);
+        if (se.id.is_valid()) {
+            entity_map.by_id.emplace(se.id, target);
+        }
     }
 
     // Re-wire parent-child hierarchy links
-    for (const SceneEntity& se : doc_.entities) {
+    for (const SceneEntity& se : expanded_doc_.entities) {
         if (se.parent.empty()) continue;
         auto cit = entity_map.entities.find(se.name);
         auto pit = entity_map.entities.find(se.parent);
@@ -835,7 +906,7 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
             }
         }
         entity_map.cameras.clear();
-        for (const SceneCamera& cam : doc_.cameras) {
+        for (const SceneCamera& cam : expanded_doc_.cameras) {
             const ecs::Entity ce = world.create_entity();
             ecs::NameComponent nc{};
             nc.set_name(cam.name);
@@ -867,7 +938,7 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
             }
         }
         entity_map.lights.clear();
-        for (const SceneLight& l : doc_.lights) {
+        for (const SceneLight& l : expanded_doc_.lights) {
             const ecs::Entity le = world.create_entity();
             ecs::NameComponent nc{};
             nc.set_name(l.name);

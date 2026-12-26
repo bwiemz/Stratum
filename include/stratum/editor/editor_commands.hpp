@@ -122,6 +122,7 @@ private:
     struct ReparentedChild {
         std::string child_name;
         std::string previous_parent;
+        bool is_prefab_instance = false;
     };
 
     std::vector<std::string> requested_names_;
@@ -269,6 +270,70 @@ private:
     std::vector<std::string> created_names_;
     std::vector<std::string> prev_selection_;
     bool materialized_ready_ = false;
+};
+
+class AddPrefabInstanceCommand final : public IEditorCommand {
+public:
+    explicit AddPrefabInstanceCommand(scene::ScenePrefabInstance instance);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return "Add Prefab " + instance_.name; }
+    [[nodiscard]] const std::string& instance_name() const noexcept { return instance_.name; }
+
+private:
+    scene::ScenePrefabInstance instance_;
+    std::vector<std::string> prev_selection_;
+};
+
+class DeletePrefabInstancesCommand final : public IEditorCommand {
+public:
+    explicit DeletePrefabInstancesCommand(std::vector<std::string> names);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override;
+
+private:
+    struct SavedInstance {
+        size_t original_index = 0;
+        scene::ScenePrefabInstance instance;
+    };
+    struct ReparentedNode {
+        std::string name;
+        std::string previous_parent;
+        bool is_prefab_instance = false;
+    };
+
+    std::vector<std::string> requested_names_;
+    std::vector<SavedInstance> saved_;
+    std::vector<ReparentedNode> reparented_;
+    std::vector<std::string> prev_selection_;
+    bool captured_ = false;
+};
+
+class ModifyPrefabInstanceCommand final : public IEditorCommand {
+public:
+    ModifyPrefabInstanceCommand(std::string instance_name,
+                                scene::ScenePrefabInstance before,
+                                scene::ScenePrefabInstance after,
+                                std::string action_label = "Edit Prefab Instance",
+                                uint64_t merge_token = 0);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+
+private:
+    [[nodiscard]] Status apply_state(EditorCommandContext& ctx,
+                                     const scene::ScenePrefabInstance& state) const;
+
+    std::string instance_name_;
+    scene::ScenePrefabInstance before_;
+    scene::ScenePrefabInstance after_;
+    std::string label_;
+    uint64_t merge_token_ = 0;
 };
 
 class CompoundCommand final : public IEditorCommand {

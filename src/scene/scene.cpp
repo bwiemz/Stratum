@@ -1,4 +1,5 @@
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/core/hash.hpp"
 
@@ -69,6 +70,7 @@ public:
         if (!scene_name) return std::unexpected(scene_name.error());
 
         SceneDocument doc;
+        doc.schema_version = 1u; // legacy v1 default when version: is omitted
         doc.name = std::move(*scene_name);
 
         skip_ws_and_comments();
@@ -93,7 +95,12 @@ public:
             auto decl = parse_ident();
             if (!decl) return std::unexpected(decl.error());
 
-            if (*decl == "settings") {
+            if (*decl == "version") {
+                if (auto st = expect_colon(); !st) return std::unexpected(st.error());
+                auto v = parse_schema_version();
+                if (!v) return std::unexpected(v.error());
+                doc.schema_version = *v;
+            } else if (*decl == "settings") {
                 if (auto st = parse_settings(doc.settings); !st) return std::unexpected(st.error());
             } else if (*decl == "camera") {
                 SceneCamera cam;
@@ -107,6 +114,10 @@ public:
                 SceneEntity ent;
                 if (auto st = parse_entity(ent); !st) return std::unexpected(st.error());
                 doc.entities.push_back(std::move(ent));
+            } else if (*decl == "prefab_instance") {
+                ScenePrefabInstance pi;
+                if (auto st = parse_prefab_instance(pi); !st) return std::unexpected(st.error());
+                doc.prefab_instances.push_back(std::move(pi));
             } else {
                 return fail("Unknown top-level scene declaration: " + *decl);
             }
@@ -115,6 +126,78 @@ public:
         skip_ws_and_comments();
         if (pos_ < src_.size()) {
             return fail("Unexpected trailing tokens after scene block");
+        }
+        return doc;
+    }
+
+    Result<PrefabDocument> parse_prefab() {
+        skip_ws_and_comments();
+        auto kw = parse_ident();
+        if (!kw || *kw != "prefab") {
+            return fail("Expected top-level 'prefab' keyword");
+        }
+        skip_ws_and_comments();
+        auto prefab_name = parse_string();
+        if (!prefab_name) return std::unexpected(prefab_name.error());
+
+        PrefabDocument doc;
+        doc.schema_version = 1u;
+        doc.name = std::move(*prefab_name);
+
+        skip_ws_and_comments();
+        if (!consume('{')) {
+            return fail("Expected '{' after prefab name");
+        }
+
+        while (true) {
+            skip_ws_and_comments();
+            if (pos_ >= src_.size()) {
+                return fail("Unexpected end of file inside prefab block");
+            }
+            if (peek() == '}') {
+                advance();
+                break;
+            }
+            if (peek() == ',') {
+                advance();
+                continue;
+            }
+
+            auto decl = parse_ident();
+            if (!decl) return std::unexpected(decl.error());
+
+            if (*decl == "version") {
+                if (auto st = expect_colon(); !st) return std::unexpected(st.error());
+                auto v = parse_schema_version();
+                if (!v) return std::unexpected(v.error());
+                doc.schema_version = *v;
+            } else if (*decl == "base") {
+                if (auto st = expect_colon(); !st) return std::unexpected(st.error());
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                doc.base_uri = std::move(*v);
+            } else if (*decl == "entity") {
+                SceneEntity ent;
+                if (auto st = parse_entity(ent); !st) return std::unexpected(st.error());
+                doc.entities.push_back(std::move(ent));
+            } else if (*decl == "prefab_instance") {
+                ScenePrefabInstance pi;
+                if (auto st = parse_prefab_instance(pi); !st) return std::unexpected(st.error());
+                doc.prefab_instances.push_back(std::move(pi));
+            } else if (*decl == "override") {
+                skip_ws_and_comments();
+                (void)consume(':');
+                PrefabOverride ov;
+                if (auto st = parse_override(ov); !st) return std::unexpected(st.error());
+                doc.base_overrides.push_back(std::move(ov));
+            } else {
+                return fail("Unknown top-level prefab declaration: " + *decl);
+            }
+        }
+
+        skip_ws_and_comments();
+        if (pos_ < src_.size()) {
+            return fail("Unexpected trailing tokens after prefab block");
         }
         return doc;
     }
@@ -708,6 +791,203 @@ private:
         });
     }
 
+    Result<uint32_t> parse_schema_version() {
+        auto d = parse_number();
+        if (!d) return std::unexpected(d.error());
+        const double rounded = std::round(*d);
+        if (*d < 0.0 || std::abs(*d - rounded) > 1e-6 || rounded > 1e9) {
+            return fail("Schema version must be a positive integer");
+        }
+        const uint32_t ver = static_cast<uint32_t>(rounded);
+        if (ver == 0u) {
+            return fail("Schema version cannot be 0");
+        }
+        if (ver > kCurrentSceneSchemaVersion) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                std::format("Unsupported schema version {} (engine supports up to version {})",
+                            ver, kCurrentSceneSchemaVersion)));
+        }
+        return ver;
+    }
+
+    Result<JsonValue> parse_dsl_json_value() {
+        skip_ws_and_comments();
+        if (pos_ >= src_.size()) {
+            return fail("Expected value");
+        }
+        const char c = peek();
+        if (c == '"') {
+            auto s = parse_string();
+            if (!s) return std::unexpected(s.error());
+            return JsonValue(std::move(*s));
+        }
+        if (c == '[') {
+            advance();
+            JsonValue arr = JsonValue::make_array();
+            skip_ws_and_comments();
+            if (consume(']')) {
+                return arr;
+            }
+            while (true) {
+                auto elem = parse_dsl_json_value();
+                if (!elem) return std::unexpected(elem.error());
+                arr.push_back(std::move(*elem));
+                skip_ws_and_comments();
+                if (consume(']')) break;
+                if (!consume(',')) {
+                    return fail("Expected ',' or ']' in array value");
+                }
+            }
+            return arr;
+        }
+        if (c == '{') {
+            advance();
+            JsonValue obj = JsonValue::make_object();
+            while (true) {
+                skip_ws_and_comments();
+                if (pos_ >= src_.size()) {
+                    return fail("Unterminated object literal");
+                }
+                if (consume('}')) break;
+                if (consume(',')) continue;
+                auto k = parse_string_or_ident();
+                if (!k) return std::unexpected(k.error());
+                if (auto st = expect_colon(); !st) return std::unexpected(st.error());
+                auto v = parse_dsl_json_value();
+                if (!v) return std::unexpected(v.error());
+                obj.set(*k, std::move(*v));
+            }
+            return obj;
+        }
+        if (c == '-' || c == '+' || std::isdigit(static_cast<unsigned char>(c))) {
+            auto n = parse_number();
+            if (!n) return std::unexpected(n.error());
+            return JsonValue(*n);
+        }
+        auto id = parse_ident();
+        if (!id) return std::unexpected(id.error());
+        if (*id == "true") return JsonValue(true);
+        if (*id == "false") return JsonValue(false);
+        if (*id == "null") return JsonValue::make_null();
+        return JsonValue(std::move(*id));
+    }
+
+    Status parse_override(PrefabOverride& ov) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "target_id" || key == "target_local_id") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                if (!s->empty()) {
+                    auto id_res = EntityId::parse(*s);
+                    if (!id_res) return std::unexpected(id_res.error());
+                    ov.target_local_id = *id_res;
+                }
+            } else if (key == "target" || key == "target_path") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                ov.target_path = std::move(*s);
+            } else if (key == "field" || key == "field_path") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                ov.field_path = std::move(*s);
+            } else if (key == "value") {
+                auto v = parse_dsl_json_value();
+                if (!v) return std::unexpected(v.error());
+                ov.value = std::move(*v);
+            } else if (key == "remove" || key == "remove_component") {
+                auto b = parse_bool();
+                if (!b) return std::unexpected(b.error());
+                ov.remove_component = *b;
+            } else {
+                return fail("Unknown override field: " + key);
+            }
+            return {};
+        });
+    }
+
+    Status parse_prefab_instance(ScenePrefabInstance& pi) {
+        skip_ws_and_comments();
+        auto name = parse_string();
+        if (!name) return std::unexpected(name.error());
+        pi.name = std::move(*name);
+
+        skip_ws_and_comments();
+        if (!consume('{')) {
+            return fail("Expected '{' after prefab_instance name");
+        }
+        while (true) {
+            skip_ws_and_comments();
+            if (pos_ >= src_.size()) {
+                return fail("Unexpected end of file inside prefab_instance block");
+            }
+            if (consume('}')) {
+                return {};
+            }
+            if (consume(',')) {
+                continue;
+            }
+            auto key = parse_ident();
+            if (!key) return std::unexpected(key.error());
+
+            if (*key == "override") {
+                skip_ws_and_comments();
+                (void)consume(':');
+                PrefabOverride ov;
+                if (auto st = parse_override(ov); !st) return st;
+                pi.overrides.push_back(std::move(ov));
+                continue;
+            }
+
+            if (auto st = expect_colon(); !st) return st;
+
+            if (*key == "id" || *key == "instance_id") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                if (!s->empty()) {
+                    auto id_res = EntityId::parse(*s);
+                    if (!id_res) return std::unexpected(id_res.error());
+                    pi.instance_id = *id_res;
+                }
+            } else if (*key == "prefab" || *key == "prefab_uri") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                pi.prefab_uri = std::move(*s);
+            } else if (*key == "parent") {
+                auto s = parse_string();
+                if (!s) return std::unexpected(s.error());
+                pi.parent = std::move(*s);
+            } else if (*key == "pos") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                pi.pos = *v;
+            } else if (*key == "rot") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                pi.rot = *v;
+            } else if (*key == "scale") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                pi.scale = *v;
+            } else if (*key == "overrides") {
+                skip_ws_and_comments();
+                if (!consume('[')) {
+                    return fail("Expected '[' after 'overrides:'");
+                }
+                while (true) {
+                    skip_ws_and_comments();
+                    if (consume(']')) break;
+                    if (consume(',')) continue;
+                    PrefabOverride ov;
+                    if (auto st = parse_override(ov); !st) return st;
+                    pi.overrides.push_back(std::move(ov));
+                }
+            } else {
+                return fail("Unknown prefab_instance field: " + *key);
+            }
+        }
+    }
+
     Status parse_entity(SceneEntity& ent) {
         skip_ws_and_comments();
         auto name = parse_string();
@@ -715,7 +995,15 @@ private:
         ent.name = std::move(*name);
 
         return parse_block([&](const std::string& key) -> Status {
-            if (key == "parent") {
+            if (key == "id") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                if (!v->empty()) {
+                    auto id_res = EntityId::parse(*v);
+                    if (!id_res) return std::unexpected(id_res.error());
+                    ent.id = *id_res;
+                }
+            } else if (key == "parent") {
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 ent.parent = std::move(*v);
@@ -888,11 +1176,217 @@ Result<Float4> json_to_f4(const JsonValue* val, std::string_view field) {
     return out;
 }
 
+std::string format_dsl_json_value(const JsonValue& v) {
+    switch (v.type) {
+        case JsonValue::Type::Null:
+            return "null";
+        case JsonValue::Type::Bool:
+            return v.bool_val ? "true" : "false";
+        case JsonValue::Type::Number: {
+            if (v.number_val == 0.0) return "0";
+            char buf[48];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.number_val);
+            if (ec == std::errc{}) {
+                return std::string(buf, static_cast<size_t>(ptr - buf));
+            }
+            return "0";
+        }
+        case JsonValue::Type::String:
+            return escape_st_string(v.string_val);
+        case JsonValue::Type::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.array_val.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += format_dsl_json_value(v.array_val[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonValue::Type::Object: {
+            std::string out = "{ ";
+            for (size_t i = 0; i < v.object_val.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += escape_st_string(v.object_val[i].first);
+                out += ": ";
+                out += format_dsl_json_value(v.object_val[i].second);
+            }
+            out += " }";
+            return out;
+        }
+    }
+    return "null";
+}
+
+void write_override_dsl(std::ostringstream& out, const PrefabOverride& ov, std::string_view indent) {
+    out << indent << "override { ";
+    bool first = true;
+    auto sep = [&]() {
+        if (!first) out << ", ";
+        first = false;
+    };
+    if (ov.target_local_id.is_valid()) {
+        sep();
+        out << "target_id: " << escape_st_string(ov.target_local_id.to_string());
+    }
+    if (!ov.target_path.empty()) {
+        sep();
+        out << "target: " << escape_st_string(ov.target_path);
+    }
+    sep();
+    out << "field: " << escape_st_string(ov.field_path);
+    if (ov.remove_component) {
+        sep();
+        out << "remove: true";
+    } else {
+        sep();
+        out << "value: " << format_dsl_json_value(ov.value);
+    }
+    out << " }\n";
+}
+
+void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string_view indent) {
+    const std::string ind(indent);
+    const std::string inner = ind + "  ";
+    out << ind << "entity " << escape_st_string(e.name) << " {\n";
+    if (e.id.is_valid()) {
+        out << inner << "id: " << escape_st_string(e.id.to_string()) << "\n";
+    }
+    if (!e.parent.empty()) {
+        out << inner << "parent: " << escape_st_string(e.parent) << "\n";
+    }
+    out << inner << "pos: " << format_f3(e.pos)
+        << ", rot: " << format_f3(e.rot)
+        << ", scale: " << format_f3(e.scale) << "\n";
+    if (!e.mesh.empty()) {
+        out << inner << "mesh: " << escape_st_string(e.mesh) << "\n";
+    }
+    if (!e.visible) {
+        out << inner << "visible: false\n";
+    }
+    if (e.material) {
+        const SceneMaterial& m = *e.material;
+        out << inner << "material: { albedo: " << format_f4(m.albedo)
+            << ", roughness: " << format_float(m.roughness)
+            << ", metallic: " << format_float(m.metallic)
+            << ", emissive: " << format_float(m.emissive);
+        if (m.flags != 0) {
+            out << ", flags: " << m.flags;
+        }
+        if (!m.albedo_tex.empty()) {
+            out << ", albedo_tex: " << escape_st_string(m.albedo_tex);
+        }
+        if (!m.normal_tex.empty()) {
+            out << ", normal_tex: " << escape_st_string(m.normal_tex);
+        }
+        if (!m.orm_tex.empty()) {
+            out << ", orm_tex: " << escape_st_string(m.orm_tex);
+        }
+        if (!m.emissive_tex.empty()) {
+            out << ", emissive_tex: " << escape_st_string(m.emissive_tex);
+        }
+        out << " }\n";
+    }
+    if (e.physics) {
+        const ScenePhysics& p = *e.physics;
+        out << inner << "physics: { body: " << body_type_to_string(p.body)
+            << ", mass: " << format_float(p.mass)
+            << ", shape: " << shape_type_to_string(p.shape);
+        if (p.shape == ecs::ShapeType::Box) {
+            out << ", half_extents: " << format_f3(p.half_extents);
+        } else if (p.shape == ecs::ShapeType::Sphere) {
+            out << ", radius: " << format_float(p.radius);
+        } else if (p.shape == ecs::ShapeType::Capsule) {
+            out << ", radius: " << format_float(p.radius)
+                << ", half_height: " << format_float(p.half_height);
+        } else if (p.shape == ecs::ShapeType::Plane) {
+            out << ", plane_normal: " << format_f3(p.plane_normal)
+                << ", plane_offset: " << format_float(p.plane_offset);
+        }
+        out << ", restitution: " << format_float(p.restitution)
+            << ", friction: " << format_float(p.friction);
+        if (std::abs(p.linear_damping - 0.05f) > 1e-6f) {
+            out << ", linear_damping: " << format_float(p.linear_damping);
+        }
+        if (std::abs(p.angular_damping - 0.05f) > 1e-6f) {
+            out << ", angular_damping: " << format_float(p.angular_damping);
+        }
+        out << " }\n";
+    }
+    if (e.skeleton) {
+        const SceneSkeleton& sk = *e.skeleton;
+        out << inner << "skeleton: { uri: " << escape_st_string(sk.uri)
+            << ", clip: " << sk.clip
+            << ", speed: " << format_float(sk.speed)
+            << ", playing: " << (sk.playing ? "true" : "false")
+            << ", looping: " << (sk.looping ? "true" : "false")
+            << " }\n";
+    }
+    if (e.audio) {
+        const SceneAudio& au = *e.audio;
+        out << inner << "audio: { uri: " << escape_st_string(au.uri)
+            << ", volume: " << format_float(au.volume)
+            << ", pitch: " << format_float(au.pitch)
+            << ", min_distance: " << format_float(au.min_distance)
+            << ", max_distance: " << format_float(au.max_distance)
+            << ", looping: " << (au.looping ? "true" : "false")
+            << ", spatial: " << (au.spatial ? "true" : "false")
+            << ", playing: " << (au.playing ? "true" : "false")
+            << ", streamed: " << (au.streamed ? "true" : "false")
+            << " }\n";
+    }
+    if (e.script) {
+        const SceneScript& sc = *e.script;
+        out << inner << "script: { uri: " << escape_st_string(sc.uri);
+        if (!sc.kind.empty()) {
+            out << ", kind: " << escape_st_string(sc.kind);
+        }
+        out << ", enabled: " << (sc.enabled ? "true" : "false")
+            << " }\n";
+    }
+    if (e.network) {
+        const SceneNetwork& net = *e.network;
+        out << inner << "network: { net_id: " << net.net_id
+            << ", owner_client_id: " << net.owner_client_id
+            << ", interest_radius: " << format_float(net.interest_radius)
+            << ", authority: " << static_cast<unsigned>(net.authority)
+            << ", replicated: " << (net.replicated ? "true" : "false")
+            << " }\n";
+    }
+    out << ind << "}\n";
+}
+
+void write_prefab_instance_dsl(std::ostringstream& out,
+                               const ScenePrefabInstance& pi,
+                               std::string_view indent) {
+    const std::string ind(indent);
+    const std::string inner = ind + "  ";
+    out << ind << "prefab_instance " << escape_st_string(pi.name) << " {\n";
+    if (pi.instance_id.is_valid()) {
+        out << inner << "id: " << escape_st_string(pi.instance_id.to_string()) << "\n";
+    }
+    out << inner << "prefab: " << escape_st_string(pi.prefab_uri) << "\n";
+    if (!pi.parent.empty()) {
+        out << inner << "parent: " << escape_st_string(pi.parent) << "\n";
+    }
+    out << inner << "pos: " << format_f3(pi.pos)
+        << ", rot: " << format_f3(pi.rot)
+        << ", scale: " << format_f3(pi.scale) << "\n";
+    for (const PrefabOverride& ov : pi.overrides) {
+        write_override_dsl(out, ov, inner);
+    }
+    out << ind << "}\n";
+}
+
 } // namespace
 
 Result<SceneDocument> parse_stscene(std::string_view src) {
     StSceneParser parser(src);
     return parser.parse();
+}
+
+Result<PrefabDocument> parse_stprefab(std::string_view src) {
+    StSceneParser parser(src);
+    return parser.parse_prefab();
 }
 
 Result<SceneDocument> load_stscene(const std::filesystem::path& path) {
@@ -903,12 +1397,44 @@ Result<SceneDocument> load_stscene(const std::filesystem::path& path) {
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    return parse_stscene(oss.str());
+    auto doc = parse_stscene(oss.str());
+    if (!doc) {
+        return std::unexpected(doc.error());
+    }
+    if (auto mst = migrate_scene_document(*doc); !mst) {
+        return std::unexpected(mst.error());
+    }
+    return doc;
+}
+
+std::string format_stprefab(const PrefabDocument& doc) {
+    std::ostringstream out;
+    out << "prefab " << escape_st_string(doc.name) << " {\n";
+    if (doc.schema_version >= 2u) {
+        out << "  version: " << doc.schema_version << "\n";
+    }
+    if (!doc.base_uri.empty()) {
+        out << "  base: " << escape_st_string(doc.base_uri) << "\n";
+    }
+    for (const PrefabOverride& ov : doc.base_overrides) {
+        write_override_dsl(out, ov, "  ");
+    }
+    for (const SceneEntity& e : doc.entities) {
+        write_entity_dsl(out, e, "  ");
+    }
+    for (const ScenePrefabInstance& pi : doc.prefab_instances) {
+        write_prefab_instance_dsl(out, pi, "  ");
+    }
+    out << "}\n";
+    return out.str();
 }
 
 std::string format_stscene(const SceneDocument& doc) {
     std::ostringstream out;
     out << "scene " << escape_st_string(doc.name) << " {\n";
+    if (doc.schema_version >= 2u) {
+        out << "  version: " << doc.schema_version << "\n";
+    }
     out << "  settings { gravity: " << format_f3(doc.settings.gravity)
         << ", ambient: " << format_f3(doc.settings.ambient) << " }\n";
 
@@ -933,109 +1459,11 @@ std::string format_stscene(const SceneDocument& doc) {
     }
 
     for (const SceneEntity& e : doc.entities) {
-        out << "  entity " << escape_st_string(e.name) << " {\n";
-        if (!e.parent.empty()) {
-            out << "    parent: " << escape_st_string(e.parent) << "\n";
-        }
-        out << "    pos: " << format_f3(e.pos)
-            << ", rot: " << format_f3(e.rot)
-            << ", scale: " << format_f3(e.scale) << "\n";
-        if (!e.mesh.empty()) {
-            out << "    mesh: " << escape_st_string(e.mesh) << "\n";
-        }
-        if (!e.visible) {
-            out << "    visible: false\n";
-        }
-        if (e.material) {
-            const SceneMaterial& m = *e.material;
-            out << "    material: { albedo: " << format_f4(m.albedo)
-                << ", roughness: " << format_float(m.roughness)
-                << ", metallic: " << format_float(m.metallic)
-                << ", emissive: " << format_float(m.emissive);
-            if (m.flags != 0) {
-                out << ", flags: " << m.flags;
-            }
-            if (!m.albedo_tex.empty()) {
-                out << ", albedo_tex: " << escape_st_string(m.albedo_tex);
-            }
-            if (!m.normal_tex.empty()) {
-                out << ", normal_tex: " << escape_st_string(m.normal_tex);
-            }
-            if (!m.orm_tex.empty()) {
-                out << ", orm_tex: " << escape_st_string(m.orm_tex);
-            }
-            if (!m.emissive_tex.empty()) {
-                out << ", emissive_tex: " << escape_st_string(m.emissive_tex);
-            }
-            out << " }\n";
-        }
-        if (e.physics) {
-            const ScenePhysics& p = *e.physics;
-            out << "    physics: { body: " << body_type_to_string(p.body)
-                << ", mass: " << format_float(p.mass)
-                << ", shape: " << shape_type_to_string(p.shape);
-            if (p.shape == ecs::ShapeType::Box) {
-                out << ", half_extents: " << format_f3(p.half_extents);
-            } else if (p.shape == ecs::ShapeType::Sphere) {
-                out << ", radius: " << format_float(p.radius);
-            } else if (p.shape == ecs::ShapeType::Capsule) {
-                out << ", radius: " << format_float(p.radius)
-                    << ", half_height: " << format_float(p.half_height);
-            } else if (p.shape == ecs::ShapeType::Plane) {
-                out << ", plane_normal: " << format_f3(p.plane_normal)
-                    << ", plane_offset: " << format_float(p.plane_offset);
-            }
-            out << ", restitution: " << format_float(p.restitution)
-                << ", friction: " << format_float(p.friction);
-            if (std::abs(p.linear_damping - 0.05f) > 1e-6f) {
-                out << ", linear_damping: " << format_float(p.linear_damping);
-            }
-            if (std::abs(p.angular_damping - 0.05f) > 1e-6f) {
-                out << ", angular_damping: " << format_float(p.angular_damping);
-            }
-            out << " }\n";
-        }
-        if (e.skeleton) {
-            const SceneSkeleton& sk = *e.skeleton;
-            out << "    skeleton: { uri: " << escape_st_string(sk.uri)
-                << ", clip: " << sk.clip
-                << ", speed: " << format_float(sk.speed)
-                << ", playing: " << (sk.playing ? "true" : "false")
-                << ", looping: " << (sk.looping ? "true" : "false")
-                << " }\n";
-        }
-        if (e.audio) {
-            const SceneAudio& au = *e.audio;
-            out << "    audio: { uri: " << escape_st_string(au.uri)
-                << ", volume: " << format_float(au.volume)
-                << ", pitch: " << format_float(au.pitch)
-                << ", min_distance: " << format_float(au.min_distance)
-                << ", max_distance: " << format_float(au.max_distance)
-                << ", looping: " << (au.looping ? "true" : "false")
-                << ", spatial: " << (au.spatial ? "true" : "false")
-                << ", playing: " << (au.playing ? "true" : "false")
-                << ", streamed: " << (au.streamed ? "true" : "false")
-                << " }\n";
-        }
-        if (e.script) {
-            const SceneScript& sc = *e.script;
-            out << "    script: { uri: " << escape_st_string(sc.uri);
-            if (!sc.kind.empty()) {
-                out << ", kind: " << escape_st_string(sc.kind);
-            }
-            out << ", enabled: " << (sc.enabled ? "true" : "false")
-                << " }\n";
-        }
-        if (e.network) {
-            const SceneNetwork& net = *e.network;
-            out << "    network: { net_id: " << net.net_id
-                << ", owner_client_id: " << net.owner_client_id
-                << ", interest_radius: " << format_float(net.interest_radius)
-                << ", authority: " << static_cast<unsigned>(net.authority)
-                << ", replicated: " << (net.replicated ? "true" : "false")
-                << " }\n";
-        }
-        out << "  }\n";
+        write_entity_dsl(out, e, "  ");
+    }
+
+    for (const ScenePrefabInstance& pi : doc.prefab_instances) {
+        write_prefab_instance_dsl(out, pi, "  ");
     }
 
     out << "}\n";
@@ -1065,8 +1493,419 @@ Status save_stscene(const std::filesystem::path& path, const SceneDocument& doc)
     return {};
 }
 
+JsonValue entity_to_json(const SceneEntity& e) {
+    JsonValue ej = JsonValue::make_object();
+    if (e.id.is_valid()) {
+        ej.set("id", e.id.to_string());
+    }
+    ej.set("name", e.name);
+    if (!e.parent.empty()) {
+        ej.set("parent", e.parent);
+    }
+    ej.set("pos", f3_to_json(e.pos));
+    ej.set("rot", f3_to_json(e.rot));
+    ej.set("scale", f3_to_json(e.scale));
+    if (!e.mesh.empty()) {
+        ej.set("mesh", e.mesh);
+    }
+    ej.set("visible", e.visible);
+
+    if (e.material) {
+        JsonValue mj = JsonValue::make_object();
+        mj.set("albedo", f4_to_json(e.material->albedo));
+        mj.set("roughness", e.material->roughness);
+        mj.set("metallic", e.material->metallic);
+        mj.set("emissive", e.material->emissive);
+        mj.set("flags", e.material->flags);
+        if (!e.material->albedo_tex.empty()) mj.set("albedo_tex", e.material->albedo_tex);
+        if (!e.material->normal_tex.empty()) mj.set("normal_tex", e.material->normal_tex);
+        if (!e.material->orm_tex.empty()) mj.set("orm_tex", e.material->orm_tex);
+        if (!e.material->emissive_tex.empty()) mj.set("emissive_tex", e.material->emissive_tex);
+        ej.set("material", std::move(mj));
+    }
+
+    if (e.physics) {
+        JsonValue pj = JsonValue::make_object();
+        pj.set("body", body_type_to_string(e.physics->body));
+        pj.set("mass", e.physics->mass);
+        pj.set("shape", shape_type_to_string(e.physics->shape));
+        pj.set("half_extents", f3_to_json(e.physics->half_extents));
+        pj.set("radius", e.physics->radius);
+        pj.set("half_height", e.physics->half_height);
+        pj.set("plane_normal", f3_to_json(e.physics->plane_normal));
+        pj.set("plane_offset", e.physics->plane_offset);
+        pj.set("restitution", e.physics->restitution);
+        pj.set("friction", e.physics->friction);
+        pj.set("linear_damping", e.physics->linear_damping);
+        pj.set("angular_damping", e.physics->angular_damping);
+        ej.set("physics", std::move(pj));
+    }
+    if (e.skeleton) {
+        JsonValue skj = JsonValue::make_object();
+        skj.set("uri", e.skeleton->uri);
+        skj.set("clip", e.skeleton->clip);
+        skj.set("speed", e.skeleton->speed);
+        skj.set("playing", e.skeleton->playing);
+        skj.set("looping", e.skeleton->looping);
+        ej.set("skeleton", std::move(skj));
+    }
+    if (e.audio) {
+        JsonValue auj = JsonValue::make_object();
+        auj.set("uri", e.audio->uri);
+        auj.set("volume", e.audio->volume);
+        auj.set("pitch", e.audio->pitch);
+        auj.set("min_distance", e.audio->min_distance);
+        auj.set("max_distance", e.audio->max_distance);
+        auj.set("looping", e.audio->looping);
+        auj.set("spatial", e.audio->spatial);
+        auj.set("playing", e.audio->playing);
+        auj.set("streamed", e.audio->streamed);
+        ej.set("audio", std::move(auj));
+    }
+    if (e.script) {
+        JsonValue scj = JsonValue::make_object();
+        scj.set("uri", e.script->uri);
+        if (!e.script->kind.empty()) scj.set("kind", e.script->kind);
+        scj.set("enabled", e.script->enabled);
+        ej.set("script", std::move(scj));
+    }
+    if (e.network) {
+        JsonValue nj = JsonValue::make_object();
+        nj.set("net_id", e.network->net_id);
+        nj.set("owner_client_id", e.network->owner_client_id);
+        nj.set("interest_radius", e.network->interest_radius);
+        nj.set("authority", static_cast<uint32_t>(e.network->authority));
+        nj.set("replicated", e.network->replicated);
+        ej.set("network", std::move(nj));
+    }
+    return ej;
+}
+
+Result<SceneEntity> entity_from_json(const JsonValue& ej) {
+    if (!ej.is_object()) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "Entity JSON entry must be object"));
+    }
+    SceneEntity e;
+    if (const auto* v = ej.find("id"); v && v->is_string() && !v->string_val.empty()) {
+        auto id_res = EntityId::parse(v->string_val);
+        if (!id_res) return std::unexpected(id_res.error());
+        e.id = *id_res;
+    }
+    if (const auto* v = ej.find("name"); v && v->is_string()) e.name = v->string_val;
+    if (const auto* v = ej.find("parent"); v && v->is_string()) e.parent = v->string_val;
+    if (const auto* v = ej.find("pos")) {
+        auto r = json_to_f3(v, "entity.pos");
+        if (!r) return std::unexpected(r.error());
+        e.pos = *r;
+    }
+    if (const auto* v = ej.find("rot")) {
+        auto r = json_to_f3(v, "entity.rot");
+        if (!r) return std::unexpected(r.error());
+        e.rot = *r;
+    }
+    if (const auto* v = ej.find("scale")) {
+        auto r = json_to_f3(v, "entity.scale");
+        if (!r) return std::unexpected(r.error());
+        e.scale = *r;
+    }
+    if (const auto* v = ej.find("mesh"); v && v->is_string()) e.mesh = v->string_val;
+    if (const auto* v = ej.find("visible"); v && v->is_bool()) e.visible = v->bool_val;
+
+    if (const auto* mj = ej.find("material"); mj && mj->is_object()) {
+        SceneMaterial m;
+        if (const auto* v = mj->find("albedo")) {
+            auto r = json_to_f4(v, "material.albedo");
+            if (!r) return std::unexpected(r.error());
+            m.albedo = *r;
+        }
+        if (const auto* v = mj->find("roughness"); v) {
+            auto r = json_to_f1(v, "material.roughness");
+            if (!r) return std::unexpected(r.error());
+            m.roughness = *r;
+        }
+        if (const auto* v = mj->find("metallic"); v) {
+            auto r = json_to_f1(v, "material.metallic");
+            if (!r) return std::unexpected(r.error());
+            m.metallic = *r;
+        }
+        if (const auto* v = mj->find("emissive"); v) {
+            auto r = json_to_f1(v, "material.emissive");
+            if (!r) return std::unexpected(r.error());
+            m.emissive = *r;
+        }
+        if (const auto* v = mj->find("flags"); v && v->is_number()) {
+            m.flags = static_cast<uint32_t>(v->number_val);
+        }
+        if (const auto* v = mj->find("albedo_tex"); v && v->is_string()) m.albedo_tex = v->string_val;
+        if (const auto* v = mj->find("normal_tex"); v && v->is_string()) m.normal_tex = v->string_val;
+        if (const auto* v = mj->find("orm_tex"); v && v->is_string()) m.orm_tex = v->string_val;
+        if (const auto* v = mj->find("emissive_tex"); v && v->is_string()) m.emissive_tex = v->string_val;
+        e.material = m;
+    }
+
+    if (const auto* pj = ej.find("physics"); pj && pj->is_object()) {
+        ScenePhysics p;
+        if (const auto* v = pj->find("body"); v && v->is_string()) {
+            auto bt = body_type_from_string(v->string_val);
+            if (!bt) return std::unexpected(bt.error());
+            p.body = *bt;
+        }
+        if (const auto* v = pj->find("shape"); v && v->is_string()) {
+            auto st = shape_type_from_string(v->string_val);
+            if (!st) return std::unexpected(st.error());
+            p.shape = *st;
+        }
+        if (const auto* v = pj->find("mass"); v) {
+            auto r = json_to_f1(v, "physics.mass");
+            if (!r) return std::unexpected(r.error());
+            p.mass = *r;
+        }
+        if (const auto* v = pj->find("restitution"); v) {
+            auto r = json_to_f1(v, "physics.restitution");
+            if (!r) return std::unexpected(r.error());
+            p.restitution = *r;
+        }
+        if (const auto* v = pj->find("friction"); v) {
+            auto r = json_to_f1(v, "physics.friction");
+            if (!r) return std::unexpected(r.error());
+            p.friction = *r;
+        }
+        if (const auto* v = pj->find("linear_damping"); v) {
+            auto r = json_to_f1(v, "physics.linear_damping");
+            if (!r) return std::unexpected(r.error());
+            p.linear_damping = *r;
+        }
+        if (const auto* v = pj->find("angular_damping"); v) {
+            auto r = json_to_f1(v, "physics.angular_damping");
+            if (!r) return std::unexpected(r.error());
+            p.angular_damping = *r;
+        }
+        if (const auto* v = pj->find("half_extents")) {
+            auto r = json_to_f3(v, "physics.half_extents");
+            if (!r) return std::unexpected(r.error());
+            p.half_extents = *r;
+        }
+        if (const auto* v = pj->find("radius"); v) {
+            auto r = json_to_f1(v, "physics.radius");
+            if (!r) return std::unexpected(r.error());
+            p.radius = *r;
+        }
+        if (const auto* v = pj->find("half_height"); v) {
+            auto r = json_to_f1(v, "physics.half_height");
+            if (!r) return std::unexpected(r.error());
+            p.half_height = *r;
+        }
+        if (const auto* v = pj->find("plane_normal")) {
+            auto r = json_to_f3(v, "physics.plane_normal");
+            if (!r) return std::unexpected(r.error());
+            p.plane_normal = *r;
+        }
+        if (const auto* v = pj->find("plane_offset"); v) {
+            auto r = json_to_f1(v, "physics.plane_offset");
+            if (!r) return std::unexpected(r.error());
+            p.plane_offset = *r;
+        }
+        e.physics = p;
+    }
+    if (const auto* skj = ej.find("skeleton")) {
+        SceneSkeleton sk;
+        if (skj->is_string()) {
+            sk.uri = skj->string_val;
+            e.skeleton = std::move(sk);
+        } else if (skj->is_object()) {
+            if (const auto* v = skj->find("uri"); v && v->is_string()) sk.uri = v->string_val;
+            if (const auto* v = skj->find("clip"); v && v->is_number()) sk.clip = static_cast<uint32_t>(std::max(0.0, v->number_val));
+            if (const auto* v = skj->find("speed"); v) {
+                auto r = json_to_f1(v, "skeleton.speed");
+                if (!r) return std::unexpected(r.error());
+                sk.speed = *r;
+            }
+            if (const auto* v = skj->find("playing"); v && v->is_bool()) sk.playing = v->bool_val;
+            if (const auto* v = skj->find("looping"); v && v->is_bool()) sk.looping = v->bool_val;
+            e.skeleton = std::move(sk);
+        }
+    }
+    if (const auto* auj = ej.find("audio")) {
+        SceneAudio au;
+        if (auj->is_string()) {
+            au.uri = auj->string_val;
+            e.audio = std::move(au);
+        } else if (auj->is_object()) {
+            if (const auto* v = auj->find("uri"); v && v->is_string()) au.uri = v->string_val;
+            if (const auto* v = auj->find("volume"); v) {
+                auto r = json_to_f1(v, "audio.volume");
+                if (!r) return std::unexpected(r.error());
+                au.volume = *r;
+            }
+            if (const auto* v = auj->find("pitch"); v) {
+                auto r = json_to_f1(v, "audio.pitch");
+                if (!r) return std::unexpected(r.error());
+                au.pitch = *r;
+            }
+            if (const auto* v = auj->find("min_distance"); v) {
+                auto r = json_to_f1(v, "audio.min_distance");
+                if (!r) return std::unexpected(r.error());
+                au.min_distance = *r;
+            }
+            if (const auto* v = auj->find("max_distance"); v) {
+                auto r = json_to_f1(v, "audio.max_distance");
+                if (!r) return std::unexpected(r.error());
+                au.max_distance = *r;
+            }
+            if (const auto* v = auj->find("looping"); v && v->is_bool()) au.looping = v->bool_val;
+            if (const auto* v = auj->find("spatial"); v && v->is_bool()) au.spatial = v->bool_val;
+            if (const auto* v = auj->find("playing"); v && v->is_bool()) au.playing = v->bool_val;
+            if (const auto* v = auj->find("streamed"); v && v->is_bool()) au.streamed = v->bool_val;
+            e.audio = std::move(au);
+        }
+    }
+    if (const auto* scj = ej.find("script")) {
+        SceneScript sc;
+        if (scj->is_string()) {
+            sc.uri = scj->string_val;
+            e.script = std::move(sc);
+        } else if (scj->is_object()) {
+            if (const auto* v = scj->find("uri"); v && v->is_string()) sc.uri = v->string_val;
+            if (const auto* v = scj->find("kind"); v && v->is_string()) sc.kind = v->string_val;
+            if (const auto* v = scj->find("type"); v && v->is_string() && sc.kind.empty()) sc.kind = v->string_val;
+            if (const auto* v = scj->find("enabled"); v && v->is_bool()) sc.enabled = v->bool_val;
+            e.script = std::move(sc);
+        }
+    }
+    if (const auto* nj = ej.find("network"); nj && nj->is_object()) {
+        SceneNetwork net;
+        if (const auto* v = nj->find("net_id"); v && v->is_number()) net.net_id = static_cast<uint32_t>(std::max(0.0, v->number_val));
+        if (const auto* v = nj->find("owner_client_id"); v && v->is_number()) net.owner_client_id = static_cast<uint32_t>(std::max(0.0, v->number_val));
+        if (const auto* v = nj->find("interest_radius"); v) {
+            auto r = json_to_f1(v, "network.interest_radius");
+            if (!r) return std::unexpected(r.error());
+            net.interest_radius = *r;
+        }
+        if (const auto* v = nj->find("authority"); v && v->is_number()) net.authority = static_cast<uint8_t>(std::clamp(v->number_val, 0.0, 255.0));
+        if (const auto* v = nj->find("replicated"); v && v->is_bool()) net.replicated = v->bool_val;
+        e.network = net;
+    }
+    return e;
+}
+
+JsonValue prefab_override_to_json(const PrefabOverride& ov) {
+    JsonValue j = JsonValue::make_object();
+    if (ov.target_local_id.is_valid()) {
+        j.set("target_local_id", ov.target_local_id.to_string());
+    }
+    if (!ov.target_path.empty()) {
+        j.set("target_path", ov.target_path);
+    }
+    j.set("field_path", ov.field_path);
+    if (ov.remove_component) {
+        j.set("remove_component", true);
+    } else {
+        j.set("value", ov.value);
+    }
+    return j;
+}
+
+Result<PrefabOverride> prefab_override_from_json(const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "PrefabOverride JSON must be object"));
+    }
+    PrefabOverride ov{};
+    const auto* tid = j.find("target_local_id");
+    if (!tid) tid = j.find("target_id");
+    if (tid && tid->is_string() && !tid->string_val.empty()) {
+        auto id_res = EntityId::parse(tid->string_val);
+        if (!id_res) return std::unexpected(id_res.error());
+        ov.target_local_id = *id_res;
+    }
+    const auto* tp = j.find("target_path");
+    if (!tp) tp = j.find("target");
+    if (tp && tp->is_string()) {
+        ov.target_path = tp->string_val;
+    }
+    const auto* fp = j.find("field_path");
+    if (!fp) fp = j.find("field");
+    if (fp && fp->is_string()) {
+        ov.field_path = fp->string_val;
+    }
+    const auto* rm = j.find("remove_component");
+    if (!rm) rm = j.find("remove");
+    if (rm && rm->is_bool()) {
+        ov.remove_component = rm->bool_val;
+    }
+    if (const auto* val = j.find("value")) {
+        ov.value = *val;
+    }
+    return ov;
+}
+
+JsonValue prefab_instance_to_json(const ScenePrefabInstance& pi) {
+    JsonValue j = JsonValue::make_object();
+    if (pi.instance_id.is_valid()) {
+        j.set("instance_id", pi.instance_id.to_string());
+    }
+    j.set("name", pi.name);
+    j.set("prefab_uri", pi.prefab_uri);
+    if (!pi.parent.empty()) {
+        j.set("parent", pi.parent);
+    }
+    j.set("pos", f3_to_json(pi.pos));
+    j.set("rot", f3_to_json(pi.rot));
+    j.set("scale", f3_to_json(pi.scale));
+    if (!pi.overrides.empty()) {
+        JsonValue ovs = JsonValue::make_array();
+        for (const PrefabOverride& ov : pi.overrides) {
+            ovs.push_back(prefab_override_to_json(ov));
+        }
+        j.set("overrides", std::move(ovs));
+    }
+    return j;
+}
+
+Result<ScenePrefabInstance> prefab_instance_from_json(const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "PrefabInstance JSON must be object"));
+    }
+    ScenePrefabInstance pi{};
+    const auto* iid = j.find("instance_id");
+    if (!iid) iid = j.find("id");
+    if (iid && iid->is_string() && !iid->string_val.empty()) {
+        auto id_res = EntityId::parse(iid->string_val);
+        if (!id_res) return std::unexpected(id_res.error());
+        pi.instance_id = *id_res;
+    }
+    if (const auto* v = j.find("name"); v && v->is_string()) pi.name = v->string_val;
+    const auto* pu = j.find("prefab_uri");
+    if (!pu) pu = j.find("prefab");
+    if (pu && pu->is_string()) pi.prefab_uri = pu->string_val;
+    if (const auto* v = j.find("parent"); v && v->is_string()) pi.parent = v->string_val;
+    if (const auto* v = j.find("pos")) {
+        auto r = json_to_f3(v, "prefab_instance.pos");
+        if (!r) return std::unexpected(r.error());
+        pi.pos = *r;
+    }
+    if (const auto* v = j.find("rot")) {
+        auto r = json_to_f3(v, "prefab_instance.rot");
+        if (!r) return std::unexpected(r.error());
+        pi.rot = *r;
+    }
+    if (const auto* v = j.find("scale")) {
+        auto r = json_to_f3(v, "prefab_instance.scale");
+        if (!r) return std::unexpected(r.error());
+        pi.scale = *r;
+    }
+    if (const auto* ovs = j.find("overrides"); ovs && ovs->is_array()) {
+        for (const JsonValue& ovj : ovs->array_val) {
+            auto ov = prefab_override_from_json(ovj);
+            if (!ov) return std::unexpected(ov.error());
+            pi.overrides.push_back(std::move(*ov));
+        }
+    }
+    return pi;
+}
+
 JsonValue scene_to_json(const SceneDocument& doc) {
     JsonValue root = JsonValue::make_object();
+    root.set("version", doc.schema_version);
     root.set("name", doc.name);
 
     JsonValue settings_j = JsonValue::make_object();
@@ -1102,90 +1941,17 @@ JsonValue scene_to_json(const SceneDocument& doc) {
 
     JsonValue ents_j = JsonValue::make_array();
     for (const SceneEntity& e : doc.entities) {
-        JsonValue ej = JsonValue::make_object();
-        ej.set("name", e.name);
-        if (!e.parent.empty()) {
-            ej.set("parent", e.parent);
-        }
-        ej.set("pos", f3_to_json(e.pos));
-        ej.set("rot", f3_to_json(e.rot));
-        ej.set("scale", f3_to_json(e.scale));
-        if (!e.mesh.empty()) {
-            ej.set("mesh", e.mesh);
-        }
-        ej.set("visible", e.visible);
-
-        if (e.material) {
-            JsonValue mj = JsonValue::make_object();
-            mj.set("albedo", f4_to_json(e.material->albedo));
-            mj.set("roughness", e.material->roughness);
-            mj.set("metallic", e.material->metallic);
-            mj.set("emissive", e.material->emissive);
-            mj.set("flags", e.material->flags);
-            if (!e.material->albedo_tex.empty()) mj.set("albedo_tex", e.material->albedo_tex);
-            if (!e.material->normal_tex.empty()) mj.set("normal_tex", e.material->normal_tex);
-            if (!e.material->orm_tex.empty()) mj.set("orm_tex", e.material->orm_tex);
-            if (!e.material->emissive_tex.empty()) mj.set("emissive_tex", e.material->emissive_tex);
-            ej.set("material", std::move(mj));
-        }
-
-        if (e.physics) {
-            JsonValue pj = JsonValue::make_object();
-            pj.set("body", body_type_to_string(e.physics->body));
-            pj.set("mass", e.physics->mass);
-            pj.set("shape", shape_type_to_string(e.physics->shape));
-            pj.set("half_extents", f3_to_json(e.physics->half_extents));
-            pj.set("radius", e.physics->radius);
-            pj.set("half_height", e.physics->half_height);
-            pj.set("plane_normal", f3_to_json(e.physics->plane_normal));
-            pj.set("plane_offset", e.physics->plane_offset);
-            pj.set("restitution", e.physics->restitution);
-            pj.set("friction", e.physics->friction);
-            pj.set("linear_damping", e.physics->linear_damping);
-            pj.set("angular_damping", e.physics->angular_damping);
-            ej.set("physics", std::move(pj));
-        }
-        if (e.skeleton) {
-            JsonValue skj = JsonValue::make_object();
-            skj.set("uri", e.skeleton->uri);
-            skj.set("clip", e.skeleton->clip);
-            skj.set("speed", e.skeleton->speed);
-            skj.set("playing", e.skeleton->playing);
-            skj.set("looping", e.skeleton->looping);
-            ej.set("skeleton", std::move(skj));
-        }
-        if (e.audio) {
-            JsonValue auj = JsonValue::make_object();
-            auj.set("uri", e.audio->uri);
-            auj.set("volume", e.audio->volume);
-            auj.set("pitch", e.audio->pitch);
-            auj.set("min_distance", e.audio->min_distance);
-            auj.set("max_distance", e.audio->max_distance);
-            auj.set("looping", e.audio->looping);
-            auj.set("spatial", e.audio->spatial);
-            auj.set("playing", e.audio->playing);
-            auj.set("streamed", e.audio->streamed);
-            ej.set("audio", std::move(auj));
-        }
-        if (e.script) {
-            JsonValue scj = JsonValue::make_object();
-            scj.set("uri", e.script->uri);
-            if (!e.script->kind.empty()) scj.set("kind", e.script->kind);
-            scj.set("enabled", e.script->enabled);
-            ej.set("script", std::move(scj));
-        }
-        if (e.network) {
-            JsonValue nj = JsonValue::make_object();
-            nj.set("net_id", e.network->net_id);
-            nj.set("owner_client_id", e.network->owner_client_id);
-            nj.set("interest_radius", e.network->interest_radius);
-            nj.set("authority", static_cast<uint32_t>(e.network->authority));
-            nj.set("replicated", e.network->replicated);
-            ej.set("network", std::move(nj));
-        }
-        ents_j.push_back(std::move(ej));
+        ents_j.push_back(entity_to_json(e));
     }
     root.set("entities", std::move(ents_j));
+
+    if (!doc.prefab_instances.empty()) {
+        JsonValue pis_j = JsonValue::make_array();
+        for (const ScenePrefabInstance& pi : doc.prefab_instances) {
+            pis_j.push_back(prefab_instance_to_json(pi));
+        }
+        root.set("prefab_instances", std::move(pis_j));
+    }
     return root;
 }
 
@@ -1194,6 +1960,27 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
         return std::unexpected(make_error(ErrorCode::ParseError, "Scene JSON root must be an object"));
     }
     SceneDocument doc;
+    doc.schema_version = 1u;
+    if (const auto* ver = json.find("version"); ver) {
+        if (!ver->is_number()) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Scene JSON 'version' must be a number"));
+        }
+        const double rounded = std::round(ver->number_val);
+        if (ver->number_val < 0.0 || std::abs(ver->number_val - rounded) > 1e-6) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Scene JSON 'version' must be an integer"));
+        }
+        const uint32_t v = static_cast<uint32_t>(rounded);
+        if (v == 0u) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Scene JSON 'version' cannot be 0"));
+        }
+        if (v > kCurrentSceneSchemaVersion) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                std::format("Unsupported scene JSON version {} (engine supports up to {})",
+                            v, kCurrentSceneSchemaVersion)));
+        }
+        doc.schema_version = v;
+    }
     if (const auto* n = json.find("name"); n && n->is_string()) {
         doc.name = n->string_val;
     }
@@ -1277,213 +2064,17 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
 
     if (const auto* ents = json.find("entities"); ents && ents->is_array()) {
         for (const auto& ej : ents->array_val) {
-            if (!ej.is_object()) {
-                return std::unexpected(make_error(ErrorCode::ParseError, "Entity JSON entry must be object"));
-            }
-            SceneEntity e;
-            if (const auto* v = ej.find("name"); v && v->is_string()) e.name = v->string_val;
-            if (const auto* v = ej.find("parent"); v && v->is_string()) e.parent = v->string_val;
-            if (const auto* v = ej.find("pos")) {
-                auto r = json_to_f3(v, "entity.pos");
-                if (!r) return std::unexpected(r.error());
-                e.pos = *r;
-            }
-            if (const auto* v = ej.find("rot")) {
-                auto r = json_to_f3(v, "entity.rot");
-                if (!r) return std::unexpected(r.error());
-                e.rot = *r;
-            }
-            if (const auto* v = ej.find("scale")) {
-                auto r = json_to_f3(v, "entity.scale");
-                if (!r) return std::unexpected(r.error());
-                e.scale = *r;
-            }
-            if (const auto* v = ej.find("mesh"); v && v->is_string()) e.mesh = v->string_val;
-            if (const auto* v = ej.find("visible"); v && v->is_bool()) e.visible = v->bool_val;
+            auto e = entity_from_json(ej);
+            if (!e) return std::unexpected(e.error());
+            doc.entities.push_back(std::move(*e));
+        }
+    }
 
-            if (const auto* mj = ej.find("material"); mj && mj->is_object()) {
-                SceneMaterial m;
-                if (const auto* v = mj->find("albedo")) {
-                    auto r = json_to_f4(v, "material.albedo");
-                    if (!r) return std::unexpected(r.error());
-                    m.albedo = *r;
-                }
-                if (const auto* v = mj->find("roughness"); v) {
-                    auto r = json_to_f1(v, "material.roughness");
-                    if (!r) return std::unexpected(r.error());
-                    m.roughness = *r;
-                }
-                if (const auto* v = mj->find("metallic"); v) {
-                    auto r = json_to_f1(v, "material.metallic");
-                    if (!r) return std::unexpected(r.error());
-                    m.metallic = *r;
-                }
-                if (const auto* v = mj->find("emissive"); v) {
-                    auto r = json_to_f1(v, "material.emissive");
-                    if (!r) return std::unexpected(r.error());
-                    m.emissive = *r;
-                }
-                if (const auto* v = mj->find("flags"); v && v->is_number()) {
-                    m.flags = static_cast<uint32_t>(v->number_val);
-                }
-                if (const auto* v = mj->find("albedo_tex"); v && v->is_string()) {
-                    m.albedo_tex = v->string_val;
-                }
-                if (const auto* v = mj->find("normal_tex"); v && v->is_string()) {
-                    m.normal_tex = v->string_val;
-                }
-                if (const auto* v = mj->find("orm_tex"); v && v->is_string()) {
-                    m.orm_tex = v->string_val;
-                }
-                if (const auto* v = mj->find("emissive_tex"); v && v->is_string()) {
-                    m.emissive_tex = v->string_val;
-                }
-                e.material = m;
-            }
-
-            if (const auto* pj = ej.find("physics"); pj && pj->is_object()) {
-                ScenePhysics p;
-                if (const auto* v = pj->find("body"); v && v->is_string()) {
-                    auto bt = body_type_from_string(v->string_val);
-                    if (!bt) return std::unexpected(bt.error());
-                    p.body = *bt;
-                }
-                if (const auto* v = pj->find("shape"); v && v->is_string()) {
-                    auto st = shape_type_from_string(v->string_val);
-                    if (!st) return std::unexpected(st.error());
-                    p.shape = *st;
-                }
-                if (const auto* v = pj->find("mass"); v) {
-                    auto r = json_to_f1(v, "physics.mass");
-                    if (!r) return std::unexpected(r.error());
-                    p.mass = *r;
-                }
-                if (const auto* v = pj->find("restitution"); v) {
-                    auto r = json_to_f1(v, "physics.restitution");
-                    if (!r) return std::unexpected(r.error());
-                    p.restitution = *r;
-                }
-                if (const auto* v = pj->find("friction"); v) {
-                    auto r = json_to_f1(v, "physics.friction");
-                    if (!r) return std::unexpected(r.error());
-                    p.friction = *r;
-                }
-                if (const auto* v = pj->find("linear_damping"); v) {
-                    auto r = json_to_f1(v, "physics.linear_damping");
-                    if (!r) return std::unexpected(r.error());
-                    p.linear_damping = *r;
-                }
-                if (const auto* v = pj->find("angular_damping"); v) {
-                    auto r = json_to_f1(v, "physics.angular_damping");
-                    if (!r) return std::unexpected(r.error());
-                    p.angular_damping = *r;
-                }
-                if (const auto* v = pj->find("half_extents")) {
-                    auto r = json_to_f3(v, "physics.half_extents");
-                    if (!r) return std::unexpected(r.error());
-                    p.half_extents = *r;
-                }
-                if (const auto* v = pj->find("radius"); v) {
-                    auto r = json_to_f1(v, "physics.radius");
-                    if (!r) return std::unexpected(r.error());
-                    p.radius = *r;
-                }
-                if (const auto* v = pj->find("half_height"); v) {
-                    auto r = json_to_f1(v, "physics.half_height");
-                    if (!r) return std::unexpected(r.error());
-                    p.half_height = *r;
-                }
-                if (const auto* v = pj->find("plane_normal")) {
-                    auto r = json_to_f3(v, "physics.plane_normal");
-                    if (!r) return std::unexpected(r.error());
-                    p.plane_normal = *r;
-                }
-                if (const auto* v = pj->find("plane_offset"); v) {
-                    auto r = json_to_f1(v, "physics.plane_offset");
-                    if (!r) return std::unexpected(r.error());
-                    p.plane_offset = *r;
-                }
-                e.physics = p;
-            }
-            if (const auto* skj = ej.find("skeleton")) {
-                SceneSkeleton sk;
-                if (skj->is_string()) {
-                    sk.uri = skj->string_val;
-                    e.skeleton = std::move(sk);
-                } else if (skj->is_object()) {
-                    if (const auto* v = skj->find("uri"); v && v->is_string()) sk.uri = v->string_val;
-                    if (const auto* v = skj->find("clip"); v && v->is_number()) sk.clip = static_cast<uint32_t>(std::max(0.0, v->number_val));
-                    if (const auto* v = skj->find("speed"); v) {
-                        auto r = json_to_f1(v, "skeleton.speed");
-                        if (!r) return std::unexpected(r.error());
-                        sk.speed = *r;
-                    }
-                    if (const auto* v = skj->find("playing"); v && v->is_bool()) sk.playing = v->bool_val;
-                    if (const auto* v = skj->find("looping"); v && v->is_bool()) sk.looping = v->bool_val;
-                    e.skeleton = std::move(sk);
-                }
-            }
-            if (const auto* auj = ej.find("audio")) {
-                SceneAudio au;
-                if (auj->is_string()) {
-                    au.uri = auj->string_val;
-                    e.audio = std::move(au);
-                } else if (auj->is_object()) {
-                    if (const auto* v = auj->find("uri"); v && v->is_string()) au.uri = v->string_val;
-                    if (const auto* v = auj->find("volume"); v) {
-                        auto r = json_to_f1(v, "audio.volume");
-                        if (!r) return std::unexpected(r.error());
-                        au.volume = *r;
-                    }
-                    if (const auto* v = auj->find("pitch"); v) {
-                        auto r = json_to_f1(v, "audio.pitch");
-                        if (!r) return std::unexpected(r.error());
-                        au.pitch = *r;
-                    }
-                    if (const auto* v = auj->find("min_distance"); v) {
-                        auto r = json_to_f1(v, "audio.min_distance");
-                        if (!r) return std::unexpected(r.error());
-                        au.min_distance = *r;
-                    }
-                    if (const auto* v = auj->find("max_distance"); v) {
-                        auto r = json_to_f1(v, "audio.max_distance");
-                        if (!r) return std::unexpected(r.error());
-                        au.max_distance = *r;
-                    }
-                    if (const auto* v = auj->find("looping"); v && v->is_bool()) au.looping = v->bool_val;
-                    if (const auto* v = auj->find("spatial"); v && v->is_bool()) au.spatial = v->bool_val;
-                    if (const auto* v = auj->find("playing"); v && v->is_bool()) au.playing = v->bool_val;
-                    if (const auto* v = auj->find("streamed"); v && v->is_bool()) au.streamed = v->bool_val;
-                    e.audio = std::move(au);
-                }
-            }
-            if (const auto* scj = ej.find("script")) {
-                SceneScript sc;
-                if (scj->is_string()) {
-                    sc.uri = scj->string_val;
-                    e.script = std::move(sc);
-                } else if (scj->is_object()) {
-                    if (const auto* v = scj->find("uri"); v && v->is_string()) sc.uri = v->string_val;
-                    if (const auto* v = scj->find("kind"); v && v->is_string()) sc.kind = v->string_val;
-                    if (const auto* v = scj->find("type"); v && v->is_string() && sc.kind.empty()) sc.kind = v->string_val;
-                    if (const auto* v = scj->find("enabled"); v && v->is_bool()) sc.enabled = v->bool_val;
-                    e.script = std::move(sc);
-                }
-            }
-            if (const auto* nj = ej.find("network"); nj && nj->is_object()) {
-                SceneNetwork net;
-                if (const auto* v = nj->find("net_id"); v && v->is_number()) net.net_id = static_cast<uint32_t>(std::max(0.0, v->number_val));
-                if (const auto* v = nj->find("owner_client_id"); v && v->is_number()) net.owner_client_id = static_cast<uint32_t>(std::max(0.0, v->number_val));
-                if (const auto* v = nj->find("interest_radius"); v) {
-                    auto r = json_to_f1(v, "network.interest_radius");
-                    if (!r) return std::unexpected(r.error());
-                    net.interest_radius = *r;
-                }
-                if (const auto* v = nj->find("authority"); v && v->is_number()) net.authority = static_cast<uint8_t>(std::clamp(v->number_val, 0.0, 255.0));
-                if (const auto* v = nj->find("replicated"); v && v->is_bool()) net.replicated = v->bool_val;
-                e.network = net;
-            }
-            doc.entities.push_back(std::move(e));
+    if (const auto* pis = json.find("prefab_instances"); pis && pis->is_array()) {
+        for (const auto& pij : pis->array_val) {
+            auto pi = prefab_instance_from_json(pij);
+            if (!pi) return std::unexpected(pi.error());
+            doc.prefab_instances.push_back(std::move(*pi));
         }
     }
 
@@ -1498,6 +2089,15 @@ Status validate_scene(const SceneDocument& doc) {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
     };
 
+    if (doc.schema_version == 0u) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Scene schema_version cannot be 0"));
+    }
+    if (doc.schema_version > kCurrentSceneSchemaVersion) {
+        return std::unexpected(make_error(
+            ErrorCode::Unsupported,
+            std::format("Unsupported scene schema version {} (engine supports up to version {})",
+                        doc.schema_version, kCurrentSceneSchemaVersion)));
+    }
     if (doc.name.empty()) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Scene name cannot be empty"));
     }
@@ -1544,11 +2144,17 @@ Status validate_scene(const SceneDocument& doc) {
     }
 
     std::unordered_map<std::string, size_t> entity_index;
-    entity_index.reserve(doc.entities.size());
+    std::unordered_set<EntityId> seen_ids;
+    entity_index.reserve(doc.entities.size() + doc.prefab_instances.size());
+    seen_ids.reserve(doc.entities.size() + doc.prefab_instances.size());
     for (size_t i = 0; i < doc.entities.size(); ++i) {
         const SceneEntity& e = doc.entities[i];
         if (e.name.empty()) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Entity name cannot be empty"));
+        }
+        if (e.id.is_valid() && !seen_ids.insert(e.id).second) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Duplicate persistent EntityId: " + e.id.to_string()));
         }
         if (!entity_index.emplace(e.name, i).second) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Duplicate entity name: " + e.name));
@@ -1759,9 +2365,61 @@ Status validate_scene(const SceneDocument& doc) {
         }
     }
 
-    // Validate parent references and detect cycles
-    std::vector<uint8_t> visit_state(doc.entities.size(), 0); // 0=unvisited, 1=visiting, 2=safe
-    for (size_t i = 0; i < doc.entities.size(); ++i) {
+    // Validate prefab instances and include them in the shared name/parent namespace
+    for (size_t k = 0; k < doc.prefab_instances.size(); ++k) {
+        const ScenePrefabInstance& pi = doc.prefab_instances[k];
+        if (pi.name.empty()) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Prefab instance name cannot be empty"));
+        }
+        if (pi.instance_id.is_valid() && !seen_ids.insert(pi.instance_id).second) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Duplicate prefab instance EntityId: " + pi.instance_id.to_string()));
+        }
+        if (!entity_index.emplace(pi.name, doc.entities.size() + k).second) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Duplicate entity/prefab_instance name: " + pi.name));
+        }
+        if (pi.prefab_uri.empty()) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Prefab instance missing prefab_uri: " + pi.name));
+        }
+        if (pi.prefab_uri.starts_with("asset://")) {
+            if (auto u = assets::AssetUuid::parse(pi.prefab_uri); !u) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid asset:// prefab URI '" + pi.prefab_uri + "' on " + pi.name));
+            }
+        } else if (const size_t scheme = pi.prefab_uri.find("://"); scheme != std::string::npos) {
+            if (pi.prefab_uri.substr(0, scheme) != "file" || pi.prefab_uri.size() <= scheme + 3) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Unsupported prefab URI scheme '" + pi.prefab_uri + "' on " + pi.name));
+            }
+        }
+        if (!is_finite_f3(pi.pos) || !is_finite_f3(pi.rot)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Prefab instance pos/rot must be finite: " + pi.name));
+        }
+        if (!is_finite_f3(pi.scale) || !(pi.scale.x > 0.0f && pi.scale.y > 0.0f && pi.scale.z > 0.0f)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "Prefab instance scale must be finite and strictly positive: " + pi.name));
+        }
+        for (const PrefabOverride& ov : pi.overrides) {
+            if (ov.field_path.empty()) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Prefab override field_path cannot be empty on " + pi.name));
+            }
+        }
+    }
+
+    // Validate parent references and detect cycles across entities + prefab instances
+    const size_t total_nodes = doc.entities.size() + doc.prefab_instances.size();
+    auto node_name = [&](size_t idx) -> const std::string& {
+        return idx < doc.entities.size() ? doc.entities[idx].name : doc.prefab_instances[idx - doc.entities.size()].name;
+    };
+    auto node_parent = [&](size_t idx) -> const std::string& {
+        return idx < doc.entities.size() ? doc.entities[idx].parent : doc.prefab_instances[idx - doc.entities.size()].parent;
+    };
+    std::vector<uint8_t> visit_state(total_nodes, 0); // 0=unvisited, 1=visiting, 2=safe
+    for (size_t i = 0; i < total_nodes; ++i) {
         if (visit_state[i] == 2) continue;
         size_t cur = i;
         std::vector<size_t> path;
@@ -1769,20 +2427,20 @@ Status validate_scene(const SceneDocument& doc) {
             if (visit_state[cur] == 2) break;
             if (visit_state[cur] == 1) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
-                                                  "Parent hierarchy cycle involving entity: " + doc.entities[cur].name));
+                                                  "Parent hierarchy cycle involving entity: " + node_name(cur)));
             }
             visit_state[cur] = 1;
             path.push_back(cur);
-            const std::string& p_name = doc.entities[cur].parent;
+            const std::string& p_name = node_parent(cur);
             if (p_name.empty()) break;
-            if (p_name == doc.entities[cur].name) {
+            if (p_name == node_name(cur)) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
-                                                  "Entity cannot parent itself: " + doc.entities[cur].name));
+                                                  "Entity cannot parent itself: " + node_name(cur)));
             }
             auto it = entity_index.find(p_name);
             if (it == entity_index.end()) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
-                                                  "Entity '" + doc.entities[cur].name + "' references missing parent '" + p_name + "'"));
+                                                  "Entity '" + node_name(cur) + "' references missing parent '" + p_name + "'"));
             }
             cur = it->second;
         }
@@ -1850,6 +2508,29 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
         }
         if (e.script) {
             add_dep(e.script->uri);
+        }
+    }
+    for (const ScenePrefabInstance& pi : doc.prefab_instances) {
+        add_dep(pi.prefab_uri);
+        for (const PrefabOverride& ov : pi.overrides) {
+            if (ov.remove_component) continue;
+            if (ov.value.is_string() &&
+                (ov.field_path == "mesh" ||
+                 ov.field_path == "material.albedo_tex" ||
+                 ov.field_path == "material.normal_tex" ||
+                 ov.field_path == "material.orm_tex" ||
+                 ov.field_path == "material.emissive_tex" ||
+                 ov.field_path == "audio.uri" ||
+                 ov.field_path == "script.uri" ||
+                 ov.field_path == "skeleton.uri")) {
+                add_dep(ov.value.string_val);
+            } else if (ov.value.is_object()) {
+                if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("emissive_tex"); u && u->is_string()) add_dep(u->string_val);
+            }
         }
     }
     return deps;

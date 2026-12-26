@@ -1,7 +1,9 @@
 add_library(stratum_scene STATIC
     json.cpp
+    prefab.cpp
     scene.cpp
     scene_builder.cpp
+    scene_migration.cpp
     scene_transaction.cpp
 )
 

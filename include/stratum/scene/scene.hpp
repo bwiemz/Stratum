@@ -7,6 +7,7 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/json.hpp"
+#include "stratum/scene/scene_migration.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -122,6 +123,7 @@ struct ScenePhysics {
 };
 
 struct SceneEntity {
+    EntityId id{};
     std::string name;
     std::string parent;
     Float3 pos{0.0f, 0.0f, 0.0f};
@@ -139,12 +141,37 @@ struct SceneEntity {
     bool operator==(const SceneEntity&) const = default;
 };
 
+struct PrefabOverride {
+    EntityId target_local_id{};
+    std::string target_path;
+    std::string field_path;
+    JsonValue value{};
+    bool remove_component = false;
+
+    bool operator==(const PrefabOverride&) const = default;
+};
+
+struct ScenePrefabInstance {
+    EntityId instance_id{};
+    std::string name;
+    std::string prefab_uri;
+    std::string parent;
+    Float3 pos{0.0f, 0.0f, 0.0f};
+    Float3 rot{0.0f, 0.0f, 0.0f};
+    Float3 scale{1.0f, 1.0f, 1.0f};
+    std::vector<PrefabOverride> overrides;
+
+    bool operator==(const ScenePrefabInstance&) const = default;
+};
+
 struct SceneDocument {
+    uint32_t schema_version = kCurrentSceneSchemaVersion;
     std::string name = "Untitled";
     SceneSettings settings;
     std::vector<SceneCamera> cameras;
     std::vector<SceneLight> lights;
     std::vector<SceneEntity> entities;
+    std::vector<ScenePrefabInstance> prefab_instances;
 
     bool operator==(const SceneDocument&) const = default;
 };
@@ -159,6 +186,7 @@ struct SceneResourceBinding {
 
 struct EntityMap {
     std::unordered_map<std::string, ecs::Entity> entities;
+    std::unordered_map<EntityId, ecs::Entity> by_id;
     std::unordered_map<std::string, ecs::Entity> cameras;
     std::unordered_map<std::string, ecs::Entity> lights;
     std::vector<SceneResourceBinding> skeleton_bindings;

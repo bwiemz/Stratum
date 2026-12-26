@@ -117,6 +117,13 @@ public:
     [[nodiscard]] Status remove_scene_camera(std::string_view name);
     [[nodiscard]] Status add_scene_light(const scene::SceneLight& light);
     [[nodiscard]] Status remove_scene_light(std::string_view name);
+    [[nodiscard]] Status add_prefab_instance(const scene::ScenePrefabInstance& instance);
+    [[nodiscard]] Status remove_prefab_instance(std::string_view instance_name);
+    [[nodiscard]] Status set_prefab_override(std::string_view instance_name,
+                                             const scene::PrefabOverride& ov);
+    [[nodiscard]] Status clear_prefab_override(std::string_view instance_name,
+                                               std::string_view target_path,
+                                               std::string_view field_path);
     [[nodiscard]] Status commit_inspector_mutation();
 
     // Single & multi-selection + viewport marquee selection

@@ -11,6 +11,7 @@
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/json.hpp"
+#include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -2712,6 +2713,271 @@ scene "BrokenExternal" {
         app.shutdown();
     }
     expect_valid_nonuniform_ppm(ppm_out, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank6_prefabs_ids_migration_build_editor_and_replay) {
+    TempDir tmp("rank6_chained_e2e");
+    const fs::path src_dir = tmp.path / "proj_src";
+    const fs::path dist_dir = tmp.path / "proj_dist";
+    const fs::path moved_dir = tmp.path / "proj_moved";
+    const fs::path ed_ppm = tmp.path / "rank6_editor.ppm";
+    const fs::path cli_ppm = tmp.path / "rank6_cli.ppm";
+    const fs::path replay_file = tmp.path / "rank6_session.streplay";
+
+    fs::create_directories(src_dir / "assets");
+    fs::create_directories(src_dir / "prefabs");
+    fs::create_directories(src_dir / "scenes");
+
+    // 1. Author project with texture, script, nested/variant prefabs, and a legacy v1 .stscene
+    {
+        const std::string hdr = "P6\n16 16\n255\n";
+        std::vector<uint8_t> tex(hdr.begin(), hdr.end());
+        for (int i = 0; i < 256; ++i) {
+            tex.push_back(static_cast<uint8_t>(40 + (i % 16) * 12));
+            tex.push_back(165u);
+            tex.push_back(static_cast<uint8_t>(220 - (i / 16) * 10));
+        }
+        std::ofstream ofs(src_dir / "assets" / "hull.ppm", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(tex.data()), static_cast<std::streamsize>(tex.size()));
+    }
+    write_file_text(src_dir / "assets" / "pulse.stscript",
+                    "var acc = 0.0\non_update {\n  acc = acc + dt\n}\n");
+
+    write_file_text(src_dir / "prefabs" / "OrbPod.stprefab", R"stprefab(
+prefab "OrbPod" {
+  entity "Pod" {
+    pos: [0, 0, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.85, 0.95], roughness: 0.3, metallic: 0.4 }
+  }
+}
+)stprefab");
+
+    write_file_text(src_dir / "prefabs" / "BaseStriker.stprefab", R"stprefab(
+prefab "BaseStriker" {
+  entity "Hull" {
+    pos: [0, 0, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [1, 1, 1], roughness: 0.4, metallic: 0.15, albedo_tex: "../assets/hull.ppm" }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.5, half_height: 0.5, restitution: 1.0, friction: 0.0, linear_damping: 0.0 }
+    script: { uri: "../assets/pulse.stscript", kind: "vm", enabled: true }
+  }
+  prefab_instance "Pod" {
+    prefab: "OrbPod.stprefab"
+    parent: "Hull"
+    pos: [0, 1.2, 0]
+    scale: [0.35, 0.35, 0.35]
+  }
+}
+)stprefab");
+
+    write_file_text(src_dir / "prefabs" / "ArmoredStriker.stprefab", R"stprefab(
+prefab "ArmoredStriker" {
+  base: "BaseStriker.stprefab"
+  override { target: "Hull", field: "material.metallic", value: 0.8 }
+}
+)stprefab");
+
+    // Legacy v1 scene (no version:, no id:) -> auto-migrates to v2 with deterministic EntityIds!
+    const fs::path src_scene = src_dir / "scenes" / "main.stscene";
+    write_file_text(src_scene, R"stscene(
+scene "Rank6ChainedScene" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3, 10], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "TargetSphere" {
+    pos: [1.0, 1.0, 0.0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.95, 0.35, 0.2], roughness: 0.35, metallic: 0.2 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 1.0, friction: 0.0, linear_damping: 0.0 }
+  }
+  prefab_instance "StrikerA" {
+    prefab: "../prefabs/ArmoredStriker.stprefab"
+    pos: [-2.0, 1.0, 0.0]
+    override { target: "Hull", field: "material.albedo", value: [0.25, 0.95, 0.35, 1] }
+  }
+}
+)stscene");
+
+    // Capture source persistent EntityIds prior to packaging
+    std::unordered_map<std::string, stratum::scene::EntityId> expected_ids;
+    {
+        auto doc = stratum::scene::load_stscene(src_scene);
+        STRATUM_EXPECT_TRUE(doc.has_value());
+        STRATUM_EXPECT_EQ(doc->schema_version, stratum::scene::kCurrentSceneSchemaVersion);
+        auto res = stratum::scene::resolve_scene_prefabs(*doc, src_scene.parent_path());
+        STRATUM_EXPECT_TRUE(res.has_value());
+        for (const auto& e : res->expanded_doc.entities) {
+            expected_ids.emplace(e.name, e.id);
+        }
+        STRATUM_EXPECT_EQ(expected_ids.size(), 3u); // TargetSphere, StrikerA, StrikerA/Pod
+    }
+
+    // 2. Chain Rank 3: `stratum build` packages prefabs + assets relocatably; relocate & delete sources!
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", src_scene.string(),
+        "--out", dist_dir.string(), "--compress", "none"
+    }), 0);
+    {
+        std::error_code ec;
+        fs::rename(dist_dir, moved_dir, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+    const fs::path bundle_scene = moved_dir / "main.stscene";
+
+    // 3. Chain Rank 4 + 0.1 + 0.7: Deterministic replay across 30 FPS and 120 FPS on packaged prefab scene!
+    {
+        // Record at 30 FPS (1.0 s = 30 frames * 2 fixed substeps = 60 ticks) with 0.1 constant 10 N force
+        // driving StrikerA (capsule prefab) into TargetSphere (0.7 capsule-sphere impact)!
+        {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.scene_path = bundle_scene;
+
+            uint32_t striker_body = UINT32_MAX;
+            stratum::runtime::RuntimeHooks hooks{};
+            hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+                for (const auto& [name, eid] : expected_ids) {
+                    STRATUM_EXPECT_TRUE(r.entity_map().by_id.contains(eid));
+                    STRATUM_EXPECT_EQ(r.entity_map().by_id.at(eid), r.entity_map().entities.at(name));
+                }
+                const auto ent = r.entity_map().entities.at("StrikerA");
+                striker_body = r.world().get<stratum::ecs::RigidBodyDescComponent>(ent)->body_handle;
+            };
+            hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+                r.physics().apply_force(striker_body, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            };
+
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            stratum::runtime::ReplayRecorder rec;
+            rec.begin(42u, rt.clock().fixed_dt(),
+                      stratum::runtime::compute_text_hash(bundle_scene.filename().string()), 1u);
+            rt.set_replay_recorder(&rec);
+
+            for (int f = 0; f < 30; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 30.0f).has_value());
+            }
+            const auto sph = rt.entity_map().entities.at("TargetSphere");
+            const uint32_t sph_body = rt.world().get<stratum::ecs::RigidBodyDescComponent>(sph)->body_handle;
+            STRATUM_EXPECT_TRUE(rt.physics().body_linear_velocity(sph_body).x > 2.0f);
+            STRATUM_EXPECT_NEAR(
+                rt.physics().body_linear_velocity(striker_body).x + rt.physics().body_linear_velocity(sph_body).x,
+                10.0f, 1e-2f);
+
+            rec.finish();
+            STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), 60u);
+            STRATUM_EXPECT_TRUE(rec.save(replay_file).has_value());
+            rt.shutdown();
+        }
+
+        // Playback & verify at 120 FPS (1.0 s = 120 frames -> 60 fixed ticks) -> BIT-EXACT hash match!
+        {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.scene_path = bundle_scene;
+
+            uint32_t striker_body = UINT32_MAX;
+            stratum::runtime::RuntimeHooks hooks{};
+            hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+                const auto ent = r.entity_map().entities.at("StrikerA");
+                striker_body = r.world().get<stratum::ecs::RigidBodyDescComponent>(ent)->body_handle;
+            };
+            hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+                r.physics().apply_force(striker_body, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            };
+
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            stratum::runtime::ReplayPlayer player;
+            STRATUM_EXPECT_TRUE(player.load(replay_file).has_value());
+            rt.set_replay_player(&player);
+
+            for (int f = 0; f < 120; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 120.0f).has_value());
+            }
+            const auto& vrep = player.verify_result();
+            STRATUM_EXPECT_TRUE(vrep.matched);
+            STRATUM_EXPECT_EQ(vrep.checkpoints_checked, 60u);
+            STRATUM_EXPECT_EQ(vrep.first_diverging_tick, 0ULL);
+            rt.shutdown();
+        }
+    }
+
+    // 4. Chain CLI `stratum run --headless --nextgen --dump-ppm` on relocated prefab bundle
+    std::string run_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", bundle_scene.string(),
+        "--headless", "--nextgen", "--frames", "8",
+        "--width", "320", "--height", "240",
+        "--dump-ppm", cli_ppm.string()
+    }, {}, &run_out), 0);
+    STRATUM_EXPECT_TRUE(run_out.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(cli_ppm, 320, 240);
+
+    // 5. Chain Rank 5 + Rank 2 in EditorApp: Undo/Redo prefab override + Play/Stop isolation + PPM!
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = bundle_scene;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        for (const auto& [name, eid] : expected_ids) {
+            STRATUM_EXPECT_TRUE(app.entity_map().by_id.contains(eid));
+            STRATUM_EXPECT_EQ(app.entity_map().by_id.at(eid), app.entity_map().entities.at(name));
+        }
+
+        // Undoable prefab override edit + undo/redo
+        stratum::scene::PrefabOverride ov{};
+        ov.target_path = "Hull";
+        ov.field_path = "material.roughness";
+        ov.value = stratum::scene::JsonValue(0.11);
+        STRATUM_EXPECT_TRUE(app.set_prefab_override("StrikerA", ov).has_value());
+        STRATUM_EXPECT_NEAR(
+            app.world().get<stratum::ecs::MaterialComponent>(app.entity_map().entities.at("StrikerA"))->roughness,
+            0.11f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_NEAR(
+            app.world().get<stratum::ecs::MaterialComponent>(app.entity_map().entities.at("StrikerA"))->roughness,
+            0.4f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+
+        // Isolated Play/Stop restores prefab poses & persistent IDs
+        const auto pre_doc = app.scene_doc();
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        const auto ent = app.entity_map().entities.at("StrikerA");
+        const uint32_t bh = app.world().get<stratum::ecs::RigidBodyDescComponent>(ent)->body_handle;
+        for (int f = 0; f < 15; ++f) {
+            app.physics().apply_force(bh, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.world().get<stratum::ecs::TransformComponent>(ent)->position.x > -1.0f);
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_doc);
+
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_doc);
+        STRATUM_EXPECT_NEAR(
+            app.world().get<stratum::ecs::TransformComponent>(
+                app.entity_map().entities.at("StrikerA"))->position.x,
+            -2.0f, 1e-5f);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ed_ppm).has_value());
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ed_ppm, 640, 480);
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }

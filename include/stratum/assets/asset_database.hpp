@@ -31,8 +31,9 @@ public:
 
     AssetDatabase() = default;
 
-    // Optional override for extracting URIs from .stscene files (built-in scanner works out of the box)
+    // Optional overrides for extracting URIs from .stscene / .stprefab files (built-in scanner works out of the box)
     void set_scene_dependency_extractor(SceneDepExtractor fn);
+    void set_prefab_dependency_extractor(SceneDepExtractor fn);
 
     // Scans `project_root`, loads/creates `.stmeta` sidecars, preserves UUIDs across file moves/renames,
     // and builds forward + reverse dependency graphs (.gltf -> .bin/.images, .stscene -> assets, explicit deps).
@@ -92,6 +93,7 @@ private:
 
     std::filesystem::path project_root_;
     SceneDepExtractor scene_extractor_;
+    SceneDepExtractor prefab_extractor_;
     std::unordered_map<AssetUuid, AssetRecord> records_;
     std::unordered_map<std::string, AssetUuid> rel_path_to_uuid_;
     std::unordered_map<std::string, AssetUuid> abs_path_to_uuid_;

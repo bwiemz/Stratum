@@ -8,8 +8,22 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 namespace stratum::ecs {
+
+struct PersistentIdComponent {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    [[nodiscard]] constexpr bool is_valid() const noexcept {
+        return hi != 0 || lo != 0;
+    }
+
+    constexpr bool operator==(const PersistentIdComponent&) const = default;
+};
+static_assert(sizeof(PersistentIdComponent) == 16);
+static_assert(std::is_trivially_copyable_v<PersistentIdComponent>);
 
 struct NameComponent {
     char name[64]{};

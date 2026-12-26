@@ -203,10 +203,12 @@ SceneBuilder& SceneBuilder::plane_physics(Float3 normal,
 }
 
 Result<SceneDocument> SceneBuilder::build() const {
-    if (auto st = validate_scene(doc_); !st) {
+    SceneDocument out = doc_;
+    ensure_scene_entity_ids(out);
+    if (auto st = validate_scene(out); !st) {
         return std::unexpected(st.error());
     }
-    return doc_;
+    return out;
 }
 
 } // namespace stratum::scene

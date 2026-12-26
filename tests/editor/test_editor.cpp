@@ -65,6 +65,10 @@ Float2 project_world_to_screen(const EditorViewport& vp,
 }
 
 void write_text(const fs::path& p, std::string_view txt) {
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+    }
     std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
     ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
 }
@@ -2051,6 +2055,287 @@ scene "Rank5Regressions" {
         STRATUM_EXPECT_TRUE(app.remove_scene_light("Light_1").has_value());
         click_btn(1200.0f, 93.0f); // add-delete-add never collides
         STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 4u);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank6_editor_prefab_undo_live_reload_and_play_isolation) {
+    TempDirGuard tmp("editor_rank6_prefab");
+    const fs::path base_prefab = tmp.path / "prefabs" / "BaseBot.stprefab";
+    const fs::path var_prefab = tmp.path / "prefabs" / "HeavyBot.stprefab";
+    const fs::path scene_path = tmp.path / "arena.stscene";
+
+    write_text(base_prefab, R"stprefab(
+prefab "BaseBot" {
+  version: 2
+  entity "Chassis" {
+    pos: [0, 0, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [0.8, 0.25, 0.2], roughness: 0.6, metallic: 0.1 }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.5, linear_damping: 0.0 }
+  }
+  entity "Turret" {
+    parent: "Chassis"
+    pos: [0, 0.9, 0]
+    scale: [0.4, 0.4, 0.4]
+    mesh: "proc://cube"
+  }
+}
+)stprefab");
+
+    write_text(var_prefab, R"stprefab(
+prefab "HeavyBot" {
+  version: 2
+  base: "BaseBot.stprefab"
+  override { target: "Chassis", field: "material.metallic", value: 0.75 }
+}
+)stprefab");
+
+    write_text(scene_path, R"stscene(
+scene "PrefabArena" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  prefab_instance "BotA" {
+    prefab: "prefabs/HeavyBot.stprefab"
+    pos: [-2, 4, 0]
+    override { target: "Chassis", field: "material.albedo", value: [0.15, 0.85, 0.25, 1] }
+  }
+  prefab_instance "BotB" {
+    prefab: "prefabs/HeavyBot.stprefab"
+    pos: [2, 4, 0]
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = true;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        STRATUM_EXPECT_EQ(app.scene_doc().prefab_instances.size(), 2u);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.size(), 4u);
+        STRATUM_EXPECT_EQ(app.entity_map().by_id.size(), 4u);
+
+        const ecs::Entity bota_handle = app.entity_map().entities.at("BotA");
+        const ecs::Entity botb_handle = app.entity_map().entities.at("BotB");
+        const scene::EntityId bota_id{
+            app.world().get<ecs::PersistentIdComponent>(bota_handle)->hi,
+            app.world().get<ecs::PersistentIdComponent>(bota_handle)->lo};
+        STRATUM_EXPECT_TRUE(bota_id.is_valid());
+
+        // 1. Undoable prefab instance add, override, clear, delete (Rank 5 + Rank 6)
+        scene::ScenePrefabInstance botc{};
+        botc.name = "BotC";
+        botc.prefab_uri = "prefabs/HeavyBot.stprefab";
+        botc.pos = {0.0f, 5.0f, 0.0f};
+        STRATUM_EXPECT_TRUE(app.add_prefab_instance(botc).has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().prefab_instances.size(), 3u);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.size(), 6u);
+
+        scene::PrefabOverride ov{};
+        ov.target_path = "Chassis";
+        ov.field_path = "material.roughness";
+        ov.value = scene::JsonValue(0.95);
+        STRATUM_EXPECT_TRUE(app.set_prefab_override("BotC", ov).has_value());
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::MaterialComponent>(app.entity_map().entities.at("BotC"))->roughness,
+            0.95f, 1e-5f);
+
+        STRATUM_EXPECT_TRUE(app.undo().has_value()); // undo override
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::MaterialComponent>(app.entity_map().entities.at("BotC"))->roughness,
+            0.6f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.undo().has_value()); // undo add BotC
+        STRATUM_EXPECT_EQ(app.scene_doc().prefab_instances.size(), 2u);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.size(), 4u);
+
+        // 2. Live .stprefab hot reload (Rank 2 + Rank 6): edit BaseBot.stprefab on disk ->
+        //    LiveSceneSync detects prefab change, propagates to BotA + BotB preserving handles & overrides!
+        write_text(base_prefab, R"stprefab(
+prefab "BaseBot" {
+  version: 2
+  entity "Chassis" {
+    pos: [0, 0, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [0.8, 0.25, 0.2], roughness: 0.22, metallic: 0.1 }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.5, linear_damping: 0.0 }
+  }
+  entity "Turret" {
+    parent: "Chassis"
+    pos: [0, 1.3, 0]
+    scale: [0.5, 0.5, 0.5]
+    mesh: "proc://cube"
+  }
+}
+)stprefab");
+
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Reloaded from disk"));
+        // Surviving handles preserved across live .stprefab edit!
+        STRATUM_EXPECT_EQ(app.entity_map().entities.at("BotA"), bota_handle);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.at("BotB"), botb_handle);
+        STRATUM_EXPECT_EQ(app.entity_map().by_id.at(bota_id), bota_handle);
+        // Base roughness propagated to both, variant metallic & BotA albedo override preserved!
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::MaterialComponent>(bota_handle)->roughness, 0.22f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::MaterialComponent>(botb_handle)->roughness, 0.22f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::MaterialComponent>(bota_handle)->metallic, 0.75f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::MaterialComponent>(bota_handle)->base_color.y, 0.85f, 1e-5f);
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::TransformComponent>(app.entity_map().entities.at("BotA/Turret"))->position.y,
+            1.3f, 1e-5f);
+
+        // 3. Broken .stprefab edit fails atomically (anti-thrash) without damaging world or handles!
+        write_text(base_prefab, R"stprefab(
+prefab "BaseBot" {
+  version: 2
+  base: "BaseBot.stprefab"
+  entity "Chassis" { mesh: "proc://capsule" }
+}
+)stprefab");
+        auto broken_poll = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(broken_poll.has_value());
+        STRATUM_EXPECT_EQ(app.entity_map().entities.at("BotA"), bota_handle);
+        STRATUM_EXPECT_TRUE(app.world().is_alive(bota_handle));
+        // Anti-thrash: second poll does not re-fail
+        auto second_poll = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(second_poll.has_value() && !*second_poll);
+
+        // Restore valid BaseBot.stprefab before Play mode
+        write_text(base_prefab, R"stprefab(
+prefab "BaseBot" {
+  version: 2
+  entity "Chassis" {
+    pos: [0, 0, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [0.8, 0.25, 0.2], roughness: 0.22, metallic: 0.1 }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.5, linear_damping: 0.0 }
+  }
+  entity "Turret" {
+    parent: "Chassis"
+    pos: [0, 1.3, 0]
+    scale: [0.5, 0.5, 0.5]
+    mesh: "proc://cube"
+  }
+}
+)stprefab");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // 4. Isolated Play / Stop preserves prefab authoring doc & restores pre-Play poses and IDs!
+        const scene::SceneDocument pre_play_doc = app.scene_doc();
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        for (int i = 0; i < 20; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        const ecs::Entity bota_play = app.entity_map().entities.at("BotA");
+        STRATUM_EXPECT_TRUE(app.world().get<ecs::TransformComponent>(bota_play)->position.y < 3.6f);
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        const ecs::Entity bota_restored = app.entity_map().entities.at("BotA");
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(bota_restored)->position.y, 4.0f, 1e-5f);
+        STRATUM_EXPECT_EQ(app.entity_map().by_id.at(bota_id), bota_restored);
+
+        app.shutdown();
+    }
+
+    // Regression #1: asset://<uuid> prefab scene MUST NOT spuriously reload after init() or
+    // save_scene(), and MUST preserve UndoStack across save_scene() + step_frame()!
+    {
+        TempDirGuard uuid_tmp("editor_rank6_uuid_sync");
+        const fs::path pf_path = uuid_tmp.path / "prefabs" / "Drone.stprefab";
+        const fs::path sc_path = uuid_tmp.path / "scenes" / "uuid_scene.stscene";
+        write_text(pf_path, R"stprefab(
+prefab "Drone" {
+  version: 2
+  entity "Hull" {
+    mesh: "proc://sphere"
+    material: { albedo: [0.3, 0.7, 0.9], roughness: 0.4, metallic: 0.2 }
+  }
+}
+)stprefab");
+
+        // Pre-scan to assign deterministic .stmeta UUID for Drone.stprefab
+        assets::AssetDatabase scan_db;
+        STRATUM_EXPECT_TRUE(scan_db.scan(uuid_tmp.path, true).has_value());
+        const auto* pf_rec = scan_db.find_by_path(pf_path);
+        STRATUM_EXPECT_TRUE(pf_rec != nullptr);
+        const std::string pf_uri = pf_rec ? pf_rec->uuid.to_uri() : std::string("prefabs/Drone.stprefab");
+
+        write_text(sc_path, std::format(R"stscene(
+scene "UuidPrefabScene" {{
+  version: 2
+  camera "MainCam" {{ pos: [0, 3, 8], look_at: [0, 0, 0] }}
+  light "Sun" {{ type: directional, dir: [-0.4, -1.0, -0.3] }}
+  prefab_instance "Drone_1" {{
+    prefab: "{0}"
+    pos: [0, 1, 0]
+  }}
+}}
+)stscene", pf_uri));
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = sc_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        // Step right after init(): MUST NOT trigger a spurious disk reload!
+        auto poll0 = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll0.has_value() && !*poll0);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_NE(app.status_message(), std::string("Reloaded from disk"));
+
+        // Apply an undoable prefab override, save_scene(), then step_frame() ->
+        // MUST NOT spuriously reload and MUST keep UndoStack intact!
+        scene::PrefabOverride ov{};
+        ov.target_path = "Hull";
+        ov.field_path = "material.roughness";
+        ov.value = scene::JsonValue(0.88);
+        STRATUM_EXPECT_TRUE(app.set_prefab_override("Drone_1", ov).has_value());
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+
+        auto poll1 = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll1.has_value() && !*poll1);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_TRUE(app.can_undo());
+
+        // Editing the asset://<uuid>-referenced .stprefab on disk STILL triggers a real live reload!
+        write_text(pf_path, R"stprefab(
+prefab "Drone" {
+  version: 2
+  entity "Hull" {
+    mesh: "proc://sphere"
+    material: { albedo: [0.3, 0.7, 0.9], roughness: 0.4, metallic: 0.95 }
+  }
+}
+)stprefab");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Reloaded from disk"));
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::MaterialComponent>(app.entity_map().entities.at("Drone_1"))->metallic,
+            0.95f, 1e-5f);
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::MaterialComponent>(app.entity_map().entities.at("Drone_1"))->roughness,
+            0.88f, 1e-5f);
 
         app.shutdown();
     }

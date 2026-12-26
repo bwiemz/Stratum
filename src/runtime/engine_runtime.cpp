@@ -4,6 +4,7 @@
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/scripting/script_vm.hpp"
 
@@ -123,6 +124,9 @@ void EngineRuntime::ensure_owned_asset_database(const std::filesystem::path& dir
     }
     owned_asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
         return scene::extract_scene_dependencies(sp);
+    });
+    owned_asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
+        return scene::extract_prefab_dependencies(pp);
     });
     if (owned_asset_db_.scan(root, false)) {
         assets_.set_asset_database(&owned_asset_db_);
@@ -508,7 +512,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
             return std::unexpected(staged_res.error());
         }
         auto sub_res = stage_scene_subsystems(
-            staged_res->document(), staged_res->base_dir(), false);
+            staged_res->expanded_document(), staged_res->base_dir(), false);
         if (!sub_res) {
             staged_res->rollback();
             shutdown();
@@ -713,6 +717,9 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             candidate_db->set_scene_dependency_extractor([](const std::filesystem::path& sp) {
                 return scene::extract_scene_dependencies(sp);
             });
+            candidate_db->set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
+                return scene::extract_prefab_dependencies(pp);
+            });
             if (candidate_db->scan(next_root, false)) {
                 assets_.set_asset_database(candidate_db.get());
                 db_restore.armed = true;
@@ -732,7 +739,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
     }
 
     auto staged_subs_res = stage_scene_subsystems(
-        staged_scene_res->document(), base_dir, true);
+        staged_scene_res->expanded_document(), base_dir, true);
     if (!staged_subs_res) {
         staged_scene_res->rollback();
         return std::unexpected(staged_subs_res.error());
@@ -814,7 +821,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
 
         world_ = std::move(next_world);
         entity_map_ = std::move(*map_res);
-        scene_doc_ = doc;
+        scene_doc_ = staged_scene_res->document();
         scene_path_ = source_path;
         scene_base_dir_ = base_dir;
         has_scene_ = true;

@@ -14,3 +14,15 @@ target_compile_definitions(test_assets_scene
 )
 
 add_test(NAME test_assets_scene COMMAND test_assets_scene)
+
+add_executable(test_prefabs
+    test_prefabs.cpp
+)
+
+target_link_libraries(test_prefabs
+    PRIVATE
+        stratum_scene_cli
+        stratum_editor_core
+)
+
+add_test(NAME test_prefabs COMMAND test_prefabs)

@@ -2,6 +2,7 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scene/prefab.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -80,6 +81,9 @@ Status EditorApp::init(const EditorConfig& config) {
 
     asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
         return scene::extract_scene_dependencies(sp);
+    });
+    asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
+        return scene::extract_prefab_dependencies(pp);
     });
     asset_root_dir_ = resolve_editor_asset_root(config_.scene_path);
     if (!asset_root_dir_.empty()) {
@@ -168,6 +172,7 @@ Status EditorApp::init(const EditorConfig& config) {
         return st;
     }
 
+    sync_.set_asset_database(&asset_db_);
     if (!config_.scene_path.empty()) {
         (void)sync_.bind_file(config_.scene_path);
         if (auto rec = LiveSceneSync::detect_pending_autosave(config_.scene_path); rec && rec->has_value()) {
@@ -1045,6 +1050,72 @@ Status EditorApp::remove_scene_light(std::string_view name) {
             runtime_.scene_doc().cameras, runtime_.scene_doc().cameras,
             runtime_.scene_doc().lights, std::move(after_lights),
             "Remove Light"));
+}
+
+Status EditorApp::add_prefab_instance(const scene::ScenePrefabInstance& instance) {
+    scene::ScenePrefabInstance inst = instance;
+    if (inst.name.empty()) {
+        inst.name = generate_unique_entity_name(runtime_.scene_doc(), "PrefabInstance");
+    }
+    return execute_undoable(std::make_unique<AddPrefabInstanceCommand>(std::move(inst)));
+}
+
+Status EditorApp::remove_prefab_instance(std::string_view instance_name) {
+    return execute_undoable(
+        std::make_unique<DeletePrefabInstancesCommand>(
+            std::vector<std::string>{std::string(instance_name)}));
+}
+
+Status EditorApp::set_prefab_override(std::string_view instance_name,
+                                      const scene::PrefabOverride& ov) {
+    const auto& pis = runtime_.scene_doc().prefab_instances;
+    auto it = std::find_if(pis.begin(), pis.end(),
+                           [&](const scene::ScenePrefabInstance& p) { return p.name == instance_name; });
+    if (it == pis.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Prefab instance not found: " + std::string(instance_name)));
+    }
+    scene::ScenePrefabInstance after = *it;
+    bool replaced = false;
+    for (scene::PrefabOverride& cur : after.overrides) {
+        const bool same_target =
+            (ov.target_local_id.is_valid() && cur.target_local_id == ov.target_local_id) ||
+            (!ov.target_local_id.is_valid() && !cur.target_local_id.is_valid() &&
+             cur.target_path == ov.target_path);
+        if (same_target && cur.field_path == ov.field_path) {
+            cur = ov;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        after.overrides.push_back(ov);
+    }
+    return execute_undoable(
+        std::make_unique<ModifyPrefabInstanceCommand>(
+            it->name, *it, std::move(after), "Override Prefab"));
+}
+
+Status EditorApp::clear_prefab_override(std::string_view instance_name,
+                                        std::string_view target_path,
+                                        std::string_view field_path) {
+    const auto& pis = runtime_.scene_doc().prefab_instances;
+    auto it = std::find_if(pis.begin(), pis.end(),
+                           [&](const scene::ScenePrefabInstance& p) { return p.name == instance_name; });
+    if (it == pis.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Prefab instance not found: " + std::string(instance_name)));
+    }
+    scene::ScenePrefabInstance after = *it;
+    const size_t removed = std::erase_if(after.overrides, [&](const scene::PrefabOverride& cur) {
+        return cur.target_path == target_path && cur.field_path == field_path;
+    });
+    if (removed == 0) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyPrefabInstanceCommand>(
+            it->name, *it, std::move(after), "Clear Prefab Override"));
 }
 
 Status EditorApp::commit_inspector_mutation() {
