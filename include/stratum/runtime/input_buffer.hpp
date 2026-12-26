@@ -35,6 +35,20 @@ public:
     // Prepares per-substep edge snapshots (and synthesized InputSystem for ScriptSystem).
     void begin_fixed_step(float fixed_dt) noexcept;
 
+    // Directly replaces the active fixed-step input snapshot (used by deterministic ReplayPlayer),
+    // deterministically ages/reloads buffered press TTLs using `fixed_dt`, and refreshes
+    // the synthesized `fixed_step_input()` view.
+    void override_fixed_step_input(
+        const std::array<bool, kActionCount>& held_actions,
+        const std::array<bool, kActionCount>& just_pressed,
+        const std::array<bool, kActionCount>& just_released,
+        const std::array<float, kAxisCount>& axes,
+        Float2 mouse_pos,
+        const std::array<bool, kMouseButtonCount>& held_mouse,
+        const std::array<bool, kMouseButtonCount>& mouse_pressed,
+        const std::array<bool, kMouseButtonCount>& mouse_released,
+        float fixed_dt = 0.0f) noexcept;
+
     // Clears per-substep edge flags and consumed relative axes after a fixed substep completes.
     void end_fixed_step() noexcept;
 
@@ -59,6 +73,8 @@ public:
     }
 
 private:
+    void rebuild_step_input_system() noexcept;
+
     float buffer_window_sec_ = 0.0f;
 
     std::array<bool, kActionCount> held_actions_{};

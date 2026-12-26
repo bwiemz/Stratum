@@ -972,6 +972,8 @@ private:
 
 // --- Minimal Bounded JSON Parser for JSON Action Graphs ---
 
+struct JsonValEntry;
+
 struct JsonVal {
     enum class Type : uint8_t { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
@@ -979,16 +981,36 @@ struct JsonVal {
     double num = 0.0;
     std::string str;
     std::vector<JsonVal> arr;
-    std::vector<std::pair<std::string, JsonVal>> obj;
+    std::vector<JsonValEntry> obj;
 
-    [[nodiscard]] const JsonVal* find(std::string_view key) const noexcept {
-        if (type != Type::Object) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
+    JsonVal() = default;
+    ~JsonVal();
+    JsonVal(const JsonVal&);
+    JsonVal(JsonVal&&) noexcept;
+    JsonVal& operator=(const JsonVal&);
+    JsonVal& operator=(JsonVal&&) noexcept;
+
+    [[nodiscard]] const JsonVal* find(std::string_view key) const noexcept;
 };
+
+struct JsonValEntry {
+    std::string first;
+    JsonVal second;
+};
+
+JsonVal::~JsonVal() = default;
+JsonVal::JsonVal(const JsonVal&) = default;
+JsonVal::JsonVal(JsonVal&&) noexcept = default;
+JsonVal& JsonVal::operator=(const JsonVal&) = default;
+JsonVal& JsonVal::operator=(JsonVal&&) noexcept = default;
+
+const JsonVal* JsonVal::find(std::string_view key) const noexcept {
+    if (type != Type::Object) return nullptr;
+    for (const auto& [k, v] : obj) {
+        if (k == key) return &v;
+    }
+    return nullptr;
+}
 
 class JsonParser {
 public:

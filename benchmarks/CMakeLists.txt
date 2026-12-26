@@ -1,5 +1,6 @@
 add_library(stratum_bench_lib STATIC
     src/benchmark_suite.cpp
+    src/perf_regression.cpp
 )
 
 add_library(Stratum::stratum_bench_lib ALIAS stratum_bench_lib)

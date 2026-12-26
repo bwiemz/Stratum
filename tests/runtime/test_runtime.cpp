@@ -1360,6 +1360,303 @@ scene "Conflict" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
+    TempDir tmp("rt_rank4_replay");
+    const fs::path replay_path = tmp.path / "engine_rt_120.streplay";
+    const scene::SceneDocument doc = make_parity_scene("RuntimeReplayParity");
+    constexpr uint32_t kTotalTicks = 120u;
+
+    uint64_t expected_final_hash = 0;
+
+    // 1. Record 120 ticks via EngineRuntime at 60 FPS
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.max_substeps = 8u;
+
+        uint32_t crate_h = 0, cap_h = 0, frame_idx = 0;
+        RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](EngineRuntime& r) {
+            crate_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("ForceBody"))->body_handle;
+            cap_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("TiltedCapsule"))->body_handle;
+        };
+        hooks.on_frame_input = [&](EngineRuntime& r, float) {
+            r.input().inject_action(platform::ActionId::MoveRight, frame_idx < 60u);
+            r.input().inject_action(platform::ActionId::Jump, frame_idx == 15u || frame_idx == 80u);
+            ++frame_idx;
+        };
+        hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+            if (r.input_buffer().is_pressed(platform::ActionId::MoveRight)) {
+                r.physics().apply_force(crate_h, Vec3(10.0f, 0.0f, 0.0f));
+                r.physics().apply_force(cap_h, Vec3(10.0f, 0.0f, 0.0f));
+            }
+            if (r.input_buffer().just_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 2.5f, 0.0f));
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+
+        ReplayRecorder recorder;
+        recorder.begin(99ULL, rt.clock().fixed_dt(), compute_text_hash("RuntimeReplayParity"), 1u);
+        rt.set_replay_recorder(&recorder);
+
+        for (uint32_t f = 0; f < kTotalTicks; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        recorder.finish();
+        STRATUM_EXPECT_EQ(recorder.data().ticks.size(), kTotalTicks);
+        STRATUM_EXPECT_EQ(recorder.data().checkpoints.size(), kTotalTicks);
+        expected_final_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        STRATUM_EXPECT_TRUE(recorder.save(replay_path).has_value());
+        rt.shutdown();
+    }
+
+    // 2. Replay through EngineRuntime at 30, 120, 240 FPS and jittered dt
+    auto verify_rt_playback = [&](const std::vector<float>& dts) {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.max_substeps = 8u;
+
+        uint32_t crate_h = 0, cap_h = 0;
+        RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](EngineRuntime& r) {
+            crate_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("ForceBody"))->body_handle;
+            cap_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("TiltedCapsule"))->body_handle;
+        };
+        hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+            if (r.input_buffer().is_pressed(platform::ActionId::MoveRight)) {
+                r.physics().apply_force(crate_h, Vec3(10.0f, 0.0f, 0.0f));
+                r.physics().apply_force(cap_h, Vec3(10.0f, 0.0f, 0.0f));
+            }
+            if (r.input_buffer().just_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 2.5f, 0.0f));
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        rt.set_replay_player(&player);
+
+        for (float dt : dts) {
+            if (rt.clock().fixed_tick() >= kTotalTicks) {
+                break;
+            }
+            STRATUM_EXPECT_TRUE(rt.step_frame(dt).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(player.verify_result().matched);
+        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), expected_final_hash);
+        rt.shutdown();
+    };
+
+    for (uint32_t fps : {30u, 120u, 240u}) {
+        verify_rt_playback(std::vector<float>(fps * 2u, 1.0f / static_cast<float>(fps)));
+    }
+    {
+        const std::array<float, 6> j = {0.005f, 0.031f, 0.009f, 0.042f, 0.007f, 0.022f};
+        std::vector<float> jitter;
+        double acc = 0.0;
+        size_t i = 0;
+        while (acc < 2.05) {
+            jitter.push_back(j[i % j.size()]);
+            acc += j[i % j.size()];
+            ++i;
+        }
+        verify_rt_playback(jitter);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window) {
+    TempDir tmp("rt_rank4_replay_noise");
+    const fs::path replay_path = tmp.path / "coyote_noise_120.streplay";
+    const scene::SceneDocument doc = make_parity_scene("RuntimeReplayCoyoteNoise");
+    constexpr uint32_t kTotalTicks = 120u;
+    constexpr float kBufferWindowSec = 0.10f; // 6 ticks at 60 Hz
+
+    uint64_t expected_final_hash = 0;
+    uint32_t recorded_coyote_jumps = 0;
+    uint32_t recorded_expired_checks = 0;
+
+    // 1. Record 120 ticks at 60 FPS with 100 ms coyote input buffer window:
+    //    - Tick 10: Jump pressed; gameplay only allows consuming on tick 13 (3 ticks later -> within window -> MUST fire!)
+    //    - Tick 40: Jump pressed; gameplay only allows consuming on tick 50 (10 ticks later -> expired -> MUST NOT fire!)
+    //    - Tick 70: Fire pressed; consumed immediately on tick 70.
+    //    - Ticks 1..60: MoveRight held -> 10 N force.
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.max_substeps = 8u;
+        cfg.input_buffer_window_sec = kBufferWindowSec;
+
+        uint32_t crate_h = 0, cap_h = 0, frame_idx = 0;
+        RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](EngineRuntime& r) {
+            crate_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("ForceBody"))->body_handle;
+            cap_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("TiltedCapsule"))->body_handle;
+        };
+        hooks.on_frame_input = [&](EngineRuntime& r, float) {
+            r.input().inject_action(platform::ActionId::MoveRight, frame_idx < 60u);
+            r.input().inject_action(platform::ActionId::Jump, frame_idx == 9u || frame_idx == 39u);
+            r.input().inject_action(platform::ActionId::Fire, frame_idx == 69u);
+            ++frame_idx;
+        };
+        hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+            const uint64_t tick = r.clock().fixed_tick();
+            if (r.input_buffer().is_pressed(platform::ActionId::MoveRight)) {
+                r.physics().apply_force(crate_h, Vec3(10.0f, 0.0f, 0.0f));
+                r.physics().apply_force(cap_h, Vec3(10.0f, 0.0f, 0.0f));
+            }
+            if (tick == 13u && r.input_buffer().consume_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 3.0f, 0.0f));
+                ++recorded_coyote_jumps;
+            }
+            if (tick == 50u && r.input_buffer().consume_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 99.0f, 0.0f));
+                ++recorded_expired_checks;
+            }
+            if (r.input_buffer().consume_pressed(platform::ActionId::Fire)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 0.0f, -2.0f));
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+
+        ReplayRecorder recorder;
+        recorder.begin(123ULL, rt.clock().fixed_dt(), compute_text_hash("RuntimeReplayCoyoteNoise"), 1u);
+        rt.set_replay_recorder(&recorder);
+
+        for (uint32_t f = 0; f < kTotalTicks; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        recorder.finish();
+        STRATUM_EXPECT_EQ(recorded_coyote_jumps, 1u);
+        STRATUM_EXPECT_EQ(recorded_expired_checks, 0u);
+        expected_final_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        STRATUM_EXPECT_TRUE(recorder.save(replay_path).has_value());
+        rt.shutdown();
+    }
+
+    // 2. Replay at 30, 60, 120, 240 FPS and jittered dt while spamming adversarial live inputs
+    //    (both BEFORE attaching ReplayPlayer and on EVERY frame during playback!).
+    auto verify_under_noise = [&](const std::vector<float>& dts) {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.max_substeps = 8u;
+        cfg.input_buffer_window_sec = kBufferWindowSec;
+
+        uint32_t crate_h = 0, cap_h = 0, noise_frame = 0;
+        uint32_t playback_coyote_jumps = 0;
+        uint32_t playback_expired_checks = 0;
+        uint32_t playback_fires = 0;
+
+        RuntimeHooks hooks{};
+        hooks.on_scene_loaded = [&](EngineRuntime& r) {
+            crate_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("ForceBody"))->body_handle;
+            cap_h = r.world().get<ecs::RigidBodyDescComponent>(r.entity_map().entities.at("TiltedCapsule"))->body_handle;
+        };
+        hooks.on_frame_input = [&](EngineRuntime& r, float) {
+            // Adversarial live host input spam every frame during replay playback
+            const bool toggle = (noise_frame % 2u) == 0u;
+            r.input().inject_action(platform::ActionId::Jump, toggle);
+            r.input().inject_action(platform::ActionId::Fire, !toggle);
+            r.input().inject_action(platform::ActionId::MoveRight, !toggle);
+            r.input().inject_action(platform::ActionId::MoveLeft, toggle);
+            r.input().inject_axis(platform::AxisId::LookX, 42.0f);
+            ++noise_frame;
+        };
+        hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+            const uint64_t tick = r.clock().fixed_tick();
+            if (r.input_buffer().is_pressed(platform::ActionId::MoveRight)) {
+                r.physics().apply_force(crate_h, Vec3(10.0f, 0.0f, 0.0f));
+                r.physics().apply_force(cap_h, Vec3(10.0f, 0.0f, 0.0f));
+            }
+            if (tick == 13u && r.input_buffer().consume_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 3.0f, 0.0f));
+                ++playback_coyote_jumps;
+            }
+            if (tick == 50u && r.input_buffer().consume_pressed(platform::ActionId::Jump)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 99.0f, 0.0f));
+                ++playback_expired_checks;
+            }
+            if (r.input_buffer().consume_pressed(platform::ActionId::Fire)) {
+                r.physics().apply_impulse(crate_h, Vec3(0.0f, 0.0f, -2.0f));
+                ++playback_fires;
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+
+        // Pre-pollute input_buffer_ BEFORE attaching ReplayPlayer
+        rt.input().begin_frame();
+        rt.input().inject_action(platform::ActionId::Fire, true);
+        rt.input().inject_action(platform::ActionId::Jump, true);
+        rt.input_buffer().latch_frame(rt.input(), 1.0f / 60.0f);
+        STRATUM_EXPECT_TRUE(rt.input_buffer().has_buffered_press(platform::ActionId::Fire));
+
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        rt.set_replay_player(&player);
+        STRATUM_EXPECT_FALSE(rt.input_buffer().has_buffered_press(platform::ActionId::Fire));
+
+        for (float dt : dts) {
+            if (rt.clock().fixed_tick() >= kTotalTicks) {
+                break;
+            }
+            STRATUM_EXPECT_TRUE(rt.step_frame(dt).has_value());
+        }
+
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(player.verify_result().matched);
+        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
+        STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, 0ULL);
+        STRATUM_EXPECT_EQ(playback_coyote_jumps, 1u);
+        STRATUM_EXPECT_EQ(playback_expired_checks, 0u);
+        STRATUM_EXPECT_EQ(playback_fires, 1u);
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), expected_final_hash);
+        rt.shutdown();
+    };
+
+    for (uint32_t fps : {30u, 60u, 120u, 240u}) {
+        verify_under_noise(std::vector<float>(fps * 2u, 1.0f / static_cast<float>(fps)));
+    }
+    {
+        const std::array<float, 6> j = {0.004f, 0.033f, 0.008f, 0.041f, 0.006f, 0.023f};
+        std::vector<float> jitter;
+        double acc = 0.0;
+        size_t i = 0;
+        while (acc < 2.05) {
+            jitter.push_back(j[i % j.size()]);
+            acc += j[i % j.size()];
+            ++i;
+        }
+        verify_under_noise(jitter);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

@@ -1,29 +1,49 @@
-add_library(stratum_runtime STATIC
+add_library(stratum_runtime_cpu STATIC
     fixed_step_clock.cpp
     input_buffer.cpp
-    engine_runtime.cpp
+    replay.cpp
 )
 
-add_library(Stratum::stratum_runtime ALIAS stratum_runtime)
+add_library(Stratum::stratum_runtime_cpu ALIAS stratum_runtime_cpu)
 
-target_include_directories(stratum_runtime
+target_include_directories(stratum_runtime_cpu
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
 )
 
-target_compile_features(stratum_runtime PUBLIC cxx_std_23)
+target_compile_features(stratum_runtime_cpu PUBLIC cxx_std_23)
 
-target_link_libraries(stratum_runtime
+target_link_libraries(stratum_runtime_cpu
     PUBLIC
         stratum_core
         stratum_ecs
         stratum_platform
-        stratum_assets
-        stratum_scene
-        stratum_render
         stratum_physics
-        stratum_animation
-        stratum_audio
-        stratum_scripting
-        stratum_network
 )
+
+if(NOT STRATUM_NO_VULKAN)
+    add_library(stratum_runtime STATIC
+        engine_runtime.cpp
+    )
+
+    add_library(Stratum::stratum_runtime ALIAS stratum_runtime)
+
+    target_include_directories(stratum_runtime
+        PUBLIC
+            "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+    )
+
+    target_compile_features(stratum_runtime PUBLIC cxx_std_23)
+
+    target_link_libraries(stratum_runtime
+        PUBLIC
+            stratum_runtime_cpu
+            stratum_assets
+            stratum_scene
+            stratum_render
+            stratum_animation
+            stratum_audio
+            stratum_scripting
+            stratum_network
+    )
+endif()

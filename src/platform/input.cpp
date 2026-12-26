@@ -1,12 +1,27 @@
 #include "stratum/platform/input.hpp"
 
+#ifndef STRATUM_NO_SDL3
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_scancode.h>
+#else
+namespace {
+// Standard USB HID Usage Table scancodes matching SDL3 values exactly.
+constexpr int kHidScancodeA = 4;
+constexpr int kHidScancodeD = 7;
+constexpr int kHidScancodeS = 22;
+constexpr int kHidScancodeW = 26;
+constexpr int kHidScancodeEscape = 41;
+constexpr int kHidScancodeSpace = 44;
+constexpr int kHidScancodeLShift = 225;
+constexpr uint8_t kHidButtonLeft = 1;
+} // namespace
+#endif
 
 namespace stratum::platform {
 
 InputSystem::InputSystem() noexcept {
     key_bindings_.fill(-1);
+#ifndef STRATUM_NO_SDL3
     key_bindings_[static_cast<size_t>(ActionId::MoveForward)] = SDL_SCANCODE_W;
     key_bindings_[static_cast<size_t>(ActionId::MoveBackward)] = SDL_SCANCODE_S;
     key_bindings_[static_cast<size_t>(ActionId::MoveLeft)] = SDL_SCANCODE_A;
@@ -14,6 +29,15 @@ InputSystem::InputSystem() noexcept {
     key_bindings_[static_cast<size_t>(ActionId::Jump)] = SDL_SCANCODE_SPACE;
     key_bindings_[static_cast<size_t>(ActionId::Boost)] = SDL_SCANCODE_LSHIFT;
     key_bindings_[static_cast<size_t>(ActionId::Quit)] = SDL_SCANCODE_ESCAPE;
+#else
+    key_bindings_[static_cast<size_t>(ActionId::MoveForward)] = kHidScancodeW;
+    key_bindings_[static_cast<size_t>(ActionId::MoveBackward)] = kHidScancodeS;
+    key_bindings_[static_cast<size_t>(ActionId::MoveLeft)] = kHidScancodeA;
+    key_bindings_[static_cast<size_t>(ActionId::MoveRight)] = kHidScancodeD;
+    key_bindings_[static_cast<size_t>(ActionId::Jump)] = kHidScancodeSpace;
+    key_bindings_[static_cast<size_t>(ActionId::Boost)] = kHidScancodeLShift;
+    key_bindings_[static_cast<size_t>(ActionId::Quit)] = kHidScancodeEscape;
+#endif
 }
 
 void InputSystem::begin_frame() noexcept {
@@ -125,7 +149,11 @@ void InputSystem::on_sdl_mouse_button(uint8_t button, bool pressed) noexcept {
     if (button < kMouseButtonCount) {
         curr_mouse_buttons_[button] = pressed;
     }
+#ifndef STRATUM_NO_SDL3
     if (button == SDL_BUTTON_LEFT) {
+#else
+    if (button == kHidButtonLeft) {
+#endif
         curr_actions_[static_cast<size_t>(ActionId::Fire)] = pressed;
     }
 }

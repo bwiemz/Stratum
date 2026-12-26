@@ -148,6 +148,10 @@ public:
 
     void clear() noexcept;
 
+    // Deterministic 64-bit FNV-1a hash over gravity and all alive physics bodies
+    // (poses, velocities, sleep state) for replay checkpoint verification.
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+
     [[nodiscard]] PhysicsStats stats() const noexcept { return stats_; }
     [[nodiscard]] const DynamicBvh& bvh() const noexcept { return bvh_; }
     [[nodiscard]] size_t plane_count() const noexcept { return plane_indices_.size(); }

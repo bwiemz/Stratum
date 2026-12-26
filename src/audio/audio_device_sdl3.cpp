@@ -2,6 +2,7 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 
+#ifndef STRATUM_NO_SDL3
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -154,3 +155,22 @@ void close_sdl3_audio_device(void* handle) noexcept {
 }
 
 } // namespace stratum::audio::detail
+#else
+#include <cstdint>
+
+namespace stratum::audio::detail {
+
+bool open_sdl3_audio_device(AudioMixer* /*mixer*/,
+                            uint32_t /*sample_rate*/,
+                            uint32_t /*buffer_frames*/,
+                            void** out_handle) {
+    if (out_handle) {
+        *out_handle = nullptr;
+    }
+    return false;
+}
+
+void close_sdl3_audio_device(void* /*handle*/) noexcept {}
+
+} // namespace stratum::audio::detail
+#endif

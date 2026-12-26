@@ -13,6 +13,7 @@
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
+#include "stratum/runtime/replay.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scripting/script_system.hpp"
@@ -89,6 +90,17 @@ public:
     void shutdown() noexcept;
 
     void set_hooks(RuntimeHooks hooks) noexcept { hooks_ = std::move(hooks); }
+
+    void set_replay_recorder(ReplayRecorder* recorder) noexcept { replay_recorder_ = recorder; }
+    [[nodiscard]] ReplayRecorder* replay_recorder() noexcept { return replay_recorder_; }
+    void set_replay_player(ReplayPlayer* player) noexcept {
+        replay_player_ = player;
+        if (player != nullptr) {
+            input_buffer_.clear();
+        }
+        replay_playback_active_ = false;
+    }
+    [[nodiscard]] ReplayPlayer* replay_player() noexcept { return replay_player_; }
 
     // Two-phase transactional scene loading (Stage meshes/textures/skeletons/audio/scripts
     // before mutating active state; rollback cleanly with zero leaks on any error).
@@ -208,6 +220,9 @@ private:
     RuntimeHooks hooks_{};
     SimulationClock clock_{};
     FixedStepInputBuffer input_buffer_{};
+    ReplayRecorder* replay_recorder_ = nullptr;
+    ReplayPlayer* replay_player_ = nullptr;
+    bool replay_playback_active_ = false;
 
     std::unique_ptr<core::JobSystem> job_system_;
     platform::PlatformWindow window_{};

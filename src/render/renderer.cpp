@@ -3767,6 +3767,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     const auto cpu_end = std::chrono::steady_clock::now();
     last_stats_.total_instances = inst_count;
     last_stats_.cpu_record_ms = std::chrono::duration<float, std::milli>(cpu_end - cpu_start).count();
+    if (ctx_.validation_required()) {
+        if (auto vst = ctx_.check_validation_errors(); !vst) {
+            return std::unexpected(vst.error());
+        }
+    }
     return last_stats_;
 }
 
@@ -3830,6 +3835,11 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
     }
 
     out_stats = last_stats_;
+    if (ctx_.validation_required()) {
+        if (auto vst = ctx_.check_validation_errors(); !vst) {
+            return vst;
+        }
+    }
     return {};
 }
 

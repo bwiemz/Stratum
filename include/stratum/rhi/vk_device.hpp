@@ -4,8 +4,10 @@
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_loader.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -137,6 +139,7 @@ struct ImageMipCopy {
 struct VkContextConfig {
     std::string app_name = "Stratum";
     bool enable_validation = false;
+    bool require_validation = false;
     bool enable_surface = false;
     std::vector<const char*> instance_extensions;
     uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL;
@@ -211,14 +214,31 @@ public:
     [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
+    [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
+    [[nodiscard]] bool validation_required() const noexcept { return validation_required_; }
+    [[nodiscard]] uint64_t validation_error_count() const noexcept {
+        return validation_error_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t validation_warning_count() const noexcept {
+        return validation_warning_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::string last_validation_error() const;
+    [[nodiscard]] Status check_validation_errors() const;
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] GpuAllocator& allocator() noexcept { return allocator_; }
     [[nodiscard]] const GpuAllocator& allocator() const noexcept { return allocator_; }
 
 private:
+    static VkBool32 debug_utils_callback(
+        VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+        VkDebugUtilsMessageTypeFlagsEXT types,
+        const VkDebugUtilsMessengerCallbackDataEXT* data,
+        void* user_data);
+
     VkDispatchTable vk_{};
     VkContextConfig config_{};
     VkInstance instance_ = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
@@ -231,6 +251,12 @@ private:
     bool has_swapchain_ = false;
     bool has_bindless_textures_ = false;
     bool has_texture_compression_bc_ = false;
+    bool validation_enabled_ = false;
+    bool validation_required_ = false;
+    std::atomic<uint64_t> validation_error_count_{0};
+    std::atomic<uint64_t> validation_warning_count_{0};
+    mutable std::mutex validation_mutex_{};
+    std::string last_validation_error_;
 };
 
 } // namespace stratum::rhi

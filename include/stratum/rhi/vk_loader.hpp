@@ -18,6 +18,8 @@ struct VkDispatchTable {
 
     // Instance
     PFN_vkDestroyInstance destroy_instance = nullptr;
+    PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger_ext = nullptr;
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger_ext = nullptr;
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2 get_physical_device_features2 = nullptr;

@@ -153,6 +153,8 @@ Result<std::string> read_text_file(const std::filesystem::path& path) {
 
 // --- Lightweight self-contained JSON parser for glTF 2.0 (keeps stratum_assets independent of stratum_scene) ---
 
+struct GltfJsonEntry;
+
 struct GltfJson {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
@@ -160,16 +162,36 @@ struct GltfJson {
     double num = 0.0;
     std::string str;
     std::vector<GltfJson> arr;
-    std::vector<std::pair<std::string, GltfJson>> obj;
+    std::vector<GltfJsonEntry> obj;
 
-    const GltfJson* find(std::string_view key) const noexcept {
-        if (type != Type::Object) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
+    GltfJson() = default;
+    ~GltfJson();
+    GltfJson(const GltfJson&);
+    GltfJson(GltfJson&&) noexcept;
+    GltfJson& operator=(const GltfJson&);
+    GltfJson& operator=(GltfJson&&) noexcept;
+
+    const GltfJson* find(std::string_view key) const noexcept;
 };
+
+struct GltfJsonEntry {
+    std::string first;
+    GltfJson second;
+};
+
+GltfJson::~GltfJson() = default;
+GltfJson::GltfJson(const GltfJson&) = default;
+GltfJson::GltfJson(GltfJson&&) noexcept = default;
+GltfJson& GltfJson::operator=(const GltfJson&) = default;
+GltfJson& GltfJson::operator=(GltfJson&&) noexcept = default;
+
+const GltfJson* GltfJson::find(std::string_view key) const noexcept {
+    if (type != Type::Object) return nullptr;
+    for (const auto& [k, v] : obj) {
+        if (k == key) return &v;
+    }
+    return nullptr;
+}
 
 class GltfJsonParser {
 public:

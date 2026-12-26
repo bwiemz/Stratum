@@ -3,6 +3,7 @@
 #include "stratum/core/memory.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -12,6 +13,15 @@
 namespace stratum::rhi {
 
 namespace {
+
+bool env_flag_enabled(const char* name) noexcept {
+    const char* val = std::getenv(name);
+    if (!val || val[0] == '\0') {
+        return false;
+    }
+    const std::string_view sv(val);
+    return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes";
+}
 
 std::string vk_err_str(VkResult res) {
     return std::format("VkResult({})", static_cast<int32_t>(res));
@@ -340,9 +350,58 @@ VkContext::~VkContext() {
     shutdown();
 }
 
+VkBool32 VkContext::debug_utils_callback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT /*types*/,
+    const VkDebugUtilsMessengerCallbackDataEXT* data,
+    void* user_data) {
+    auto* self = static_cast<VkContext*>(user_data);
+    const char* msg = (data && data->pMessage) ? data->pMessage : "(null validation message)";
+    const char* id = (data && data->pMessageIdName) ? data->pMessageIdName : "VULKAN";
+
+    if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+        if (self) {
+            self->validation_error_count_.fetch_add(1, std::memory_order_acq_rel);
+            std::lock_guard<std::mutex> lock(self->validation_mutex_);
+            self->last_validation_error_ = std::string(id) + ": " + msg;
+        }
+        core::log_error("VulkanValidation", "[{}] {}", id, msg);
+    } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0) {
+        if (self) {
+            self->validation_warning_count_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        core::log_warn("VulkanValidation", "[{}] {}", id, msg);
+    }
+    return VK_FALSE;
+}
+
+std::string VkContext::last_validation_error() const {
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    return last_validation_error_;
+}
+
+Status VkContext::check_validation_errors() const {
+    const uint64_t errs = validation_error_count();
+    if (errs == 0) {
+        return {};
+    }
+    return std::unexpected(make_error(
+        ErrorCode::VulkanError,
+        std::format("Vulkan validation reported {} error(s): {}", errs, last_validation_error())));
+}
+
 Status VkContext::init_instance(const VkContextConfig& config) {
     shutdown();
     config_ = config;
+    validation_enabled_ = false;
+    validation_required_ = config_.require_validation || env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool want_validation = config_.enable_validation || validation_required_;
+    validation_error_count_.store(0, std::memory_order_release);
+    validation_warning_count_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(validation_mutex_);
+        last_validation_error_.clear();
+    }
 
     if (auto st = vk_.load_global(); !st) {
         return st;
@@ -356,7 +415,7 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
 
     std::vector<const char*> enabled_layers;
-    if (config_.enable_validation) {
+    if (want_validation) {
         constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
         bool found = false;
         for (const VkLayerProperties& lp : avail_layers) {
@@ -367,6 +426,12 @@ Status VkContext::init_instance(const VkContextConfig& config) {
         }
         if (found) {
             enabled_layers.push_back(kValidationLayer);
+            validation_enabled_ = true;
+        } else if (validation_required_) {
+            vk_.unload();
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Required Vulkan validation layer VK_LAYER_KHRONOS_validation is not installed"));
         } else {
             core::log_warn("RHI", "Validation layer {} not installed on host; continuing without it",
                            kValidationLayer);
@@ -388,6 +453,20 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
     if (config_.enable_surface && !contains_cstr(enabled_exts, "VK_KHR_surface")) {
         enabled_exts.push_back("VK_KHR_surface");
+    }
+
+    bool enable_debug_utils = false;
+    if (validation_enabled_) {
+        constexpr const char* kDebugUtilsExt = "VK_EXT_debug_utils";
+        for (const VkExtensionProperties& ep : avail_exts) {
+            if (std::string_view(ep.extensionName) == kDebugUtilsExt) {
+                if (!contains_cstr(enabled_exts, kDebugUtilsExt)) {
+                    enabled_exts.push_back(kDebugUtilsExt);
+                }
+                enable_debug_utils = true;
+                break;
+            }
+        }
     }
 
     for (const char* req : enabled_exts) {
@@ -421,8 +500,21 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     app_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
     app_info.apiVersion = api_version;
 
+    VkDebugUtilsMessengerCreateInfoEXT dbg_ci{};
+    dbg_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    dbg_ci.messageSeverity =
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    dbg_ci.messageType =
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    dbg_ci.pfnUserCallback = &VkContext::debug_utils_callback;
+    dbg_ci.pUserData = this;
+
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pNext = enable_debug_utils ? &dbg_ci : nullptr;
     ci.pApplicationInfo = &app_info;
     ci.enabledLayerCount = static_cast<uint32_t>(enabled_layers.size());
     ci.ppEnabledLayerNames = enabled_layers.empty() ? nullptr : enabled_layers.data();
@@ -435,7 +527,19 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                                           "vkCreateInstance failed: " + vk_err_str(res)));
     }
 
-    return vk_.load_instance(instance_, config_.enable_surface);
+    if (auto st = vk_.load_instance(instance_, config_.enable_surface); !st) {
+        return st;
+    }
+
+    if (enable_debug_utils && vk_.create_debug_utils_messenger_ext) {
+        const VkResult mres = vk_.create_debug_utils_messenger_ext(
+            instance_, &dbg_ci, nullptr, &debug_messenger_);
+        if (mres != VK_SUCCESS) {
+            core::log_warn("RHI", "vkCreateDebugUtilsMessengerEXT failed ({})", vk_err_str(mres));
+        }
+    }
+
+    return {};
 }
 
 Status VkContext::init_device(VkSurfaceKHR surface) {
@@ -702,6 +806,10 @@ void VkContext::shutdown() noexcept {
         device_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
+        if (debug_messenger_ != VK_NULL_HANDLE && vk_.destroy_debug_utils_messenger_ext) {
+            vk_.destroy_debug_utils_messenger_ext(instance_, debug_messenger_, nullptr);
+            debug_messenger_ = VK_NULL_HANDLE;
+        }
         if (vk_.destroy_instance) {
             vk_.destroy_instance(instance_, nullptr);
         }

@@ -1,6 +1,7 @@
 #include "stratum/physics/physics_world.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -1767,6 +1768,61 @@ void PhysicsWorld::clear() noexcept {
     sync_epoch_ = 0;
     in_fixed_step_ = false;
     stats_ = PhysicsStats{};
+}
+
+uint64_t PhysicsWorld::compute_state_hash() const noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u8 = [&](uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= 1099511628211ULL;
+    };
+    auto mix_u32 = [&](uint32_t v) noexcept {
+        for (int s = 0; s < 32; s += 8) {
+            mix_u8(static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f; // Canonicalize -0.0f -> +0.0f
+        }
+        mix_u32(std::bit_cast<uint32_t>(v));
+    };
+    auto mix_vec3 = [&](Vec3 v) noexcept {
+        mix_f32(v.x);
+        mix_f32(v.y);
+        mix_f32(v.z);
+    };
+    auto mix_quat = [&](Quat q) noexcept {
+        mix_f32(q.x);
+        mix_f32(q.y);
+        mix_f32(q.z);
+        mix_f32(q.w);
+    };
+
+    mix_vec3(gravity_);
+    uint32_t alive_count = 0;
+    for (const BodySlot& s : slots_) {
+        if (s.alive) {
+            ++alive_count;
+        }
+    }
+    mix_u32(alive_count);
+
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        const BodySlot& slot = slots_[i];
+        if (!slot.alive) {
+            continue;
+        }
+        const Body& b = slot.body;
+        mix_u32(i);
+        mix_u8(static_cast<uint8_t>(b.type));
+        mix_vec3(b.position);
+        mix_quat(b.rotation);
+        mix_vec3(b.linear_velocity);
+        mix_vec3(b.angular_velocity);
+        mix_u8(b.sleeping ? 1u : 0u);
+    }
+    return h;
 }
 
 } // namespace stratum::physics

@@ -82,23 +82,7 @@ void FixedStepInputBuffer::latch_frame(const platform::InputSystem& raw_input, f
     }
 }
 
-void FixedStepInputBuffer::begin_fixed_step(float /*fixed_dt*/) noexcept {
-    // Move pending edges into the current substep snapshot (clearing pending so subsequent
-    // substeps in the same rendered frame never double-fire discrete events).
-    for (size_t i = 0; i < kActionCount; ++i) {
-        step_just_pressed_[i] = pending_pressed_[i];
-        step_just_released_[i] = pending_released_[i];
-        pending_pressed_[i] = false;
-        pending_released_[i] = false;
-    }
-
-    for (uint8_t b = 0; b < kMouseButtonCount; ++b) {
-        step_mouse_pressed_[b] = pending_mouse_pressed_[b];
-        step_mouse_released_[b] = pending_mouse_released_[b];
-        pending_mouse_pressed_[b] = false;
-        pending_mouse_released_[b] = false;
-    }
-
+void FixedStepInputBuffer::rebuild_step_input_system() noexcept {
     // Synthesize a fixed-step-aligned InputSystem view for ScriptSystem::update().
     // First populate previous states, call begin_frame() to latch prev_actions_, then
     // write current states so just_pressed()/just_released()/is_pressed() are exact.
@@ -146,6 +130,71 @@ void FixedStepInputBuffer::begin_fixed_step(float /*fixed_dt*/) noexcept {
         }
         step_input_.inject_mouse_button(b, curr_btn);
     }
+}
+
+void FixedStepInputBuffer::begin_fixed_step(float /*fixed_dt*/) noexcept {
+    // Move pending edges into the current substep snapshot (clearing pending so subsequent
+    // substeps in the same rendered frame never double-fire discrete events).
+    for (size_t i = 0; i < kActionCount; ++i) {
+        step_just_pressed_[i] = pending_pressed_[i];
+        step_just_released_[i] = pending_released_[i];
+        pending_pressed_[i] = false;
+        pending_released_[i] = false;
+    }
+
+    for (uint8_t b = 0; b < kMouseButtonCount; ++b) {
+        step_mouse_pressed_[b] = pending_mouse_pressed_[b];
+        step_mouse_released_[b] = pending_mouse_released_[b];
+        pending_mouse_pressed_[b] = false;
+        pending_mouse_released_[b] = false;
+    }
+
+    rebuild_step_input_system();
+}
+
+void FixedStepInputBuffer::override_fixed_step_input(
+    const std::array<bool, kActionCount>& held_actions,
+    const std::array<bool, kActionCount>& just_pressed,
+    const std::array<bool, kActionCount>& just_released,
+    const std::array<float, kAxisCount>& axes,
+    Float2 mouse_pos,
+    const std::array<bool, kMouseButtonCount>& held_mouse,
+    const std::array<bool, kMouseButtonCount>& mouse_pressed,
+    const std::array<bool, kMouseButtonCount>& mouse_released,
+    float fixed_dt) noexcept {
+    held_actions_ = held_actions;
+    step_just_pressed_ = just_pressed;
+    step_just_released_ = just_released;
+    pending_pressed_.fill(false);
+    pending_released_.fill(false);
+
+    const float safe_dt = (std::isfinite(fixed_dt) && fixed_dt > 0.0f) ? fixed_dt : 0.0f;
+    for (size_t i = 0; i < kActionCount; ++i) {
+        if (just_pressed[i]) {
+            if (buffer_window_sec_ > 0.0f) {
+                buffered_press_active_[i] = true;
+                buffered_press_ttl_[i] = buffer_window_sec_;
+            } else {
+                buffered_press_active_[i] = false;
+                buffered_press_ttl_[i] = 0.0f;
+            }
+        } else if (buffered_press_active_[i] && safe_dt > 0.0f) {
+            buffered_press_ttl_[i] -= safe_dt;
+            if (buffered_press_ttl_[i] <= 0.0f) {
+                buffered_press_active_[i] = false;
+                buffered_press_ttl_[i] = 0.0f;
+            }
+        }
+    }
+
+    axes_ = axes;
+    mouse_pos_ = mouse_pos;
+    held_mouse_ = held_mouse;
+    step_mouse_pressed_ = mouse_pressed;
+    step_mouse_released_ = mouse_released;
+    pending_mouse_pressed_.fill(false);
+    pending_mouse_released_.fill(false);
+    rebuild_step_input_system();
 }
 
 void FixedStepInputBuffer::end_fixed_step() noexcept {

@@ -36,20 +36,18 @@ bool JobSystem::WorkStealingDeque::push(JobNode* job) noexcept {
     if (b - t >= static_cast<int64_t>(kCapacity)) {
         return false;
     }
-    buffer_[static_cast<size_t>(b) & kMask].store(job, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    bottom_.store(b + 1, std::memory_order_relaxed);
+    buffer_[static_cast<size_t>(b) & kMask].store(job, std::memory_order_release);
+    bottom_.store(b + 1, std::memory_order_release);
     return true;
 }
 
 JobSystem::JobNode* JobSystem::WorkStealingDeque::pop() noexcept {
     const int64_t b = bottom_.load(std::memory_order_relaxed) - 1;
-    bottom_.store(b, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    int64_t t = top_.load(std::memory_order_relaxed);
+    bottom_.store(b, std::memory_order_seq_cst);
+    int64_t t = top_.load(std::memory_order_seq_cst);
 
     if (t <= b) {
-        JobNode* job = buffer_[static_cast<size_t>(b) & kMask].load(std::memory_order_relaxed);
+        JobNode* job = buffer_[static_cast<size_t>(b) & kMask].load(std::memory_order_acquire);
         if (t == b) {
             if (!top_.compare_exchange_strong(t, t + 1,
                                               std::memory_order_seq_cst,
@@ -65,11 +63,10 @@ JobSystem::JobNode* JobSystem::WorkStealingDeque::pop() noexcept {
 }
 
 JobSystem::JobNode* JobSystem::WorkStealingDeque::steal() noexcept {
-    int64_t t = top_.load(std::memory_order_acquire);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    const int64_t b = bottom_.load(std::memory_order_acquire);
+    int64_t t = top_.load(std::memory_order_seq_cst);
+    const int64_t b = bottom_.load(std::memory_order_seq_cst);
     if (t < b) {
-        JobNode* job = buffer_[static_cast<size_t>(t) & kMask].load(std::memory_order_relaxed);
+        JobNode* job = buffer_[static_cast<size_t>(t) & kMask].load(std::memory_order_acquire);
         if (!top_.compare_exchange_strong(t, t + 1,
                                           std::memory_order_seq_cst,
                                           std::memory_order_relaxed)) {

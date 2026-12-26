@@ -1,0 +1,209 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "STRATUM_WERROR": "ON"
+      }
+    },
+    {
+      "name": "gcc-release",
+      "displayName": "GCC Release (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-gcc-release",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "gcc-debug",
+      "displayName": "GCC Debug -O0 -ffp-contract=off (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-gcc-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -ffp-contract=off"
+      }
+    },
+    {
+      "name": "clang-release",
+      "displayName": "Clang Release (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-clang-release",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "clang-debug",
+      "displayName": "Clang Debug -O0 -ffp-contract=off (Full Engine)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-clang-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -ffp-contract=off"
+      }
+    },
+    {
+      "name": "cpu-only-release",
+      "displayName": "GCC CPU-Only Release (No Vulkan/SDL3)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-cpu-only-release",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON"
+      }
+    },
+    {
+      "name": "cpu-only-debug",
+      "displayName": "GCC CPU-Only Debug -O0 -ffp-contract=off (No Vulkan/SDL3)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -ffp-contract=off",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON"
+      }
+    },
+    {
+      "name": "gcc-asan-ubsan",
+      "displayName": "GCC ASan + UBSan (CPU-Only)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-gcc-asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON",
+        "STRATUM_SANITIZER": "asan_ubsan"
+      }
+    },
+    {
+      "name": "clang-asan-ubsan",
+      "displayName": "Clang ASan + UBSan (CPU-Only)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-clang-asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON",
+        "STRATUM_SANITIZER": "asan_ubsan"
+      }
+    },
+    {
+      "name": "gcc-tsan",
+      "displayName": "GCC TSan (CPU-Only)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-gcc-tsan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON",
+        "STRATUM_SANITIZER": "tsan"
+      }
+    },
+    {
+      "name": "clang-tsan",
+      "displayName": "Clang TSan (CPU-Only)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-clang-tsan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON",
+        "STRATUM_SANITIZER": "tsan"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gcc-release", "configurePreset": "gcc-release" },
+    { "name": "gcc-debug", "configurePreset": "gcc-debug" },
+    { "name": "clang-release", "configurePreset": "clang-release" },
+    { "name": "clang-debug", "configurePreset": "clang-debug" },
+    { "name": "cpu-only-release", "configurePreset": "cpu-only-release" },
+    { "name": "cpu-only-debug", "configurePreset": "cpu-only-debug" },
+    { "name": "gcc-asan-ubsan", "configurePreset": "gcc-asan-ubsan" },
+    { "name": "clang-asan-ubsan", "configurePreset": "clang-asan-ubsan" },
+    { "name": "gcc-tsan", "configurePreset": "gcc-tsan" },
+    { "name": "clang-tsan", "configurePreset": "clang-tsan" }
+  ],
+  "testPresets": [
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "gcc-debug",
+      "configurePreset": "gcc-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang-debug",
+      "configurePreset": "clang-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "cpu-only-release",
+      "configurePreset": "cpu-only-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "cpu-only-debug",
+      "configurePreset": "cpu-only-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "gcc-asan-ubsan",
+      "configurePreset": "gcc-asan-ubsan",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:strict_string_checks=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "clang-asan-ubsan",
+      "configurePreset": "clang-asan-ubsan",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:strict_string_checks=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "gcc-tsan",
+      "configurePreset": "gcc-tsan",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      }
+    },
+    {
+      "name": "clang-tsan",
+      "configurePreset": "clang-tsan",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      }
+    }
+  ]
+}

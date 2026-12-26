@@ -1,4 +1,6 @@
-find_package(SDL3 REQUIRED)
+if(NOT STRATUM_NO_SDL3)
+    find_package(SDL3 REQUIRED)
+endif()
 
 add_library(stratum_audio STATIC
     audio_mixer.cpp
@@ -21,6 +23,11 @@ target_link_libraries(stratum_audio
         stratum_core
         stratum_ecs
     PRIVATE
-        SDL3::SDL3
         pthread
 )
+
+if(STRATUM_NO_SDL3)
+    target_compile_definitions(stratum_audio PRIVATE STRATUM_NO_SDL3=1)
+else()
+    target_link_libraries(stratum_audio PRIVATE SDL3::SDL3)
+endif()

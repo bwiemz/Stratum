@@ -1,0 +1,120 @@
+name: Stratum CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: stratum-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-matrix:
+    name: CPU-Only (${{ matrix.compiler }} / ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ g++, clang++ ]
+        build_type: [ Debug, Release ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CPU-only build toolchain (no SDL3 or Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ clang
+
+      - name: Configure CPU-only (${{ matrix.compiler }} / ${{ matrix.build_type }})
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.build_type }}" = "Debug" ]; then
+            EXTRA_FLAGS="-DCMAKE_CXX_FLAGS_DEBUG=-O0 -g -ffp-contract=off"
+          fi
+          cmake -S . -B build-cpu -G Ninja \
+            -DCMAKE_CXX_COMPILER="${{ matrix.compiler }}" \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DSTRATUM_HEADLESS_CPU_ONLY=ON \
+            -DSTRATUM_WERROR=ON \
+            ${EXTRA_FLAGS:+"$EXTRA_FLAGS"}
+
+      - name: Build CPU-only targets
+        run: cmake --build build-cpu -j
+
+      - name: Run CPU-only test suite (includes deterministic replay)
+        run: ctest --test-dir build-cpu --output-on-failure
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ gcc-asan-ubsan, clang-asan-ubsan, gcc-tsan, clang-tsan ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and sanitizer runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ clang
+
+      - name: Configure ${{ matrix.preset }}
+        run: cmake --preset "${{ matrix.preset }}"
+
+      - name: Build ${{ matrix.preset }}
+        run: cmake --build --preset "${{ matrix.preset }}" -j
+
+      - name: Run ${{ matrix.preset }} tests
+        run: ctest --preset "${{ matrix.preset }}"
+
+  gpu-vulkan-validation:
+    name: GPU Full Suite + Vulkan Validation + Image & Perf Regression (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ gcc-debug, gcc-release, clang-release ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan (Lavapipe + Validation Layers), glslc, and SDL3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ clang \
+            libvulkan-dev vulkan-tools vulkan-validationlayers \
+            mesa-vulkan-drivers glslc libsdl3-dev
+
+      - name: Configure ${{ matrix.preset }}
+        run: cmake --preset "${{ matrix.preset }}"
+
+      - name: Build ${{ matrix.preset }}
+        run: cmake --build --preset "${{ matrix.preset }}" -j
+
+      - name: Run full ctest suite with Vulkan validation layers required
+        env:
+          STRATUM_REQUIRE_VK_VALIDATION: "1"
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: ctest --preset "${{ matrix.preset }}"
+
+      - name: Run headless performance regression gate (Release)
+        if: matrix.preset == 'gcc-release'
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: |
+          ./build-gcc-release/benchmarks/stratum_bench \
+            --scene empty \
+            --frames 30 \
+            --warmup 5 \
+            --width 640 \
+            --height 480 \
+            --baseline benchmarks/baselines/default_baseline.json \
+            --max-frame-ratio 3.0 \
+            --max-mem-ratio 2.0

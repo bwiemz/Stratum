@@ -1,4 +1,5 @@
 #include "stratum/bench/benchmark_suite.hpp"
+#include "stratum/bench/perf_regression.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
@@ -6,13 +7,17 @@
 #include "stratum/platform/input.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/runtime/replay.hpp"
 
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -49,13 +54,16 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
 void print_run_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s run <scene.stscene> [options]\n"
-        "  --headless          Run offscreen without a display server (default 60 frames)\n"
-        "  --frames <N>        Number of simulation/render frames to execute\n"
-        "  --dump-ppm <path>   Write final rendered frame to a binary P6 PPM file\n"
-        "  --width <W>         Render width in pixels (default 1280)\n"
-        "  --height <H>        Render height in pixels (default 720)\n"
-        "  --nextgen           Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
-        "  -h, --help          Show this help message\n",
+        "  --headless                  Run offscreen without a display server (default 60 frames)\n"
+        "  --frames <N>                Number of simulation/render frames to execute\n"
+        "  --dump-ppm <path>           Write final rendered frame to a binary P6 PPM file\n"
+        "  --width <W>                 Render width in pixels (default 1280)\n"
+        "  --height <H>                Render height in pixels (default 720)\n"
+        "  --nextgen                   Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
+        "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
+        "  --playback-replay <path>    Play back recorded .streplay inputs deterministically\n"
+        "  --verify-replay             Fail with non-zero exit if any replay checkpoint hash diverges\n"
+        "  -h, --help                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -81,6 +89,11 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  --width <W>                                 Render width (default: 1280)\n"
         "  --height <H>                                Render height (default: 720)\n"
         "  --json <path>                               Write JSON benchmark report to <path>\n"
+        "  --save-baseline <path>                      Save performance baseline JSON to <path>\n"
+        "  --baseline <path>                           Compare run against baseline JSON\n"
+        "  --max-frame-ratio <R>                       Max frame/CPU/physics ratio (default: 1.25)\n"
+        "  --max-mem-ratio <R>                         Max RSS/VRAM ratio (default: 1.25)\n"
+        "  --max-regression-pct <P>                    Max regression percent for frame & mem\n"
         "  -h, --help                                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -96,6 +109,30 @@ bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
     }
     out = val;
     return true;
+}
+
+bool parse_f64(std::string_view sv, double& out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    std::string tmp(sv);
+    char* end = nullptr;
+    const double val = std::strtod(tmp.c_str(), &end);
+    if (!end || *end != '\0' || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+uint64_t hash_file_contents(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return 0;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return stratum::runtime::compute_text_hash(ss.str());
 }
 
 bool is_authoring_command(std::string_view cmd) noexcept {
@@ -114,6 +151,9 @@ int cmd_run_scene(int argc, char** argv) {
     uint32_t width = 1280;
     uint32_t height = 720;
     std::filesystem::path dump_ppm_path;
+    std::filesystem::path record_replay_path;
+    std::filesystem::path playback_replay_path;
+    bool verify_replay = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -144,6 +184,16 @@ int cmd_run_scene(int argc, char** argv) {
             const char* v = need_val(arg);
             if (!v) return 2;
             dump_ppm_path = v;
+        } else if (arg == "--record-replay") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            record_replay_path = v;
+        } else if (arg == "--playback-replay") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            playback_replay_path = v;
+        } else if (arg == "--verify-replay") {
+            verify_replay = true;
         } else if (arg == "--width") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, width) || width == 0) {
@@ -176,8 +226,29 @@ int cmd_run_scene(int argc, char** argv) {
         return 2;
     }
 
+    if (!record_replay_path.empty() && !playback_replay_path.empty()) {
+        std::fprintf(stderr, "Cannot use --record-replay and --playback-replay simultaneously\n");
+        return 2;
+    }
+    if (verify_replay && playback_replay_path.empty()) {
+        std::fprintf(stderr, "--verify-replay requires --playback-replay <path>\n");
+        return 2;
+    }
+
+    stratum::runtime::ReplayPlayer replay_player;
+    stratum::runtime::ReplayRecorder replay_recorder;
+    if (!playback_replay_path.empty()) {
+        if (auto st = replay_player.load(playback_replay_path); !st) {
+            std::fprintf(stderr, "Failed to load replay '%s': %s\n",
+                         playback_replay_path.string().c_str(), st.error().message.c_str());
+            return 1;
+        }
+    }
+
     if (headless && !frames_specified) {
-        frames = 60;
+        frames = replay_player.is_loaded() && replay_player.data().header.tick_count > 0
+            ? replay_player.data().header.tick_count
+            : 60u;
     }
     const bool has_frame_limit = headless || frames_specified;
 
@@ -188,6 +259,8 @@ int cmd_run_scene(int argc, char** argv) {
     double gpu_ms = 0.0;
     double vram_mb = 0.0;
     std::string scene_name;
+    bool replay_verified = true;
+    uint32_t replay_checkpoints = 0;
 
     {
         stratum::runtime::EngineRuntime rt;
@@ -205,11 +278,21 @@ int cmd_run_scene(int argc, char** argv) {
         cfg.quit_on_escape = true;
         cfg.max_frames = has_frame_limit ? frames : 0u;
         cfg.scene_path = scene_path;
+        if (replay_player.is_loaded()) {
+            cfg.clock.fixed_dt = replay_player.data().header.fixed_dt;
+        }
 
         if (auto st = rt.init(cfg); !st) {
             std::fprintf(stderr, "Failed to run scene '%s': %s\n",
                          scene_path.string().c_str(), st.error().message.c_str());
             return 1;
+        }
+
+        if (!record_replay_path.empty()) {
+            replay_recorder.begin(0ULL, rt.clock().fixed_dt(), hash_file_contents(scene_path), 1u);
+            rt.set_replay_recorder(&replay_recorder);
+        } else if (replay_player.is_loaded()) {
+            rt.set_replay_player(&replay_player);
         }
 
         scene_name = rt.scene_doc().name;
@@ -227,6 +310,33 @@ int cmd_run_scene(int argc, char** argv) {
         executed_frames = static_cast<uint32_t>(rt.clock().render_frame());
         const double total_ms = std::chrono::duration<double, std::milli>(loop_end - loop_start).count();
         avg_frame_ms = executed_frames > 0 ? (total_ms / static_cast<double>(executed_frames)) : 0.0;
+
+        if (exit_code == 0 && !record_replay_path.empty()) {
+            replay_recorder.finish();
+            if (auto st = replay_recorder.save(record_replay_path); !st) {
+                std::fprintf(stderr, "Failed to save replay '%s': %s\n",
+                             record_replay_path.string().c_str(), st.error().message.c_str());
+                exit_code = 1;
+            }
+            replay_checkpoints = static_cast<uint32_t>(replay_recorder.data().checkpoints.size());
+        }
+
+        if (exit_code == 0 && replay_player.is_loaded()) {
+            const auto& vr = replay_player.verify_result();
+            replay_checkpoints = vr.checkpoints_checked;
+            replay_verified = vr.matched && (vr.checkpoints_checked > 0 || replay_player.data().checkpoints.empty());
+            if (verify_replay && (!vr.matched || vr.checkpoints_checked == 0)) {
+                std::fprintf(stderr,
+                             "Replay verification FAILED (matched=%s, checkpoints=%u, first_diverging_tick=%llu, "
+                             "expected=0x%016llx, actual=0x%016llx)\n",
+                             vr.matched ? "true" : "false",
+                             vr.checkpoints_checked,
+                             static_cast<unsigned long long>(vr.first_diverging_tick),
+                             static_cast<unsigned long long>(vr.expected_hash),
+                             static_cast<unsigned long long>(vr.actual_hash));
+                exit_code = 1;
+            }
+        }
 
         if (exit_code == 0) {
             stratum::render::FrameStats last_stats = rt.last_frame_stats();
@@ -252,6 +362,9 @@ int cmd_run_scene(int argc, char** argv) {
         rt.shutdown();
     }
 
+    replay_recorder.clear();
+    replay_player.clear();
+
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
     if (live_bytes != 0) {
         std::fprintf(stderr, "Memory leak detected after teardown: %llu live bytes remaining\n",
@@ -260,14 +373,27 @@ int cmd_run_scene(int argc, char** argv) {
     }
 
     if (exit_code == 0) {
-        std::printf("Scene '%s' | entities=%u | frames=%u | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | live_bytes=%llu\n",
-                    scene_name.c_str(),
-                    entity_count,
-                    executed_frames,
-                    avg_frame_ms,
-                    gpu_ms,
-                    vram_mb,
-                    static_cast<unsigned long long>(live_bytes));
+        if (!record_replay_path.empty() || !playback_replay_path.empty()) {
+            std::printf("Scene '%s' | entities=%u | frames=%u | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | replay_verified=%s | checkpoints=%u | live_bytes=%llu\n",
+                        scene_name.c_str(),
+                        entity_count,
+                        executed_frames,
+                        avg_frame_ms,
+                        gpu_ms,
+                        vram_mb,
+                        replay_verified ? "PASS" : "FAIL",
+                        replay_checkpoints,
+                        static_cast<unsigned long long>(live_bytes));
+        } else {
+            std::printf("Scene '%s' | entities=%u | frames=%u | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | live_bytes=%llu\n",
+                        scene_name.c_str(),
+                        entity_count,
+                        executed_frames,
+                        avg_frame_ms,
+                        gpu_ms,
+                        vram_mb,
+                        static_cast<unsigned long long>(live_bytes));
+        }
     }
 
     return exit_code;
@@ -422,6 +548,11 @@ int cmd_bench(int argc, char** argv) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     stratum::bench::BenchConfig cfg{};
     std::filesystem::path json_path;
+    std::filesystem::path baseline_path;
+    std::filesystem::path save_baseline_path;
+    stratum::bench::PerfRegressionThresholds perf_thresh{};
+    bool frame_ratio_set = false;
+    bool mem_ratio_set = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -469,6 +600,42 @@ int cmd_bench(int argc, char** argv) {
             const char* v = need_val(arg);
             if (!v) return 2;
             json_path = v;
+        } else if (arg == "--baseline") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            baseline_path = v;
+        } else if (arg == "--save-baseline") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            save_baseline_path = v;
+        } else if (arg == "--max-frame-ratio") {
+            const char* v = need_val(arg);
+            double r = 0.0;
+            if (!v || !parse_f64(v, r) || r <= 0.0) {
+                std::fprintf(stderr, "Invalid --max-frame-ratio value\n");
+                return 2;
+            }
+            perf_thresh.max_frame_ratio = r;
+            frame_ratio_set = true;
+        } else if (arg == "--max-mem-ratio") {
+            const char* v = need_val(arg);
+            double r = 0.0;
+            if (!v || !parse_f64(v, r) || r <= 0.0) {
+                std::fprintf(stderr, "Invalid --max-mem-ratio value\n");
+                return 2;
+            }
+            perf_thresh.max_mem_ratio = r;
+            mem_ratio_set = true;
+        } else if (arg == "--max-regression-pct") {
+            const char* v = need_val(arg);
+            double pct = 0.0;
+            if (!v || !parse_f64(v, pct) || pct < 0.0) {
+                std::fprintf(stderr, "Invalid --max-regression-pct value\n");
+                return 2;
+            }
+            const double ratio = 1.0 + pct / 100.0;
+            if (!frame_ratio_set) perf_thresh.max_frame_ratio = ratio;
+            if (!mem_ratio_set) perf_thresh.max_mem_ratio = ratio;
         } else {
             std::fprintf(stderr, "Unknown option for bench: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -512,10 +679,35 @@ int cmd_bench(int argc, char** argv) {
         std::printf("Wrote JSON benchmark report to: %s\n", json_path.string().c_str());
     }
 
+    if (!save_baseline_path.empty()) {
+        if (auto st = stratum::bench::save_perf_baseline(save_baseline_path, *res); !st) {
+            std::fprintf(stderr, "Failed saving baseline '%s': %s\n",
+                         save_baseline_path.string().c_str(), st.error().message.c_str());
+            return 1;
+        }
+        std::printf("Saved performance baseline to: %s\n", save_baseline_path.string().c_str());
+    }
+
     if (!res->all_teardowns_clean) {
         std::fprintf(stderr, "Memory leak detected after benchmark teardown!\n");
         return 1;
     }
+
+    if (!baseline_path.empty()) {
+        auto base_res = stratum::bench::load_perf_baseline(baseline_path);
+        if (!base_res) {
+            std::fprintf(stderr, "Failed loading baseline '%s': %s\n",
+                         baseline_path.string().c_str(), base_res.error().message.c_str());
+            return 1;
+        }
+        const auto report = stratum::bench::evaluate_perf_regression(*res, *base_res, perf_thresh);
+        const std::string rep_str = stratum::bench::format_perf_regression_report(report);
+        std::fwrite(rep_str.data(), 1, rep_str.size(), stdout);
+        if (!report.passed) {
+            return 1;
+        }
+    }
+
     return 0;
 }
 

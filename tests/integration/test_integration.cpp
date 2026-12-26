@@ -9,8 +9,10 @@
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/runtime/replay.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
@@ -2271,6 +2273,248 @@ scene "Broken" {
         app.shutdown();
     }
     expect_valid_nonuniform_ppm(ed_ppm, 1280, 720);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank4_image_perf_regression_and_replay_cli) {
+    TempDir tmp("rank4_chained_e2e");
+
+    // 1. Image regression: Rank 3 relocatable bundle render vs original scene render -> SSIM >= 0.999
+    {
+        const fs::path src_dir = tmp.path / "img_src";
+        const fs::path dist_dir = tmp.path / "img_dist";
+        const fs::path moved_dir = tmp.path / "img_moved";
+        const fs::path scene_src = src_dir / "scenes" / "main.stscene";
+        const fs::path ppm_src = tmp.path / "orig_scene.ppm";
+        const fs::path ppm_dist = tmp.path / "bundle_scene.ppm";
+        const fs::path ppm_mod = tmp.path / "modified_scene.ppm";
+        const fs::path ppm_diff = tmp.path / "bundle_diff.ppm";
+
+        fs::create_directories(src_dir / "scenes");
+        fs::create_directories(src_dir / "assets");
+
+        {
+            const std::string hdr = "P6\n16 16\n255\n";
+            std::vector<uint8_t> tex(hdr.begin(), hdr.end());
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    const bool chk = ((x / 4) + (y / 4)) % 2 == 0;
+                    tex.push_back(chk ? 220u : 45u);
+                    tex.push_back(chk ? 95u : 175u);
+                    tex.push_back(chk ? 50u : 225u);
+                }
+            }
+            std::ofstream ofs(src_dir / "assets" / "checker.ppm", std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(tex.data()), static_cast<std::streamsize>(tex.size()));
+        }
+
+        const std::string scene_txt = R"stscene(
+scene "Rank4ImageParity" {
+  settings { gravity: [0, 0, 0], ambient: [0.14, 0.16, 0.20] }
+  camera "MainCam" { pos: [0, 2.5, 6.5], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 200 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Ground" {
+    pos: [0, -0.5, 0], scale: [18, 1, 18]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.6, metallic: 0.1 }
+  }
+  entity "HeroCube" {
+    pos: [0, 0.6, 0], scale: [1.5, 1.5, 1.5]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 1.0, 1.0], roughness: 0.4, metallic: 0.15, albedo_tex: "../assets/checker.ppm" }
+  }
+}
+)stscene";
+        write_file_text(scene_src, scene_txt);
+
+        // Render original scene
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", scene_src.string(),
+            "--headless", "--frames", "6",
+            "--width", "320", "--height", "240",
+            "--dump-ppm", ppm_src.string()
+        }), 0);
+
+        // Package uncompressed standalone bundle, move it, delete original source dir, render bundle
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "build", scene_src.string(),
+            "--out", dist_dir.string(), "--compress", "none"
+        }), 0);
+        {
+            std::error_code ec;
+            fs::rename(dist_dir, moved_dir, ec);
+            STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+            fs::remove_all(src_dir, ec);
+        }
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", (moved_dir / "main.stscene").string(),
+            "--headless", "--frames", "6",
+            "--width", "320", "--height", "240",
+            "--dump-ppm", ppm_dist.string()
+        }), 0);
+
+        // Bundle render MUST match original scene render with SSIM >= 0.999
+        auto bundle_cmp = stratum::test::compare_ppm(ppm_dist, ppm_src);
+        STRATUM_EXPECT_TRUE(bundle_cmp.has_value());
+        STRATUM_EXPECT_TRUE(bundle_cmp->dimensions_match);
+        STRATUM_EXPECT_TRUE(bundle_cmp->ssim >= 0.999);
+
+        // Intentional visual modification MUST be caught with SSIM < 0.99 and emit diff PPM
+        const fs::path mod_scene = moved_dir / "modified.stscene";
+        write_file_text(mod_scene, R"stscene(
+scene "Rank4ImageMod" {
+  settings { gravity: [0, 0, 0], ambient: [0.14, 0.16, 0.20] }
+  camera "MainCam" { pos: [0, 2.5, 6.5], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 200 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Ground" {
+    pos: [0, -0.5, 0], scale: [18, 1, 18]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.6, metallic: 0.1 }
+  }
+  entity "HeroCube" {
+    pos: [0, 0.6, 0], scale: [1.5, 1.5, 1.5]
+    mesh: "proc://cube"
+    material: { albedo: [0.1, 0.95, 0.2], roughness: 0.4, metallic: 0.15 }
+  }
+}
+)stscene");
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", mod_scene.string(),
+            "--headless", "--frames", "6",
+            "--width", "320", "--height", "240",
+            "--dump-ppm", ppm_mod.string()
+        }), 0);
+
+        auto mod_cmp = stratum::test::check_ppm_regression(ppm_mod, ppm_src, {}, ppm_diff);
+        STRATUM_EXPECT_FALSE(mod_cmp.has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(ppm_diff));
+    }
+
+    // 2. Deterministic replay via `stratum run --record-replay` / `--playback-replay --verify-replay`
+    {
+        const fs::path replay_scene = tmp.path / "replay_cli.stscene";
+        const fs::path replay_file = tmp.path / "run_session.streplay";
+        const fs::path tampered_file = tmp.path / "tampered.streplay";
+
+        write_file_text(replay_scene, R"stscene(
+scene "Rank4ReplayCLI" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Floor" {
+    pos: [0, 0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0 }
+  }
+  entity "DropCapsule" {
+    pos: [0, 3.0, 0], rot: [15, 20, -10]
+    mesh: "proc://capsule"
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.5, restitution: 0.4, friction: 0.3 }
+  }
+  entity "RestingSphere" {
+    pos: [0.15, 0.5, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 0.4, friction: 0.3 }
+  }
+}
+)stscene");
+
+        std::string rec_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", replay_scene.string(),
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "240",
+            "--record-replay", replay_file.string()
+        }, {}, &rec_out), 0);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_file));
+        STRATUM_EXPECT_TRUE(rec_out.find("live_bytes=0") != std::string::npos);
+
+        std::string play_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", replay_scene.string(),
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "240",
+            "--playback-replay", replay_file.string(),
+            "--verify-replay"
+        }, {}, &play_out), 0);
+        STRATUM_EXPECT_TRUE(play_out.find("replay_verified=PASS") != std::string::npos);
+        STRATUM_EXPECT_TRUE(play_out.find("checkpoints=45") != std::string::npos);
+        STRATUM_EXPECT_TRUE(play_out.find("live_bytes=0") != std::string::npos);
+
+        // Tamper with checkpoint #20 -> `--verify-replay` MUST exit non-zero!
+        auto loaded = stratum::runtime::load_replay(replay_file);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (loaded && loaded->checkpoints.size() >= 20u) {
+            loaded->checkpoints[19].state_hash ^= 0x1ULL;
+            STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(tampered_file, *loaded).has_value());
+            STRATUM_EXPECT_NE(run_process({
+                STRATUM_CLI_BIN, "run", replay_scene.string(),
+                "--headless", "--frames", "45",
+                "--width", "320", "--height", "240",
+                "--playback-replay", tampered_file.string(),
+                "--verify-replay"
+            }), 0);
+        }
+    }
+
+    // 3. Performance regression gate: save baseline -> pass against valid baseline -> fail tight budget
+    {
+        const fs::path baseline_path = tmp.path / "empty_baseline.json";
+        const fs::path impossible_path = tmp.path / "impossible_baseline.json";
+
+        std::string save_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "12", "--warmup", "4",
+            "--width", "320", "--height", "240",
+            "--save-baseline", baseline_path.string()
+        }, {}, &save_out), 0);
+        STRATUM_EXPECT_TRUE(fs::exists(baseline_path));
+        STRATUM_EXPECT_TRUE(save_out.find("CLEAN (0 live bytes)") != std::string::npos);
+
+        // Passing run against saved baseline (generous ratio to tolerate CI load jitter)
+        std::string pass_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "12", "--warmup", "4",
+            "--width", "320", "--height", "240",
+            "--baseline", baseline_path.string(),
+            "--max-frame-ratio", "4.0",
+            "--max-mem-ratio", "2.0"
+        }, {}, &pass_out), 0);
+        STRATUM_EXPECT_TRUE(pass_out.find("Performance Regression Gate: PASS") != std::string::npos);
+
+        // Failing run against an impossible tight budget (both `stratum_bench` and `stratum bench`)
+        write_file_text(impossible_path, R"({
+  "version": 1,
+  "gpu_name": "Impossible",
+  "scenes": {
+    "empty": {
+      "avg_frame_ms": 0.0001,
+      "p95_frame_ms": 0.0001,
+      "cpu_ms": 0.0001,
+      "physics_ms": 0.0,
+      "steady_rss_mb": 0.1,
+      "peak_vram_mb": 0.01
+    }
+  }
+})");
+        std::string fail_out;
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "10", "--warmup", "2",
+            "--width", "320", "--height", "240",
+            "--baseline", impossible_path.string(),
+            "--max-frame-ratio", "1.0",
+            "--max-mem-ratio", "1.0"
+        }, {}, &fail_out), 0);
+        STRATUM_EXPECT_TRUE(fail_out.find("Performance Regression Gate: FAIL") != std::string::npos);
+    }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }

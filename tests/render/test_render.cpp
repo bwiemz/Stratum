@@ -11,12 +11,14 @@
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
+#include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1173,6 +1175,174 @@ STRATUM_TEST(rank3_bc1_bc3_bc5_vulkan_upload_eviction_and_slot_reuse) {
 
         renderer.shutdown();
     }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank4_vulkan_validation_layer_clean_render) {
+    TempDirGuard tmp("render_rank4_val");
+    const char* req_env = std::getenv("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool env_requires_val = req_env != nullptr && std::string_view(req_env) == "1";
+
+    bool validation_installed = false;
+    {
+        ecs::World world;
+        assets::AssetRegistry reg;
+        auto cube_id = reg.load_mesh("proc://cube");
+        auto plane_id = reg.load_mesh("proc://plane");
+        auto tex_id = reg.load_texture("tex://checker", {}, true);
+        STRATUM_EXPECT_TRUE(cube_id && plane_id && tex_id);
+
+        ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent cam_tf{};
+        cam_tf.position = {0.0f, 2.5f, 6.0f};
+        cam_tf.rotation = make_look_at_quat(cam_tf.position, {0.0f, 0.5f, 0.0f});
+        world.add_component(cam, cam_tf);
+        world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+
+        ecs::Entity crate = world.create_entity();
+        world.add_component(crate, ecs::TransformComponent{.position = {0.0f, 0.6f, 0.0f}, .scale = {1.4f, 1.4f, 1.4f}});
+        world.add_component(crate, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true});
+        ecs::MaterialComponent mat{};
+        mat.base_color = {0.9f, 0.35f, 0.25f, 1.0f};
+        mat.albedo_tex_id = *tex_id;
+        world.add_component(crate, mat);
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg = RendererConfig::nextgen_defaults();
+        cfg.headless = true;
+        cfg.enable_validation = true;
+        cfg.width = 256;
+        cfg.height = 192;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        validation_installed = renderer.context().validation_enabled();
+        if (env_requires_val) {
+            STRATUM_EXPECT_TRUE(validation_installed);
+        }
+
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        }
+        FrameStats st{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(st).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        STRATUM_EXPECT_TRUE(renderer.context().check_validation_errors().has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(tmp.path / "val_clean.ppm").has_value());
+        renderer.shutdown();
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+    }
+
+    // When validation layers are absent on the host, require_validation = true MUST fail cleanly.
+    if (!validation_installed) {
+        VkContext strict_ctx;
+        VkContextConfig strict_cfg{};
+        strict_cfg.enable_validation = true;
+        strict_cfg.require_validation = true;
+        auto res = strict_ctx.init(strict_cfg);
+        STRATUM_EXPECT_FALSE(res.has_value());
+        STRATUM_EXPECT_EQ(res.error().code, ErrorCode::Unsupported);
+        strict_ctx.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank4_image_regression_repeat_determinism_and_visual_diff) {
+    TempDirGuard tmp("render_rank4_img");
+
+    auto render_scene_ppm = [&](const std::filesystem::path& out_ppm, bool use_texture, Float4 color) {
+        ecs::World world;
+        assets::AssetRegistry reg;
+        auto cube_id = reg.load_mesh("proc://cube");
+        auto plane_id = reg.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(cube_id && plane_id);
+        uint64_t tex_id = 0;
+        if (use_texture) {
+            auto t = reg.load_texture("tex://checker", {}, true);
+            STRATUM_EXPECT_TRUE(t.has_value());
+            tex_id = *t;
+        }
+
+        ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent cam_tf{};
+        cam_tf.position = {0.0f, 2.2f, 5.2f};
+        cam_tf.rotation = make_look_at_quat(cam_tf.position, {0.0f, 0.5f, 0.0f});
+        world.add_component(cam, cam_tf);
+        world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+
+        ecs::Entity ground = world.create_entity();
+        world.add_component(ground, ecs::TransformComponent{.position = {0.0f, -0.5f, 0.0f}, .scale = {20.0f, 1.0f, 20.0f}});
+        world.add_component(ground, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true});
+        world.add_component(ground, ecs::MaterialComponent{.base_color = {0.35f, 0.4f, 0.45f, 1.0f}, .metallic = 0.1f, .roughness = 0.6f});
+
+        ecs::Entity crate = world.create_entity();
+        world.add_component(crate, ecs::TransformComponent{.position = {0.0f, 0.6f, 0.0f}, .scale = {1.6f, 1.6f, 1.6f}});
+        world.add_component(crate, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true});
+        ecs::MaterialComponent mat{};
+        mat.base_color = color;
+        mat.roughness = 0.45f;
+        mat.metallic = 0.15f;
+        mat.albedo_tex_id = tex_id;
+        world.add_component(crate, mat);
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg = RendererConfig::nextgen_defaults();
+        cfg.headless = true;
+        cfg.enable_taa = false; // Deterministic single-frame static render
+        cfg.width = 320;
+        cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(out_ppm).has_value());
+        renderer.shutdown();
+    };
+
+    const auto ppm_a = tmp.path / "repeat_a.ppm";
+    const auto ppm_b = tmp.path / "repeat_b.ppm";
+    const auto ppm_changed = tmp.path / "changed.ppm";
+    const auto ppm_diff = tmp.path / "diff.ppm";
+
+    render_scene_ppm(ppm_a, true, {1.0f, 1.0f, 1.0f, 1.0f});
+    render_scene_ppm(ppm_b, true, {1.0f, 1.0f, 1.0f, 1.0f});
+    render_scene_ppm(ppm_changed, false, {0.1f, 0.85f, 0.25f, 1.0f});
+
+    // 1. Repeat-render determinism: SSIM == 1.0, MAE == 0.0, max_channel_diff == 0
+    auto same_res = stratum::test::compare_ppm(ppm_a, ppm_b);
+    STRATUM_EXPECT_TRUE(same_res.has_value());
+    STRATUM_EXPECT_TRUE(same_res->dimensions_match);
+    STRATUM_EXPECT_NEAR(same_res->ssim, 1.0, 1e-9);
+    STRATUM_EXPECT_NEAR(same_res->mae, 0.0, 1e-9);
+    STRATUM_EXPECT_EQ(same_res->max_channel_diff, 0u);
+    STRATUM_EXPECT_TRUE(std::isinf(same_res->psnr_db));
+
+    auto gate_ok = stratum::test::check_ppm_regression(ppm_a, ppm_b);
+    STRATUM_EXPECT_TRUE(gate_ok.has_value());
+
+    // 2. Intentional visual change MUST fail regression gate (SSIM < 0.99) and write visual diff PPM
+    auto diff_res = stratum::test::compare_ppm(ppm_changed, ppm_a);
+    STRATUM_EXPECT_TRUE(diff_res.has_value());
+    STRATUM_EXPECT_TRUE(diff_res->dimensions_match);
+    STRATUM_EXPECT_TRUE(diff_res->ssim < 0.99);
+    STRATUM_EXPECT_TRUE(diff_res->max_channel_diff > 10u);
+
+    auto gate_fail = stratum::test::check_ppm_regression(ppm_changed, ppm_a, {}, ppm_diff);
+    STRATUM_EXPECT_FALSE(gate_fail.has_value());
+    STRATUM_EXPECT_EQ(gate_fail.error().code, ErrorCode::ValidationError);
+    STRATUM_EXPECT_TRUE(std::filesystem::exists(ppm_diff));
+    auto loaded_diff = stratum::test::load_ppm(ppm_diff);
+    STRATUM_EXPECT_TRUE(loaded_diff.has_value());
+    STRATUM_EXPECT_EQ(loaded_diff->width, 320u);
+    STRATUM_EXPECT_EQ(loaded_diff->height, 240u);
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

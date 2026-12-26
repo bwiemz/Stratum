@@ -125,6 +125,8 @@ Result<std::vector<uint8_t>> read_binary_file(const std::filesystem::path& path)
     return data;
 }
 
+struct JsonValueEntry;
+
 struct JsonValue {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
@@ -132,16 +134,36 @@ struct JsonValue {
     double num = 0.0;
     std::string str;
     std::vector<JsonValue> arr;
-    std::vector<std::pair<std::string, JsonValue>> obj;
+    std::vector<JsonValueEntry> obj;
 
-    const JsonValue* find(std::string_view key) const noexcept {
-        if (type != Type::Object) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
+    JsonValue() = default;
+    ~JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+
+    const JsonValue* find(std::string_view key) const noexcept;
 };
+
+struct JsonValueEntry {
+    std::string first;
+    JsonValue second;
+};
+
+JsonValue::~JsonValue() = default;
+JsonValue::JsonValue(const JsonValue&) = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(const JsonValue&) = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+const JsonValue* JsonValue::find(std::string_view key) const noexcept {
+    if (type != Type::Object) return nullptr;
+    for (const auto& [k, v] : obj) {
+        if (k == key) return &v;
+    }
+    return nullptr;
+}
 
 class JsonParser {
 public:

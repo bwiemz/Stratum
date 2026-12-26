@@ -93,6 +93,13 @@ Status VkDispatchTable::load_instance(VkInstance instance, bool load_surface_ext
                                           "Failed to resolve Vulkan instance symbol: " + missing));
     }
 
+    (void)resolve_instance_fn(get_instance_proc_addr, instance,
+                              "vkCreateDebugUtilsMessengerEXT",
+                              create_debug_utils_messenger_ext, false, nullptr);
+    (void)resolve_instance_fn(get_instance_proc_addr, instance,
+                              "vkDestroyDebugUtilsMessengerEXT",
+                              destroy_debug_utils_messenger_ext, false, nullptr);
+
     if (load_surface_ext) {
         const bool surf_ok =
             resolve_instance_fn(get_instance_proc_addr, instance, "vkDestroySurfaceKHR", destroy_surface_khr, true, &missing) &&

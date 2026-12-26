@@ -893,11 +893,28 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     if (config_.quit_on_escape && input_.is_pressed(platform::ActionId::Quit)) {
         quit_requested_ = true;
     }
-    input_buffer_.latch_frame(input_, raw_dt);
+
+    const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
+    if (replaying) {
+        if (!replay_playback_active_) {
+            input_buffer_.clear();
+            replay_playback_active_ = true;
+        }
+    } else {
+        replay_playback_active_ = false;
+        input_buffer_.latch_frame(input_, raw_dt);
+    }
 
     // 3. Deterministic fixed-step simulation substeps
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         input_buffer_.begin_fixed_step(fixed_dt);
+        const uint64_t tick = clock_.fixed_tick();
+
+        if (replay_player_ && replay_player_->is_loaded()) {
+            (void)replay_player_->apply_tick_input(tick, input_buffer_);
+        } else if (replay_recorder_ && replay_recorder_->is_recording()) {
+            replay_recorder_->record_tick_input(tick, input_buffer_);
+        }
 
         physics_.step_fixed_with_callback(fixed_dt, [&](float step_dt) {
             if (scripts_) {
@@ -913,6 +930,13 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
         if (hooks_.on_post_physics) {
             hooks_.on_post_physics(*this, fixed_dt);
+        }
+
+        if (replay_recorder_ && replay_recorder_->is_recording()) {
+            replay_recorder_->record_checkpoint_if_due(tick, world_, physics_);
+        }
+        if (replay_player_ && replay_player_->is_loaded()) {
+            (void)replay_player_->verify_checkpoint_if_present(tick, world_, physics_);
         }
 
         input_buffer_.end_fixed_step();
@@ -1062,6 +1086,9 @@ void EngineRuntime::shutdown() noexcept {
     pending_transition_ = PendingSceneTransition{};
     clock_.reset();
     input_buffer_.clear();
+    replay_recorder_ = nullptr;
+    replay_player_ = nullptr;
+    replay_playback_active_ = false;
     last_stats_ = render::FrameStats{};
     hooks_ = RuntimeHooks{};
     has_scene_ = false;

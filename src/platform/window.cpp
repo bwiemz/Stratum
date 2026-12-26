@@ -1,7 +1,9 @@
 #include "stratum/platform/window.hpp"
 
+#ifndef STRATUM_NO_SDL3
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <atomic>
 #include <bit>
@@ -9,9 +11,11 @@
 
 namespace stratum::platform {
 
+#ifndef STRATUM_NO_SDL3
 namespace {
 std::atomic<uint32_t> g_sdl_video_refcount{0};
 } // namespace
+#endif
 
 PlatformWindow::~PlatformWindow() {
     shutdown();
@@ -61,6 +65,12 @@ Status PlatformWindow::init(const WindowDesc& desc) {
         return {};
     }
 
+#ifdef STRATUM_NO_SDL3
+    shutdown();
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "Windowed mode is unavailable when built with STRATUM_NO_SDL3"));
+#else
     if (g_sdl_video_refcount.fetch_add(1, std::memory_order_acq_rel) == 0) {
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             g_sdl_video_refcount.fetch_sub(1, std::memory_order_acq_rel);
@@ -90,9 +100,11 @@ Status PlatformWindow::init(const WindowDesc& desc) {
     window_ = win;
     initialized_ = true;
     return {};
+#endif
 }
 
 void PlatformWindow::shutdown() noexcept {
+#ifndef STRATUM_NO_SDL3
     if (window_) {
         SDL_DestroyWindow(static_cast<SDL_Window*>(window_));
         window_ = nullptr;
@@ -106,6 +118,10 @@ void PlatformWindow::shutdown() noexcept {
         }
         sdl_video_acquired_ = false;
     }
+#else
+    window_ = nullptr;
+    sdl_video_acquired_ = false;
+#endif
     initialized_ = false;
     headless_ = false;
     width_ = 0;
@@ -119,6 +135,9 @@ void PlatformWindow::poll_events(InputSystem& input) {
         return;
     }
 
+#ifdef STRATUM_NO_SDL3
+    (void)input;
+#else
     SDL_Event ev{};
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -162,18 +181,23 @@ void PlatformWindow::poll_events(InputSystem& input) {
     if (input.is_pressed(ActionId::Quit)) {
         should_close_ = true;
     }
+#endif
 }
 
 void PlatformWindow::set_text_input_enabled(bool enabled) noexcept {
     if (headless_ || !initialized_ || !window_) {
         return;
     }
+#ifdef STRATUM_NO_SDL3
+    (void)enabled;
+#else
     auto* win = static_cast<SDL_Window*>(window_);
     if (enabled) {
         SDL_StartTextInput(win);
     } else {
         SDL_StopTextInput(win);
     }
+#endif
 }
 
 std::vector<const char*> PlatformWindow::get_vulkan_instance_extensions() const {
@@ -181,6 +205,7 @@ std::vector<const char*> PlatformWindow::get_vulkan_instance_extensions() const 
     if (headless_ || !initialized_ || !window_) {
         return result;
     }
+#ifndef STRATUM_NO_SDL3
     Uint32 count = 0;
     const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&count);
     if (!exts || count == 0) {
@@ -190,6 +215,7 @@ std::vector<const char*> PlatformWindow::get_vulkan_instance_extensions() const 
     for (Uint32 i = 0; i < count; ++i) {
         result.push_back(exts[i]);
     }
+#endif
     return result;
 }
 
@@ -198,6 +224,9 @@ bool PlatformWindow::create_vulkan_surface(void* vk_instance,
     if (headless_ || !initialized_ || !window_ || !vk_instance || !out_surface_handle) {
         return false;
     }
+#ifdef STRATUM_NO_SDL3
+    return false;
+#else
     auto instance = static_cast<VkInstance>(vk_instance);
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window_), instance, nullptr, &surface)) {
@@ -206,6 +235,7 @@ bool PlatformWindow::create_vulkan_surface(void* vk_instance,
     static_assert(sizeof(VkSurfaceKHR) == sizeof(uint64_t));
     *out_surface_handle = std::bit_cast<uint64_t>(surface);
     return true;
+#endif
 }
 
 } // namespace stratum::platform
