@@ -142,4 +142,27 @@ void blend_additive_masked(std::span<const PoseTrs> base,
     }
 }
 
+void blend_morph_weights(std::span<const float> a,
+                         std::span<const float> b,
+                         float alpha,
+                         std::span<float> out) noexcept {
+    const float w = std::clamp(alpha, 0.0f, 1.0f);
+    const size_t n = std::min({a.size(), b.size(), out.size()});
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = a[i] + (b[i] - a[i]) * w;
+    }
+}
+
+void blend_morph_weights_additive(std::span<const float> base,
+                                  std::span<const float> additive_weights,
+                                  std::span<const float> reference_weights,
+                                  float weight,
+                                  std::span<float> out) noexcept {
+    const float w = std::clamp(weight, 0.0f, 1.0f);
+    const size_t n = std::min({base.size(), additive_weights.size(), reference_weights.size(), out.size()});
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = base[i] + w * (additive_weights[i] - reference_weights[i]);
+    }
+}
+
 } // namespace stratum::animation

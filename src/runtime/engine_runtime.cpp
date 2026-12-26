@@ -1014,6 +1014,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     }
 
     // 3. Deterministic fixed-step simulation substeps
+    bool anim_stepped_in_fixed = false;
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         input_buffer_.begin_fixed_step(fixed_dt);
         const uint64_t tick = clock_.fixed_tick();
@@ -1025,6 +1026,10 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         }
 
         physics_.step_fixed_with_callback(fixed_dt, [&](float step_dt) {
+            if (anim_ && anim_->has_root_motion_entities()) {
+                anim_->update(world_, step_dt);
+                anim_stepped_in_fixed = true;
+            }
             if (scripts_) {
                 scripts_->update(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), step_dt);
             }
@@ -1070,8 +1075,12 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         }
         ui_->update(input_, ui_w, ui_h, vis_dt, raw_dt);
     }
-    if (anim_ && vis_dt > 0.0f) {
-        anim_->update(world_, vis_dt);
+    if (anim_) {
+        if (anim_stepped_in_fixed || anim_->has_root_motion_entities()) {
+            anim_->refresh_ik_and_skin_matrices(world_);
+        } else if (vis_dt > 0.0f) {
+            anim_->update(world_, vis_dt);
+        }
     }
     ecs::propagate_transforms(world_);
     if (audio_ && vis_dt > 0.0f) {

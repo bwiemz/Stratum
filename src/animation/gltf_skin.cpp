@@ -946,11 +946,43 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
         uint16_t joints[4]{0, 0, 0, 0};
         float weights[4]{1.0f, 0.0f, 0.0f, 0.0f};
     };
+    struct PrimMorphRecord {
+        uint32_t base_vertex = 0;
+        uint32_t vcount = 0;
+        uint32_t target_idx = 0;
+        std::vector<Float3> pos_deltas;
+        std::vector<Float3> normal_deltas;
+    };
     std::vector<SkinWeightData> skin_weights;
+    std::vector<PrimMorphRecord> prim_morph_records;
+    uint32_t max_morph_targets = 0;
+    std::vector<float> mesh_default_morph_weights;
+    std::vector<std::string> mesh_morph_target_names;
     bool all_have_normals = true;
     bool all_have_tangents = true;
 
     for (const JsonValue& mesh_obj : meshes_json->arr) {
+        if (mesh_default_morph_weights.empty()) {
+            if (const JsonValue* mw_j = mesh_obj.find("weights"); mw_j && mw_j->type == JsonValue::Type::Array) {
+                for (const JsonValue& wv : mw_j->arr) {
+                    if (wv.type == JsonValue::Type::Number && std::isfinite(wv.num)) {
+                        mesh_default_morph_weights.push_back(static_cast<float>(wv.num));
+                    } else {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF mesh.weights entry"));
+                    }
+                }
+            }
+        }
+        if (mesh_morph_target_names.empty()) {
+            if (const JsonValue* ex_j = mesh_obj.find("extras"); ex_j && ex_j->type == JsonValue::Type::Object) {
+                if (const JsonValue* tn_j = ex_j->find("targetNames"); tn_j && tn_j->type == JsonValue::Type::Array) {
+                    for (const JsonValue& nv : tn_j->arr) {
+                        mesh_morph_target_names.push_back(nv.type == JsonValue::Type::String ? nv.str : std::string{});
+                    }
+                }
+            }
+        }
+
         const JsonValue* prims = mesh_obj.find("primitives");
         if (!prims || prims->type != JsonValue::Type::Array) continue;
 
@@ -1102,6 +1134,56 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
             }
             skin_weights.insert(skin_weights.end(), prim_sw.begin(), prim_sw.end());
 
+            // Morph targets (glTF 2.0 primitives[*].targets: POSITION and optional NORMAL VEC3 FLOAT deltas)
+            if (const JsonValue* targets_j = prim.find("targets"); targets_j && targets_j->type == JsonValue::Type::Array) {
+                if (targets_j->arr.size() > 256u) {
+                    return std::unexpected(make_error(ErrorCode::Unsupported, "glTF morph target count exceeds 256"));
+                }
+                max_morph_targets = std::max<uint32_t>(max_morph_targets, static_cast<uint32_t>(targets_j->arr.size()));
+                for (size_t ti = 0; ti < targets_j->arr.size(); ++ti) {
+                    const JsonValue& tobj = targets_j->arr[ti];
+                    if (tobj.type != JsonValue::Type::Object) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph target must be object"));
+                    }
+                    PrimMorphRecord rec{};
+                    rec.base_vertex = base_vertex;
+                    rec.vcount = static_cast<uint32_t>(vcount);
+                    rec.target_idx = static_cast<uint32_t>(ti);
+                    rec.pos_deltas.assign(vcount, Float3{0.0f, 0.0f, 0.0f});
+                    rec.normal_deltas.assign(vcount, Float3{0.0f, 0.0f, 0.0f});
+
+                    if (const JsonValue* tp_j = tobj.find("POSITION"); tp_j && tp_j->type == JsonValue::Type::Number) {
+                        auto tp_acc = parse_nonneg_size(tp_j->num, "target.POSITION");
+                        if (!tp_acc) return std::unexpected(tp_acc.error());
+                        auto tp_slice = get_accessor(*tp_acc);
+                        if (!tp_slice) return std::unexpected(tp_slice.error());
+                        if (tp_slice->component_type != 5126 || tp_slice->type_name != "VEC3" || tp_slice->count != vcount) {
+                            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF morph target POSITION accessor"));
+                        }
+                        for (size_t i = 0; i < vcount; ++i) {
+                            float d[3]{};
+                            std::memcpy(d, tp_slice->base + i * tp_slice->stride, sizeof(d));
+                            rec.pos_deltas[i] = {d[0], d[1], d[2]};
+                        }
+                    }
+                    if (const JsonValue* tn_j = tobj.find("NORMAL"); tn_j && tn_j->type == JsonValue::Type::Number) {
+                        auto tn_acc = parse_nonneg_size(tn_j->num, "target.NORMAL");
+                        if (!tn_acc) return std::unexpected(tn_acc.error());
+                        auto tn_slice = get_accessor(*tn_acc);
+                        if (!tn_slice) return std::unexpected(tn_slice.error());
+                        if (tn_slice->component_type != 5126 || tn_slice->type_name != "VEC3" || tn_slice->count != vcount) {
+                            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF morph target NORMAL accessor"));
+                        }
+                        for (size_t i = 0; i < vcount; ++i) {
+                            float d[3]{};
+                            std::memcpy(d, tn_slice->base + i * tn_slice->stride, sizeof(d));
+                            rec.normal_deltas[i] = {d[0], d[1], d[2]};
+                        }
+                    }
+                    prim_morph_records.push_back(std::move(rec));
+                }
+            }
+
             if (const JsonValue* idx_j = prim.find("indices"); idx_j && idx_j->type == JsonValue::Type::Number) {
                 auto idx_acc = parse_nonneg_size(idx_j->num, "primitive.indices");
                 if (!idx_acc) return std::unexpected(idx_acc.error());
@@ -1161,6 +1243,36 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
     }
     asset.rest_mesh.indices = std::move(indices);
     assets::compute_mesh_bounds(asset.rest_mesh);
+
+    // Assemble target-major MorphTargetData if any primitive declared morph targets
+    if (max_morph_targets > 0u) {
+        size_t total_deltas = 0;
+        if (__builtin_mul_overflow(static_cast<size_t>(max_morph_targets), positions.size(), &total_deltas)) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph target delta count overflow"));
+        }
+        asset.morph_targets.target_count = max_morph_targets;
+        asset.morph_targets.vertex_count = static_cast<uint32_t>(positions.size());
+        asset.morph_targets.default_weights.assign(max_morph_targets, 0.0f);
+        for (uint32_t ti = 0; ti < std::min<uint32_t>(max_morph_targets, static_cast<uint32_t>(mesh_default_morph_weights.size())); ++ti) {
+            asset.morph_targets.default_weights[ti] = mesh_default_morph_weights[ti];
+        }
+        asset.morph_targets.target_names.resize(max_morph_targets);
+        for (uint32_t ti = 0; ti < max_morph_targets; ++ti) {
+            if (ti < mesh_morph_target_names.size() && !mesh_morph_target_names[ti].empty()) {
+                asset.morph_targets.target_names[ti] = mesh_morph_target_names[ti];
+            } else {
+                asset.morph_targets.target_names[ti] = "target_" + std::to_string(ti);
+            }
+        }
+        asset.morph_targets.deltas.assign(total_deltas, MorphVertexDelta{});
+        for (const PrimMorphRecord& rec : prim_morph_records) {
+            const size_t t_base = static_cast<size_t>(rec.target_idx) * positions.size() + rec.base_vertex;
+            for (uint32_t i = 0; i < rec.vcount; ++i) {
+                asset.morph_targets.deltas[t_base + i].pos_delta = rec.pos_deltas[i];
+                asset.morph_targets.deltas[t_base + i].normal_delta = rec.normal_deltas[i];
+            }
+        }
+    }
 
     // 4. Parse animations
     if (const JsonValue* anims_j = root.find("animations"); anims_j && anims_j->type == JsonValue::Type::Array) {
@@ -1230,8 +1342,10 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
                 if (target_node >= node_count) {
                     return std::unexpected(make_error(ErrorCode::ParseError, "glTF animation target.node out of range"));
                 }
+                const std::string& path_str = path_j->str;
+                const bool is_morph_weights = (path_str == "weights");
                 const int32_t joint_idx = node_to_joint[target_node];
-                if (joint_idx < 0) {
+                if (!is_morph_weights && joint_idx < 0) {
                     continue; // Animation targets a non-joint node
                 }
 
@@ -1266,6 +1380,65 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
                 }
 
                 const size_t key_count = in_slice->count;
+                if (is_morph_weights) {
+                    if (asset.morph_targets.target_count == 0u) {
+                        continue; // Mesh has no morph targets; ignore weights channel safely
+                    }
+                    if (out_slice->type_name != "SCALAR" ||
+                        (out_slice->component_type != 5126 && out_slice->component_type != 5120 &&
+                         out_slice->component_type != 5121 && out_slice->component_type != 5122 &&
+                         out_slice->component_type != 5123)) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF morph weights output accessor"));
+                    }
+                    const uint32_t tcount = asset.morph_targets.target_count;
+                    size_t per_key = tcount;
+                    if (interp == TrackInterpolation::CubicSpline) {
+                        if (__builtin_mul_overflow(per_key, size_t(3), &per_key)) {
+                            return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph CUBICSPLINE count overflow"));
+                        }
+                    }
+                    size_t expected_out_count = 0;
+                    if (__builtin_mul_overflow(key_count, per_key, &expected_out_count)) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph weights count overflow"));
+                    }
+                    if (out_slice->count != expected_out_count) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "glTF morph weights output count mismatch"));
+                    }
+
+                    MorphWeightTrack mt{};
+                    mt.interp = interp;
+                    mt.target_count = tcount;
+                    mt.keys.resize(key_count);
+                    for (size_t k = 0; k < key_count; ++k) {
+                        float t = 0.0f;
+                        std::memcpy(&t, in_slice->base + k * in_slice->stride, sizeof(t));
+                        mt.keys[k].time_sec = t;
+                        if (interp == TrackInterpolation::CubicSpline) {
+                            mt.keys[k].in_tangent.resize(tcount);
+                            mt.keys[k].values.resize(tcount);
+                            mt.keys[k].out_tangent.resize(tcount);
+                            const size_t base = k * 3u * tcount;
+                            for (uint32_t ti = 0; ti < tcount; ++ti) {
+                                mt.keys[k].in_tangent[ti] = read_normalized_component(
+                                    out_slice->base + (base + ti) * out_slice->stride, out_slice->component_type);
+                                mt.keys[k].values[ti] = read_normalized_component(
+                                    out_slice->base + (base + tcount + ti) * out_slice->stride, out_slice->component_type);
+                                mt.keys[k].out_tangent[ti] = read_normalized_component(
+                                    out_slice->base + (base + 2u * tcount + ti) * out_slice->stride, out_slice->component_type);
+                            }
+                        } else {
+                            mt.keys[k].values.resize(tcount);
+                            const size_t base = k * tcount;
+                            for (uint32_t ti = 0; ti < tcount; ++ti) {
+                                mt.keys[k].values[ti] = read_normalized_component(
+                                    out_slice->base + (base + ti) * out_slice->stride, out_slice->component_type);
+                            }
+                        }
+                    }
+                    clip.morph_tracks.push_back(std::move(mt));
+                    continue;
+                }
+
                 size_t expected_out_count = key_count;
                 if (interp == TrackInterpolation::CubicSpline) {
                     if (__builtin_mul_overflow(key_count, size_t(3), &expected_out_count)) {
@@ -1276,7 +1449,6 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
                     return std::unexpected(make_error(ErrorCode::ParseError, "glTF sampler.output count mismatch"));
                 }
 
-                const std::string& path_str = path_j->str;
                 JointTrack& track = get_or_create_track(static_cast<uint32_t>(joint_idx));
 
                 if (path_str == "translation" || path_str == "scale") {
@@ -1409,6 +1581,99 @@ Result<SkinnedMeshAsset> load_gltf_skinned(const std::filesystem::path& path) {
 
     const std::string_view json_text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     return parse_gltf_skinned(json_text, base_dir);
+}
+
+void apply_morph_and_skin_cpu(std::span<const SkinnedVertex> rest_vertices,
+                              const MorphTargetData* morph_targets,
+                              std::span<const float> morph_weights,
+                              std::span<const Mat4> skin_matrices,
+                              std::span<assets::PackedVertex> out_vertices) noexcept {
+    const size_t vcount = std::min(rest_vertices.size(), out_vertices.size());
+    const bool has_morphs = (morph_targets != nullptr && !morph_targets->empty() &&
+                             morph_targets->vertex_count == rest_vertices.size());
+    const uint32_t active_targets = has_morphs
+        ? static_cast<uint32_t>(std::min<size_t>(morph_targets->target_count, morph_weights.size()))
+        : 0u;
+
+    for (size_t i = 0; i < vcount; ++i) {
+        const SkinnedVertex& sv = rest_vertices[i];
+        Vec3 pos_local(sv.base.pos[0], sv.base.pos[1], sv.base.pos[2]);
+        Vec3 rest_n(assets::decode_oct_snorm16x2(sv.base.normal_oct));
+        Vec3 rest_t(assets::decode_oct_snorm16x2(sv.base.tangent_oct));
+
+        if (active_targets > 0u) {
+            Vec3 dpos = Vec3::zero();
+            Vec3 dnrm = Vec3::zero();
+            for (uint32_t t = 0; t < active_targets; ++t) {
+                const float mw = morph_weights[t];
+                if (std::abs(mw) > 1e-6f) {
+                    const MorphVertexDelta& d = morph_targets->delta(t, static_cast<uint32_t>(i));
+                    dpos += Vec3(d.pos_delta) * mw;
+                    dnrm += Vec3(d.normal_delta) * mw;
+                }
+            }
+            pos_local += dpos;
+            rest_n += dnrm;
+            const float nlen = length(rest_n);
+            rest_n = (nlen > 1e-8f) ? (rest_n * (1.0f / nlen)) : Vec3(0.0f, 1.0f, 0.0f);
+        }
+
+        // Weighted skinning matrix (falls back to identity if skin_matrices is empty)
+        Mat4 skin = Mat4::zero();
+        if (!skin_matrices.empty()) {
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t j = (sv.joints[k] < skin_matrices.size()) ? sv.joints[k] : 0u;
+                const float w = sv.weights[k];
+                for (int c = 0; c < 4; ++c) {
+                    skin.cols[c] += skin_matrices[j].cols[c] * w;
+                }
+            }
+        } else {
+            skin = Mat4::identity();
+        }
+
+        const Vec4 skinned_p4 = skin * Vec4(pos_local.x, pos_local.y, pos_local.z, 1.0f);
+        const Vec3 skinned_pos(skinned_p4.x, skinned_p4.y, skinned_p4.z);
+
+        // Upper-left 3x3 normal matrix = transpose(inverse(mat3(skin))) matching shaders/skinning.comp
+        const Vec3 c0(skin.cols[0].x, skin.cols[0].y, skin.cols[0].z);
+        const Vec3 c1(skin.cols[1].x, skin.cols[1].y, skin.cols[1].z);
+        const Vec3 c2(skin.cols[2].x, skin.cols[2].y, skin.cols[2].z);
+        const float det = dot(c0, cross(c1, c2));
+        Vec3 skinned_n{};
+        if (std::abs(det) > 1e-12f) {
+            const float inv_det = 1.0f / det;
+            const Vec3 inv_r0 = cross(c1, c2) * inv_det;
+            const Vec3 inv_r1 = cross(c2, c0) * inv_det;
+            const Vec3 inv_r2 = cross(c0, c1) * inv_det;
+            // transpose(inverse(M)) * n == (inv_r0, inv_r1, inv_r2) as columns * n
+            skinned_n = inv_r0 * rest_n.x + inv_r1 * rest_n.y + inv_r2 * rest_n.z;
+        } else {
+            skinned_n = c0 * rest_n.x + c1 * rest_n.y + c2 * rest_n.z;
+        }
+        const float sn_len = length(skinned_n);
+        skinned_n = (sn_len > 1e-8f) ? (skinned_n * (1.0f / sn_len)) : Vec3(0.0f, 1.0f, 0.0f);
+
+        Vec3 skinned_t = c0 * rest_t.x + c1 * rest_t.y + c2 * rest_t.z;
+        skinned_t = skinned_t - skinned_n * dot(skinned_n, skinned_t);
+        const float st_len = length(skinned_t);
+        if (st_len <= 1e-8f) {
+            const Vec3 up = (std::abs(skinned_n.y) < 0.99f) ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(1.0f, 0.0f, 0.0f);
+            skinned_t = normalize(cross(up, skinned_n));
+        } else {
+            skinned_t *= (1.0f / st_len);
+        }
+
+        assets::PackedVertex pv{};
+        pv.pos[0] = skinned_pos.x;
+        pv.pos[1] = skinned_pos.y;
+        pv.pos[2] = skinned_pos.z;
+        pv.normal_oct = assets::encode_oct_snorm16x2(skinned_n.to_float3());
+        pv.tangent_oct = assets::encode_oct_snorm16x2(skinned_t.to_float3());
+        pv.uv[0] = sv.base.uv[0];
+        pv.uv[1] = sv.base.uv[1];
+        out_vertices[i] = pv;
+    }
 }
 
 } // namespace stratum::animation

@@ -57,6 +57,7 @@ set(_stratum_subdirs
     src/scene
     src/render
     src/physics
+    src/animation
     src/audio
     src/scripting
     src/network
@@ -97,6 +98,7 @@ list(APPEND _stratum_subdirs
     tests/assets_scene
     tests/render
     tests/physics
+    tests/animation
     tests/audio
     tests/scripting
     tests/network
@@ -108,7 +110,6 @@ list(APPEND _stratum_subdirs
 
 if(NOT STRATUM_NO_VULKAN)
     list(APPEND _stratum_subdirs
-        tests/animation
         tests/integration
     )
 endif()

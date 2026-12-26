@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/animation/clip.hpp"
+#include "stratum/animation/root_motion.hpp"
 #include "stratum/animation/skeleton.hpp"
 
 #include <cstdint>
@@ -108,6 +109,19 @@ public:
               std::span<const AnimationClip> clips,
               std::span<PoseTrs> out_pose);
 
+    // Full Rank 12 step: evaluates pose + optional morph weights + optional wrap-safe root motion
+    // + deterministic crossed animation events (across transitions & loop wraps).
+    void step_advanced(float dt,
+                       const Skeleton& skel,
+                       std::span<const AnimationClip> clips,
+                       std::span<PoseTrs> out_pose,
+                       std::span<float> out_morph_weights = {},
+                       const RootMotionConfig* root_motion_cfg = nullptr,
+                       RootMotionDelta* out_root_motion = nullptr,
+                       std::vector<FiredAnimEvent>* out_events = nullptr,
+                       ecs::Entity entity = ecs::Entity::null(),
+                       uint32_t layer_index = 0);
+
 private:
     bool evaluate_condition(const TransitionCondition& cond) const noexcept;
     bool can_transition(const AnimTransition& tr, std::span<const AnimationClip> clips) const noexcept;
@@ -115,7 +129,8 @@ private:
                            float time_sec,
                            const Skeleton* skel,
                            std::span<const AnimationClip> clips,
-                           std::span<PoseTrs> out_pose) const noexcept;
+                           std::span<PoseTrs> out_pose,
+                           std::span<float> out_morph_weights = {}) const noexcept;
 
     const Skeleton* bound_skeleton_ = nullptr;
     std::span<const AnimationClip> bound_clips_{};

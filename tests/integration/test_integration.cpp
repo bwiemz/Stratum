@@ -4595,6 +4595,166 @@ scene "PlainSunOnly" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank12_stratum_demo_blendspace_ik_root_motion_events_audio_morph_and_replay) {
+    TempDir tmp("rank12_chained_demo");
+    const fs::path ppm_lit = tmp.path / "r12_demo_lit.ppm";
+    const fs::path ppm_replay = tmp.path / "r12_demo_replay.ppm";
+    const fs::path ppm_no_morph = tmp.path / "r12_demo_no_morph.ppm";
+    const fs::path replay_path = tmp.path / "r12_demo.streplay";
+
+    auto extract_metric = [](const std::string& text, const std::string& key, double& out) -> bool {
+        const std::string pat = key + "=";
+        const size_t pos = text.find(pat);
+        if (pos == std::string::npos) return false;
+        const char* start = text.c_str() + pos + pat.size();
+        char* end = nullptr;
+        out = std::strtod(start, &end);
+        return end != start;
+    };
+
+    // 1. Run real playable `stratum_demo` exercising Rank 12 (2D BlendSpace, upper-body additive mask,
+    //    2-bone IK + FABRIK IK, root motion driving CharacterController, anim events firing 3D audio,
+    //    animated GPU morph targets) under Rank 11 lighting + Rank 9 HUD + Rank 4 replay recording!
+    {
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_lit.string(),
+            "--replay-out", replay_path.string()
+        }, {}, &out), 0);
+
+        STRATUM_EXPECT_TRUE(out.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("local_lights=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+
+        double rm_dist = 0.0, ik2_err = 99.0, fabrik_err = 99.0, ev_cnt = 0.0, voices = 0.0, morph_w = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out, "root_motion_dist", rm_dist));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "ik2_err", ik2_err));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "fabrik_err", fabrik_err));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "anim_events", ev_cnt));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "audio_voices", voices));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "morph_w", morph_w));
+
+        STRATUM_EXPECT_TRUE(rm_dist >= 2.0);
+        STRATUM_EXPECT_TRUE(ik2_err < 0.01);
+        STRATUM_EXPECT_TRUE(fabrik_err < 0.25);
+        STRATUM_EXPECT_TRUE(ev_cnt >= 2.0);
+        STRATUM_EXPECT_TRUE(voices >= 2.0);
+        STRATUM_EXPECT_TRUE(morph_w > 0.15);
+
+        expect_valid_nonuniform_ppm(ppm_lit, 480, 270);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_path) && fs::file_size(replay_path) > 0u);
+    }
+
+    // 2. Bit-exact `.streplay` playback determinism check (Rank 4 + Rank 12 root motion/IK/morph)
+    {
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--replay-in", replay_path.string(),
+            "--dump-ppm", ppm_replay.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+        auto cmp_rep = stratum::test::compare_ppm(ppm_lit, ppm_replay);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+        STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+    }
+
+    // 3. Compare live demo with morph targets enabled vs `--no-morph` -> visible rendered morph deformation!
+    {
+        std::string out_nm;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--no-morph", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_no_morph.string()
+        }, {}, &out_nm), 0);
+
+        STRATUM_EXPECT_TRUE(out_nm.find("morph_w=0.00") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_nm.find("live_bytes=0") != std::string::npos);
+        auto cmp_morph = stratum::test::compare_ppm(ppm_lit, ppm_no_morph);
+        STRATUM_EXPECT_TRUE(cmp_morph.has_value());
+        STRATUM_EXPECT_TRUE(cmp_morph->ssim < 0.999);
+        STRATUM_EXPECT_TRUE(cmp_morph->max_channel_diff >= 12u);
+    }
+
+    // 4. Regression (#120.1): Root-motion animation in EngineRuntime must be 100% frame-rate independent
+    //    (60 Hz vs 120 Hz vs 30 Hz stepping for 1.0s produces identical root-motion distance and clip time!)
+    {
+        const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) / "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        auto run_at_hz = [&](uint32_t hz, float& out_rm_dist, float& out_clip_t) {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_animation = true;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.scene_path = demo_scene;
+
+            stratum::ecs::Entity player = stratum::ecs::Entity::null();
+            float total_rm = 0.0f;
+
+            stratum::runtime::RuntimeHooks hooks{};
+            hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+                player = r.entity_map().entities.at("Player");
+                r.animation()->clear_layers(player);
+                stratum::animation::AnimLayer run_layer{};
+                run_layer.name = "Run";
+                run_layer.source = stratum::animation::AnimLayerSource::Clip;
+                run_layer.clip_index = 2u; // RunForward: +3.0m / 0.6s = 5.0 m/s
+                run_layer.looping = true;
+                run_layer.playing = true;
+                run_layer.weight = 1.0f;
+                r.animation()->add_layer(player, std::move(run_layer));
+                r.animation()->set_root_motion_config(player, stratum::animation::RootMotionConfig{
+                    .enabled = true, .root_joint_index = 0u,
+                    .extract_xz = true, .extract_y = false, .extract_yaw = true,
+                    .zero_extracted_in_pose = true
+                });
+            };
+            hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime& r, float) {
+                const auto rm = r.animation()->consume_root_motion(player);
+                total_rm += stratum::length(rm.delta_pos);
+            };
+
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            const float raw_dt = 1.0f / static_cast<float>(hz);
+            for (uint32_t f = 0; f < hz; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            }
+            out_rm_dist = total_rm;
+            out_clip_t = rt.animation()->get_layer(player, 0u)->time_sec;
+            rt.shutdown();
+        };
+
+        float rm60 = 0.0f, t60 = 0.0f;
+        float rm120 = 0.0f, t120 = 0.0f;
+        float rm30 = 0.0f, t30 = 0.0f;
+        run_at_hz(60u, rm60, t60);
+        run_at_hz(120u, rm120, t120);
+        run_at_hz(30u, rm30, t30);
+
+        STRATUM_EXPECT_NEAR(rm60, 5.0f, 1e-2f);
+        STRATUM_EXPECT_NEAR(rm120, rm60, 1e-4f);
+        STRATUM_EXPECT_NEAR(rm30, rm60, 1e-4f);
+        STRATUM_EXPECT_NEAR(t60, 1.0f, 1e-3f);
+        STRATUM_EXPECT_NEAR(t120, t60, 1e-4f);
+        STRATUM_EXPECT_NEAR(t30, t60, 1e-4f);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

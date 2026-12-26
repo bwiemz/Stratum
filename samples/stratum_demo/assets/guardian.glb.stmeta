@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "8939517c-c2e1-4552-8325-f21e7b2c0002",
+  "source_path": "assets/guardian.glb",
+  "asset_type": "skeleton",
+  "content_hash": "06f98ce0129dfd0f",
+  "settings_hash": "af63be4c8601b992",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

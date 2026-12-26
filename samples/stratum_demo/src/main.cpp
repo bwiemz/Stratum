@@ -1,3 +1,11 @@
+#include "stratum/animation/animation_system.hpp"
+#include "stratum/animation/blend_space.hpp"
+#include "stratum/animation/blending.hpp"
+#include "stratum/animation/ik.hpp"
+#include "stratum/animation/layers.hpp"
+#include "stratum/animation/root_motion.hpp"
+#include "stratum/audio/audio_system.hpp"
+#include "stratum/audio/audio_types.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
@@ -12,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +33,7 @@ struct DemoOptions {
     bool headless = false;
     bool nextgen = false;
     bool sun_only = false;
+    bool no_morph = false;
     bool frames_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
@@ -31,6 +41,7 @@ struct DemoOptions {
     std::filesystem::path scene_path;
     std::filesystem::path dump_ppm_path;
     std::filesystem::path replay_out_path;
+    std::filesystem::path replay_in_path;
 };
 
 void print_usage(const char* argv0) {
@@ -43,8 +54,10 @@ void print_usage(const char* argv0) {
                  "  --scene <path>        Path to .stscene (defaults to citadel.stscene)\n"
                  "  --dump-ppm <path>     Write final rendered frame to a binary P6 PPM file\n"
                  "  --replay-out <path>   Record deterministic .streplay trace to file\n"
+                 "  --replay-in <path>    Play back & verify deterministic .streplay trace\n"
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
+                 "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -74,6 +87,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.nextgen = true;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
+        } else if (arg == "--no-morph") {
+            opts.no_morph = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.frames)) return false;
             opts.frames_specified = true;
@@ -87,6 +102,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.dump_ppm_path = argv[++i];
         } else if (arg == "--replay-out" && i + 1 < argc) {
             opts.replay_out_path = argv[++i];
+        } else if (arg == "--replay-in" && i + 1 < argc) {
+            opts.replay_in_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return false;
@@ -125,6 +142,21 @@ std::filesystem::path resolve_demo_scene(const std::filesystem::path& explicit_p
     return candidates.front();
 }
 
+audio::AudioClip make_synth_tone(float freq_hz, float duration_sec, float decay) {
+    audio::AudioClip clip{};
+    clip.sample_rate = audio::kCanonicalSampleRate;
+    clip.channels = 1;
+    const uint32_t frames = static_cast<uint32_t>(std::max(1.0f, duration_sec * static_cast<float>(clip.sample_rate)));
+    clip.frame_count = frames;
+    clip.samples.resize(frames);
+    for (uint32_t i = 0; i < frames; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(clip.sample_rate);
+        const float env = std::exp(-decay * t);
+        clip.samples[i] = 0.55f * env * std::sin(2.0f * std::numbers::pi_v<float> * freq_hz * t);
+    }
+    return clip;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -145,15 +177,23 @@ int main(int argc, char** argv) {
     bool adv_on = false;
     uint32_t local_light_count = 0u;
     float disp = 0.0f;
+    float root_motion_dist = 0.0f;
+    float last_ik2_err = 0.0f;
+    float last_fabrik_err = 0.0f;
+    uint32_t anim_events_fired = 0u;
+    uint32_t audio_voices_triggered = 0u;
+    float final_morph_w0 = 0.0f;
     bool checkpoint_reached = false;
+    bool replay_verified = true;
 
     {
         runtime::EngineRuntime rt;
         runtime::RuntimeConfig cfg{};
         cfg.headless = opts.headless;
         cfg.enable_renderer = true;
+        cfg.enable_animation = true;
         cfg.enable_ui = true;
-        cfg.enable_audio = false;
+        cfg.enable_audio = true;
         cfg.width = opts.width;
         cfg.height = opts.height;
         cfg.title = "Stratum Citadel Demo";
@@ -168,7 +208,17 @@ int main(int argc, char** argv) {
         Vec3 last_pos = Vec3::zero();
         float elapsed_sim = 0.0f;
 
+        audio::ClipId footstep_clip_id = 0;
+        audio::ClipId chime_clip_id = 0;
+
+        int32_t j_spine = -1;
+        int32_t j_sh_r = -1, j_el_r = -1, j_hd_r = -1;
+        int32_t j_sh_l = -1, j_el_l = -1, j_hd_l = -1;
+        size_t ik2_idx = SIZE_MAX;
+        size_t fabrik_idx = SIZE_MAX;
+
         ui::UiNodeId status_label{};
+        ui::UiNodeId anim_label{};
         ui::UiNodeId progress_bar{};
 
         runtime::RuntimeHooks hooks{};
@@ -201,7 +251,134 @@ int main(int argc, char** argv) {
                 (void)r.renderer().set_config(rcfg);
             }
 
-            // Build live Rank 9 HUD showing Rank 11 lighting + gameplay checkpoint state
+            // Register procedural spatial 3D footstep + checkpoint audio clips
+            if (r.audio() && r.audio()->is_initialized()) {
+                footstep_clip_id = r.audio()->register_clip("proc://footstep_armored", make_synth_tone(125.0f, 0.12f, 24.0f));
+                chime_clip_id = r.audio()->register_clip("proc://checkpoint_chime", make_synth_tone(660.0f, 0.25f, 10.0f));
+            }
+
+            // Configure Rank 12 Advanced Animation stack on Player:
+            //   - Layer 0: 2D BlendSpace (Idle / WalkForward / RunForward / StrafeLeft) + Root Motion
+            //   - Layer 1: Upper-body masked additive SaluteAdditive + VisorFlare morph boost
+            //   - 2-Bone IK (right arm -> PhysicsOrb) + 4-joint FABRIK IK (left arm -> ForgeBrazier)
+            //   - Deterministic footstep AnimEvents firing 3D AudioSystem voices
+            if (r.animation() && player_ent.is_valid()) {
+                if (const auto* sm = r.world().get<ecs::SkinnedMeshComponent>(player_ent)) {
+                    const uint64_t aid = sm->skeleton_asset_id;
+                    if (const auto* asset = r.animation()->get_skinned_asset(aid)) {
+                        const auto& skel = asset->skeleton;
+                        j_spine = skel.find_joint("Spine");
+                        j_sh_r = skel.find_joint("ShoulderR");
+                        j_el_r = skel.find_joint("ElbowR");
+                        j_hd_r = skel.find_joint("HandR");
+                        j_sh_l = skel.find_joint("ShoulderL");
+                        j_el_l = skel.find_joint("ElbowL");
+                        j_hd_l = skel.find_joint("HandL");
+
+                        // Attach footstep events to locomotion clips (1=Walk, 2=Run, 3=Strafe)
+                        for (uint32_t ci : {1u, 2u, 3u}) {
+                            if (ci < asset->clips.size()) {
+                                const float dur = asset->clips[ci].duration_sec;
+                                r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.25f, "footstep_l", 1.0f});
+                                r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.75f, "footstep_r", 1.0f});
+                            }
+                        }
+
+                        r.animation()->clear_layers(player_ent);
+
+                        // Layer 0: 2D locomotion blendspace over (speed, strafe)
+                        animation::AnimLayer loco{};
+                        loco.name = "Locomotion2D";
+                        loco.source = animation::AnimLayerSource::BlendSpace2D;
+                        loco.looping = true;
+                        loco.playing = true;
+                        loco.weight = 1.0f;
+                        loco.mask = animation::BoneMask::all(1.0f);
+                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.0f, 0.0f}, 0u, 1.0f});   // Idle
+                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.45f, 0.0f}, 1u, 1.0f});  // WalkForward
+                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{1.0f, 0.0f}, 2u, 1.0f});   // RunForward
+                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, -1.0f}, 3u, 1.0f}); // StrafeLeft
+                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, 1.0f}, 3u, 1.0f});  // StrafeRight
+                        loco.param_2d = {0.85f, 0.0f};
+                        r.animation()->add_layer(player_ent, std::move(loco));
+
+                        // Layer 1: Upper-body masked additive layer
+                        if (j_spine >= 0 && asset->clips.size() > 4u) {
+                            animation::AnimLayer upper{};
+                            upper.name = "UpperBodySaluteAdditive";
+                            upper.source = animation::AnimLayerSource::Clip;
+                            upper.clip_index = 4u;
+                            upper.looping = true;
+                            upper.playing = true;
+                            upper.additive = true;
+                            upper.weight = 0.25f;
+                            upper.mask = animation::BoneMask::from_subtree(skel, static_cast<uint32_t>(j_spine), 1.0f);
+                            r.animation()->add_layer(player_ent, std::move(upper));
+                        }
+
+                        // Enable wrap-safe root motion extraction on Root joint (index 0)
+                        r.animation()->set_root_motion_config(player_ent, animation::RootMotionConfig{
+                            .enabled = true,
+                            .root_joint_index = 0u,
+                            .extract_xz = true,
+                            .extract_y = false,
+                            .extract_yaw = true,
+                            .zero_extracted_in_pose = true
+                        });
+
+                        // Configure 2-Bone IK on right arm (ShoulderR -> ElbowR -> HandR)
+                        if (j_sh_r >= 0 && j_el_r >= 0 && j_hd_r >= 0) {
+                            ik2_idx = r.animation()->add_two_bone_ik(player_ent, animation::TwoBoneIkParams{
+                                .root_joint = static_cast<uint32_t>(j_sh_r),
+                                .mid_joint = static_cast<uint32_t>(j_el_r),
+                                .end_joint = static_cast<uint32_t>(j_hd_r),
+                                .target_pos = Vec3(0.95f, 0.72f, 0.20f),
+                                .pole_target = Vec3(0.60f, 0.55f, -0.80f),
+                                .use_pole_target = true,
+                                .weight = 1.0f
+                            });
+                        }
+
+                        // Configure 4-joint FABRIK IK with cone limits on left arm chain
+                        if (j_spine >= 0 && j_sh_l >= 0 && j_el_l >= 0 && j_hd_l >= 0) {
+                            animation::FabrikIkParams fparams{};
+                            fparams.chain_joints = {
+                                static_cast<uint32_t>(j_spine),
+                                static_cast<uint32_t>(j_sh_l),
+                                static_cast<uint32_t>(j_el_l),
+                                static_cast<uint32_t>(j_hd_l)
+                            };
+                            fparams.target_pos = Vec3(-0.92f, 0.65f, 0.25f);
+                            fparams.tolerance = 1e-4f;
+                            fparams.max_iterations = 24u;
+                            fparams.weight = 0.85f;
+                            fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
+                            fabrik_idx = r.animation()->add_fabrik_ik(player_ent, std::move(fparams));
+                        }
+
+                        // Subscribe animation events -> spatial 3D AudioSystem footsteps
+                        r.animation()->add_event_callback([&](const animation::FiredAnimEvent& ev) {
+                            ++anim_events_fired;
+                            if (r.audio() && r.audio()->is_initialized() && footstep_clip_id != 0 &&
+                                (ev.name == "footstep_l" || ev.name == "footstep_r")) {
+                                const float pitch = (ev.name == "footstep_l") ? 0.96f : 1.05f;
+                                const auto vh = r.audio()->play_clip(
+                                    footstep_clip_id, 0.7f, pitch, false, true, last_pos, Vec3::zero(), 1.0f, 25.0f);
+                                if (vh != audio::kInvalidVoice) {
+                                    ++audio_voices_triggered;
+                                }
+                            }
+                        });
+
+                        if (opts.no_morph) {
+                            r.animation()->set_morph_weight_override(player_ent, 0u, 0.0f);
+                            r.animation()->set_morph_weight_override(player_ent, 1u, 0.0f);
+                        }
+                    }
+                }
+            }
+
+            // Build live Rank 9 HUD showing Rank 11 lighting + Rank 12 animation/IK/morph telemetry
             if (r.ui_context() != nullptr) {
                 auto& tree = r.ui().tree();
                 const auto panel = tree.create_panel("CitadelHud");
@@ -209,10 +386,10 @@ int main(int argc, char** argv) {
                     n->layout.anchor_min = {0.0f, 0.0f};
                     n->layout.anchor_max = {0.0f, 0.0f};
                     n->layout.offset_min = {14.0f, 14.0f};
-                    n->layout.size = {265.0f, 76.0f};
+                    n->layout.size = {295.0f, 96.0f};
                     n->layout.padding = ui::UiEdges::all(10.0f);
                     n->layout.flex_direction = ui::FlexDirection::Column;
-                    n->layout.gap = 6.0f;
+                    n->layout.gap = 5.0f;
                     n->style.bg_color = ui::UiColor::from_rgba8(14, 20, 34, 215);
                     n->style.border_color = ui::UiColor::from_rgba8(80, 185, 240, 230);
                     n->style.border_width = 1.5f;
@@ -225,9 +402,13 @@ int main(int argc, char** argv) {
                 if (auto* n = tree.get(status_label)) {
                     n->style.text_color = ui::UiColor::from_rgba8(180, 235, 255, 255);
                 }
+                anim_label = tree.create_label("HudAnim", "ANIM: BS2D + IK + ROOT MOTION", 11.0f, panel);
+                if (auto* n = tree.get(anim_label)) {
+                    n->style.text_color = ui::UiColor::from_rgba8(170, 245, 205, 255);
+                }
                 progress_bar = tree.create_progress_bar("HudCharge", 0.25f, panel);
                 if (auto* n = tree.get(progress_bar)) {
-                    n->layout.size = {240.0f, 12.0f};
+                    n->layout.size = {270.0f, 12.0f};
                     n->style.fill_color = ui::UiColor::from_rgba8(60, 220, 140, 255);
                 }
             }
@@ -236,18 +417,39 @@ int main(int argc, char** argv) {
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
             elapsed_sim += fixed_dt;
 
-            // Move player across courtyard through CheckpointGate toward PhysicsOrb
-            Vec3 move_vel(0.0f, -6.0f, 0.0f);
+            // Update Rank 12 2D BlendSpace parameters (speed, strafe)
+            float desired_speed = 0.0f;
+            float desired_strafe = 0.0f;
             if (opts.headless) {
-                if (elapsed_sim < 0.75f) {
-                    move_vel.x = 4.2f;
+                if (elapsed_sim < 0.78f) {
+                    desired_speed = 0.90f;
+                    desired_strafe = 0.0f;
+                } else {
+                    desired_speed = 0.15f;
+                    desired_strafe = -0.25f;
                 }
             } else {
                 const auto& inp = r.input();
-                if (inp.is_pressed(platform::ActionId::MoveRight)) move_vel.x += 4.5f;
-                if (inp.is_pressed(platform::ActionId::MoveLeft))  move_vel.x -= 4.5f;
-                if (inp.is_pressed(platform::ActionId::MoveForward)) move_vel.z -= 4.5f;
-                if (inp.is_pressed(platform::ActionId::MoveBackward)) move_vel.z += 4.5f;
+                if (inp.is_pressed(platform::ActionId::MoveRight)) desired_speed = 0.90f;
+                if (inp.is_pressed(platform::ActionId::MoveForward)) desired_strafe = -0.85f;
+                if (inp.is_pressed(platform::ActionId::MoveBackward)) desired_strafe = 0.85f;
+            }
+
+            Vec3 move_vel(0.0f, -6.0f, 0.0f);
+            if (r.animation() && player_ent.is_valid()) {
+                if (auto* loco = r.animation()->get_layer(player_ent, 0u)) {
+                    loco->param_2d = {desired_speed, desired_strafe};
+                }
+                // Consume wrap-safe root motion delta extracted by AnimationSystem in this fixed tick!
+                const animation::RootMotionDelta rm = r.animation()->consume_root_motion(player_ent);
+                root_motion_dist += length(rm.delta_pos);
+                Quat player_rot = Quat::identity();
+                if (const auto* tf = r.world().get<ecs::TransformComponent>(player_ent)) {
+                    player_rot = tf->rotation;
+                }
+                const Vec3 rm_vel = animation::compute_root_motion_world_velocity(rm, player_rot, fixed_dt);
+                move_vel.x = rm_vel.x;
+                move_vel.z = rm_vel.z;
             }
 
             if (player_ent.is_valid() && r.world().is_alive(player_ent)) {
@@ -257,14 +459,25 @@ int main(int argc, char** argv) {
                     tf->position = res.final_pos.to_float3();
                     tf->dirty = true;
                 }
+
                 // Detect checkpoint trigger crossing
                 if (!checkpoint_reached && last_pos.x >= -1.0f) {
                     checkpoint_reached = true;
-                    // Give the clearcoat PhysicsOrb a celebratory nudge!
                     if (orb_ent.is_valid()) {
                         if (const auto* rb = r.world().get<ecs::RigidBodyDescComponent>(orb_ent);
                             rb && rb->body_handle != physics::kInvalidBody) {
                             r.physics().apply_impulse(rb->body_handle, Vec3(1.8f, 2.2f, -0.6f));
+                        }
+                    }
+                    if (r.audio() && r.audio()->is_initialized() && chime_clip_id != 0) {
+                        const auto vh = r.audio()->play_clip(chime_clip_id, 0.85f, 1.0f, false, true, last_pos);
+                        if (vh != audio::kInvalidVoice) {
+                            ++audio_voices_triggered;
+                        }
+                    }
+                    if (r.animation()) {
+                        if (auto* upper = r.animation()->get_layer(player_ent, 1u)) {
+                            upper->weight = 0.95f;
                         }
                     }
                     if (r.ui_context() != nullptr) {
@@ -277,12 +490,75 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+
+                // Update 2-Bone IK (right arm aiming toward PhysicsOrb) and FABRIK IK (left arm toward ForgeBrazier)
+                if (r.animation()) {
+                    const Mat4 player_m = Mat4::trs(last_pos, Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+                    if (ik2_idx != SIZE_MAX && orb_ent.is_valid()) {
+                        if (const auto* orb_tf = r.world().get<ecs::TransformComponent>(orb_ent)) {
+                            const Vec3 orb_local = animation::world_to_skeleton_point(player_m, Vec3(orb_tf->position));
+                            const Vec3 sh_origin(0.34f, 0.57f, 0.0f);
+                            const Vec3 to_orb = orb_local - sh_origin;
+                            const float d = length(to_orb);
+                            const Vec3 dir = (d > 1e-4f) ? (to_orb * (1.0f / d)) : Vec3(1.0f, 0.0f, 0.0f);
+                            // Reach along exact vector toward orb inside arm envelope (max reach 0.84m -> clamp 0.72m)
+                            const Vec3 target_local = sh_origin + dir * std::min(d, 0.72f);
+                            (void)r.animation()->set_two_bone_ik(player_ent, ik2_idx, animation::TwoBoneIkParams{
+                                .root_joint = static_cast<uint32_t>(j_sh_r),
+                                .mid_joint = static_cast<uint32_t>(j_el_r),
+                                .end_joint = static_cast<uint32_t>(j_hd_r),
+                                .target_pos = target_local,
+                                .pole_target = Vec3(0.50f, 0.50f, -0.90f),
+                                .use_pole_target = true,
+                                .weight = 1.0f
+                            });
+                        }
+                    }
+                    if (fabrik_idx != SIZE_MAX && brazier_ent.is_valid()) {
+                        if (const auto* br_tf = r.world().get<ecs::TransformComponent>(brazier_ent)) {
+                            const Vec3 br_local = animation::world_to_skeleton_point(player_m, Vec3(br_tf->position));
+                            const Vec3 sp_origin(0.0f, 0.25f, 0.0f);
+                            const Vec3 to_br = br_local - sp_origin;
+                            const float d = length(to_br);
+                            const Vec3 dir = (d > 1e-4f) ? (to_br * (1.0f / d)) : Vec3(-1.0f, 0.4f, 0.0f);
+                            const Vec3 target_local = sp_origin + dir * std::min(d, 0.95f);
+                            animation::FabrikIkParams fparams{};
+                            fparams.chain_joints = {
+                                static_cast<uint32_t>(j_spine),
+                                static_cast<uint32_t>(j_sh_l),
+                                static_cast<uint32_t>(j_el_l),
+                                static_cast<uint32_t>(j_hd_l)
+                            };
+                            fparams.target_pos = target_local;
+                            fparams.tolerance = 1e-4f;
+                            fparams.max_iterations = 24u;
+                            fparams.weight = 0.85f;
+                            fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
+                            (void)r.animation()->set_fabrik_ik(player_ent, fabrik_idx, fparams);
+                        }
+                    }
+                    if (opts.no_morph) {
+                        r.animation()->set_morph_weight_override(player_ent, 0u, 0.0f);
+                        r.animation()->set_morph_weight_override(player_ent, 1u, 0.0f);
+                    }
+                }
             }
 
             // Subtle warm forge brazier flicker (real-time dynamic Rank 11 shadow-casting point light)
             if (brazier_ent.is_valid() && r.world().is_alive(brazier_ent)) {
                 if (auto* pl = r.world().get<ecs::PointLightComponent>(brazier_ent)) {
                     pl->intensity = (checkpoint_reached ? 26.0f : 22.0f) + 2.5f * std::sin(elapsed_sim * 9.0f);
+                }
+            }
+
+            if (r.ui_context() != nullptr && r.animation() && player_ent.is_valid()) {
+                const auto mw = r.animation()->entity_morph_weights(player_ent);
+                const float w0 = mw.empty() ? 0.0f : mw[0];
+                if (auto* albl = r.ui().tree().get(anim_label)) {
+                    char buf[96]{};
+                    std::snprintf(buf, sizeof(buf), "STEPS:%u | MORPH:%.2f | RM:%.1fm",
+                                  anim_events_fired, w0, root_motion_dist);
+                    albl->text = buf;
                 }
             }
         };
@@ -293,8 +569,16 @@ int main(int argc, char** argv) {
         }
 
         runtime::ReplayRecorder recorder;
-        if (!opts.replay_out_path.empty()) {
-            recorder.begin(11u, rt.clock().fixed_dt(),
+        runtime::ReplayPlayer player;
+        if (!opts.replay_in_path.empty()) {
+            if (auto st = player.load(opts.replay_in_path); !st) {
+                core::log_error("StratumDemo", "Replay load failed: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
+            rt.set_replay_player(&player);
+        } else if (!opts.replay_out_path.empty()) {
+            recorder.begin(12u, rt.clock().fixed_dt(),
                            runtime::compute_text_hash(scene_path.filename().string()), 1u);
             rt.set_replay_recorder(&recorder);
         }
@@ -324,13 +608,30 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (!opts.replay_out_path.empty()) {
+        if (!opts.replay_in_path.empty()) {
+            const auto& vr = player.verify_result();
+            replay_verified = (vr.matched && vr.checkpoints_checked > 0u);
+            rt.set_replay_player(nullptr);
+        } else if (!opts.replay_out_path.empty()) {
             recorder.finish();
             rt.set_replay_recorder(nullptr);
             if (auto st = recorder.save(opts.replay_out_path); !st) {
                 core::log_error("StratumDemo", "Replay save failed: {}", st.error().message);
                 rt.shutdown();
                 return 1;
+            }
+        }
+
+        if (rt.animation() && player_ent.is_valid()) {
+            if (ik2_idx != SIZE_MAX) {
+                last_ik2_err = rt.animation()->last_two_bone_ik_result(player_ent, ik2_idx).final_error;
+            }
+            if (fabrik_idx != SIZE_MAX) {
+                last_fabrik_err = rt.animation()->last_fabrik_ik_result(player_ent, fabrik_idx).final_error;
+            }
+            const auto mw = rt.animation()->entity_morph_weights(player_ent);
+            if (!mw.empty()) {
+                final_morph_w0 = mw[0];
             }
         }
 
@@ -341,15 +642,29 @@ int main(int argc, char** argv) {
 
     const uint64_t live_bytes = MemoryTracker::total_live_bytes();
     std::printf(
-        "StratumDemo | adv_lighting=%s | local_lights=%u | player_disp=%.2f | checkpoint=%s | live_bytes=%llu\n",
+        "StratumDemo | adv_lighting=%s | local_lights=%u | player_disp=%.2f | root_motion_dist=%.2f | "
+        "ik2_err=%.5f | fabrik_err=%.5f | anim_events=%u | audio_voices=%u | morph_w=%.2f | "
+        "checkpoint=%s | replay_ok=%s | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
+        root_motion_dist,
+        last_ik2_err,
+        last_fabrik_err,
+        anim_events_fired,
+        audio_voices_triggered,
+        final_morph_w0,
         checkpoint_reached ? "true" : "false",
+        replay_verified ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
-    if (live_bytes != 0ULL) {
-        std::fprintf(stderr, "Memory leak detected in stratum_demo: %llu bytes live\n",
-                     static_cast<unsigned long long>(live_bytes));
+    if (live_bytes != 0ULL || !replay_verified) {
+        if (live_bytes != 0ULL) {
+            std::fprintf(stderr, "Memory leak detected in stratum_demo: %llu bytes live\n",
+                         static_cast<unsigned long long>(live_bytes));
+        }
+        if (!replay_verified) {
+            std::fprintf(stderr, "Replay verification failed in stratum_demo\n");
+        }
         return 1;
     }
 

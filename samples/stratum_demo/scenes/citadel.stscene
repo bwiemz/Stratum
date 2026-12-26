@@ -46,12 +46,12 @@ scene "StratumDemoCitadel" {
     physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 2.5, 0.6] }
   }
 
-  # Playable Character (Rank 7 CharacterController) + Checkpoint Trigger + Dynamic Clearcoat Orb
+  # Playable Character (Rank 7 CharacterController + Rank 12 Rigged/Morphed Guardian) + Checkpoint + Dynamic Clearcoat Orb
   entity "Player" {
     pos: [-3.5, 1.05, 1.5]
-    mesh: "proc://capsule"
     material: { albedo: [0.22, 0.72, 0.96, 1.0], metallic: 0.35, roughness: 0.28, clearcoat: 0.8, clearcoat_roughness: 0.08 }
     character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 1 }
+    skeleton: { uri: "../assets/guardian.glb", clip: 0, speed: 1.0, playing: true, looping: true }
   }
   entity "CheckpointGate" {
     pos: [-0.5, 1.4, 1.5], scale: [1.2, 2.8, 3.2]

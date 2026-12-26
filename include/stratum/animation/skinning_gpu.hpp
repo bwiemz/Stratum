@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/animation/gltf_skin.hpp"
 #include "stratum/animation/skeleton.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
@@ -17,7 +18,8 @@ namespace stratum::animation {
 class GpuSkinningSystem {
 public:
     static constexpr uint32_t kMaxFramesInFlight = 2;
-    static constexpr uint32_t kDefaultPaletteCapacity = 4096; // Mat4s per frame slot (256 KiB)
+    static constexpr uint32_t kDefaultPaletteCapacity = 4096;     // Mat4s per frame slot (256 KiB)
+    static constexpr uint32_t kDefaultMorphWeightCapacity = 1024; // floats per frame slot (4 KiB)
 
     GpuSkinningSystem() = default;
     ~GpuSkinningSystem();
@@ -30,23 +32,28 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
-    // Uploads device-local rest-pose SkinnedVertex buffer for an asset.
+    // Uploads device-local rest-pose SkinnedVertex buffer and optional target-major MorphTargetData SSBO.
     [[nodiscard]] Status upload_rest_mesh(uint64_t asset_id,
-                                          std::span<const SkinnedVertex> vertices);
+                                          std::span<const SkinnedVertex> vertices,
+                                          const MorphTargetData* morph_targets = nullptr);
     void release_rest_mesh(uint64_t asset_id) noexcept;
     [[nodiscard]] uint32_t rest_vertex_count(uint64_t asset_id) const noexcept;
+    [[nodiscard]] uint32_t rest_morph_target_count(uint64_t asset_id) const noexcept;
 
-    // Resets per-frame palette cursor and ensures capacity before recording frame dispatches.
-    [[nodiscard]] Status begin_frame(uint32_t frame_slot, uint32_t min_palette_matrices = 0);
+    // Resets per-frame palette & morph weight cursors and ensures capacity before recording frame dispatches.
+    [[nodiscard]] Status begin_frame(uint32_t frame_slot,
+                                     uint32_t min_palette_matrices = 0,
+                                     uint32_t min_morph_weights = 0);
 
-    // Records skinning compute dispatch transforming rest vertices into (dst_buf, dst_byte_offset)
-    // as PackedVertex elements.
+    // Records skinning (+ optional weighted morph target) compute dispatch transforming rest vertices
+    // into (dst_buf, dst_byte_offset) as PackedVertex elements.
     [[nodiscard]] Status dispatch(VkCommandBuffer cmd,
                                   uint32_t frame_slot,
                                   uint64_t asset_id,
                                   std::span<const Mat4> skin_matrices,
                                   VkBuffer dst_buf,
-                                  VkDeviceSize dst_byte_offset = 0);
+                                  VkDeviceSize dst_byte_offset = 0,
+                                  std::span<const float> morph_weights = {});
 
     // Convenience barrier helper for standalone callers reading dst_buf after dispatch in the same cmd.
     void insert_post_skinning_barrier(VkCommandBuffer cmd,
@@ -59,13 +66,19 @@ public:
 private:
     struct RestMeshGpu {
         rhi::GpuBuffer buffer{};
+        rhi::GpuBuffer morph_buf{};
         uint32_t vertex_count = 0;
+        uint32_t morph_target_count = 0;
     };
 
     struct FramePalette {
         rhi::GpuBuffer palette_buf{};
         uint32_t capacity = 0;
         uint32_t cursor = 0;
+
+        rhi::GpuBuffer morph_weight_buf{};
+        uint32_t morph_capacity = 0;
+        uint32_t morph_cursor = 0;
     };
 
     struct DescKey {
@@ -74,6 +87,8 @@ private:
         VkBuffer palette_buf = VK_NULL_HANDLE;
         VkBuffer dst_buf = VK_NULL_HANDLE;
         VkDeviceSize dst_bind_offset = 0;
+        VkBuffer morph_buf = VK_NULL_HANDLE;
+        VkBuffer morph_weight_buf = VK_NULL_HANDLE;
 
         bool operator==(const DescKey&) const = default;
     };
@@ -83,7 +98,9 @@ private:
     };
 
     [[nodiscard]] Status ensure_palette_capacity(uint32_t frame_slot, uint32_t min_matrices);
+    [[nodiscard]] Status ensure_morph_weight_capacity(uint32_t frame_slot, uint32_t min_weights);
     [[nodiscard]] Result<uint32_t> push_palette(uint32_t frame_slot, std::span<const Mat4> matrices);
+    [[nodiscard]] Result<uint32_t> push_morph_weights(uint32_t frame_slot, std::span<const float> weights, uint32_t target_count);
     [[nodiscard]] Result<VkDescriptorSet> acquire_descriptor_set(const DescKey& key);
     [[nodiscard]] Status allocate_descriptor_pool();
 
@@ -91,6 +108,8 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+
+    rhi::GpuBuffer dummy_morph_buf_{};
 
     std::vector<VkDescriptorPool> desc_pools_;
     uint32_t current_pool_remaining_ = 0;

@@ -14,6 +14,7 @@
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
+#include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <algorithm>
@@ -648,6 +649,254 @@ STRATUM_TEST(regression_cyclic_skeleton_and_gltf_node_rejection) {
         }
     }
 
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank12_gpu_morph_targets_skinning_parity_and_render_diff) {
+    TempDirGuard tmp("anim_rank12_gpu_morph");
+    const fs::path ppm_w0 = tmp.path / "morph_w0.ppm";
+    const fs::path ppm_w1 = tmp.path / "morph_w1.ppm";
+
+    // Build self-contained glTF 2.0 rigged + morphed quad (1 morph target expanding silhouette + tilting normal)
+    std::string morphed_gltf;
+    {
+        std::vector<uint8_t> bin;
+        auto push = [&](const void* ptr, size_t sz) -> size_t {
+            while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            bin.insert(bin.end(), b, b + sz);
+            return off;
+        };
+
+        const float pos[12] = {
+            -0.45f, 0.0f, 0.0f,
+             0.45f, 0.0f, 0.0f,
+             0.45f, 0.9f, 0.0f,
+            -0.45f, 0.9f, 0.0f,
+        };
+        const float nrm[12] = {
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f,
+        };
+        const float m0_pos[12] = {
+            -0.95f, 0.0f, 0.35f,
+             0.95f, 0.0f, 0.35f,
+             0.95f, 1.2f, 0.35f,
+            -0.95f, 1.2f, 0.35f,
+        };
+        const float m0_nrm[12] = {
+            0.0f, 0.7f, 0.0f,
+            0.0f, 0.7f, 0.0f,
+            0.0f, 0.7f, 0.0f,
+            0.0f, 0.7f, 0.0f,
+        };
+        const uint16_t j0[16] = {0,0,0,0, 0,0,0,0, 1,0,0,0, 1,0,0,0};
+        const float w0[16] = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
+        const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        const float ibm[32] = {
+            1,0,0,0, 0,1,0,0, 0,0,1,0,  0, 0, 0, 1,
+            1,0,0,0, 0,1,0,0, 0,0,1,0,  0,-0.45f,0,1
+        };
+        const float times[2] = {0.0f, 1.0f};
+        const float mw_keys[2] = {0.0f, 1.0f};
+
+        const size_t o_pos = push(pos, sizeof(pos));
+        const size_t o_nrm = push(nrm, sizeof(nrm));
+        const size_t o_m0p = push(m0_pos, sizeof(m0_pos));
+        const size_t o_m0n = push(m0_nrm, sizeof(m0_nrm));
+        const size_t o_j0  = push(j0, sizeof(j0));
+        const size_t o_w0  = push(w0, sizeof(w0));
+        const size_t o_idx = push(idx, sizeof(idx));
+        const size_t o_ibm = push(ibm, sizeof(ibm));
+        const size_t o_t   = push(times, sizeof(times));
+        const size_t o_mw  = push(mw_keys, sizeof(mw_keys));
+
+        const std::string b64 = base64_encode(bin);
+        char buf[4096]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            R"({
+              "asset": { "version": "2.0" },
+              "buffers": [{ "uri": "data:application/octet-stream;base64,%s", "byteLength": %zu }],
+              "bufferViews": [
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu },
+                { "buffer": 0, "byteOffset": %zu, "byteLength": %zu }
+              ],
+              "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 4, "componentType": 5123, "count": 4, "type": "VEC4" },
+                { "bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC4" },
+                { "bufferView": 6, "componentType": 5123, "count": 6, "type": "SCALAR" },
+                { "bufferView": 7, "componentType": 5126, "count": 2, "type": "MAT4" },
+                { "bufferView": 8, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 9, "componentType": 5126, "count": 2, "type": "SCALAR" }
+              ],
+              "nodes": [
+                { "name": "Root", "children": [1] },
+                { "name": "Top", "translation": [0, 0.45, 0] },
+                { "name": "MorphedMesh", "mesh": 0, "skin": 0 }
+              ],
+              "skins": [{ "joints": [0, 1], "inverseBindMatrices": 7 }],
+              "meshes": [{
+                "name": "MorphBanner",
+                "weights": [0.0],
+                "extras": { "targetNames": ["Expand"] },
+                "primitives": [{
+                  "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 4, "WEIGHTS_0": 5 },
+                  "indices": 6,
+                  "targets": [{ "POSITION": 2, "NORMAL": 3 }]
+                }]
+              }],
+              "animations": [{
+                "name": "ExpandAnim",
+                "samplers": [{ "input": 8, "interpolation": "LINEAR", "output": 9 }],
+                "channels": [{ "sampler": 0, "target": { "node": 2, "path": "weights" } }]
+              }]
+            })",
+            b64.c_str(), bin.size(),
+            o_pos, sizeof(pos), o_nrm, sizeof(nrm), o_m0p, sizeof(m0_pos), o_m0n, sizeof(m0_nrm),
+            o_j0, sizeof(j0), o_w0, sizeof(w0), o_idx, sizeof(idx), o_ibm, sizeof(ibm),
+            o_t, sizeof(times), o_mw, sizeof(mw_keys));
+        morphed_gltf = buf;
+    }
+
+    {
+        auto parsed = parse_gltf_skinned(morphed_gltf);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        SkinnedMeshAsset asset = std::move(*parsed);
+        STRATUM_EXPECT_EQ(asset.morph_targets.target_count, 1u);
+
+        // 1. Direct GPU compute readback vs CPU parity with Vulkan validation enabled
+        {
+            rhi::VkContext vk_ctx;
+            rhi::VkContextConfig vcfg{};
+            vcfg.enable_validation = true;
+            STRATUM_EXPECT_TRUE(vk_ctx.init(vcfg).has_value());
+
+            GpuSkinningSystem gpu;
+            STRATUM_EXPECT_TRUE(gpu.init(vk_ctx).has_value());
+            STRATUM_EXPECT_TRUE(gpu.upload_rest_mesh(77u, asset.skinned_vertices, &asset.morph_targets).has_value());
+            STRATUM_EXPECT_EQ(gpu.rest_morph_target_count(77u), 1u);
+
+            const VkDeviceSize out_bytes = asset.skinned_vertices.size() * sizeof(assets::PackedVertex);
+            auto out_buf_res = vk_ctx.create_buffer(
+                out_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            STRATUM_EXPECT_TRUE(out_buf_res.has_value());
+            rhi::GpuBuffer out_buf = *out_buf_res;
+
+            // Combine bone rotation on Top joint + morph weight 0.85
+            std::vector<PoseTrs> pose(2);
+            asset.skeleton.fill_rest_pose(pose);
+            pose[1].rotation = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), radians(25.0f));
+            std::array<Mat4, 2> skin_mats{};
+            compute_skin_matrices(asset.skeleton, pose, skin_mats);
+            const std::array<float, 1> mweights = {0.85f};
+
+            STRATUM_EXPECT_TRUE(gpu.begin_frame(0u, 2u, 1u).has_value());
+            STRATUM_EXPECT_TRUE(vk_ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                STRATUM_EXPECT_TRUE(gpu.dispatch(cmd, 0u, 77u, skin_mats, out_buf.buffer, 0u, mweights).has_value());
+                gpu.insert_post_skinning_barrier(cmd, out_buf.buffer);
+            }).has_value());
+
+            std::vector<assets::PackedVertex> gpu_verts(asset.skinned_vertices.size());
+            std::memcpy(gpu_verts.data(), out_buf.alloc.mapped, out_bytes);
+
+            std::vector<assets::PackedVertex> cpu_verts(asset.skinned_vertices.size());
+            apply_morph_and_skin_cpu(asset.skinned_vertices, &asset.morph_targets, mweights, skin_mats, cpu_verts);
+
+            for (size_t i = 0; i < cpu_verts.size(); ++i) {
+                STRATUM_EXPECT_NEAR(gpu_verts[i].pos[0], cpu_verts[i].pos[0], 1e-3f);
+                STRATUM_EXPECT_NEAR(gpu_verts[i].pos[1], cpu_verts[i].pos[1], 1e-3f);
+                STRATUM_EXPECT_NEAR(gpu_verts[i].pos[2], cpu_verts[i].pos[2], 1e-3f);
+                const Vec3 gn(assets::decode_oct_snorm16x2(gpu_verts[i].normal_oct));
+                const Vec3 cn(assets::decode_oct_snorm16x2(cpu_verts[i].normal_oct));
+                STRATUM_EXPECT_TRUE(dot(gn, cn) > 0.999f);
+            }
+
+            STRATUM_EXPECT_EQ(vk_ctx.validation_error_count(), 0ULL);
+            vk_ctx.destroy_buffer(out_buf);
+            gpu.shutdown();
+            vk_ctx.shutdown();
+        }
+
+        // 2. Full Renderer + AnimationSystem headless render diff: morph weight 0.0 vs 1.0
+        {
+            ecs::World world;
+            assets::AssetRegistry registry;
+            render::Renderer renderer;
+            render::RendererConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.width = 320;
+            rcfg.height = 240;
+            rcfg.enable_validation = true;
+            STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+            AnimationSystem anim;
+            STRATUM_EXPECT_TRUE(anim.init(renderer).has_value());
+            const uint64_t aid = anim.register_skinned_asset("mem://morph_banner.gltf", asset, &registry);
+
+            ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 1.0f, 4.5f},
+                .rotation = make_look_at_quat({0.0f, 1.0f, 4.5f}, {0.0f, 0.9f, 0.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 100.0f, true});
+
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.3f, -0.8f, -0.5f}, {1.0f, 0.98f, 0.95f}, 3.2f});
+
+            ecs::Entity ent = world.create_entity();
+            world.add_component(ent, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}});
+            world.add_component(ent, ecs::MeshRendererComponent{.mesh_asset_id = aid, .visible = true});
+            world.add_component(ent, ecs::MaterialComponent{.base_color = {0.2f, 0.78f, 0.95f, 1.0f}, .roughness = 0.35f});
+            world.add_component(ent, ecs::SkinnedMeshComponent{
+                .skeleton_asset_id = aid, .active_clip_index = 0u, .playing = false, .looping = false
+            });
+            ecs::propagate_transforms(world);
+            anim.register_with_renderer(renderer, &world);
+
+            // Render at morph weight 0.0
+            anim.set_morph_weight_override(ent, 0u, 0.0f);
+            anim.update(world, 0.016f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, registry).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_w0).has_value());
+
+            // Render at morph weight 1.0
+            anim.set_morph_weight_override(ent, 0u, 1.0f);
+            anim.update(world, 0.016f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, registry).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_w1).has_value());
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            anim.detach_renderer();
+            anim.shutdown();
+            renderer.shutdown();
+        }
+    }
+
+    auto cmp = stratum::test::compare_ppm(ppm_w0, ppm_w1);
+    STRATUM_EXPECT_TRUE(cmp.has_value());
+    STRATUM_EXPECT_TRUE(cmp->dimensions_match);
+    STRATUM_EXPECT_TRUE(cmp->ssim < 0.98); // Morph weight 0.0 -> 1.0 visibly expands & reshades banner!
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Animation).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

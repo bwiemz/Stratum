@@ -50,4 +50,17 @@ void blend_additive_masked(std::span<const PoseTrs> base,
                            const BoneMask& mask,
                            std::span<PoseTrs> out) noexcept;
 
+// Blends morph target weight vectors: out[i] = lerp(a[i], b[i], clamp(alpha, 0, 1)).
+void blend_morph_weights(std::span<const float> a,
+                         std::span<const float> b,
+                         float alpha,
+                         std::span<float> out) noexcept;
+
+// Additive morph target weights: out[i] = base[i] + clamp(weight, 0, 1) * (add[i] - ref[i]).
+void blend_morph_weights_additive(std::span<const float> base,
+                                  std::span<const float> additive_weights,
+                                  std::span<const float> reference_weights,
+                                  float weight,
+                                  std::span<float> out) noexcept;
+
 } // namespace stratum::animation

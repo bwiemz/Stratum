@@ -16,9 +16,13 @@ struct SkinPushConstants {
     uint32_t vertex_count = 0;
     uint32_t palette_offset = 0;
     uint32_t dst_vertex_offset = 0;
-    uint32_t pad = 0;
+    uint32_t morph_target_count = 0;
+    uint32_t morph_weight_offset = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+    uint32_t pad2 = 0;
 };
-static_assert(sizeof(SkinPushConstants) == 16);
+static_assert(sizeof(SkinPushConstants) == 32);
 
 constexpr uint32_t kSetsPerPool = 256;
 
@@ -31,6 +35,8 @@ size_t GpuSkinningSystem::DescKeyHash::operator()(const DescKey& k) const noexce
     h = hash_combine(h, std::bit_cast<uint64_t>(k.palette_buf));
     h = hash_combine(h, std::bit_cast<uint64_t>(k.dst_buf));
     h = hash_combine(h, static_cast<uint64_t>(k.dst_bind_offset));
+    h = hash_combine(h, std::bit_cast<uint64_t>(k.morph_buf));
+    h = hash_combine(h, std::bit_cast<uint64_t>(k.morph_weight_buf));
     return static_cast<size_t>(h);
 }
 
@@ -48,14 +54,16 @@ Status GpuSkinningSystem::init(rhi::VkContext& ctx) {
     const auto& vk = ctx_->vk();
     VkDevice dev = ctx_->device();
 
-    const VkDescriptorSetLayoutBinding bindings[3] = {
+    const VkDescriptorSetLayoutBinding bindings[5] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 3;
+    dslci.bindingCount = 5;
     dslci.pBindings = bindings;
     if (vk.create_descriptor_set_layout(dev, &dslci, nullptr, &set_layout_) != VK_SUCCESS) {
         shutdown();
@@ -98,6 +106,21 @@ Status GpuSkinningSystem::init(rhi::VkContext& ctx) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create skinning compute pipeline"));
     }
 
+    // Create 32-byte dummy morph delta buffer so meshes without morph targets bind a valid SSBO
+    {
+        auto dummy_res = ctx_->create_buffer(
+            sizeof(MorphVertexDelta),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!dummy_res) {
+            shutdown();
+            return std::unexpected(dummy_res.error());
+        }
+        dummy_morph_buf_ = *dummy_res;
+        std::memset(dummy_morph_buf_.alloc.mapped, 0, sizeof(MorphVertexDelta));
+    }
+
     if (auto st = allocate_descriptor_pool(); !st) {
         shutdown();
         return st;
@@ -105,6 +128,10 @@ Status GpuSkinningSystem::init(rhi::VkContext& ctx) {
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = ensure_palette_capacity(i, kDefaultPaletteCapacity); !st) {
+            shutdown();
+            return st;
+        }
+        if (auto st = ensure_morph_weight_capacity(i, kDefaultMorphWeightCapacity); !st) {
             shutdown();
             return st;
         }
@@ -124,11 +151,20 @@ void GpuSkinningSystem::shutdown() noexcept {
         for (auto& [id, rm] : rest_meshes_) {
             (void)id;
             ctx_->destroy_buffer(rm.buffer);
+            if (rm.morph_buf.is_valid()) {
+                ctx_->destroy_buffer(rm.morph_buf);
+            }
+        }
+        if (dummy_morph_buf_.is_valid()) {
+            ctx_->destroy_buffer(dummy_morph_buf_);
         }
         for (FramePalette& fp : frames_) {
             ctx_->destroy_buffer(fp.palette_buf);
+            ctx_->destroy_buffer(fp.morph_weight_buf);
             fp.capacity = 0;
             fp.cursor = 0;
+            fp.morph_capacity = 0;
+            fp.morph_cursor = 0;
         }
         for (VkDescriptorPool pool : desc_pools_) {
             if (pool != VK_NULL_HANDLE && vk.destroy_descriptor_pool) {
@@ -150,6 +186,7 @@ void GpuSkinningSystem::shutdown() noexcept {
     desc_cache_.clear();
     desc_pools_.clear();
     current_pool_remaining_ = 0;
+    dummy_morph_buf_ = {};
     pipeline_ = VK_NULL_HANDLE;
     pipe_layout_ = VK_NULL_HANDLE;
     set_layout_ = VK_NULL_HANDLE;
@@ -159,7 +196,7 @@ void GpuSkinningSystem::shutdown() noexcept {
 
 Status GpuSkinningSystem::allocate_descriptor_pool() {
     const VkDescriptorPoolSize pool_size{
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 3u
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 5u
     };
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -212,8 +249,45 @@ Status GpuSkinningSystem::ensure_palette_capacity(uint32_t frame_slot, uint32_t 
     return {};
 }
 
+Status GpuSkinningSystem::ensure_morph_weight_capacity(uint32_t frame_slot, uint32_t min_weights) {
+    const uint32_t slot = frame_slot % kMaxFramesInFlight;
+    FramePalette& fp = frames_[slot];
+    const uint32_t req = std::max<uint32_t>(min_weights, kDefaultMorphWeightCapacity);
+    if (req <= fp.morph_capacity && fp.morph_weight_buf.is_valid()) {
+        return {};
+    }
+
+    const uint32_t new_cap = std::max<uint32_t>(req, fp.morph_capacity * 2u);
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(new_cap) * sizeof(float);
+
+    if (fp.morph_weight_buf.is_valid()) {
+        const VkBuffer old_buf = fp.morph_weight_buf.buffer;
+        for (auto it = desc_cache_.begin(); it != desc_cache_.end();) {
+            if (it->first.morph_weight_buf == old_buf) {
+                it = desc_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        ctx_->destroy_buffer(fp.morph_weight_buf);
+    }
+
+    auto res = ctx_->create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    fp.morph_weight_buf = *res;
+    fp.morph_capacity = new_cap;
+    return {};
+}
+
 Status GpuSkinningSystem::upload_rest_mesh(uint64_t asset_id,
-                                           std::span<const SkinnedVertex> vertices) {
+                                           std::span<const SkinnedVertex> vertices,
+                                           const MorphTargetData* morph_targets) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuSkinningSystem not initialized"));
     }
@@ -246,17 +320,66 @@ Status GpuSkinningSystem::upload_rest_mesh(uint64_t asset_id,
     }
     rhi::GpuBuffer dev_buf = *dev_res;
 
+    // Optional target-major morph delta buffer
+    rhi::GpuBuffer morph_dev_buf{};
+    uint32_t morph_target_count = 0;
+    const bool has_morph = (morph_targets != nullptr && !morph_targets->empty() &&
+                            morph_targets->vertex_count == vertices.size());
+    rhi::GpuBuffer morph_staging{};
+    VkDeviceSize morph_bytes = 0;
+    if (has_morph) {
+        morph_target_count = morph_targets->target_count;
+        morph_bytes = static_cast<VkDeviceSize>(morph_targets->deltas.size()) * sizeof(MorphVertexDelta);
+        auto mstg = ctx_->create_buffer(
+            morph_bytes,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!mstg) {
+            ctx_->destroy_buffer(staging);
+            ctx_->destroy_buffer(dev_buf);
+            return std::unexpected(mstg.error());
+        }
+        morph_staging = *mstg;
+        std::memcpy(morph_staging.alloc.mapped, morph_targets->deltas.data(), morph_bytes);
+
+        auto mdev = ctx_->create_buffer(
+            morph_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!mdev) {
+            ctx_->destroy_buffer(morph_staging);
+            ctx_->destroy_buffer(staging);
+            ctx_->destroy_buffer(dev_buf);
+            return std::unexpected(mdev.error());
+        }
+        morph_dev_buf = *mdev;
+    }
+
     Status st = ctx_->immediate_submit([&](VkCommandBuffer cmd) {
         VkBufferCopy cpy{0, 0, byte_size};
         ctx_->vk().cmd_copy_buffer(cmd, staging.buffer, dev_buf.buffer, 1, &cpy);
+        if (has_morph) {
+            VkBufferCopy mcpy{0, 0, morph_bytes};
+            ctx_->vk().cmd_copy_buffer(cmd, morph_staging.buffer, morph_dev_buf.buffer, 1, &mcpy);
+        }
     });
     ctx_->destroy_buffer(staging);
+    if (morph_staging.is_valid()) {
+        ctx_->destroy_buffer(morph_staging);
+    }
     if (!st) {
         ctx_->destroy_buffer(dev_buf);
+        if (morph_dev_buf.is_valid()) {
+            ctx_->destroy_buffer(morph_dev_buf);
+        }
         return st;
     }
 
-    rest_meshes_.emplace(asset_id, RestMeshGpu{dev_buf, static_cast<uint32_t>(vertices.size())});
+    rest_meshes_.emplace(asset_id, RestMeshGpu{
+        dev_buf, morph_dev_buf, static_cast<uint32_t>(vertices.size()), morph_target_count
+    });
     return {};
 }
 
@@ -266,8 +389,10 @@ void GpuSkinningSystem::release_rest_mesh(uint64_t asset_id) noexcept {
         return;
     }
     const VkBuffer old_buf = it->second.buffer.buffer;
+    const VkBuffer old_mbuf = it->second.morph_buf.buffer;
     for (auto dit = desc_cache_.begin(); dit != desc_cache_.end();) {
-        if (dit->first.rest_buf == old_buf) {
+        if (dit->first.rest_buf == old_buf ||
+            (old_mbuf != VK_NULL_HANDLE && dit->first.morph_buf == old_mbuf)) {
             dit = desc_cache_.erase(dit);
         } else {
             ++dit;
@@ -275,6 +400,9 @@ void GpuSkinningSystem::release_rest_mesh(uint64_t asset_id) noexcept {
     }
     if (ctx_ && ctx_->is_initialized()) {
         ctx_->destroy_buffer(it->second.buffer);
+        if (it->second.morph_buf.is_valid()) {
+            ctx_->destroy_buffer(it->second.morph_buf);
+        }
     }
     rest_meshes_.erase(it);
 }
@@ -284,13 +412,24 @@ uint32_t GpuSkinningSystem::rest_vertex_count(uint64_t asset_id) const noexcept 
     return (it != rest_meshes_.end()) ? it->second.vertex_count : 0u;
 }
 
-Status GpuSkinningSystem::begin_frame(uint32_t frame_slot, uint32_t min_palette_matrices) {
+uint32_t GpuSkinningSystem::rest_morph_target_count(uint64_t asset_id) const noexcept {
+    auto it = rest_meshes_.find(asset_id);
+    return (it != rest_meshes_.end()) ? it->second.morph_target_count : 0u;
+}
+
+Status GpuSkinningSystem::begin_frame(uint32_t frame_slot,
+                                      uint32_t min_palette_matrices,
+                                      uint32_t min_morph_weights) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuSkinningSystem not initialized"));
     }
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
     frames_[slot].cursor = 0;
-    return ensure_palette_capacity(slot, min_palette_matrices);
+    frames_[slot].morph_cursor = 0;
+    if (auto st = ensure_palette_capacity(slot, min_palette_matrices); !st) {
+        return st;
+    }
+    return ensure_morph_weight_capacity(slot, min_morph_weights);
 }
 
 Result<uint32_t> GpuSkinningSystem::push_palette(uint32_t frame_slot,
@@ -321,6 +460,35 @@ Result<uint32_t> GpuSkinningSystem::push_palette(uint32_t frame_slot,
     return offset;
 }
 
+Result<uint32_t> GpuSkinningSystem::push_morph_weights(uint32_t frame_slot,
+                                                       std::span<const float> weights,
+                                                       uint32_t target_count) {
+    if (target_count == 0u) {
+        return 0u;
+    }
+    const uint32_t slot = frame_slot % kMaxFramesInFlight;
+    FramePalette& fp = frames_[slot];
+    if (fp.morph_cursor + target_count > fp.morph_capacity) {
+        if (fp.morph_cursor == 0) {
+            if (auto st = ensure_morph_weight_capacity(slot, target_count); !st) {
+                return std::unexpected(st.error());
+            }
+        } else {
+            return std::unexpected(make_error(
+                ErrorCode::OutOfMemory,
+                "Per-frame morph weight buffer exhausted; call begin_frame() with total morph weight count"));
+        }
+    }
+
+    const uint32_t offset = fp.morph_cursor;
+    auto* dst = static_cast<float*>(fp.morph_weight_buf.alloc.mapped) + offset;
+    for (uint32_t i = 0; i < target_count; ++i) {
+        dst[i] = (i < weights.size()) ? weights[i] : 0.0f;
+    }
+    fp.morph_cursor += target_count;
+    return offset;
+}
+
 Result<VkDescriptorSet> GpuSkinningSystem::acquire_descriptor_set(const DescKey& key) {
     if (auto it = desc_cache_.find(key); it != desc_cache_.end()) {
         return it->second;
@@ -345,13 +513,17 @@ Result<VkDescriptorSet> GpuSkinningSystem::acquire_descriptor_set(const DescKey&
     const VkDescriptorBufferInfo rest_info{key.rest_buf, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo pal_info{key.palette_buf, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo dst_info{key.dst_buf, key.dst_bind_offset, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo morph_info{key.morph_buf, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo mw_info{key.morph_weight_buf, 0, VK_WHOLE_SIZE};
 
-    const VkWriteDescriptorSet writes[3] = {
+    const VkWriteDescriptorSet writes[5] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rest_info, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pal_info, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dst_info, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &morph_info, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &mw_info, nullptr},
     };
-    ctx_->vk().update_descriptor_sets(ctx_->device(), 3, writes, 0, nullptr);
+    ctx_->vk().update_descriptor_sets(ctx_->device(), 5, writes, 0, nullptr);
     desc_cache_.emplace(key, set);
     return set;
 }
@@ -361,7 +533,8 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
                                    uint64_t asset_id,
                                    std::span<const Mat4> skin_matrices,
                                    VkBuffer dst_buf,
-                                   VkDeviceSize dst_byte_offset) {
+                                   VkDeviceSize dst_byte_offset,
+                                   std::span<const float> morph_weights) {
     if (!initialized_ || cmd == VK_NULL_HANDLE || dst_buf == VK_NULL_HANDLE) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid GpuSkinningSystem::dispatch arguments"));
     }
@@ -377,6 +550,15 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
     auto pal_off_res = push_palette(frame_slot, skin_matrices);
     if (!pal_off_res) {
         return std::unexpected(pal_off_res.error());
+    }
+
+    const uint32_t active_morph_count =
+        (rm.morph_target_count > 0u && rm.morph_buf.is_valid() && !morph_weights.empty())
+            ? rm.morph_target_count
+            : 0u;
+    auto morph_off_res = push_morph_weights(frame_slot, morph_weights, active_morph_count);
+    if (!morph_off_res) {
+        return std::unexpected(morph_off_res.error());
     }
 
     VkDeviceSize bind_offset = 0;
@@ -395,7 +577,9 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
         rm.buffer.buffer,
         frames_[slot].palette_buf.buffer,
         dst_buf,
-        bind_offset
+        bind_offset,
+        rm.morph_buf.is_valid() ? rm.morph_buf.buffer : dummy_morph_buf_.buffer,
+        frames_[slot].morph_weight_buf.buffer
     };
     auto set_res = acquire_descriptor_set(key);
     if (!set_res) {
@@ -407,7 +591,14 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
     VkDescriptorSet set = *set_res;
     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 pipe_layout_, 0, 1, &set, 0, nullptr);
-    const SkinPushConstants pc{rm.vertex_count, *pal_off_res, dst_vertex_offset, 0u};
+    const SkinPushConstants pc{
+        rm.vertex_count,
+        *pal_off_res,
+        dst_vertex_offset,
+        active_morph_count,
+        *morph_off_res,
+        0u, 0u, 0u
+    };
     vk.cmd_push_constants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vk.cmd_dispatch(cmd, (rm.vertex_count + 63u) / 64u, 1, 1);
     return {};

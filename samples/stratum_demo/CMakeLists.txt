@@ -29,5 +29,8 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/grate_cutout.png"
         "$<TARGET_FILE_DIR:stratum_demo>/assets/grate_cutout.png"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/guardian.glb"
+        "$<TARGET_FILE_DIR:stratum_demo>/assets/guardian.glb"
     COMMENT "Copying Stratum Demo scene, prefabs, and assets to executable directory"
 )

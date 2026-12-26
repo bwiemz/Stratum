@@ -32,12 +32,19 @@ uint64_t AnimationSystem::compute_asset_bytes(const SkinnedMeshAsset& asset) noe
         static_cast<uint64_t>(asset.skeleton.joints.size()) * sizeof(Joint) +
         static_cast<uint64_t>(asset.rest_mesh.vertices.size()) * sizeof(assets::PackedVertex) +
         static_cast<uint64_t>(asset.rest_mesh.indices.size()) * sizeof(uint32_t) +
-        static_cast<uint64_t>(asset.skinned_vertices.size()) * sizeof(SkinnedVertex);
+        static_cast<uint64_t>(asset.skinned_vertices.size()) * sizeof(SkinnedVertex) +
+        static_cast<uint64_t>(asset.morph_targets.deltas.size()) * sizeof(MorphVertexDelta) +
+        static_cast<uint64_t>(asset.morph_targets.default_weights.size()) * sizeof(float);
     for (const AnimationClip& c : asset.clips) {
         for (const JointTrack& tr : c.tracks) {
             bytes += static_cast<uint64_t>(tr.positions.size()) * sizeof(KeyframeVec3);
             bytes += static_cast<uint64_t>(tr.rotations.size()) * sizeof(KeyframeQuat);
             bytes += static_cast<uint64_t>(tr.scales.size()) * sizeof(KeyframeVec3);
+        }
+        for (const MorphWeightTrack& mt : c.morph_tracks) {
+            for (const KeyframeMorphWeights& kf : mt.keys) {
+                bytes += static_cast<uint64_t>(kf.values.size() + kf.in_tangent.size() + kf.out_tangent.size()) * sizeof(float);
+            }
         }
     }
     return bytes;
@@ -45,8 +52,10 @@ uint64_t AnimationSystem::compute_asset_bytes(const SkinnedMeshAsset& asset) noe
 
 void AnimationSystem::update_entity_tracked_bytes(EntityAnimState& inst) {
     const uint64_t new_bytes =
+        static_cast<uint64_t>(inst.base_pose.size()) * sizeof(PoseTrs) +
         static_cast<uint64_t>(inst.local_pose.size()) * sizeof(PoseTrs) +
-        static_cast<uint64_t>(inst.skin_matrices.size()) * sizeof(Mat4);
+        static_cast<uint64_t>(inst.skin_matrices.size()) * sizeof(Mat4) +
+        static_cast<uint64_t>(inst.morph_weights.size()) * sizeof(float);
     if (new_bytes > inst.tracked_bytes) {
         const uint64_t diff = new_bytes - inst.tracked_bytes;
         MemoryTracker::record_alloc(MemoryTag::Animation, diff);
@@ -59,13 +68,27 @@ void AnimationSystem::update_entity_tracked_bytes(EntityAnimState& inst) {
     inst.tracked_bytes = new_bytes;
 }
 
+void AnimationSystem::solve_entity_ik_and_skin(const Skeleton& skel, EntityAnimState& inst) {
+    inst.local_pose = inst.base_pose;
+    inst.two_bone_ik_results.resize(inst.two_bone_iks.size());
+    for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
+        inst.two_bone_ik_results[i] = solve_two_bone_ik(skel, inst.local_pose, inst.two_bone_iks[i]);
+    }
+    inst.fabrik_ik_results.resize(inst.fabrik_iks.size());
+    for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
+        inst.fabrik_ik_results[i] = solve_fabrik_ik(skel, inst.local_pose, inst.fabrik_iks[i]);
+    }
+    compute_skin_matrices(skel, inst.local_pose, inst.skin_matrices);
+}
+
 Status AnimationSystem::init(rhi::VkContext& ctx) {
     if (auto st = gpu_.init(ctx); !st) {
         return st;
     }
     for (const auto& [id, entry] : assets_) {
         if (!entry.asset.skinned_vertices.empty()) {
-            if (auto st = gpu_.upload_rest_mesh(id, entry.asset.skinned_vertices); !st) {
+            const MorphTargetData* mptr = entry.asset.morph_targets.empty() ? nullptr : &entry.asset.morph_targets;
+            if (auto st = gpu_.upload_rest_mesh(id, entry.asset.skinned_vertices, mptr); !st) {
                 return st;
             }
         }
@@ -95,14 +118,16 @@ void AnimationSystem::shutdown() noexcept {
     assets_.clear();
     uri_to_id_.clear();
     entities_.clear();
+    event_callbacks_.clear();
+    last_events_.clear();
     bound_renderer_ = nullptr;
     bound_world_ = nullptr;
     last_world_ = nullptr;
 }
 
 Result<uint64_t> AnimationSystem::load_skinned_asset(std::string_view uri,
-                                                       const std::filesystem::path& base_dir,
-                                                       assets::AssetRegistry* registry) {
+                                                     const std::filesystem::path& base_dir,
+                                                     assets::AssetRegistry* registry) {
     if (uri.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty skinned asset URI"));
     }
@@ -137,7 +162,8 @@ uint64_t AnimationSystem::register_skinned_asset(std::string_view uri,
     }
 
     if (gpu_.is_initialized() && !asset.skinned_vertices.empty()) {
-        if (auto st = gpu_.upload_rest_mesh(id, asset.skinned_vertices); !st) {
+        const MorphTargetData* mptr = asset.morph_targets.empty() ? nullptr : &asset.morph_targets;
+        if (auto st = gpu_.upload_rest_mesh(id, asset.skinned_vertices, mptr); !st) {
             core::log_warn("Animation", "Failed to upload rest mesh to GPU for '{}': {}",
                            uri, st.error().message);
         }
@@ -156,6 +182,21 @@ uint64_t AnimationSystem::register_skinned_asset(std::string_view uri,
 const SkinnedMeshAsset* AnimationSystem::get_skinned_asset(uint64_t asset_id) const noexcept {
     auto it = assets_.find(asset_id);
     return (it != assets_.end()) ? &it->second.asset : nullptr;
+}
+
+SkinnedMeshAsset* AnimationSystem::get_skinned_asset_mutable(uint64_t asset_id) noexcept {
+    auto it = assets_.find(asset_id);
+    return (it != assets_.end()) ? &it->second.asset : nullptr;
+}
+
+bool AnimationSystem::add_clip_event(uint64_t asset_id, uint32_t clip_index, AnimEvent event) {
+    SkinnedMeshAsset* asset = get_skinned_asset_mutable(asset_id);
+    if (!asset || clip_index >= asset->clips.size()) {
+        return false;
+    }
+    asset->clips[clip_index].events.push_back(std::move(event));
+    asset->clips[clip_index].sort_and_finalize();
+    return true;
 }
 
 bool AnimationSystem::unload_skinned_asset(uint64_t asset_id) noexcept {
@@ -179,9 +220,12 @@ AnimationStateMachine& AnimationSystem::bind_entity(ecs::Entity entity, uint64_t
 
     if (const SkinnedMeshAsset* asset = get_skinned_asset(asset_id)) {
         const uint32_t jcount = asset->skeleton.joint_count();
+        inst.base_pose.resize(jcount);
         inst.local_pose.resize(jcount);
         inst.skin_matrices.assign(jcount, Mat4::identity());
-        asset->skeleton.fill_rest_pose(inst.local_pose);
+        asset->skeleton.fill_rest_pose(inst.base_pose);
+        inst.local_pose = inst.base_pose;
+        inst.morph_weights = asset->morph_targets.default_weights;
         inst.state_machine.bind(&asset->skeleton, asset->clips);
     }
     update_entity_tracked_bytes(inst);
@@ -225,8 +269,174 @@ void AnimationSystem::reclaim_orphaned_entities(const ecs::World& world) noexcep
     }
 }
 
+size_t AnimationSystem::add_layer(ecs::Entity entity, AnimLayer layer) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    const size_t idx = inst.layers.size();
+    inst.layers.push_back(std::move(layer));
+    return idx;
+}
+
+AnimLayer* AnimationSystem::get_layer(ecs::Entity entity, size_t layer_index) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || layer_index >= it->second.layers.size()) {
+        return nullptr;
+    }
+    return &it->second.layers[layer_index];
+}
+
+const AnimLayer* AnimationSystem::get_layer(ecs::Entity entity, size_t layer_index) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || layer_index >= it->second.layers.size()) {
+        return nullptr;
+    }
+    return &it->second.layers[layer_index];
+}
+
+size_t AnimationSystem::layer_count(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.layers.size() : 0u;
+}
+
+void AnimationSystem::clear_layers(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.layers.clear();
+    }
+}
+
+size_t AnimationSystem::add_two_bone_ik(ecs::Entity entity, TwoBoneIkParams params) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    const size_t idx = inst.two_bone_iks.size();
+    inst.two_bone_iks.push_back(params);
+    inst.two_bone_ik_results.emplace_back();
+    return idx;
+}
+
+bool AnimationSystem::set_two_bone_ik(ecs::Entity entity, size_t idx, const TwoBoneIkParams& params) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.two_bone_iks.size()) {
+        return false;
+    }
+    it->second.two_bone_iks[idx] = params;
+    return true;
+}
+
+TwoBoneIkResult AnimationSystem::last_two_bone_ik_result(ecs::Entity entity, size_t idx) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.two_bone_ik_results.size()) {
+        return {};
+    }
+    return it->second.two_bone_ik_results[idx];
+}
+
+size_t AnimationSystem::add_fabrik_ik(ecs::Entity entity, FabrikIkParams params) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    const size_t idx = inst.fabrik_iks.size();
+    inst.fabrik_iks.push_back(std::move(params));
+    inst.fabrik_ik_results.emplace_back();
+    return idx;
+}
+
+bool AnimationSystem::set_fabrik_ik(ecs::Entity entity, size_t idx, const FabrikIkParams& params) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.fabrik_iks.size()) {
+        return false;
+    }
+    it->second.fabrik_iks[idx] = params;
+    return true;
+}
+
+FabrikIkResult AnimationSystem::last_fabrik_ik_result(ecs::Entity entity, size_t idx) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.fabrik_ik_results.size()) {
+        return {};
+    }
+    return it->second.fabrik_ik_results[idx];
+}
+
+void AnimationSystem::clear_ik(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.two_bone_iks.clear();
+        it->second.two_bone_ik_results.clear();
+        it->second.fabrik_iks.clear();
+        it->second.fabrik_ik_results.clear();
+    }
+}
+
+void AnimationSystem::set_root_motion_config(ecs::Entity entity, RootMotionConfig config) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.root_motion_cfg = config;
+    inst.last_root_motion = RootMotionDelta::identity();
+    inst.pending_root_motion = RootMotionDelta::identity();
+}
+
+RootMotionConfig AnimationSystem::root_motion_config(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.root_motion_cfg : RootMotionConfig{};
+}
+
+bool AnimationSystem::has_root_motion_entities() const noexcept {
+    for (const auto& [eid, inst] : entities_) {
+        (void)eid;
+        if (inst.root_motion_cfg.enabled) {
+            return true;
+        }
+    }
+    return false;
+}
+
+RootMotionDelta AnimationSystem::consume_root_motion(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        return RootMotionDelta::identity();
+    }
+    const RootMotionDelta out = it->second.pending_root_motion;
+    it->second.pending_root_motion = RootMotionDelta::identity();
+    return out;
+}
+
+RootMotionDelta AnimationSystem::last_root_motion(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.last_root_motion : RootMotionDelta::identity();
+}
+
+void AnimationSystem::add_event_callback(AnimEventCallback callback) {
+    if (callback) {
+        event_callbacks_.push_back(std::move(callback));
+    }
+}
+
+void AnimationSystem::clear_event_callbacks() noexcept {
+    event_callbacks_.clear();
+}
+
+std::span<const float> AnimationSystem::entity_morph_weights(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        return {};
+    }
+    return it->second.morph_weights;
+}
+
+void AnimationSystem::set_morph_weight_override(ecs::Entity entity, uint32_t target_index, float weight) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.morph_overrides[target_index] = weight;
+    if (target_index < inst.morph_weights.size()) {
+        inst.morph_weights[target_index] = weight;
+    }
+}
+
+void AnimationSystem::clear_morph_weight_overrides(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.morph_overrides.clear();
+    }
+}
+
 void AnimationSystem::update(ecs::World& world, float dt) {
     last_world_ = &world;
+    last_events_.clear();
     reclaim_orphaned_entities(world);
 
     world.each<ecs::SkinnedMeshComponent>(
@@ -236,36 +446,128 @@ void AnimationSystem::update(ecs::World& world, float dt) {
                 return;
             }
             const uint32_t jcount = asset->skeleton.joint_count();
+            const uint32_t mcount = asset->morph_targets.target_count;
             sm.bone_count = jcount;
 
             EntityAnimState& inst = entities_[e.packed()];
-            if (inst.asset_id != sm.skeleton_asset_id || inst.local_pose.size() != jcount) {
+            if (inst.asset_id != sm.skeleton_asset_id ||
+                inst.base_pose.size() != jcount ||
+                inst.morph_weights.size() != mcount) {
                 inst.asset_id = sm.skeleton_asset_id;
+                inst.base_pose.resize(jcount);
                 inst.local_pose.resize(jcount);
                 inst.skin_matrices.assign(jcount, Mat4::identity());
+                inst.morph_weights.assign(mcount, 0.0f);
                 if (inst.use_state_machine) {
                     inst.state_machine.bind(&asset->skeleton, asset->clips);
                 }
                 update_entity_tracked_bytes(inst);
             }
 
-            asset->skeleton.fill_rest_pose(inst.local_pose);
-            if (inst.use_state_machine && inst.state_machine.state_count() > 0) {
-                const float eff_dt = sm.playing ? (dt * sm.speed) : 0.0f;
-                inst.state_machine.bind(&asset->skeleton, asset->clips);
-                inst.state_machine.step(eff_dt, asset->skeleton, asset->clips, inst.local_pose);
-                sm.time_sec = inst.state_machine.current_state_time();
+            const float eff_dt = sm.playing ? (dt * sm.speed) : 0.0f;
+            RootMotionDelta step_rm = RootMotionDelta::identity();
+
+            if (!inst.layers.empty()) {
+                evaluate_anim_layers(
+                    inst.layers,
+                    eff_dt,
+                    asset->skeleton,
+                    asset->clips,
+                    asset->morph_targets.empty() ? nullptr : &asset->morph_targets,
+                    inst.base_pose,
+                    inst.morph_weights,
+                    inst.root_motion_cfg,
+                    step_rm,
+                    &last_events_,
+                    e);
+                sm.time_sec = inst.layers[0].time_sec;
             } else {
-                if (sm.playing) {
-                    sm.time_sec += dt * sm.speed;
+                asset->skeleton.fill_rest_pose(inst.base_pose);
+                inst.morph_weights.assign(mcount, 0.0f);
+                for (uint32_t mi = 0; mi < std::min<uint32_t>(mcount, static_cast<uint32_t>(asset->morph_targets.default_weights.size())); ++mi) {
+                    inst.morph_weights[mi] = asset->morph_targets.default_weights[mi];
                 }
-                if (sm.active_clip_index < asset->clips.size()) {
-                    asset->clips[sm.active_clip_index].sample_pose(
-                        sm.time_sec, sm.looping, inst.local_pose);
+
+                if (inst.use_state_machine && inst.state_machine.state_count() > 0) {
+                    inst.state_machine.bind(&asset->skeleton, asset->clips);
+                    inst.state_machine.step_advanced(
+                        eff_dt, asset->skeleton, asset->clips, inst.base_pose, inst.morph_weights,
+                        inst.root_motion_cfg.enabled ? &inst.root_motion_cfg : nullptr,
+                        inst.root_motion_cfg.enabled ? &step_rm : nullptr,
+                        &last_events_, e, 0u);
+                    sm.time_sec = inst.state_machine.current_state_time();
+                } else {
+                    const float prev_t = sm.time_sec;
+                    if (sm.playing) {
+                        sm.time_sec += dt * sm.speed;
+                    }
+                    if (sm.active_clip_index < asset->clips.size()) {
+                        const AnimationClip& clip = asset->clips[sm.active_clip_index];
+                        clip.sample_pose(sm.time_sec, sm.looping, inst.base_pose);
+                        if (mcount > 0u) {
+                            clip.sample_morph_weights(sm.time_sec, sm.looping, inst.morph_weights);
+                        }
+                        if (eff_dt > 0.0f && !clip.events.empty()) {
+                            std::vector<const AnimEvent*> evs;
+                            clip.collect_events(prev_t, sm.time_sec, sm.looping, evs);
+                            for (const AnimEvent* ev : evs) {
+                                last_events_.push_back(FiredAnimEvent{
+                                    e, sm.active_clip_index, 0u, ev->time_sec, ev->param, ev->name
+                                });
+                            }
+                        }
+                        if (inst.root_motion_cfg.enabled) {
+                            step_rm = extract_clip_root_motion(
+                                clip, asset->skeleton, prev_t, sm.time_sec, sm.looping, inst.root_motion_cfg);
+                        }
+                    }
+                }
+                if (inst.root_motion_cfg.enabled && inst.root_motion_cfg.zero_extracted_in_pose) {
+                    strip_root_motion_from_pose(inst.base_pose, asset->skeleton, inst.root_motion_cfg);
                 }
             }
 
-            compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
+            // Apply explicit morph target weight overrides
+            for (const auto& [tidx, wval] : inst.morph_overrides) {
+                if (tidx < inst.morph_weights.size()) {
+                    inst.morph_weights[tidx] = wval;
+                }
+            }
+
+            if (inst.root_motion_cfg.enabled) {
+                inst.last_root_motion = step_rm;
+                inst.pending_root_motion = compose_root_motion(inst.pending_root_motion, step_rm);
+            }
+
+            solve_entity_ik_and_skin(asset->skeleton, inst);
+        });
+
+    for (const FiredAnimEvent& ev : last_events_) {
+        for (const AnimEventCallback& cb : event_callbacks_) {
+            cb(ev);
+        }
+    }
+}
+
+void AnimationSystem::refresh_ik_and_skin_matrices(ecs::World& world) {
+    last_world_ = &world;
+    world.each<ecs::SkinnedMeshComponent>(
+        [&](ecs::Entity e, const ecs::SkinnedMeshComponent& sm) {
+            const SkinnedMeshAsset* asset = get_skinned_asset(sm.skeleton_asset_id);
+            if (!asset || asset->skeleton.joints.empty()) {
+                return;
+            }
+            auto it = entities_.find(e.packed());
+            if (it == entities_.end() || it->second.base_pose.size() != asset->skeleton.joint_count()) {
+                return;
+            }
+            EntityAnimState& inst = it->second;
+            for (const auto& [tidx, wval] : inst.morph_overrides) {
+                if (tidx < inst.morph_weights.size()) {
+                    inst.morph_weights[tidx] = wval;
+                }
+            }
+            solve_entity_ik_and_skin(asset->skeleton, inst);
         });
 }
 
@@ -320,6 +622,7 @@ void AnimationSystem::dispatch_skinning(const render::SkinningDispatchContext& c
     }
 
     uint32_t total_matrices = 0;
+    uint32_t total_morph_weights = 0;
     world.each<ecs::SkinnedMeshComponent, ecs::MeshRendererComponent>(
         [&](ecs::Entity e, const ecs::SkinnedMeshComponent& sm, const ecs::MeshRendererComponent& mr) {
             if (!mr.visible) {
@@ -331,13 +634,14 @@ void AnimationSystem::dispatch_skinning(const render::SkinningDispatchContext& c
             }
             const auto mats = entity_skin_matrices(e);
             total_matrices += mats.empty() ? asset->skeleton.joint_count() : static_cast<uint32_t>(mats.size());
+            total_morph_weights += asset->morph_targets.target_count;
         });
 
     if (total_matrices == 0) {
         return;
     }
 
-    if (auto st = gpu_.begin_frame(ctx.frame_slot, total_matrices); !st) {
+    if (auto st = gpu_.begin_frame(ctx.frame_slot, total_matrices, total_morph_weights); !st) {
         core::log_warn("Animation", "GpuSkinningSystem::begin_frame failed: {}", st.error().message);
         return;
     }
@@ -366,8 +670,13 @@ void AnimationSystem::dispatch_skinning(const render::SkinningDispatchContext& c
                 mats = fallback_mats;
             }
 
+            std::span<const float> mweights = entity_morph_weights(e);
+            if (mweights.empty() && !asset->morph_targets.default_weights.empty()) {
+                mweights = asset->morph_targets.default_weights;
+            }
+
             if (auto dst = gpu_.dispatch(ctx.cmd, ctx.frame_slot, sm.skeleton_asset_id, mats,
-                                         slice_res->vertex_buffer, slice_res->byte_offset); !dst) {
+                                         slice_res->vertex_buffer, slice_res->byte_offset, mweights); !dst) {
                 core::log_warn("Animation", "GPU skinning dispatch failed: {}", dst.error().message);
             }
         });

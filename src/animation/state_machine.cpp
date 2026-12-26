@@ -208,7 +208,8 @@ void AnimationStateMachine::sample_state_pose(uint32_t state_idx,
                                               float time_sec,
                                               const Skeleton* skel,
                                               std::span<const AnimationClip> clips,
-                                              std::span<PoseTrs> out_pose) const noexcept {
+                                              std::span<PoseTrs> out_pose,
+                                              std::span<float> out_morph_weights) const noexcept {
     if (skel != nullptr) {
         skel->fill_rest_pose(out_pose);
     }
@@ -218,6 +219,9 @@ void AnimationStateMachine::sample_state_pose(uint32_t state_idx,
     const AnimState& st = states_[state_idx];
     if (st.clip_index < clips.size()) {
         clips[st.clip_index].sample_pose(time_sec, st.looping, out_pose);
+        if (!out_morph_weights.empty()) {
+            clips[st.clip_index].sample_morph_weights(time_sec, st.looping, out_morph_weights);
+        }
     }
 }
 
@@ -296,11 +300,34 @@ void AnimationStateMachine::step(float dt,
                                  const Skeleton& skel,
                                  std::span<const AnimationClip> clips,
                                  std::span<PoseTrs> out_pose) {
+    step_advanced(dt, skel, clips, out_pose);
+}
+
+void AnimationStateMachine::step_advanced(float dt,
+                                          const Skeleton& skel,
+                                          std::span<const AnimationClip> clips,
+                                          std::span<PoseTrs> out_pose,
+                                          std::span<float> out_morph_weights,
+                                          const RootMotionConfig* root_motion_cfg,
+                                          RootMotionDelta* out_root_motion,
+                                          std::vector<FiredAnimEvent>* out_events,
+                                          ecs::Entity entity,
+                                          uint32_t layer_index) {
+    if (out_root_motion) {
+        *out_root_motion = RootMotionDelta::identity();
+    }
     const float safe_dt = std::max(dt, 0.0f);
     if (states_.empty() || current_state_ >= states_.size()) {
         skel.fill_rest_pose(out_pose);
         return;
     }
+
+    const uint32_t prev_state = current_state_;
+    const float prev_curr_time = current_time_;
+    const float prev_next_time = next_time_;
+    const bool was_in_transition = in_transition_;
+    bool instant_transitioned = false;
+    float instant_old_end_time = 0.0f;
 
     current_time_ += safe_dt * states_[current_state_].speed;
     if (in_transition_) {
@@ -316,6 +343,8 @@ void AnimationStateMachine::step(float dt,
                     }
                 }
                 if (tr.crossfade_sec <= 1e-5f) {
+                    instant_transitioned = true;
+                    instant_old_end_time = current_time_;
                     current_state_ = tr.to_state;
                     current_time_ = 0.0f;
                 } else {
@@ -330,14 +359,67 @@ void AnimationStateMachine::step(float dt,
         }
     }
 
+    auto emit_state_events = [&](uint32_t st_idx, float t0, float t1) {
+        if (!out_events || st_idx >= states_.size() || t1 <= t0) {
+            return;
+        }
+        const AnimState& st = states_[st_idx];
+        if (st.clip_index >= clips.size()) {
+            return;
+        }
+        std::vector<const AnimEvent*> evs;
+        clips[st.clip_index].collect_events(t0, t1, st.looping, evs);
+        for (const AnimEvent* ev : evs) {
+            out_events->push_back(FiredAnimEvent{
+                entity,
+                st.clip_index,
+                layer_index,
+                ev->time_sec,
+                ev->param,
+                ev->name
+            });
+        }
+    };
+
+    auto eval_state_rm = [&](uint32_t st_idx, float t0, float t1) noexcept -> RootMotionDelta {
+        if (!root_motion_cfg || !root_motion_cfg->enabled || st_idx >= states_.size()) {
+            return RootMotionDelta::identity();
+        }
+        const AnimState& st = states_[st_idx];
+        if (st.clip_index >= clips.size()) {
+            return RootMotionDelta::identity();
+        }
+        return extract_clip_root_motion(clips[st.clip_index], skel, t0, t1, st.looping, *root_motion_cfg);
+    };
+
     if (in_transition_) {
         const size_t n = out_pose.size();
         scratch_a_.resize(n);
         scratch_b_.resize(n);
-        sample_state_pose(current_state_, current_time_, &skel, clips, std::span<PoseTrs>(scratch_a_.data(), n));
-        sample_state_pose(next_state_, next_time_, &skel, clips, std::span<PoseTrs>(scratch_b_.data(), n));
+        std::vector<float> morph_a(out_morph_weights.begin(), out_morph_weights.end());
+        std::vector<float> morph_b(out_morph_weights.begin(), out_morph_weights.end());
+
+        sample_state_pose(current_state_, current_time_, &skel, clips,
+                          std::span<PoseTrs>(scratch_a_.data(), n), morph_a);
+        sample_state_pose(next_state_, next_time_, &skel, clips,
+                          std::span<PoseTrs>(scratch_b_.data(), n), morph_b);
         const float alpha = transition_alpha();
         blend_poses(scratch_a_, scratch_b_, alpha, out_pose);
+        if (!out_morph_weights.empty()) {
+            blend_morph_weights(morph_a, morph_b, alpha, out_morph_weights);
+        }
+
+        emit_state_events(current_state_, prev_curr_time, current_time_);
+        if (was_in_transition) {
+            emit_state_events(next_state_, prev_next_time, next_time_);
+        }
+        if (out_root_motion && root_motion_cfg && root_motion_cfg->enabled) {
+            const RootMotionDelta rm_a = eval_state_rm(current_state_, prev_curr_time, current_time_);
+            const RootMotionDelta rm_b = was_in_transition
+                ? eval_state_rm(next_state_, prev_next_time, next_time_)
+                : RootMotionDelta::identity();
+            *out_root_motion = blend_root_motion(rm_a, rm_b, alpha);
+        }
 
         if (transition_elapsed_ >= transition_duration_) {
             current_state_ = next_state_;
@@ -349,7 +431,22 @@ void AnimationStateMachine::step(float dt,
             transition_elapsed_ = 0.0f;
         }
     } else {
-        sample_state_pose(current_state_, current_time_, &skel, clips, out_pose);
+        sample_state_pose(current_state_, current_time_, &skel, clips, out_pose, out_morph_weights);
+        if (!was_in_transition) {
+            if (instant_transitioned) {
+                // On an instant cut, attribute the elapsed dt to the pre-cut state only;
+                // never feed the old state's prev_curr_time into the newly entered state at t=0.
+                emit_state_events(prev_state, prev_curr_time, instant_old_end_time);
+                if (out_root_motion && root_motion_cfg && root_motion_cfg->enabled) {
+                    *out_root_motion = eval_state_rm(prev_state, prev_curr_time, instant_old_end_time);
+                }
+            } else {
+                emit_state_events(current_state_, prev_curr_time, current_time_);
+                if (out_root_motion && root_motion_cfg && root_motion_cfg->enabled) {
+                    *out_root_motion = eval_state_rm(current_state_, prev_curr_time, current_time_);
+                }
+            }
+        }
     }
 }
 

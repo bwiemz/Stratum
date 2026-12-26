@@ -1,6 +1,9 @@
 #pragma once
 
 #include "stratum/animation/gltf_skin.hpp"
+#include "stratum/animation/ik.hpp"
+#include "stratum/animation/layers.hpp"
+#include "stratum/animation/root_motion.hpp"
 #include "stratum/animation/skinning_gpu.hpp"
 #include "stratum/animation/state_machine.hpp"
 #include "stratum/assets/asset_registry.hpp"
@@ -42,6 +45,8 @@ public:
                                     assets::AssetRegistry* registry = nullptr);
 
     [[nodiscard]] const SkinnedMeshAsset* get_skinned_asset(uint64_t asset_id) const noexcept;
+    [[nodiscard]] SkinnedMeshAsset* get_skinned_asset_mutable(uint64_t asset_id) noexcept;
+    bool add_clip_event(uint64_t asset_id, uint32_t clip_index, AnimEvent event);
     bool unload_skinned_asset(uint64_t asset_id) noexcept;
 
     // Binds an entity to a registered skinned asset and creates/resets its state machine.
@@ -51,8 +56,49 @@ public:
     void unbind_entity(ecs::Entity entity) noexcept;
     void reclaim_orphaned_entities(const ecs::World& world) noexcept;
 
-    // Advances animation clips / state machines and evaluates CPU skinning matrices.
+    // --- Rank 12 Layered Animation Stack ---
+    size_t add_layer(ecs::Entity entity, AnimLayer layer);
+    [[nodiscard]] AnimLayer* get_layer(ecs::Entity entity, size_t layer_index) noexcept;
+    [[nodiscard]] const AnimLayer* get_layer(ecs::Entity entity, size_t layer_index) const noexcept;
+    [[nodiscard]] size_t layer_count(ecs::Entity entity) const noexcept;
+    void clear_layers(ecs::Entity entity) noexcept;
+
+    // --- Rank 12 Inverse Kinematics (2-Bone & FABRIK) ---
+    size_t add_two_bone_ik(ecs::Entity entity, TwoBoneIkParams params);
+    bool set_two_bone_ik(ecs::Entity entity, size_t idx, const TwoBoneIkParams& params) noexcept;
+    [[nodiscard]] TwoBoneIkResult last_two_bone_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+
+    size_t add_fabrik_ik(ecs::Entity entity, FabrikIkParams params);
+    bool set_fabrik_ik(ecs::Entity entity, size_t idx, const FabrikIkParams& params) noexcept;
+    [[nodiscard]] FabrikIkResult last_fabrik_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+
+    void clear_ik(ecs::Entity entity) noexcept;
+
+    // --- Rank 12 Root Motion ---
+    void set_root_motion_config(ecs::Entity entity, RootMotionConfig config);
+    [[nodiscard]] RootMotionConfig root_motion_config(ecs::Entity entity) const noexcept;
+    [[nodiscard]] bool has_root_motion_entities() const noexcept;
+    // Returns accumulated root motion since last consume and resets accumulator to identity.
+    [[nodiscard]] RootMotionDelta consume_root_motion(ecs::Entity entity) noexcept;
+    [[nodiscard]] RootMotionDelta last_root_motion(ecs::Entity entity) const noexcept;
+
+    // --- Rank 12 Animation Events / Notifies ---
+    void add_event_callback(AnimEventCallback callback);
+    void clear_event_callbacks() noexcept;
+    [[nodiscard]] std::span<const FiredAnimEvent> last_frame_events() const noexcept { return last_events_; }
+
+    // --- Rank 12 Morph Targets / Blendshapes ---
+    [[nodiscard]] std::span<const float> entity_morph_weights(ecs::Entity entity) const noexcept;
+    void set_morph_weight_override(ecs::Entity entity, uint32_t target_index, float weight);
+    void clear_morph_weight_overrides(ecs::Entity entity) noexcept;
+
+    // Advances animation clips / state machines / layers, extracts root motion, fires events,
+    // solves IK constraints, and evaluates CPU skinning matrices.
     void update(ecs::World& world, float dt);
+
+    // Re-evaluates IK constraints and skinning matrices from the current post-layer base pose
+    // without advancing animation time or re-firing events (for post-physics IK refresh).
+    void refresh_ik_and_skin_matrices(ecs::World& world);
 
     [[nodiscard]] std::span<const Mat4> entity_skin_matrices(ecs::Entity entity) const noexcept;
     [[nodiscard]] std::span<const PoseTrs> entity_local_pose(ecs::Entity entity) const noexcept;
@@ -81,8 +127,19 @@ private:
         uint64_t asset_id = 0;
         bool use_state_machine = false;
         AnimationStateMachine state_machine;
+        std::vector<AnimLayer> layers;
+        std::vector<TwoBoneIkParams> two_bone_iks;
+        std::vector<TwoBoneIkResult> two_bone_ik_results;
+        std::vector<FabrikIkParams> fabrik_iks;
+        std::vector<FabrikIkResult> fabrik_ik_results;
+        RootMotionConfig root_motion_cfg{};
+        RootMotionDelta last_root_motion{};
+        RootMotionDelta pending_root_motion{};
+        std::vector<PoseTrs> base_pose;
         std::vector<PoseTrs> local_pose;
         std::vector<Mat4> skin_matrices;
+        std::vector<float> morph_weights;
+        std::unordered_map<uint32_t, float> morph_overrides;
         uint64_t tracked_bytes = 0;
     };
 
@@ -91,11 +148,14 @@ private:
 
     [[nodiscard]] static uint64_t compute_asset_bytes(const SkinnedMeshAsset& asset) noexcept;
     void update_entity_tracked_bytes(EntityAnimState& inst);
+    void solve_entity_ik_and_skin(const Skeleton& skel, EntityAnimState& inst);
 
     GpuSkinningSystem gpu_;
     std::unordered_map<uint64_t, AssetEntry> assets_;
     std::unordered_map<std::string, uint64_t> uri_to_id_;
     std::unordered_map<uint64_t, EntityAnimState> entities_;
+    std::vector<AnimEventCallback> event_callbacks_;
+    std::vector<FiredAnimEvent> last_events_;
 
     render::Renderer* bound_renderer_ = nullptr;
     const ecs::World* bound_world_ = nullptr;
