@@ -2,6 +2,8 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/scene_sync.hpp"
+#include "stratum/physics/narrowphase.hpp"
+#include "stratum/physics/physics_world.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -1190,6 +1192,216 @@ scene "Valid0206" {
         STRATUM_EXPECT_FALSE(fresh_reg.get_texture(fmc2->normal_tex_id)->srgb);
         STRATUM_EXPECT_EQ(fresh_reg.get_texture(fmc1->albedo_tex_id)->rgba8[0], 215u);
         STRATUM_EXPECT_EQ(fresh_reg.get_texture(fmc2->normal_tex_id)->rgba8[2], 255u);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_0_1_to_0_7_full_bugfix_e2e) {
+    TempDir tmp("stratum_integ_chain_01_07");
+    const fs::path src_dir = tmp.path / "src_0107";
+    const fs::path dist_dir = tmp.path / "dist_0107";
+    const fs::path ppm_path = tmp.path / "chain_0107.ppm";
+    fs::create_directories(src_dir / "dir_a");
+    fs::create_directories(src_dir / "dir_b");
+
+    auto write_solid_ppm = [](const fs::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    };
+    write_solid_ppm(src_dir / "dir_a" / "tex.ppm", 225, 110, 45);
+    write_solid_ppm(src_dir / "dir_b" / "tex.ppm", 128, 128, 255);
+
+    const std::string valid_scene_txt = R"stscene(
+scene "FullBugfixChain0107" {
+  settings { gravity: [0, 0, 0], ambient: [0.14, 0.16, 0.20] }
+  camera "MainCamera" { pos: [0, 3.0, 9.0], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Floor" {
+    pos: [0, -1.5, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.5, metallic: 0.1 }
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: -1.5 }
+  }
+  entity "DrivenCapsule" {
+    pos: [-1.5, 0.5, 0], rot: [20, 28, -14]
+    mesh: "proc://capsule"
+    material: {
+      albedo: [1.0, 1.0, 1.0], roughness: 0.4, metallic: 0.1
+      albedo_tex: "dir_a/tex.ppm"
+      orm_tex: "dir_a/tex.ppm"
+      normal_tex: "dir_b/tex.ppm"
+    }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.4, half_height: 0.6, restitution: 0.7, friction: 0.0, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+  entity "TargetSphere" {
+    pos: [0.2, 0.6, 0.1]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.8, 0.95], roughness: 0.25, metallic: 0.4 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 0.7, friction: 0.0, linear_damping: 0.0, angular_damping: 0.0 }
+  }
+  entity "StaticPillar" {
+    pos: [4.5, 0.5, 0], scale: [1, 2, 1]
+    mesh: "proc://cube"
+    material: { albedo: [0.7, 0.7, 0.75], roughness: 0.6, metallic: 0.1 }
+    physics: { body: static, shape: box, half_extents: [0.5, 1.0, 0.5], restitution: 0.2, friction: 0.5 }
+  }
+}
+)stscene";
+
+    const std::string broken_scene_txt = R"stscene(
+scene "BrokenChain0107" {
+  camera "MainCamera" { pos: [0, 3.0, 9.0], look_at: [0, 0.5, 0] }
+  entity "GoodPart" {
+    mesh: "proc://capsule"
+    material: { albedo: [1, 1, 1], albedo_tex: "dir_a/tex.ppm", orm_tex: "dir_a/tex.ppm" }
+  }
+  entity "MissingPart" {
+    mesh: "does_not_exist.obj"
+  }
+}
+)stscene";
+
+    // 1. Item 0.6 + 0.4 + 0.5: broken variant fails instantiate_scene with zero entity/asset leaks
+    {
+        stratum::ecs::World w;
+        stratum::assets::AssetRegistry reg;
+        const stratum::ecs::Entity pre_ent = w.create_entity();
+        auto broken_doc = stratum::scene::parse_stscene(broken_scene_txt);
+        STRATUM_EXPECT_TRUE(broken_doc.has_value());
+        STRATUM_EXPECT_FALSE(stratum::scene::instantiate_scene(*broken_doc, w, reg, src_dir).has_value());
+        STRATUM_EXPECT_EQ(w.alive_count(), 1u);
+        STRATUM_EXPECT_TRUE(w.is_alive(pre_ent));
+        STRATUM_EXPECT_EQ(reg.mesh_count(), 0u);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 0u);
+    }
+
+    // 2. Item 0.3: build self-contained bundle and delete entire source directory
+    const fs::path src_scene = src_dir / "scene.stscene";
+    write_file_text(src_scene, valid_scene_txt);
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", src_scene.string(), "--out", dist_dir.string()
+    }), 0);
+    {
+        std::error_code ec;
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+
+    const fs::path dist_scene = dist_dir / "main.stscene";
+
+    // 3. Item 0.3 + 0.4 + 0.5 + 0.1 + 0.7: run exported bundle headless with Next-Gen Vulkan renderer
+    {
+        std::string stdout_str;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", dist_scene.string(),
+            "--headless", "--nextgen", "--frames", "10",
+            "--dump-ppm", ppm_path.string()
+        }, {}, &stdout_str), 0);
+        STRATUM_EXPECT_TRUE(stdout_str.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(ppm_path, 1280, 720);
+    }
+
+    // 4. Item 0.1 + 0.7: simulate exported bundle's tilted capsule colliding with sphere at
+    //    30 Hz AND 120 Hz -> identical final positions & velocities + narrowphase EPA parity!
+    auto run_bundle_sim = [&](uint32_t fps, stratum::Vec3& out_cap_v, stratum::Vec3& out_sph_v,
+                              stratum::Vec3& out_cap_p, stratum::Vec3& out_sph_p) {
+        auto doc_res = stratum::scene::load_stscene(dist_scene);
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        stratum::ecs::World w;
+        stratum::assets::AssetRegistry reg;
+        auto emap = stratum::scene::instantiate_scene(*doc_res, w, reg, dist_dir);
+        STRATUM_EXPECT_TRUE(emap.has_value());
+
+        // Verify 0.4 + 0.5 distinct sRGB/linear textures from exported bundle
+        const auto* mc = w.get<stratum::ecs::MaterialComponent>(emap->entities.at("DrivenCapsule"));
+        STRATUM_EXPECT_TRUE(mc != nullptr);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 3u);
+        STRATUM_EXPECT_NE(mc->albedo_tex_id, mc->orm_tex_id);
+        STRATUM_EXPECT_NE(mc->orm_tex_id, mc->normal_tex_id);
+        STRATUM_EXPECT_TRUE(reg.get_texture(mc->albedo_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(mc->orm_tex_id)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(mc->normal_tex_id)->srgb);
+
+        stratum::physics::PhysicsWorld phys;
+        phys.set_gravity(stratum::Vec3(doc_res->settings.gravity));
+        phys.sync_from_ecs(w);
+
+        const uint32_t cap_h = w.get<stratum::ecs::RigidBodyDescComponent>(emap->entities.at("DrivenCapsule"))->body_handle;
+        const uint32_t sph_h = w.get<stratum::ecs::RigidBodyDescComponent>(emap->entities.at("TargetSphere"))->body_handle;
+        const float dt = 1.0f / static_cast<float>(fps);
+        for (uint32_t f = 0; f < fps; ++f) {
+            phys.step(dt, [&](float /*fixed_dt*/) {
+                phys.apply_force(cap_h, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            });
+        }
+        out_cap_v = phys.body_linear_velocity(cap_h);
+        out_sph_v = phys.body_linear_velocity(sph_h);
+        out_cap_p = phys.body_position(cap_h);
+        out_sph_p = phys.body_position(sph_h);
+    };
+
+    stratum::Vec3 cap_v30, sph_v30, cap_p30, sph_p30;
+    stratum::Vec3 cap_v120, sph_v120, cap_p120, sph_p120;
+    run_bundle_sim(30u, cap_v30, sph_v30, cap_p30, sph_p30);
+    run_bundle_sim(120u, cap_v120, sph_v120, cap_p120, sph_p120);
+
+    // Sphere must have been struck forward by the tilted capsule and 30 Hz == 120 Hz
+    STRATUM_EXPECT_TRUE(sph_v30.x > 2.0f);
+    STRATUM_EXPECT_NEAR(cap_v30.x, cap_v120.x, 1e-4f);
+    STRATUM_EXPECT_NEAR(sph_v30.x, sph_v120.x, 1e-4f);
+    STRATUM_EXPECT_NEAR(cap_p30.x, cap_p120.x, 1e-4f);
+    STRATUM_EXPECT_NEAR(sph_p30.x, sph_p120.x, 1e-4f);
+    // Conservation of X momentum (total external impulse on 1 kg + 1 kg system = 10 N * 1 s)
+    STRATUM_EXPECT_NEAR(cap_v30.x + sph_v30.x, 10.0f, 1e-2f);
+
+    // Direct 0.7 analytic vs GJK/EPA capsule-sphere parity check
+    {
+        const auto cap = stratum::physics::ColliderShape::capsule(0.4f, 0.6f);
+        const auto sph = stratum::physics::ColliderShape::sphere(0.5f);
+        const stratum::Quat tilt = stratum::Quat::from_euler_xyz(0.35f, 0.5f, -0.25f);
+        stratum::physics::ContactManifold ma{}, mg{};
+        STRATUM_EXPECT_TRUE(stratum::physics::compute_contact_manifold(
+            cap, stratum::Vec3::zero(), tilt, sph, stratum::Vec3(0.4f, 0.6f, 0.2f), stratum::Quat::identity(), ma));
+        STRATUM_EXPECT_TRUE(stratum::physics::collide_gjk_epa(
+            cap, stratum::Vec3::zero(), tilt, sph, stratum::Vec3(0.4f, 0.6f, 0.2f), stratum::Quat::identity(), mg));
+        STRATUM_EXPECT_TRUE(stratum::dot(ma.normal, mg.normal) > 0.999f);
+        STRATUM_EXPECT_NEAR(ma.points[0].penetration, mg.points[0].penetration, 1e-3f);
+    }
+
+    // 5. Item 0.2: failed LiveSceneSync reload on the exported bundle preserves active world & assets
+    {
+        auto doc_res = stratum::scene::load_stscene(dist_scene);
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        stratum::scene::SceneDocument doc = *doc_res;
+        stratum::ecs::World w;
+        stratum::assets::AssetRegistry reg;
+        auto emap_res = stratum::scene::instantiate_scene(doc, w, reg, dist_dir);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        stratum::scene::EntityMap emap = std::move(*emap_res);
+
+        stratum::editor::LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(dist_scene).has_value());
+        const stratum::ecs::Entity cap_ent = emap.entities.at("DrivenCapsule");
+        const uint64_t bytes_before = reg.tracked_bytes();
+
+        write_file_text(dist_scene, broken_scene_txt);
+        {
+            std::error_code ec;
+            fs::last_write_time(dist_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        STRATUM_EXPECT_FALSE(sync.poll_disk_changes(doc, w, reg, emap, dist_dir).has_value());
+        STRATUM_EXPECT_EQ(doc.entities.size(), 4u);
+        STRATUM_EXPECT_EQ(emap.entities.size(), 4u);
+        STRATUM_EXPECT_TRUE(w.is_alive(cap_ent));
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), bytes_before);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

@@ -1055,6 +1055,123 @@ STRATUM_TEST(physics_framerate_independent_impulses_gravity_and_multibody) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
 }
 
+STRATUM_TEST(physics_capsule_sphere_epa_optimization_invariance_sweep) {
+    struct CapSphCase {
+        ColliderShape cap;
+        Vec3 cap_pos;
+        Quat cap_rot;
+        ColliderShape sph;
+        Vec3 sph_pos;
+    };
+
+    const ColliderShape std_cap = ColliderShape::capsule(0.4f, 0.6f);
+    const ColliderShape std_sph = ColliderShape::sphere(0.5f);
+    const Quat q_repro = Quat::from_euler_xyz(0.35f, 0.5f, -0.25f);
+    const Quat q_rot1 = Quat::from_euler_xyz(0.9f, -0.4f, 0.7f);
+    const Quat q_rot2 = Quat::from_euler_xyz(-1.1f, 0.8f, 0.3f);
+    const Quat q_horiz_x = Quat::from_axis_angle(Vec3::unit_z(), kHalfPi);
+    const Quat q_horiz_z = Quat::from_axis_angle(Vec3::unit_x(), kHalfPi);
+    const Quat q_diag = Quat::from_euler_xyz(0.6f, 1.2f, -0.8f);
+
+    // 24 non-degenerate cases spanning the exact repro, top/bottom caps, cylinder sides,
+    // deep near-concentric overlaps, shallow glancing touches, arbitrary rotations & offsets.
+    const std::vector<CapSphCase> cases = {
+        // 1. Exact bug 0.7 repro (tilted capsule vs sphere, deep near-concentric top-cap)
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_repro, std_sph, Vec3(0.4f, 0.6f, 0.2f)},
+        // 2-5. Deep near-concentric overlaps around capsule centerline & caps
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_repro, std_sph, Vec3(0.12f, 0.05f, -0.08f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.08f, 0.0f, 0.06f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_rot1, std_sph, Vec3(-0.05f, 0.10f, 0.07f)},
+        {std_cap, Vec3(2.0f, -1.0f, 3.0f), q_rot2, std_sph, Vec3(2.09f, -0.92f, 3.04f)},
+        // 6-9. Top cap contacts (upright & tilted, shallow to deep)
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.0f, 1.45f, 0.0f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.15f, 1.30f, -0.10f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_repro, std_sph, q_repro.rotate(Vec3(0.2f, 1.25f, 0.1f))},
+        {std_cap, Vec3(-3.0f, 4.0f, 1.0f), q_diag, std_sph, Vec3(-3.0f, 4.0f, 1.0f) + q_diag.rotate(Vec3(-0.15f, 1.38f, 0.2f))},
+        // 10-13. Bottom cap contacts (upright & tilted)
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.0f, -1.42f, 0.0f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(-0.25f, -1.25f, 0.15f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_rot1, std_sph, q_rot1.rotate(Vec3(0.1f, -1.32f, -0.25f))},
+        {std_cap, Vec3(5.0f, 2.0f, -4.0f), q_rot2, std_sph, Vec3(5.0f, 2.0f, -4.0f) + q_rot2.rotate(Vec3(0.3f, -1.15f, 0.2f))},
+        // 14-17. Side cylinder contacts (upright, horizontal X/Z, tilted)
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.75f, 0.20f, 0.0f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_horiz_x, std_sph, Vec3(0.25f, 0.65f, 0.30f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_horiz_z, std_sph, Vec3(-0.55f, 0.45f, -0.20f)},
+        {std_cap, Vec3(1.0f, 1.0f, 1.0f), q_diag, std_sph, Vec3(1.0f, 1.0f, 1.0f) + q_diag.rotate(Vec3(0.45f, -0.25f, 0.50f))},
+        // 18-21. Shallow glancing contacts (pen ~ 0.02..0.05)
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), Quat::identity(), std_sph, Vec3(0.87f, 0.0f, 0.0f)},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_repro, std_sph, q_repro.rotate(Vec3(0.86f, 0.35f, 0.0f))},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_rot1, std_sph, q_rot1.rotate(Vec3(0.0f, 1.47f, 0.0f))},
+        {std_cap, Vec3(0.0f, 0.0f, 0.0f), q_rot2, std_sph, q_rot2.rotate(Vec3(-0.62f, 0.60f, 0.62f))},
+        // 22-24. Varied capsule/sphere aspect ratios (tall thin, stubby wide, large sphere)
+        {ColliderShape::capsule(0.2f, 1.5f), Vec3(0.0f, 0.0f, 0.0f), q_rot1, ColliderShape::sphere(0.8f), Vec3(0.35f, 0.70f, -0.20f)},
+        {ColliderShape::capsule(0.8f, 0.2f), Vec3(0.0f, 0.0f, 0.0f), q_diag, ColliderShape::sphere(0.3f), Vec3(-0.25f, 0.55f, 0.45f)},
+        {ColliderShape::capsule(0.35f, 0.9f), Vec3(-1.5f, 0.5f, 2.0f), q_repro, ColliderShape::sphere(0.65f), Vec3(-1.25f, 0.95f, 2.15f)},
+    };
+
+    STRATUM_EXPECT_EQ(cases.size(), 24u);
+
+    for (const CapSphCase& c : cases) {
+        ContactManifold ma{}, mg{};
+        STRATUM_EXPECT_TRUE(compute_contact_manifold(
+            c.cap, c.cap_pos, c.cap_rot,
+            c.sph, c.sph_pos, Quat::identity(), ma));
+        STRATUM_EXPECT_TRUE(collide_gjk_epa(
+            c.cap, c.cap_pos, c.cap_rot,
+            c.sph, c.sph_pos, Quat::identity(), mg));
+
+        STRATUM_EXPECT_NEAR(length(ma.normal), 1.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(length(mg.normal), 1.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(dot(ma.normal, mg.normal) > 0.999f);
+        STRATUM_EXPECT_NEAR(ma.points[0].penetration, mg.points[0].penetration, 1e-3f);
+
+        // Reversed shape order (Sphere vs Capsule) must also match with negated normal
+        ContactManifold ma_rev{}, mg_rev{};
+        STRATUM_EXPECT_TRUE(compute_contact_manifold(
+            c.sph, c.sph_pos, Quat::identity(),
+            c.cap, c.cap_pos, c.cap_rot, ma_rev));
+        STRATUM_EXPECT_TRUE(collide_gjk_epa(
+            c.sph, c.sph_pos, Quat::identity(),
+            c.cap, c.cap_pos, c.cap_rot, mg_rev));
+        STRATUM_EXPECT_TRUE(dot(ma_rev.normal, mg_rev.normal) > 0.999f);
+        STRATUM_EXPECT_TRUE(dot(ma_rev.normal, -ma.normal) > 0.9999f);
+        STRATUM_EXPECT_NEAR(ma_rev.points[0].penetration, mg_rev.points[0].penetration, 1e-3f);
+    }
+
+    // Centerline degeneracy cases: sphere center directly on capsule axis.
+    // Both analytic & EPA must return unit normals perpendicular to the capsule axis with pen = r_c + r_s.
+    const std::vector<std::pair<Quat, float>> center_cases = {
+        {Quat::identity(), 0.0f},
+        {Quat::identity(), 0.3f},
+        {q_repro, 0.0f},
+        {q_diag, -0.25f},
+    };
+    const float expected_center_pen = std_cap.radius + std_sph.radius;
+    for (const auto& [rot, axial_off] : center_cases) {
+        const Vec3 axis = normalize(rot.rotate(Vec3::unit_y()));
+        const Vec3 cap_pos(1.0f, -0.5f, 0.25f);
+        const Vec3 sph_pos = cap_pos + axis * axial_off;
+
+        ContactManifold ma{}, mg{};
+        STRATUM_EXPECT_TRUE(compute_contact_manifold(
+            std_cap, cap_pos, rot,
+            std_sph, sph_pos, Quat::identity(), ma));
+        STRATUM_EXPECT_TRUE(collide_gjk_epa(
+            std_cap, cap_pos, rot,
+            std_sph, sph_pos, Quat::identity(), mg));
+
+        STRATUM_EXPECT_NEAR(length(ma.normal), 1.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(length(mg.normal), 1.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(std::abs(dot(ma.normal, axis)) < 1e-3f);
+        STRATUM_EXPECT_TRUE(std::abs(dot(mg.normal, axis)) < 2e-2f);
+        STRATUM_EXPECT_NEAR(ma.points[0].penetration, expected_center_pen, 1e-4f);
+        STRATUM_EXPECT_NEAR(mg.points[0].penetration, expected_center_pen, 1e-3f);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Physics).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
+}
+
 int main() {
     return run_all_tests();
 }

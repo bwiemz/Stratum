@@ -867,9 +867,11 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
                      const ColliderShape& b, Vec3 pos_b, Quat rot_b,
                      const GjkSimplex& simplex,
                      ContactManifold& out_manifold) noexcept {
-    constexpr uint32_t kMaxVerts = 72;
-    constexpr uint32_t kMaxFaces = 160;
-    constexpr uint32_t kMaxEdges = 96;
+    constexpr uint32_t kMaxVerts = 192;
+    constexpr uint32_t kMaxFaces = 384;
+    constexpr uint32_t kMaxEdges = 192;
+    constexpr uint32_t kMaxIters = 128;
+    constexpr float kConvergeTol = 1e-4f;
 
     std::array<SupportPoint, kMaxVerts> verts{};
     uint32_t vert_count = 0;
@@ -968,10 +970,16 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
     std::array<Edge, kMaxEdges> edges{};
     std::array<Face, kMaxFaces> surviving{};
 
-    uint32_t best_idx = 0;
+    bool have_ub = false;
+    float best_ub_sdist = std::numeric_limits<float>::max();
+    Face best_ub_face{};
+    SupportPoint best_ub_w{};
 
-    for (uint32_t iter = 0; iter < 64; ++iter) {
-        best_idx = 0;
+    bool exact_face_converged = false;
+    Face exact_face{};
+
+    for (uint32_t iter = 0; iter < kMaxIters; ++iter) {
+        uint32_t best_idx = 0;
         float best_dist = faces[0].dist;
         for (uint32_t i = 1; i < face_count; ++i) {
             if (faces[i].dist < best_dist) {
@@ -984,7 +992,20 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
         const SupportPoint w = support_minkowski(a, pos_a, rot_a, b, pos_b, rot_b, best_face.normal);
         const float support_dist = dot(w.p, best_face.normal);
 
-        if (support_dist - best_face.dist < 1e-4f || vert_count >= kMaxVerts) {
+        // Track global tightest upper bound: min_f(f.dist) <= true_pen <= min_seen(support_dist).
+        if (support_dist < best_ub_sdist) {
+            best_ub_sdist = support_dist;
+            best_ub_face = best_face;
+            best_ub_w = w;
+            have_ub = true;
+        }
+
+        if (support_dist - best_face.dist < kConvergeTol) {
+            exact_face = best_face;
+            exact_face_converged = true;
+            break;
+        }
+        if (best_ub_sdist - best_face.dist < kConvergeTol || vert_count >= kMaxVerts) {
             break;
         }
 
@@ -1004,6 +1025,7 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
 
         uint32_t edge_count = 0;
         uint32_t surviving_count = 0;
+        bool edge_overflow = false;
 
         for (uint32_t fi = 0; fi < face_count; ++fi) {
             const Face& f = faces[fi];
@@ -1018,17 +1040,25 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
                             break;
                         }
                     }
-                    if (!cancelled && edge_count < kMaxEdges) {
+                    if (!cancelled) {
+                        if (edge_count >= kMaxEdges) {
+                            edge_overflow = true;
+                            break;
+                        }
                         edges[edge_count++] = e;
                     }
+                }
+                if (edge_overflow) {
+                    break;
                 }
             } else {
                 surviving[surviving_count++] = f;
             }
         }
 
-        if (edge_count == 0 || surviving_count == 0 ||
+        if (edge_overflow || edge_count == 0 || surviving_count == 0 ||
             surviving_count + edge_count > kMaxFaces) {
+            --vert_count;
             break;
         }
 
@@ -1041,25 +1071,48 @@ bool epa_penetration(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
         }
     }
 
-    best_idx = 0;
-    for (uint32_t i = 1; i < face_count; ++i) {
-        if (faces[i].dist < faces[best_idx].dist) {
-            best_idx = i;
+    auto extract_barycentric = [&](const Face& f, Vec3& out_pa, Vec3& out_pb) noexcept {
+        const Vec3 proj = f.normal * f.dist;
+        const SupportPoint& v0 = verts[f.i0];
+        const SupportPoint& v1 = verts[f.i1];
+        const SupportPoint& v2 = verts[f.i2];
+        const Vec3 bary = barycentric_triangle(proj, v0.p, v1.p, v2.p);
+        out_pa = v0.a * bary.x + v1.a * bary.y + v2.a * bary.z;
+        out_pb = v0.b * bary.x + v1.b * bary.y + v2.b * bary.z;
+    };
+
+    Vec3 out_normal = Vec3::unit_y();
+    float pen = 0.0f;
+    Vec3 pa = Vec3::zero();
+    Vec3 pb = Vec3::zero();
+
+    if (exact_face_converged) {
+        out_normal = exact_face.normal;
+        pen = std::max(exact_face.dist, 0.0f);
+        extract_barycentric(exact_face, pa, pb);
+    } else if (have_ub) {
+        out_normal = best_ub_face.normal;
+        pen = std::max(best_ub_sdist, 0.0f);
+        if (best_ub_sdist - best_ub_face.dist > 1e-3f) {
+            pa = best_ub_w.a;
+            pb = best_ub_w.b;
+        } else {
+            extract_barycentric(best_ub_face, pa, pb);
         }
+    } else {
+        uint32_t best_idx = 0;
+        for (uint32_t i = 1; i < face_count; ++i) {
+            if (faces[i].dist < faces[best_idx].dist) {
+                best_idx = i;
+            }
+        }
+        const Face& win = faces[best_idx];
+        out_normal = win.normal;
+        pen = std::max(win.dist, 0.0f);
+        extract_barycentric(win, pa, pb);
     }
 
-    const Face& win = faces[best_idx];
-    const float pen = std::max(win.dist, 0.0f);
-    const Vec3 proj = win.normal * win.dist;
-    const SupportPoint& v0 = verts[win.i0];
-    const SupportPoint& v1 = verts[win.i1];
-    const SupportPoint& v2 = verts[win.i2];
-
-    const Vec3 bary = barycentric_triangle(proj, v0.p, v1.p, v2.p);
-    const Vec3 pa = v0.a * bary.x + v1.a * bary.y + v2.a * bary.z;
-    const Vec3 pb = v0.b * bary.x + v1.b * bary.y + v2.b * bary.z;
-
-    out_manifold.normal = win.normal;
+    out_manifold.normal = out_normal;
     out_manifold.point_count = 1;
     out_manifold.points[0] = ContactPoint{
         .position = (pa + pb) * 0.5f,
@@ -1084,15 +1137,9 @@ bool collide_gjk_epa(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
 bool collide_capsule_sphere(const ColliderShape& cap, Vec3 pos_c, Quat rot_c,
                             const ColliderShape& sphere, Vec3 pos_s,
                             ContactManifold& out_manifold) noexcept {
-    const Vec3 axis = rot_c.rotate(Vec3::unit_y());
-    const Vec3 p0 = pos_c - axis * cap.half_height;
-    const Vec3 seg = axis * (2.0f * cap.half_height);
-    const float seg_len_sq = length_sq(seg);
-    float t = 0.0f;
-    if (seg_len_sq > 1e-12f) {
-        t = std::clamp(dot(pos_s - p0, seg) / seg_len_sq, 0.0f, 1.0f);
-    }
-    const Vec3 closest = p0 + seg * t;
+    const Vec3 axis = safe_normalize(rot_c.rotate(Vec3::unit_y()), Vec3::unit_y());
+    const float s = std::clamp(dot(pos_s - pos_c, axis), -cap.half_height, cap.half_height);
+    const Vec3 closest = pos_c + axis * s;
 
     const Vec3 diff = pos_s - closest;
     const float dist_sq = length_sq(diff);
@@ -1102,7 +1149,15 @@ bool collide_capsule_sphere(const ColliderShape& cap, Vec3 pos_c, Quat rot_c,
     }
 
     const float dist = std::sqrt(dist_sq);
-    const Vec3 n = (dist > 1e-6f) ? (diff / dist) : Vec3::unit_y();
+    Vec3 n = Vec3::unit_y();
+    if (dist > 1e-6f) {
+        n = diff / dist;
+    } else {
+        // Sphere center lies on capsule centerline: pick minimum-escape normal perpendicular to axis.
+        Vec3 t1, t2;
+        compute_basis(axis, t1, t2);
+        n = t1;
+    }
     const float pen = sum_r - dist;
     const Vec3 pa = closest + n * cap.radius;
     const Vec3 pb = pos_s - n * sphere.radius;
