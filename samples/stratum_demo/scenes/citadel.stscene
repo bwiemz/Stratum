@@ -139,6 +139,7 @@ scene "StratumDemoCitadel" {
   entity "JadeCrystal" {
     pos: [1.6, 1.4, -2.5], scale: [1.45, 1.45, 1.45]
     mesh: "proc://sphere"
+    material_graph: "../materials/arcane_crystal.stmat"
     material: { albedo: [0.90, 0.74, 0.58, 1.0], metallic: 0.0, roughness: 0.38, subsurface: 0.92, subsurface_color: [1.0, 0.32, 0.14] }
   }
   entity "IronGrate" {

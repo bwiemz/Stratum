@@ -308,6 +308,7 @@ struct SceneEntity {
     Float3 rot{0.0f, 0.0f, 0.0f}; // Euler XYZ in degrees
     Float3 scale{1.0f, 1.0f, 1.0f};
     std::string mesh;
+    std::string material_graph_uri;
     bool visible = true;
     std::optional<SceneMaterial> material;
     std::optional<ScenePhysics> physics;
@@ -376,6 +377,7 @@ struct EntityMap {
     std::vector<SceneResourceBinding> skeleton_bindings;
     std::vector<SceneResourceBinding> audio_bindings;
     std::vector<SceneResourceBinding> script_bindings;
+    std::vector<SceneResourceBinding> material_graph_bindings;
 };
 
 [[nodiscard]] Result<SceneDocument> parse_stscene(std::string_view src);

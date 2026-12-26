@@ -47,6 +47,7 @@ struct DemoOptions {
     bool no_particles = false;
     bool no_terrain = false;
     bool no_streaming = false;
+    bool no_custom_mat = false;
     bool verify_save_reload = false;
     bool frames_specified = false;
     uint32_t frames = 0;
@@ -80,6 +81,7 @@ void print_usage(const char* argv0) {
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
                  "  --no-terrain          Disable Rank 17 Citadel landscape terrain for A/B comparison\n"
                  "  --no-streaming        Disable Rank 18 outer Citadel outpost world streaming for A/B comparison\n"
+                 "  --no-custom-mat       Disable Rank 20 custom .stmat shader pipelines for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -117,6 +119,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_terrain = true;
         } else if (arg == "--no-streaming") {
             opts.no_streaming = true;
+        } else if (arg == "--no-custom-mat") {
+            opts.no_custom_mat = true;
         } else if (arg == "--verify-save-reload") {
             opts.verify_save_reload = true;
         } else if (arg == "--frames" && i + 1 < argc) {
@@ -239,6 +243,8 @@ int main(int argc, char** argv) {
     uint64_t stream_evicted = 0u;
     bool save_ok = false;
     size_t save_bytes = 0u;
+    size_t custom_mats = 0u;
+    uint32_t custom_mat_draws = 0u;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -339,6 +345,15 @@ int main(int argc, char** argv) {
                 render::RendererConfig rcfg = r.renderer().config();
                 rcfg.enable_advanced_lighting = false;
                 (void)r.renderer().set_config(rcfg);
+            }
+
+            if (opts.no_custom_mat) {
+                r.world().each<ecs::MaterialComponent>([](ecs::Entity, ecs::MaterialComponent& mc) {
+                    mc.custom_material_id = 0u;
+                });
+                if (r.renderer().is_initialized()) {
+                    r.renderer().clear_custom_materials();
+                }
             }
 
             if (opts.no_terrain) {
@@ -1139,6 +1154,8 @@ int main(int argc, char** argv) {
             const render::TerrainGpuStats tstats = rt.renderer().terrain_gpu_stats();
             terrain_chunks = tstats.active_chunks;
             terrain_lods = tstats.active_lod_levels;
+            custom_mats = rt.renderer().custom_material_count();
+            custom_mat_draws = rt.last_frame_stats().custom_material_draws;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1165,7 +1182,7 @@ int main(int argc, char** argv) {
         "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
         "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
-        "save_ok=%s | save_bytes=%zu | live_bytes=%llu\n",
+        "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1197,6 +1214,8 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(stream_evicted),
         save_ok ? "true" : "false",
         save_bytes,
+        custom_mats,
+        custom_mat_draws,
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

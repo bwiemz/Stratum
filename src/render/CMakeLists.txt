@@ -113,6 +113,7 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/pbr_nextgen.vert"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_nextgen.frag"
             "${_pbr_ng_fallback_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/pbr_custom.vert"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.vert"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.frag"
             "${_pbr_tr_fallback_frag}"

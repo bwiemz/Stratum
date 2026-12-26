@@ -66,6 +66,9 @@ void rebase_entity_uris(SceneEntity& e,
     if (!e.mesh.empty()) {
         e.mesh = rebase_relative_uri(e.mesh, from_dir, to_dir);
     }
+    if (!e.material_graph_uri.empty()) {
+        e.material_graph_uri = rebase_relative_uri(e.material_graph_uri, from_dir, to_dir);
+    }
     if (e.material) {
         e.material->albedo_tex = rebase_relative_uri(e.material->albedo_tex, from_dir, to_dir);
         e.material->normal_tex = rebase_relative_uri(e.material->normal_tex, from_dir, to_dir);
@@ -809,6 +812,7 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
         if (ov.remove_component) continue;
         if (ov.value.is_string() &&
             (ov.field_path == "mesh" ||
+             ov.field_path == "material_graph" ||
              ov.field_path == "material.albedo_tex" ||
              ov.field_path == "material.normal_tex" ||
              ov.field_path == "material.orm_tex" ||
@@ -850,6 +854,10 @@ Status apply_prefab_override(SceneEntity& entity,
     if (ov.remove_component) {
         if (fp == "mesh") {
             entity.mesh.clear();
+            return {};
+        }
+        if (fp == "material_graph") {
+            entity.material_graph_uri.clear();
             return {};
         }
         if (fp == "material") {
@@ -934,6 +942,13 @@ Status apply_prefab_override(SceneEntity& entity,
             return std::unexpected(make_error(ErrorCode::ValidationError, "Override 'mesh' expects string"));
         }
         entity.mesh = maybe_rebase(ov.value.string_val);
+        return {};
+    }
+    if (fp == "material_graph") {
+        if (!ov.value.is_string()) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Override 'material_graph' expects string"));
+        }
+        entity.material_graph_uri = maybe_rebase(ov.value.string_val);
         return {};
     }
     if (fp == "visible") {

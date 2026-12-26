@@ -6,6 +6,7 @@
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/scripting/script_vm.hpp"
@@ -99,10 +100,19 @@ struct EngineRuntime::StagedSubsystems {
         scripting::ScriptProgram program;
     };
 
+    struct StagedMaterialGraph {
+        uint64_t material_id = 0;
+        std::string uri;
+        std::filesystem::path resolved_path;
+        scene::CompiledMaterialGraph compiled{};
+        std::vector<uint32_t> spv_words;
+    };
+
     std::vector<StagedSkeleton> skeletons;
     std::vector<StagedAudioClip> audio_clips;
     std::vector<StagedAudioStream> audio_streams;
     std::vector<StagedScript> scripts;
+    std::vector<StagedMaterialGraph> custom_materials;
     bool need_audio = false;
 
     std::unique_ptr<animation::AnimationSystem> pending_anim;
@@ -131,6 +141,9 @@ void EngineRuntime::ensure_owned_asset_database(const std::filesystem::path& dir
     owned_asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
     });
+    owned_asset_db_.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
+    });
     if (owned_asset_db_.scan(root, false)) {
         assets_.set_asset_database(&owned_asset_db_);
         using_owned_asset_db_ = true;
@@ -146,11 +159,70 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     std::unordered_set<std::string> seen_skeletons;
     std::unordered_set<std::string> seen_audio;
     std::unordered_map<std::string, bool> seen_scripts;
+    std::unordered_set<std::string> seen_materials;
 
     bool has_audio_binding = false;
     bool has_script_binding = false;
 
     for (const scene::SceneEntity& se : doc.entities) {
+        if (!se.material_graph_uri.empty() && seen_materials.insert(se.material_graph_uri).second) {
+            const std::filesystem::path mp = resolve_uri_path(
+                se.material_graph_uri, base_dir, assets_.asset_database());
+            auto graph_res = scene::load_stmat(mp);
+            if (!graph_res) {
+                return std::unexpected(graph_res.error());
+            }
+            const bool want_bindless = !renderer_.is_initialized() || renderer_.bindless_textures_active();
+            scene::MaterialCompileOptions copts{};
+            copts.bindless_textures = want_bindless;
+            copts.nextgen_outputs = true;
+            auto comp_res = scene::compile_material_graph(*graph_res, copts);
+            if (!comp_res) {
+                return std::unexpected(comp_res.error());
+            }
+
+            std::vector<uint32_t> spv_words;
+            if (config_.enable_renderer) {
+                std::filesystem::path spv_sidecar = mp;
+                spv_sidecar += ".spv";
+                std::error_code ec;
+                const bool has_glslc = !scene::find_glslc_executable().empty();
+                bool use_sidecar = false;
+                if (want_bindless && std::filesystem::is_regular_file(spv_sidecar, ec) && !ec) {
+                    if (!has_glslc) {
+                        use_sidecar = true;
+                    } else {
+                        const auto t_spv = std::filesystem::last_write_time(spv_sidecar, ec);
+                        const auto t_mat = std::filesystem::last_write_time(mp, ec);
+                        if (!ec && t_spv >= t_mat) {
+                            use_sidecar = true;
+                        }
+                    }
+                }
+                if (use_sidecar) {
+                    if (auto sres = scene::load_spirv_words(spv_sidecar)) {
+                        spv_words = std::move(*sres);
+                    }
+                }
+                if (spv_words.empty() && has_glslc) {
+                    auto cres = scene::compile_material_glsl_to_spv(
+                        comp_res->glsl_fragment_source, mp.filename().string());
+                    if (!cres) {
+                        return std::unexpected(cres.error());
+                    }
+                    spv_words = std::move(*cres);
+                }
+            }
+
+            staged.custom_materials.push_back(StagedSubsystems::StagedMaterialGraph{
+                comp_res->graph_hash,
+                se.material_graph_uri,
+                mp,
+                std::move(*comp_res),
+                std::move(spv_words)
+            });
+        }
+
         if (config_.enable_animation && se.skeleton) {
             if (seen_skeletons.insert(se.skeleton->uri).second) {
                 const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir, assets_.asset_database());
@@ -278,6 +350,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         if (renderer_.is_initialized()) {
             renderer_.reset_particles();
             renderer_.reset_terrains();
+            renderer_.clear_custom_materials();
         }
     }
     if (config_.enable_particles) {
@@ -538,6 +611,24 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                 return st;
             }
         }
+
+        // 5. Register Rank 20 custom MaterialGraph Vulkan pipelines
+        for (StagedSubsystems::StagedMaterialGraph& sm : staged.custom_materials) {
+            if (sm.spv_words.empty()) {
+                continue;
+            }
+            if (!renderer_.bindless_textures_active() && !scene::find_glslc_executable().empty()) {
+                const std::string fb_glsl = scene::make_non_bindless_material_glsl(
+                    sm.compiled.glsl_fragment_source);
+                if (auto fb_spv = scene::compile_material_glsl_to_spv(fb_glsl, sm.uri)) {
+                    sm.spv_words = std::move(*fb_spv);
+                }
+            }
+            if (auto st = renderer_.register_custom_material_spv(
+                    sm.material_id, sm.spv_words, sm.compiled.alpha_blend); !st) {
+                return st;
+            }
+        }
     }
 
     ecs::propagate_transforms(world_);
@@ -754,6 +845,7 @@ void EngineRuntime::unload_active_scene() noexcept {
     if (renderer_.is_initialized()) {
         renderer_.reset_particles();
         renderer_.reset_terrains();
+        renderer_.clear_custom_materials();
     }
 
     particles_.clear();
@@ -2094,6 +2186,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             renderer_.set_particle_step_params(0u, clock_.fixed_dt_f32(), Vec3(scene_doc_.settings.gravity), nullptr);
         }
 
+        renderer_.set_shader_time(static_cast<float>(clock_.sim_time()));
         auto rres = renderer_.render_world(world_, assets_);
         if (config_.defer_input_begin_frame) {
             input_.begin_frame();
@@ -2188,6 +2281,32 @@ void EngineRuntime::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
     if (renderer_.is_initialized()) {
         renderer_.trigger_particle_burst(entity, count);
     }
+}
+
+Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_material_graph(
+    const scene::MaterialGraph& graph,
+    std::string_view debug_name) {
+    scene::MaterialCompileOptions opts{};
+    opts.bindless_textures = !renderer_.is_initialized() || renderer_.bindless_textures_active();
+    opts.nextgen_outputs = true;
+
+    auto compiled = scene::compile_material_graph(graph, opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    if (renderer_.is_initialized() && !renderer_.has_custom_material(compiled->graph_hash) &&
+        !scene::find_glslc_executable().empty()) {
+        auto spv = scene::compile_material_glsl_to_spv(compiled->glsl_fragment_source, debug_name);
+        if (!spv) {
+            return std::unexpected(spv.error());
+        }
+        if (auto st = renderer_.register_custom_material_spv(
+                compiled->graph_hash, *spv, compiled->alpha_blend); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+    return compiled;
 }
 
 void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {

@@ -1830,6 +1830,10 @@ private:
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 ent.mesh = std::move(*v);
+            } else if (key == "material_graph") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                ent.material_graph_uri = std::move(*v);
             } else if (key == "visible") {
                 auto v = parse_bool();
                 if (!v) return std::unexpected(v.error());
@@ -2138,6 +2142,9 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         << ", scale: " << format_f3(e.scale) << "\n";
     if (!e.mesh.empty()) {
         out << inner << "mesh: " << escape_st_string(e.mesh) << "\n";
+    }
+    if (!e.material_graph_uri.empty()) {
+        out << inner << "material_graph: " << escape_st_string(e.material_graph_uri) << "\n";
     }
     if (!e.visible) {
         out << inner << "visible: false\n";
@@ -2676,6 +2683,9 @@ JsonValue entity_to_json(const SceneEntity& e) {
     if (!e.mesh.empty()) {
         ej.set("mesh", e.mesh);
     }
+    if (!e.material_graph_uri.empty()) {
+        ej.set("material_graph", e.material_graph_uri);
+    }
     ej.set("visible", e.visible);
 
     if (e.material) {
@@ -2944,6 +2954,7 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         e.scale = *r;
     }
     if (const auto* v = ej.find("mesh"); v && v->is_string()) e.mesh = v->string_val;
+    if (const auto* v = ej.find("material_graph"); v && v->is_string()) e.material_graph_uri = v->string_val;
     if (const auto* v = ej.find("visible"); v && v->is_bool()) e.visible = v->bool_val;
 
     if (const auto* mj = ej.find("material"); mj && mj->is_object()) {
@@ -3997,6 +4008,21 @@ Status validate_scene(const SceneDocument& doc) {
                 }
             }
         }
+        if (!e.material_graph_uri.empty()) {
+            if (e.material_graph_uri.starts_with("asset://")) {
+                if (auto u = assets::AssetUuid::parse(e.material_graph_uri); !u) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Invalid asset:// material_graph URI '" + e.material_graph_uri + "' on entity " + e.name));
+                }
+            } else if (const size_t scheme = e.material_graph_uri.find("://"); scheme != std::string::npos) {
+                if (e.material_graph_uri.substr(0, scheme) != "file") {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Unsupported material_graph URI scheme '" + e.material_graph_uri + "' on entity " + e.name));
+                }
+            }
+        }
         if (e.material) {
             const SceneMaterial& m = *e.material;
             if (!is_finite_f4(m.albedo) ||
@@ -4460,6 +4486,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
 
     for (const SceneEntity& e : doc.entities) {
         add_dep(e.mesh);
+        add_dep(e.material_graph_uri);
         if (e.material) {
             add_dep(e.material->albedo_tex);
             add_dep(e.material->normal_tex);
@@ -4491,6 +4518,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             if (ov.remove_component) continue;
             if (ov.value.is_string() &&
                 (ov.field_path == "mesh" ||
+                 ov.field_path == "material_graph" ||
                  ov.field_path == "material.albedo_tex" ||
                  ov.field_path == "material.normal_tex" ||
                  ov.field_path == "material.orm_tex" ||

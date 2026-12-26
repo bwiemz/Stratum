@@ -997,6 +997,10 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         if (!try_get_str(&val, e.mesh)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'mesh' string"));
         return {};
     }
+    if (field == "material_graph") {
+        if (!try_get_str(&val, e.material_graph_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'material_graph' string"));
+        return {};
+    }
     if (field == "visible") {
         if (!try_get_bool(&val, e.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'visible' bool"));
         return {};
@@ -1102,6 +1106,7 @@ Status apply_single_field_set(scene::SceneDocument& doc,
 
 bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) noexcept {
     if (comp == "mesh") return !e.mesh.empty();
+    if (comp == "material_graph") return !e.material_graph_uri.empty();
     if (comp == "material") return e.material.has_value();
     if (comp == "physics") return e.physics.has_value();
     if (comp == "character_controller") return e.character_controller.has_value();
@@ -1120,6 +1125,7 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     JsonValue arr = JsonValue::make_array();
     arr.push_back("transform");
     if (!e.mesh.empty()) arr.push_back("mesh");
+    if (!e.material_graph_uri.empty()) arr.push_back("material_graph");
     if (e.material) arr.push_back("material");
     if (e.physics) arr.push_back("physics");
     if (e.character_controller) arr.push_back("character_controller");
@@ -1501,6 +1507,7 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.rot != e.rot) fields.push_back("rot");
             if (prev.scale != e.scale) fields.push_back("scale");
             if (prev.mesh != e.mesh) fields.push_back("mesh");
+            if (prev.material_graph_uri != e.material_graph_uri) fields.push_back("material_graph");
             if (prev.visible != e.visible) fields.push_back("visible");
             if (prev.material != e.material) fields.push_back("material");
             if (prev.physics != e.physics) fields.push_back("physics");
@@ -1794,6 +1801,15 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
                     if (!try_get_str(u2, uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid mesh.uri"));
                 }
                 target->mesh = std::move(uri);
+            } else if (comp == "material_graph") {
+                std::string uri;
+                if (const auto* u = data.find("uri")) {
+                    if (!try_get_str(u, uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material_graph.uri"));
+                } else if (const auto* u2 = opj.find("uri")) {
+                    if (!try_get_str(u2, uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material_graph.uri"));
+                }
+                if (uri.empty()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "material_graph requires non-empty 'uri'"));
+                target->material_graph_uri = std::move(uri);
             } else if (comp == "audio") {
                 scene::SceneAudio a = target->audio.value_or(scene::SceneAudio{});
                 if (const auto* u = data.find("uri")) {
@@ -1904,6 +1920,7 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
                 return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for remove_component"));
             }
             if (comp == "mesh") target->mesh.clear();
+            else if (comp == "material_graph") target->material_graph_uri.clear();
             else if (comp == "material") target->material.reset();
             else if (comp == "physics") target->physics.reset();
             else if (comp == "character_controller") target->character_controller.reset();

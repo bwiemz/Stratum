@@ -19,6 +19,7 @@ if(NOT STRATUM_NO_VULKAN)
     target_link_libraries(test_render
         PRIVATE
             stratum_render
+            stratum_scene
             stratum_ui
     )
 

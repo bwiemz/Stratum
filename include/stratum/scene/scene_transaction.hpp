@@ -27,6 +27,8 @@ struct ResolvedEntityAssets {
     uint64_t orm_tex_id = 0;
     uint64_t emissive_tex_id = 0;
     uint64_t particle_tex_id = 0;
+    uint64_t custom_material_id = 0;
+    std::optional<SceneMaterial> baked_material_graph{};
     std::array<uint64_t, 4> terrain_layer_tex_ids{0u, 0u, 0u, 0u};
     std::shared_ptr<terrain::TerrainData> terrain_data{};
 };

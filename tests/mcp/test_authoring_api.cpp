@@ -749,6 +749,86 @@ scene "CpuProfScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(mcp_material_graph_query_patch_and_diff) {
+    TempDir tmp("mcp_mat_graph");
+    const fs::path mat_path = tmp.path / "materials" / "crystal.stmat";
+    const fs::path scene_path = tmp.path / "scenes" / "mat_mcp.stscene";
+    fs::create_directories(mat_path.parent_path());
+    fs::create_directories(scene_path.parent_path());
+
+    {
+        std::ofstream mfs(mat_path, std::ios::binary | std::ios::trunc);
+        mfs << R"stmat(
+material "McpCrystal" {
+  version: 1
+  alpha_mode: "opaque"
+  alpha_cutoff: 0.5
+  node 1 "Col" { kind: ConstantColor, pos: [20, 40], color: [0.2, 0.8, 1.0, 1.0] }
+  node 2 "Master" { kind: MasterPBR, pos: [260, 40], roughness: 0.25 }
+  link 1.rgb -> 2.BaseColor
+}
+)stmat";
+        std::ofstream sfs(scene_path, std::ios::binary | std::ios::trunc);
+        sfs << R"stscene(
+scene "McpMatScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 2, 6], look_at: [0, 1, 0] }
+  entity "Orb" { pos: [0, 1, 0], mesh: "proc://sphere" }
+}
+)stscene";
+    }
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // Patch material_graph onto Orb via scene.patch
+        JsonValue patch_args = JsonValue::make_object();
+        JsonValue ops = JsonValue::make_array();
+        JsonValue op = JsonValue::make_object();
+        op.set("op", "set");
+        op.set("entity", "Orb");
+        op.set("field", "material_graph");
+        op.set("value", "../materials/crystal.stmat");
+        ops.push_back(std::move(op));
+        patch_args.set("ops", std::move(ops));
+        auto pres = sess.call_tool("scene.patch", patch_args);
+        STRATUM_EXPECT_TRUE(pres.has_value());
+
+        // scene.query exposes material_graph field & component filter
+        JsonValue qargs = JsonValue::make_object();
+        qargs.set("component", "material_graph");
+        auto qres = sess.call_tool("scene.query", qargs);
+        STRATUM_EXPECT_TRUE(qres.has_value());
+        if (qres) {
+            const auto* ents = qres->find("entities");
+            STRATUM_EXPECT_TRUE(ents != nullptr && ents->is_array() && ents->array_val.size() == 1u);
+            if (ents && ents->array_val.size() == 1u) {
+                const auto* mg = ents->array_val[0].find("material_graph");
+                STRATUM_EXPECT_TRUE(mg != nullptr && mg->is_string() && mg->string_val == "../materials/crystal.stmat");
+            }
+        }
+
+        // scene.diff reports changed_fields includes "material_graph"
+        JsonValue dargs = JsonValue::make_object();
+        dargs.set("against", "disk");
+        auto dres = sess.call_tool("scene.diff", dargs);
+        STRATUM_EXPECT_TRUE(dres.has_value());
+        if (dres) {
+            const std::string dumped = scene::dump_json(*dres);
+            STRATUM_EXPECT_TRUE(dumped.find("material_graph") != std::string::npos);
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

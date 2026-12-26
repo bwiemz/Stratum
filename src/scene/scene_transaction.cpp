@@ -2,9 +2,11 @@
 
 #include "stratum/core/hash.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -275,6 +277,12 @@ Status verify_entity_external_deps(const SceneEntity& se,
         }
     }
 
+    if (!se.material_graph_uri.empty()) {
+        if (auto st = verify_readable_file(se.material_graph_uri, base_dir, "material_graph", db); !st) {
+            return st;
+        }
+    }
+
     return {};
 }
 
@@ -298,33 +306,92 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         }
     }
 
+    auto load_tex = [&](const std::string& uri, bool srgb, const std::filesystem::path& tex_base, uint64_t& out_id) -> Status {
+        if (uri.empty()) {
+            out_id = 0;
+            return {};
+        }
+        auto tex_res = assets.load_texture(uri, tex_base, srgb);
+        if (!tex_res) {
+            return std::unexpected(tex_res.error());
+        }
+        tracker.record_texture(*tex_res);
+        out_id = *tex_res;
+        return {};
+    };
+
     if (se.material) {
-        auto load_tex = [&](const std::string& uri, bool srgb, uint64_t& out_id) -> Status {
+        if (auto st = load_tex(se.material->albedo_tex, true, base_dir, resolved.albedo_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->normal_tex, false, base_dir, resolved.normal_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->orm_tex, false, base_dir, resolved.orm_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(se.material->emissive_tex, true, base_dir, resolved.emissive_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    if (!se.material_graph_uri.empty()) {
+        std::filesystem::path mat_path;
+        if (se.material_graph_uri.starts_with("asset://")) {
+            if (!assets.asset_database()) {
+                return std::unexpected(make_error(
+                    ErrorCode::NotFound,
+                    "Cannot resolve asset:// material_graph URI without AssetDatabase: " + se.material_graph_uri));
+            }
+            auto r = assets.asset_database()->resolve_uri(se.material_graph_uri, base_dir);
+            if (!r) {
+                return std::unexpected(make_error(
+                    ErrorCode::NotFound,
+                    "Missing material_graph asset UUID: " + se.material_graph_uri));
+            }
+            mat_path = *r;
+        } else {
+            std::string_view raw = se.material_graph_uri;
+            if (raw.starts_with("file://")) raw.remove_prefix(7);
+            mat_path = std::filesystem::path(raw);
+            if (mat_path.is_relative() && !base_dir.empty()) {
+                mat_path = base_dir / mat_path;
+            }
+        }
+
+        auto graph_res = load_stmat(mat_path);
+        if (!graph_res) {
+            return std::unexpected(graph_res.error());
+        }
+        auto comp_res = compile_material_graph(*graph_res);
+        if (!comp_res) {
+            return std::unexpected(comp_res.error());
+        }
+
+        const std::filesystem::path mat_dir = mat_path.parent_path();
+        const SceneMaterial& bm = comp_res->baked_material;
+        auto load_mat_slot = [&](const std::string& uri, bool srgb, uint64_t& out_id) -> Status {
             if (uri.empty()) {
-                out_id = 0;
+                out_id = 0u;
                 return {};
             }
-            auto tex_res = assets.load_texture(uri, base_dir, srgb);
-            if (!tex_res) {
-                return std::unexpected(tex_res.error());
-            }
-            tracker.record_texture(*tex_res);
-            out_id = *tex_res;
-            return {};
+            return load_tex(uri, srgb, mat_dir, out_id);
         };
+        if (auto st = load_mat_slot(bm.albedo_tex, comp_res->texture_slot_srgb[0], resolved.albedo_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_mat_slot(bm.normal_tex, comp_res->texture_slot_srgb[1], resolved.normal_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_mat_slot(bm.orm_tex, comp_res->texture_slot_srgb[2], resolved.orm_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_mat_slot(bm.emissive_tex, comp_res->texture_slot_srgb[3], resolved.emissive_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
 
-        if (auto st = load_tex(se.material->albedo_tex, true, resolved.albedo_tex_id); !st) {
-            return std::unexpected(st.error());
-        }
-        if (auto st = load_tex(se.material->normal_tex, false, resolved.normal_tex_id); !st) {
-            return std::unexpected(st.error());
-        }
-        if (auto st = load_tex(se.material->orm_tex, false, resolved.orm_tex_id); !st) {
-            return std::unexpected(st.error());
-        }
-        if (auto st = load_tex(se.material->emissive_tex, true, resolved.emissive_tex_id); !st) {
-            return std::unexpected(st.error());
-        }
+        resolved.custom_material_id = comp_res->graph_hash;
+        resolved.baked_material_graph = bm;
     }
 
     if (se.particle_emitter && !se.particle_emitter->texture_uri.empty()) {
@@ -565,7 +632,42 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.remove_component<ecs::MeshRendererComponent>(target);
     }
 
-    if (se.material) {
+    if (resolved.baked_material_graph.has_value()) {
+        const SceneMaterial& bm = *resolved.baked_material_graph;
+        ecs::MaterialComponent mc{};
+        if (const auto* old = world.get<ecs::MaterialComponent>(target)) {
+            mc = *old;
+        }
+        mc.base_color = bm.albedo;
+        mc.metallic = bm.metallic;
+        mc.roughness = bm.roughness;
+        mc.emissive = bm.emissive;
+        mc.flags = bm.flags;
+        mc.albedo_tex_id = resolved.albedo_tex_id;
+        mc.normal_tex_id = resolved.normal_tex_id;
+        mc.orm_tex_id = resolved.orm_tex_id;
+        mc.emissive_tex_id = resolved.emissive_tex_id;
+        mc.clearcoat = bm.clearcoat;
+        mc.clearcoat_roughness = bm.clearcoat_roughness;
+        mc.sheen = bm.sheen;
+        mc.sheen_color = bm.sheen_color;
+        mc.subsurface = bm.subsurface;
+        mc.subsurface_color = bm.subsurface_color;
+        mc.alpha_mode = bm.alpha_mode;
+        mc.alpha_cutoff = bm.alpha_cutoff;
+        mc.custom_material_id = resolved.custom_material_id;
+        world.add_component(target, mc);
+
+        if (out_bindings && !se.material_graph_uri.empty()) {
+            out_bindings->material_graph_bindings.push_back(SceneResourceBinding{
+                target,
+                se.material_graph_uri,
+                std::format("{:016x}", resolved.custom_material_id),
+                0.0f,
+                bm.alpha_mode == 2u
+            });
+        }
+    } else if (se.material) {
         ecs::MaterialComponent mc{};
         if (const auto* old = world.get<ecs::MaterialComponent>(target)) {
             mc = *old;
@@ -587,6 +689,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.subsurface_color = se.material->subsurface_color;
         mc.alpha_mode = se.material->alpha_mode;
         mc.alpha_cutoff = se.material->alpha_cutoff;
+        mc.custom_material_id = 0u;
         world.add_component(target, mc);
     } else if (resolved.has_mesh || se.skeleton.has_value()) {
         world.add_component(target, ecs::MaterialComponent{});
@@ -1234,6 +1337,7 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
     entity_map.skeleton_bindings.clear();
     entity_map.audio_bindings.clear();
     entity_map.script_bindings.clear();
+    entity_map.material_graph_bindings.clear();
 
     for (size_t i = 0; i < n_incoming; ++i) {
         const SceneEntity& se = expanded_doc_.entities[i];

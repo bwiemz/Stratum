@@ -84,6 +84,8 @@ struct MaterialComponent {
     Float3 subsurface_color{1.0f, 0.35f, 0.25f};
     uint8_t alpha_mode = 0u; // 0=Opaque, 1=Mask, 2=Blend
     float alpha_cutoff = 0.5f;
+    // Rank 20 Visual Material Graph custom shader pipeline ID (0 = standard PBR pipeline)
+    uint64_t custom_material_id = 0u;
 };
 
 struct MeshRendererComponent {

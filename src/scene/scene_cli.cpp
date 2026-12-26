@@ -10,6 +10,7 @@
 #include "stratum/core/job_system.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/scene/json.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_builder.hpp"
 
@@ -880,6 +881,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
     });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
+    });
     if (!project_root.empty() && std::filesystem::exists(project_root, ec)) {
         if (auto st = db.scan(project_root, true, {out_dir, cache_dir}); !st) {
             return st;
@@ -936,6 +940,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, PackedAssetInfo> packed_audio;
     std::unordered_map<std::string, PackedAssetInfo> packed_scripts;
     std::unordered_map<std::string, PackedAssetInfo> packed_terrain;
+    std::unordered_map<std::string, PackedAssetInfo> packed_materials;
     std::unordered_map<std::string, PackedAssetInfo> packed_prefabs;
     std::vector<PackedAssetInfo> packed_list;
 
@@ -1350,11 +1355,101 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         return {};
     };
 
+    auto pack_material_graph_uri = [&](std::string& mat_uri,
+                                       const std::filesystem::path& cur_base_dir,
+                                       bool strip_assets_prefix) -> Status {
+        if (mat_uri.empty()) return {};
+        auto src_res = resolve_scene_dep_path(mat_uri, cur_base_dir, &db);
+        if (!src_res) {
+            return std::unexpected(src_res.error());
+        }
+        const std::string canon = canonical_dep_key(*src_res);
+        auto it = packed_materials.find(canon);
+        if (it == packed_materials.end()) {
+            auto graph_res = scene::load_stmat(*src_res);
+            if (!graph_res) {
+                return std::unexpected(graph_res.error());
+            }
+            scene::MaterialGraph packed_graph = std::move(*graph_res);
+            const std::filesystem::path mat_base_dir = src_res->parent_path();
+
+            // Pack all TextureSample textures referenced by the material graph (relative to assets/)
+            for (scene::MaterialNode& node : packed_graph.nodes) {
+                if (node.kind == scene::MaterialNodeKind::TextureSample && !node.texture_uri.empty()) {
+                    if (auto st = pack_texture_slot(node.texture_uri, node.texture_srgb, mat_base_dir, true); !st) {
+                        return st;
+                    }
+                }
+            }
+
+            auto compiled_res = scene::compile_material_graph(packed_graph);
+            if (!compiled_res) {
+                return std::unexpected(compiled_res.error());
+            }
+
+            const assets::AssetRecord* db_rec = db.find_by_path(*src_res);
+            const uint64_t mat_id = fnv1a_64("material:" + canon);
+            const std::string safe_stem = sanitize_filename(src_res->stem().string());
+            const std::string filename = std::format("{}_{:016x}.stmat", safe_stem, mat_id);
+            const std::string rel_path = "assets/" + filename;
+
+            const std::filesystem::path packed_mat_path = assets_dir / filename;
+            if (auto st = scene::save_stmat(packed_mat_path, packed_graph); !st) {
+                return st;
+            }
+            std::error_code sz_ec;
+            const uint64_t mat_bytes = std::filesystem::file_size(packed_mat_path, sz_ec);
+
+            PackedAssetInfo info{};
+            info.id = mat_id;
+            info.uuid = db_rec ? db_rec->uuid.to_string() : std::string{};
+            info.type = "material";
+            info.source_uri = mat_uri;
+            info.packed_rel_path = rel_path;
+            info.content_hash = db_rec ? db_rec->meta.content_hash : compiled_res->graph_hash;
+            info.settings_hash = compiled_res->graph_hash;
+            info.format = "stmat";
+            info.dependencies = collect_dep_uuids(db_rec);
+            info.byte_size = sz_ec ? 0ULL : mat_bytes;
+            it = packed_materials.emplace(canon, info).first;
+            packed_list.push_back(std::move(info));
+
+            // Precompile SPIR-V sidecar (<filename>.spv) when glslc is available so packaged
+            // bundles execute custom shaders even without glslc at runtime.
+            if (!scene::find_glslc_executable().empty()) {
+                auto spv_res = scene::compile_material_glsl_to_spv(
+                    compiled_res->glsl_fragment_source, filename);
+                if (!spv_res) {
+                    return std::unexpected(spv_res.error());
+                }
+                const std::string spv_filename = filename + ".spv";
+                const std::filesystem::path spv_path = assets_dir / spv_filename;
+                if (auto sst = scene::save_spirv_words(spv_path, *spv_res); !sst) {
+                    return sst;
+                }
+                PackedAssetInfo spv_info{};
+                spv_info.id = compiled_res->graph_hash;
+                spv_info.type = "shader_spv";
+                spv_info.source_uri = mat_uri;
+                spv_info.packed_rel_path = "assets/" + spv_filename;
+                spv_info.content_hash = compiled_res->graph_hash;
+                spv_info.format = "spv";
+                spv_info.byte_size = static_cast<uint64_t>(spv_res->size() * sizeof(uint32_t));
+                packed_list.push_back(std::move(spv_info));
+            }
+        }
+        mat_uri = format_packed_uri(it->second.packed_rel_path, strip_assets_prefix);
+        return {};
+    };
+
     auto pack_entity_assets = [&](scene::SceneEntity& e,
                                   const std::filesystem::path& cur_base_dir,
                                   bool strip_assets_prefix) -> Status {
         if (!e.mesh.empty()) {
             if (auto st = pack_mesh_uri(e.mesh, cur_base_dir, strip_assets_prefix); !st) return st;
+        }
+        if (!e.material_graph_uri.empty()) {
+            if (auto st = pack_material_graph_uri(e.material_graph_uri, cur_base_dir, strip_assets_prefix); !st) return st;
         }
         if (e.material) {
             if (auto st = pack_texture_slot(e.material->albedo_tex, true, cur_base_dir, strip_assets_prefix); !st) return st;
@@ -1391,6 +1486,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         if (ov.value.is_string() && !ov.value.string_val.empty()) {
             if (ov.field_path == "mesh") {
                 return pack_mesh_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);
+            }
+            if (ov.field_path == "material_graph") {
+                return pack_material_graph_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);
             }
             if (ov.field_path == "material.albedo_tex" || ov.field_path == "material.emissive_tex") {
                 return pack_texture_slot(ov.value.string_val, true, cur_base_dir, strip_assets_prefix);
@@ -1685,6 +1783,9 @@ Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
     });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
+    });
     if (auto st = db.scan(root, true); !st) {
         return std::unexpected(st.error());
     }
@@ -1726,6 +1827,9 @@ Result<std::string> cmd_assets_scan(const std::filesystem::path& dir, bool json_
     });
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
+    });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
     });
     if (auto st = db.scan(dir, true); !st) {
         return std::unexpected(st.error());
@@ -1771,6 +1875,9 @@ Result<std::string> cmd_assets_list(const std::filesystem::path& dir,
     });
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
+    });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
     });
     if (auto st = db.scan(dir, false); !st) {
         return std::unexpected(st.error());
@@ -1819,6 +1926,9 @@ Result<std::string> cmd_assets_deps(const std::filesystem::path& dir,
     });
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
+    });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
     });
     if (auto st = db.scan(dir, false); !st) {
         return std::unexpected(st.error());
@@ -1876,6 +1986,9 @@ Status cmd_assets_reimport(const std::filesystem::path& dir,
     });
     db.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
+    });
+    db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
     });
     if (auto st = db.scan(dir, true); !st) {
         return st;

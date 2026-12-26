@@ -21,6 +21,7 @@ if(NOT STRATUM_NO_VULKAN)
         editor_ui.cpp
         editor_viewport.cpp
         gizmo.cpp
+        node_graph_ui.cpp
         scene_sync.cpp
         editor_app.cpp
     )

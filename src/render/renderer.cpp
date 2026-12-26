@@ -1816,6 +1816,12 @@ void Renderer::destroy_pipelines() noexcept {
         }
     };
 
+    for (auto& [mid, entry] : custom_material_pipelines_) {
+        (void)mid;
+        destroy_pipe(entry.pipeline);
+    }
+    custom_material_pipelines_.clear();
+
     destroy_pipe(cull_pipeline_);
     destroy_pipe(meshlet_cull_pipeline_);
     destroy_pipe(light_cluster_pipeline_);
@@ -2570,7 +2576,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_bloom ? 32ULL : 0ULL) |
         (config_.enable_taa ? 64ULL : 0ULL) |
         (config_.enable_advanced_lighting ? 128ULL : 0ULL) |
-        (config_.enable_particles ? 256ULL : 0ULL);
+        (config_.enable_particles ? 256ULL : 0ULL) |
+        (!custom_material_pipelines_.empty() ? 512ULL : 0ULL);
     h = hash_combine(h, flags);
     return h;
 }
@@ -2861,6 +2868,30 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     fr.count_buf.buffer, 4, fr.draw_cmd_capacity,
                     sizeof(VkDrawIndexedIndirectCommand));
             }
+            if (fr.submitted_sun_cast_shadows && shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
+                !fr.submitted_custom_opaque_draws.empty()) {
+                vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_matrix_pipeline_);
+                VkViewport vp{0.0f, 0.0f, static_cast<float>(shadow_img_.width),
+                              static_cast<float>(shadow_img_.height), 0.0f, 1.0f};
+                VkRect2D sc{{0, 0}, {shadow_img_.width, shadow_img_.height}};
+                vk.cmd_set_viewport(cmd, 0, 1, &vp);
+                vk.cmd_set_scissor(cmd, 0, 1, &sc);
+                vk.cmd_set_depth_bias(cmd, 1.25f, 0.0f, 1.75f);
+                vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            shadow_matrix_pipe_layout_, 0, 1, &fr.shadow_set, 0, nullptr);
+                const VkDeviceSize zero_off = 0;
+                vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
+                vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                const ShadowMatrixPush pc{fr.submitted_light_vp};
+                vk.cmd_push_constants(cmd, shadow_matrix_pipe_layout_,
+                                      VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
+                    if (item.cast_shadows) {
+                        vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                            item.first_index, item.vertex_offset, item.inst_idx);
+                    }
+                }
+            }
             if (fr.submitted_sun_cast_shadows && terrain_renderer_.is_initialized()) {
                 terrain_renderer_.record_shadow_draws(
                     cmd, fr.slot_index, fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
@@ -3098,6 +3129,33 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     fr.count_buf.buffer, 0, fr.draw_cmd_capacity,
                     sizeof(VkDrawIndexedIndirectCommand));
             }
+            if (nextgen_pbr && !fr.submitted_custom_opaque_draws.empty()) {
+                const VkDescriptorSet sets[2] = {fr.pbr_nextgen_set, bindless_tex_set_};
+                vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            pbr_nextgen_pipe_layout_, 0, 2, sets, 0, nullptr);
+                VkViewport vp{0.0f, 0.0f, static_cast<float>(hdr_img_.width),
+                              static_cast<float>(hdr_img_.height), 0.0f, 1.0f};
+                VkRect2D sc{{0, 0}, {hdr_img_.width, hdr_img_.height}};
+                vk.cmd_set_viewport(cmd, 0, 1, &vp);
+                vk.cmd_set_scissor(cmd, 0, 1, &sc);
+                const VkDeviceSize custom_zero_off = 0;
+                vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &custom_zero_off);
+                vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                uint64_t bound_custom_id = 0u;
+                for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
+                    auto cit = custom_material_pipelines_.find(item.custom_material_id);
+                    if (cit == custom_material_pipelines_.end() || cit->second.pipeline == VK_NULL_HANDLE ||
+                        cit->second.alpha_blend) {
+                        continue;
+                    }
+                    if (item.custom_material_id != bound_custom_id) {
+                        vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cit->second.pipeline);
+                        bound_custom_id = item.custom_material_id;
+                    }
+                    vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                        item.first_index, item.vertex_offset, item.inst_idx);
+                }
+            }
             if (terrain_renderer_.is_initialized()) {
                 terrain_renderer_.record_pbr_draws(
                     cmd, fr.slot_index, fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
@@ -3107,15 +3165,17 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
         });
 
-    // Optional Pass: Rank 11 Sorted Back-to-Front Alpha-Blended Transparent Pass
-    if (adv_lighting) {
+    // Optional Pass: Rank 11 Sorted Back-to-Front Alpha-Blended Transparent Pass (+ Rank 20 custom transparent materials)
+    if (adv_lighting || (nextgen_pbr && !custom_material_pipelines_.empty())) {
         fr.graph.add_graphics_pass(
             "Transparent",
-            [&](RGPassBuilder& b) {
-                b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
-                b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
-                b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
-                b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+            [&, adv_lighting](RGPassBuilder& b) {
+                if (adv_lighting) {
+                    b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
+                    b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
+                    b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                    b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+                }
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
                 b.write(fr.rg_depth, RGUsage::DepthAttachment);
             },
@@ -3148,7 +3208,6 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 ri.pDepthAttachment = &depth_att;
 
                 vk.cmd_begin_rendering(cmd, &ri);
-                vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_transparent_pipeline_);
                 const VkDescriptorSet sets[2] = {fr.pbr_nextgen_set, bindless_tex_set_};
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                             pbr_nextgen_pipe_layout_, 0, 2, sets, 0, nullptr);
@@ -3160,7 +3219,23 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 const VkDeviceSize zero_off = 0;
                 vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
                 vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                VkPipeline bound_pipe = VK_NULL_HANDLE;
                 for (const DirectDrawItem& item : fr.submitted_transparent_draws) {
+                    VkPipeline want_pipe = pbr_transparent_pipeline_;
+                    if (item.custom_material_id != 0u) {
+                        auto cit = custom_material_pipelines_.find(item.custom_material_id);
+                        if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE &&
+                            cit->second.alpha_blend) {
+                            want_pipe = cit->second.pipeline;
+                        }
+                    }
+                    if (want_pipe == VK_NULL_HANDLE) {
+                        continue;
+                    }
+                    if (want_pipe != bound_pipe) {
+                        vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
+                        bound_pipe = want_pipe;
+                    }
                     vk.cmd_draw_indexed(cmd, item.index_count, 1u,
                                         item.first_index, item.vertex_offset, item.inst_idx);
                 }
@@ -4288,6 +4363,8 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         last_stats_.lod_draw_counts[1] = counts[3];
         last_stats_.lod_draw_counts[2] = counts[4];
     }
+    last_stats_.custom_material_draws = fr.submitted_custom_draws;
+    last_stats_.custom_material_pipelines = static_cast<uint32_t>(custom_material_pipelines_.size());
     fr.timestamps_read_back = true;
 }
 
@@ -4550,15 +4627,18 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cpu_materials_.clear();
     cpu_materials_.push_back(GpuMaterialData{});
     fr.submitted_shadow_draws.clear();
+    fr.submitted_custom_opaque_draws.clear();
     fr.submitted_transparent_draws.clear();
 
-    struct PendingTransparent {
+    struct PendingDirectDraw {
         GpuInstanceData inst{};
         GpuPrevTransform prev_t{};
         DirectDrawItem draw{};
         float dist_sq = 0.0f;
+        bool cast_shadows = true;
     };
-    std::vector<PendingTransparent> pending_transparent;
+    std::vector<PendingDirectDraw> pending_custom_opaque;
+    std::vector<PendingDirectDraw> pending_transparent;
 
     uint32_t max_draw_cmds = 0;
 
@@ -4588,6 +4668,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
             uint32_t mat_id = 0;
             bool is_blend = false;
+            uint64_t active_custom_mat_id = 0u;
+            bool custom_mat_blend = false;
             if (const auto* mc = world.get<ecs::MaterialComponent>(e)) {
                 mat_id = static_cast<uint32_t>(cpu_materials_.size());
                 GpuMaterialData gm{};
@@ -4616,6 +4698,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 gm.subsurface_color_mode[2] = mc->subsurface_color.z;
                 gm.subsurface_color_mode[3] = static_cast<float>(mc->alpha_mode);
                 is_blend = adv_lighting && (mc->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend));
+                if (nextgen_pbr && mc->custom_material_id != 0u) {
+                    auto cit = custom_material_pipelines_.find(mc->custom_material_id);
+                    if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE) {
+                        active_custom_mat_id = mc->custom_material_id;
+                        // Match the pipeline's compiled attachment layout (3-MRT opaque vs 1-att alpha-blend)
+                        custom_mat_blend = cit->second.alpha_blend;
+                    }
+                }
                 cpu_materials_.push_back(gm);
             }
 
@@ -4640,14 +4730,38 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
             const GpuMeshDesc* mdesc = lookup_mesh_desc(gpu_mesh_id);
 
+            if (active_custom_mat_id != 0u) {
+                if (mdesc && mdesc->index_count > 0) {
+                    PendingDirectDraw pd{};
+                    pd.inst = inst;
+                    pd.prev_t = prev_t;
+                    pd.draw.index_count = mdesc->index_count;
+                    pd.draw.first_index = mdesc->index_offset;
+                    pd.draw.vertex_offset = mdesc->vertex_offset;
+                    pd.draw.custom_material_id = active_custom_mat_id;
+                    pd.draw.cast_shadows = mr.cast_shadows;
+                    pd.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                    const Vec3 c(pd.draw.world_sphere.x, pd.draw.world_sphere.y, pd.draw.world_sphere.z);
+                    pd.dist_sq = length_sq(c - cam_pos);
+                    pd.cast_shadows = mr.cast_shadows;
+                    if (custom_mat_blend) {
+                        pending_transparent.push_back(pd);
+                    } else {
+                        pending_custom_opaque.push_back(pd);
+                    }
+                }
+                return;
+            }
+
             if (is_blend) {
                 if (mdesc && mdesc->index_count > 0) {
-                    PendingTransparent pt{};
+                    PendingDirectDraw pt{};
                     pt.inst = inst;
                     pt.prev_t = prev_t;
                     pt.draw.index_count = mdesc->index_count;
                     pt.draw.first_index = mdesc->index_offset;
                     pt.draw.vertex_offset = mdesc->vertex_offset;
+                    pt.draw.custom_material_id = 0u;
                     pt.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
                     const Vec3 c(pt.draw.world_sphere.x, pt.draw.world_sphere.y, pt.draw.world_sphere.z);
                     pt.dist_sq = length_sq(c - cam_pos);
@@ -4683,22 +4797,48 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         });
 
     const uint32_t opaque_count = static_cast<uint32_t>(cpu_instances_.size());
+    uint32_t custom_draw_count = 0u;
+
+    if (!pending_custom_opaque.empty()) {
+        std::stable_sort(pending_custom_opaque.begin(), pending_custom_opaque.end(),
+                         [](const PendingDirectDraw& a, const PendingDirectDraw& b) {
+                             return a.draw.custom_material_id < b.draw.custom_material_id;
+                         });
+        fr.submitted_custom_opaque_draws.reserve(pending_custom_opaque.size());
+        for (PendingDirectDraw& pd : pending_custom_opaque) {
+            const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
+            cpu_instances_.push_back(pd.inst);
+            cpu_prev_instances_.push_back(pd.prev_t);
+            pd.draw.inst_idx = idx;
+            fr.submitted_custom_opaque_draws.push_back(pd.draw);
+            ++custom_draw_count;
+            if (adv_lighting && pd.cast_shadows) {
+                DirectDrawItem sitem = pd.draw;
+                sitem.custom_material_id = 0u;
+                fr.submitted_shadow_draws.push_back(sitem);
+            }
+        }
+    }
 
     if (!pending_transparent.empty()) {
         // Strict back-to-front painter's sort for alpha-blended geometry
         std::stable_sort(pending_transparent.begin(), pending_transparent.end(),
-                         [](const PendingTransparent& a, const PendingTransparent& b) {
+                         [](const PendingDirectDraw& a, const PendingDirectDraw& b) {
                              return a.dist_sq > b.dist_sq;
                          });
         fr.submitted_transparent_draws.reserve(pending_transparent.size());
-        for (PendingTransparent& pt : pending_transparent) {
+        for (PendingDirectDraw& pt : pending_transparent) {
             const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
             cpu_instances_.push_back(pt.inst);
             cpu_prev_instances_.push_back(pt.prev_t);
             pt.draw.inst_idx = idx;
+            if (pt.draw.custom_material_id != 0u) {
+                ++custom_draw_count;
+            }
             fr.submitted_transparent_draws.push_back(pt.draw);
         }
     }
+    fr.submitted_custom_draws = custom_draw_count;
 
     const uint32_t inst_count = static_cast<uint32_t>(cpu_instances_.size());
     const uint32_t mat_count = static_cast<uint32_t>(cpu_materials_.size());
@@ -4758,7 +4898,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.camera_pos = Float4{cam_pos.x, cam_pos.y, cam_pos.z, config_.exposure};
     ubo.sun_dir = Float4{sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity};
     ubo.sun_color = Float4{sun_color.x, sun_color.y, sun_color.z, config_.shadow_bias};
-    ubo.ambient_color = Float4{effective_ambient.x, effective_ambient.y, effective_ambient.z, 1.0f};
+    ubo.ambient_color = Float4{effective_ambient.x, effective_ambient.y, effective_ambient.z, shader_time_sec_};
     ubo.instance_count = opaque_count;
     ubo.width = config_.width;
     ubo.height = config_.height;
@@ -5236,6 +5376,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     const auto cpu_end = std::chrono::steady_clock::now();
     last_stats_.total_instances = inst_count;
+    last_stats_.custom_material_draws = custom_draw_count;
+    last_stats_.custom_material_pipelines = static_cast<uint32_t>(custom_material_pipelines_.size());
     last_stats_.cpu_record_ms = std::chrono::duration<float, std::milli>(cpu_end - cpu_start).count();
     if (ctx_.validation_required()) {
         if (auto vst = ctx_.check_validation_errors(); !vst) {
@@ -5394,6 +5536,243 @@ Status Renderer::dump_ppm(const std::filesystem::path& out_path) {
 
 rhi::VramStats Renderer::vram_stats() const {
     return ctx_.allocator().query_vram_stats();
+}
+
+Status Renderer::register_custom_material_spv(uint64_t material_id,
+                                              std::span<const uint32_t> spv_words,
+                                              bool alpha_blend) {
+    if (!initialized_ || !ctx_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (material_id == 0u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Custom material_id must be non-zero"));
+    }
+    if (spv_words.size() < 5u || spv_words[0] != 0x07230203u) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid SPIR-V bytecode for custom material"));
+    }
+    if (pbr_nextgen_pipe_layout_ == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Next-Gen PBR pipeline layout missing"));
+    }
+
+    const uint64_t spv_hash = hash_bytes(spv_words.data(), spv_words.size() * sizeof(uint32_t));
+    if (auto it = custom_material_pipelines_.find(material_id); it != custom_material_pipelines_.end()) {
+        if (it->second.spv_hash == spv_hash && it->second.alpha_blend == alpha_blend &&
+            it->second.pipeline != VK_NULL_HANDLE) {
+            return {};
+        }
+    }
+
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+    const bool was_empty = custom_material_pipelines_.empty();
+
+    if (!nextgen_targets_ready_) {
+        if (vk.device_wait_idle) {
+            vk.device_wait_idle(dev);
+        }
+        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+            return st;
+        }
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
+    }
+
+    VkShaderModule vert_mod = create_shader_module(
+        shaders::pbr_custom_vert_spv, shaders::pbr_custom_vert_spv_size);
+    if (vert_mod == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create custom material vertex shader module"));
+    }
+    VkShaderModule frag_mod = create_shader_module(
+        spv_words.data(), spv_words.size() * sizeof(uint32_t));
+    if (frag_mod == VK_NULL_HANDLE) {
+        vk.destroy_shader_module(dev, vert_mod, nullptr);
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create custom material fragment shader module"));
+    }
+
+    const VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert_mod, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag_mod, "main", nullptr},
+    };
+
+    const VkVertexInputBindingDescription vbind{0, sizeof(assets::PackedVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription pbr_attrs[] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32_UINT, 12},
+        {2, 0, VK_FORMAT_R32_UINT, 16},
+        {3, 0, VK_FORMAT_R32_UINT, 20},
+    };
+    VkPipelineVertexInputStateCreateInfo visci{};
+    visci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    visci.vertexBindingDescriptionCount = 1;
+    visci.pVertexBindingDescriptions = &vbind;
+    visci.vertexAttributeDescriptionCount = 4;
+    visci.pVertexAttributeDescriptions = pbr_attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo iasci{};
+    iasci.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    iasci.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vsci{};
+    vsci.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vsci.viewportCount = 1;
+    vsci.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rsci{};
+    rsci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rsci.polygonMode = VK_POLYGON_MODE_FILL;
+    rsci.cullMode = alpha_blend ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+    rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rsci.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msci{};
+    msci.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo dssci{};
+    dssci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    dssci.depthTestEnable = VK_TRUE;
+    dssci.depthWriteEnable = alpha_blend ? VK_FALSE : VK_TRUE;
+    dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+    VkPipelineColorBlendAttachmentState cbas[3]{};
+    if (alpha_blend) {
+        cbas[0].blendEnable = VK_TRUE;
+        cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            cbas[i].blendEnable = VK_FALSE;
+            cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        }
+    }
+
+    VkPipelineColorBlendStateCreateInfo cbsci{};
+    cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbsci.attachmentCount = alpha_blend ? 1u : 3u;
+    cbsci.pAttachments = cbas;
+
+    const VkDynamicState dyn_states[] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR
+    };
+    VkPipelineDynamicStateCreateInfo dsci{};
+    dsci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dsci.dynamicStateCount = 2;
+    dsci.pDynamicStates = dyn_states;
+
+    const VkFormat color_fmts[3] = {
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R16G16_SFLOAT,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+    };
+    VkPipelineRenderingCreateInfo prci{};
+    prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    prci.colorAttachmentCount = alpha_blend ? 1u : 3u;
+    prci.pColorAttachmentFormats = color_fmts;
+    prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+    VkGraphicsPipelineCreateInfo gpci{};
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.pNext = &prci;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &visci;
+    gpci.pInputAssemblyState = &iasci;
+    gpci.pViewportState = &vsci;
+    gpci.pRasterizationState = &rsci;
+    gpci.pMultisampleState = &msci;
+    gpci.pDepthStencilState = &dssci;
+    gpci.pColorBlendState = &cbsci;
+    gpci.pDynamicState = &dsci;
+    gpci.layout = pbr_nextgen_pipe_layout_;
+
+    VkPipeline new_pipe = VK_NULL_HANDLE;
+    const VkResult res = vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &new_pipe);
+    vk.destroy_shader_module(dev, frag_mod, nullptr);
+    vk.destroy_shader_module(dev, vert_mod, nullptr);
+    if (res != VK_SUCCESS || new_pipe == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create custom material graphics pipeline"));
+    }
+
+    auto it = custom_material_pipelines_.find(material_id);
+    if (it != custom_material_pipelines_.end()) {
+        if (vk.device_wait_idle) {
+            vk.device_wait_idle(dev);
+        }
+        if (it->second.pipeline != VK_NULL_HANDLE && vk.destroy_pipeline) {
+            vk.destroy_pipeline(dev, it->second.pipeline, nullptr);
+        }
+        it->second.pipeline = new_pipe;
+        it->second.spv_hash = spv_hash;
+        it->second.alpha_blend = alpha_blend;
+    } else {
+        custom_material_pipelines_.emplace(
+            material_id,
+            CustomMaterialPipelineEntry{new_pipe, spv_hash, alpha_blend});
+    }
+
+    if (was_empty) {
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+    if (ctx_.validation_required()) {
+        if (auto vst = ctx_.check_validation_errors(); !vst) {
+            return vst;
+        }
+    }
+    return {};
+}
+
+void Renderer::unregister_custom_material(uint64_t material_id) noexcept {
+    auto it = custom_material_pipelines_.find(material_id);
+    if (it == custom_material_pipelines_.end()) {
+        return;
+    }
+    if (ctx_.is_initialized()) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        if (it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+            ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
+        }
+    }
+    custom_material_pipelines_.erase(it);
+    if (custom_material_pipelines_.empty()) {
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+}
+
+void Renderer::clear_custom_materials() noexcept {
+    if (custom_material_pipelines_.empty()) {
+        return;
+    }
+    if (ctx_.is_initialized()) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        for (auto& [mid, entry] : custom_material_pipelines_) {
+            (void)mid;
+            if (entry.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+                ctx_.vk().destroy_pipeline(ctx_.device(), entry.pipeline, nullptr);
+            }
+        }
+    }
+    custom_material_pipelines_.clear();
+    for (FrameResources& fr : frames_) {
+        fr.graph_signature = 0u;
+    }
 }
 
 void Renderer::shutdown() noexcept {

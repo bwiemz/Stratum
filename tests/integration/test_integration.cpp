@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/gltf_scene.hpp"
 #include "stratum/assets/texture.hpp"
+#include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/world.hpp"
@@ -24,6 +25,7 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/json.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/image_regression.hpp"
@@ -4711,7 +4713,9 @@ scene "PlainSunOnly" {
 
     // 5. Package citadel.stscene via `stratum build`, relocate bundle, and run via `stratum run` (no --nextgen)
     STRATUM_EXPECT_EQ(run_process({
-        STRATUM_CLI_BIN, "build", demo_scene.string(), "--out", dist_dir.string()
+        STRATUM_CLI_BIN, "build", demo_scene.string(),
+        "--out", dist_dir.string(),
+        "--cache", (tmp.path / "build_cache").string()
     }), 0);
     {
         std::error_code ec;
@@ -4925,6 +4929,7 @@ STRATUM_TEST(chained_rank13_windows_portability_cwd_deploy_and_init_e2e) {
         STRATUM_EXPECT_EQ(run_process({
             STRATUM_CLI_BIN, "build", citadel_scene.string(),
             "--out", dist_orig.string(),
+            "--cache", (tmp.path / "deploy_cache").string(),
             "--deploy", "--target", "all"
         }), 0);
 
@@ -6691,6 +6696,136 @@ STRATUM_TEST(chained_rank19_adversarial_regressions_warmstart_streamer_and_stale
         STRATUM_EXPECT_TRUE(rt.world_streamer()->update().has_value());
         STRATUM_EXPECT_FALSE(rt.world().is_alive(wt_new));
 
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank20_visual_material_citadel_demo_and_relocatable_build) {
+    TempDir tmp("stratum_integ_rank20");
+
+    // 1. Live `stratum_demo` Citadel with Rank 20 `arcane_crystal.stmat` actively compiled & rendered
+    //    alongside Ranks 1-19 (replay, save-reload, profiler trace, terrain, streaming, particles, nav, HUD)!
+    const fs::path ppm_on = tmp.path / "citadel_mat_on.ppm";
+    const fs::path ppm_off = tmp.path / "citadel_mat_off.ppm";
+    const fs::path ppm_rec = tmp.path / "citadel_rec.ppm";
+    const fs::path ppm_play = tmp.path / "citadel_play.ppm";
+    const fs::path replay_path = tmp.path / "citadel_r20.streplay";
+    const fs::path save_path = tmp.path / "citadel_r20.stsave";
+    const fs::path trace_path = tmp.path / "citadel_r20_trace.json";
+
+    std::string out_on;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "60",
+        "--width", "640", "--height", "360",
+        "--verify-save-reload",
+        "--save-slot", save_path.string(),
+        "--profile-trace", trace_path.string(),
+        "--replay-out", replay_path.string(),
+        "--dump-ppm", ppm_on.string()
+    }, {}, &out_on), 0);
+
+    STRATUM_EXPECT_TRUE(out_on.find("custom_mats=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_on.find("custom_mat_draws=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_on.find("save_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_on.find("replay_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_on.find("live_bytes=0") != std::string::npos);
+    STRATUM_EXPECT_TRUE(fs::exists(save_path));
+    STRATUM_EXPECT_TRUE(fs::exists(trace_path));
+
+    // 2. A/B check vs `--no-custom-mat`: custom Fresnel+UVPan+Time crystal shader produces visibly distinct frame!
+    std::string out_off;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "60",
+        "--width", "640", "--height", "360",
+        "--no-custom-mat",
+        "--dump-ppm", ppm_off.string()
+    }, {}, &out_off), 0);
+
+    STRATUM_EXPECT_TRUE(out_off.find("custom_mats=0") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_off.find("custom_mat_draws=0") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+
+    auto cmp_ab = stratum::test::compare_ppm(ppm_on, ppm_off);
+    STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+    if (cmp_ab) {
+        STRATUM_EXPECT_TRUE(cmp_ab->dimensions_match);
+        STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.999);
+        STRATUM_EXPECT_TRUE(cmp_ab->max_channel_diff > 10u);
+    }
+
+    // 3. Bit-exact deterministic replay check with Rank 20 custom material active
+    std::string out_rec, out_play;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "45",
+        "--width", "640", "--height", "360",
+        "--replay-out", replay_path.string(),
+        "--dump-ppm", ppm_rec.string()
+    }, {}, &out_rec), 0);
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "45",
+        "--width", "640", "--height", "360",
+        "--replay-in", replay_path.string(),
+        "--dump-ppm", ppm_play.string()
+    }, {}, &out_play), 0);
+    STRATUM_EXPECT_TRUE(out_play.find("replay_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_play.find("custom_mats=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_play.find("live_bytes=0") != std::string::npos);
+
+    auto cmp_rep = stratum::test::compare_ppm(ppm_rec, ppm_play);
+    STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+    if (cmp_rep) {
+        STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+        STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+    }
+
+    // 4. Relocatable `stratum build` of Citadel packages `arcane_crystal.stmat`, its texture,
+    //    and precompiled `.stmat.spv`, and boots cleanly in EngineRuntime from a relocated directory!
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path dist_dir = tmp.path / "citadel_dist";
+    const fs::path relocated_dir = tmp.path / "citadel_relocated";
+    stratum::cli::BuildOptions bopts{};
+    bopts.out_dir = dist_dir;
+    bopts.cache_dir = tmp.path / "build_cache";
+    STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(demo_scene, bopts).has_value());
+
+    std::error_code ec;
+    fs::rename(dist_dir, relocated_dir, ec);
+    STRATUM_EXPECT_FALSE(ec);
+
+    bool found_mat = false;
+    bool found_spv = false;
+    for (const auto& entry : fs::directory_iterator(relocated_dir / "assets")) {
+        const std::string fn = entry.path().filename().string();
+        if (fn.ends_with(".stmat")) found_mat = true;
+        if (fn.ends_with(".stmat.spv")) found_spv = true;
+    }
+    STRATUM_EXPECT_TRUE(found_mat);
+    if (!stratum::scene::find_glslc_executable().empty()) {
+        STRATUM_EXPECT_TRUE(found_spv);
+    }
+
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.enable_animation = true;
+        rcfg.enable_particles = true;
+        rcfg.enable_ui = false;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.scene_path = relocated_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_EQ(rt.renderer().custom_material_count(), 1u);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.last_frame_stats().custom_material_draws, 1u);
         rt.shutdown();
     }
 

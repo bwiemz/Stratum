@@ -10,6 +10,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 #include "stratum/ui/ui_renderer.hpp"
@@ -2569,6 +2570,325 @@ STRATUM_TEST(rank17_vulkan_cdlod_terrain_splatmap_csm_and_fog) {
 
     std::filesystem::remove_all(dir, ec);
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Terrain).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank20_custom_material_pipeline_fresnel_time_and_hot_reload) {
+    if (scene::find_glslc_executable().empty()) {
+        std::printf("  [skip] glslc not found on PATH\n");
+        return;
+    }
+
+    const std::filesystem::path dir = core::os_temp_dir() / "stratum_test_rank20_custom_mat";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const std::filesystem::path ppm_default = dir / "default.ppm";
+    const std::filesystem::path ppm_t0 = dir / "custom_t0.ppm";
+    const std::filesystem::path ppm_t1 = dir / "custom_t1.ppm";
+    const std::filesystem::path ppm_hot = dir / "custom_hot.ppm";
+    const std::filesystem::path ppm_blend = dir / "custom_blend.ppm";
+
+    // Build custom Fresnel + UVPan + Time + Lerp + TextureSample material graph
+    auto make_custom_graph = [](Float4 core_col, Float4 rim_col, float emissive_gain, uint8_t alpha_mode) {
+        scene::MaterialGraph g{};
+        g.name = "Rank20GpuTest";
+        g.alpha_mode = alpha_mode;
+        g.alpha_cutoff = 0.5f;
+
+        scene::MaterialNode n_time{};
+        n_time.id = 1u; n_time.kind = scene::MaterialNodeKind::Time; n_time.name = "Time";
+
+        scene::MaterialNode n_pan{};
+        n_pan.id = 2u; n_pan.kind = scene::MaterialNodeKind::UVPan; n_pan.name = "Pan";
+        n_pan.vec2_val = {0.75f, 0.35f}; n_pan.vec2_val2 = {2.0f, 2.0f};
+
+        scene::MaterialNode n_tex{};
+        n_tex.id = 3u; n_tex.kind = scene::MaterialNodeKind::TextureSample; n_tex.name = "Tex";
+        n_tex.texture_uri = "tex://checker"; n_tex.texture_srgb = true;
+
+        scene::MaterialNode n_c0{};
+        n_c0.id = 4u; n_c0.kind = scene::MaterialNodeKind::ConstantColor; n_c0.name = "Core";
+        n_c0.vec4_val = core_col;
+
+        scene::MaterialNode n_c1{};
+        n_c1.id = 5u; n_c1.kind = scene::MaterialNodeKind::ConstantColor; n_c1.name = "Rim";
+        n_c1.vec4_val = rim_col;
+
+        scene::MaterialNode n_fr{};
+        n_fr.id = 6u; n_fr.kind = scene::MaterialNodeKind::Fresnel; n_fr.name = "Fresnel";
+        n_fr.float_val = 2.2f; n_fr.float_val2 = 0.12f;
+
+        scene::MaterialNode n_lerp{};
+        n_lerp.id = 7u; n_lerp.kind = scene::MaterialNodeKind::Lerp; n_lerp.name = "Lerp";
+
+        scene::MaterialNode n_pulse{};
+        n_pulse.id = 8u; n_pulse.kind = scene::MaterialNodeKind::Math; n_pulse.name = "Pulse";
+        n_pulse.math_op = scene::MaterialMathOp::Add; n_pulse.float_val2 = emissive_gain;
+
+        scene::MaterialNode n_mul{};
+        n_mul.id = 9u; n_mul.kind = scene::MaterialNodeKind::Math; n_mul.name = "TexMul";
+        n_mul.math_op = scene::MaterialMathOp::Mul;
+
+        scene::MaterialNode n_em{};
+        n_em.id = 10u; n_em.kind = scene::MaterialNodeKind::Math; n_em.name = "EmissiveScale";
+        n_em.math_op = scene::MaterialMathOp::Mul;
+
+        scene::MaterialNode n_master{};
+        n_master.id = 11u; n_master.kind = scene::MaterialNodeKind::MasterPBR; n_master.name = "Master";
+        n_master.master_metallic = 0.15f;
+        n_master.master_roughness = 0.18f;
+        n_master.master_clearcoat = 1.0f;
+        n_master.master_opacity = (alpha_mode == 2u) ? 0.45f : 1.0f;
+
+        g.nodes = {n_time, n_pan, n_tex, n_c0, n_c1, n_fr, n_lerp, n_pulse, n_mul, n_em, n_master};
+        g.links = {
+            {1u, "time", 2u, "time"},
+            {2u, "uv", 3u, "uv"},
+            {4u, "rgb", 7u, "a"},
+            {5u, "rgb", 7u, "b"},
+            {6u, "value", 7u, "t"},
+            {7u, "out", 11u, "BaseColor"},
+            {1u, "sin_time", 8u, "a"},
+            {3u, "rgb", 9u, "a"},
+            {8u, "out", 9u, "b"},
+            {9u, "out", 10u, "a"},
+            {7u, "out", 10u, "b"},
+            {10u, "out", 11u, "Emissive"},
+        };
+        return g;
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto checker_id = assets.load_texture("tex://checker");
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(checker_id.has_value());
+
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 1.2f, 3.6f},
+            .rotation = make_look_at_quat({0.0f, 1.2f, 3.6f}, {0.0f, 1.0f, 0.0f})
+        });
+        world.add_component(cam, ecs::CameraComponent{.fov_y_deg = 52.0f, .near_z = 0.1f, .far_z = 80.0f, .primary = true});
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.35f, -0.9f, -0.3f},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 2.8f,
+            .cast_shadows = true
+        });
+
+        const ecs::Entity floor = world.create_entity();
+        world.add_component(floor, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}, .scale = {8.0f, 1.0f, 8.0f}});
+        world.add_component(floor, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id});
+        world.add_component(floor, ecs::MaterialComponent{.base_color = {0.25f, 0.28f, 0.32f, 1.0f}, .roughness = 0.7f});
+
+        const ecs::Entity orb = world.create_entity();
+        world.add_component(orb, ecs::TransformComponent{.position = {0.0f, 1.05f, 0.0f}, .scale = {1.6f, 1.6f, 1.6f}});
+        world.add_component(orb, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id});
+        world.add_component(orb, ecs::MaterialComponent{
+            .base_color = {0.55f, 0.55f, 0.55f, 1.0f},
+            .metallic = 0.1f,
+            .roughness = 0.45f,
+            .albedo_tex_id = *checker_id
+        });
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.enable_validation = true;
+        cfg.enable_bindless_textures = true;
+        cfg.enable_advanced_lighting = true;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        // 1. Baseline default PBR render
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_default).has_value());
+        STRATUM_EXPECT_EQ(renderer.custom_material_count(), 0u);
+        STRATUM_EXPECT_EQ(renderer.last_frame_stats().custom_material_draws, 0u);
+
+        // 2. Compile & register cyan Fresnel+Time+UVPan custom shader
+        const scene::MaterialGraph g_cyan = make_custom_graph(
+            {0.04f, 0.14f, 0.55f, 1.0f}, {0.10f, 0.72f, 0.95f, 1.0f}, 0.5f, 0u);
+        scene::MaterialCompileOptions copts{};
+        copts.bindless_textures = renderer.bindless_textures_active();
+        auto comp_cyan = scene::compile_material_graph(g_cyan, copts);
+        STRATUM_EXPECT_TRUE(comp_cyan.has_value());
+        auto spv_cyan = scene::compile_material_glsl_to_spv(comp_cyan->glsl_fragment_source, "cyan.frag");
+        STRATUM_EXPECT_TRUE(spv_cyan.has_value());
+
+        const uint64_t mat_id = comp_cyan->graph_hash;
+        STRATUM_EXPECT_TRUE(renderer.register_custom_material_spv(mat_id, *spv_cyan, false).has_value());
+        STRATUM_EXPECT_TRUE(renderer.has_custom_material(mat_id));
+        STRATUM_EXPECT_EQ(renderer.custom_material_count(), 1u);
+
+        world.get<ecs::MaterialComponent>(orb)->custom_material_id = mat_id;
+        renderer.set_shader_time(0.0f);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_t0).has_value());
+        STRATUM_EXPECT_EQ(renderer.last_frame_stats().custom_material_draws, 1u);
+        STRATUM_EXPECT_EQ(renderer.last_frame_stats().custom_material_pipelines, 1u);
+
+        // 3. Advance shader time t=0.0 -> t=1.5s to verify animated Time + UVPan shader output delta
+        renderer.set_shader_time(1.5f);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_t1).has_value());
+
+        // 4. Live hot-recompile swap under the SAME material_id (cyan -> bright golden-amber glow)
+        const scene::MaterialGraph g_hot = make_custom_graph(
+            {1.0f, 0.72f, 0.08f, 1.0f}, {1.0f, 0.95f, 0.45f, 1.0f}, 3.2f, 0u);
+        auto comp_hot = scene::compile_material_graph(g_hot, copts);
+        STRATUM_EXPECT_TRUE(comp_hot.has_value());
+        auto spv_hot = scene::compile_material_glsl_to_spv(comp_hot->glsl_fragment_source, "hot.frag");
+        STRATUM_EXPECT_TRUE(spv_hot.has_value());
+        STRATUM_EXPECT_TRUE(renderer.register_custom_material_spv(mat_id, *spv_hot, false).has_value());
+        STRATUM_EXPECT_EQ(renderer.custom_material_count(), 1u); // Replaced in-place cleanly!
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hot).has_value());
+
+        // 5. Alpha-blended custom material pass (1 color attachment)
+        const scene::MaterialGraph g_blend = make_custom_graph(
+            {0.15f, 0.85f, 0.45f, 0.45f}, {0.45f, 1.0f, 0.75f, 0.45f}, 0.8f, 2u);
+        auto comp_blend = scene::compile_material_graph(g_blend, copts);
+        STRATUM_EXPECT_TRUE(comp_blend.has_value());
+        auto spv_blend = scene::compile_material_glsl_to_spv(comp_blend->glsl_fragment_source, "blend.frag");
+        STRATUM_EXPECT_TRUE(spv_blend.has_value());
+        const uint64_t blend_id = comp_blend->graph_hash;
+        STRATUM_EXPECT_TRUE(renderer.register_custom_material_spv(blend_id, *spv_blend, true).has_value());
+        world.get<ecs::MaterialComponent>(orb)->custom_material_id = blend_id;
+        world.get<ecs::MaterialComponent>(orb)->alpha_mode = 2u;
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_blend).has_value());
+        STRATUM_EXPECT_EQ(renderer.last_frame_stats().custom_material_draws, 1u);
+
+        // 6. Regression #1a: Opaque 3-MRT custom pipeline with entity alpha_mode=Blend MUST NOT trigger
+        //    Vulkan VUID-vkCmdDrawIndexed-colorAttachmentCount-06179 mismatch!
+        world.get<ecs::MaterialComponent>(orb)->custom_material_id = mat_id;
+        world.get<ecs::MaterialComponent>(orb)->alpha_mode = 2u; // Blend mode on opaque pipeline
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+        // Unregister and verify zero Vulkan validation errors & clean teardown
+        renderer.unregister_custom_material(blend_id);
+        STRATUM_EXPECT_EQ(renderer.custom_material_count(), 1u);
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+    }
+
+    // 7. Regression #1b: Baseline directional shadow pass (enable_advanced_lighting=false) MUST cast
+    //    shadows from custom opaque materials!
+    {
+        const std::filesystem::path ppm_shad_on = dir / "base_shadow_on.ppm";
+        const std::filesystem::path ppm_shad_off = dir / "base_shadow_off.ppm";
+
+        assets::AssetRegistry assets;
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        auto plane_id = assets.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 3.2f, 4.2f},
+            .rotation = make_look_at_quat({0.0f, 3.2f, 4.2f}, {0.4f, 0.2f, 0.0f})
+        });
+        world.add_component(cam, ecs::CameraComponent{.fov_y_deg = 52.0f, .near_z = 0.1f, .far_z = 80.0f, .primary = true});
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -0.85f, -0.25f},
+            .color = {1.0f, 0.98f, 0.94f},
+            .intensity = 3.2f,
+            .cast_shadows = true
+        });
+
+        const ecs::Entity floor = world.create_entity();
+        world.add_component(floor, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}, .scale = {10.0f, 1.0f, 10.0f}});
+        world.add_component(floor, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .cast_shadows = false});
+        world.add_component(floor, ecs::MaterialComponent{.base_color = {0.82f, 0.82f, 0.82f, 1.0f}, .roughness = 0.85f});
+
+        const ecs::Entity caster = world.create_entity();
+        world.add_component(caster, ecs::TransformComponent{.position = {-0.6f, 1.4f, 0.0f}, .scale = {1.35f, 1.35f, 1.35f}});
+        world.add_component(caster, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .cast_shadows = true});
+        world.add_component(caster, ecs::MaterialComponent{.base_color = {0.25f, 0.65f, 0.95f, 1.0f}, .roughness = 0.35f});
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.enable_validation = true;
+        cfg.enable_bindless_textures = true;
+        cfg.enable_advanced_lighting = false; // Baseline single directional shadow map path!
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        const scene::MaterialGraph g_op = make_custom_graph(
+            {0.10f, 0.45f, 0.85f, 1.0f}, {0.35f, 0.85f, 1.0f, 1.0f}, 0.2f, 0u);
+        scene::MaterialCompileOptions copts{};
+        copts.bindless_textures = renderer.bindless_textures_active();
+        auto comp_op = scene::compile_material_graph(g_op, copts);
+        STRATUM_EXPECT_TRUE(comp_op.has_value());
+        auto spv_op = scene::compile_material_glsl_to_spv(comp_op->glsl_fragment_source, "base_shad.frag");
+        STRATUM_EXPECT_TRUE(spv_op.has_value());
+        STRATUM_EXPECT_TRUE(renderer.register_custom_material_spv(comp_op->graph_hash, *spv_op, false).has_value());
+
+        world.get<ecs::MaterialComponent>(caster)->custom_material_id = comp_op->graph_hash;
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_shad_on).has_value());
+
+        world.get<ecs::MeshRendererComponent>(caster)->cast_shadows = false;
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_shad_off).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+
+        auto cmp_shad = stratum::test::compare_ppm(ppm_shad_on, ppm_shad_off);
+        STRATUM_EXPECT_TRUE(cmp_shad.has_value());
+        if (cmp_shad) {
+            STRATUM_EXPECT_TRUE(cmp_shad->max_channel_diff > 10u);
+        }
+    }
+
+    auto cmp_def_t0 = stratum::test::compare_ppm(ppm_default, ppm_t0);
+    STRATUM_EXPECT_TRUE(cmp_def_t0.has_value());
+    if (cmp_def_t0) {
+        STRATUM_EXPECT_TRUE(cmp_def_t0->ssim < 0.98);
+    }
+
+    auto cmp_t0_t1 = stratum::test::compare_ppm(ppm_t0, ppm_t1);
+    STRATUM_EXPECT_TRUE(cmp_t0_t1.has_value());
+    if (cmp_t0_t1) {
+        STRATUM_EXPECT_TRUE(cmp_t0_t1->ssim < 0.999);
+        STRATUM_EXPECT_TRUE(cmp_t0_t1->max_channel_diff > 5u);
+    }
+
+    auto cmp_t1_hot = stratum::test::compare_ppm(ppm_t1, ppm_hot);
+    STRATUM_EXPECT_TRUE(cmp_t1_hot.has_value());
+    if (cmp_t1_hot) {
+        STRATUM_EXPECT_TRUE(cmp_t1_hot->ssim < 0.98);
+    }
+
+    auto cmp_hot_blend = stratum::test::compare_ppm(ppm_hot, ppm_blend);
+    STRATUM_EXPECT_TRUE(cmp_hot_blend.has_value());
+    if (cmp_hot_blend) {
+        STRATUM_EXPECT_TRUE(cmp_hot_blend->ssim < 0.98);
+    }
+
+    std::filesystem::remove_all(dir, ec);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

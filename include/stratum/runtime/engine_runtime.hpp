@@ -16,6 +16,7 @@
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/world_streamer.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
@@ -218,6 +219,11 @@ public:
     [[nodiscard]] const particles::ParticleSystemCpu& particles() const noexcept { return particles_; }
 
     void trigger_particle_burst(ecs::Entity entity, uint32_t count);
+
+    // Rank 20 Visual Material Graph live compilation & pipeline hot-reload
+    [[nodiscard]] Result<scene::CompiledMaterialGraph> compile_and_register_material_graph(
+        const scene::MaterialGraph& graph,
+        std::string_view debug_name = "live_material.frag");
 
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }

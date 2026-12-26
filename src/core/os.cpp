@@ -1,8 +1,10 @@
 #include "stratum/core/os.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -16,7 +18,10 @@
     #include <stdio.h>
     #include <windows.h>
 #else
+    #include <cerrno>
     #include <dlfcn.h>
+    #include <fcntl.h>
+    #include <sys/wait.h>
     #include <unistd.h>
 #endif
 
@@ -134,6 +139,135 @@ Status os_set_executable_permission(const std::filesystem::path& /*path*/) {
     return {};
 }
 
+namespace {
+
+std::wstring quote_win32_arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out;
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2u, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+} // namespace
+
+Result<int> os_run_process(const std::filesystem::path& executable,
+                           const std::vector<std::string>& args,
+                           std::string* out_output) {
+    if (out_output) {
+        out_output->clear();
+    }
+    if (executable.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_run_process: empty executable"));
+    }
+
+    std::wstring cmdline = quote_win32_arg(executable.wstring());
+    for (const std::string& a : args) {
+        cmdline.push_back(L' ');
+        cmdline += quote_win32_arg(std::filesystem::path(a).wstring());
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE pipe_read = nullptr;
+    HANDLE pipe_write = nullptr;
+    if (!::CreatePipe(&pipe_read, &pipe_write, &sa, 0)) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "CreatePipe failed: " + format_win32_error(::GetLastError())));
+    }
+    (void)::SetHandleInformation(pipe_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = pipe_write;
+    si.hStdError = pipe_write;
+    si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back(L'\0');
+
+    const BOOL ok = ::CreateProcessW(
+        nullptr,
+        mutable_cmd.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    ::CloseHandle(pipe_write);
+
+    if (!ok) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(pipe_read);
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "CreateProcessW failed for '" + executable.string() + "': " + format_win32_error(err)));
+    }
+
+    char buf[4096];
+    DWORD bytes_read = 0;
+    while (::ReadFile(pipe_read, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+        if (out_output && out_output->size() < 262144u) {
+            out_output->append(buf, bytes_read);
+        }
+    }
+    ::CloseHandle(pipe_read);
+
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+
+std::filesystem::path os_find_executable(std::string_view name) {
+    if (name.empty()) {
+        return {};
+    }
+    std::filesystem::path direct(name);
+    std::error_code ec;
+    if (direct.has_parent_path() && std::filesystem::is_regular_file(direct, ec) && !ec) {
+        return direct;
+    }
+    std::wstring wname = direct.wstring();
+    std::wstring buf(512u, L'\0');
+    DWORD n = ::SearchPathW(nullptr, wname.c_str(), L".exe", static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+    if (n >= buf.size() && n <= 32768u) {
+        buf.resize(n + 1u, L'\0');
+        n = ::SearchPathW(nullptr, wname.c_str(), L".exe", static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+    }
+    if (n > 0 && n < buf.size()) {
+        buf.resize(n);
+        return std::filesystem::path(buf);
+    }
+    return {};
+}
+
 #else
 
 Result<void*> os_load_library(const std::filesystem::path& path) {
@@ -224,6 +358,122 @@ Status os_set_executable_permission(const std::filesystem::path& path) {
         return std::unexpected(make_error(
             ErrorCode::IoError,
             "Failed setting executable permission on '" + path.string() + "': " + ec.message()));
+    }
+    return {};
+}
+
+Result<int> os_run_process(const std::filesystem::path& executable,
+                           const std::vector<std::string>& args,
+                           std::string* out_output) {
+    if (out_output) {
+        out_output->clear();
+    }
+    if (executable.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_run_process: empty executable"));
+    }
+
+    int pipe_fds[2]{-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        return std::unexpected(make_error(ErrorCode::IoError, "pipe() failed in os_run_process"));
+    }
+
+    const std::string exe_str = executable.string();
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(args.size() + 1u);
+    argv_storage.push_back(exe_str);
+    for (const std::string& a : args) {
+        argv_storage.push_back(a);
+    }
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(argv_storage.size() + 1u);
+    for (std::string& s : argv_storage) {
+        argv_ptrs.push_back(s.data());
+    }
+    argv_ptrs.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        return std::unexpected(make_error(ErrorCode::IoError, "fork() failed in os_run_process"));
+    }
+
+    if (pid == 0) {
+        ::close(pipe_fds[0]);
+        (void)::dup2(pipe_fds[1], STDOUT_FILENO);
+        (void)::dup2(pipe_fds[1], STDERR_FILENO);
+        ::close(pipe_fds[1]);
+        ::execvp(exe_str.c_str(), argv_ptrs.data());
+        ::_exit(127);
+    }
+
+    ::close(pipe_fds[1]);
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (out_output && out_output->size() < 262144u) {
+                out_output->append(buf, static_cast<size_t>(n));
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pipe_fds[0]);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return std::unexpected(make_error(ErrorCode::IoError, "waitpid() failed in os_run_process"));
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return -1;
+}
+
+std::filesystem::path os_find_executable(std::string_view name) {
+    if (name.empty()) {
+        return {};
+    }
+    std::filesystem::path direct(name);
+    std::error_code ec;
+    if (direct.has_parent_path()) {
+        if (std::filesystem::is_regular_file(direct, ec) && !ec &&
+            ::access(direct.c_str(), X_OK) == 0) {
+            return direct;
+        }
+        return {};
+    }
+    const char* path_env = std::getenv("PATH");
+    if (path_env != nullptr) {
+        std::string_view pv(path_env);
+        size_t pos = 0;
+        while (pos <= pv.size()) {
+            const size_t colon = pv.find(':', pos);
+            const std::string_view dir = (colon == std::string_view::npos)
+                ? pv.substr(pos)
+                : pv.substr(pos, colon - pos);
+            if (!dir.empty()) {
+                const std::filesystem::path cand = std::filesystem::path(dir) / direct;
+                if (std::filesystem::is_regular_file(cand, ec) && !ec &&
+                    ::access(cand.c_str(), X_OK) == 0) {
+                    return cand;
+                }
+            }
+            if (colon == std::string_view::npos) {
+                break;
+            }
+            pos = colon + 1u;
+        }
+    }
+    const std::filesystem::path usr_bin = std::filesystem::path("/usr/bin") / direct;
+    if (std::filesystem::is_regular_file(usr_bin, ec) && !ec &&
+        ::access(usr_bin.c_str(), X_OK) == 0) {
+        return usr_bin;
     }
     return {};
 }

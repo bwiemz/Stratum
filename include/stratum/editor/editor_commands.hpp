@@ -4,6 +4,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/terrain/terrain_brush.hpp"
 
@@ -376,6 +377,37 @@ private:
     uint64_t merge_token_ = 0u;
     std::string label_;
     std::weak_ptr<const terrain::TerrainData> last_applied_data_{};
+};
+
+// Rank 20 Visual Material Graph undoable command (pure-CPU testable in stratum_editor_core).
+// Validates the target MaterialGraph (cycles, pin types, NaN/bounds, MasterPBR) before mutating.
+class ModifyMaterialGraphCommand final : public IEditorCommand {
+public:
+    using ApplyCallback = std::function<Status(const scene::MaterialGraph&)>;
+
+    ModifyMaterialGraphCommand(scene::MaterialGraph* target_graph,
+                               scene::MaterialGraph before,
+                               scene::MaterialGraph after,
+                               std::string action_label = "Edit Material Graph",
+                               uint64_t merge_token = 0u,
+                               ApplyCallback on_apply = {});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const scene::MaterialGraph& before() const noexcept { return before_; }
+    [[nodiscard]] const scene::MaterialGraph& after() const noexcept { return after_; }
+
+private:
+    [[nodiscard]] Status apply_graph(const scene::MaterialGraph& candidate) const;
+
+    scene::MaterialGraph* target_graph_ = nullptr;
+    scene::MaterialGraph before_{};
+    scene::MaterialGraph after_{};
+    std::string label_;
+    uint64_t merge_token_ = 0u;
+    ApplyCallback on_apply_;
 };
 
 } // namespace stratum::editor

@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "8d54d0c2-af3b-46b0-8b3e-7e547bd9c1da",
+  "source_path": "materials/arcane_crystal.stmat",
+  "asset_type": "material",
+  "content_hash": "0bfdfde85788f6e7",
+  "settings_hash": "af63c44c8601c3c4",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/arcane_runes.png"
+  ]
+}

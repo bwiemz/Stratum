@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -148,6 +149,8 @@ struct FrameStats {
     uint32_t main_visible_draws = 0;
     uint32_t shadow_visible_draws = 0;
     uint32_t meshlet_visible_draws = 0;
+    uint32_t custom_material_draws = 0;
+    uint32_t custom_material_pipelines = 0;
     uint32_t lod_draw_counts[3]{0, 0, 0};
     float cull_ms = 0.0f;
     float shadow_ms = 0.0f;
@@ -231,6 +234,26 @@ public:
         return terrain_renderer_.gpu_stats();
     }
 
+    // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
+    void set_shader_time(float time_sec) noexcept {
+        shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
+    }
+    [[nodiscard]] float shader_time() const noexcept { return shader_time_sec_; }
+    [[nodiscard]] Status register_custom_material_spv(uint64_t material_id,
+                                                      std::span<const uint32_t> spv_words,
+                                                      bool alpha_blend = false);
+    void unregister_custom_material(uint64_t material_id) noexcept;
+    void clear_custom_materials() noexcept;
+    [[nodiscard]] bool has_custom_material(uint64_t material_id) const noexcept {
+        return custom_material_pipelines_.contains(material_id);
+    }
+    [[nodiscard]] size_t custom_material_count() const noexcept {
+        return custom_material_pipelines_.size();
+    }
+    [[nodiscard]] bool bindless_textures_active() const noexcept {
+        return ctx_.is_initialized() && ctx_.has_bindless_textures();
+    }
+
     // M2 skinning extension hooks
     void set_skinning_callback(SkinningCallback cb, void* user_data) noexcept;
     [[nodiscard]] Result<SkinnedTargetSlice> allocate_skinned_mesh_instance(uint64_t entity_packed,
@@ -277,7 +300,15 @@ private:
         uint32_t index_count = 0;
         uint32_t first_index = 0;
         int32_t vertex_offset = 0;
+        uint64_t custom_material_id = 0;
+        bool cast_shadows = true;
         Float4 world_sphere{0.0f, 0.0f, 0.0f, 1.0f};
+    };
+
+    struct CustomMaterialPipelineEntry {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        uint64_t spv_hash = 0;
+        bool alpha_blend = false;
     };
 
     struct FrameResources {
@@ -296,6 +327,7 @@ private:
         uint64_t submitted_frame_index = 0u;
         uint32_t submitted_instances = 0;
         uint32_t submitted_opaque_instances = 0;
+        uint32_t submitted_custom_draws = 0;
         uint32_t submitted_nextgen_mask = 0;
         bool submitted_sun_cast_shadows = true;
         bool submitted_csm_active = false;
@@ -304,6 +336,7 @@ private:
         std::array<Frustum, kMaxCascades> submitted_csm_frustums{};
         std::vector<LocalShadowSlotDesc> submitted_local_shadows;
         std::vector<DirectDrawItem> submitted_shadow_draws;
+        std::vector<DirectDrawItem> submitted_custom_opaque_draws;
         std::vector<DirectDrawItem> submitted_transparent_draws;
 
         rhi::GpuBuffer ubo_buf{};
@@ -375,7 +408,7 @@ private:
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi ||
                config_.enable_ssr || config_.enable_ssao || config_.enable_taa ||
-               config_.enable_advanced_lighting;
+               config_.enable_advanced_lighting || !custom_material_pipelines_.empty();
     }
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
@@ -560,6 +593,8 @@ private:
     VkPipeline pbr_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_nextgen_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_transparent_pipeline_ = VK_NULL_HANDLE;
+    std::unordered_map<uint64_t, CustomMaterialPipelineEntry> custom_material_pipelines_;
+    float shader_time_sec_ = 0.0f;
     VkPipeline gi_pipeline_ = VK_NULL_HANDLE;
     VkPipeline ssao_pipeline_ = VK_NULL_HANDLE;
     VkPipeline ssao_blur_pipeline_ = VK_NULL_HANDLE;

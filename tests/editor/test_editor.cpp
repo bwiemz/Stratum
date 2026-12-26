@@ -2586,6 +2586,301 @@ scene "EditorTerrainScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank20_editor_material_graph_panel_undo_redo_play_isolation) {
+    TempDirGuard tmp("editor_rank20_material");
+    const fs::path mat_path = tmp.path / "materials" / "orb_glow.stmat";
+    const fs::path scene_path = tmp.path / "scenes" / "mat_editor.stscene";
+    const fs::path ppm_before = tmp.path / "before.ppm";
+    const fs::path ppm_after = tmp.path / "after.ppm";
+
+    scene::MaterialGraph init_graph = scene::make_default_material_graph("OrbGlow");
+    init_graph.nodes[0].vec4_val = {0.10f, 0.35f, 0.95f, 1.0f};
+    STRATUM_EXPECT_TRUE(scene::save_stmat(mat_path, init_graph).has_value());
+
+    fs::create_directories(scene_path.parent_path());
+    write_text(scene_path, R"stscene(
+scene "Rank20MatEditor" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.16, 0.18, 0.22] }
+  camera "MainCam" { pos: [0, 1.4, 4.5], look_at: [0, 1.0, 0] }
+  light "Sun" { type: directional, dir: [-0.35, -0.95, -0.25], intensity: 2.8 }
+  entity "CrystalOrb" {
+    pos: [0.0, 1.0, 0.0], scale: [1.8, 1.8, 1.8]
+    mesh: "proc://sphere"
+    material_graph: "../materials/orb_glow.stmat"
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 540;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.15f;
+        app.viewport().distance = 4.5f;
+        app.viewport().target = Vec3(0.0f, 1.0f, 0.0f);
+        app.select_entity("CrystalOrb");
+
+        // Open Material Graph panel (builds NodeGraphCanvas UI with Bezier wires & typed pins)
+        app.set_material_editor_visible(true);
+        STRATUM_EXPECT_TRUE(app.is_material_editor_visible());
+        STRATUM_EXPECT_TRUE(app.has_material_graph());
+        STRATUM_EXPECT_EQ(app.material_graph().name, "OrbGlow");
+        const uint64_t hash_initial = app.active_material_graph_id();
+        STRATUM_EXPECT_TRUE(hash_initial != 0ULL);
+
+        // Render initial live viewport + Material Graph panel UI
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_before).has_value());
+
+        // Edit graph: add Fresnel + bright emissive orange-gold glow via ModifyMaterialGraphCommand
+        scene::MaterialGraph edited = app.material_graph();
+        edited.nodes[0].vec4_val = {1.0f, 0.25f, 0.05f, 1.0f};
+        scene::MaterialNode fr{};
+        fr.id = 3u; fr.kind = scene::MaterialNodeKind::Fresnel; fr.name = "RimFresnel";
+        fr.pos = {140.0f, 220.0f}; fr.float_val = 2.0f; fr.float_val2 = 0.35f;
+        scene::MaterialNode em_mul{};
+        em_mul.id = 4u; em_mul.kind = scene::MaterialNodeKind::Math; em_mul.name = "EmScale";
+        em_mul.pos = {280.0f, 220.0f}; em_mul.math_op = scene::MaterialMathOp::Mul; em_mul.float_val2 = 3.0f;
+        edited.nodes.push_back(fr);
+        edited.nodes.push_back(em_mul);
+        edited.links.push_back({1u, "rgb", 4u, "a"});
+        edited.links.push_back({4u, "out", 2u, "Emissive"});
+
+        STRATUM_EXPECT_TRUE(app.apply_material_graph_edit(edited, "Add Emissive Glow").has_value());
+        const uint64_t hash_edited = app.active_material_graph_id();
+        STRATUM_EXPECT_TRUE(hash_edited != hash_initial);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_after).has_value());
+
+        // Live viewport + panel MUST visually reflect edited emissive custom shader!
+        auto cmp = stratum::test::compare_ppm(ppm_before, ppm_after);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_TRUE(cmp->ssim < 0.999);
+        }
+
+        // Cyclic wire edit MUST be rejected without mutating graph or UndoStack
+        scene::MaterialGraph bad_cycle = app.material_graph();
+        bad_cycle.links.push_back({4u, "out", 4u, "a"});
+        STRATUM_EXPECT_FALSE(app.apply_material_graph_edit(bad_cycle, "Cycle").has_value());
+        STRATUM_EXPECT_EQ(app.active_material_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Play/Stop isolation: material graph edits locked during Play, preserved on Stop
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_material_graph_edit(init_graph, "Blocked").has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(app.active_material_graph_id(), hash_edited);
+
+        // Undo restores initial material graph & custom_material_id; Redo restores edited!
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.active_material_graph_id(), hash_initial);
+        STRATUM_EXPECT_EQ(app.material_graph().nodes.size(), 2u);
+
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(app.active_material_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.material_graph().nodes.size(), 4u);
+
+        // Save .stmat atomically & verify disk roundtrip
+        STRATUM_EXPECT_TRUE(app.save_material_graph().has_value());
+        auto on_disk = scene::load_stmat(mat_path);
+        STRATUM_EXPECT_TRUE(on_disk.has_value());
+        if (on_disk) {
+            STRATUM_EXPECT_EQ(*on_disk, app.material_graph());
+        }
+
+        // Select a node so the live parameter strip draws cleanly during step_frame
+        app.material_graph_canvas().select_node(1u, false);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        // Regression #2 + #3: Adding a linear (srgb=false) TextureSample in slot 0 honors srgb=false,
+        // and deleting that TextureSample clears albedo_tex_id back to 0 (no stale texture leak)!
+        const fs::path lin_tex = tmp.path / "assets" / "lin_nrm.ppm";
+        fs::create_directories(lin_tex.parent_path());
+        {
+            std::ofstream tfs(lin_tex, std::ios::binary | std::ios::trunc);
+            tfs << "P6\n4 4\n255\n";
+            for (int i = 0; i < 16; ++i) {
+                const char px[3] = {static_cast<char>(128), static_cast<char>(128), static_cast<char>(255)};
+                tfs.write(px, 3);
+            }
+        }
+        scene::MaterialGraph with_tex = app.material_graph();
+        scene::MaterialNode tn{};
+        tn.id = 10u; tn.kind = scene::MaterialNodeKind::TextureSample; tn.name = "LinTex";
+        tn.texture_uri = "../assets/lin_nrm.ppm"; tn.texture_srgb = false;
+        with_tex.nodes.push_back(tn);
+        STRATUM_EXPECT_TRUE(app.apply_material_graph_edit(with_tex, "Add Linear Tex").has_value());
+        const ecs::Entity orb_ent = app.runtime().entity_map().entities.at("CrystalOrb");
+        const auto* mc_tex = app.runtime().world().get<ecs::MaterialComponent>(orb_ent);
+        STRATUM_EXPECT_TRUE(mc_tex != nullptr && mc_tex->albedo_tex_id != 0ULL);
+        if (mc_tex && mc_tex->albedo_tex_id != 0ULL) {
+            const auto* tinfo = app.runtime().assets().get_texture(mc_tex->albedo_tex_id);
+            STRATUM_EXPECT_TRUE(tinfo != nullptr && !tinfo->srgb);
+        }
+
+        // Delete TextureSample node -> albedo_tex_id MUST reset to 0ULL!
+        scene::MaterialGraph without_tex = app.material_graph();
+        std::erase_if(without_tex.nodes, [](const scene::MaterialNode& n) { return n.id == 10u; });
+        STRATUM_EXPECT_TRUE(app.apply_material_graph_edit(without_tex, "Delete Linear Tex").has_value());
+        const auto* mc_cleared = app.runtime().world().get<ecs::MaterialComponent>(orb_ent);
+        STRATUM_EXPECT_TRUE(mc_cleared != nullptr && mc_cleared->albedo_tex_id == 0ULL);
+
+        // Undo restores the texture binding cleanly
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        const auto* mc_restored = app.runtime().world().get<ecs::MaterialComponent>(orb_ent);
+        STRATUM_EXPECT_TRUE(mc_restored != nullptr && mc_restored->albedo_tex_id != 0ULL);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank20_node_graph_canvas_interactive_wiring_box_select_and_pan_zoom) {
+    {
+        UiCanvas ui;
+        platform::InputSystem input;
+        NodeGraphCanvas canvas;
+        const UiRect rect{40.0f, 60.0f, 700.0f, 400.0f};
+
+        std::vector<NodeGraphNodeView> nodes(2);
+        nodes[0].id = 1u;
+        nodes[0].title = "Color";
+        nodes[0].subtitle = "ConstantColor";
+        nodes[0].pos = {60.0f, 80.0f};
+        nodes[0].outputs.push_back(NodeGraphPinView{"rgb", "rgb", 2u, pack_rgba(120, 195, 255, 255), true});
+
+        nodes[1].id = 2u;
+        nodes[1].title = "Master";
+        nodes[1].subtitle = "MasterPBR";
+        nodes[1].pos = {340.0f, 80.0f};
+        nodes[1].inputs.push_back(NodeGraphPinView{"BaseColor", "BaseColor", 2u, pack_rgba(120, 195, 255, 255), false});
+        nodes[1].inputs.push_back(NodeGraphPinView{"Roughness", "Roughness", 0u, pack_rgba(135, 225, 165, 255), false});
+
+        std::vector<NodeGraphLinkView> links;
+
+        NodeGraphCallbacks cbs{};
+        cbs.can_connect = [](uint32_t fn, std::string_view fp, uint32_t tn, std::string_view tp) -> bool {
+            return fn == 1u && fp == "rgb" && tn == 2u && tp == "BaseColor";
+        };
+
+        auto run_frame = [&](bool read_only = false) -> NodeGraphInteraction {
+            ui.begin_frame(960u, 540u, input);
+            auto inter = canvas.draw_and_update(ui, input, rect, nodes, links, cbs, read_only);
+            ui.end_frame();
+            return inter;
+        };
+
+        // 1. Pan/zoom world <-> screen roundtrip
+        canvas.set_pan({25.0f, -15.0f});
+        canvas.set_zoom(1.25f);
+        const Float2 scr = canvas.world_to_screen(rect, {100.0f, 120.0f});
+        const Float2 back = canvas.screen_to_world(rect, scr);
+        STRATUM_EXPECT_NEAR(back.x, 100.0f, 1e-3f);
+        STRATUM_EXPECT_NEAR(back.y, 120.0f, 1e-3f);
+        canvas.reset_view();
+
+        // 2. Drag valid wire from node 1.rgb -> node 2.BaseColor
+        const Float2 p_out = canvas.compute_pin_screen_pos(rect, nodes[0], true, 0u);
+        const Float2 p_in_ok = canvas.compute_pin_screen_pos(rect, nodes[1], false, 0u);
+        const Float2 p_in_bad = canvas.compute_pin_screen_pos(rect, nodes[1], false, 1u);
+
+        input.begin_frame();
+        input.inject_mouse_position(p_out.x, p_out.y);
+        input.inject_mouse_button(1, true);
+        (void)run_frame();
+
+        input.begin_frame();
+        input.inject_mouse_position(p_in_ok.x, p_in_ok.y);
+        input.inject_mouse_button(1, false);
+        const NodeGraphInteraction wire_ok = run_frame();
+        STRATUM_EXPECT_TRUE(wire_ok.link_created);
+        STRATUM_EXPECT_EQ(wire_ok.new_link_from_node, 1u);
+        STRATUM_EXPECT_EQ(wire_ok.new_link_to_node, 2u);
+        STRATUM_EXPECT_EQ(wire_ok.new_link_to_pin, "BaseColor");
+        links.push_back(NodeGraphLinkView{1u, 1u, "rgb", 2u, "BaseColor", pack_rgba(145, 215, 255, 235)});
+
+        // 3. Drag invalid wire from node 1.rgb -> node 2.Roughness (callback rejects)
+        input.begin_frame();
+        input.inject_mouse_position(p_out.x, p_out.y);
+        input.inject_mouse_button(1, true);
+        (void)run_frame();
+
+        input.begin_frame();
+        input.inject_mouse_position(p_in_bad.x, p_in_bad.y);
+        input.inject_mouse_button(1, false);
+        const NodeGraphInteraction wire_bad = run_frame();
+        STRATUM_EXPECT_FALSE(wire_bad.link_created);
+        STRATUM_EXPECT_TRUE(wire_bad.link_rejected);
+
+        // 4. Click midpoint of Bezier wire to disconnect
+        const Float2 mid{(p_out.x + p_in_ok.x) * 0.5f, (p_out.y + p_in_ok.y) * 0.5f};
+        STRATUM_EXPECT_TRUE(NodeGraphCanvas::distance_to_bezier_wire(mid, p_out, p_in_ok) < 2.0f);
+        input.begin_frame();
+        input.inject_mouse_position(mid.x, mid.y);
+        input.inject_mouse_button(1, true);
+        const NodeGraphInteraction del_inter = run_frame();
+        STRATUM_EXPECT_TRUE(del_inter.link_deleted);
+        STRATUM_EXPECT_EQ(del_inter.deleted_link_id, 1u);
+        links.clear();
+        input.begin_frame();
+        input.inject_mouse_button(1, false);
+        (void)run_frame();
+
+        // 5. Multi-node box select + group drag
+        input.begin_frame();
+        input.inject_mouse_position(rect.x + 10.0f, rect.y + 10.0f);
+        input.inject_mouse_button(1, true);
+        (void)run_frame();
+
+        input.begin_frame();
+        input.inject_mouse_position(rect.x + 620.0f, rect.y + 260.0f);
+        input.inject_mouse_button(1, false);
+        const NodeGraphInteraction box_inter = run_frame();
+        STRATUM_EXPECT_TRUE(box_inter.selection_changed);
+        STRATUM_EXPECT_TRUE(canvas.is_node_selected(1u));
+        STRATUM_EXPECT_TRUE(canvas.is_node_selected(2u));
+
+        const UiRect n0_rect = canvas.compute_node_screen_rect(rect, nodes[0]);
+        input.begin_frame();
+        input.inject_mouse_position(n0_rect.x + 30.0f, n0_rect.y + 12.0f);
+        input.inject_mouse_button(1, true);
+        (void)run_frame();
+
+        input.begin_frame();
+        input.inject_mouse_position(n0_rect.x + 70.0f, n0_rect.y + 32.0f);
+        input.inject_mouse_button(1, false);
+        const NodeGraphInteraction drag_inter = run_frame();
+        STRATUM_EXPECT_TRUE(drag_inter.nodes_moved);
+        STRATUM_EXPECT_TRUE(drag_inter.drag_finished);
+        STRATUM_EXPECT_EQ(drag_inter.moved_nodes.size(), 2u);
+
+        // 6. Read-only mode blocks mutations cleanly
+        input.begin_frame();
+        input.inject_mouse_position(p_out.x, p_out.y);
+        input.inject_mouse_button(1, true);
+        const NodeGraphInteraction ro_inter = run_frame(true);
+        STRATUM_EXPECT_FALSE(ro_inter.link_created);
+        STRATUM_EXPECT_FALSE(ro_inter.nodes_moved);
+
+        ui.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

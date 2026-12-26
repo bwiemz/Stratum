@@ -3,7 +3,7 @@
   "uuid": "f3d40aac-8b3e-4ac0-80bf-f659e4a5bdb7",
   "source_path": "scenes/citadel.stscene",
   "asset_type": "scene",
-  "content_hash": "7ac98edf51818aa9",
+  "content_hash": "7cac5f607d36c557",
   "settings_hash": "af63bb4c8601b479",
   "import_settings": {
     "raw": true
@@ -11,6 +11,7 @@
   "dependencies": [
     "assets/grate_cutout.png",
     "assets/guardian.glb",
+    "materials/arcane_crystal.stmat",
     "prefabs/relic_pedestal.stprefab"
   ]
 }

@@ -10,11 +10,13 @@
 #include "stratum/editor/editor_ui.hpp"
 #include "stratum/editor/editor_viewport.hpp"
 #include "stratum/editor/gizmo.hpp"
+#include "stratum/editor/node_graph_ui.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 
 #include <cstdint>
@@ -216,10 +218,33 @@ public:
                                              const terrain::TerrainBrushParams& params,
                                              uint64_t merge_token = 0u);
 
+    // Rank 20 Visual Material Graph Editor Panel (toggleable via [Material] toolbar button or API)
+    void set_material_editor_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_material_editor_visible() const noexcept { return material_editor_visible_; }
+    [[nodiscard]] Status open_material_graph(const std::filesystem::path& stmat_path,
+                                             std::string_view preview_entity = {});
+    [[nodiscard]] Status open_material_graph_from_selected();
+    [[nodiscard]] Status apply_material_graph_edit(const scene::MaterialGraph& next_graph,
+                                                   std::string_view label = "Edit Material Graph",
+                                                   uint64_t merge_token = 0u);
+    [[nodiscard]] Status save_material_graph(const std::filesystem::path& out_path = {});
+    [[nodiscard]] const scene::MaterialGraph& material_graph() const noexcept { return material_graph_; }
+    [[nodiscard]] bool has_material_graph() const noexcept { return material_graph_loaded_; }
+    [[nodiscard]] uint64_t active_material_graph_id() const noexcept { return active_material_graph_id_; }
+    [[nodiscard]] const std::string& material_preview_entity_name() const noexcept {
+        return material_preview_entity_;
+    }
+    [[nodiscard]] NodeGraphCanvas& material_graph_canvas() noexcept { return material_graph_canvas_; }
+    [[nodiscard]] const NodeGraphCanvas& material_graph_canvas() const noexcept { return material_graph_canvas_; }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
         std::unordered_map<std::string, std::shared_ptr<terrain::TerrainData>> terrain_snapshots;
+        scene::MaterialGraph material_graph{};
+        std::filesystem::path material_graph_path;
+        std::string material_preview_entity;
+        bool material_graph_loaded = false;
         std::vector<std::string> selected_names;
         std::string primary_selected;
         Vec3 vp_target{0.0f, 0.0f, 0.0f};
@@ -257,6 +282,8 @@ private:
     void build_inspector_ui();
     void build_asset_browser_ui();
     void build_profiler_overlay_ui();
+    void build_material_graph_ui();
+    [[nodiscard]] Status compile_and_preview_material_graph(const scene::MaterialGraph& graph);
     void handle_shortcuts();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
@@ -322,6 +349,17 @@ private:
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;
     terrain::TerrainBrushParams terrain_brush_params_{};
+
+    // Rank 20 Visual Material Graph Editor state
+    bool material_editor_visible_ = false;
+    bool material_graph_loaded_ = false;
+    scene::MaterialGraph material_graph_{};
+    std::filesystem::path material_graph_path_;
+    std::string material_preview_entity_;
+    uint64_t active_material_graph_id_ = 0u;
+    NodeGraphCanvas material_graph_canvas_{};
+    uint64_t material_drag_merge_token_ = 0u;
+
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;
     std::filesystem::path last_profiler_trace_path_;

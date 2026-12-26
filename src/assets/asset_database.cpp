@@ -116,7 +116,8 @@ std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::pat
     }
     const std::string& src = *text_res;
     static constexpr std::string_view kKeys[] = {
-        "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base"
+        "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base",
+        "material_graph", "texture", "texture_uri"
     };
 
     size_t i = 0;
@@ -202,6 +203,10 @@ void AssetDatabase::set_scene_dependency_extractor(SceneDepExtractor fn) {
 
 void AssetDatabase::set_prefab_dependency_extractor(SceneDepExtractor fn) {
     prefab_extractor_ = std::move(fn);
+}
+
+void AssetDatabase::set_material_dependency_extractor(SceneDepExtractor fn) {
+    material_extractor_ = std::move(fn);
 }
 
 void AssetDatabase::clear() noexcept {
@@ -322,6 +327,14 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
         } else if (ext == ".stprefab") {
             if (prefab_extractor_) {
                 if (auto dres = prefab_extractor_(abs_p)) {
+                    discovered_deps = std::move(*dres);
+                }
+            } else {
+                discovered_deps = extract_stscene_deps_builtin(abs_p);
+            }
+        } else if (ext == ".stmat") {
+            if (material_extractor_) {
+                if (auto dres = material_extractor_(abs_p)) {
                     discovered_deps = std::move(*dres);
                 }
             } else {

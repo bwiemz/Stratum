@@ -1,6 +1,7 @@
 add_library(stratum_scene STATIC
     gltf_import.cpp
     json.cpp
+    material_graph.cpp
     prefab.cpp
     save_game.cpp
     scene.cpp

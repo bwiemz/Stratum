@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
     #define STRATUM_EXPORT __declspec(dllexport)
@@ -105,5 +107,14 @@ void os_set_stdio_binary() noexcept;
 
 // Marks a script file executable on POSIX (no-op on Windows).
 [[nodiscard]] Status os_set_executable_permission(const std::filesystem::path& path);
+
+// Spawns a child process directly (no shell interpolation) and returns its exit code.
+// Captures combined stdout/stderr into `out_output` if non-null.
+[[nodiscard]] Result<int> os_run_process(const std::filesystem::path& executable,
+                                         const std::vector<std::string>& args,
+                                         std::string* out_output = nullptr);
+
+// Searches PATH (and optional extra candidate paths) for an executable binary.
+[[nodiscard]] std::filesystem::path os_find_executable(std::string_view name);
 
 } // namespace stratum::core

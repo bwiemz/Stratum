@@ -91,6 +91,9 @@ Status EditorApp::init(const EditorConfig& config) {
     asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
         return scene::extract_prefab_dependencies(pp);
     });
+    asset_db_.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
+    });
     asset_root_dir_ = resolve_editor_asset_root(config_.scene_path);
     if (!asset_root_dir_.empty()) {
         std::error_code ec;
@@ -572,6 +575,10 @@ Status EditorApp::enter_play_mode() {
     }
     play_snapshot_.selected_names = selected_names_;
     play_snapshot_.primary_selected = selected_entity_name_;
+    play_snapshot_.material_graph = material_graph_;
+    play_snapshot_.material_graph_path = material_graph_path_;
+    play_snapshot_.material_preview_entity = material_preview_entity_;
+    play_snapshot_.material_graph_loaded = material_graph_loaded_;
     play_snapshot_.vp_target = viewport_.target;
     play_snapshot_.vp_yaw = viewport_.yaw;
     play_snapshot_.vp_pitch = viewport_.pitch;
@@ -671,6 +678,14 @@ Status EditorApp::stop_play_mode() {
 
         set_selection(snap.selected_names, snap.primary_selected);
         sync_.set_dirty(snap.was_dirty);
+
+        material_graph_ = std::move(snap.material_graph);
+        material_graph_path_ = std::move(snap.material_graph_path);
+        material_preview_entity_ = std::move(snap.material_preview_entity);
+        material_graph_loaded_ = snap.material_graph_loaded;
+        if (material_graph_loaded_) {
+            (void)compile_and_preview_material_graph(material_graph_);
+        }
     }
 
     status_message_ = "Stopped Play mode";
@@ -1291,6 +1306,9 @@ Status EditorApp::assign_selected_asset_to_entity() {
             after.skeleton = std::move(sk);
             break;
         }
+        case assets::AssetType::Material:
+            after.material_graph_uri = assigned_uri;
+            break;
         default:
             status_message_ = "Cannot assign this asset type";
             return std::unexpected(make_error(ErrorCode::Unsupported,
@@ -1469,6 +1487,10 @@ void EditorApp::build_toolbar_ui() {
         set_profiler_overlay_visible(!profiler_overlay_visible_);
     }
     x += 76.0f;
+    if (ui_.button("tb_mat", "Material", x, 4.0f, 72.0f, 24.0f, material_editor_visible_)) {
+        set_material_editor_visible(!material_editor_visible_);
+    }
+    x += 78.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -2217,6 +2239,7 @@ void EditorApp::build_ui() {
     build_hierarchy_ui();
     build_inspector_ui();
     build_asset_browser_ui();
+    build_material_graph_ui();
     build_profiler_overlay_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
@@ -2599,7 +2622,510 @@ void EditorApp::shutdown() noexcept {
     profiler_used_by_editor_ = false;
     profiler_overlay_visible_ = false;
     last_profiler_trace_path_.clear();
+    material_editor_visible_ = false;
+    material_graph_loaded_ = false;
+    material_graph_ = scene::MaterialGraph{};
+    material_graph_path_.clear();
+    material_preview_entity_.clear();
+    active_material_graph_id_ = 0u;
+    material_graph_canvas_.reset_view();
+    material_drag_merge_token_ = 0u;
     initialized_ = false;
+}
+
+void EditorApp::set_material_editor_visible(bool visible) noexcept {
+    material_editor_visible_ = visible;
+    if (visible && !material_graph_loaded_) {
+        (void)open_material_graph_from_selected();
+    }
+}
+
+Status EditorApp::compile_and_preview_material_graph(const scene::MaterialGraph& graph) {
+    auto compiled = runtime_.compile_and_register_material_graph(
+        graph,
+        material_graph_path_.empty() ? "editor_live.stmat" : material_graph_path_.filename().string());
+    if (!compiled) {
+        status_message_ = "Material compile failed: " + compiled.error().message;
+        return std::unexpected(compiled.error());
+    }
+
+    active_material_graph_id_ = compiled->graph_hash;
+
+    // Bind live compiled custom material pipeline + baked defaults onto preview entity
+    std::string target_name = material_preview_entity_;
+    if (target_name.empty()) {
+        target_name = selected_entity_name_;
+    }
+    if (!target_name.empty()) {
+        auto it = runtime_.entity_map().entities.find(target_name);
+        if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+            const ecs::Entity ent = it->second;
+            const scene::SceneMaterial& bm = compiled->baked_material;
+            ecs::MaterialComponent mc{};
+            if (const auto* old = runtime_.world().get<ecs::MaterialComponent>(ent)) {
+                mc = *old;
+            }
+            mc.base_color = bm.albedo;
+            mc.metallic = bm.metallic;
+            mc.roughness = bm.roughness;
+            mc.emissive = bm.emissive;
+            mc.clearcoat = bm.clearcoat;
+            mc.clearcoat_roughness = bm.clearcoat_roughness;
+            mc.sheen = bm.sheen;
+            mc.sheen_color = bm.sheen_color;
+            mc.subsurface = bm.subsurface;
+            mc.subsurface_color = bm.subsurface_color;
+            mc.alpha_mode = bm.alpha_mode;
+            mc.alpha_cutoff = bm.alpha_cutoff;
+            mc.custom_material_id = compiled->graph_hash;
+
+            const std::filesystem::path mat_base = material_graph_path_.empty()
+                ? scene_base_dir()
+                : material_graph_path_.parent_path();
+            auto bind_tex = [&](const std::string& uri, bool srgb, uint64_t& dst_id) {
+                if (uri.empty()) {
+                    dst_id = 0u;
+                    return;
+                }
+                if (auto tid = runtime_.assets().load_texture(uri, mat_base, srgb)) {
+                    dst_id = *tid;
+                } else {
+                    dst_id = 0u;
+                }
+            };
+            bind_tex(bm.albedo_tex, compiled->texture_slot_srgb[0], mc.albedo_tex_id);
+            bind_tex(bm.normal_tex, compiled->texture_slot_srgb[1], mc.normal_tex_id);
+            bind_tex(bm.orm_tex, compiled->texture_slot_srgb[2], mc.orm_tex_id);
+            bind_tex(bm.emissive_tex, compiled->texture_slot_srgb[3], mc.emissive_tex_id);
+            runtime_.world().add_component(ent, mc);
+        }
+    }
+    return {};
+}
+
+Status EditorApp::open_material_graph(const std::filesystem::path& stmat_path,
+                                      std::string_view preview_entity) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    auto loaded = scene::load_stmat(stmat_path);
+    if (!loaded) {
+        status_message_ = "Failed opening .stmat: " + loaded.error().message;
+        return std::unexpected(loaded.error());
+    }
+    material_graph_ = std::move(*loaded);
+    material_graph_path_ = stmat_path;
+    material_preview_entity_ = preview_entity.empty() ? selected_entity_name_ : std::string(preview_entity);
+    material_graph_loaded_ = true;
+    material_graph_canvas_.reset_view();
+
+    if (auto st = compile_and_preview_material_graph(material_graph_); !st) {
+        return st;
+    }
+    status_message_ = "Opened material: " + material_graph_.name;
+    return {};
+}
+
+Status EditorApp::open_material_graph_from_selected() {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (!selected_entity_name_.empty()) {
+        if (const scene::SceneEntity* se = find_doc_entity(selected_entity_name_)) {
+            if (!se->material_graph_uri.empty()) {
+                std::filesystem::path resolved;
+                if (se->material_graph_uri.starts_with("asset://")) {
+                    if (auto r = asset_db_.resolve_uri(se->material_graph_uri, scene_base_dir())) {
+                        resolved = *r;
+                    }
+                } else {
+                    std::string_view raw = se->material_graph_uri;
+                    if (raw.starts_with("file://")) raw.remove_prefix(7);
+                    resolved = std::filesystem::path(raw);
+                    if (resolved.is_relative() && !scene_base_dir().empty()) {
+                        resolved = scene_base_dir() / resolved;
+                    }
+                }
+                if (!resolved.empty()) {
+                    return open_material_graph(resolved, selected_entity_name_);
+                }
+            }
+        }
+    }
+
+    material_graph_ = scene::make_default_material_graph(
+        selected_entity_name_.empty() ? "DefaultMaterial" : (selected_entity_name_ + "_Mat"));
+    if (!selected_entity_name_.empty()) {
+        if (const scene::SceneEntity* se = find_doc_entity(selected_entity_name_); se && se->material) {
+            for (scene::MaterialNode& n : material_graph_.nodes) {
+                if (n.kind == scene::MaterialNodeKind::ConstantColor) {
+                    n.vec4_val = se->material->albedo;
+                } else if (n.kind == scene::MaterialNodeKind::MasterPBR) {
+                    n.master_metallic = se->material->metallic;
+                    n.master_roughness = se->material->roughness;
+                    n.master_clearcoat = se->material->clearcoat;
+                    n.master_sheen = se->material->sheen;
+                    n.master_subsurface = se->material->subsurface;
+                }
+            }
+        }
+    }
+    material_graph_path_.clear();
+    material_preview_entity_ = selected_entity_name_;
+    material_graph_loaded_ = true;
+    material_graph_canvas_.reset_view();
+    if (auto st = compile_and_preview_material_graph(material_graph_); !st) {
+        return st;
+    }
+    status_message_ = "Material graph ready: " + material_graph_.name;
+    return {};
+}
+
+Status EditorApp::apply_material_graph_edit(const scene::MaterialGraph& next_graph,
+                                            std::string_view label,
+                                            uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot edit material graph during Play mode"));
+    }
+    if (!material_graph_loaded_) {
+        material_graph_ = scene::make_default_material_graph();
+        material_graph_loaded_ = true;
+    }
+    if (auto vst = scene::validate_material_graph(next_graph); !vst) {
+        status_message_ = "Material graph rejected: " + vst.error().message;
+        return vst;
+    }
+
+    auto cmd = std::make_unique<ModifyMaterialGraphCommand>(
+        &material_graph_,
+        material_graph_,
+        next_graph,
+        std::string(label),
+        merge_token,
+        [this](const scene::MaterialGraph& applied) -> Status {
+            return compile_and_preview_material_graph(applied);
+        });
+
+    auto ctx = make_command_context();
+    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+        status_message_ = "Material edit failed: " + st.error().message;
+        return st;
+    }
+    status_message_ = std::string(label);
+    return {};
+}
+
+Status EditorApp::save_material_graph(const std::filesystem::path& out_path) {
+    if (!initialized_ || !material_graph_loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No active material graph loaded"));
+    }
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot save material graph during Play mode"));
+    }
+    const std::filesystem::path dst = out_path.empty() ? material_graph_path_ : out_path;
+    if (dst.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No target .stmat path specified"));
+    }
+    if (auto st = scene::save_stmat(dst, material_graph_); !st) {
+        status_message_ = "Material save failed: " + st.error().message;
+        return st;
+    }
+    material_graph_path_ = dst;
+    status_message_ = "Saved " + dst.filename().string();
+    return {};
+}
+
+void EditorApp::build_material_graph_ui() {
+    if (!material_editor_visible_) {
+        return;
+    }
+    if (!material_graph_loaded_) {
+        (void)open_material_graph_from_selected();
+    }
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::max(280.0f, vp.w - 16.0f);
+    const float ph = std::max(180.0f, vp.h * 0.56f);
+    const float px = vp.x + 8.0f;
+    const float py = vp.y + vp.h - ph - 8.0f;
+
+    const std::string title = std::format(
+        "Material Graph: {} ({}N / {}L)",
+        material_graph_.name, material_graph_.nodes.size(), material_graph_.links.size());
+    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(20, 23, 30, 244));
+
+    const float bar_y = py + 26.0f;
+    float bx = px + 8.0f;
+    const bool locked = is_in_play_mode();
+
+    auto next_node_id = [&]() -> uint32_t {
+        uint32_t mx = 0u;
+        for (const scene::MaterialNode& n : material_graph_.nodes) {
+            mx = std::max(mx, n.id);
+        }
+        return mx + 1u;
+    };
+
+    auto add_quick_node = [&](const char* id, const char* lbl, scene::MaterialNodeKind kind) {
+        if (ui_.button(id, lbl, bx, bar_y, 66.0f, 20.0f) && !locked) {
+            scene::MaterialGraph next = material_graph_;
+            scene::MaterialNode nn{};
+            nn.id = next_node_id();
+            nn.kind = kind;
+            nn.name = std::string(scene::material_node_kind_name(kind)) + "_" + std::to_string(nn.id);
+            nn.pos = Float2{120.0f + static_cast<float>((nn.id % 5u) * 35u),
+                            80.0f + static_cast<float>((nn.id % 4u) * 35u)};
+            if (kind == scene::MaterialNodeKind::Fresnel) {
+                nn.float_val = 3.0f;
+                nn.float_val2 = 0.05f;
+            } else if (kind == scene::MaterialNodeKind::ConstantColor) {
+                nn.vec4_val = Float4{0.25f, 0.85f, 1.0f, 1.0f};
+            } else if (kind == scene::MaterialNodeKind::NormalMap) {
+                nn.float_val = 1.0f;
+            }
+            next.nodes.push_back(std::move(nn));
+            (void)apply_material_graph_edit(next, std::string("Add ") + lbl);
+        }
+        bx += 70.0f;
+    };
+
+    add_quick_node("mg_add_col", "+Color", scene::MaterialNodeKind::ConstantColor);
+    add_quick_node("mg_add_flt", "+Float", scene::MaterialNodeKind::ConstantFloat);
+    add_quick_node("mg_add_frn", "+Fresnel", scene::MaterialNodeKind::Fresnel);
+    add_quick_node("mg_add_tim", "+Time", scene::MaterialNodeKind::Time);
+    add_quick_node("mg_add_lrp", "+Lerp", scene::MaterialNodeKind::Lerp);
+    add_quick_node("mg_add_mth", "+Math", scene::MaterialNodeKind::Math);
+
+    if (ui_.button("mg_del_node", "-Del", bx, bar_y, 48.0f, 20.0f) && !locked &&
+        !material_graph_canvas_.selected_nodes().empty()) {
+        scene::MaterialGraph next = material_graph_;
+        std::unordered_set<uint32_t> removed_ids;
+        for (uint32_t sid : material_graph_canvas_.selected_nodes()) {
+            for (const scene::MaterialNode& n : next.nodes) {
+                if (n.id == sid && n.kind != scene::MaterialNodeKind::MasterPBR) {
+                    removed_ids.insert(sid);
+                    break;
+                }
+            }
+        }
+        if (!removed_ids.empty()) {
+            std::erase_if(next.nodes, [&](const scene::MaterialNode& n) {
+                return removed_ids.contains(n.id);
+            });
+            std::erase_if(next.links, [&](const scene::MaterialLink& l) {
+                return removed_ids.contains(l.from_node) || removed_ids.contains(l.to_node);
+            });
+            material_graph_canvas_.clear_selection();
+            (void)apply_material_graph_edit(next, "Delete Material Node");
+        }
+    }
+
+    if (!material_graph_path_.empty() && ui_.button("mg_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
+        (void)save_material_graph();
+    }
+    if (ui_.button("mg_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
+        material_editor_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+
+    // Selected-node live parameter editor strip (undoable via ModifyMaterialGraphCommand)
+    float param_strip_h = 0.0f;
+    if (material_graph_canvas_.selected_nodes().size() == 1u) {
+        const uint32_t sel_id = *material_graph_canvas_.selected_nodes().begin();
+        size_t sel_idx = material_graph_.nodes.size();
+        for (size_t i = 0; i < material_graph_.nodes.size(); ++i) {
+            if (material_graph_.nodes[i].id == sel_id) {
+                sel_idx = i;
+                break;
+            }
+        }
+        if (sel_idx < material_graph_.nodes.size()) {
+            param_strip_h = 26.0f;
+            const float py_bar = bar_y + 24.0f;
+            float sx = px + 8.0f;
+            scene::MaterialGraph next = material_graph_;
+            scene::MaterialNode& sn = next.nodes[sel_idx];
+            bool param_changed = false;
+
+            ui_.add_text(sx, py_bar + 5.0f,
+                         std::format("{}:", sn.name),
+                         pack_rgba(220, 230, 248, 255), 0.9f);
+            sx += std::min(120.0f, static_cast<float>(sn.name.size() + 2u) * 7.0f + 6.0f);
+
+            const float sw = 128.0f;
+            switch (sn.kind) {
+                case scene::MaterialNodeKind::ConstantFloat:
+                    param_changed |= ui_.slider_float("mg_p_val", "Val", sx, py_bar, sw, 20.0f, sn.float_val, -4.0f, 4.0f);
+                    break;
+                case scene::MaterialNodeKind::ConstantColor:
+                    param_changed |= ui_.slider_float("mg_p_r", "R", sx, py_bar, 96.0f, 20.0f, sn.vec4_val.x, 0.0f, 1.0f);
+                    param_changed |= ui_.slider_float("mg_p_g", "G", sx + 102.0f, py_bar, 96.0f, 20.0f, sn.vec4_val.y, 0.0f, 1.0f);
+                    param_changed |= ui_.slider_float("mg_p_b", "B", sx + 204.0f, py_bar, 96.0f, 20.0f, sn.vec4_val.z, 0.0f, 1.0f);
+                    break;
+                case scene::MaterialNodeKind::Fresnel:
+                    param_changed |= ui_.slider_float("mg_p_fp", "Pow", sx, py_bar, sw, 20.0f, sn.float_val, 0.25f, 8.0f);
+                    param_changed |= ui_.slider_float("mg_p_fb", "Bias", sx + sw + 6.0f, py_bar, sw, 20.0f, sn.float_val2, 0.0f, 1.0f);
+                    break;
+                case scene::MaterialNodeKind::UVPan:
+                    param_changed |= ui_.slider_float("mg_p_ux", "SpdX", sx, py_bar, sw, 20.0f, sn.vec2_val.x, -4.0f, 4.0f);
+                    param_changed |= ui_.slider_float("mg_p_uy", "SpdY", sx + sw + 6.0f, py_bar, sw, 20.0f, sn.vec2_val.y, -4.0f, 4.0f);
+                    break;
+                case scene::MaterialNodeKind::Lerp:
+                    param_changed |= ui_.slider_float("mg_p_lt", "T", sx, py_bar, sw, 20.0f, sn.float_val3, 0.0f, 1.0f);
+                    break;
+                case scene::MaterialNodeKind::NormalMap:
+                    param_changed |= ui_.slider_float("mg_p_ns", "Str", sx, py_bar, sw, 20.0f, sn.float_val, 0.0f, 3.0f);
+                    break;
+                case scene::MaterialNodeKind::Math:
+                    param_changed |= ui_.slider_float("mg_p_ma", "A", sx, py_bar, 108.0f, 20.0f, sn.float_val, -4.0f, 4.0f);
+                    param_changed |= ui_.slider_float("mg_p_mb", "B", sx + 114.0f, py_bar, 108.0f, 20.0f, sn.float_val2, -4.0f, 4.0f);
+                    break;
+                case scene::MaterialNodeKind::MasterPBR:
+                    param_changed |= ui_.slider_float("mg_p_mr", "Rough", sx, py_bar, 114.0f, 20.0f, sn.master_roughness, 0.045f, 1.0f);
+                    param_changed |= ui_.slider_float("mg_p_mm", "Metal", sx + 120.0f, py_bar, 114.0f, 20.0f, sn.master_metallic, 0.0f, 1.0f);
+                    param_changed |= ui_.slider_float("mg_p_mc", "Coat", sx + 240.0f, py_bar, 114.0f, 20.0f, sn.master_clearcoat, 0.0f, 1.0f);
+                    break;
+                default:
+                    break;
+            }
+            if (param_changed && !locked) {
+                (void)apply_material_graph_edit(next, "Edit Material Parameter");
+            }
+        }
+    }
+
+    auto pin_color = [](scene::MaterialPinType t) -> uint32_t {
+        switch (t) {
+            case scene::MaterialPinType::Float:     return pack_rgba(135, 225, 165, 255);
+            case scene::MaterialPinType::Vec2:      return pack_rgba(245, 210, 105, 255);
+            case scene::MaterialPinType::Vec3:      return pack_rgba(120, 195, 255, 255);
+            case scene::MaterialPinType::Vec4:      return pack_rgba(225, 145, 250, 255);
+            case scene::MaterialPinType::Texture2D: return pack_rgba(255, 145, 95, 255);
+        }
+        return pack_rgba(200, 200, 200, 255);
+    };
+
+    auto header_color = [](scene::MaterialNodeKind k) -> uint32_t {
+        switch (k) {
+            case scene::MaterialNodeKind::MasterPBR:     return pack_rgba(150, 56, 68, 255);
+            case scene::MaterialNodeKind::TextureSample: return pack_rgba(158, 92, 42, 255);
+            case scene::MaterialNodeKind::Time:
+            case scene::MaterialNodeKind::UVPan:         return pack_rgba(52, 118, 128, 255);
+            case scene::MaterialNodeKind::Fresnel:
+            case scene::MaterialNodeKind::Lerp:
+            case scene::MaterialNodeKind::Math:          return pack_rgba(78, 86, 152, 255);
+            default:                                     return pack_rgba(54, 96, 138, 255);
+        }
+    };
+
+    std::vector<NodeGraphNodeView> node_views;
+    node_views.reserve(material_graph_.nodes.size());
+    for (const scene::MaterialNode& n : material_graph_.nodes) {
+        NodeGraphNodeView nv{};
+        nv.id = n.id;
+        nv.title = n.name;
+        nv.subtitle = std::string(scene::material_node_kind_name(n.kind));
+        nv.pos = n.pos;
+        nv.header_color = header_color(n.kind);
+        const auto pins = scene::describe_material_node_pins(n.kind, n.math_op);
+        for (const scene::MaterialPinDesc& p : pins) {
+            NodeGraphPinView pv{};
+            pv.name = std::string(p.name);
+            pv.label = std::string(p.name);
+            pv.type_id = static_cast<uint32_t>(p.type);
+            pv.color = pin_color(p.type);
+            pv.is_output = p.is_output;
+            if (p.is_output) {
+                nv.outputs.push_back(std::move(pv));
+            } else {
+                nv.inputs.push_back(std::move(pv));
+            }
+        }
+        node_views.push_back(std::move(nv));
+    }
+
+    std::vector<NodeGraphLinkView> link_views;
+    link_views.reserve(material_graph_.links.size());
+    for (size_t i = 0; i < material_graph_.links.size(); ++i) {
+        const scene::MaterialLink& lk = material_graph_.links[i];
+        link_views.push_back(NodeGraphLinkView{
+            static_cast<uint32_t>(i + 1u),
+            lk.from_node,
+            lk.from_pin,
+            lk.to_node,
+            lk.to_pin,
+            pack_rgba(145, 215, 255, 235)
+        });
+    }
+
+    NodeGraphCallbacks cbs{};
+    cbs.can_connect = [this](uint32_t from_n, std::string_view from_p,
+                             uint32_t to_n, std::string_view to_p) -> bool {
+        if (scene::would_create_material_cycle(material_graph_, from_n, to_n)) {
+            return false;
+        }
+        scene::MaterialGraph cand = material_graph_;
+        std::erase_if(cand.links, [&](const scene::MaterialLink& l) {
+            return l.to_node == to_n && l.to_pin == to_p;
+        });
+        cand.links.push_back(scene::MaterialLink{from_n, std::string(from_p), to_n, std::string(to_p)});
+        return static_cast<bool>(scene::validate_material_graph(cand));
+    };
+
+    const UiRect canvas_rect{px + 6.0f, bar_y + 26.0f + param_strip_h, pw - 12.0f, std::max(80.0f, ph - 58.0f - param_strip_h)};
+    const NodeGraphInteraction inter = material_graph_canvas_.draw_and_update(
+        ui_, runtime_.input(), canvas_rect, node_views, link_views, cbs, locked);
+
+    if (!locked) {
+        if (inter.nodes_moved && !inter.moved_nodes.empty()) {
+            if (material_drag_merge_token_ == 0u) {
+                material_drag_merge_token_ = undo_stack_.begin_merge_group();
+            }
+            scene::MaterialGraph next = material_graph_;
+            for (const auto& [nid, new_pos] : inter.moved_nodes) {
+                for (scene::MaterialNode& n : next.nodes) {
+                    if (n.id == nid) {
+                        n.pos = new_pos;
+                        break;
+                    }
+                }
+            }
+            (void)apply_material_graph_edit(next, "Move Material Node", material_drag_merge_token_);
+        }
+        if (inter.drag_finished) {
+            material_drag_merge_token_ = 0u;
+            undo_stack_.end_merge_group();
+        }
+        if (inter.link_created) {
+            scene::MaterialGraph next = material_graph_;
+            std::erase_if(next.links, [&](const scene::MaterialLink& l) {
+                return l.to_node == inter.new_link_to_node && l.to_pin == inter.new_link_to_pin;
+            });
+            next.links.push_back(scene::MaterialLink{
+                inter.new_link_from_node,
+                inter.new_link_from_pin,
+                inter.new_link_to_node,
+                inter.new_link_to_pin
+            });
+            (void)apply_material_graph_edit(next, "Connect Material Wire");
+        } else if (inter.link_rejected) {
+            status_message_ = "Wire rejected (cycle or pin type mismatch)";
+        } else if (inter.link_deleted && inter.deleted_link_id >= 1u &&
+                   inter.deleted_link_id <= material_graph_.links.size()) {
+            scene::MaterialGraph next = material_graph_;
+            next.links.erase(next.links.begin() + static_cast<ptrdiff_t>(inter.deleted_link_id - 1u));
+            (void)apply_material_graph_edit(next, "Disconnect Material Wire");
+        }
+    }
+
+    ui_.end_panel();
 }
 
 Result<scene::JsonValue> EditorApp::query_scene_structured(const scene::JsonValue& args) const {

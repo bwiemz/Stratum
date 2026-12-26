@@ -1117,4 +1117,58 @@ bool TerrainBrushCommand::try_merge(const IEditorCommand& next) {
     return true;
 }
 
+// --- ModifyMaterialGraphCommand ---
+
+ModifyMaterialGraphCommand::ModifyMaterialGraphCommand(scene::MaterialGraph* target_graph,
+                                                       scene::MaterialGraph before,
+                                                       scene::MaterialGraph after,
+                                                       std::string action_label,
+                                                       uint64_t merge_token,
+                                                       ApplyCallback on_apply)
+    : target_graph_(target_graph),
+      before_(std::move(before)),
+      after_(std::move(after)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token),
+      on_apply_(std::move(on_apply)) {}
+
+Status ModifyMaterialGraphCommand::apply_graph(const scene::MaterialGraph& candidate) const {
+    if (!target_graph_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "ModifyMaterialGraphCommand has null target graph"));
+    }
+    if (auto vst = scene::validate_material_graph(candidate); !vst) {
+        return vst;
+    }
+    scene::MaterialGraph previous = *target_graph_;
+    *target_graph_ = candidate;
+    if (on_apply_) {
+        if (auto st = on_apply_(*target_graph_); !st) {
+            *target_graph_ = std::move(previous);
+            return st;
+        }
+    }
+    return {};
+}
+
+Status ModifyMaterialGraphCommand::execute(EditorCommandContext& /*ctx*/) {
+    return apply_graph(after_);
+}
+
+Status ModifyMaterialGraphCommand::undo(EditorCommandContext& /*ctx*/) {
+    return apply_graph(before_);
+}
+
+bool ModifyMaterialGraphCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const ModifyMaterialGraphCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->target_graph_ != target_graph_) {
+        return false;
+    }
+    after_ = other->after_;
+    return true;
+}
+
 } // namespace stratum::editor
