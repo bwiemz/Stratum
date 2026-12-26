@@ -60,6 +60,15 @@ std::string canonicalize_asset_uri(std::string_view uri,
     return resolved.lexically_normal().generic_string();
 }
 
+std::string make_texture_cache_key(std::string_view uri, bool srgb) {
+    std::string key;
+    key.reserve(uri.size() + 7);
+    key.append(uri);
+    key.push_back('\0');
+    key.append(srgb ? "srgb" : "linear");
+    return key;
+}
+
 } // namespace
 
 AssetRegistry::~AssetRegistry() {
@@ -233,7 +242,8 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
     }
 
     const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
-    if (auto it = tex_uri_to_id_.find(canonical_uri); it != tex_uri_to_id_.end()) {
+    const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
+    if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
         return it->second;
     }
 
@@ -261,15 +271,17 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
         return std::unexpected(loaded.error());
     }
 
+    loaded->srgb = srgb;
     return register_texture(canonical_uri, std::move(*loaded));
 }
 
 uint64_t AssetRegistry::register_texture(std::string_view uri, TextureData texture) {
-    const uint64_t id = compute_asset_id(uri);
+    std::string cache_key = make_texture_cache_key(uri, texture.srgb);
+    const uint64_t id = compute_asset_id(cache_key);
     if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
         MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
         total_tracked_bytes_ -= it->second.tracked_bytes;
-        tex_uri_to_id_.erase(it->second.uri);
+        tex_uri_to_id_.erase(it->second.cache_key);
         tex_entries_.erase(it);
     }
 
@@ -281,8 +293,10 @@ uint64_t AssetRegistry::register_texture(std::string_view uri, TextureData textu
     total_tracked_bytes_ += bytes;
 
     std::string uri_str(uri);
-    tex_uri_to_id_[uri_str] = id;
-    tex_entries_.emplace(id, TextureEntry{std::move(uri_str), std::move(texture), bytes});
+    tex_uri_to_id_[cache_key] = id;
+    tex_entries_.emplace(
+        id,
+        TextureEntry{std::move(uri_str), std::move(cache_key), std::move(texture), bytes});
     return id;
 }
 
@@ -298,14 +312,17 @@ const std::string* AssetRegistry::get_texture_uri(uint64_t id) const noexcept {
 
 std::optional<uint64_t> AssetRegistry::find_texture_id(
     std::string_view uri,
-    const std::filesystem::path& base_dir) const noexcept {
+    const std::filesystem::path& base_dir,
+    bool srgb) const noexcept {
     if (base_dir.empty()) {
-        if (auto it = tex_uri_to_id_.find(std::string(uri)); it != tex_uri_to_id_.end()) {
+        const std::string raw_key = make_texture_cache_key(uri, srgb);
+        if (auto it = tex_uri_to_id_.find(raw_key); it != tex_uri_to_id_.end()) {
             return it->second;
         }
     }
     const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
-    auto it = tex_uri_to_id_.find(canonical_uri);
+    const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
+    auto it = tex_uri_to_id_.find(cache_key);
     if (it == tex_uri_to_id_.end()) {
         return std::nullopt;
     }
@@ -330,7 +347,7 @@ bool AssetRegistry::unload_texture(uint64_t id) noexcept {
     }
     MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
     total_tracked_bytes_ -= it->second.tracked_bytes;
-    tex_uri_to_id_.erase(it->second.uri);
+    tex_uri_to_id_.erase(it->second.cache_key);
     tex_entries_.erase(it);
     return true;
 }

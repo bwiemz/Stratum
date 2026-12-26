@@ -954,6 +954,101 @@ scene "BrokenBundleEdit" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_0_3_0_4_0_5_dual_colorspace_bundle_nextgen_run) {
+    TempDir tmp("stratum_integ_chain_0345");
+    const fs::path src_dir = tmp.path / "src_0345";
+    const fs::path dist_dir = tmp.path / "dist_0345";
+    const fs::path ppm_path = tmp.path / "chain_0345.ppm";
+    fs::create_directories(src_dir / "dir_a");
+    fs::create_directories(src_dir / "dir_b");
+
+    auto write_solid_ppm = [](const fs::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    };
+
+    write_solid_ppm(src_dir / "dir_a" / "tex.ppm", 230, 120, 40);
+    write_solid_ppm(src_dir / "dir_b" / "tex.ppm", 128, 128, 255);
+
+    const fs::path src_scene = src_dir / "dual_space.stscene";
+    write_file_text(src_scene, R"stscene(
+scene "Chain0345NextGen" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCamera" { pos: [0, 2.5, 7], look_at: [0, 0.5, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Ground" {
+    pos: [0, -0.5, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.5, metallic: 0.1 }
+  }
+  entity "DualCrate" {
+    pos: [0, 0.6, 0], scale: [1.5, 1.5, 1.5]
+    mesh: "proc://cube"
+    material: {
+      albedo: [1.0, 1.0, 1.0], roughness: 0.5, metallic: 0.2
+      albedo_tex: "dir_a/tex.ppm"
+      orm_tex: "dir_a/tex.ppm"
+      normal_tex: "dir_b/tex.ppm"
+    }
+  }
+}
+)stscene");
+
+    // 1. Package via stratum build, then delete entire source directory
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", src_scene.string(), "--out", dist_dir.string()
+    }), 0);
+    {
+        std::error_code ec;
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+
+    // 2. Verify fresh instantiate_scene loads 3 distinct texture IDs with exact sRGB/linear flags
+    const fs::path dist_scene = dist_dir / "main.stscene";
+    {
+        auto doc = stratum::scene::load_stscene(dist_scene);
+        STRATUM_EXPECT_TRUE(doc.has_value());
+        stratum::ecs::World w;
+        stratum::assets::AssetRegistry reg;
+        auto emap = stratum::scene::instantiate_scene(*doc, w, reg, dist_dir);
+        STRATUM_EXPECT_TRUE(emap.has_value());
+        const auto* mc = w.get<stratum::ecs::MaterialComponent>(emap->entities.at("DualCrate"));
+        STRATUM_EXPECT_TRUE(mc != nullptr);
+        if (mc) {
+            STRATUM_EXPECT_NE(mc->albedo_tex_id, mc->orm_tex_id);
+            STRATUM_EXPECT_NE(mc->albedo_tex_id, mc->normal_tex_id);
+            STRATUM_EXPECT_NE(mc->orm_tex_id, mc->normal_tex_id);
+            STRATUM_EXPECT_EQ(reg.texture_count(), 3u);
+            STRATUM_EXPECT_TRUE(reg.get_texture(mc->albedo_tex_id)->srgb);
+            STRATUM_EXPECT_FALSE(reg.get_texture(mc->orm_tex_id)->srgb);
+            STRATUM_EXPECT_FALSE(reg.get_texture(mc->normal_tex_id)->srgb);
+            STRATUM_EXPECT_EQ(reg.get_texture(mc->albedo_tex_id)->rgba8[0], 230u);
+            STRATUM_EXPECT_EQ(reg.get_texture(mc->orm_tex_id)->rgba8[0], 230u);
+            STRATUM_EXPECT_EQ(reg.get_texture(mc->normal_tex_id)->rgba8[2], 255u);
+        }
+    }
+
+    // 3. Render packaged bundle headless with Next-Gen bindless Vulkan renderer
+    std::string stdout_str;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", dist_scene.string(),
+        "--headless", "--nextgen", "--frames", "5",
+        "--dump-ppm", ppm_path.string()
+    }, {}, &stdout_str), 0);
+    STRATUM_EXPECT_TRUE(stdout_str.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(ppm_path, 1280, 720);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

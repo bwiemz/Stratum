@@ -56,7 +56,8 @@ public:
     [[nodiscard]] const std::string* get_texture_uri(uint64_t id) const noexcept;
     [[nodiscard]] std::optional<uint64_t> find_texture_id(
         std::string_view uri,
-        const std::filesystem::path& base_dir = {}) const noexcept;
+        const std::filesystem::path& base_dir = {},
+        bool srgb = true) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_texture_ids() const;
     [[nodiscard]] size_t texture_count() const noexcept { return tex_entries_.size(); }
     bool unload_texture(uint64_t id) noexcept;
@@ -72,6 +73,7 @@ private:
 
     struct TextureEntry {
         std::string uri;
+        std::string cache_key;
         TextureData texture;
         uint64_t tracked_bytes = 0;
     };

@@ -937,6 +937,96 @@ STRATUM_TEST(regression_ppm_integer_overflow_and_nextgen_capacity_growth) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(bindless_srgb_and_linear_same_texture_render) {
+    TempDirGuard tmp("render_srgb_linear_05");
+    {
+        const auto dir_a = tmp.path / "dir_a";
+        const auto dir_b = tmp.path / "dir_b";
+        std::filesystem::create_directories(dir_a);
+        std::filesystem::create_directories(dir_b);
+
+        const std::vector<uint8_t> rgba_a = {
+            230, 120, 40, 255,   210, 140, 50, 255,
+            200, 110, 35, 255,   240, 150, 60, 255
+        };
+        const std::vector<uint8_t> rgba_b = {
+            128, 128, 255, 255,  128, 128, 255, 255,
+            128, 128, 255, 255,  128, 128, 255, 255
+        };
+        auto write_bin = [](const std::filesystem::path& p, const std::vector<uint8_t>& b) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        };
+        write_bin(dir_a / "tex.png", build_stored_rgba_png(2u, 2u, rgba_a));
+        write_bin(dir_b / "tex.png", build_stored_rgba_png(2u, 2u, rgba_b));
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto albedo_id = assets.load_texture("tex.png", dir_a, true);
+        auto orm_id = assets.load_texture("tex.png", dir_a, false);
+        auto normal_id = assets.load_texture("tex.png", dir_b, false);
+        STRATUM_EXPECT_TRUE(cube_id && plane_id && albedo_id && orm_id && normal_id);
+        STRATUM_EXPECT_NE(*albedo_id, *orm_id);
+        STRATUM_EXPECT_NE(*albedo_id, *normal_id);
+        STRATUM_EXPECT_NE(*orm_id, *normal_id);
+        STRATUM_EXPECT_TRUE(assets.get_texture(*albedo_id)->srgb);
+        STRATUM_EXPECT_FALSE(assets.get_texture(*orm_id)->srgb);
+        STRATUM_EXPECT_FALSE(assets.get_texture(*normal_id)->srgb);
+
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = {0.0f, 2.5f, 6.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 0.5f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+        }
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+        }
+        {
+            ecs::Entity ground = world.create_entity();
+            world.add_component(ground, ecs::TransformComponent{.position = {0.0f, -0.5f, 0.0f}, .scale = {20.0f, 1.0f, 20.0f}});
+            world.add_component(ground, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true});
+            world.add_component(ground, ecs::MaterialComponent{.base_color = {0.35f, 0.4f, 0.45f, 1.0f}, .metallic = 0.1f, .roughness = 0.6f});
+        }
+        {
+            ecs::Entity crate = world.create_entity();
+            world.add_component(crate, ecs::TransformComponent{.position = {0.0f, 0.6f, 0.0f}, .scale = {1.4f, 1.4f, 1.4f}});
+            world.add_component(crate, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true});
+            ecs::MaterialComponent mat{};
+            mat.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.roughness = 0.5f;
+            mat.metallic = 0.2f;
+            mat.albedo_tex_id = *albedo_id;
+            mat.orm_tex_id = *orm_id;
+            mat.normal_tex_id = *normal_id;
+            world.add_component(crate, mat);
+        }
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg = RendererConfig::nextgen_defaults();
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+
+        const auto ppm_path = tmp.path / "dual_srgb_linear.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_path).has_value());
+        (void)read_ppm_verify_nonuniform(ppm_path, 320u, 240u);
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

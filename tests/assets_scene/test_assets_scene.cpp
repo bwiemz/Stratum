@@ -1439,6 +1439,256 @@ STRATUM_TEST(asset_registry_relative_path_isolation_and_canonical_dedup) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
 }
 
+STRATUM_TEST(asset_registry_srgb_and_linear_color_space_isolation) {
+    using namespace stratum::assets;
+    using namespace stratum::cli;
+    using namespace stratum::scene;
+    TempDirGuard tmp("asset_srgb_linear_05");
+
+    auto make_solid_png = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> std::vector<uint8_t> {
+        auto crc32 = [](std::span<const uint8_t> data) -> uint32_t {
+            uint32_t crc = 0xFFFFFFFFu;
+            for (uint8_t byte : data) {
+                crc ^= byte;
+                for (int i = 0; i < 8; ++i) {
+                    crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+                }
+            }
+            return ~crc;
+        };
+        auto adler32 = [](std::span<const uint8_t> data) -> uint32_t {
+            uint32_t s1 = 1u, s2 = 0u;
+            for (uint8_t byte : data) {
+                s1 = (s1 + byte) % 65521u;
+                s2 = (s2 + s1) % 65521u;
+            }
+            return (s2 << 16) | s1;
+        };
+        auto push_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_chunk = [&](std::vector<uint8_t>& out, const char tag[4], std::span<const uint8_t> payload) {
+            push_be32(out, static_cast<uint32_t>(payload.size()));
+            const size_t start = out.size();
+            out.insert(out.end(), tag, tag + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            push_be32(out, crc32(std::span<const uint8_t>(out.data() + start, 4 + payload.size())));
+        };
+
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, 2u);
+        push_be32(ihdr, 2u);
+        ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+        push_chunk(png, "IHDR", ihdr);
+
+        std::vector<uint8_t> raw;
+        for (int y = 0; y < 2; ++y) {
+            raw.push_back(0);
+            for (int x = 0; x < 2; ++x) {
+                raw.insert(raw.end(), {r, g, b, a});
+            }
+        }
+        std::vector<uint8_t> zlib = {0x78, 0x01, 0x01};
+        const uint16_t len = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        zlib.push_back(static_cast<uint8_t>(len & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFu));
+        zlib.insert(zlib.end(), raw.begin(), raw.end());
+        push_be32(zlib, adler32(raw));
+        push_chunk(png, "IDAT", zlib);
+        push_chunk(png, "IEND", {});
+        return png;
+    };
+
+    {
+        const fs::path src_dir = tmp.path / "src";
+        const fs::path dir_a = src_dir / "dir_a";
+        const fs::path dir_b = src_dir / "dir_b";
+        fs::create_directories(dir_a);
+        fs::create_directories(dir_b);
+
+        write_bytes(dir_a / "tex.png", make_solid_png(220, 130, 40, 255));
+        write_bytes(dir_b / "tex.png", make_solid_png(128, 128, 255, 255));
+
+        std::vector<uint8_t> tga(18u + 16u, 0u);
+        tga[2] = 2; tga[12] = 2; tga[14] = 2; tga[16] = 32; tga[17] = 0x20;
+        for (size_t i = 0; i < 4u; ++i) {
+            tga[18 + i * 4 + 0] = 50;
+            tga[18 + i * 4 + 1] = 100;
+            tga[18 + i * 4 + 2] = 200;
+            tga[18 + i * 4 + 3] = 255;
+        }
+        write_bytes(dir_a / "shared.tga", tga);
+
+        const std::string ppm_hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> ppm(ppm_hdr.begin(), ppm_hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            ppm.insert(ppm.end(), {90, 180, 60});
+        }
+        write_bytes(dir_a / "shared.ppm", ppm);
+
+        TextureData st_src{};
+        st_src.width = 2u;
+        st_src.height = 2u;
+        st_src.mip_levels = 2u;
+        st_src.srgb = true;
+        st_src.rgba8.assign(16u, 175u);
+        STRATUM_EXPECT_TRUE(save_sttex(dir_a / "shared.sttex", st_src).has_value());
+
+        AssetRegistry reg;
+
+        // 1. PNG: sRGB then linear
+        auto png_srgb = reg.load_texture("tex.png", dir_a, true);
+        auto png_lin = reg.load_texture("tex.png", dir_a, false);
+        STRATUM_EXPECT_TRUE(png_srgb.has_value() && png_lin.has_value());
+        STRATUM_EXPECT_NE(*png_srgb, *png_lin);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*png_srgb)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*png_lin)->srgb);
+        STRATUM_EXPECT_EQ(reg.get_texture(*png_srgb)->rgba8[0], 220u);
+        STRATUM_EXPECT_EQ(reg.get_texture(*png_lin)->rgba8[0], 220u);
+        STRATUM_EXPECT_EQ(*reg.get_texture_uri(*png_srgb), *reg.get_texture_uri(*png_lin));
+        STRATUM_EXPECT_EQ(reg.get_texture_uri(*png_srgb)->find('\0'), std::string::npos);
+
+        // Repeat loads hit exact color-space entries
+        STRATUM_EXPECT_EQ(reg.load_texture("./tex.png", dir_a, true).value_or(0ULL), *png_srgb);
+        STRATUM_EXPECT_EQ(reg.load_texture("./tex.png", dir_a, false).value_or(0ULL), *png_lin);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("tex.png", dir_a, true).value_or(0ULL), *png_srgb);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("tex.png", dir_a, false).value_or(0ULL), *png_lin);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 2u);
+
+        // 2. TGA: linear then sRGB (reverse order)
+        auto tga_lin = reg.load_texture("shared.tga", dir_a, false);
+        auto tga_srgb = reg.load_texture("shared.tga", dir_a, true);
+        STRATUM_EXPECT_TRUE(tga_lin.has_value() && tga_srgb.has_value());
+        STRATUM_EXPECT_NE(*tga_lin, *tga_srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*tga_lin)->srgb);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*tga_srgb)->srgb);
+
+        // 3. PPM & .sttex color-space override
+        auto ppm_srgb = reg.load_texture("shared.ppm", dir_a, true);
+        auto ppm_lin = reg.load_texture("shared.ppm", dir_a, false);
+        STRATUM_EXPECT_TRUE(ppm_srgb.has_value() && ppm_lin.has_value());
+        STRATUM_EXPECT_NE(*ppm_srgb, *ppm_lin);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*ppm_srgb)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*ppm_lin)->srgb);
+
+        auto st_srgb = reg.load_texture("shared.sttex", dir_a, true);
+        auto st_lin = reg.load_texture("shared.sttex", dir_a, false);
+        STRATUM_EXPECT_TRUE(st_srgb.has_value() && st_lin.has_value());
+        STRATUM_EXPECT_NE(*st_srgb, *st_lin);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*st_srgb)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*st_lin)->srgb);
+
+        // 4. Procedural tex:// URIs honor requested sRGB vs linear
+        auto white_srgb = reg.load_texture("tex://white", {}, true);
+        auto white_lin = reg.load_texture("tex://white", {}, false);
+        STRATUM_EXPECT_TRUE(white_srgb.has_value() && white_lin.has_value());
+        STRATUM_EXPECT_NE(*white_srgb, *white_lin);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*white_srgb)->srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*white_lin)->srgb);
+
+        auto brick_lin = reg.load_texture("tex://brick_normal", {}, false);
+        auto brick_srgb = reg.load_texture("tex://brick_normal", {}, true);
+        STRATUM_EXPECT_TRUE(brick_lin.has_value() && brick_srgb.has_value());
+        STRATUM_EXPECT_NE(*brick_lin, *brick_srgb);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*brick_lin)->srgb);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*brick_srgb)->srgb);
+
+        // 5. Targeted unload_texture removes only the requested color-space interpretation
+        STRATUM_EXPECT_TRUE(reg.unload_texture(*png_srgb));
+        STRATUM_EXPECT_FALSE(reg.find_texture_id("tex.png", dir_a, true).has_value());
+        STRATUM_EXPECT_EQ(reg.find_texture_id("tex.png", dir_a, false).value_or(0ULL), *png_lin);
+        STRATUM_EXPECT_FALSE(reg.get_texture(*png_lin)->srgb);
+
+        // In-memory register_texture supports sRGB and linear under the same URI
+        TextureData mem_srgb{.width = 1u, .height = 1u, .mip_levels = 1u, .srgb = true, .rgba8 = {10, 20, 30, 255}};
+        TextureData mem_lin{.width = 1u, .height = 1u, .mip_levels = 1u, .srgb = false, .rgba8 = {40, 50, 60, 255}};
+        const uint64_t mem_id_srgb = reg.register_texture("mem://dual", mem_srgb);
+        const uint64_t mem_id_lin = reg.register_texture("mem://dual", mem_lin);
+        STRATUM_EXPECT_NE(mem_id_srgb, mem_id_lin);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("mem://dual", {}, true).value_or(0ULL), mem_id_srgb);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("mem://dual", {}, false).value_or(0ULL), mem_id_lin);
+        STRATUM_EXPECT_EQ(reg.get_texture(mem_id_srgb)->rgba8[0], 10u);
+        STRATUM_EXPECT_EQ(reg.get_texture(mem_id_lin)->rgba8[0], 40u);
+
+        // 6. Chained 0.3 + 0.4 + 0.5: scene using dir_a/tex.png as BOTH albedo_tex (sRGB) and
+        //    orm_tex (linear) plus dir_b/tex.png as normal_tex (linear) -> cmd_build -> delete
+        //    source dirs -> fresh instantiate_scene yields 3 distinct texture IDs, flags & pixels!
+        auto doc_res = SceneBuilder("Chain030405")
+            .camera("Cam", {0.0f, 2.0f, 6.0f}, {0.0f, 0.0f, 0.0f})
+            .entity("DualSpaceCrate")
+                .mesh("proc://cube")
+                .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.1f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        doc_res->entities[0].material->albedo_tex = "dir_a/tex.png";
+        doc_res->entities[0].material->orm_tex = "dir_a/tex.png";
+        doc_res->entities[0].material->normal_tex = "dir_b/tex.png";
+
+        const fs::path scene_path = src_dir / "dual.stscene";
+        const fs::path dist_dir = tmp.path / "dist_030405";
+        STRATUM_EXPECT_TRUE(save_stscene(scene_path, *doc_res).has_value());
+
+        // Direct instantiation before build
+        {
+            stratum::ecs::World w;
+            AssetRegistry direct_reg;
+            auto emap = instantiate_scene(*doc_res, w, direct_reg, src_dir);
+            STRATUM_EXPECT_TRUE(emap.has_value());
+            const auto* mc = w.get<stratum::ecs::MaterialComponent>(emap->entities.at("DualSpaceCrate"));
+            STRATUM_EXPECT_TRUE(mc != nullptr);
+            if (mc) {
+                STRATUM_EXPECT_NE(mc->albedo_tex_id, mc->orm_tex_id);
+                STRATUM_EXPECT_NE(mc->albedo_tex_id, mc->normal_tex_id);
+                STRATUM_EXPECT_NE(mc->orm_tex_id, mc->normal_tex_id);
+                STRATUM_EXPECT_EQ(direct_reg.texture_count(), 3u);
+                STRATUM_EXPECT_TRUE(direct_reg.get_texture(mc->albedo_tex_id)->srgb);
+                STRATUM_EXPECT_FALSE(direct_reg.get_texture(mc->orm_tex_id)->srgb);
+                STRATUM_EXPECT_FALSE(direct_reg.get_texture(mc->normal_tex_id)->srgb);
+                STRATUM_EXPECT_EQ(direct_reg.get_texture(mc->albedo_tex_id)->rgba8[0], 220u);
+                STRATUM_EXPECT_EQ(direct_reg.get_texture(mc->orm_tex_id)->rgba8[0], 220u);
+                STRATUM_EXPECT_EQ(direct_reg.get_texture(mc->normal_tex_id)->rgba8[2], 255u);
+            }
+        }
+
+        // Build bundle, delete original source dirs, reload into fresh AssetRegistry
+        STRATUM_EXPECT_TRUE(cmd_build(scene_path, dist_dir).has_value());
+        std::error_code ec;
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+
+        auto built_doc = load_stscene(dist_dir / "main.stscene");
+        STRATUM_EXPECT_TRUE(built_doc.has_value());
+        stratum::ecs::World built_w;
+        AssetRegistry built_reg;
+        auto built_emap = instantiate_scene(*built_doc, built_w, built_reg, dist_dir);
+        STRATUM_EXPECT_TRUE(built_emap.has_value());
+        const auto* bmc = built_w.get<stratum::ecs::MaterialComponent>(built_emap->entities.at("DualSpaceCrate"));
+        STRATUM_EXPECT_TRUE(bmc != nullptr);
+        if (bmc) {
+            STRATUM_EXPECT_NE(bmc->albedo_tex_id, bmc->orm_tex_id);
+            STRATUM_EXPECT_NE(bmc->albedo_tex_id, bmc->normal_tex_id);
+            STRATUM_EXPECT_NE(bmc->orm_tex_id, bmc->normal_tex_id);
+            STRATUM_EXPECT_EQ(built_reg.texture_count(), 3u);
+            STRATUM_EXPECT_TRUE(built_reg.get_texture(bmc->albedo_tex_id)->srgb);
+            STRATUM_EXPECT_FALSE(built_reg.get_texture(bmc->orm_tex_id)->srgb);
+            STRATUM_EXPECT_FALSE(built_reg.get_texture(bmc->normal_tex_id)->srgb);
+            STRATUM_EXPECT_EQ(built_reg.get_texture(bmc->albedo_tex_id)->rgba8[0], 220u);
+            STRATUM_EXPECT_EQ(built_reg.get_texture(bmc->orm_tex_id)->rgba8[0], 220u);
+            STRATUM_EXPECT_EQ(built_reg.get_texture(bmc->normal_tex_id)->rgba8[2], 255u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Assets).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {
