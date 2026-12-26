@@ -77,6 +77,7 @@ set(_stratum_subdirs
     src/scene
     src/render
     src/physics
+    src/nav
     src/animation
     src/audio
     src/scripting
@@ -97,6 +98,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/scene
         src/render
         src/physics
+        src/nav
         src/animation
         src/audio
         src/scripting
@@ -118,6 +120,7 @@ list(APPEND _stratum_subdirs
     tests/assets_scene
     tests/render
     tests/physics
+    tests/nav
     tests/animation
     tests/audio
     tests/scripting

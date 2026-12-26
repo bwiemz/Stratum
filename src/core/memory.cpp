@@ -5,6 +5,9 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 namespace stratum {
 namespace {
@@ -99,9 +102,16 @@ void* tracked_alloc(size_t size, size_t align, MemoryTag tag) {
     const size_t actual_align = sanitize_align(align, sizeof(void*));
     const size_t alloc_bytes = std::max<size_t>(size, 1);
     void* ptr = nullptr;
+#if defined(_WIN32)
+    ptr = ::_aligned_malloc(alloc_bytes, actual_align);
+    if (!ptr) {
+        throw std::bad_alloc();
+    }
+#else
     if (posix_memalign(&ptr, actual_align, alloc_bytes) != 0 || !ptr) {
         throw std::bad_alloc();
     }
+#endif
     MemoryTracker::record_alloc(tag, size);
     return ptr;
 }
@@ -111,7 +121,11 @@ void tracked_free(void* ptr, size_t size, MemoryTag tag) noexcept {
         return;
     }
     MemoryTracker::record_free(tag, size);
+#if defined(_WIN32)
+    ::_aligned_free(ptr);
+#else
     std::free(ptr);
+#endif
 }
 
 // --- ArenaAllocator ---

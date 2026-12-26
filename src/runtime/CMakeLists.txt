@@ -40,6 +40,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_runtime_cpu
             stratum_assets
             stratum_scene
+            stratum_nav
             stratum_render
             stratum_animation
             stratum_audio

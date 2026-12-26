@@ -11,6 +11,10 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/nav/crowd.hpp"
+#include "stratum/nav/nav_obstacle.hpp"
+#include "stratum/nav/navmesh.hpp"
+#include "stratum/nav/pathfinder.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
@@ -186,6 +190,11 @@ int main(int argc, char** argv) {
     float final_morph_w0 = 0.0f;
     bool checkpoint_reached = false;
     bool replay_verified = true;
+    uint32_t nav_poly_count = 0u;
+    bool nav_detour_ok = false;
+    uint32_t crowd_agent_count = 0u;
+    float crowd_total_travel = 0.0f;
+    float crowd_min_clear = 99.0f;
 
     {
         runtime::EngineRuntime rt;
@@ -221,6 +230,18 @@ int main(int argc, char** argv) {
         ui::UiNodeId status_label{};
         ui::UiNodeId anim_label{};
         ui::UiNodeId progress_bar{};
+
+        // Rank 14 Navigation Mesh, Dynamic Obstacle Manager & Multi-Agent Crowd
+        nav::NavMesh navmesh;
+        nav::NavObstacleManager nav_obstacles;
+        nav::CrowdManager crowd;
+        struct SentinelBinding {
+            nav::CrowdAgentHandle handle = nav::kInvalidCrowdAgent;
+            ecs::Entity entity = ecs::Entity::null();
+            float visual_y_offset = 0.45f;
+            Vec3 prev_pos{0.0f, 0.0f, 0.0f};
+        };
+        std::vector<SentinelBinding> sentinel_bindings;
 
         runtime::RuntimeHooks hooks{};
         hooks.on_scene_loaded = [&](runtime::EngineRuntime& r) {
@@ -376,6 +397,74 @@ int main(int argc, char** argv) {
                             r.animation()->set_morph_weight_override(player_ent, 1u, 0.0f);
                         }
                     }
+                }
+            }
+
+            // Build live Rank 14 NavMesh directly from Citadel scene geometry, add OffMeshLink,
+            // dynamically carve CourtyardBarricade, verify detour path, and spawn crowd agents!
+            {
+                const nav::NavGeometryInput nav_geom = nav::collect_nav_geometry(r.world(), r.assets(), true);
+                nav::NavMeshConfig nav_cfg{};
+                nav_cfg.cell_size = 0.5f;
+                nav_cfg.cell_height = 0.2f;
+                nav_cfg.agent_radius = 0.35f;
+                nav_cfg.agent_height = 1.8f;
+                nav_cfg.max_slope_deg = 45.0f;
+                nav_cfg.max_climb_height = 0.45f;
+                nav_cfg.tile_size_cells = 16;
+
+                if (auto st = navmesh.build(nav_geom, nav_cfg); st) {
+                    const Vec3 probe_a(-2.6f, 0.0f, -0.6f);
+                    const Vec3 probe_b(2.6f, 0.0f, -0.6f);
+                    float straight_len = 0.0f;
+                    if (auto p_before = nav::NavPathfinder::find_path(navmesh, probe_a, probe_b);
+                        p_before && p_before->complete) {
+                        straight_len = p_before->total_length;
+                    }
+
+                    // Bidirectional OffMeshLink shortcut across the upper courtyard gallery
+                    nav::OffMeshLink shortcut{};
+                    shortcut.start = Vec3(-5.2f, 0.0f, -5.5f);
+                    shortcut.end = Vec3(5.2f, 0.0f, -5.5f);
+                    shortcut.radius = 0.8f;
+                    shortcut.cost_multiplier = 0.9f;
+                    shortcut.bidirectional = true;
+                    (void)navmesh.add_off_mesh_link(shortcut);
+
+                    // Dynamically carve ECS NavObstacleComponent entities (CourtyardBarricade)
+                    (void)nav_obstacles.sync_from_ecs(navmesh, r.world());
+                    nav_poly_count = navmesh.total_poly_count();
+
+                    if (auto p_after = nav::NavPathfinder::find_path(navmesh, probe_a, probe_b);
+                        p_after && p_after->complete) {
+                        nav_detour_ok = (straight_len > 1.0f && p_after->total_length > straight_len + 0.5f);
+                    }
+
+                    // Spawn crowd agents for all ECS NavAgentComponent entities
+                    crowd.init(&navmesh, 32u);
+                    sentinel_bindings.clear();
+                    r.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
+                        [&](ecs::Entity ent, const ecs::TransformComponent& tf, ecs::NavAgentComponent& nac) {
+                            if (!nac.enabled) return;
+                            nav::CrowdAgentParams ap{};
+                            ap.radius = nac.radius;
+                            ap.height = nac.height;
+                            ap.max_speed = nac.max_speed;
+                            ap.max_acceleration = nac.max_acceleration;
+                            const Vec3 start_p(tf.position.x, 0.0f, tf.position.z);
+                            if (auto ah = crowd.add_agent(start_p, ap, ent); ah) {
+                                nac.agent_handle = *ah;
+                                if (nac.has_target) {
+                                    (void)crowd.set_agent_target(*ah, Vec3(nac.target));
+                                }
+                                Vec3 init_p = start_p;
+                                if (const auto* ag = crowd.get_agent(*ah)) {
+                                    init_p = ag->position;
+                                }
+                                sentinel_bindings.push_back(SentinelBinding{*ah, ent, tf.position.y, init_p});
+                            }
+                        });
+                    crowd_agent_count = crowd.active_agent_count();
                 }
             }
 
@@ -545,6 +634,27 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Step Rank 14 multi-agent crowd navigation & RVO avoidance around dynamically carved CourtyardBarricade
+            if (navmesh.is_built() && crowd.active_agent_count() > 0u) {
+                crowd.update(fixed_dt);
+                const float step_clear = crowd.min_pairwise_clearance();
+                if (std::isfinite(step_clear)) {
+                    crowd_min_clear = std::min(crowd_min_clear, step_clear);
+                }
+                for (SentinelBinding& sb : sentinel_bindings) {
+                    const auto* ag = crowd.get_agent(sb.handle);
+                    if (!ag) continue;
+                    crowd_total_travel += length(ag->position - sb.prev_pos);
+                    sb.prev_pos = ag->position;
+                    if (sb.entity.is_valid() && r.world().is_alive(sb.entity)) {
+                        if (auto* tf = r.world().get<ecs::TransformComponent>(sb.entity)) {
+                            tf->position = Float3{ag->position.x, ag->position.y + sb.visual_y_offset, ag->position.z};
+                            tf->dirty = true;
+                        }
+                    }
+                }
+            }
+
             // Subtle warm forge brazier flicker (real-time dynamic Rank 11 shadow-casting point light)
             if (brazier_ent.is_valid() && r.world().is_alive(brazier_ent)) {
                 if (auto* pl = r.world().get<ecs::PointLightComponent>(brazier_ent)) {
@@ -638,6 +748,9 @@ int main(int argc, char** argv) {
 
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
+        crowd.clear();
+        nav_obstacles.clear();
+        navmesh.clear();
         rt.shutdown();
     }
 
@@ -645,7 +758,8 @@ int main(int argc, char** argv) {
     std::printf(
         "StratumDemo | adv_lighting=%s | local_lights=%u | player_disp=%.2f | root_motion_dist=%.2f | "
         "ik2_err=%.5f | fabrik_err=%.5f | anim_events=%u | audio_voices=%u | morph_w=%.2f | "
-        "checkpoint=%s | replay_ok=%s | live_bytes=%llu\n",
+        "checkpoint=%s | replay_ok=%s | nav_polys=%u | nav_detour=%s | crowd_agents=%u | "
+        "crowd_travel=%.2f | crowd_min_clear=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -657,6 +771,11 @@ int main(int argc, char** argv) {
         final_morph_w0,
         checkpoint_reached ? "true" : "false",
         replay_verified ? "true" : "false",
+        nav_poly_count,
+        nav_detour_ok ? "true" : "false",
+        crowd_agent_count,
+        crowd_total_travel,
+        crowd_min_clear,
         static_cast<unsigned long long>(live_bytes));
     if (live_bytes != 0ULL || !replay_verified) {
         if (live_bytes != 0ULL) {

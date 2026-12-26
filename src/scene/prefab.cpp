@@ -851,6 +851,14 @@ Status apply_prefab_override(SceneEntity& entity,
             entity.character_controller.reset();
             return {};
         }
+        if (fp == "nav_agent") {
+            entity.nav_agent.reset();
+            return {};
+        }
+        if (fp == "nav_obstacle") {
+            entity.nav_obstacle.reset();
+            return {};
+        }
         if (fp == "audio") {
             entity.audio.reset();
             return {};
@@ -920,7 +928,8 @@ Status apply_prefab_override(SceneEntity& entity,
     }
 
     // Full component object replacement (e.g. field="material", value={...})
-    if (fp == "material" || fp == "physics" || fp == "character_controller" || fp == "audio" ||
+    if (fp == "material" || fp == "physics" || fp == "character_controller" ||
+        fp == "nav_agent" || fp == "nav_obstacle" || fp == "audio" ||
         fp == "script" || fp == "skeleton" || fp == "network") {
         JsonValue wrapper = JsonValue::make_object();
         wrapper.set("name", entity.name.empty() ? std::string("_") : entity.name);
@@ -933,6 +942,8 @@ Status apply_prefab_override(SceneEntity& entity,
         if (fp == "material") entity.material = parsed->material;
         else if (fp == "physics") entity.physics = parsed->physics;
         else if (fp == "character_controller") entity.character_controller = parsed->character_controller;
+        else if (fp == "nav_agent") entity.nav_agent = parsed->nav_agent;
+        else if (fp == "nav_obstacle") entity.nav_obstacle = parsed->nav_obstacle;
         else if (fp == "audio") entity.audio = parsed->audio;
         else if (fp == "script") entity.script = parsed->script;
         else if (fp == "skeleton") entity.skeleton = parsed->skeleton;
@@ -1186,6 +1197,87 @@ Status apply_prefab_override(SceneEntity& entity,
             return {};
         }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown character_controller override field: " + std::string(fp)));
+    }
+
+    // NavAgent subfields
+    if (fp.starts_with("nav_agent.")) {
+        if (!entity.nav_agent) entity.nav_agent = SceneNavAgent{};
+        const std::string_view sub = fp.substr(10);
+        if (sub == "radius") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_agent->radius = *r;
+            return {};
+        }
+        if (sub == "height") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_agent->height = *r;
+            return {};
+        }
+        if (sub == "max_speed") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_agent->max_speed = *r;
+            return {};
+        }
+        if (sub == "max_acceleration") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_agent->max_acceleration = *r;
+            return {};
+        }
+        if (sub == "target") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_agent->target = *r;
+            entity.nav_agent->has_target = true;
+            return {};
+        }
+        if (sub == "has_target" && ov.value.is_bool()) {
+            entity.nav_agent->has_target = ov.value.bool_val;
+            return {};
+        }
+        if (sub == "enabled" && ov.value.is_bool()) {
+            entity.nav_agent->enabled = ov.value.bool_val;
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown nav_agent override field: " + std::string(fp)));
+    }
+
+    // NavObstacle subfields
+    if (fp.starts_with("nav_obstacle.")) {
+        if (!entity.nav_obstacle) entity.nav_obstacle = SceneNavObstacle{};
+        const std::string_view sub = fp.substr(13);
+        if (sub == "shape" && ov.value.is_string()) {
+            if (ov.value.string_val == "box") entity.nav_obstacle->shape = 0u;
+            else if (ov.value.string_val == "cylinder") entity.nav_obstacle->shape = 1u;
+            else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid nav_obstacle.shape: " + ov.value.string_val));
+            return {};
+        }
+        if (sub == "half_extents") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_obstacle->half_extents = *r;
+            return {};
+        }
+        if (sub == "radius") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_obstacle->radius = *r;
+            return {};
+        }
+        if (sub == "height") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.nav_obstacle->height = *r;
+            return {};
+        }
+        if (sub == "carve" && ov.value.is_bool()) {
+            entity.nav_obstacle->carve = ov.value.bool_val;
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown nav_obstacle override field: " + std::string(fp)));
     }
 
     // Audio subfields

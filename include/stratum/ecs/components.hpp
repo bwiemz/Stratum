@@ -244,6 +244,26 @@ struct CharacterControllerComponent {
     bool stepped_up = false;
 };
 
+struct NavAgentComponent {
+    float radius = 0.35f;
+    float height = 1.8f;
+    float max_speed = 3.5f;
+    float max_acceleration = 14.0f;
+    Float3 target{0.0f, 0.0f, 0.0f};
+    bool has_target = false;
+    bool enabled = true;
+    uint32_t agent_handle = UINT32_MAX;
+};
+
+struct NavObstacleComponent {
+    uint8_t shape = 0u; // 0=Box, 1=Cylinder
+    Float3 half_extents{0.5f, 1.0f, 0.5f};
+    float radius = 0.5f;
+    float height = 2.0f;
+    bool carve = true;
+    uint32_t obstacle_handle = UINT32_MAX;
+};
+
 // Cleanly attaches `child` under `parent` (creating HierarchyComponent if needed),
 // unlinking from any previous parent first and preventing self-parenting.
 void attach_child(World& world, Entity child, Entity parent);

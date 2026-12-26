@@ -162,6 +162,28 @@ struct SceneCharacterController {
     constexpr bool operator==(const SceneCharacterController&) const = default;
 };
 
+struct SceneNavAgent {
+    float radius = 0.35f;
+    float height = 1.8f;
+    float max_speed = 3.5f;
+    float max_acceleration = 14.0f;
+    Float3 target{0.0f, 0.0f, 0.0f};
+    bool has_target = false;
+    bool enabled = true;
+
+    constexpr bool operator==(const SceneNavAgent&) const = default;
+};
+
+struct SceneNavObstacle {
+    uint8_t shape = 0u; // 0=Box, 1=Cylinder
+    Float3 half_extents{0.5f, 1.0f, 0.5f};
+    float radius = 0.5f;
+    float height = 2.0f;
+    bool carve = true;
+
+    constexpr bool operator==(const SceneNavObstacle&) const = default;
+};
+
 struct SceneEntity {
     EntityId id{};
     std::string name;
@@ -174,6 +196,8 @@ struct SceneEntity {
     std::optional<SceneMaterial> material;
     std::optional<ScenePhysics> physics;
     std::optional<SceneCharacterController> character_controller;
+    std::optional<SceneNavAgent> nav_agent;
+    std::optional<SceneNavObstacle> nav_obstacle;
     std::optional<SceneSkeleton> skeleton;
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;

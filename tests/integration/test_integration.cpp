@@ -10,6 +10,10 @@
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/gpu_backend.hpp"
 #include "stratum/mcp/mcp_server.hpp"
+#include "stratum/nav/crowd.hpp"
+#include "stratum/nav/nav_obstacle.hpp"
+#include "stratum/nav/navmesh.hpp"
+#include "stratum/nav/pathfinder.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
@@ -5052,6 +5056,157 @@ scene "DllSyncTest" {
                               static_cast<uint32_t>(stratum::ErrorCode::ScriptError));
             STRATUM_EXPECT_TRUE(res.error().message.find("Failed loading script module") != std::string::npos);
         }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank14_citadel_navmesh_obstacle_detour_crowd_and_replay_e2e) {
+    TempDir tmp("rank14_e2e");
+    const fs::path ppm_run = tmp.path / "citadel_r14.ppm";
+    const fs::path ppm_rep = tmp.path / "citadel_r14_replay.ppm";
+    const fs::path replay_file = tmp.path / "citadel_r14.streplay";
+
+    auto extract_metric = [](const std::string& text, const std::string& key, double& out_val) -> bool {
+        const std::string needle = key + "=";
+        const size_t pos = text.find(needle);
+        if (pos == std::string::npos) return false;
+        const char* p = text.c_str() + pos + needle.size();
+        char* endp = nullptr;
+        out_val = std::strtod(p, &endp);
+        return endp != p;
+    };
+
+    // 1. Live playable `stratum_demo`: Citadel NavMesh + dynamically carved CourtyardBarricade detour +
+    //    4 crossing RVO crowd sentinels + Rank 12 anim/IK/morph/events + Rank 7 CC + Rank 11 lighting + Rank 9 HUD
+    {
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-out", replay_file.string(),
+            "--dump-ppm", ppm_run.string()
+        }, {}, &out), 0);
+
+        STRATUM_EXPECT_TRUE(out.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("local_lights=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+
+        double nav_polys = 0.0;
+        double crowd_agents = 0.0;
+        double crowd_travel = 0.0;
+        double crowd_min_clear = -1.0;
+        double rm_dist = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out, "nav_polys", nav_polys));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "crowd_agents", crowd_agents));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "crowd_travel", crowd_travel));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "crowd_min_clear", crowd_min_clear));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "root_motion_dist", rm_dist));
+
+        STRATUM_EXPECT_TRUE(nav_polys >= 8.0);
+        STRATUM_EXPECT_EQ(static_cast<int>(crowd_agents), 4);
+        STRATUM_EXPECT_TRUE(crowd_travel >= 4.0);
+        STRATUM_EXPECT_TRUE(crowd_min_clear >= -0.01);
+        STRATUM_EXPECT_TRUE(rm_dist >= 2.0);
+
+        expect_valid_nonuniform_ppm(ppm_run, 640, 360);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_file) && fs::file_size(replay_file) > 0u);
+    }
+
+    // 2. Bit-exact `.streplay` playback parity with live Rank 14 crowd + navmesh active
+    {
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-in", replay_file.string(),
+            "--dump-ppm", ppm_rep.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp = stratum::test::compare_ppm(ppm_run, ppm_rep);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_NEAR(cmp->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp->max_channel_diff, 0u);
+        }
+    }
+
+    // 3. Frame-rate independence (30 Hz vs 120 Hz) of Citadel NavMesh + CrowdManager inside EngineRuntime
+    {
+        const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                    "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        auto run_crowd_at_hz = [&](uint32_t hz) -> stratum::Vec3 {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_animation = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.scene_path = demo_scene;
+
+            stratum::nav::NavMesh navmesh;
+            stratum::nav::NavObstacleManager obs;
+            stratum::nav::CrowdManager crowd;
+            stratum::nav::CrowdAgentHandle s1_handle = stratum::nav::kInvalidCrowdAgent;
+
+            stratum::runtime::RuntimeHooks hooks{};
+            hooks.on_scene_loaded = [&](stratum::runtime::EngineRuntime& r) {
+                const auto geom = stratum::nav::collect_nav_geometry(r.world(), r.assets(), true);
+                stratum::nav::NavMeshConfig nc{};
+                nc.cell_size = 0.5f;
+                nc.agent_radius = 0.35f;
+                nc.agent_height = 1.8f;
+                STRATUM_EXPECT_TRUE(navmesh.build(geom, nc).has_value());
+                (void)obs.sync_from_ecs(navmesh, r.world());
+                crowd.init(&navmesh, 16u);
+                const auto s1_ent = r.entity_map().entities.at("Sentinel_1");
+                r.world().each<stratum::ecs::TransformComponent, stratum::ecs::NavAgentComponent>(
+                    [&](stratum::ecs::Entity e, const stratum::ecs::TransformComponent& tf, stratum::ecs::NavAgentComponent& na) {
+                        stratum::nav::CrowdAgentParams ap{};
+                        ap.radius = na.radius;
+                        ap.max_speed = na.max_speed;
+                        ap.max_acceleration = na.max_acceleration;
+                        auto h = crowd.add_agent(stratum::Vec3(tf.position.x, 0.0f, tf.position.z), ap, e);
+                        if (h) {
+                            if (na.has_target) (void)crowd.set_agent_target(*h, stratum::Vec3(na.target));
+                            if (e == s1_ent) s1_handle = *h;
+                        }
+                    });
+            };
+            hooks.on_fixed_update = [&](stratum::runtime::EngineRuntime&, float fixed_dt) {
+                crowd.update(fixed_dt);
+            };
+
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            const float raw_dt = 1.0f / static_cast<float>(hz);
+            for (uint32_t f = 0u; f < hz; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            }
+            const stratum::Vec3 final_p = crowd.get_agent(s1_handle)
+                ? crowd.get_agent(s1_handle)->position
+                : stratum::Vec3::zero();
+            crowd.clear();
+            obs.clear();
+            navmesh.clear();
+            rt.shutdown();
+            return final_p;
+        };
+
+        const stratum::Vec3 p30 = run_crowd_at_hz(30u);
+        const stratum::Vec3 p120 = run_crowd_at_hz(120u);
+        STRATUM_EXPECT_TRUE(stratum::length(p30 - stratum::Vec3(-2.6f, 0.0f, -0.2f)) > 1.5f);
+        STRATUM_EXPECT_NEAR(p30.x, p120.x, 1e-4f);
+        STRATUM_EXPECT_NEAR(p30.y, p120.y, 1e-4f);
+        STRATUM_EXPECT_NEAR(p30.z, p120.z, 1e-4f);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

@@ -986,6 +986,83 @@ private:
         });
     }
 
+    Status parse_nav_agent(SceneNavAgent& na) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "radius") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                na.radius = *v;
+            } else if (key == "height") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                na.height = *v;
+            } else if (key == "max_speed") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                na.max_speed = *v;
+            } else if (key == "max_acceleration") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                na.max_acceleration = *v;
+            } else if (key == "target") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                na.target = *v;
+                na.has_target = true;
+            } else if (key == "has_target") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                na.has_target = *v;
+            } else if (key == "enabled") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                na.enabled = *v;
+            } else {
+                return fail("Unknown nav_agent field: " + key);
+            }
+            return {};
+        });
+    }
+
+    Status parse_nav_obstacle(SceneNavObstacle& no) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "shape") {
+                std::string s;
+                if (peek() == '"') {
+                    auto r = parse_string();
+                    if (!r) return std::unexpected(r.error());
+                    s = std::move(*r);
+                } else {
+                    auto r = parse_ident();
+                    if (!r) return std::unexpected(r.error());
+                    s = std::move(*r);
+                }
+                if (s == "box") no.shape = 0u;
+                else if (s == "cylinder") no.shape = 1u;
+                else return fail("Invalid nav_obstacle.shape (expected box|cylinder): " + s);
+            } else if (key == "half_extents") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                no.half_extents = *v;
+            } else if (key == "radius") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                no.radius = *v;
+            } else if (key == "height") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                no.height = *v;
+            } else if (key == "carve") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                no.carve = *v;
+            } else {
+                return fail("Unknown nav_obstacle field: " + key);
+            }
+            return {};
+        });
+    }
+
     Result<uint32_t> parse_schema_version() {
         auto d = parse_number();
         if (!d) return std::unexpected(d.error());
@@ -1234,6 +1311,14 @@ private:
                 SceneCharacterController cc;
                 if (auto st = parse_character_controller(cc); !st) return st;
                 ent.character_controller = cc;
+            } else if (key == "nav_agent") {
+                SceneNavAgent na;
+                if (auto st = parse_nav_agent(na); !st) return st;
+                ent.nav_agent = na;
+            } else if (key == "nav_obstacle") {
+                SceneNavObstacle no;
+                if (auto st = parse_nav_obstacle(no); !st) return st;
+                ent.nav_obstacle = no;
             } else if (key == "skeleton") {
                 SceneSkeleton sk;
                 if (auto st = parse_skeleton(sk); !st) return st;
@@ -1614,6 +1699,33 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         }
         out << " }\n";
     }
+    if (e.nav_agent) {
+        const SceneNavAgent& na = *e.nav_agent;
+        out << inner << "nav_agent: { radius: " << format_float(na.radius)
+            << ", height: " << format_float(na.height)
+            << ", max_speed: " << format_float(na.max_speed)
+            << ", max_acceleration: " << format_float(na.max_acceleration);
+        if (na.has_target) {
+            out << ", target: [" << format_float(na.target.x) << ", "
+                << format_float(na.target.y) << ", " << format_float(na.target.z) << "]";
+        }
+        if (!na.enabled) {
+            out << ", enabled: false";
+        }
+        out << " }\n";
+    }
+    if (e.nav_obstacle) {
+        const SceneNavObstacle& no = *e.nav_obstacle;
+        out << inner << "nav_obstacle: { shape: " << (no.shape == 1u ? "cylinder" : "box");
+        if (no.shape == 1u) {
+            out << ", radius: " << format_float(no.radius)
+                << ", height: " << format_float(no.height);
+        } else {
+            out << ", half_extents: [" << format_float(no.half_extents.x) << ", "
+                << format_float(no.half_extents.y) << ", " << format_float(no.half_extents.z) << "]";
+        }
+        out << ", carve: " << (no.carve ? "true" : "false") << " }\n";
+    }
     if (e.skeleton) {
         const SceneSkeleton& sk = *e.skeleton;
         out << inner << "skeleton: { uri: " << escape_st_string(sk.uri)
@@ -1911,6 +2023,26 @@ JsonValue entity_to_json(const SceneEntity& e) {
         ccj.set("collision_mask", e.character_controller->collision_mask);
         ej.set("character_controller", std::move(ccj));
     }
+    if (e.nav_agent) {
+        JsonValue naj = JsonValue::make_object();
+        naj.set("radius", e.nav_agent->radius);
+        naj.set("height", e.nav_agent->height);
+        naj.set("max_speed", e.nav_agent->max_speed);
+        naj.set("max_acceleration", e.nav_agent->max_acceleration);
+        naj.set("target", f3_to_json(e.nav_agent->target));
+        naj.set("has_target", e.nav_agent->has_target);
+        naj.set("enabled", e.nav_agent->enabled);
+        ej.set("nav_agent", std::move(naj));
+    }
+    if (e.nav_obstacle) {
+        JsonValue noj = JsonValue::make_object();
+        noj.set("shape", e.nav_obstacle->shape == 1u ? "cylinder" : "box");
+        noj.set("half_extents", f3_to_json(e.nav_obstacle->half_extents));
+        noj.set("radius", e.nav_obstacle->radius);
+        noj.set("height", e.nav_obstacle->height);
+        noj.set("carve", e.nav_obstacle->carve);
+        ej.set("nav_obstacle", std::move(noj));
+    }
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
         skj.set("uri", e.skeleton->uri);
@@ -2164,6 +2296,73 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             cc.collision_mask = static_cast<uint32_t>(std::clamp(v->number_val, 0.0, 4294967295.0));
         }
         e.character_controller = cc;
+    }
+    if (const auto* naj = ej.find("nav_agent"); naj && naj->is_object()) {
+        SceneNavAgent na;
+        if (const auto* v = naj->find("radius"); v) {
+            auto r = json_to_f1(v, "nav_agent.radius");
+            if (!r) return std::unexpected(r.error());
+            na.radius = *r;
+        }
+        if (const auto* v = naj->find("height"); v) {
+            auto r = json_to_f1(v, "nav_agent.height");
+            if (!r) return std::unexpected(r.error());
+            na.height = *r;
+        }
+        if (const auto* v = naj->find("max_speed"); v) {
+            auto r = json_to_f1(v, "nav_agent.max_speed");
+            if (!r) return std::unexpected(r.error());
+            na.max_speed = *r;
+        }
+        if (const auto* v = naj->find("max_acceleration"); v) {
+            auto r = json_to_f1(v, "nav_agent.max_acceleration");
+            if (!r) return std::unexpected(r.error());
+            na.max_acceleration = *r;
+        }
+        if (const auto* v = naj->find("target"); v) {
+            auto r = json_to_f3(v, "nav_agent.target");
+            if (!r) return std::unexpected(r.error());
+            na.target = *r;
+            na.has_target = true;
+        }
+        if (const auto* v = naj->find("has_target"); v && v->is_bool()) {
+            na.has_target = v->bool_val;
+        }
+        if (const auto* v = naj->find("enabled"); v && v->is_bool()) {
+            na.enabled = v->bool_val;
+        }
+        e.nav_agent = na;
+    }
+    if (const auto* noj = ej.find("nav_obstacle"); noj && noj->is_object()) {
+        SceneNavObstacle no;
+        if (const auto* v = noj->find("shape"); v) {
+            if (v->is_string()) {
+                if (v->string_val == "box") no.shape = 0u;
+                else if (v->string_val == "cylinder") no.shape = 1u;
+                else return std::unexpected(make_error(ErrorCode::ParseError, "Invalid nav_obstacle.shape: " + v->string_val));
+            } else if (v->is_number()) {
+                no.shape = static_cast<uint8_t>(v->number_val == 1.0 ? 1u : 0u);
+            }
+        }
+        if (const auto* v = noj->find("half_extents"); v) {
+            auto r = json_to_f3(v, "nav_obstacle.half_extents");
+            if (!r) return std::unexpected(r.error());
+            no.half_extents = *r;
+        }
+        if (const auto* v = noj->find("radius"); v) {
+            auto r = json_to_f1(v, "nav_obstacle.radius");
+            if (!r) return std::unexpected(r.error());
+            no.radius = *r;
+        }
+        if (const auto* v = noj->find("height"); v) {
+            auto r = json_to_f1(v, "nav_obstacle.height");
+            if (!r) return std::unexpected(r.error());
+            no.height = *r;
+        }
+        if (const auto* v = noj->find("carve"); v && v->is_bool()) {
+            no.carve = v->bool_val;
+        }
+        e.nav_obstacle = no;
     }
     if (const auto* skj = ej.find("skeleton")) {
         SceneSkeleton sk;
@@ -2961,6 +3160,28 @@ Status validate_scene(const SceneDocument& doc) {
                 !std::isfinite(cc.skin_width) || cc.skin_width <= 0.0f) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                                                   "Invalid character_controller parameters on entity: " + e.name));
+            }
+        }
+        if (e.nav_agent) {
+            const SceneNavAgent& na = *e.nav_agent;
+            if (!std::isfinite(na.radius) || na.radius <= 0.0f ||
+                !std::isfinite(na.height) || na.height <= 0.0f ||
+                !std::isfinite(na.max_speed) || na.max_speed <= 0.0f ||
+                !std::isfinite(na.max_acceleration) || na.max_acceleration <= 0.0f ||
+                !is_finite_f3(na.target)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid nav_agent parameters on entity: " + e.name));
+            }
+        }
+        if (e.nav_obstacle) {
+            const SceneNavObstacle& no = *e.nav_obstacle;
+            if (no.shape > 1u ||
+                (no.shape == 0u && (!is_finite_f3(no.half_extents) ||
+                                    no.half_extents.x <= 0.0f || no.half_extents.y <= 0.0f || no.half_extents.z <= 0.0f)) ||
+                (no.shape == 1u && (!std::isfinite(no.radius) || no.radius <= 0.0f ||
+                                    !std::isfinite(no.height) || no.height <= 0.0f))) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid nav_obstacle parameters on entity: " + e.name));
             }
         }
     }

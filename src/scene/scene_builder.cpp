@@ -207,6 +207,16 @@ SceneBuilder& SceneBuilder::character_controller(const SceneCharacterController&
     return *this;
 }
 
+SceneBuilder& SceneBuilder::nav_agent(const SceneNavAgent& agent) {
+    current_entity().nav_agent = agent;
+    return *this;
+}
+
+SceneBuilder& SceneBuilder::nav_obstacle(const SceneNavObstacle& obstacle) {
+    current_entity().nav_obstacle = obstacle;
+    return *this;
+}
+
 Result<SceneDocument> SceneBuilder::build() const {
     SceneDocument out = doc_;
     ensure_scene_entity_ids(out);

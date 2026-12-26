@@ -73,6 +73,8 @@ public:
                                 float restitution = 0.2f,
                                 float friction = 0.6f);
     SceneBuilder& character_controller(const SceneCharacterController& cc);
+    SceneBuilder& nav_agent(const SceneNavAgent& agent);
+    SceneBuilder& nav_obstacle(const SceneNavObstacle& obstacle);
 
     [[nodiscard]] Result<SceneDocument> build() const;
     [[nodiscard]] const SceneDocument& document() const noexcept { return doc_; }

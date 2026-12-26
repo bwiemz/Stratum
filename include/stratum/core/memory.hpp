@@ -23,6 +23,7 @@ enum class MemoryTag : uint8_t {
     Scripting,
     Network,
     UI,
+    Navigation,
     Count
 };
 

@@ -665,6 +665,38 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
     } else if (world.has<ecs::CharacterControllerComponent>(target)) {
         world.remove_component<ecs::CharacterControllerComponent>(target);
     }
+
+    if (se.nav_agent) {
+        ecs::NavAgentComponent na{};
+        if (const auto* old_na = world.get<ecs::NavAgentComponent>(target)) {
+            na = *old_na;
+        }
+        na.radius = se.nav_agent->radius;
+        na.height = se.nav_agent->height;
+        na.max_speed = se.nav_agent->max_speed;
+        na.max_acceleration = se.nav_agent->max_acceleration;
+        na.target = se.nav_agent->target;
+        na.has_target = se.nav_agent->has_target;
+        na.enabled = se.nav_agent->enabled;
+        world.add_component(target, na);
+    } else if (world.has<ecs::NavAgentComponent>(target)) {
+        world.remove_component<ecs::NavAgentComponent>(target);
+    }
+
+    if (se.nav_obstacle) {
+        ecs::NavObstacleComponent no{};
+        if (const auto* old_no = world.get<ecs::NavObstacleComponent>(target)) {
+            no = *old_no;
+        }
+        no.shape = se.nav_obstacle->shape;
+        no.half_extents = se.nav_obstacle->half_extents;
+        no.radius = se.nav_obstacle->radius;
+        no.height = se.nav_obstacle->height;
+        no.carve = se.nav_obstacle->carve;
+        world.add_component(target, no);
+    } else if (world.has<ecs::NavObstacleComponent>(target)) {
+        world.remove_component<ecs::NavObstacleComponent>(target);
+    }
 }
 
 Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
