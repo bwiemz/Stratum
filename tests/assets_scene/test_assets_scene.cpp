@@ -1209,6 +1209,236 @@ STRATUM_TEST(scene_cli_build_packages_all_dependencies_and_survives_source_delet
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
 }
 
+STRATUM_TEST(asset_registry_relative_path_isolation_and_canonical_dedup) {
+    using namespace stratum::assets;
+    using namespace stratum::cli;
+    using namespace stratum::scene;
+    TempDirGuard tmp("asset_rel_path_04");
+
+    auto make_solid_ppm = [](uint8_t r, uint8_t g, uint8_t b) -> std::vector<uint8_t> {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        return out;
+    };
+
+    auto make_solid_png = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> std::vector<uint8_t> {
+        auto crc32 = [](std::span<const uint8_t> data) -> uint32_t {
+            uint32_t crc = 0xFFFFFFFFu;
+            for (uint8_t byte : data) {
+                crc ^= byte;
+                for (int i = 0; i < 8; ++i) {
+                    crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+                }
+            }
+            return ~crc;
+        };
+        auto adler32 = [](std::span<const uint8_t> data) -> uint32_t {
+            uint32_t s1 = 1u, s2 = 0u;
+            for (uint8_t byte : data) {
+                s1 = (s1 + byte) % 65521u;
+                s2 = (s2 + s1) % 65521u;
+            }
+            return (s2 << 16) | s1;
+        };
+        auto push_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_chunk = [&](std::vector<uint8_t>& out, const char tag[4], std::span<const uint8_t> payload) {
+            push_be32(out, static_cast<uint32_t>(payload.size()));
+            const size_t start = out.size();
+            out.insert(out.end(), tag, tag + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            push_be32(out, crc32(std::span<const uint8_t>(out.data() + start, 4 + payload.size())));
+        };
+
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, 2u);
+        push_be32(ihdr, 2u);
+        ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+        push_chunk(png, "IHDR", ihdr);
+
+        std::vector<uint8_t> raw;
+        for (int y = 0; y < 2; ++y) {
+            raw.push_back(0);
+            for (int x = 0; x < 2; ++x) {
+                raw.insert(raw.end(), {r, g, b, a});
+            }
+        }
+        std::vector<uint8_t> zlib = {0x78, 0x01, 0x01};
+        const uint16_t len = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        zlib.push_back(static_cast<uint8_t>(len & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFu));
+        zlib.insert(zlib.end(), raw.begin(), raw.end());
+        push_be32(zlib, adler32(raw));
+        push_chunk(png, "IDAT", zlib);
+        push_chunk(png, "IEND", {});
+        return png;
+    };
+
+    {
+        const fs::path dir_a = tmp.path / "dir_a";
+        const fs::path dir_b = tmp.path / "dir_b";
+        fs::create_directories(dir_a / "sub");
+        fs::create_directories(dir_b / "sub");
+
+        // Distinct textures with identical relative filenames across dir_a and dir_b
+        write_bytes(dir_a / "albedo.png", make_solid_png(250, 15, 25, 255));
+        write_bytes(dir_b / "albedo.png", make_solid_png(20, 30, 245, 255));
+        write_bytes(dir_a / "diffuse.ppm", make_solid_ppm(10, 230, 40));
+        write_bytes(dir_b / "diffuse.ppm", make_solid_ppm(240, 220, 15));
+
+        // Distinct meshes with identical relative filename prop.obj across dir_a and dir_b
+        write_file(dir_a / "prop.obj",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+            "vn 0 0 1\nf 1//1 2//1 3//1\n");
+        write_file(dir_b / "prop.obj",
+            "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
+            "vn 0 0 1\nf 1//1 2//1 3//1 4//1\n");
+
+        AssetRegistry reg;
+
+        // 1. Identical relative texture names from distinct base_dirs resolve to distinct assets
+        auto tex_a = reg.load_texture("albedo.png", dir_a);
+        auto tex_b = reg.load_texture("albedo.png", dir_b);
+        STRATUM_EXPECT_TRUE(tex_a.has_value());
+        STRATUM_EXPECT_TRUE(tex_b.has_value());
+        STRATUM_EXPECT_NE(*tex_a, *tex_b);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 2u);
+
+        const TextureData* data_a = reg.get_texture(*tex_a);
+        const TextureData* data_b = reg.get_texture(*tex_b);
+        STRATUM_EXPECT_TRUE(data_a != nullptr && data_b != nullptr);
+        if (data_a && data_b) {
+            STRATUM_EXPECT_EQ(data_a->rgba8[0], 250u);
+            STRATUM_EXPECT_EQ(data_a->rgba8[2], 25u);
+            STRATUM_EXPECT_EQ(data_b->rgba8[0], 20u);
+            STRATUM_EXPECT_EQ(data_b->rgba8[2], 245u);
+        }
+
+        // Same check for PPM
+        auto ppm_a = reg.load_texture("diffuse.ppm", dir_a);
+        auto ppm_b = reg.load_texture("diffuse.ppm", dir_b);
+        STRATUM_EXPECT_TRUE(ppm_a.has_value() && ppm_b.has_value());
+        STRATUM_EXPECT_NE(*ppm_a, *ppm_b);
+        STRATUM_EXPECT_EQ(reg.get_texture(*ppm_a)->rgba8[1], 230u);
+        STRATUM_EXPECT_EQ(reg.get_texture(*ppm_b)->rgba8[0], 240u);
+
+        // 2. Equivalent path spellings deduplicate cleanly to the same cached asset
+        auto tex_a_dot = reg.load_texture("./albedo.png", dir_a);
+        auto tex_a_parent = reg.load_texture("sub/../albedo.png", dir_a);
+        auto tex_a_file = reg.load_texture("file://" + (dir_a / "albedo.png").string());
+        auto tex_a_abs = reg.load_texture((dir_a / "albedo.png").string());
+        STRATUM_EXPECT_TRUE(tex_a_dot.has_value() && *tex_a_dot == *tex_a);
+        STRATUM_EXPECT_TRUE(tex_a_parent.has_value() && *tex_a_parent == *tex_a);
+        STRATUM_EXPECT_TRUE(tex_a_file.has_value() && *tex_a_file == *tex_a);
+        STRATUM_EXPECT_TRUE(tex_a_abs.has_value() && *tex_a_abs == *tex_a);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 4u);
+
+        STRATUM_EXPECT_EQ(reg.find_texture_id("albedo.png", dir_a).value_or(0ULL), *tex_a);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("albedo.png", dir_b).value_or(0ULL), *tex_b);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("./albedo.png", dir_a).value_or(0ULL), *tex_a);
+
+        // 3. Virtual tex:// URIs remain shared across base_dirs
+        auto virt_a = reg.load_texture("tex://checker", dir_a);
+        auto virt_b = reg.load_texture("tex://checker", dir_b);
+        STRATUM_EXPECT_TRUE(virt_a.has_value() && virt_b.has_value() && *virt_a == *virt_b);
+        STRATUM_EXPECT_EQ(reg.find_texture_id("tex://checker").value_or(0ULL), *virt_a);
+
+        // 4. Unloading dir_a's texture removes only dir_a and reloads cleanly
+        STRATUM_EXPECT_TRUE(reg.unload_texture(*tex_a));
+        STRATUM_EXPECT_FALSE(reg.find_texture_id("albedo.png", dir_a).has_value());
+        STRATUM_EXPECT_EQ(reg.find_texture_id("albedo.png", dir_b).value_or(0ULL), *tex_b);
+        STRATUM_EXPECT_EQ(reg.get_texture(*tex_b)->rgba8[2], 245u);
+        auto tex_a_reload = reg.load_texture("albedo.png", dir_a);
+        STRATUM_EXPECT_TRUE(tex_a_reload.has_value() && *tex_a_reload == *tex_a);
+        STRATUM_EXPECT_EQ(reg.get_texture(*tex_a_reload)->rgba8[0], 250u);
+
+        // 5. Meshes with identical relative filenames across dir_a and dir_b stay distinct too
+        auto mesh_a = reg.load_mesh("prop.obj", dir_a);
+        auto mesh_b = reg.load_mesh("prop.obj", dir_b);
+        STRATUM_EXPECT_TRUE(mesh_a.has_value() && mesh_b.has_value());
+        STRATUM_EXPECT_NE(*mesh_a, *mesh_b);
+        STRATUM_EXPECT_EQ(reg.get_mesh(*mesh_a)->vertices.size(), 3u);
+        STRATUM_EXPECT_EQ(reg.get_mesh(*mesh_b)->vertices.size(), 4u);
+        STRATUM_EXPECT_EQ(reg.load_mesh("./prop.obj", dir_a).value_or(0ULL), *mesh_a);
+        STRATUM_EXPECT_EQ(reg.load_mesh("sub/../prop.obj", dir_a).value_or(0ULL), *mesh_a);
+        STRATUM_EXPECT_EQ(reg.load_mesh("file://" + (dir_a / "prop.obj").string()).value_or(0ULL), *mesh_a);
+        STRATUM_EXPECT_EQ(reg.find_id("prop.obj", dir_a).value_or(0ULL), *mesh_a);
+        STRATUM_EXPECT_EQ(reg.find_id("prop.obj", dir_b).value_or(0ULL), *mesh_b);
+
+        auto proc_a = reg.load_mesh("proc://cube", dir_a);
+        auto proc_b = reg.load_mesh("proc://cube", dir_b);
+        STRATUM_EXPECT_TRUE(proc_a.has_value() && proc_b.has_value() && *proc_a == *proc_b);
+
+        // 6. Chained 0.3 + 0.4: two scenes in dir_a & dir_b referencing identical relative
+        //    filenames ("prop.obj", "albedo.png") built with cmd_build -> delete sources ->
+        //    loaded together into ONE fresh AssetRegistry stay completely distinct!
+        auto make_scene_in = [](const fs::path& dir, const char* name) {
+            auto doc_res = SceneBuilder(name)
+                .camera("Cam", {0.0f, 2.0f, 6.0f}, {0.0f, 0.0f, 0.0f})
+                .entity("Item")
+                    .mesh("prop.obj")
+                    .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.0f)
+                .build();
+            STRATUM_EXPECT_TRUE(doc_res.has_value());
+            doc_res->entities[0].material->albedo_tex = "albedo.png";
+            const fs::path sp = dir / "scene.stscene";
+            STRATUM_EXPECT_TRUE(save_stscene(sp, *doc_res).has_value());
+            return sp;
+        };
+
+        const fs::path scene_a = make_scene_in(dir_a, "SceneA");
+        const fs::path scene_b = make_scene_in(dir_b, "SceneB");
+        const fs::path dist_a = tmp.path / "dist_a";
+        const fs::path dist_b = tmp.path / "dist_b";
+        STRATUM_EXPECT_TRUE(cmd_build(scene_a, dist_a).has_value());
+        STRATUM_EXPECT_TRUE(cmd_build(scene_b, dist_b).has_value());
+
+        std::error_code ec;
+        fs::remove_all(dir_a, ec);
+        fs::remove_all(dir_b, ec);
+
+        auto built_a = load_stscene(dist_a / "main.stscene");
+        auto built_b = load_stscene(dist_b / "main.stscene");
+        STRATUM_EXPECT_TRUE(built_a.has_value() && built_b.has_value());
+
+        stratum::ecs::World world_a, world_b;
+        AssetRegistry shared_reg;
+        auto emap_a = instantiate_scene(*built_a, world_a, shared_reg, dist_a);
+        auto emap_b = instantiate_scene(*built_b, world_b, shared_reg, dist_b);
+        STRATUM_EXPECT_TRUE(emap_a.has_value() && emap_b.has_value());
+
+        const auto* ma = world_a.get<stratum::ecs::MaterialComponent>(emap_a->entities.at("Item"));
+        const auto* mb = world_b.get<stratum::ecs::MaterialComponent>(emap_b->entities.at("Item"));
+        const auto* mra = world_a.get<stratum::ecs::MeshRendererComponent>(emap_a->entities.at("Item"));
+        const auto* mrb = world_b.get<stratum::ecs::MeshRendererComponent>(emap_b->entities.at("Item"));
+        STRATUM_EXPECT_TRUE(ma && mb && mra && mrb);
+        if (ma && mb && mra && mrb) {
+            STRATUM_EXPECT_NE(ma->albedo_tex_id, mb->albedo_tex_id);
+            STRATUM_EXPECT_EQ(shared_reg.get_texture(ma->albedo_tex_id)->rgba8[0], 250u);
+            STRATUM_EXPECT_EQ(shared_reg.get_texture(mb->albedo_tex_id)->rgba8[2], 245u);
+            STRATUM_EXPECT_NE(mra->mesh_asset_id, mrb->mesh_asset_id);
+            STRATUM_EXPECT_EQ(shared_reg.get_mesh(mra->mesh_asset_id)->vertices.size(), 3u);
+            STRATUM_EXPECT_EQ(shared_reg.get_mesh(mrb->mesh_asset_id)->vertices.size(), 4u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Assets).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

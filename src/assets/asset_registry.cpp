@@ -35,6 +35,31 @@ std::filesystem::path resolve_uri_path(std::string_view uri,
     return p;
 }
 
+std::string canonicalize_asset_uri(std::string_view uri,
+                                   const std::filesystem::path& base_dir,
+                                   std::string_view virtual_prefix) {
+    if (uri.starts_with(virtual_prefix)) {
+        return std::string(uri);
+    }
+    if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
+        const std::string_view prefix = uri.substr(0, scheme);
+        if (prefix != "file") {
+            return std::string(uri);
+        }
+    }
+    const std::filesystem::path resolved = resolve_uri_path(uri, base_dir);
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(resolved, ec);
+    if (!ec) {
+        return canon.generic_string();
+    }
+    const std::filesystem::path abs_p = std::filesystem::absolute(resolved, ec);
+    if (!ec) {
+        return abs_p.lexically_normal().generic_string();
+    }
+    return resolved.lexically_normal().generic_string();
+}
+
 } // namespace
 
 AssetRegistry::~AssetRegistry() {
@@ -82,15 +107,7 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty mesh URI"));
     }
 
-    const std::string key(uri);
-    if (auto it = uri_to_id_.find(key); it != uri_to_id_.end()) {
-        return it->second;
-    }
-
-    Result<MeshData> loaded = std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported mesh URI"));
-    if (uri.starts_with("proc://")) {
-        loaded = generate_procedural_mesh(uri);
-    } else {
+    if (!uri.starts_with("proc://")) {
         if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
             const std::string_view prefix = uri.substr(0, scheme);
             if (prefix != "file") {
@@ -98,6 +115,17 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
                                                   "Unsupported mesh URI scheme: " + std::string(prefix)));
             }
         }
+    }
+
+    const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "proc://");
+    if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+        return it->second;
+    }
+
+    Result<MeshData> loaded = std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported mesh URI"));
+    if (uri.starts_with("proc://")) {
+        loaded = generate_procedural_mesh(uri);
+    } else {
         const std::filesystem::path path = resolve_uri_path(uri, base_dir);
         const std::string ext = to_lower_ascii(path.extension().string());
         if (ext == ".stmesh") {
@@ -116,7 +144,7 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
         return std::unexpected(loaded.error());
     }
 
-    return register_mesh(uri, std::move(*loaded));
+    return register_mesh(canonical_uri, std::move(*loaded));
 }
 
 uint64_t AssetRegistry::register_mesh(std::string_view uri, MeshData mesh) {
@@ -124,6 +152,7 @@ uint64_t AssetRegistry::register_mesh(std::string_view uri, MeshData mesh) {
     if (auto it = entries_.find(id); it != entries_.end()) {
         MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
         total_tracked_bytes_ -= it->second.tracked_bytes;
+        uri_to_id_.erase(it->second.uri);
         entries_.erase(it);
     }
 
@@ -148,8 +177,15 @@ const std::string* AssetRegistry::get_uri(uint64_t id) const noexcept {
     return it != entries_.end() ? &it->second.uri : nullptr;
 }
 
-std::optional<uint64_t> AssetRegistry::find_id(std::string_view uri) const noexcept {
-    auto it = uri_to_id_.find(std::string(uri));
+std::optional<uint64_t> AssetRegistry::find_id(std::string_view uri,
+                                               const std::filesystem::path& base_dir) const noexcept {
+    if (base_dir.empty()) {
+        if (auto it = uri_to_id_.find(std::string(uri)); it != uri_to_id_.end()) {
+            return it->second;
+        }
+    }
+    const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "proc://");
+    auto it = uri_to_id_.find(canonical_uri);
     if (it == uri_to_id_.end()) {
         return std::nullopt;
     }
@@ -186,15 +222,7 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty texture URI"));
     }
 
-    const std::string key(uri);
-    if (auto it = tex_uri_to_id_.find(key); it != tex_uri_to_id_.end()) {
-        return it->second;
-    }
-
-    Result<TextureData> loaded = std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported texture URI"));
-    if (uri.starts_with("tex://")) {
-        loaded = generate_procedural_texture(uri);
-    } else {
+    if (!uri.starts_with("tex://")) {
         if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
             const std::string_view prefix = uri.substr(0, scheme);
             if (prefix != "file") {
@@ -202,6 +230,17 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
                                                   "Unsupported texture URI scheme: " + std::string(prefix)));
             }
         }
+    }
+
+    const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
+    if (auto it = tex_uri_to_id_.find(canonical_uri); it != tex_uri_to_id_.end()) {
+        return it->second;
+    }
+
+    Result<TextureData> loaded = std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported texture URI"));
+    if (uri.starts_with("tex://")) {
+        loaded = generate_procedural_texture(uri);
+    } else {
         const std::filesystem::path path = resolve_uri_path(uri, base_dir);
         const std::string ext = to_lower_ascii(path.extension().string());
         if (ext == ".sttex") {
@@ -222,7 +261,7 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
         return std::unexpected(loaded.error());
     }
 
-    return register_texture(uri, std::move(*loaded));
+    return register_texture(canonical_uri, std::move(*loaded));
 }
 
 uint64_t AssetRegistry::register_texture(std::string_view uri, TextureData texture) {
@@ -230,6 +269,7 @@ uint64_t AssetRegistry::register_texture(std::string_view uri, TextureData textu
     if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
         MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
         total_tracked_bytes_ -= it->second.tracked_bytes;
+        tex_uri_to_id_.erase(it->second.uri);
         tex_entries_.erase(it);
     }
 
@@ -256,8 +296,16 @@ const std::string* AssetRegistry::get_texture_uri(uint64_t id) const noexcept {
     return it != tex_entries_.end() ? &it->second.uri : nullptr;
 }
 
-std::optional<uint64_t> AssetRegistry::find_texture_id(std::string_view uri) const noexcept {
-    auto it = tex_uri_to_id_.find(std::string(uri));
+std::optional<uint64_t> AssetRegistry::find_texture_id(
+    std::string_view uri,
+    const std::filesystem::path& base_dir) const noexcept {
+    if (base_dir.empty()) {
+        if (auto it = tex_uri_to_id_.find(std::string(uri)); it != tex_uri_to_id_.end()) {
+            return it->second;
+        }
+    }
+    const std::string canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
+    auto it = tex_uri_to_id_.find(canonical_uri);
     if (it == tex_uri_to_id_.end()) {
         return std::nullopt;
     }

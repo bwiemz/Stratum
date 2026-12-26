@@ -36,7 +36,9 @@ public:
 
     [[nodiscard]] const MeshData* get_mesh(uint64_t id) const noexcept;
     [[nodiscard]] const std::string* get_uri(uint64_t id) const noexcept;
-    [[nodiscard]] std::optional<uint64_t> find_id(std::string_view uri) const noexcept;
+    [[nodiscard]] std::optional<uint64_t> find_id(
+        std::string_view uri,
+        const std::filesystem::path& base_dir = {}) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_mesh_ids() const;
 
     [[nodiscard]] size_t mesh_count() const noexcept { return entries_.size(); }
@@ -52,7 +54,9 @@ public:
 
     [[nodiscard]] const TextureData* get_texture(uint64_t id) const noexcept;
     [[nodiscard]] const std::string* get_texture_uri(uint64_t id) const noexcept;
-    [[nodiscard]] std::optional<uint64_t> find_texture_id(std::string_view uri) const noexcept;
+    [[nodiscard]] std::optional<uint64_t> find_texture_id(
+        std::string_view uri,
+        const std::filesystem::path& base_dir = {}) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_texture_ids() const;
     [[nodiscard]] size_t texture_count() const noexcept { return tex_entries_.size(); }
     bool unload_texture(uint64_t id) noexcept;
