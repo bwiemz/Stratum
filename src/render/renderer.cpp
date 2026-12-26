@@ -1,4 +1,5 @@
 #include "stratum/render/renderer.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
@@ -253,10 +254,15 @@ Status Renderer::create_default_textures() {
 }
 
 void Renderer::destroy_textures() noexcept {
-    for (rhi::GpuImage& img : uploaded_textures_) {
-        ctx_.destroy_image(img);
+    for (BindlessTextureSlot& slot : bindless_slots_) {
+        if (slot.occupied) {
+            ctx_.destroy_image(slot.image);
+            slot.occupied = false;
+            slot.asset_id = 0;
+        }
     }
-    uploaded_textures_.clear();
+    bindless_slots_.clear();
+    free_bindless_slots_.clear();
     asset_to_bindless_slot_.clear();
     next_bindless_slot_ = 4;
 
@@ -2662,32 +2668,152 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
         if (asset_to_bindless_slot_.find(id) != asset_to_bindless_slot_.end()) {
             continue;
         }
-        if (next_bindless_slot_ >= max_tex_slots_) {
+        if (free_bindless_slots_.empty() && next_bindless_slot_ >= max_tex_slots_) {
             core::log_warn("Render", "Bindless texture slot limit ({}) reached", max_tex_slots_);
             break;
         }
         const assets::TextureData* td = assets.get_texture(id);
-        if (!td || td->width == 0 || td->height == 0 || td->rgba8.empty()) {
+        if (!td || td->width == 0 || td->height == 0 || !td->has_pixel_payload()) {
             continue;
         }
 
-        const VkFormat fmt = td->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-        const uint32_t mips = std::max(1u, td->mip_levels);
-        auto img_res = ctx_.create_image_ex(
-            td->width, td->height, 1, mips, fmt,
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!img_res) {
-            return std::unexpected(img_res.error());
-        }
-        rhi::GpuImage gpu_img = *img_res;
-        if (auto ust = ctx_.upload_image_data(gpu_img, td->rgba8.data(), td->rgba8.size(), mips > 1); !ust) {
-            ctx_.destroy_image(gpu_img);
-            return ust;
+        rhi::GpuImage gpu_img{};
+        if (td->is_block_compressed()) {
+            if (ctx_.has_texture_compression_bc()) {
+                VkFormat fmt = VK_FORMAT_UNDEFINED;
+                if (td->format == assets::TextureFormat::BC1) {
+                    fmt = td->srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+                } else if (td->format == assets::TextureFormat::BC3) {
+                    fmt = td->srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+                } else if (td->format == assets::TextureFormat::BC5) {
+                    fmt = VK_FORMAT_BC5_UNORM_BLOCK;
+                }
+                const uint32_t mips = std::max(1u, static_cast<uint32_t>(
+                    td->mips.empty() ? td->mip_levels : td->mips.size()));
+                auto img_res = ctx_.create_image_ex(
+                    td->width, td->height, 1, mips, fmt,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+                if (!img_res) {
+                    return std::unexpected(img_res.error());
+                }
+                gpu_img = *img_res;
+
+                std::vector<rhi::ImageMipCopy> copies;
+                if (!td->mips.empty()) {
+                    copies.reserve(td->mips.size());
+                    for (uint32_t m = 0; m < td->mips.size(); ++m) {
+                        copies.push_back(rhi::ImageMipCopy{
+                            m,
+                            td->mips[m].width,
+                            td->mips[m].height,
+                            td->mips[m].data_offset,
+                            td->mips[m].data_size
+                        });
+                    }
+                } else {
+                    uint32_t mw = td->width;
+                    uint32_t mh = td->height;
+                    size_t off = 0;
+                    for (uint32_t m = 0; m < mips; ++m) {
+                        const size_t sz = assets::compute_mip_byte_size(mw, mh, td->format);
+                        copies.push_back(rhi::ImageMipCopy{m, mw, mh, off, sz});
+                        off += sz;
+                        mw = std::max(1u, mw / 2u);
+                        mh = std::max(1u, mh / 2u);
+                    }
+                }
+
+                if (auto ust = ctx_.upload_image_mips(
+                        gpu_img, td->compressed_data.data(), td->compressed_data.size(), copies); !ust) {
+                    ctx_.destroy_image(gpu_img);
+                    return ust;
+                }
+            } else {
+                // Automatic CPU-decompress fallback for GPUs lacking textureCompressionBC
+                auto dec_res = assets::decompress_texture_to_rgba8(*td, false);
+                if (!dec_res) {
+                    return std::unexpected(dec_res.error());
+                }
+                const VkFormat fmt = dec_res->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                const uint32_t mips = std::max(1u, static_cast<uint32_t>(dec_res->mips.size()));
+                auto img_res = ctx_.create_image_ex(
+                    dec_res->width, dec_res->height, 1, mips, fmt,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+                if (!img_res) {
+                    return std::unexpected(img_res.error());
+                }
+                gpu_img = *img_res;
+                std::vector<rhi::ImageMipCopy> copies;
+                copies.reserve(dec_res->mips.size());
+                for (uint32_t m = 0; m < dec_res->mips.size(); ++m) {
+                    copies.push_back(rhi::ImageMipCopy{
+                        m,
+                        dec_res->mips[m].width,
+                        dec_res->mips[m].height,
+                        dec_res->mips[m].data_offset,
+                        dec_res->mips[m].data_size
+                    });
+                }
+                if (auto ust = ctx_.upload_image_mips(
+                        gpu_img, dec_res->compressed_data.data(), dec_res->compressed_data.size(), copies); !ust) {
+                    ctx_.destroy_image(gpu_img);
+                    return ust;
+                }
+            }
+        } else {
+            const VkFormat fmt = td->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            const bool has_cpu_mips = !td->compressed_data.empty() && !td->mips.empty();
+            const uint32_t mips = has_cpu_mips
+                ? std::max(1u, static_cast<uint32_t>(td->mips.size()))
+                : std::max(1u, td->mip_levels);
+            const VkImageUsageFlags usage = has_cpu_mips
+                ? (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            auto img_res = ctx_.create_image_ex(
+                td->width, td->height, 1, mips, fmt, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+            if (!img_res) {
+                return std::unexpected(img_res.error());
+            }
+            gpu_img = *img_res;
+
+            if (has_cpu_mips) {
+                std::vector<rhi::ImageMipCopy> copies;
+                copies.reserve(td->mips.size());
+                for (uint32_t m = 0; m < td->mips.size(); ++m) {
+                    copies.push_back(rhi::ImageMipCopy{
+                        m,
+                        td->mips[m].width,
+                        td->mips[m].height,
+                        td->mips[m].data_offset,
+                        td->mips[m].data_size
+                    });
+                }
+                if (auto ust = ctx_.upload_image_mips(
+                        gpu_img, td->compressed_data.data(), td->compressed_data.size(), copies); !ust) {
+                    ctx_.destroy_image(gpu_img);
+                    return ust;
+                }
+            } else {
+                if (auto ust = ctx_.upload_image_data(gpu_img, td->rgba8.data(), td->rgba8.size(), mips > 1); !ust) {
+                    ctx_.destroy_image(gpu_img);
+                    return ust;
+                }
+            }
         }
 
-        const uint32_t slot_idx = next_bindless_slot_++;
-        uploaded_textures_.push_back(gpu_img);
+        uint32_t slot_idx = 0;
+        if (!free_bindless_slots_.empty()) {
+            slot_idx = free_bindless_slots_.back();
+            free_bindless_slots_.pop_back();
+        } else {
+            slot_idx = next_bindless_slot_++;
+        }
+        if (slot_idx >= bindless_slots_.size()) {
+            bindless_slots_.resize(slot_idx + 1u);
+        }
+        bindless_slots_[slot_idx] = BindlessTextureSlot{gpu_img, id, true};
         asset_to_bindless_slot_.emplace(id, slot_idx);
         new_infos.push_back(VkDescriptorImageInfo{
             tex_sampler_, gpu_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -2711,6 +2837,119 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
     }
 
     return {};
+}
+
+uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
+    if (!initialized_) {
+        return 0u;
+    }
+
+    std::vector<std::pair<uint64_t, uint32_t>> to_evict;
+    for (const auto& [asset_id, slot_idx] : asset_to_bindless_slot_) {
+        if (assets.get_texture(asset_id) == nullptr) {
+            to_evict.emplace_back(asset_id, slot_idx);
+        }
+    }
+    if (to_evict.empty()) {
+        return 0u;
+    }
+
+    if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
+
+    const VkDescriptorImageInfo fallback_info{
+        tex_sampler_, default_white_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    };
+    std::vector<VkWriteDescriptorSet> writes;
+    if (bindless_tex_set_ != VK_NULL_HANDLE) {
+        writes.reserve(to_evict.size());
+        for (const auto& [asset_id, slot_idx] : to_evict) {
+            (void)asset_id;
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = bindless_tex_set_;
+            w.dstBinding = 0;
+            w.dstArrayElement = slot_idx;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &fallback_info;
+            writes.push_back(w);
+        }
+        ctx_.vk().update_descriptor_sets(
+            ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    for (const auto& [asset_id, slot_idx] : to_evict) {
+        if (slot_idx < bindless_slots_.size() && bindless_slots_[slot_idx].occupied) {
+            ctx_.destroy_image(bindless_slots_[slot_idx].image);
+            bindless_slots_[slot_idx].occupied = false;
+            bindless_slots_[slot_idx].asset_id = 0;
+        }
+        free_bindless_slots_.push_back(slot_idx);
+        asset_to_bindless_slot_.erase(asset_id);
+    }
+
+    return static_cast<uint32_t>(to_evict.size());
+}
+
+bool Renderer::invalidate_texture(uint64_t texture_asset_id) {
+    if (!initialized_) {
+        return false;
+    }
+    auto it = asset_to_bindless_slot_.find(texture_asset_id);
+    if (it == asset_to_bindless_slot_.end()) {
+        return false;
+    }
+    const uint32_t slot_idx = it->second;
+
+    if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
+
+    if (bindless_tex_set_ != VK_NULL_HANDLE) {
+        const VkDescriptorImageInfo fallback_info{
+            tex_sampler_, default_white_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = bindless_tex_set_;
+        w.dstBinding = 0;
+        w.dstArrayElement = slot_idx;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &fallback_info;
+        ctx_.vk().update_descriptor_sets(ctx_.device(), 1, &w, 0, nullptr);
+    }
+
+    if (slot_idx < bindless_slots_.size() && bindless_slots_[slot_idx].occupied) {
+        ctx_.destroy_image(bindless_slots_[slot_idx].image);
+        bindless_slots_[slot_idx].occupied = false;
+        bindless_slots_[slot_idx].asset_id = 0;
+    }
+    free_bindless_slots_.push_back(slot_idx);
+    asset_to_bindless_slot_.erase(it);
+    return true;
+}
+
+std::optional<uint32_t> Renderer::texture_bindless_slot(uint64_t texture_asset_id) const noexcept {
+    auto it = asset_to_bindless_slot_.find(texture_asset_id);
+    if (it == asset_to_bindless_slot_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+VkFormat Renderer::texture_gpu_format(uint64_t texture_asset_id) const noexcept {
+    auto it = asset_to_bindless_slot_.find(texture_asset_id);
+    if (it == asset_to_bindless_slot_.end()) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    const uint32_t slot_idx = it->second;
+    if (slot_idx >= bindless_slots_.size() || !bindless_slots_[slot_idx].occupied) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    return bindless_slots_[slot_idx].image.format;
 }
 
 Status Renderer::set_config(const RendererConfig& config) {

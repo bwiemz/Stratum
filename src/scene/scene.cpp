@@ -1565,6 +1565,11 @@ Status validate_scene(const SceneDocument& doc) {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
                                                       "Unknown procedural mesh URI '" + e.mesh + "' on entity " + e.name));
                 }
+            } else if (e.mesh.starts_with("asset://")) {
+                if (auto u = assets::AssetUuid::parse(e.mesh); !u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                      "Invalid asset:// mesh URI '" + e.mesh + "' on entity " + e.name));
+                }
             } else if (const size_t scheme = e.mesh.find("://"); scheme != std::string::npos) {
                 if (e.mesh.substr(0, scheme) != "file") {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -1591,6 +1596,14 @@ Status validate_scene(const SceneDocument& doc) {
                     }
                     return {};
                 }
+                if (uri.starts_with("asset://")) {
+                    if (auto u = assets::AssetUuid::parse(uri); !u) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Invalid asset:// texture URI '" + std::string(uri) + "' in " +
+                            std::string(slot) + " on entity " + e.name));
+                    }
+                    return {};
+                }
                 if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
                     if (uri.substr(0, scheme) != "file" || uri.size() <= scheme + 3) {
                         return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -1611,7 +1624,12 @@ Status validate_scene(const SceneDocument& doc) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                     "Skeleton URI cannot be empty on entity: " + e.name));
             }
-            if (const size_t scheme = sk.uri.find("://"); scheme != std::string_view::npos) {
+            if (sk.uri.starts_with("asset://")) {
+                if (auto u = assets::AssetUuid::parse(sk.uri); !u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                        "Invalid asset:// skeleton URI '" + sk.uri + "' on entity " + e.name));
+                }
+            } else if (const size_t scheme = sk.uri.find("://"); scheme != std::string_view::npos) {
                 if (sk.uri.substr(0, scheme) != "file" || sk.uri.size() <= scheme + 3) {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
                         "Unsupported skeleton URI scheme '" + sk.uri + "' on entity " + e.name));
@@ -1647,6 +1665,11 @@ Status validate_scene(const SceneDocument& doc) {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
                         "Unknown procedural audio URI '" + au.uri + "' on entity " + e.name));
                 }
+            } else if (au.uri.starts_with("asset://")) {
+                if (auto u = assets::AssetUuid::parse(au.uri); !u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                        "Invalid asset:// audio URI '" + au.uri + "' on entity " + e.name));
+                }
             } else if (const size_t scheme = au.uri.find("://"); scheme != std::string_view::npos) {
                 if (au.uri.substr(0, scheme) != "file" || au.uri.size() <= scheme + 3) {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -1673,7 +1696,12 @@ Status validate_scene(const SceneDocument& doc) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                     "Script URI cannot be empty on entity: " + e.name));
             }
-            if (const size_t scheme = sc.uri.find("://"); scheme != std::string_view::npos) {
+            if (sc.uri.starts_with("asset://")) {
+                if (auto u = assets::AssetUuid::parse(sc.uri); !u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                        "Invalid asset:// script URI '" + sc.uri + "' on entity " + e.name));
+                }
+            } else if (const size_t scheme = sc.uri.find("://"); scheme != std::string_view::npos) {
                 if (sc.uri.substr(0, scheme) != "file" || sc.uri.size() <= scheme + 3) {
                     return std::unexpected(make_error(ErrorCode::ValidationError,
                         "Unsupported script URI scheme '" + sc.uri + "' on entity " + e.name));
@@ -1775,6 +1803,64 @@ Result<EntityMap> instantiate_scene(const SceneDocument& doc,
         return std::unexpected(staged.error());
     }
     return staged->commit_instantiate(world);
+}
+
+void collect_world_asset_refs(const ecs::World& world,
+                              std::unordered_set<uint64_t>& out_meshes,
+                              std::unordered_set<uint64_t>& out_textures) {
+    world.each<ecs::MeshRendererComponent>([&](ecs::Entity, const ecs::MeshRendererComponent& mr) {
+        if (mr.mesh_asset_id != 0) {
+            out_meshes.insert(mr.mesh_asset_id);
+        }
+    });
+    world.each<ecs::MaterialComponent>([&](ecs::Entity, const ecs::MaterialComponent& mc) {
+        if (mc.albedo_tex_id != 0)   out_textures.insert(mc.albedo_tex_id);
+        if (mc.normal_tex_id != 0)   out_textures.insert(mc.normal_tex_id);
+        if (mc.orm_tex_id != 0)      out_textures.insert(mc.orm_tex_id);
+        if (mc.emissive_tex_id != 0) out_textures.insert(mc.emissive_tex_id);
+    });
+}
+
+std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
+    std::vector<std::string> deps;
+    std::unordered_set<std::string> seen;
+    auto add_dep = [&](std::string_view uri) {
+        if (uri.empty() || uri.starts_with("proc://") || uri.starts_with("tex://") ||
+            uri.starts_with("audio://") || uri.starts_with("data:")) {
+            return;
+        }
+        if (seen.emplace(uri).second) {
+            deps.emplace_back(uri);
+        }
+    };
+
+    for (const SceneEntity& e : doc.entities) {
+        add_dep(e.mesh);
+        if (e.material) {
+            add_dep(e.material->albedo_tex);
+            add_dep(e.material->normal_tex);
+            add_dep(e.material->orm_tex);
+            add_dep(e.material->emissive_tex);
+        }
+        if (e.skeleton) {
+            add_dep(e.skeleton->uri);
+        }
+        if (e.audio) {
+            add_dep(e.audio->uri);
+        }
+        if (e.script) {
+            add_dep(e.script->uri);
+        }
+    }
+    return deps;
+}
+
+Result<std::vector<std::string>> extract_scene_dependencies(const std::filesystem::path& scene_path) {
+    auto doc = load_stscene(scene_path);
+    if (!doc) {
+        return std::unexpected(doc.error());
+    }
+    return extract_scene_dependencies(*doc);
 }
 
 } // namespace stratum::scene

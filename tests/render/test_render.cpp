@@ -1,6 +1,8 @@
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/meshlet.hpp"
 #include "stratum/assets/texture.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/components.hpp"
@@ -1021,6 +1023,154 @@ STRATUM_TEST(bindless_srgb_and_linear_same_texture_render) {
         const auto ppm_path = tmp.path / "dual_srgb_linear.ppm";
         STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_path).has_value());
         (void)read_ppm_verify_nonuniform(ppm_path, 320u, 240u);
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_bc1_bc3_bc5_vulkan_upload_eviction_and_slot_reuse) {
+    TempDirGuard tmp("render_rank3_bc");
+
+    {
+        auto checker_res = assets::generate_procedural_texture("tex://checker");
+        auto normal_res = assets::generate_procedural_texture("tex://brick_normal");
+        STRATUM_EXPECT_TRUE(checker_res.has_value() && normal_res.has_value());
+
+        assets::TextureImportSettings s_bc1{};
+        s_bc1.srgb = true;
+        s_bc1.generate_mipmaps = true;
+        s_bc1.compression = assets::TextureCompression::BC1;
+
+        assets::TextureImportSettings s_bc3{};
+        s_bc3.srgb = true;
+        s_bc3.generate_mipmaps = true;
+        s_bc3.compression = assets::TextureCompression::BC3;
+
+        assets::TextureImportSettings s_bc5{};
+        s_bc5.srgb = false;
+        s_bc5.generate_mipmaps = true;
+        s_bc5.is_normal_map = true;
+        s_bc5.compression = assets::TextureCompression::BC5;
+
+        auto tex_bc1 = assets::compress_texture_mipchain(*checker_res, s_bc1);
+        auto tex_bc3 = assets::compress_texture_mipchain(*checker_res, s_bc3);
+        auto tex_bc5 = assets::compress_texture_mipchain(*normal_res, s_bc5);
+        STRATUM_EXPECT_TRUE(tex_bc1 && tex_bc3 && tex_bc5);
+
+        const std::filesystem::path p_bc1 = tmp.path / "albedo_bc1.sttex";
+        const std::filesystem::path p_bc3 = tmp.path / "emissive_bc3.sttex";
+        const std::filesystem::path p_bc5 = tmp.path / "normal_bc5.sttex";
+        STRATUM_EXPECT_TRUE(assets::save_sttex(p_bc1, *tex_bc1).has_value());
+        STRATUM_EXPECT_TRUE(assets::save_sttex(p_bc3, *tex_bc3).has_value());
+        STRATUM_EXPECT_TRUE(assets::save_sttex(p_bc5, *tex_bc5).has_value());
+
+        ecs::World world;
+        assets::AssetRegistry reg;
+        auto cube_id = reg.load_mesh("proc://cube");
+        auto plane_id = reg.load_mesh("proc://plane");
+        auto id_bc1 = reg.load_texture("albedo_bc1.sttex", tmp.path, true);
+        auto id_bc3 = reg.load_texture("emissive_bc3.sttex", tmp.path, true);
+        auto id_bc5 = reg.load_texture("normal_bc5.sttex", tmp.path, false);
+        STRATUM_EXPECT_TRUE(cube_id && plane_id && id_bc1 && id_bc3 && id_bc5);
+
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = {0.0f, 2.5f, 6.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 0.5f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+        }
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+        }
+        {
+            ecs::Entity ground = world.create_entity();
+            world.add_component(ground, ecs::TransformComponent{.position = {0.0f, -0.5f, 0.0f}, .scale = {20.0f, 1.0f, 20.0f}});
+            world.add_component(ground, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true});
+            world.add_component(ground, ecs::MaterialComponent{.base_color = {0.35f, 0.4f, 0.45f, 1.0f}, .metallic = 0.1f, .roughness = 0.6f});
+        }
+        ecs::Entity crate = world.create_entity();
+        {
+            world.add_component(crate, ecs::TransformComponent{.position = {0.0f, 0.6f, 0.0f}, .scale = {1.5f, 1.5f, 1.5f}});
+            world.add_component(crate, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true});
+            ecs::MaterialComponent mat{};
+            mat.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.roughness = 0.45f;
+            mat.metallic = 0.15f;
+            mat.emissive = 0.25f;
+            mat.albedo_tex_id = *id_bc1;
+            mat.emissive_tex_id = *id_bc3;
+            mat.normal_tex_id = *id_bc5;
+            world.add_component(crate, mat);
+        }
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg = RendererConfig::nextgen_defaults();
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        }
+        STRATUM_EXPECT_EQ(renderer.uploaded_texture_count(), 3u);
+
+        if (renderer.context().has_texture_compression_bc()) {
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc1), VK_FORMAT_BC1_RGBA_SRGB_BLOCK);
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc3), VK_FORMAT_BC3_SRGB_BLOCK);
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc5), VK_FORMAT_BC5_UNORM_BLOCK);
+        } else {
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc1), VK_FORMAT_R8G8B8A8_SRGB);
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc3), VK_FORMAT_R8G8B8A8_SRGB);
+            STRATUM_EXPECT_EQ(renderer.texture_gpu_format(*id_bc5), VK_FORMAT_R8G8B8A8_UNORM);
+        }
+
+        const auto ppm_bc = tmp.path / "bc_nextgen.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_bc).has_value());
+        (void)read_ppm_verify_nonuniform(ppm_bc, 320u, 240u);
+
+        // Live invalidation & slot reuse
+        const auto orig_bc3_slot = renderer.texture_bindless_slot(*id_bc3);
+        STRATUM_EXPECT_TRUE(orig_bc3_slot.has_value());
+        STRATUM_EXPECT_TRUE(renderer.invalidate_texture(*id_bc3));
+        STRATUM_EXPECT_EQ(renderer.uploaded_texture_count(), 2u);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        STRATUM_EXPECT_EQ(renderer.uploaded_texture_count(), 3u);
+        STRATUM_EXPECT_EQ(renderer.texture_bindless_slot(*id_bc3), orig_bc3_slot);
+
+        // Unbind & evict BC1 + BC3 from CPU AssetRegistry + GPU Renderer -> slots recycled!
+        const uint64_t vram_before_evict = renderer.vram_stats().tracked_used_bytes;
+        const auto freed_slot_a = renderer.texture_bindless_slot(*id_bc1);
+        const auto freed_slot_b = renderer.texture_bindless_slot(*id_bc3);
+        STRATUM_EXPECT_TRUE(freed_slot_a.has_value() && freed_slot_b.has_value());
+
+        if (auto* mat = world.get<ecs::MaterialComponent>(crate)) {
+            mat->albedo_tex_id = 0;
+            mat->emissive_tex_id = 0;
+        }
+        const auto ev_cpu = reg.evict_unused({*cube_id, *plane_id}, {*id_bc5});
+        STRATUM_EXPECT_EQ(ev_cpu.evicted_textures, 2u);
+        const uint32_t ev_gpu = renderer.evict_unused_textures(reg);
+        STRATUM_EXPECT_EQ(ev_gpu, 2u);
+        STRATUM_EXPECT_EQ(renderer.uploaded_texture_count(), 1u);
+        STRATUM_EXPECT_TRUE(renderer.vram_stats().tracked_used_bytes < vram_before_evict);
+
+        // Upload brand-new texture -> MUST reuse one of the recycled bindless slots!
+        auto fresh_id = reg.load_texture("tex://grid_orm", {}, false);
+        STRATUM_EXPECT_TRUE(fresh_id.has_value());
+        if (auto* mat = world.get<ecs::MaterialComponent>(crate)) {
+            mat->orm_tex_id = *fresh_id;
+        }
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        const auto reused_slot = renderer.texture_bindless_slot(*fresh_id);
+        STRATUM_EXPECT_TRUE(reused_slot.has_value());
+        STRATUM_EXPECT_TRUE(*reused_slot == *freed_slot_a || *reused_slot == *freed_slot_b);
+
         renderer.shutdown();
     }
 

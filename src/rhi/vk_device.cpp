@@ -459,6 +459,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_swapchain = false;
         bool has_bindless_textures = false;
         bool has_dyn_sampled_array = false;
+        bool has_texture_compression_bc = false;
         int32_t score = -1;
     };
 
@@ -557,7 +558,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         if (score > best.score) {
             best = Candidate{
                 pd, props, chosen_qf, has_mem_budget, has_swapchain,
-                bindless_ok, f2.features.shaderSampledImageArrayDynamicIndexing != 0, score
+                bindless_ok,
+                f2.features.shaderSampledImageArrayDynamicIndexing != 0,
+                f2.features.textureCompressionBC != 0,
+                score
             };
         }
     }
@@ -573,6 +577,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_memory_budget_ = best.has_mem_budget;
     has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
     has_bindless_textures_ = best.has_bindless_textures;
+    has_texture_compression_bc_ = best.has_texture_compression_bc;
 
     if (!has_memory_budget_) {
         core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
@@ -624,6 +629,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en2.features.multiDrawIndirect = VK_TRUE;
     en2.features.drawIndirectFirstInstance = VK_TRUE;
     en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
+    en2.features.textureCompressionBC = has_texture_compression_bc_ ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -708,6 +714,7 @@ void VkContext::shutdown() noexcept {
     has_memory_budget_ = false;
     has_swapchain_ = false;
     has_bindless_textures_ = false;
+    has_texture_compression_bc_ = false;
 }
 
 Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,
@@ -1024,6 +1031,100 @@ Status VkContext::upload_image_data(GpuImage& dst_image,
             dep_ro.pImageMemoryBarriers = &to_ro;
             vk_.cmd_pipeline_barrier2(cmd, &dep_ro);
         }
+    });
+
+    destroy_buffer(staging);
+    if (st) {
+        dst_image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    return st;
+}
+
+Status VkContext::upload_image_mips(GpuImage& dst_image,
+                                    const void* data,
+                                    size_t total_byte_size,
+                                    std::span<const ImageMipCopy> mips) {
+    if (!device_ || !dst_image.is_valid() || !data || total_byte_size == 0 || mips.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid upload_image_mips arguments"));
+    }
+
+    for (const ImageMipCopy& m : mips) {
+        if (m.mip_level >= dst_image.mip_levels || m.width == 0 || m.height == 0 ||
+            m.data_size == 0 || m.data_offset + m.data_size > total_byte_size) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Out-of-bounds ImageMipCopy descriptor"));
+        }
+    }
+
+    auto staging_res = create_buffer(
+        total_byte_size,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!staging_res) {
+        return std::unexpected(staging_res.error());
+    }
+    GpuBuffer staging = *staging_res;
+    std::memcpy(staging.alloc.mapped, data, total_byte_size);
+
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(mips.size());
+    for (const ImageMipCopy& m : mips) {
+        VkBufferImageCopy r{};
+        r.bufferOffset = static_cast<VkDeviceSize>(m.data_offset);
+        r.bufferRowLength = 0;
+        r.bufferImageHeight = 0;
+        r.imageSubresource = VkImageSubresourceLayers{dst_image.aspect, m.mip_level, 0, 1};
+        r.imageOffset = VkOffset3D{0, 0, 0};
+        r.imageExtent = VkExtent3D{m.width, m.height, 1u};
+        regions.push_back(r);
+    }
+
+    const VkImageLayout old_layout = dst_image.layout;
+    Status st = immediate_submit([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier2 to_dst{};
+        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        to_dst.srcAccessMask = VK_ACCESS_2_NONE;
+        to_dst.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        to_dst.oldLayout = old_layout;
+        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.image = dst_image.image;
+        to_dst.subresourceRange = VkImageSubresourceRange{dst_image.aspect, 0, dst_image.mip_levels, 0, 1};
+
+        VkDependencyInfo dep1{};
+        dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep1.imageMemoryBarrierCount = 1;
+        dep1.pImageMemoryBarriers = &to_dst;
+        vk_.cmd_pipeline_barrier2(cmd, &dep1);
+
+        vk_.cmd_copy_buffer_to_image(cmd,
+                                    staging.buffer,
+                                    dst_image.image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    static_cast<uint32_t>(regions.size()),
+                                    regions.data());
+
+        VkImageMemoryBarrier2 to_ro{};
+        to_ro.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_ro.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        to_ro.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        to_ro.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        to_ro.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        to_ro.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_ro.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        to_ro.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_ro.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_ro.image = dst_image.image;
+        to_ro.subresourceRange = VkImageSubresourceRange{dst_image.aspect, 0, dst_image.mip_levels, 0, 1};
+
+        VkDependencyInfo dep2{};
+        dep2.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep2.imageMemoryBarrierCount = 1;
+        dep2.pImageMemoryBarriers = &to_ro;
+        vk_.cmd_pipeline_barrier2(cmd, &dep2);
     });
 
     destroy_buffer(staging);

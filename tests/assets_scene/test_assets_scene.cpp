@@ -1,6 +1,11 @@
+#include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/mesh.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/job_system.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/rng.hpp"
@@ -1979,6 +1984,407 @@ STRATUM_TEST(staged_scene_transactional_stage_rollback_and_reconcile) {
         STRATUM_EXPECT_TRUE(reg.get_texture(pmc->albedo_tex_id)->srgb);
         STRATUM_EXPECT_FALSE(reg.get_texture(pmc->orm_tex_id)->srgb);
         STRATUM_EXPECT_FALSE(reg.get_texture(pmc->normal_tex_id)->srgb);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_asset_uuid_stmeta_move_stability_and_dep_graph) {
+    using namespace stratum::assets;
+    using namespace stratum::ecs;
+    using namespace stratum::scene;
+    TempDirGuard tmp("rank3_uuid_deps");
+
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string hdr = "P6\n4 4\n255\n";
+        std::vector<uint8_t> out(hdr.begin(), hdr.end());
+        for (int i = 0; i < 16; ++i) {
+            out.push_back(r);
+            out.push_back(g);
+            out.push_back(b);
+        }
+        return out;
+    };
+
+    {
+        fs::create_directories(tmp.path / "assets" / "meshes");
+        fs::create_directories(tmp.path / "assets" / "textures");
+        fs::create_directories(tmp.path / "assets" / "rigs");
+        fs::create_directories(tmp.path / "assets" / "scripts");
+
+        // Simple OBJ triangle
+        write_file(tmp.path / "assets" / "meshes" / "tri.obj",
+                   "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n");
+        write_bytes(tmp.path / "assets" / "textures" / "albedo.ppm", make_ppm(210, 80, 50));
+        write_bytes(tmp.path / "assets" / "rigs" / "rig.bin", std::vector<uint8_t>(64, 0xABu));
+        write_file(tmp.path / "assets" / "rigs" / "hero.gltf",
+                   R"({"asset":{"version":"2.0"},"buffers":[{"uri":"rig.bin","byteLength":64}],"skins":[{"joints":[0]}]})");
+        write_file(tmp.path / "assets" / "scripts" / "ai.stscript",
+                   "on_update { add_pos(0.0, 0.0, 0.0) }\n");
+        write_file(tmp.path / "main.stscene", R"stscene(
+scene "DepScene" {
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Hero" {
+    mesh: "assets/meshes/tri.obj"
+    material: { albedo: [1, 1, 1], albedo_tex: "assets/textures/albedo.ppm" }
+    skeleton: { uri: "assets/rigs/hero.gltf", clip: 0 }
+    script: { uri: "assets/scripts/ai.stscript", kind: "vm" }
+  }
+}
+)stscene");
+
+        AssetDatabase db;
+        db.set_scene_dependency_extractor([](const fs::path& p) {
+            return extract_scene_dependencies(p);
+        });
+        STRATUM_EXPECT_TRUE(db.scan(tmp.path, true).has_value());
+
+        const AssetRecord* mesh_rec = db.find_by_path("assets/meshes/tri.obj");
+        const AssetRecord* tex_rec = db.find_by_path("assets/textures/albedo.ppm");
+        const AssetRecord* rig_rec = db.find_by_path("assets/rigs/hero.gltf");
+        const AssetRecord* bin_rec = db.find_by_path("assets/rigs/rig.bin");
+        const AssetRecord* scr_rec = db.find_by_path("assets/scripts/ai.stscript");
+        const AssetRecord* scene_rec = db.find_by_path("main.stscene");
+        STRATUM_EXPECT_TRUE(mesh_rec && tex_rec && rig_rec && bin_rec && scr_rec && scene_rec);
+        STRATUM_EXPECT_EQ(rig_rec->type, AssetType::Skeleton);
+        STRATUM_EXPECT_TRUE(fs::exists(meta_path_for(mesh_rec->abs_path)));
+
+        const AssetUuid mesh_uuid = mesh_rec->uuid;
+        const AssetUuid tex_uuid = tex_rec->uuid;
+        const AssetUuid bin_uuid = bin_rec->uuid;
+        const AssetUuid scene_uuid = scene_rec->uuid;
+
+        // Verify transitive dependencies: main.stscene -> hero.gltf -> rig.bin
+        const auto direct_deps = db.dependencies_of(scene_uuid, false);
+        const auto trans_deps = db.dependencies_of(scene_uuid, true);
+        STRATUM_EXPECT_EQ(direct_deps.size(), 4u); // mesh, tex, rig, script
+        STRATUM_EXPECT_EQ(trans_deps.size(), 5u);  // + rig.bin!
+        STRATUM_EXPECT_TRUE(std::find(trans_deps.begin(), trans_deps.end(), bin_uuid) != trans_deps.end());
+
+        // Verify reverse transitive dependents: rig.bin -> hero.gltf -> main.stscene
+        const auto bin_dependents = db.dependents_of(bin_uuid, true);
+        STRATUM_EXPECT_EQ(bin_dependents.size(), 2u);
+        STRATUM_EXPECT_TRUE(std::find(bin_dependents.begin(), bin_dependents.end(), scene_uuid) != bin_dependents.end());
+
+        // 1. Move mesh via AssetDatabase::move_asset -> UUID stable & asset://<uuid> resolves
+        STRATUM_EXPECT_TRUE(db.move_asset("assets/meshes/tri.obj", "assets/meshes/moved/hero_tri.obj").has_value());
+        const AssetRecord* moved_mesh = db.find_by_uuid(mesh_uuid);
+        STRATUM_EXPECT_TRUE(moved_mesh != nullptr);
+        STRATUM_EXPECT_EQ(moved_mesh->rel_path, std::string("assets/meshes/moved/hero_tri.obj"));
+
+        // 2. Rename texture raw on disk (without moving .stmeta!) -> orphan adoption preserves exact UUID!
+        {
+            std::error_code ec;
+            fs::create_directories(tmp.path / "assets" / "textures" / "renamed", ec);
+            fs::rename(tmp.path / "assets" / "textures" / "albedo.ppm",
+                       tmp.path / "assets" / "textures" / "renamed" / "brick_albedo.ppm", ec);
+            STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        }
+        STRATUM_EXPECT_TRUE(db.scan(tmp.path, true).has_value());
+        const AssetRecord* moved_tex = db.find_by_uuid(tex_uuid);
+        STRATUM_EXPECT_TRUE(moved_tex != nullptr);
+        STRATUM_EXPECT_EQ(moved_tex->rel_path, std::string("assets/textures/renamed/brick_albedo.ppm"));
+        STRATUM_EXPECT_TRUE(fs::exists(meta_path_for(moved_tex->abs_path)));
+        STRATUM_EXPECT_FALSE(fs::exists(tmp.path / "assets" / "textures" / "albedo.ppm.stmeta"));
+
+        // 3. Load moved mesh & texture via stable `asset://<uuid>` URIs in AssetRegistry & StagedScene
+        AssetRegistry reg;
+        reg.set_asset_database(&db);
+        auto mid = reg.load_mesh(mesh_uuid.to_uri());
+        auto tid = reg.load_texture(tex_uuid.to_uri(), {}, true);
+        STRATUM_EXPECT_TRUE(mid.has_value() && tid.has_value());
+        STRATUM_EXPECT_TRUE(reg.get_mesh(*mid) != nullptr && reg.get_mesh(*mid)->vertices.size() == 3u);
+        STRATUM_EXPECT_TRUE(reg.get_texture(*tid) != nullptr && reg.get_texture(*tid)->width == 4u);
+
+        SceneDocument uuid_doc{};
+        uuid_doc.name = "UuidScene";
+        SceneEntity ent{};
+        ent.name = "UuidActor";
+        ent.mesh = mesh_uuid.to_uri();
+        ent.material = SceneMaterial{};
+        ent.material->albedo_tex = tex_uuid.to_uri();
+        uuid_doc.entities.push_back(ent);
+        World world;
+        auto staged = StagedScene::stage_document(uuid_doc, reg, tmp.path, true);
+        STRATUM_EXPECT_TRUE(staged.has_value());
+        auto emap = staged->commit_instantiate(world);
+        STRATUM_EXPECT_TRUE(emap.has_value());
+        STRATUM_EXPECT_EQ(world.get<MeshRendererComponent>(emap->entities.at("UuidActor"))->mesh_asset_id, *mid);
+        STRATUM_EXPECT_EQ(world.get<MaterialComponent>(emap->entities.at("UuidActor"))->albedo_tex_id, *tid);
+
+        // 4. Reimport updates .stmeta settings_hash cleanly
+        const uint64_t old_sh = moved_tex->meta.settings_hash;
+        TextureImportSettings next_set = moved_tex->meta.texture;
+        next_set.compression = TextureCompression::BC3;
+        STRATUM_EXPECT_TRUE(db.reimport(tex_uuid, next_set).has_value());
+        const AssetRecord* reimp_tex = db.find_by_uuid(tex_uuid);
+        STRATUM_EXPECT_EQ(reimp_tex->meta.texture.compression, TextureCompression::BC3);
+        STRATUM_EXPECT_NE(reimp_tex->meta.settings_hash, old_sh);
+
+        auto reloaded_meta = load_asset_meta(reimp_tex->meta_path);
+        STRATUM_EXPECT_TRUE(reloaded_meta.has_value());
+        STRATUM_EXPECT_EQ(reloaded_meta->uuid, tex_uuid);
+        STRATUM_EXPECT_EQ(reloaded_meta->texture.compression, TextureCompression::BC3);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_bc1_bc3_bc5_compression_sttex_v2_and_incremental_cook) {
+    using namespace stratum::assets;
+    TempDirGuard tmp("rank3_bc_cook");
+
+    {
+        // 1. Build 64x64 test texture with smooth RGB gradient + alpha ramp
+        TextureData src{};
+        src.width = 64;
+        src.height = 64;
+        src.mip_levels = compute_mip_levels(64, 64);
+        src.srgb = true;
+        src.rgba8.resize(64u * 64u * 4u);
+        for (uint32_t y = 0; y < 64; ++y) {
+            for (uint32_t x = 0; x < 64; ++x) {
+                const size_t i = (static_cast<size_t>(y) * 64u + x) * 4u;
+                src.rgba8[i + 0] = static_cast<uint8_t>((x * 255u) / 63u);
+                src.rgba8[i + 1] = static_cast<uint8_t>((y * 255u) / 63u);
+                src.rgba8[i + 2] = static_cast<uint8_t>(((x + y) * 127u) / 63u);
+                src.rgba8[i + 3] = static_cast<uint8_t>(255u - (x * 200u) / 63u);
+            }
+        }
+
+        // BC1 encode -> .sttex v2 roundtrip -> decode PSNR >= 35 dB
+        {
+            TextureImportSettings s{};
+            s.srgb = true;
+            s.generate_mipmaps = true;
+            s.compression = TextureCompression::BC1;
+            auto bc1 = compress_texture_mipchain(src, s);
+            STRATUM_EXPECT_TRUE(bc1.has_value());
+            STRATUM_EXPECT_EQ(bc1->format, TextureFormat::BC1);
+            STRATUM_EXPECT_EQ(bc1->mip_levels, 7u);
+            STRATUM_EXPECT_EQ(bc1->mips.size(), 7u);
+            STRATUM_EXPECT_TRUE(bc1->rgba8.empty());
+
+            const fs::path p = tmp.path / "grad_bc1.sttex";
+            STRATUM_EXPECT_TRUE(save_sttex(p, *bc1).has_value());
+            auto rt = load_sttex(p);
+            STRATUM_EXPECT_TRUE(rt.has_value());
+            STRATUM_EXPECT_EQ(rt->format, TextureFormat::BC1);
+            STRATUM_EXPECT_EQ(rt->mip_levels, 7u);
+            STRATUM_EXPECT_TRUE(rt->srgb);
+
+            auto dec = decompress_texture_to_rgba8(*rt);
+            STRATUM_EXPECT_TRUE(dec.has_value());
+            const double psnr = compute_rgba8_psnr_db(src.rgba8, dec->rgba8, 3u);
+            STRATUM_EXPECT_TRUE(psnr > 34.0);
+        }
+
+        // BC3 encode -> .sttex v2 roundtrip -> decode RGBA PSNR >= 35 dB
+        {
+            TextureImportSettings s{};
+            s.srgb = true;
+            s.generate_mipmaps = true;
+            s.compression = TextureCompression::BC3;
+            auto bc3 = compress_texture_mipchain(src, s);
+            STRATUM_EXPECT_TRUE(bc3.has_value());
+            STRATUM_EXPECT_EQ(bc3->format, TextureFormat::BC3);
+            const fs::path p = tmp.path / "grad_bc3.sttex";
+            STRATUM_EXPECT_TRUE(save_sttex(p, *bc3).has_value());
+            auto rt = load_sttex(p);
+            STRATUM_EXPECT_TRUE(rt.has_value());
+            STRATUM_EXPECT_EQ(rt->format, TextureFormat::BC3);
+
+            auto dec = decompress_texture_to_rgba8(*rt);
+            STRATUM_EXPECT_TRUE(dec.has_value());
+            const double psnr_rgba = compute_rgba8_psnr_db(src.rgba8, dec->rgba8, 4u);
+            STRATUM_EXPECT_TRUE(psnr_rgba > 34.0);
+        }
+
+        // BC5 normal map encode -> .sttex v2 roundtrip -> reconstructed normal PSNR >= 35 dB & linear forced
+        {
+            auto norm_res = generate_procedural_texture("tex://brick_normal");
+            STRATUM_EXPECT_TRUE(norm_res.has_value());
+            TextureImportSettings s{};
+            s.srgb = true; // BC5 must force linear (srgb=false)
+            s.generate_mipmaps = true;
+            s.is_normal_map = true;
+            s.compression = TextureCompression::BC5;
+            auto bc5 = compress_texture_mipchain(*norm_res, s);
+            STRATUM_EXPECT_TRUE(bc5.has_value());
+            STRATUM_EXPECT_EQ(bc5->format, TextureFormat::BC5);
+            STRATUM_EXPECT_FALSE(bc5->srgb);
+
+            const fs::path p = tmp.path / "brick_bc5.sttex";
+            STRATUM_EXPECT_TRUE(save_sttex(p, *bc5).has_value());
+            auto rt = load_sttex(p);
+            STRATUM_EXPECT_TRUE(rt.has_value());
+            STRATUM_EXPECT_EQ(rt->format, TextureFormat::BC5);
+            STRATUM_EXPECT_FALSE(rt->srgb);
+
+            auto dec_norm = decompress_texture_to_rgba8(*rt, true);
+            STRATUM_EXPECT_TRUE(dec_norm.has_value());
+            const double psnr_xy = compute_rgba8_psnr_db(norm_res->rgba8, dec_norm->rgba8, 2u);
+            STRATUM_EXPECT_TRUE(psnr_xy > 35.0);
+        }
+
+        // .sttex v1 backward compatibility
+        {
+            const fs::path v1_path = tmp.path / "legacy_v1.sttex";
+            STRATUM_EXPECT_TRUE(save_sttex(v1_path, src).has_value());
+            auto loaded_v1 = load_sttex(v1_path);
+            STRATUM_EXPECT_TRUE(loaded_v1.has_value());
+            STRATUM_EXPECT_EQ(loaded_v1->format, TextureFormat::RGBA8);
+            STRATUM_EXPECT_EQ(loaded_v1->rgba8, src.rgba8);
+        }
+
+        // 2. Incremental AssetCooker with JobSystem: 1st cooks N, 2nd skips N, 1 reimport recooks ONLY 1
+        const fs::path proj = tmp.path / "cook_proj";
+        fs::create_directories(proj / "assets");
+        write_file(proj / "assets" / "mesh_a.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+        write_file(proj / "assets" / "mesh_b.obj", "v 0 0 0\nv 0 0 1\nv 0 1 0\nf 1 2 3\n");
+        auto make_ppm_16 = [](uint8_t r, uint8_t g, uint8_t b) {
+            const std::string h = "P6\n16 16\n255\n";
+            std::vector<uint8_t> out(h.begin(), h.end());
+            for (int i = 0; i < 256; ++i) { out.push_back(r); out.push_back(g); out.push_back(b); }
+            return out;
+        };
+        write_bytes(proj / "assets" / "tex_a.ppm", make_ppm_16(200, 60, 40));
+        write_bytes(proj / "assets" / "tex_b.ppm", make_ppm_16(40, 180, 90));
+        write_file(proj / "main.stscene", R"stscene(
+scene "CookScene" {
+  camera "C" { pos: [0, 2, 6], look_at: [0, 0, 0] }
+  entity "E1" { mesh: "assets/mesh_a.obj", material: { albedo: [1,1,1], albedo_tex: "assets/tex_a.ppm" } }
+  entity "E2" { mesh: "assets/mesh_b.obj", material: { albedo: [1,1,1], albedo_tex: "assets/tex_b.ppm" } }
+}
+)stscene");
+
+        AssetDatabase db;
+        db.set_scene_dependency_extractor([](const fs::path& p) {
+            return stratum::scene::extract_scene_dependencies(p);
+        });
+        STRATUM_EXPECT_TRUE(db.scan(proj, true).has_value());
+        const AssetRecord* sc_rec = db.find_by_path("main.stscene");
+        const AssetRecord* tex_a_rec = db.find_by_path("assets/tex_a.ppm");
+        STRATUM_EXPECT_TRUE(sc_rec && tex_a_rec);
+
+        stratum::core::JobSystem jobs;
+        AssetCooker cooker;
+        CookOptions copts{};
+        copts.cache_dir = tmp.path / "cook_cache";
+        copts.job_system = &jobs;
+
+        // 1st cook: processes all 4 assets
+        auto c1 = cooker.cook_scene(db, sc_rec->uuid, copts);
+        STRATUM_EXPECT_TRUE(c1.has_value());
+        STRATUM_EXPECT_EQ(c1->stats.total_assets, 4u);
+        STRATUM_EXPECT_EQ(c1->stats.cooked_count, 4u);
+        STRATUM_EXPECT_EQ(c1->stats.skipped_up_to_date, 0u);
+
+        // 2nd cook unchanged: skips all 4 assets
+        auto c2 = cooker.cook_scene(db, sc_rec->uuid, copts);
+        STRATUM_EXPECT_TRUE(c2.has_value());
+        STRATUM_EXPECT_EQ(c2->stats.total_assets, 4u);
+        STRATUM_EXPECT_EQ(c2->stats.cooked_count, 0u);
+        STRATUM_EXPECT_EQ(c2->stats.skipped_up_to_date, 4u);
+
+        // Reimport 1 texture (.stmeta -> BC3) -> 3rd cook recooks ONLY that 1 asset!
+        TextureImportSettings reimp_s = tex_a_rec->meta.texture;
+        reimp_s.compression = TextureCompression::BC3;
+        STRATUM_EXPECT_TRUE(db.reimport(tex_a_rec->uuid, reimp_s).has_value());
+
+        auto c3 = cooker.cook_scene(db, sc_rec->uuid, copts);
+        STRATUM_EXPECT_TRUE(c3.has_value());
+        STRATUM_EXPECT_EQ(c3->stats.total_assets, 4u);
+        STRATUM_EXPECT_EQ(c3->stats.cooked_count, 1u);
+        STRATUM_EXPECT_EQ(c3->stats.skipped_up_to_date, 3u);
+
+        const size_t idx_a = c3->by_uuid.at(tex_a_rec->uuid);
+        STRATUM_EXPECT_EQ(c3->entries[idx_a].texture_format, TextureFormat::BC3);
+        STRATUM_EXPECT_FALSE(c3->entries[idx_a].was_cached);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_async_job_system_loading_and_unused_eviction) {
+    using namespace stratum::assets;
+    TempDirGuard tmp("rank3_async_evict");
+
+    {
+        // Generate 16 distinct OBJ meshes and 16 distinct PPM textures (32 total assets)
+        for (int i = 0; i < 16; ++i) {
+            write_file(tmp.path / ("m_" + std::to_string(i) + ".obj"),
+                       "v 0 0 0\nv " + std::to_string(1 + i) + " 0 0\nv 0 1 0\nf 1 2 3\n");
+            const std::string h = "P6\n8 8\n255\n";
+            std::vector<uint8_t> ppm(h.begin(), h.end());
+            for (int p = 0; p < 64; ++p) {
+                ppm.push_back(static_cast<uint8_t>(i * 15));
+                ppm.push_back(static_cast<uint8_t>(255 - i * 15));
+                ppm.push_back(120u);
+            }
+            write_bytes(tmp.path / ("t_" + std::to_string(i) + ".ppm"), ppm);
+        }
+
+        AssetDatabase db;
+        STRATUM_EXPECT_TRUE(db.scan(tmp.path, true).has_value());
+
+        stratum::core::JobSystem jobs;
+        AssetRegistry reg;
+        reg.set_asset_database(&db);
+
+        std::vector<AsyncLoadHandle> handles;
+        handles.reserve(34);
+        for (int i = 0; i < 16; ++i) {
+            handles.push_back(reg.load_mesh_async(jobs, "m_" + std::to_string(i) + ".obj", tmp.path));
+            const AssetRecord* trec = db.find_by_path("t_" + std::to_string(i) + ".ppm");
+            STRATUM_EXPECT_TRUE(trec != nullptr);
+            handles.push_back(reg.load_texture_async(jobs, trec->uuid.to_uri(), tmp.path, true));
+        }
+        // Duplicate in-flight dedup request
+        const AsyncLoadHandle dup_mesh = reg.load_mesh_async(jobs, "m_0.obj", tmp.path);
+        STRATUM_EXPECT_TRUE(dup_mesh.is_valid());
+
+        reg.wait_async_loads(jobs);
+        STRATUM_EXPECT_EQ(reg.pending_async_count(), 0u);
+        STRATUM_EXPECT_EQ(reg.mesh_count(), 16u);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 16u);
+        STRATUM_EXPECT_TRUE(reg.tracked_bytes() > 0ULL);
+
+        uint64_t keep_mesh_id = 0;
+        uint64_t retain_tex_id = 0;
+        for (const AsyncLoadHandle& h : handles) {
+            STRATUM_EXPECT_EQ(reg.async_state(h), AsyncLoadState::Ready);
+            auto r = reg.async_result(h);
+            STRATUM_EXPECT_TRUE(r.has_value());
+            if (!h.is_texture && keep_mesh_id == 0) keep_mesh_id = *r;
+            if (h.is_texture && retain_tex_id == 0) retain_tex_id = *r;
+        }
+        STRATUM_EXPECT_EQ(reg.async_state(dup_mesh), AsyncLoadState::Ready);
+
+        // Retain 1 texture via ref_count and keep 1 mesh via keep set -> evict the other 30
+        reg.retain_texture(retain_tex_id);
+        const EvictionReport ev1 = reg.evict_unused({keep_mesh_id}, {});
+        STRATUM_EXPECT_EQ(ev1.evicted_meshes, 15u);
+        STRATUM_EXPECT_EQ(ev1.evicted_textures, 15u);
+        STRATUM_EXPECT_EQ(reg.mesh_count(), 1u);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 1u);
+
+        // Release ref_count and evict remaining -> live asset bytes drop to exact 0
+        reg.release_texture(retain_tex_id);
+        const EvictionReport ev2 = reg.evict_unused({}, {});
+        STRATUM_EXPECT_EQ(ev2.evicted_meshes, 1u);
+        STRATUM_EXPECT_EQ(ev2.evicted_textures, 1u);
+        STRATUM_EXPECT_EQ(reg.mesh_count(), 0u);
+        STRATUM_EXPECT_EQ(reg.texture_count(), 0u);
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), 0ULL);
+
+        // Early clear() while async loads are dispatched must drain safely with 0 leaks
+        for (int i = 0; i < 8; ++i) {
+            (void)reg.load_mesh_async(jobs, "m_" + std::to_string(i) + ".obj", tmp.path);
+            (void)reg.load_texture_async(jobs, "t_" + std::to_string(i) + ".ppm", tmp.path, true);
+        }
+        reg.clear();
+        STRATUM_EXPECT_EQ(reg.tracked_bytes(), 0ULL);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

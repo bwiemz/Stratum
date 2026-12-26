@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/ecs/entity.hpp"
@@ -16,9 +18,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace stratum::editor {
 
@@ -38,6 +42,7 @@ public:
     static constexpr float kToolbarHeight = 32.0f;
     static constexpr float kHierarchyWidth = 240.0f;
     static constexpr float kInspectorWidth = 280.0f;
+    static constexpr float kAssetBrowserHeight = 160.0f;
 
     EditorApp() = default;
     ~EditorApp();
@@ -61,6 +66,22 @@ public:
     void select_entity(std::string_view name);
     void select_entity(ecs::Entity entity);
     void clear_selection() noexcept;
+
+    // Asset Browser panel actions & state (full headless parity)
+    [[nodiscard]] Status refresh_asset_browser();
+    void set_asset_filter(std::optional<assets::AssetType> filter) noexcept { asset_filter_ = filter; }
+    [[nodiscard]] std::optional<assets::AssetType> asset_filter() const noexcept { return asset_filter_; }
+    void set_asset_search(std::string query) { asset_search_query_ = std::move(query); }
+    [[nodiscard]] const std::string& asset_search() const noexcept { return asset_search_query_; }
+    [[nodiscard]] std::vector<const assets::AssetRecord*> filtered_assets() const;
+    void select_asset(const assets::AssetUuid& uuid);
+    [[nodiscard]] const assets::AssetUuid& selected_asset_uuid() const noexcept { return selected_asset_uuid_; }
+    [[nodiscard]] Status assign_selected_asset_to_entity();
+    [[nodiscard]] Status reimport_selected_asset(assets::TextureCompression compression, bool srgb);
+    [[nodiscard]] assets::EvictionReport evict_unused_assets(uint32_t* out_evicted_gpu_textures = nullptr);
+    [[nodiscard]] assets::AssetDatabase& asset_database() noexcept { return asset_db_; }
+    [[nodiscard]] const assets::AssetDatabase& asset_database() const noexcept { return asset_db_; }
+    [[nodiscard]] UiRect asset_browser_rect() const noexcept;
 
     void shutdown() noexcept;
 
@@ -101,6 +122,7 @@ private:
     void build_toolbar_ui();
     void build_hierarchy_ui();
     void build_inspector_ui();
+    void build_asset_browser_ui();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
     void ensure_editor_camera();
@@ -108,6 +130,7 @@ private:
     [[nodiscard]] scene::SceneEntity* find_doc_entity(std::string_view name) noexcept;
 
     EditorConfig config_{};
+    assets::AssetDatabase asset_db_{};
     runtime::EngineRuntime runtime_{};
     EditorViewport viewport_{};
     TransformGizmo gizmo_{};
@@ -120,6 +143,15 @@ private:
     std::unordered_set<std::string> collapsed_nodes_;
     std::string new_entity_name_ = "Entity";
     std::string status_message_ = "Ready";
+
+    // Asset Browser UI state
+    std::filesystem::path asset_root_dir_;
+    std::optional<assets::AssetType> asset_filter_;
+    std::string asset_search_query_;
+    assets::AssetUuid selected_asset_uuid_{};
+    assets::TextureCompression asset_reimport_compression_ = assets::TextureCompression::None;
+    bool asset_reimport_srgb_ = true;
+    float asset_browser_scroll_y_ = 0.0f;
 
     float hierarchy_scroll_y_ = 0.0f;
     float inspector_scroll_y_ = 0.0f;

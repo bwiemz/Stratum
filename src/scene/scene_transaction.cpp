@@ -168,31 +168,48 @@ private:
 
 Status verify_readable_file(std::string_view uri,
                             const std::filesystem::path& base_dir,
-                            std::string_view dep_kind) {
+                            std::string_view dep_kind,
+                            const assets::AssetDatabase* db) {
     if (uri.empty()) {
         return std::unexpected(make_error(
             ErrorCode::ValidationError,
             std::string("Empty ") + std::string(dep_kind) + " URI"));
     }
 
-    std::string_view raw = uri;
-    if (raw.starts_with("file://")) {
-        raw.remove_prefix(7);
-    } else if (raw.find("://") != std::string_view::npos) {
-        return std::unexpected(make_error(
-            ErrorCode::ValidationError,
-            std::string("Unsupported ") + std::string(dep_kind) + " URI scheme: " + std::string(uri)));
-    }
+    std::filesystem::path p;
+    if (uri.starts_with("asset://")) {
+        if (!db) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                std::string("Cannot resolve asset:// ") + std::string(dep_kind) + " URI without AssetDatabase: " + std::string(uri)));
+        }
+        auto resolved = db->resolve_uri(uri, base_dir);
+        if (!resolved) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                std::string("Missing ") + std::string(dep_kind) + " asset UUID: " + std::string(uri)));
+        }
+        p = *resolved;
+    } else {
+        std::string_view raw = uri;
+        if (raw.starts_with("file://")) {
+            raw.remove_prefix(7);
+        } else if (raw.find("://") != std::string_view::npos) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::string("Unsupported ") + std::string(dep_kind) + " URI scheme: " + std::string(uri)));
+        }
 
-    if (raw.empty()) {
-        return std::unexpected(make_error(
-            ErrorCode::ValidationError,
-            std::string("Empty ") + std::string(dep_kind) + " file path"));
-    }
+        if (raw.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::string("Empty ") + std::string(dep_kind) + " file path"));
+        }
 
-    std::filesystem::path p(raw);
-    if (p.is_relative() && !base_dir.empty()) {
-        p = base_dir / p;
+        p = std::filesystem::path(raw);
+        if (p.is_relative() && !base_dir.empty()) {
+            p = base_dir / p;
+        }
     }
 
     std::error_code ec;
@@ -213,9 +230,10 @@ Status verify_readable_file(std::string_view uri,
 }
 
 Status verify_entity_external_deps(const SceneEntity& se,
-                                   const std::filesystem::path& base_dir) {
+                                   const std::filesystem::path& base_dir,
+                                   const assets::AssetDatabase* db) {
     if (se.skeleton) {
-        if (auto st = verify_readable_file(se.skeleton->uri, base_dir, "skeleton"); !st) {
+        if (auto st = verify_readable_file(se.skeleton->uri, base_dir, "skeleton", db); !st) {
             return st;
         }
     }
@@ -238,14 +256,14 @@ Status verify_entity_external_deps(const SceneEntity& se,
                     "Unknown procedural audio URI: " + se.audio->uri));
             }
         } else {
-            if (auto st = verify_readable_file(se.audio->uri, base_dir, "audio"); !st) {
+            if (auto st = verify_readable_file(se.audio->uri, base_dir, "audio", db); !st) {
                 return st;
             }
         }
     }
 
     if (se.script) {
-        if (auto st = verify_readable_file(se.script->uri, base_dir, "script"); !st) {
+        if (auto st = verify_readable_file(se.script->uri, base_dir, "script", db); !st) {
             return st;
         }
     }
@@ -627,7 +645,7 @@ Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
 
     for (const SceneEntity& se : doc.entities) {
         if (verify_external_deps) {
-            if (auto dep_st = verify_entity_external_deps(se, base_dir); !dep_st) {
+            if (auto dep_st = verify_entity_external_deps(se, base_dir, assets.asset_database()); !dep_st) {
                 return std::unexpected(dep_st.error());
             }
         }

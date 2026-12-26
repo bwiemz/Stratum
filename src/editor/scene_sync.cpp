@@ -52,7 +52,13 @@ Result<std::string> read_file_bytes(const std::filesystem::path& path) {
 }
 
 std::filesystem::path resolve_uri_path(std::string_view uri,
-                                       const std::filesystem::path& base_dir) {
+                                       const std::filesystem::path& base_dir,
+                                       const assets::AssetDatabase* db = nullptr) {
+    if (uri.starts_with("asset://") && db) {
+        if (auto resolved = db->resolve_uri(uri, base_dir)) {
+            return *resolved;
+        }
+    }
     std::string_view raw = uri;
     if (raw.starts_with("file://")) {
         raw.remove_prefix(7);
@@ -67,7 +73,8 @@ std::filesystem::path resolve_uri_path(std::string_view uri,
 // Dry-validates optional subsystem payloads (glTF skins, WAV/synth audio, .stscript VM
 // compilation, native .so module loadability) during standalone LiveSceneSync staging.
 Status validate_document_subsystems(const scene::SceneDocument& doc,
-                                    const std::filesystem::path& base_dir) {
+                                    const std::filesystem::path& base_dir,
+                                    const assets::AssetDatabase* db = nullptr) {
     std::unordered_set<std::string> seen_skels;
     std::unordered_set<std::string> seen_audio;
     std::unordered_map<std::string, bool> seen_scripts;
@@ -81,7 +88,7 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
 
     for (const scene::SceneEntity& se : doc.entities) {
         if (se.skeleton && seen_skels.insert(se.skeleton->uri).second) {
-            const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir);
+            const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir, db);
             auto sk_res = animation::load_gltf_skinned(p);
             if (!sk_res) {
                 return std::unexpected(sk_res.error());
@@ -92,14 +99,17 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
             const std::string key = (se.audio->streamed ? "S:" : "C:") + se.audio->uri;
             if (seen_audio.insert(key).second) {
                 if (se.audio->streamed) {
-                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir);
+                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir, db);
                     audio::StreamingAudioSource probe;
                     if (auto st = probe.open(p); !st) {
                         return st;
                     }
                     probe.close();
                 } else {
-                    auto clip_res = audio::load_audio_clip(se.audio->uri, base_dir);
+                    const std::string audio_uri = se.audio->uri.starts_with("asset://")
+                        ? resolve_uri_path(se.audio->uri, base_dir, db).string()
+                        : se.audio->uri;
+                    auto clip_res = audio::load_audio_clip(audio_uri, base_dir);
                     if (!clip_res) {
                         return std::unexpected(clip_res.error());
                     }
@@ -108,7 +118,7 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
         }
 
         if (se.script) {
-            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir);
+            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir, db);
             const bool is_module = is_native_script(se.script->kind, p);
             auto [it, inserted] = seen_scripts.emplace(se.script->uri, is_module);
             if (!inserted) {
@@ -422,7 +432,7 @@ Status LiveSceneSync::apply_editor_mutation(scene::SceneDocument& doc,
     if (!staged) {
         return std::unexpected(staged.error());
     }
-    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir); !sub_st) {
+    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir, assets.asset_database()); !sub_st) {
         staged->rollback();
         return sub_st;
     }
@@ -505,7 +515,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return std::unexpected(staged.error());
     }
 
-    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir); !sub_st) {
+    if (auto sub_st = validate_document_subsystems(staged->document(), base_dir, assets.asset_database()); !sub_st) {
         staged->rollback();
         last_failed_hash_ = file_hash;
         last_error_ = sub_st.error().message;

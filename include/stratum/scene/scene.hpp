@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::scene {
@@ -179,5 +180,14 @@ struct EntityMap {
                                                   ecs::World& world,
                                                   assets::AssetRegistry& registry,
                                                   const std::filesystem::path& base_dir = {});
+
+// Collects all live mesh and texture asset IDs referenced by MeshRendererComponent and MaterialComponent.
+void collect_world_asset_refs(const ecs::World& world,
+                              std::unordered_set<uint64_t>& out_meshes,
+                              std::unordered_set<uint64_t>& out_textures);
+
+// Extracts all non-virtual external asset URIs referenced by a SceneDocument or .stscene file.
+[[nodiscard]] std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc);
+[[nodiscard]] Result<std::vector<std::string>> extract_scene_dependencies(const std::filesystem::path& scene_path);
 
 } // namespace stratum::scene

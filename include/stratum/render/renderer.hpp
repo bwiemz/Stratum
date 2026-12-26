@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -208,6 +209,14 @@ public:
     // M3 overlay extension hook
     void set_overlay_callback(OverlayCallback cb, void* user_data) noexcept;
 
+    // Rank 3: GPU texture lifecycle — evict textures removed from AssetRegistry & recycle
+    // bindless slots cleanly, or invalidate a single texture for live reimport.
+    uint32_t evict_unused_textures(const assets::AssetRegistry& assets);
+    bool invalidate_texture(uint64_t texture_asset_id);
+    [[nodiscard]] size_t uploaded_texture_count() const noexcept { return asset_to_bindless_slot_.size(); }
+    [[nodiscard]] std::optional<uint32_t> texture_bindless_slot(uint64_t texture_asset_id) const noexcept;
+    [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;
+
     [[nodiscard]] rhi::VramStats vram_stats() const;
     void shutdown() noexcept;
 
@@ -369,11 +378,17 @@ private:
     bool nextgen_targets_ready_ = false;
 
     // Default reserved textures (slots 0..3) + bindless texture pool
+    struct BindlessTextureSlot {
+        rhi::GpuImage image{};
+        uint64_t asset_id = 0;
+        bool occupied = false;
+    };
     rhi::GpuImage default_white_img_{};
     rhi::GpuImage default_normal_img_{};
     rhi::GpuImage default_orm_img_{};
     rhi::GpuImage default_black_img_{};
-    std::vector<rhi::GpuImage> uploaded_textures_;
+    std::vector<BindlessTextureSlot> bindless_slots_;
+    std::vector<uint32_t> free_bindless_slots_;
     std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
     uint32_t max_tex_slots_ = kFallbackTextureSlots;
     uint32_t next_bindless_slot_ = 4;

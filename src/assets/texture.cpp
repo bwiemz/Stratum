@@ -683,10 +683,64 @@ Result<TextureData> generate_procedural_texture(std::string_view uri) {
 }
 
 Status save_sttex(const std::filesystem::path& path, const TextureData& tex) {
-    size_t expected_bytes = 0;
-    if (!checked_rgba_size(tex.width, tex.height, expected_bytes) || tex.rgba8.size() != expected_bytes) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid TextureData for save_sttex"));
+    if (tex.width == 0 || tex.height == 0 || tex.width > kMaxTexDim || tex.height > kMaxTexDim) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid TextureData dimensions for save_sttex"));
     }
+
+    auto calc_mip_bytes = [](uint32_t w, uint32_t h, TextureFormat fmt) noexcept -> size_t {
+        if (fmt == TextureFormat::RGBA8) {
+            return static_cast<size_t>(w) * h * 4u;
+        }
+        const size_t bx = (static_cast<size_t>(w) + 3u) / 4u;
+        const size_t by = (static_cast<size_t>(h) + 3u) / 4u;
+        return bx * by * (fmt == TextureFormat::BC1 ? 8u : 16u);
+    };
+
+    const bool write_v2 = tex.is_block_compressed() || !tex.compressed_data.empty();
+    const uint32_t max_mips = compute_mip_levels(tex.width, tex.height);
+    const uint32_t mips = std::clamp(std::max(1u, tex.mip_levels), 1u, max_mips);
+
+    StTexHeader hdr{};
+    hdr.magic = kStTexMagic;
+    hdr.width = tex.width;
+    hdr.height = tex.height;
+    hdr.mip_levels = mips;
+
+    const uint8_t* payload_ptr = nullptr;
+    size_t payload_bytes = 0;
+
+    if (!write_v2) {
+        size_t expected_bytes = 0;
+        if (!checked_rgba_size(tex.width, tex.height, expected_bytes) || tex.rgba8.size() != expected_bytes) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid RGBA8 TextureData for save_sttex"));
+        }
+        hdr.version = kStTexVersion;
+        hdr.flags = tex.srgb ? 1u : 0u;
+        payload_ptr = tex.rgba8.data();
+        payload_bytes = tex.rgba8.size();
+    } else {
+        size_t expected_chain = 0;
+        uint32_t mw = tex.width;
+        uint32_t mh = tex.height;
+        for (uint32_t m = 0; m < mips; ++m) {
+            expected_chain += calc_mip_bytes(mw, mh, tex.format);
+            mw = std::max(1u, mw / 2u);
+            mh = std::max(1u, mh / 2u);
+        }
+        if (tex.compressed_data.size() != expected_chain || expected_chain == 0 ||
+            expected_chain > kMaxUncompressedBytes) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid mipchain payload size for save_sttex v2"));
+        }
+        const bool eff_srgb = (tex.format == TextureFormat::BC5) ? false : tex.srgb;
+        hdr.version = kStTexVersionV2;
+        hdr.flags = (eff_srgb ? 1u : 0u) |
+                    ((static_cast<uint32_t>(tex.format) & 0x7u) << 1) |
+                    0x10u; // bit 4: full mipchain payload
+        payload_ptr = tex.compressed_data.data();
+        payload_bytes = tex.compressed_data.size();
+    }
+
     if (path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -696,21 +750,13 @@ Status save_sttex(const std::filesystem::path& path, const TextureData& tex) {
         }
     }
 
-    StTexHeader hdr{};
-    hdr.magic = kStTexMagic;
-    hdr.version = kStTexVersion;
-    hdr.width = tex.width;
-    hdr.height = tex.height;
-    hdr.mip_levels = std::max(1u, tex.mip_levels);
-    hdr.flags = tex.srgb ? 1u : 0u;
-
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         return std::unexpected(make_error(ErrorCode::IoError,
                                           "Failed to open sttex for writing: " + path.string()));
     }
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    ofs.write(reinterpret_cast<const char*>(tex.rgba8.data()), static_cast<std::streamsize>(tex.rgba8.size()));
+    ofs.write(reinterpret_cast<const char*>(payload_ptr), static_cast<std::streamsize>(payload_bytes));
     if (!ofs.good()) {
         return std::unexpected(make_error(ErrorCode::IoError,
                                           "Failed writing sttex: " + path.string()));
@@ -727,26 +773,94 @@ Result<TextureData> parse_sttex(std::span<const uint8_t> bytes) {
     if (hdr.magic != kStTexMagic) {
         return std::unexpected(make_error(ErrorCode::ParseError, "Invalid sttex magic"));
     }
-    if (hdr.version != kStTexVersion) {
-        return std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported sttex version"));
-    }
-
-    size_t expected = 0;
-    if (!checked_rgba_size(hdr.width, hdr.height, expected)) {
+    if (hdr.width == 0 || hdr.height == 0 || hdr.width > kMaxTexDim || hdr.height > kMaxTexDim) {
         return std::unexpected(make_error(ErrorCode::ParseError, "Invalid sttex dimensions"));
     }
-    if (bytes.size() != sizeof(StTexHeader) + expected) {
-        return std::unexpected(make_error(ErrorCode::ParseError, "sttex payload size mismatch"));
+
+    if (hdr.version == kStTexVersion) {
+        size_t expected = 0;
+        if (!checked_rgba_size(hdr.width, hdr.height, expected)) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid sttex dimensions"));
+        }
+        if (bytes.size() != sizeof(StTexHeader) + expected) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "sttex payload size mismatch"));
+        }
+
+        TextureData tex{};
+        tex.width = hdr.width;
+        tex.height = hdr.height;
+        tex.mip_levels = std::max(1u, hdr.mip_levels);
+        tex.srgb = (hdr.flags & 1u) != 0u;
+        tex.format = TextureFormat::RGBA8;
+        tex.rgba8.resize(expected);
+        std::memcpy(tex.rgba8.data(), bytes.data() + sizeof(StTexHeader), expected);
+        return tex;
     }
 
-    TextureData tex{};
-    tex.width = hdr.width;
-    tex.height = hdr.height;
-    tex.mip_levels = std::max(1u, hdr.mip_levels);
-    tex.srgb = (hdr.flags & 1u) != 0u;
-    tex.rgba8.resize(expected);
-    std::memcpy(tex.rgba8.data(), bytes.data() + sizeof(StTexHeader), expected);
-    return tex;
+    if (hdr.version == kStTexVersionV2) {
+        const uint32_t fmt_raw = (hdr.flags >> 1) & 0x7u;
+        if (fmt_raw > static_cast<uint32_t>(TextureFormat::BC5)) {
+            return std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported sttex v2 texture format"));
+        }
+        const TextureFormat fmt = static_cast<TextureFormat>(fmt_raw);
+        const bool has_mipchain = (hdr.flags & 0x10u) != 0u;
+        const uint32_t max_mips = compute_mip_levels(hdr.width, hdr.height);
+        if (hdr.mip_levels == 0 || hdr.mip_levels > max_mips) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid sttex v2 mip_levels"));
+        }
+
+        auto calc_mip_bytes = [](uint32_t w, uint32_t h, TextureFormat f) noexcept -> size_t {
+            if (f == TextureFormat::RGBA8) {
+                return static_cast<size_t>(w) * h * 4u;
+            }
+            const size_t bx = (static_cast<size_t>(w) + 3u) / 4u;
+            const size_t by = (static_cast<size_t>(h) + 3u) / 4u;
+            return bx * by * (f == TextureFormat::BC1 ? 8u : 16u);
+        };
+
+        const uint32_t stored_mips = has_mipchain ? hdr.mip_levels : 1u;
+        std::vector<MipSlice> slices;
+        slices.reserve(stored_mips);
+        size_t expected = 0;
+        uint32_t mw = hdr.width;
+        uint32_t mh = hdr.height;
+        for (uint32_t m = 0; m < stored_mips; ++m) {
+            const size_t sz = calc_mip_bytes(mw, mh, fmt);
+            if (expected + sz > kMaxUncompressedBytes) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "sttex v2 payload exceeds size limit"));
+            }
+            slices.push_back(MipSlice{mw, mh, static_cast<uint32_t>(expected), static_cast<uint32_t>(sz)});
+            expected += sz;
+            mw = std::max(1u, mw / 2u);
+            mh = std::max(1u, mh / 2u);
+        }
+
+        if (bytes.size() != sizeof(StTexHeader) + expected) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "sttex v2 payload size mismatch"));
+        }
+
+        TextureData tex{};
+        tex.width = hdr.width;
+        tex.height = hdr.height;
+        tex.mip_levels = hdr.mip_levels;
+        tex.srgb = (fmt == TextureFormat::BC5) ? false : ((hdr.flags & 1u) != 0u);
+        tex.format = fmt;
+        if (fmt == TextureFormat::RGBA8 && !has_mipchain) {
+            tex.rgba8.resize(expected);
+            std::memcpy(tex.rgba8.data(), bytes.data() + sizeof(StTexHeader), expected);
+        } else {
+            tex.compressed_data.resize(expected);
+            std::memcpy(tex.compressed_data.data(), bytes.data() + sizeof(StTexHeader), expected);
+            tex.mips = std::move(slices);
+            if (fmt == TextureFormat::RGBA8 && !tex.mips.empty()) {
+                tex.rgba8.assign(tex.compressed_data.begin(),
+                                 tex.compressed_data.begin() + static_cast<std::ptrdiff_t>(tex.mips[0].data_size));
+            }
+        }
+        return tex;
+    }
+
+    return std::unexpected(make_error(ErrorCode::Unsupported, "Unsupported sttex version"));
 }
 
 Result<TextureData> load_sttex(const std::filesystem::path& path) {

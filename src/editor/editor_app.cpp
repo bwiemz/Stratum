@@ -1,13 +1,50 @@
 #include "stratum/editor/editor_app.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/ecs/components.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <format>
 
 namespace stratum::editor {
+
+namespace {
+
+std::filesystem::path resolve_editor_asset_root(const std::filesystem::path& scene_path) {
+    if (scene_path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path base = scene_path.has_parent_path()
+        ? scene_path.parent_path()
+        : std::filesystem::current_path(ec);
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(base, ec);
+    if (!ec) {
+        base = canon;
+    }
+    const std::filesystem::path tmp_root = std::filesystem::weakly_canonical(
+        std::filesystem::temp_directory_path(ec), ec);
+    if (base.filename() == "scenes" && base.has_parent_path()) {
+        const std::filesystem::path parent = base.parent_path();
+        if (parent != parent.root_path() && parent != tmp_root) {
+            return parent;
+        }
+    }
+    return base;
+}
+
+std::string to_lower_copy(std::string_view sv) {
+    std::string out(sv);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+} // namespace
 
 EditorApp::~EditorApp() {
     shutdown();
@@ -22,6 +59,18 @@ Status EditorApp::init(const EditorConfig& config) {
     }
 
     config_ = config;
+
+    asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    asset_root_dir_ = resolve_editor_asset_root(config_.scene_path);
+    if (!asset_root_dir_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(asset_root_dir_, ec) && std::filesystem::is_directory(asset_root_dir_, ec)) {
+            (void)asset_db_.scan(asset_root_dir_, false);
+        }
+    }
+    runtime_.assets().set_asset_database(&asset_db_);
 
     runtime::RuntimeConfig rcfg{};
     rcfg.headless = config_.headless;
@@ -155,13 +204,21 @@ void EditorApp::ensure_editor_camera() {
     world.add_component(editor_camera_entity_, cc);
 }
 
+UiRect EditorApp::asset_browser_rect() const noexcept {
+    const float w = static_cast<float>(config_.width);
+    const float h = static_cast<float>(config_.height);
+    const float bh = std::min(kAssetBrowserHeight, h * 0.30f);
+    return UiRect{0.0f, std::max(kToolbarHeight, h - bh), w, bh};
+}
+
 UiRect EditorApp::viewport_rect() const noexcept {
     const float w = static_cast<float>(config_.width);
     const float h = static_cast<float>(config_.height);
     const float vx = std::min(kHierarchyWidth, w * 0.25f);
     const float vw = std::max(1.0f, w - vx - std::min(kInspectorWidth, w * 0.30f));
     const float vy = std::min(kToolbarHeight, h * 0.1f);
-    const float vh = std::max(1.0f, h - vy);
+    const float bh = std::min(kAssetBrowserHeight, h * 0.30f);
+    const float vh = std::max(1.0f, h - vy - bh);
     return UiRect{vx, vy, vw, vh};
 }
 
@@ -312,6 +369,259 @@ Status EditorApp::commit_inspector_mutation() {
         config_.auto_save && !config_.scene_path.empty());
 }
 
+Status EditorApp::refresh_asset_browser() {
+    if (asset_root_dir_.empty()) {
+        asset_root_dir_ = resolve_editor_asset_root(config_.scene_path);
+    }
+    if (asset_root_dir_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "No project directory configured for Asset Browser"));
+    }
+    auto st = asset_db_.scan(asset_root_dir_, false);
+    if (!st) {
+        status_message_ = "Asset scan failed: " + st.error().message;
+        return st;
+    }
+    if (selected_asset_uuid_.is_valid() && !asset_db_.find_by_uuid(selected_asset_uuid_)) {
+        selected_asset_uuid_ = {};
+    }
+    status_message_ = std::format("Assets: {}", asset_db_.asset_count());
+    return {};
+}
+
+std::vector<const assets::AssetRecord*> EditorApp::filtered_assets() const {
+    auto all = asset_db_.list_all(asset_filter_);
+    if (asset_search_query_.empty()) {
+        return all;
+    }
+    const std::string needle = to_lower_copy(asset_search_query_);
+    std::vector<const assets::AssetRecord*> out;
+    out.reserve(all.size());
+    for (const assets::AssetRecord* rec : all) {
+        const std::string path_l = to_lower_copy(rec->rel_path);
+        const std::string uuid_l = to_lower_copy(rec->uuid.to_string());
+        if (path_l.find(needle) != std::string::npos || uuid_l.find(needle) != std::string::npos) {
+            out.push_back(rec);
+        }
+    }
+    return out;
+}
+
+void EditorApp::select_asset(const assets::AssetUuid& uuid) {
+    if (const assets::AssetRecord* rec = asset_db_.find_by_uuid(uuid)) {
+        selected_asset_uuid_ = uuid;
+        if (rec->type == assets::AssetType::Texture) {
+            asset_reimport_compression_ = rec->meta.texture.compression;
+            asset_reimport_srgb_ = rec->meta.texture.srgb;
+        }
+    } else {
+        selected_asset_uuid_ = {};
+    }
+}
+
+Status EditorApp::assign_selected_asset_to_entity() {
+    if (!selected_asset_uuid_.is_valid()) {
+        status_message_ = "No asset selected";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No asset selected in Asset Browser"));
+    }
+    const assets::AssetRecord* rec = asset_db_.find_by_uuid(selected_asset_uuid_);
+    if (!rec) {
+        status_message_ = "Selected asset missing";
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected asset no longer in AssetDatabase"));
+    }
+    if (selected_entity_name_.empty()) {
+        status_message_ = "Select an entity first";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No entity selected for asset assignment"));
+    }
+
+    // Mutate a local candidate SceneDocument copy so failed transactional staging NEVER
+    // poisons runtime_.scene_doc()!
+    scene::SceneDocument candidate = runtime_.scene_doc();
+    scene::SceneEntity* se = nullptr;
+    for (scene::SceneEntity& ent : candidate.entities) {
+        if (ent.name == selected_entity_name_) {
+            se = &ent;
+            break;
+        }
+    }
+    if (!se) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing from SceneDocument"));
+    }
+
+    std::string assigned_uri = rec->rel_path;
+    if (!config_.scene_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path rel = std::filesystem::relative(rec->abs_path, config_.scene_path.parent_path(), ec);
+        if (!ec && !rel.empty()) {
+            assigned_uri = rel.generic_string();
+        }
+    }
+
+    switch (rec->type) {
+        case assets::AssetType::Mesh:
+            se->mesh = assigned_uri;
+            break;
+        case assets::AssetType::Texture:
+            if (!se->material) {
+                se->material = scene::SceneMaterial{};
+            }
+            if (rec->meta.texture.is_normal_map ||
+                rec->meta.texture.compression == assets::TextureCompression::BC5) {
+                se->material->normal_tex = assigned_uri;
+            } else {
+                se->material->albedo_tex = assigned_uri;
+            }
+            break;
+        case assets::AssetType::Audio: {
+            scene::SceneAudio au = se->audio.value_or(scene::SceneAudio{});
+            au.uri = assigned_uri;
+            se->audio = std::move(au);
+            break;
+        }
+        case assets::AssetType::Script: {
+            scene::SceneScript sc = se->script.value_or(scene::SceneScript{});
+            sc.uri = assigned_uri;
+            se->script = std::move(sc);
+            break;
+        }
+        case assets::AssetType::Skeleton: {
+            scene::SceneSkeleton sk = se->skeleton.value_or(scene::SceneSkeleton{});
+            sk.uri = assigned_uri;
+            se->skeleton = std::move(sk);
+            break;
+        }
+        default:
+            status_message_ = "Cannot assign this asset type";
+            return std::unexpected(make_error(ErrorCode::Unsupported,
+                                              "Cannot assign asset of type: " +
+                                              std::string(assets::asset_type_to_string(rec->type))));
+    }
+
+    // Use transactional in-place reconciliation through EngineRuntime so textures, meshes,
+    // audio, scripts, and skeletons all update cleanly while preserving handles & camera!
+    const std::filesystem::path base_dir = config_.scene_path.empty()
+        ? asset_root_dir_
+        : config_.scene_path.parent_path();
+    auto st = runtime_.load_scene_document_transactional(
+        candidate,
+        base_dir,
+        runtime::SceneTransitionMode::ReconcileInPlace,
+        scene::ReconcileOptions{true, true});
+    if (!st) {
+        status_message_ = "Assign failed: " + st.error().message;
+        return st;
+    }
+
+    resolve_selection_after_reconcile();
+    ensure_editor_camera();
+    if (config_.auto_save && !config_.scene_path.empty()) {
+        if (auto sst = save_scene(); !sst) {
+            return sst;
+        }
+    } else {
+        sync_.mark_dirty();
+    }
+    status_message_ = "Assigned " + rec->abs_path.filename().string() + " -> " + selected_entity_name_;
+    return {};
+}
+
+Status EditorApp::reimport_selected_asset(assets::TextureCompression compression, bool srgb) {
+    if (!selected_asset_uuid_.is_valid()) {
+        status_message_ = "No asset selected";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No asset selected for reimport"));
+    }
+    const assets::AssetRecord* rec = asset_db_.find_by_uuid(selected_asset_uuid_);
+    if (!rec) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected asset missing"));
+    }
+
+    if (rec->type == assets::AssetType::Texture) {
+        assets::TextureImportSettings tset = rec->meta.texture;
+        tset.compression = compression;
+        tset.srgb = (compression == assets::TextureCompression::BC5) ? false : srgb;
+        if (auto st = asset_db_.reimport(rec->uuid, tset); !st) {
+            status_message_ = "Reimport failed: " + st.error().message;
+            return st;
+        }
+
+        // Invalidate cached CPU & GPU textures matching either path or asset://uuid,
+        // and immediately reload any currently cached variants so live materials pick up
+        // the updated import settings (compression, sRGB, flip_y, max_size) on next render!
+        auto reload_if_cached = [&](std::string_view uri, bool cs) {
+            if (auto id = runtime_.assets().find_texture_id(uri, {}, cs)) {
+                (void)runtime_.assets().unload_texture(*id);
+                (void)runtime_.renderer().invalidate_texture(*id);
+                (void)runtime_.assets().load_texture(uri, {}, cs);
+            }
+        };
+        const std::string abs_str = rec->abs_path.generic_string();
+        const std::string uuid_uri = rec->uuid.to_uri();
+        reload_if_cached(abs_str, true);
+        reload_if_cached(abs_str, false);
+        reload_if_cached(uuid_uri, true);
+        reload_if_cached(uuid_uri, false);
+
+        // Reconcile active scene materials if any material texture ID changed (e.g. BC5 forced linear)
+        if (runtime_.has_scene()) {
+            const std::filesystem::path base_dir = config_.scene_path.empty()
+                ? asset_root_dir_
+                : config_.scene_path.parent_path();
+            (void)runtime_.load_scene_document_transactional(
+                runtime_.scene_doc(),
+                base_dir,
+                runtime::SceneTransitionMode::ReconcileInPlace,
+                scene::ReconcileOptions{true, true});
+            resolve_selection_after_reconcile();
+            ensure_editor_camera();
+        }
+
+        asset_reimport_compression_ = tset.compression;
+        asset_reimport_srgb_ = tset.srgb;
+        status_message_ = std::format("Reimported {} ({}, {})",
+                                      rec->abs_path.filename().string(),
+                                      assets::texture_compression_to_string(tset.compression),
+                                      tset.srgb ? "sRGB" : "linear");
+        return {};
+    }
+
+    if (rec->type == assets::AssetType::Mesh) {
+        assets::MeshImportSettings mset = rec->meta.mesh;
+        if (auto st = asset_db_.reimport(rec->uuid, mset); !st) {
+            status_message_ = "Reimport failed: " + st.error().message;
+            return st;
+        }
+        status_message_ = "Reimported mesh " + rec->abs_path.filename().string();
+        return {};
+    }
+
+    auto rres = asset_db_.reimport(rec->uuid.to_string(), std::nullopt, std::nullopt);
+    if (!rres) {
+        status_message_ = "Reimport failed: " + rres.error().message;
+        return std::unexpected(rres.error());
+    }
+    status_message_ = "Reimported " + rec->abs_path.filename().string();
+    return {};
+}
+
+assets::EvictionReport EditorApp::evict_unused_assets(uint32_t* out_evicted_gpu_textures) {
+    std::unordered_set<uint64_t> keep_meshes;
+    std::unordered_set<uint64_t> keep_textures;
+    scene::collect_world_asset_refs(runtime_.world(), keep_meshes, keep_textures);
+
+    const assets::EvictionReport report = runtime_.assets().evict_unused(keep_meshes, keep_textures);
+    const uint32_t gpu_evicted = runtime_.renderer().evict_unused_textures(runtime_.assets());
+    if (out_evicted_gpu_textures) {
+        *out_evicted_gpu_textures = gpu_evicted;
+    }
+
+    status_message_ = std::format("Evicted {}M/{}T ({} GPU, {} B)",
+                                  report.evicted_meshes,
+                                  report.evicted_textures,
+                                  gpu_evicted,
+                                  static_cast<unsigned long long>(report.freed_bytes));
+    return report;
+}
+
 void EditorApp::build_toolbar_ui() {
     const float w = static_cast<float>(config_.width);
     ui_.register_blocker_rect(0.0f, 0.0f, w, kToolbarHeight);
@@ -348,8 +658,8 @@ void EditorApp::build_toolbar_ui() {
 }
 
 void EditorApp::build_hierarchy_ui() {
-    const float h = static_cast<float>(config_.height);
-    const float panel_h = std::max(64.0f, h - kToolbarHeight);
+    const UiRect ab = asset_browser_rect();
+    const float panel_h = std::max(64.0f, ab.y - kToolbarHeight);
     ui_.begin_panel("Hierarchy", 0.0f, kToolbarHeight, kHierarchyWidth, panel_h);
 
     float y = kToolbarHeight + 30.0f;
@@ -434,9 +744,9 @@ void EditorApp::build_hierarchy_ui() {
 
 void EditorApp::build_inspector_ui() {
     const float w = static_cast<float>(config_.width);
-    const float h = static_cast<float>(config_.height);
+    const UiRect ab = asset_browser_rect();
     const float px = std::max(0.0f, w - kInspectorWidth);
-    const float panel_h = std::max(64.0f, h - kToolbarHeight);
+    const float panel_h = std::max(64.0f, ab.y - kToolbarHeight);
 
     ui_.begin_panel("Inspector", px, kToolbarHeight, kInspectorWidth, panel_h);
 
@@ -542,11 +852,106 @@ void EditorApp::build_inspector_ui() {
     ui_.end_panel();
 }
 
+void EditorApp::build_asset_browser_ui() {
+    const UiRect r = asset_browser_rect();
+    ui_.begin_panel("Asset Browser", r.x, r.y, r.w, r.h, pack_rgba(22, 25, 32, 240));
+
+    const float bar_y = r.y + 26.0f;
+    float x = r.x + 8.0f;
+
+    auto filter_btn = [&](std::string_view id, std::string_view label, float bw,
+                          std::optional<assets::AssetType> target) {
+        const bool active = (asset_filter_ == target);
+        if (ui_.button(id, label, x, bar_y, bw, 22.0f, active)) {
+            asset_filter_ = target;
+        }
+        x += bw + 4.0f;
+    };
+
+    filter_btn("ab_f_all", "All", 36.0f, std::nullopt);
+    filter_btn("ab_f_mesh", "Mesh", 46.0f, assets::AssetType::Mesh);
+    filter_btn("ab_f_tex", "Tex", 40.0f, assets::AssetType::Texture);
+    filter_btn("ab_f_aud", "Audio", 50.0f, assets::AssetType::Audio);
+    filter_btn("ab_f_scr", "Script", 54.0f, assets::AssetType::Script);
+
+    const float search_w = std::clamp(r.w - x - 350.0f, 90.0f, 220.0f);
+    (void)ui_.text_input("ab_search", "Find", x, bar_y, search_w, 22.0f, asset_search_query_);
+    x += search_w + 8.0f;
+
+    if (ui_.button("ab_assign", "Assign", x, bar_y, 58.0f, 22.0f, false)) {
+        (void)assign_selected_asset_to_entity();
+    }
+    x += 62.0f;
+
+    const std::string cmp_lbl = std::format("BC:{}", assets::texture_compression_to_string(asset_reimport_compression_));
+    if (ui_.button("ab_cmp", cmp_lbl, x, bar_y, 64.0f, 22.0f,
+                   asset_reimport_compression_ != assets::TextureCompression::None)) {
+        const uint8_t next = (static_cast<uint8_t>(asset_reimport_compression_) + 1u) % 4u;
+        asset_reimport_compression_ = static_cast<assets::TextureCompression>(next);
+    }
+    x += 68.0f;
+
+    if (ui_.button("ab_srgb", asset_reimport_srgb_ ? "sRGB" : "Lin", x, bar_y, 44.0f, 22.0f, asset_reimport_srgb_)) {
+        asset_reimport_srgb_ = !asset_reimport_srgb_;
+    }
+    x += 48.0f;
+
+    if (ui_.button("ab_reimp", "Reimport", x, bar_y, 68.0f, 22.0f, false)) {
+        (void)reimport_selected_asset(asset_reimport_compression_, asset_reimport_srgb_);
+    }
+    x += 72.0f;
+
+    if (ui_.button("ab_evict", "Evict", x, bar_y, 48.0f, 22.0f, false)) {
+        (void)evict_unused_assets();
+    }
+    x += 52.0f;
+
+    if (ui_.button("ab_ref", "Refresh", x, bar_y, 62.0f, 22.0f, false)) {
+        (void)refresh_asset_browser();
+    }
+
+    const float list_y = bar_y + 28.0f;
+    const float list_h = std::max(24.0f, (r.y + r.h) - list_y - 6.0f);
+    const auto items = filtered_assets();
+
+    const float row_h = 20.0f;
+    const float content_h = static_cast<float>(items.size()) * row_h;
+    ui_.begin_scroll_region("ab_scroll", r.x + 6.0f, list_y, r.w - 12.0f, list_h,
+                            asset_browser_scroll_y_, content_h);
+
+    float ry = list_y - asset_browser_scroll_y_;
+    for (const assets::AssetRecord* rec : items) {
+        if (ry + row_h >= list_y && ry <= list_y + list_h) {
+            const bool is_sel = (rec->uuid == selected_asset_uuid_);
+            const std::string short_uuid = rec->uuid.to_string().substr(0, 8);
+            const std::string comp_str = (rec->type == assets::AssetType::Texture)
+                ? std::format(" [{}]", assets::texture_compression_to_string(rec->meta.texture.compression))
+                : std::string{};
+            const std::string row_label = std::format("[{}] {} | {} | deps:{}{}",
+                                                      assets::asset_type_to_string(rec->type),
+                                                      rec->rel_path,
+                                                      short_uuid,
+                                                      rec->dependencies.size(),
+                                                      comp_str);
+            bool dummy_exp = false;
+            if (ui_.tree_row("ab_row_" + rec->uuid.to_string(), row_label, 0, is_sel, false,
+                             dummy_exp, r.x + 8.0f, ry, r.w - 20.0f, row_h)) {
+                select_asset(rec->uuid);
+            }
+        }
+        ry += row_h;
+    }
+
+    ui_.end_scroll_region();
+    ui_.end_panel();
+}
+
 void EditorApp::build_ui() {
     ui_.begin_frame(config_.width, config_.height, runtime_.input(), &runtime_.window());
     build_toolbar_ui();
     build_hierarchy_ui();
     build_inspector_ui();
+    build_asset_browser_ui();
     ui_.end_frame();
 }
 
@@ -733,7 +1138,9 @@ void EditorApp::shutdown() noexcept {
         runtime_.renderer().set_overlay_callback(nullptr, nullptr);
     }
 
+    runtime_.assets().set_asset_database(nullptr);
     runtime_.shutdown();
+    asset_db_.clear();
     sync_.reset();
 
     collapsed_nodes_.clear();
@@ -742,6 +1149,13 @@ void EditorApp::shutdown() noexcept {
     editor_camera_entity_ = ecs::Entity::null();
     new_entity_name_ = "Entity";
     status_message_ = "Ready";
+    asset_root_dir_.clear();
+    asset_filter_.reset();
+    asset_search_query_.clear();
+    selected_asset_uuid_ = {};
+    asset_reimport_compression_ = assets::TextureCompression::None;
+    asset_reimport_srgb_ = true;
+    asset_browser_scroll_y_ = 0.0f;
     hierarchy_scroll_y_ = 0.0f;
     inspector_scroll_y_ = 0.0f;
     frame_count_ = 0;

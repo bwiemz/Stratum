@@ -1,8 +1,13 @@
 #include "stratum/cli/scene_cli.hpp"
+#include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
+#include "stratum/core/job_system.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene_builder.hpp"
 
@@ -176,6 +181,26 @@ std::filesystem::path resolve_build_out_dir(const std::filesystem::path& scene_p
         : std::filesystem::path("build");
 }
 
+std::filesystem::path resolve_project_root_for_scene(const std::filesystem::path& scene_path) {
+    std::error_code ec;
+    std::filesystem::path base = scene_path.has_parent_path()
+        ? scene_path.parent_path()
+        : std::filesystem::current_path(ec);
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(base, ec);
+    if (!ec) {
+        base = canon;
+    }
+    const std::filesystem::path tmp_root = std::filesystem::weakly_canonical(
+        std::filesystem::temp_directory_path(ec), ec);
+    if (base.filename() == "scenes" && base.has_parent_path()) {
+        const std::filesystem::path parent = base.parent_path();
+        if (parent != parent.root_path() && parent != tmp_root) {
+            return parent;
+        }
+    }
+    return base;
+}
+
 std::string to_lower_ascii(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
@@ -186,9 +211,30 @@ std::string to_lower_ascii(std::string_view sv) {
 }
 
 Result<std::filesystem::path> resolve_scene_dep_path(std::string_view uri,
-                                                     const std::filesystem::path& base_dir) {
+                                                     const std::filesystem::path& base_dir,
+                                                     const assets::AssetDatabase* db = nullptr) {
     if (uri.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty asset dependency URI"));
+    }
+    if (uri.starts_with("asset://")) {
+        if (!db) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Cannot resolve asset:// URI without AssetDatabase: " + std::string(uri)));
+        }
+        auto resolved = db->resolve_uri(uri, base_dir);
+        if (!resolved) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Asset UUID not found: " + std::string(uri)));
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(*resolved, ec) || ec || !std::filesystem::is_regular_file(*resolved, ec)) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Resolved asset file missing: " + resolved->string()));
+        }
+        return resolved->lexically_normal();
     }
     std::string_view raw = uri;
     if (const size_t scheme = raw.find("://"); scheme != std::string_view::npos) {
@@ -770,6 +816,12 @@ Status cmd_validate(const std::filesystem::path& scene_path) {
 }
 
 Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem::path& out_dir_arg) {
+    BuildOptions opts{};
+    opts.out_dir = out_dir_arg;
+    return cmd_build(scene_path, opts);
+}
+
+Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& options) {
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
@@ -779,7 +831,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
         return st;
     }
 
-    const std::filesystem::path out_dir = resolve_build_out_dir(scene_path, out_dir_arg);
+    const std::filesystem::path out_dir = resolve_build_out_dir(scene_path, options.out_dir);
     const std::filesystem::path assets_dir = out_dir / "assets";
     std::error_code ec;
     std::filesystem::create_directories(assets_dir, ec);
@@ -788,18 +840,57 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
                                           "Failed to create output assets directory: " + ec.message()));
     }
 
+    const std::filesystem::path base_dir = scene_path.has_parent_path()
+        ? scene_path.parent_path()
+        : std::filesystem::current_path(ec);
+    const std::filesystem::path project_root = resolve_project_root_for_scene(scene_path);
+    const std::filesystem::path cache_dir = options.cache_dir.empty()
+        ? (project_root / ".stratum_cache")
+        : options.cache_dir;
+
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (!project_root.empty() && std::filesystem::exists(project_root, ec)) {
+        if (auto st = db.scan(project_root, true, {out_dir, cache_dir}); !st) {
+            return st;
+        }
+    }
+
     assets::AssetRegistry registry;
-    const std::filesystem::path base_dir = scene_path.parent_path();
+    registry.set_asset_database(&db);
+    assets::AssetCooker cooker;
+    core::JobSystem cook_jobs;
+
+    uint32_t build_cooked_count = 0;
+    uint32_t build_skipped_count = 0;
+
+    auto format_to_str = [](assets::TextureFormat fmt) -> std::string {
+        switch (fmt) {
+            case assets::TextureFormat::BC1:   return "bc1";
+            case assets::TextureFormat::BC3:   return "bc3";
+            case assets::TextureFormat::BC5:   return "bc5";
+            case assets::TextureFormat::RGBA8:
+            default:                           return "rgba8";
+        }
+    };
 
     struct PackedAssetInfo {
         uint64_t id = 0;
+        std::string uuid;
         std::string type; // "mesh" | "texture" | "skeleton" | "buffer" | "audio" | "script"
         std::string source_uri;
         std::string packed_rel_path;
+        uint64_t content_hash = 0;
+        uint64_t settings_hash = 0;
+        std::string format;
+        std::vector<std::string> dependencies;
         uint32_t vertex_count = 0;
         uint32_t index_count = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t mip_levels = 1;
         bool srgb = true;
         uint64_t byte_size = 0;
     };
@@ -811,39 +902,127 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
     std::unordered_map<std::string, PackedAssetInfo> packed_scripts;
     std::vector<PackedAssetInfo> packed_list;
 
+    auto collect_dep_uuids = [&](const assets::AssetRecord* rec) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (!rec) return out;
+        for (const assets::AssetUuid& dep_id : db.dependencies_of(rec->uuid, true)) {
+            out.push_back(dep_id.to_string());
+        }
+        return out;
+    };
+
     auto pack_texture_slot = [&](std::string& tex_uri, bool srgb) -> Status {
         if (tex_uri.empty()) {
             return {};
         }
+
+        // 1. Database-backed file or asset://<uuid> texture -> incremental AssetCooker with BC compression
+        const assets::AssetRecord* db_rec = tex_uri.starts_with("tex://")
+            ? nullptr
+            : db.find_by_uri_or_path(tex_uri, base_dir);
+        if (db_rec && db_rec->type == assets::AssetType::Texture) {
+            const assets::TextureCompression eff_comp = options.compression_override
+                ? *options.compression_override
+                : db_rec->meta.texture.compression;
+            const bool eff_srgb = (eff_comp == assets::TextureCompression::BC5) ? false : srgb;
+
+            const std::string dedup_key = db_rec->uuid.to_string() +
+                                          (eff_srgb ? ":srgb:" : ":lin:") +
+                                          std::string(assets::texture_compression_to_string(eff_comp));
+            auto it = packed_textures.find(dedup_key);
+            if (it == packed_textures.end()) {
+                auto cooked_res = cooker.cook_texture_variant(
+                    db, *db_rec, eff_srgb, eff_comp, cache_dir, options.force_recook);
+                if (!cooked_res) {
+                    return std::unexpected(cooked_res.error());
+                }
+                if (cooked_res->was_cached) {
+                    ++build_skipped_count;
+                } else {
+                    ++build_cooked_count;
+                }
+
+                const uint64_t tex_id = fnv1a_64(dedup_key);
+                const std::string stem = sanitize_filename(db_rec->abs_path.stem().string());
+                const std::string filename = std::format("{}_{:016x}.sttex", stem, tex_id);
+                const std::string rel_path = "assets/" + filename;
+                auto sz_res = copy_packed_file(cooked_res->cooked_path, assets_dir / filename);
+                if (!sz_res) {
+                    return std::unexpected(sz_res.error());
+                }
+
+                PackedAssetInfo info{};
+                info.id = tex_id;
+                info.uuid = db_rec->uuid.to_string();
+                info.type = "texture";
+                info.source_uri = tex_uri;
+                info.packed_rel_path = rel_path;
+                info.content_hash = cooked_res->content_hash;
+                info.settings_hash = cooked_res->settings_hash;
+                info.format = format_to_str(cooked_res->texture_format);
+                info.dependencies = collect_dep_uuids(db_rec);
+                info.width = cooked_res->width;
+                info.height = cooked_res->height;
+                info.mip_levels = cooked_res->mip_levels;
+                info.srgb = cooked_res->srgb;
+                info.byte_size = *sz_res;
+                it = packed_textures.emplace(dedup_key, info).first;
+                packed_list.push_back(std::move(info));
+            }
+            tex_uri = it->second.packed_rel_path;
+            return {};
+        }
+
+        // 2. Procedural tex:// or external texture outside project root
         std::string canon_key;
         std::string stem;
         auto tex_res = load_texture_for_build(tex_uri, base_dir, srgb, canon_key, stem);
         if (!tex_res) {
             return std::unexpected(tex_res.error());
         }
+
+        assets::TextureData packed_tex = std::move(*tex_res);
+        if (options.compression_override && *options.compression_override != assets::TextureCompression::None) {
+            assets::TextureImportSettings tset{};
+            tset.srgb = srgb;
+            tset.generate_mipmaps = true;
+            tset.compression = *options.compression_override;
+            auto comp = assets::compress_texture_mipchain(packed_tex, tset);
+            if (!comp) {
+                return std::unexpected(comp.error());
+            }
+            packed_tex = std::move(*comp);
+        }
+
         std::string dedup_key = canon_key;
         dedup_key.push_back('\0');
-        dedup_key += (srgb ? "srgb" : "linear");
+        dedup_key += (packed_tex.srgb ? "srgb:" : "linear:");
+        dedup_key += format_to_str(packed_tex.format);
 
         auto it = packed_textures.find(dedup_key);
         if (it == packed_textures.end()) {
             const uint64_t tex_id = fnv1a_64(dedup_key);
             const std::string filename = std::format("{}_{:016x}.sttex", sanitize_filename(stem), tex_id);
             const std::string rel_path = "assets/" + filename;
-            if (auto st = assets::save_sttex(assets_dir / filename, *tex_res); !st) {
+            if (auto st = assets::save_sttex(assets_dir / filename, packed_tex); !st) {
                 return st;
             }
-            PackedAssetInfo info{
-                .id = tex_id,
-                .type = "texture",
-                .source_uri = tex_uri,
-                .packed_rel_path = rel_path,
-                .width = tex_res->width,
-                .height = tex_res->height,
-                .srgb = tex_res->srgb
-            };
+            std::error_code sz_ec;
+            const uint64_t fsz = std::filesystem::file_size(assets_dir / filename, sz_ec);
+            PackedAssetInfo info{};
+            info.id = tex_id;
+            info.type = "texture";
+            info.source_uri = tex_uri;
+            info.packed_rel_path = rel_path;
+            info.format = format_to_str(packed_tex.format);
+            info.width = packed_tex.width;
+            info.height = packed_tex.height;
+            info.mip_levels = packed_tex.mip_levels;
+            info.srgb = packed_tex.srgb;
+            info.byte_size = sz_ec ? 0ULL : fsz;
             it = packed_textures.emplace(std::move(dedup_key), info).first;
             packed_list.push_back(std::move(info));
+            ++build_cooked_count;
         }
         tex_uri = it->second.packed_rel_path;
         return {};
@@ -852,11 +1031,12 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
     auto pack_copied_dep = [&](std::string& dep_uri,
                                std::string_view dep_type,
                                std::unordered_map<std::string, PackedAssetInfo>& cache) -> Status {
-        auto src_res = resolve_scene_dep_path(dep_uri, base_dir);
+        auto src_res = resolve_scene_dep_path(dep_uri, base_dir, &db);
         if (!src_res) {
             return std::unexpected(src_res.error());
         }
         const std::string canon = canonical_dep_key(*src_res);
+        const assets::AssetRecord* db_rec = db.find_by_path(*src_res);
         auto it = cache.find(canon);
         if (it == cache.end()) {
             const uint64_t dep_id = fnv1a_64(std::string(dep_type) + ":" + canon);
@@ -864,17 +1044,42 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
             const std::string ext = src_res->extension().string();
             const std::string filename = std::format("{}_{:016x}{}", safe_stem, dep_id, ext);
             const std::string rel_path = "assets/" + filename;
-            auto sz_res = copy_packed_file(*src_res, assets_dir / filename);
+
+            std::filesystem::path copy_src = *src_res;
+            uint64_t content_hash = 0;
+            uint64_t settings_hash = 0;
+            if (db_rec) {
+                assets::CookOptions copts{};
+                copts.cache_dir = cache_dir;
+                copts.force_recook = options.force_recook;
+                copts.job_system = &cook_jobs;
+                auto cr = cooker.cook_assets(db, {db_rec->uuid}, copts);
+                if (!cr) {
+                    return std::unexpected(cr.error());
+                }
+                build_cooked_count += cr->stats.cooked_count;
+                build_skipped_count += cr->stats.skipped_up_to_date;
+                if (!cr->entries.empty()) {
+                    copy_src = cr->entries[0].cooked_path;
+                    content_hash = cr->entries[0].content_hash;
+                    settings_hash = cr->entries[0].settings_hash;
+                }
+            }
+
+            auto sz_res = copy_packed_file(copy_src, assets_dir / filename);
             if (!sz_res) {
                 return std::unexpected(sz_res.error());
             }
-            PackedAssetInfo info{
-                .id = dep_id,
-                .type = std::string(dep_type),
-                .source_uri = dep_uri,
-                .packed_rel_path = rel_path,
-                .byte_size = *sz_res
-            };
+            PackedAssetInfo info{};
+            info.id = dep_id;
+            info.uuid = db_rec ? db_rec->uuid.to_string() : std::string{};
+            info.type = std::string(dep_type);
+            info.source_uri = dep_uri;
+            info.packed_rel_path = rel_path;
+            info.content_hash = content_hash;
+            info.settings_hash = settings_hash;
+            info.dependencies = collect_dep_uuids(db_rec);
+            info.byte_size = *sz_res;
             it = cache.emplace(canon, info).first;
             packed_list.push_back(std::move(info));
         }
@@ -883,48 +1088,97 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
     };
 
     for (scene::SceneEntity& e : doc.entities) {
-        // 1. Mesh dependency -> packed .stmesh
+        // 1. Mesh dependency -> cooked/packed .stmesh
         if (!e.mesh.empty()) {
-            auto it = packed_meshes.find(e.mesh);
+            const assets::AssetRecord* db_rec = e.mesh.starts_with("proc://")
+                ? nullptr
+                : db.find_by_uri_or_path(e.mesh, base_dir);
+            const std::string mesh_key = db_rec ? db_rec->uuid.to_string() : e.mesh;
+            auto it = packed_meshes.find(mesh_key);
             if (it == packed_meshes.end()) {
-                auto id_res = registry.load_mesh(e.mesh, base_dir);
-                if (!id_res) {
-                    return std::unexpected(id_res.error());
-                }
-                const assets::MeshData* mesh = registry.get_mesh(*id_res);
-                if (!mesh) {
-                    return std::unexpected(make_error(ErrorCode::Internal, "Loaded mesh missing from registry"));
-                }
+                if (db_rec && db_rec->type == assets::AssetType::Mesh) {
+                    assets::CookOptions copts{};
+                    copts.cache_dir = cache_dir;
+                    copts.force_recook = options.force_recook;
+                    copts.job_system = &cook_jobs;
+                    auto cr = cooker.cook_assets(db, {db_rec->uuid}, copts);
+                    if (!cr || cr->entries.empty()) {
+                        return std::unexpected(cr
+                            ? make_error(ErrorCode::Internal, "Cook produced empty mesh report")
+                            : cr.error());
+                    }
+                    build_cooked_count += cr->stats.cooked_count;
+                    build_skipped_count += cr->stats.skipped_up_to_date;
+                    const assets::CookedAssetEntry& ce = cr->entries[0];
 
-                std::string stem = e.mesh;
-                if (stem.starts_with("proc://")) {
-                    stem.erase(0, 7);
-                } else if (stem.starts_with("file://")) {
-                    stem = std::filesystem::path(stem.substr(7)).stem().string();
+                    const uint64_t mid = fnv1a_64(db_rec->uuid.to_uri());
+                    const std::string stem = sanitize_filename(db_rec->abs_path.stem().string());
+                    const std::string filename = std::format("{}_{:016x}.stmesh", stem, mid);
+                    const std::string rel_path = "assets/" + filename;
+                    auto sz = copy_packed_file(ce.cooked_path, assets_dir / filename);
+                    if (!sz) {
+                        return std::unexpected(sz.error());
+                    }
+
+                    PackedAssetInfo info{};
+                    info.id = mid;
+                    info.uuid = db_rec->uuid.to_string();
+                    info.type = "mesh";
+                    info.source_uri = e.mesh;
+                    info.packed_rel_path = rel_path;
+                    info.content_hash = ce.content_hash;
+                    info.settings_hash = ce.settings_hash;
+                    info.format = "stmesh";
+                    info.dependencies = collect_dep_uuids(db_rec);
+                    info.vertex_count = ce.vertex_count;
+                    info.index_count = ce.index_count;
+                    info.byte_size = *sz;
+                    it = packed_meshes.emplace(mesh_key, info).first;
+                    packed_list.push_back(std::move(info));
                 } else {
-                    stem = std::filesystem::path(stem).stem().string();
-                }
-                const std::string filename = std::format("{}_{:016x}.stmesh", sanitize_filename(stem), *id_res);
-                const std::string rel_path = "assets/" + filename;
-                if (auto st = assets::save_stmesh(assets_dir / filename, *mesh); !st) {
-                    return st;
-                }
+                    auto id_res = registry.load_mesh(e.mesh, base_dir);
+                    if (!id_res) {
+                        return std::unexpected(id_res.error());
+                    }
+                    const assets::MeshData* mesh = registry.get_mesh(*id_res);
+                    if (!mesh) {
+                        return std::unexpected(make_error(ErrorCode::Internal, "Loaded mesh missing from registry"));
+                    }
 
-                PackedAssetInfo info{
-                    .id = *id_res,
-                    .type = "mesh",
-                    .source_uri = e.mesh,
-                    .packed_rel_path = rel_path,
-                    .vertex_count = static_cast<uint32_t>(mesh->vertices.size()),
-                    .index_count = static_cast<uint32_t>(mesh->indices.size())
-                };
-                it = packed_meshes.emplace(e.mesh, info).first;
-                packed_list.push_back(std::move(info));
+                    std::string stem = e.mesh;
+                    if (stem.starts_with("proc://")) {
+                        stem.erase(0, 7);
+                    } else if (stem.starts_with("file://")) {
+                        stem = std::filesystem::path(stem.substr(7)).stem().string();
+                    } else {
+                        stem = std::filesystem::path(stem).stem().string();
+                    }
+                    const std::string filename = std::format("{}_{:016x}.stmesh", sanitize_filename(stem), *id_res);
+                    const std::string rel_path = "assets/" + filename;
+                    if (auto st = assets::save_stmesh(assets_dir / filename, *mesh); !st) {
+                        return st;
+                    }
+                    std::error_code sz_ec;
+                    const uint64_t fsz = std::filesystem::file_size(assets_dir / filename, sz_ec);
+
+                    PackedAssetInfo info{};
+                    info.id = *id_res;
+                    info.type = "mesh";
+                    info.source_uri = e.mesh;
+                    info.packed_rel_path = rel_path;
+                    info.format = "stmesh";
+                    info.vertex_count = static_cast<uint32_t>(mesh->vertices.size());
+                    info.index_count = static_cast<uint32_t>(mesh->indices.size());
+                    info.byte_size = sz_ec ? 0ULL : fsz;
+                    it = packed_meshes.emplace(mesh_key, info).first;
+                    packed_list.push_back(std::move(info));
+                    ++build_cooked_count;
+                }
             }
             e.mesh = it->second.packed_rel_path;
         }
 
-        // 2. Material textures (all 4 PBR slots with explicit sRGB / linear encoding) -> packed .sttex
+        // 2. Material textures (all 4 PBR slots with explicit sRGB / linear encoding + BC compression)
         if (e.material) {
             if (auto st = pack_texture_slot(e.material->albedo_tex, true); !st) return st;
             if (auto st = pack_texture_slot(e.material->normal_tex, false); !st) return st;
@@ -932,13 +1186,14 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
             if (auto st = pack_texture_slot(e.material->emissive_tex, true); !st) return st;
         }
 
-        // 3. Skeleton asset (.gltf + external .bin buffers, or .glb)
+        // 3. Skeleton asset (.gltf + external .bin buffers/images, or .glb)
         if (e.skeleton && !e.skeleton->uri.empty()) {
-            auto src_res = resolve_scene_dep_path(e.skeleton->uri, base_dir);
+            auto src_res = resolve_scene_dep_path(e.skeleton->uri, base_dir, &db);
             if (!src_res) {
                 return std::unexpected(src_res.error());
             }
             const std::string canon = canonical_dep_key(*src_res);
+            const assets::AssetRecord* db_rec = db.find_by_path(*src_res);
             auto it = packed_skeletons.find(canon);
             if (it == packed_skeletons.end()) {
                 const uint64_t skel_id = fnv1a_64("skeleton:" + canon);
@@ -960,46 +1215,60 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
                             : parsed_gltf.error());
                     }
 
-                    bool rewrote_buffers = false;
-                    if (scene::JsonValue* buffers_j = parsed_gltf->find("buffers");
-                        buffers_j && buffers_j->is_array()) {
-                        for (size_t b_idx = 0; b_idx < buffers_j->array_val.size(); ++b_idx) {
-                            scene::JsonValue* uri_j = buffers_j->array_val[b_idx].find("uri");
+                    bool rewrote_external = false;
+                    auto pack_gltf_uri_array = [&](std::string_view arr_name,
+                                                   std::string_view dep_kind,
+                                                   std::string_view fallback_ext) -> Status {
+                        scene::JsonValue* arr_j = parsed_gltf->find(arr_name);
+                        if (!arr_j || !arr_j->is_array()) {
+                            return {};
+                        }
+                        for (size_t idx = 0; idx < arr_j->array_val.size(); ++idx) {
+                            scene::JsonValue* uri_j = arr_j->array_val[idx].find("uri");
                             if (!uri_j || !uri_j->is_string() || uri_j->string_val.empty() ||
                                 uri_j->string_val.starts_with("data:")) {
                                 continue;
                             }
-                            const std::string orig_buf_uri = uri_j->string_val;
-                            auto buf_src = resolve_scene_dep_path(orig_buf_uri, src_res->parent_path());
-                            if (!buf_src) {
-                                return std::unexpected(buf_src.error());
+                            const std::string orig_uri = uri_j->string_val;
+                            auto dep_src = resolve_scene_dep_path(orig_uri, src_res->parent_path(), &db);
+                            if (!dep_src) {
+                                return std::unexpected(dep_src.error());
                             }
-                            const std::string buf_canon = canonical_dep_key(*buf_src);
-                            auto bit = packed_buffer_filenames.find(buf_canon);
+                            const std::string dep_canon = canonical_dep_key(*dep_src);
+                            auto bit = packed_buffer_filenames.find(dep_canon);
                             if (bit == packed_buffer_filenames.end()) {
-                                const uint64_t buf_id = fnv1a_64("buffer:" + buf_canon);
-                                const std::string buf_filename = std::format(
-                                    "{}_{:016x}_buf{}.bin", safe_stem, skel_id, b_idx);
-                                auto buf_sz = copy_packed_file(*buf_src, assets_dir / buf_filename);
-                                if (!buf_sz) {
-                                    return std::unexpected(buf_sz.error());
+                                const uint64_t dep_id = fnv1a_64(std::string(dep_kind) + ":" + dep_canon);
+                                const std::string ext_s = dep_src->has_extension()
+                                    ? dep_src->extension().string()
+                                    : std::string(fallback_ext);
+                                const std::string dep_filename = std::format(
+                                    "{}_{:016x}_{}{}", safe_stem, skel_id, idx, ext_s);
+                                auto dep_sz = copy_packed_file(*dep_src, assets_dir / dep_filename);
+                                if (!dep_sz) {
+                                    return std::unexpected(dep_sz.error());
                                 }
-                                bit = packed_buffer_filenames.emplace(buf_canon, buf_filename).first;
-                                packed_list.push_back(PackedAssetInfo{
-                                    .id = buf_id,
-                                    .type = "buffer",
-                                    .source_uri = orig_buf_uri,
-                                    .packed_rel_path = "assets/" + buf_filename,
-                                    .byte_size = *buf_sz
-                                });
+                                const assets::AssetRecord* dep_rec = db.find_by_path(*dep_src);
+                                bit = packed_buffer_filenames.emplace(dep_canon, dep_filename).first;
+                                PackedAssetInfo dep_info{};
+                                dep_info.id = dep_id;
+                                dep_info.uuid = dep_rec ? dep_rec->uuid.to_string() : std::string{};
+                                dep_info.type = std::string(dep_kind);
+                                dep_info.source_uri = orig_uri;
+                                dep_info.packed_rel_path = "assets/" + dep_filename;
+                                dep_info.content_hash = dep_rec ? dep_rec->meta.content_hash : 0ULL;
+                                dep_info.byte_size = *dep_sz;
+                                packed_list.push_back(std::move(dep_info));
                             }
-                            // glTF resolves buffer URIs relative to the .gltf file's own directory (assets/)
                             uri_j->string_val = bit->second;
-                            rewrote_buffers = true;
+                            rewrote_external = true;
                         }
-                    }
+                        return {};
+                    };
 
-                    if (rewrote_buffers) {
+                    if (auto st = pack_gltf_uri_array("buffers", "buffer", ".bin"); !st) return st;
+                    if (auto st = pack_gltf_uri_array("images", "texture", ".png"); !st) return st;
+
+                    if (rewrote_external) {
                         const std::string dumped = scene::dump_json(*parsed_gltf, 2);
                         if (auto st = write_text_file(assets_dir / filename, dumped); !st) {
                             return st;
@@ -1020,13 +1289,15 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
                     skel_bytes = *sz_res;
                 }
 
-                PackedAssetInfo info{
-                    .id = skel_id,
-                    .type = "skeleton",
-                    .source_uri = e.skeleton->uri,
-                    .packed_rel_path = rel_path,
-                    .byte_size = skel_bytes
-                };
+                PackedAssetInfo info{};
+                info.id = skel_id;
+                info.uuid = db_rec ? db_rec->uuid.to_string() : std::string{};
+                info.type = "skeleton";
+                info.source_uri = e.skeleton->uri;
+                info.packed_rel_path = rel_path;
+                info.content_hash = db_rec ? db_rec->meta.content_hash : 0ULL;
+                info.dependencies = collect_dep_uuids(db_rec);
+                info.byte_size = skel_bytes;
                 it = packed_skeletons.emplace(canon, info).first;
                 packed_list.push_back(std::move(info));
             }
@@ -1058,21 +1329,52 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
     manifest.set("entity_count", static_cast<uint64_t>(doc.entities.size()));
     manifest.set("camera_count", static_cast<uint64_t>(doc.cameras.size()));
     manifest.set("light_count", static_cast<uint64_t>(doc.lights.size()));
+    manifest.set("compression", options.compression_override
+        ? std::string(assets::texture_compression_to_string(*options.compression_override))
+        : std::string("per_asset"));
+
+    scene::JsonValue cstats = scene::JsonValue::make_object();
+    cstats.set("cooked_count", static_cast<uint64_t>(build_cooked_count));
+    cstats.set("skipped_up_to_date", static_cast<uint64_t>(build_skipped_count));
+    cstats.set("total_packed", static_cast<uint64_t>(packed_list.size()));
+    manifest.set("cook_stats", std::move(cstats));
 
     scene::JsonValue assets_arr = scene::JsonValue::make_array();
     for (const PackedAssetInfo& a : packed_list) {
         scene::JsonValue item = scene::JsonValue::make_object();
         item.set("id", std::format("{:016x}", a.id));
+        if (!a.uuid.empty()) {
+            item.set("uuid", a.uuid);
+        }
         item.set("type", a.type);
         item.set("source_uri", a.source_uri);
         item.set("packed_path", a.packed_rel_path);
+        if (a.content_hash != 0) {
+            item.set("content_hash", std::format("{:016x}", a.content_hash));
+        }
+        if (a.settings_hash != 0) {
+            item.set("settings_hash", std::format("{:016x}", a.settings_hash));
+        }
+        if (!a.format.empty()) {
+            item.set("format", a.format);
+        }
+        if (!a.dependencies.empty()) {
+            scene::JsonValue dep_arr = scene::JsonValue::make_array();
+            for (const std::string& dep_u : a.dependencies) {
+                dep_arr.push_back(dep_u);
+            }
+            item.set("dependencies", std::move(dep_arr));
+        }
         if (a.type == "mesh") {
             item.set("vertex_count", a.vertex_count);
             item.set("index_count", a.index_count);
+            item.set("byte_size", a.byte_size);
         } else if (a.type == "texture") {
             item.set("width", a.width);
             item.set("height", a.height);
+            item.set("mip_levels", a.mip_levels);
             item.set("srgb", a.srgb);
+            item.set("byte_size", a.byte_size);
         } else {
             item.set("byte_size", a.byte_size);
         }
@@ -1081,6 +1383,190 @@ Status cmd_build(const std::filesystem::path& scene_path, const std::filesystem:
     manifest.set("assets", std::move(assets_arr));
 
     return write_text_file(out_dir / "manifest.json", scene::dump_json(manifest, 2));
+}
+
+Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
+                                    const assets::CookOptions& options) {
+    const std::filesystem::path root = resolve_project_root_for_scene(scene_path);
+
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (auto st = db.scan(root, true); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const assets::AssetRecord* scene_rec = db.find_by_path(scene_path);
+    if (!scene_rec) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Scene not found in AssetDatabase: " + scene_path.string()));
+    }
+
+    assets::CookOptions eff = options;
+    core::JobSystem local_jobs;
+    if (!eff.job_system) {
+        eff.job_system = &local_jobs;
+    }
+    assets::AssetCooker cooker;
+    return cooker.cook_scene(db, scene_rec->uuid, eff);
+}
+
+Result<std::string> cmd_assets_scan(const std::filesystem::path& dir, bool json_output) {
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (auto st = db.scan(dir, true); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const auto list = db.list_all();
+    if (json_output) {
+        scene::JsonValue root = scene::JsonValue::make_object();
+        root.set("root", db.project_root().generic_string());
+        root.set("asset_count", static_cast<uint64_t>(list.size()));
+        scene::JsonValue arr = scene::JsonValue::make_array();
+        for (const assets::AssetRecord* rec : list) {
+            scene::JsonValue o = scene::JsonValue::make_object();
+            o.set("uuid", rec->uuid.to_string());
+            o.set("type", std::string(assets::asset_type_to_string(rec->type)));
+            o.set("path", rec->rel_path);
+            o.set("content_hash", std::format("{:016x}", rec->meta.content_hash));
+            o.set("settings_hash", std::format("{:016x}", rec->meta.settings_hash));
+            o.set("dependencies", static_cast<uint64_t>(rec->dependencies.size()));
+            o.set("dependents", static_cast<uint64_t>(rec->dependents.size()));
+            arr.push_back(std::move(o));
+        }
+        root.set("assets", std::move(arr));
+        return scene::dump_json(root, 2);
+    }
+
+    std::ostringstream oss;
+    oss << "Scanned " << list.size() << " assets under " << db.project_root().generic_string() << "\n";
+    for (const assets::AssetRecord* rec : list) {
+        oss << "  [" << assets::asset_type_to_string(rec->type) << "] "
+            << rec->rel_path << "  uuid=" << rec->uuid.to_string()
+            << "  deps=" << rec->dependencies.size() << "\n";
+    }
+    return oss.str();
+}
+
+Result<std::string> cmd_assets_list(const std::filesystem::path& dir,
+                                    std::optional<assets::AssetType> filter,
+                                    bool json_output) {
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (auto st = db.scan(dir, false); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const auto list = db.list_all(filter);
+    if (json_output) {
+        scene::JsonValue arr = scene::JsonValue::make_array();
+        for (const assets::AssetRecord* rec : list) {
+            scene::JsonValue o = scene::JsonValue::make_object();
+            o.set("uuid", rec->uuid.to_string());
+            o.set("type", std::string(assets::asset_type_to_string(rec->type)));
+            o.set("path", rec->rel_path);
+            if (rec->type == assets::AssetType::Texture) {
+                o.set("compression", std::string(assets::texture_compression_to_string(rec->meta.texture.compression)));
+                o.set("srgb", rec->meta.texture.srgb);
+            }
+            o.set("dependencies", static_cast<uint64_t>(rec->dependencies.size()));
+            arr.push_back(std::move(o));
+        }
+        return scene::dump_json(arr, 2);
+    }
+
+    std::ostringstream oss;
+    for (const assets::AssetRecord* rec : list) {
+        oss << rec->uuid.to_string() << "  "
+            << assets::asset_type_to_string(rec->type) << "  "
+            << rec->rel_path;
+        if (rec->type == assets::AssetType::Texture) {
+            oss << "  (" << assets::texture_compression_to_string(rec->meta.texture.compression)
+                << ", " << (rec->meta.texture.srgb ? "srgb" : "linear") << ")";
+        }
+        oss << "  deps=" << rec->dependencies.size() << "\n";
+    }
+    return oss.str();
+}
+
+Result<std::string> cmd_assets_deps(const std::filesystem::path& dir,
+                                    std::string_view uuid_or_path,
+                                    bool transitive,
+                                    bool reverse,
+                                    bool json_output) {
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (auto st = db.scan(dir, false); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const assets::AssetRecord* rec = db.find_by_uri_or_path(uuid_or_path, db.project_root());
+    if (!rec) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Asset not found for deps query: " + std::string(uuid_or_path)));
+    }
+
+    const std::vector<assets::AssetUuid> ids = reverse
+        ? db.dependents_of(rec->uuid, transitive)
+        : db.dependencies_of(rec->uuid, transitive);
+
+    if (json_output) {
+        scene::JsonValue root = scene::JsonValue::make_object();
+        root.set("uuid", rec->uuid.to_string());
+        root.set("path", rec->rel_path);
+        root.set("direction", reverse ? "dependents" : "dependencies");
+        root.set("transitive", transitive);
+        scene::JsonValue arr = scene::JsonValue::make_array();
+        for (const assets::AssetUuid& id : ids) {
+            if (const assets::AssetRecord* d = db.find_by_uuid(id)) {
+                scene::JsonValue o = scene::JsonValue::make_object();
+                o.set("uuid", d->uuid.to_string());
+                o.set("type", std::string(assets::asset_type_to_string(d->type)));
+                o.set("path", d->rel_path);
+                arr.push_back(std::move(o));
+            }
+        }
+        root.set("items", std::move(arr));
+        return scene::dump_json(root, 2);
+    }
+
+    std::ostringstream oss;
+    oss << (reverse ? "Dependents" : "Dependencies") << " of " << rec->rel_path
+        << " (" << rec->uuid.to_string() << "): " << ids.size() << "\n";
+    for (const assets::AssetUuid& id : ids) {
+        if (const assets::AssetRecord* d = db.find_by_uuid(id)) {
+            oss << "  [" << assets::asset_type_to_string(d->type) << "] "
+                << d->rel_path << " (" << d->uuid.to_string() << ")\n";
+        }
+    }
+    return oss.str();
+}
+
+Status cmd_assets_reimport(const std::filesystem::path& dir,
+                           std::string_view uuid_or_path,
+                           std::optional<assets::TextureImportSettings> tex_settings,
+                           std::optional<assets::MeshImportSettings> mesh_settings) {
+    assets::AssetDatabase db;
+    db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (auto st = db.scan(dir, true); !st) {
+        return st;
+    }
+
+    auto res = db.reimport(uuid_or_path, tex_settings, mesh_settings);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
 }
 
 int run_authoring_cli(int argc, char** argv) {
@@ -1362,19 +1848,327 @@ int run_authoring_cli(int argc, char** argv) {
             std::fprintf(stderr, "build requires <scene.stscene>\n");
             return 1;
         }
-        std::filesystem::path out_dir;
+        BuildOptions opts{};
         for (int i = 3; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--out" && i + 1 < argc) {
-                out_dir = argv[++i];
+            const std::string_view flag(argv[i]);
+            if (flag == "--out" && i + 1 < argc) {
+                opts.out_dir = argv[++i];
+            } else if (flag == "--cache" && i + 1 < argc) {
+                opts.cache_dir = argv[++i];
+            } else if (flag == "--compress" && i + 1 < argc) {
+                auto comp = assets::parse_texture_compression(argv[++i]);
+                if (!comp) {
+                    std::fprintf(stderr, "build failed: %s\n", comp.error().message.c_str());
+                    return 1;
+                }
+                opts.compression_override = *comp;
+            } else if (flag == "--force") {
+                opts.force_recook = true;
+            } else {
+                std::fprintf(stderr, "Unknown flag for build: %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return 1;
             }
         }
-        if (auto st = cmd_build(argv[2], out_dir); !st) {
+        if (auto st = cmd_build(argv[2], opts); !st) {
             std::fprintf(stderr, "build failed: %s\n", st.error().message.c_str());
             return 1;
         }
-        const std::filesystem::path resolved_out = resolve_build_out_dir(argv[2], out_dir);
+        const std::filesystem::path resolved_out = resolve_build_out_dir(argv[2], opts.out_dir);
         std::printf("Built scene bundle at %s\n", resolved_out.string().c_str());
         return 0;
+    }
+
+    if (cmd == "cook") {
+        if (argc < 3) {
+            std::fprintf(stderr, "cook requires <scene.stscene>\n");
+            return 1;
+        }
+        assets::CookOptions opts{};
+        bool json_out = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view flag(argv[i]);
+            if (flag == "--cache" && i + 1 < argc) {
+                opts.cache_dir = argv[++i];
+            } else if (flag == "--compress" && i + 1 < argc) {
+                auto comp = assets::parse_texture_compression(argv[++i]);
+                if (!comp) {
+                    std::fprintf(stderr, "cook failed: %s\n", comp.error().message.c_str());
+                    return 1;
+                }
+                opts.compression_override = *comp;
+            } else if (flag == "--force") {
+                opts.force_recook = true;
+            } else if (flag == "--json") {
+                json_out = true;
+            } else {
+                std::fprintf(stderr, "Unknown flag for cook: %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return 1;
+            }
+        }
+        auto res = cmd_cook(argv[2], opts);
+        if (!res) {
+            std::fprintf(stderr, "cook failed: %s\n", res.error().message.c_str());
+            return 1;
+        }
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("total_assets", static_cast<uint64_t>(res->stats.total_assets));
+            root.set("cooked_count", static_cast<uint64_t>(res->stats.cooked_count));
+            root.set("skipped_up_to_date", static_cast<uint64_t>(res->stats.skipped_up_to_date));
+            root.set("total_cooked_bytes", res->stats.total_cooked_bytes);
+            const std::string dumped = scene::dump_json(root, 2);
+            std::printf("%s\n", dumped.c_str());
+        } else {
+            std::printf("Cooked %u, skipped %u (total %u, %llu bytes)\n",
+                        res->stats.cooked_count,
+                        res->stats.skipped_up_to_date,
+                        res->stats.total_assets,
+                        static_cast<unsigned long long>(res->stats.total_cooked_bytes));
+        }
+        return 0;
+    }
+
+    if (cmd == "assets") {
+        if (argc < 3) {
+            std::fprintf(stderr,
+                "Usage: stratum assets <scan|list|deps|reimport> [options]\n"
+                "  scan [dir] [--json]\n"
+                "  list [dir] [--type mesh|texture|skeleton|audio|script|scene|buffer] [--json]\n"
+                "  deps [dir] <uuid_or_path> [--transitive|--direct] [--reverse] [--json]\n"
+                "  reimport [dir] <uuid_or_path> [--compression none|bc1|bc3|bc5] [--srgb true|false]\n"
+                "           [--mipmaps true|false] [--flip-y true|false] [--normal-map true|false]\n"
+                "           [--max-size N] [--scale F]\n");
+            return 1;
+        }
+        const std::string_view sub(argv[2]);
+
+        if (sub == "scan") {
+            std::filesystem::path dir = ".";
+            bool json_out = false;
+            for (int i = 3; i < argc; ++i) {
+                const std::string_view a(argv[i]);
+                if (a == "--json") json_out = true;
+                else if (!a.starts_with("-")) dir = a;
+            }
+            auto res = cmd_assets_scan(dir, json_out);
+            if (!res) {
+                std::fprintf(stderr, "assets scan failed: %s\n", res.error().message.c_str());
+                return 1;
+            }
+            std::fwrite(res->data(), 1, res->size(), stdout);
+            if (!res->empty() && res->back() != '\n') std::fputc('\n', stdout);
+            return 0;
+        }
+
+        if (sub == "list") {
+            std::filesystem::path dir = ".";
+            std::optional<assets::AssetType> filter;
+            bool json_out = false;
+            for (int i = 3; i < argc; ++i) {
+                const std::string_view a(argv[i]);
+                if (a == "--json") {
+                    json_out = true;
+                } else if (a == "--type" && i + 1 < argc) {
+                    const assets::AssetType t = assets::parse_asset_type(argv[++i]);
+                    if (t == assets::AssetType::Unknown) {
+                        std::fprintf(stderr, "Unknown asset type filter\n");
+                        return 1;
+                    }
+                    filter = t;
+                } else if (!a.starts_with("-")) {
+                    dir = a;
+                }
+            }
+            auto res = cmd_assets_list(dir, filter, json_out);
+            if (!res) {
+                std::fprintf(stderr, "assets list failed: %s\n", res.error().message.c_str());
+                return 1;
+            }
+            std::fwrite(res->data(), 1, res->size(), stdout);
+            if (!res->empty() && res->back() != '\n') std::fputc('\n', stdout);
+            return 0;
+        }
+
+        if (sub == "deps") {
+            std::vector<std::string> pos;
+            std::filesystem::path root_opt;
+            bool transitive = true;
+            bool reverse = false;
+            bool json_out = false;
+            for (int i = 3; i < argc; ++i) {
+                const std::string_view a(argv[i]);
+                if (a == "--json") json_out = true;
+                else if (a == "--transitive") transitive = true;
+                else if (a == "--direct") transitive = false;
+                else if (a == "--reverse") reverse = true;
+                else if (a == "--root" && i + 1 < argc) root_opt = argv[++i];
+                else if (!a.starts_with("-")) pos.emplace_back(a);
+            }
+            if (pos.empty()) {
+                std::fprintf(stderr, "assets deps requires [dir] <uuid_or_path>\n");
+                return 1;
+            }
+            std::filesystem::path dir = root_opt.empty() ? std::filesystem::path(".") : root_opt;
+            std::string target;
+            if (pos.size() >= 2) {
+                dir = pos[0];
+                target = pos[1];
+            } else {
+                target = pos[0];
+                if (root_opt.empty()) {
+                    std::error_code ec;
+                    const std::filesystem::path p(target);
+                    if (std::filesystem::is_regular_file(p, ec) && p.has_parent_path()) {
+                        dir = p.parent_path();
+                    }
+                }
+            }
+            auto res = cmd_assets_deps(dir, target, transitive, reverse, json_out);
+            if (!res) {
+                std::fprintf(stderr, "assets deps failed: %s\n", res.error().message.c_str());
+                return 1;
+            }
+            std::fwrite(res->data(), 1, res->size(), stdout);
+            if (!res->empty() && res->back() != '\n') std::fputc('\n', stdout);
+            return 0;
+        }
+
+        if (sub == "reimport") {
+            std::vector<std::string> pos;
+            std::filesystem::path root_opt;
+            std::optional<assets::TextureCompression> comp_opt;
+            std::optional<bool> srgb_opt;
+            std::optional<bool> mipmaps_opt;
+            std::optional<bool> flip_y_opt;
+            std::optional<bool> normal_map_opt;
+            std::optional<uint32_t> max_size_opt;
+            std::optional<float> scale_opt;
+
+            for (int i = 3; i < argc; ++i) {
+                const std::string_view a(argv[i]);
+                auto need_v = [&](std::string_view fl) -> const char* {
+                    if (i + 1 >= argc) {
+                        std::fprintf(stderr, "Missing value for %.*s\n", static_cast<int>(fl.size()), fl.data());
+                        return nullptr;
+                    }
+                    return argv[++i];
+                };
+                if (a == "--root") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    root_opt = v;
+                } else if (a == "--compression" || a == "--compress") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto c = assets::parse_texture_compression(v);
+                    if (!c) { std::fprintf(stderr, "%s\n", c.error().message.c_str()); return 1; }
+                    comp_opt = *c;
+                } else if (a == "--srgb") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto b = parse_bool_arg(v);
+                    if (!b) { std::fprintf(stderr, "%s\n", b.error().message.c_str()); return 1; }
+                    srgb_opt = *b;
+                } else if (a == "--mipmaps" || a == "--mips") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto b = parse_bool_arg(v);
+                    if (!b) { std::fprintf(stderr, "%s\n", b.error().message.c_str()); return 1; }
+                    mipmaps_opt = *b;
+                } else if (a == "--flip-y") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto b = parse_bool_arg(v);
+                    if (!b) { std::fprintf(stderr, "%s\n", b.error().message.c_str()); return 1; }
+                    flip_y_opt = *b;
+                } else if (a == "--normal-map") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto b = parse_bool_arg(v);
+                    if (!b) { std::fprintf(stderr, "%s\n", b.error().message.c_str()); return 1; }
+                    normal_map_opt = *b;
+                } else if (a == "--max-size") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    uint32_t ms = 0;
+                    const std::string_view sv(v);
+                    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ms);
+                    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+                        std::fprintf(stderr, "Invalid --max-size value: %s\n", v);
+                        return 1;
+                    }
+                    max_size_opt = ms;
+                } else if (a == "--scale" || a == "--mesh-scale") {
+                    const char* v = need_v(a); if (!v) return 1;
+                    auto f = parse_float_str(v);
+                    if (!f || *f <= 0.0f) { std::fprintf(stderr, "Invalid --scale value\n"); return 1; }
+                    scale_opt = *f;
+                } else if (!a.starts_with("-")) {
+                    pos.emplace_back(a);
+                } else {
+                    std::fprintf(stderr, "Unknown flag for assets reimport: %.*s\n",
+                                 static_cast<int>(a.size()), a.data());
+                    return 1;
+                }
+            }
+
+            if (pos.empty()) {
+                std::fprintf(stderr, "assets reimport requires [dir] <uuid_or_path>\n");
+                return 1;
+            }
+            std::filesystem::path dir = root_opt.empty() ? std::filesystem::path(".") : root_opt;
+            std::string target;
+            if (pos.size() >= 2) {
+                dir = pos[0];
+                target = pos[1];
+            } else {
+                target = pos[0];
+                if (root_opt.empty()) {
+                    std::error_code ec;
+                    const std::filesystem::path p(target);
+                    if (std::filesystem::is_regular_file(p, ec) && p.has_parent_path()) {
+                        dir = p.parent_path();
+                    }
+                }
+            }
+
+            // Load existing record first so unspecified flags preserve current .stmeta settings
+            assets::AssetDatabase db;
+            db.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+                return scene::extract_scene_dependencies(sp);
+            });
+            if (auto st = db.scan(dir, true); !st) {
+                std::fprintf(stderr, "assets reimport failed: %s\n", st.error().message.c_str());
+                return 1;
+            }
+            const assets::AssetRecord* rec = db.find_by_uri_or_path(target, db.project_root());
+            if (!rec) {
+                std::fprintf(stderr, "assets reimport failed: asset not found: %s\n", target.c_str());
+                return 1;
+            }
+
+            std::optional<assets::TextureImportSettings> tset;
+            std::optional<assets::MeshImportSettings> mset;
+            if (rec->type == assets::AssetType::Texture) {
+                assets::TextureImportSettings s = rec->meta.texture;
+                if (comp_opt) s.compression = *comp_opt;
+                if (srgb_opt) s.srgb = *srgb_opt;
+                if (mipmaps_opt) s.generate_mipmaps = *mipmaps_opt;
+                if (flip_y_opt) s.flip_y = *flip_y_opt;
+                if (normal_map_opt) s.is_normal_map = *normal_map_opt;
+                if (max_size_opt) s.max_size = *max_size_opt;
+                tset = s;
+            } else if (rec->type == assets::AssetType::Mesh) {
+                assets::MeshImportSettings s = rec->meta.mesh;
+                if (scale_opt) s.mesh_scale = *scale_opt;
+                mset = s;
+            }
+
+            if (auto st = cmd_assets_reimport(dir, rec->uuid.to_string(), tset, mset); !st) {
+                std::fprintf(stderr, "assets reimport failed: %s\n", st.error().message.c_str());
+                return 1;
+            }
+            std::printf("Reimported %s (%s)\n", rec->rel_path.c_str(), rec->uuid.to_string().c_str());
+            return 0;
+        }
+
+        std::fprintf(stderr, "Unknown assets subcommand: %.*s\n", static_cast<int>(sub.size()), sub.data());
+        return 1;
     }
 
     std::fprintf(stderr, "Unknown command: %.*s\n", static_cast<int>(cmd.size()), cmd.data());

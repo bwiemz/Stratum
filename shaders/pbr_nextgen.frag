@@ -130,7 +130,12 @@ void main() {
 
     if ((ubo.nextgen_flags & 1u) != 0u) {
         albedo_tex = texture(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], in_uv).rgb;
-        normal_ts = texture(bindless_textures[nonuniformEXT(mat.normal_tex_idx)], in_uv).xyz * 2.0 - 1.0;
+        vec3 n_raw = texture(bindless_textures[nonuniformEXT(mat.normal_tex_idx)], in_uv).xyz;
+        vec2 n_xy = n_raw.xy * 2.0 - 1.0;
+        float n_z = (n_raw.z <= 0.001)
+            ? sqrt(max(0.0, 1.0 - dot(n_xy, n_xy)))
+            : (n_raw.z * 2.0 - 1.0);
+        normal_ts = vec3(n_xy, n_z);
         orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv).rgb;
         emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv).rgb;
     }

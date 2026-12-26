@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/animation/animation_system.hpp"
+#include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/error.hpp"
@@ -190,6 +191,7 @@ private:
     struct StagedSubsystems;
 
     void unload_active_scene() noexcept;
+    void ensure_owned_asset_database(const std::filesystem::path& dir_or_file);
     [[nodiscard]] Result<StagedSubsystems> stage_scene_subsystems(
         const scene::SceneDocument& doc,
         const std::filesystem::path& base_dir,
@@ -210,6 +212,8 @@ private:
     std::unique_ptr<core::JobSystem> job_system_;
     platform::PlatformWindow window_{};
     platform::InputSystem input_{};
+    assets::AssetDatabase owned_asset_db_{};
+    bool using_owned_asset_db_ = false;
     assets::AssetRegistry assets_{};
     ecs::World world_{};
     physics::PhysicsWorld physics_{};

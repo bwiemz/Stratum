@@ -1,9 +1,13 @@
 #pragma once
 
+#include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/scene/scene.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +27,13 @@ struct AddEntityOptions {
 
     bool has_physics = false;
     scene::ScenePhysics physics{};
+};
+
+struct BuildOptions {
+    std::filesystem::path out_dir;
+    std::filesystem::path cache_dir;
+    std::optional<assets::TextureCompression> compression_override;
+    bool force_recook = false;
 };
 
 [[nodiscard]] Status cmd_init(const std::filesystem::path& dir,
@@ -46,6 +57,26 @@ struct AddEntityOptions {
 
 [[nodiscard]] Status cmd_build(const std::filesystem::path& scene_path,
                                const std::filesystem::path& out_dir = {});
+[[nodiscard]] Status cmd_build(const std::filesystem::path& scene_path,
+                               const BuildOptions& options);
+
+[[nodiscard]] Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
+                                                  const assets::CookOptions& options = {});
+
+[[nodiscard]] Result<std::string> cmd_assets_scan(const std::filesystem::path& dir,
+                                                  bool json_output = false);
+[[nodiscard]] Result<std::string> cmd_assets_list(const std::filesystem::path& dir,
+                                                  std::optional<assets::AssetType> filter = std::nullopt,
+                                                  bool json_output = false);
+[[nodiscard]] Result<std::string> cmd_assets_deps(const std::filesystem::path& dir,
+                                                  std::string_view uuid_or_path,
+                                                  bool transitive = true,
+                                                  bool reverse = false,
+                                                  bool json_output = false);
+[[nodiscard]] Status cmd_assets_reimport(const std::filesystem::path& dir,
+                                         std::string_view uuid_or_path,
+                                         std::optional<assets::TextureImportSettings> tex_settings,
+                                         std::optional<assets::MeshImportSettings> mesh_settings);
 
 int run_authoring_cli(int argc, char** argv);
 

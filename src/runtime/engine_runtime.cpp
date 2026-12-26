@@ -19,7 +19,13 @@ namespace stratum::runtime {
 namespace {
 
 std::filesystem::path resolve_uri_path(std::string_view uri,
-                                       const std::filesystem::path& base_dir) {
+                                       const std::filesystem::path& base_dir,
+                                       const assets::AssetDatabase* db = nullptr) {
+    if (uri.starts_with("asset://") && db) {
+        if (auto resolved = db->resolve_uri(uri, base_dir)) {
+            return *resolved;
+        }
+    }
     std::string_view raw = uri;
     if (raw.starts_with("file://")) {
         raw.remove_prefix(7);
@@ -29,6 +35,32 @@ std::filesystem::path resolve_uri_path(std::string_view uri,
         p = base_dir / p;
     }
     return p;
+}
+
+std::filesystem::path resolve_runtime_asset_root(const std::filesystem::path& dir_or_file) {
+    if (dir_or_file.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path base = std::filesystem::is_directory(dir_or_file, ec)
+        ? dir_or_file
+        : dir_or_file.parent_path();
+    if (base.empty()) {
+        base = std::filesystem::current_path(ec);
+    }
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(base, ec);
+    if (!ec) {
+        base = canon;
+    }
+    const std::filesystem::path tmp_root = std::filesystem::weakly_canonical(
+        std::filesystem::temp_directory_path(ec), ec);
+    if (base.filename() == "scenes" && base.has_parent_path()) {
+        const std::filesystem::path parent = base.parent_path();
+        if (parent != parent.root_path() && parent != tmp_root) {
+            return parent;
+        }
+    }
+    return base;
 }
 
 bool is_native_script_module(std::string_view kind, const std::filesystem::path& path) noexcept {
@@ -53,7 +85,7 @@ struct EngineRuntime::StagedSubsystems {
 
     struct StagedAudioStream {
         std::string uri;
-        std::filesystem::path base_dir;
+        std::filesystem::path resolved_path;
     };
 
     struct StagedScript {
@@ -77,6 +109,27 @@ EngineRuntime::~EngineRuntime() {
     shutdown();
 }
 
+void EngineRuntime::ensure_owned_asset_database(const std::filesystem::path& dir_or_file) {
+    if (assets_.asset_database() != nullptr && !using_owned_asset_db_) {
+        return; // External AssetDatabase explicitly attached by caller (e.g. EditorApp)
+    }
+    const std::filesystem::path root = resolve_runtime_asset_root(dir_or_file);
+    if (root.empty()) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return;
+    }
+    owned_asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    if (owned_asset_db_.scan(root, false)) {
+        assets_.set_asset_database(&owned_asset_db_);
+        using_owned_asset_db_ = true;
+    }
+}
+
 Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     const scene::SceneDocument& doc,
     const std::filesystem::path& base_dir,
@@ -93,7 +146,7 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     for (const scene::SceneEntity& se : doc.entities) {
         if (config_.enable_animation && se.skeleton) {
             if (seen_skeletons.insert(se.skeleton->uri).second) {
-                const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir);
+                const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir, assets_.asset_database());
                 auto sk_res = animation::load_gltf_skinned(p);
                 if (!sk_res) {
                     return std::unexpected(sk_res.error());
@@ -110,7 +163,7 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
             const std::string key = (se.audio->streamed ? "S:" : "C:") + se.audio->uri;
             if (seen_audio.insert(key).second) {
                 if (se.audio->streamed) {
-                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir);
+                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir, assets_.asset_database());
                     audio::StreamingAudioSource probe;
                     if (auto st = probe.open(p); !st) {
                         return std::unexpected(st.error());
@@ -118,10 +171,13 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                     probe.close();
                     staged.audio_streams.push_back(StagedSubsystems::StagedAudioStream{
                         se.audio->uri,
-                        base_dir
+                        p
                     });
                 } else {
-                    auto clip_res = audio::load_audio_clip(se.audio->uri, base_dir);
+                    const std::string resolved_audio_uri = se.audio->uri.starts_with("asset://")
+                        ? resolve_uri_path(se.audio->uri, base_dir, assets_.asset_database()).string()
+                        : se.audio->uri;
+                    auto clip_res = audio::load_audio_clip(resolved_audio_uri, base_dir);
                     if (!clip_res) {
                         return std::unexpected(clip_res.error());
                     }
@@ -135,7 +191,7 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
 
         if (config_.enable_scripts && se.script) {
             has_script_binding = true;
-            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir);
+            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir, assets_.asset_database());
             const bool is_mod = is_native_script_module(se.script->kind, p);
             auto [it, inserted] = seen_scripts.emplace(se.script->uri, is_mod);
             if (!inserted) {
@@ -292,7 +348,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             (void)audio_->register_clip(clip.uri, std::move(clip.clip));
         }
         for (const auto& stream : staged.audio_streams) {
-            if (auto st = audio_->register_stream_asset(stream.uri, stream.base_dir); !st) {
+            if (auto st = audio_->register_stream_path(stream.uri, stream.resolved_path); !st) {
                 return std::unexpected(st.error());
             }
         }
@@ -445,6 +501,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     scene::StagedScene initial_staged;
     StagedSubsystems initial_subsystems;
     if (!config_.scene_path.empty()) {
+        ensure_owned_asset_database(config_.scene_path);
         auto staged_res = scene::StagedScene::stage_file(config_.scene_path, assets_, true);
         if (!staged_res) {
             shutdown();
@@ -629,6 +686,42 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
+    // If no external AssetDatabase is bound, dry-scan the incoming scene's project root into
+    // a candidate AssetDatabase so `asset://<uuid>` URIs resolve without mutating the active
+    // scene's database if Phase 1 staging fails.
+    const bool manage_owned_db = (assets_.asset_database() == nullptr || using_owned_asset_db_);
+    std::unique_ptr<assets::AssetDatabase> candidate_db;
+    const assets::AssetDatabase* prev_db = assets_.asset_database();
+    struct DbRestoreGuard {
+        assets::AssetRegistry* reg = nullptr;
+        const assets::AssetDatabase* prev = nullptr;
+        bool armed = false;
+        ~DbRestoreGuard() noexcept {
+            if (armed && reg) {
+                reg->set_asset_database(prev);
+            }
+        }
+    } db_restore{&assets_, prev_db, false};
+
+    if (manage_owned_db) {
+        const std::filesystem::path hint = !source_path.empty() ? source_path : base_dir;
+        const std::filesystem::path next_root = resolve_runtime_asset_root(hint);
+        std::error_code ec;
+        if (!next_root.empty() && std::filesystem::exists(next_root, ec) &&
+            std::filesystem::is_directory(next_root, ec)) {
+            candidate_db = std::make_unique<assets::AssetDatabase>();
+            candidate_db->set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+                return scene::extract_scene_dependencies(sp);
+            });
+            if (candidate_db->scan(next_root, false)) {
+                assets_.set_asset_database(candidate_db.get());
+                db_restore.armed = true;
+            } else {
+                candidate_db.reset();
+            }
+        }
+    }
+
     // Phase 1 (Stage): Validate document, resolve all meshes & 4 PBR textures under RAII
     // asset rollback, and dry-stage ALL subsystem payloads (skeletons, audio clips/streams,
     // compiled VM scripts / native modules, and subsystem initialization) BEFORE touching
@@ -730,6 +823,13 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             unload_active_scene();
             return st;
         }
+    }
+
+    if (candidate_db) {
+        owned_asset_db_ = std::move(*candidate_db);
+        assets_.set_asset_database(&owned_asset_db_);
+        using_owned_asset_db_ = true;
+        db_restore.armed = false;
     }
 
     if (hooks_.on_scene_loaded) {
@@ -943,6 +1043,11 @@ void EngineRuntime::shutdown() noexcept {
     physics_.clear();
     world_.clear();
     assets_.clear();
+    if (using_owned_asset_db_) {
+        assets_.set_asset_database(nullptr);
+        owned_asset_db_.clear();
+        using_owned_asset_db_ = false;
+    }
 
     if (window_.is_initialized()) {
         window_.shutdown();

@@ -1,4 +1,7 @@
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/texture.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
@@ -1892,6 +1895,382 @@ scene "BrokenWav" {
         app.shutdown();
     }
     expect_valid_nonuniform_ppm(ed_ppm, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank3_grand_e2e_relocatable_bundle_and_editor) {
+    TempDir tmp("rank3_grand_e2e");
+    const fs::path proj_dir = tmp.path / "my_game_proj";
+    const fs::path dist_dir = tmp.path / "dist_initial";
+    const fs::path moved_dist = tmp.path / "relocated_somewhere_else" / "standalone_game";
+    const fs::path run_ppm = tmp.path / "moved_run.ppm";
+    const fs::path ed_ppm = tmp.path / "moved_editor.ppm";
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string h = "P6\n16 16\n255\n";
+        std::vector<uint8_t> out(h.begin(), h.end());
+        for (int i = 0; i < 256; ++i) { out.push_back(r); out.push_back(g); out.push_back(b); }
+        return out;
+    };
+    auto make_wav = []() {
+        std::vector<uint8_t> w(44u + 3200u, 0u);
+        auto w32 = [&](size_t o, uint32_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+            w[o + 2] = uint8_t((v >> 16) & 0xFFu); w[o + 3] = uint8_t((v >> 24) & 0xFFu);
+        };
+        auto w16 = [&](size_t o, uint16_t v) {
+            w[o] = uint8_t(v & 0xFFu); w[o + 1] = uint8_t((v >> 8) & 0xFFu);
+        };
+        w[0] = 'R'; w[1] = 'I'; w[2] = 'F'; w[3] = 'F'; w32(4, uint32_t(w.size() - 8));
+        w[8] = 'W'; w[9] = 'A'; w[10] = 'V'; w[11] = 'E';
+        w[12] = 'f'; w[13] = 'm'; w[14] = 't'; w[15] = ' '; w32(16, 16);
+        w16(20, 1); w16(22, 1); w32(24, 48000); w32(28, 96000); w16(32, 2); w16(34, 16);
+        w[36] = 'd'; w[37] = 'a'; w[38] = 't'; w[39] = 'a'; w32(40, 3200);
+        return w;
+    };
+
+    // 1. Scaffold fresh project via `stratum init`
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "init", proj_dir.string(), "--name", "Rank3Game"}), 0);
+    const fs::path scene_path = proj_dir / "scenes" / "main.stscene";
+    STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+
+    // 2. Author multi-dir sRGB+linear textures (0.4/0.5), rigged .gltf + external .bin, WAV, .stscript, custom .obj
+    fs::create_directories(proj_dir / "assets" / "scripts");
+    fs::create_directories(proj_dir / "assets" / "meshes");
+    fs::create_directories(proj_dir / "assets" / "rigs");
+    write_bin(proj_dir / "assets" / "dir_a" / "tex.ppm", make_ppm(225, 85, 50));
+    write_bin(proj_dir / "assets" / "dir_b" / "tex.ppm", make_ppm(128, 128, 255));
+    write_bin(proj_dir / "assets" / "audio" / "hum.wav", make_wav());
+    write_file_text(proj_dir / "assets" / "scripts" / "pulse.stscript",
+                    "var ticks = 0.0\non_update { ticks = ticks + 1.0 }\n");
+    write_file_text(proj_dir / "assets" / "meshes" / "pedestal.obj",
+                    "v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 1 0\nf 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\n");
+
+    {
+        std::vector<uint8_t> bin;
+        auto append = [&](const void* p, size_t sz) -> size_t {
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(p);
+            bin.insert(bin.end(), b, b + sz);
+            return off;
+        };
+        const float pos[9] = {-0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.5f, 0.0f};
+        const float norm[9] = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+        const uint8_t joints[12] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+        const float weights[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        const uint16_t idx[3] = {0, 1, 2};
+        const float ibms[32] = {
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1
+        };
+        const float times[2] = {0.0f, 1.0f};
+        const float rots[8] = {0, 0, 0, 1, 0, 0, 0.70710678f, 0.70710678f};
+        const size_t op = append(pos, sizeof(pos));
+        const size_t on = append(norm, sizeof(norm));
+        const size_t oj = append(joints, sizeof(joints));
+        const size_t ow = append(weights, sizeof(weights));
+        const size_t oi = append(idx, sizeof(idx));
+        while (bin.size() % 4 != 0) bin.push_back(0);
+        const size_t oibm = append(ibms, sizeof(ibms));
+        const size_t ot = append(times, sizeof(times));
+        const size_t orot = append(rots, sizeof(rots));
+        write_bin(proj_dir / "assets" / "rigs" / "guard.bin", bin);
+        const std::string gltf = std::string(R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": "guard.bin", "byteLength": )") + std::to_string(bin.size()) + R"( }],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": )" + std::to_string(op) + R"(, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(on) + R"(, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oj) + R"(, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(ow) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oi) + R"(, "byteLength": 6 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oibm) + R"(, "byteLength": 128 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(ot) + R"(, "byteLength": 8 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(orot) + R"(, "byteLength": 32 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" },
+    { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
+    { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" },
+    { "bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4" },
+    { "bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR" },
+    { "bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC4" }
+  ],
+  "nodes": [
+    { "name": "Root", "children": [1] },
+    { "name": "Top", "translation": [0.0, 1.0, 0.0] },
+    { "name": "Mesh", "mesh": 0, "skin": 0 }
+  ],
+  "skins": [{ "inverseBindMatrices": 5, "joints": [0, 1] }],
+  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }, "indices": 4 }] }],
+  "animations": [{ "name": "Idle", "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }], "samplers": [{ "input": 6, "interpolation": "LINEAR", "output": 7 }] }]
+})";
+        write_file_text(proj_dir / "assets" / "rigs" / "guard.gltf", gltf);
+    }
+
+    // 3. Initial `stratum assets scan` so pedestal.obj gets a persistent UUID, then reference it via asset://<uuid>
+    std::string scan_out;
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "assets", "scan", proj_dir.string()}, {}, &scan_out), 0);
+    auto pedestal_meta = stratum::assets::load_asset_meta(
+        stratum::assets::meta_path_for(proj_dir / "assets" / "meshes" / "pedestal.obj"));
+    STRATUM_EXPECT_TRUE(pedestal_meta.has_value());
+    if (!pedestal_meta) return;
+    const std::string pedestal_uri = pedestal_meta->uuid.to_uri();
+
+    write_file_text(scene_path, std::string(R"stscene(
+scene "Rank3GrandE2E" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 0.96, 0.9], intensity: 3.5 }
+  entity "Pedestal" {
+    pos: [0, -1.5, 0]
+    scale: [6, 1, 6]
+    mesh: ")stscene") + pedestal_uri + R"stscene("
+    material: { albedo: [0.85, 0.85, 0.85], roughness: 0.5, metallic: 0.1 }
+  }
+  entity "DrivenCapsule" {
+    pos: [-2.0, 0.5, 0]
+    mesh: "proc://capsule"
+    material: { albedo: [1, 1, 1], roughness: 0.4, metallic: 0.15, albedo_tex: "../assets/dir_a/tex.ppm", orm_tex: "../assets/dir_a/tex.ppm", normal_tex: "../assets/dir_b/tex.ppm" }
+    physics: { body: dynamic, mass: 1.0, restitution: 0.8, friction: 0.0, linear_damping: 0.0, angular_damping: 0.0, shape: capsule, radius: 0.5, half_height: 0.5 }
+    audio: { uri: "../assets/audio/hum.wav", volume: 0.4, looping: true, playing: true }
+    script: { uri: "../assets/scripts/pulse.stscript", kind: "vm", enabled: true }
+  }
+  entity "TargetSphere" {
+    pos: [0.0, 0.5, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.75, 0.95], roughness: 0.3, metallic: 0.25 }
+    physics: { body: dynamic, mass: 1.0, restitution: 0.8, friction: 0.0, linear_damping: 0.0, angular_damping: 0.0, shape: sphere, radius: 0.5 }
+  }
+  entity "RiggedGuard" {
+    pos: [3.0, 0.0, -1.0]
+    skeleton: { uri: "../assets/rigs/guard.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+}
+)stscene");
+
+    // Re-scan to capture scene deps, verify deps, and reimport dir_a/tex.ppm with BC3 compression!
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "assets", "scan", proj_dir.string()}), 0);
+    std::string deps_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "assets", "deps", proj_dir.string(), "scenes/main.stscene", "--transitive"
+    }, {}, &deps_out), 0);
+    STRATUM_EXPECT_TRUE(deps_out.find("guard.bin") != std::string::npos);
+
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "assets", "reimport", proj_dir.string(), "assets/dir_a/tex.ppm", "--compression", "bc3"
+    }), 0);
+
+    // 4. Incremental `stratum cook` (1st cooks all, 2nd skips all!)
+    std::string cook1_out;
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "cook", scene_path.string(), "--json"}, {}, &cook1_out), 0);
+    auto cook1_j = stratum::scene::parse_json(cook1_out);
+    STRATUM_EXPECT_TRUE(cook1_j.has_value());
+    if (cook1_j) {
+        STRATUM_EXPECT_TRUE(cook1_j->find("cooked_count")->number_val >= 6.0);
+        STRATUM_EXPECT_EQ(static_cast<int>(cook1_j->find("skipped_up_to_date")->number_val), 0);
+    }
+
+    std::string cook2_out;
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "cook", scene_path.string(), "--json"}, {}, &cook2_out), 0);
+    auto cook2_j = stratum::scene::parse_json(cook2_out);
+    STRATUM_EXPECT_TRUE(cook2_j.has_value());
+    if (cook2_j) {
+        STRATUM_EXPECT_EQ(static_cast<int>(cook2_j->find("cooked_count")->number_val), 0);
+        STRATUM_EXPECT_TRUE(cook2_j->find("skipped_up_to_date")->number_val >= 6.0);
+    }
+
+    // 5. Regression #2: `stratum run` directly on a scene using `asset://<uuid>` URIs
+    //    across mesh, texture, skeleton, audio (both clip & stream), and script — even after move_asset!
+    {
+        stratum::assets::AssetDatabase move_db;
+        STRATUM_EXPECT_TRUE(move_db.scan(proj_dir, true).has_value());
+        const auto* tex_rec = move_db.find_by_path("assets/dir_a/tex.ppm");
+        const auto* rig_rec = move_db.find_by_path("assets/rigs/guard.gltf");
+        const auto* aud_rec = move_db.find_by_path("assets/audio/hum.wav");
+        const auto* scr_rec = move_db.find_by_path("assets/scripts/pulse.stscript");
+        STRATUM_EXPECT_TRUE(tex_rec && rig_rec && aud_rec && scr_rec);
+        if (tex_rec && rig_rec && aud_rec && scr_rec) {
+            const std::string tex_uri = tex_rec->uuid.to_uri();
+            const std::string rig_uri = rig_rec->uuid.to_uri();
+            const std::string aud_uri = aud_rec->uuid.to_uri();
+            const std::string scr_uri = scr_rec->uuid.to_uri();
+
+            // Write uuid_direct.stscene referencing moved & unmoved assets purely via asset://<uuid>
+            const fs::path uuid_scene = proj_dir / "scenes" / "uuid_direct.stscene";
+            write_file_text(uuid_scene, std::string(R"stscene(
+scene "UuidDirectRun" {
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Pedestal" {
+    pos: [0, -1, 0]
+    mesh: ")stscene") + pedestal_uri + R"stscene("
+    material: { albedo: [1, 1, 1], albedo_tex: ")stscene" + tex_uri + R"stscene(" }
+    audio: { uri: ")stscene" + aud_uri + R"stscene(", volume: 0.3, looping: true, playing: true }
+    script: { uri: ")stscene" + scr_uri + R"stscene(", kind: "vm", enabled: true }
+  }
+  entity "Guard" {
+    pos: [2, 0, 0]
+    skeleton: { uri: ")stscene" + rig_uri + R"stscene(", clip: 0, playing: true }
+  }
+}
+)stscene");
+
+            // Move pedestal mesh to a new subdirectory after writing uuid_direct.stscene
+            STRATUM_EXPECT_TRUE(
+                move_db.move_asset("assets/meshes/pedestal.obj", "assets/meshes/moved/pedestal_v2.obj").has_value());
+
+            std::string uuid_run_out;
+            STRATUM_EXPECT_EQ(run_process({
+                STRATUM_CLI_BIN, "run", uuid_scene.string(),
+                "--headless", "--nextgen", "--frames", "5"
+            }, {}, &uuid_run_out), 0);
+            STRATUM_EXPECT_TRUE(uuid_run_out.find("live_bytes=0") != std::string::npos);
+
+            // Move pedestal back to original path for subsequent build checks
+            STRATUM_EXPECT_TRUE(
+                move_db.move_asset("assets/meshes/moved/pedestal_v2.obj", "assets/meshes/pedestal.obj").has_value());
+            std::error_code rm_ec;
+            fs::remove(uuid_scene, rm_ec);
+        }
+    }
+
+    // 5b. Regression #3: Repeated `stratum build` into `<proj_dir>/dist` MUST NOT pollute dist/ with .stmeta!
+    {
+        const fs::path in_proj_dist = proj_dir / "dist";
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "build", scene_path.string(), "--out", in_proj_dist.string()
+        }), 0);
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "build", scene_path.string(), "--out", in_proj_dist.string()
+        }), 0);
+
+        size_t stmeta_in_dist = 0;
+        for (const auto& ent : fs::recursive_directory_iterator(in_proj_dist)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".stmeta") {
+                ++stmeta_in_dist;
+            }
+        }
+        STRATUM_EXPECT_EQ(stmeta_in_dist, 0u);
+        std::error_code rm_ec;
+        fs::remove_all(in_proj_dist, rm_ec);
+    }
+
+    // 5c. Build standalone bundle via `stratum build`
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", scene_path.string(), "--out", dist_dir.string()
+    }), 0);
+    STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "main.stscene"));
+    STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "manifest.json"));
+
+    const std::string manifest_txt = read_file_text(dist_dir / "manifest.json");
+    STRATUM_EXPECT_TRUE(manifest_txt.find("\"bc3\"") != std::string::npos);
+    STRATUM_EXPECT_TRUE(manifest_txt.find("\"uuid\"") != std::string::npos);
+
+    // 6. Move dist_dir to a BRAND-NEW path AND DELETE THE ENTIRE ORIGINAL PROJECT DIRECTORY!
+    {
+        std::error_code ec;
+        fs::create_directories(moved_dist.parent_path(), ec);
+        fs::rename(dist_dir, moved_dist, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(proj_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(proj_dir));
+        STRATUM_EXPECT_FALSE(fs::exists(dist_dir));
+    }
+
+    // 7. Execute moved standalone bundle via `stratum run --headless --nextgen --frames 30 --dump-ppm`
+    const fs::path moved_scene = moved_dist / "main.stscene";
+    std::string run_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", moved_scene.string(),
+        "--headless", "--nextgen", "--frames", "30",
+        "--dump-ppm", run_ppm.string()
+    }, {}, &run_out), 0);
+    STRATUM_EXPECT_TRUE(run_out.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(run_ppm, 1280, 720);
+
+    // 8. Open moved standalone bundle in headless EditorApp:
+    //    Asset Browser + broken external edit rollback (0.2/Rank 2) + Play mode (0.1/0.7/Rank 1) + Evict Unused
+    {
+        const std::string valid_moved_txt = read_file_text(moved_scene);
+
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 1280;
+        ecfg.height = 720;
+        ecfg.scene_path = moved_scene;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = true;
+        ecfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+        if (!app.is_initialized()) return;
+        STRATUM_EXPECT_TRUE(app.asset_database().asset_count() >= 5u);
+
+        app.select_entity("DrivenCapsule");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const stratum::ecs::Entity cap_ent = app.selected_entity();
+
+        // Broken external edit -> step_frame survives with "Reload failed:" & undamaged handle
+        write_file_text(moved_scene, R"stscene(
+scene "Broken" {
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 0, 0] }
+  entity "Missing" { mesh: "missing_mesh_after_move.obj" }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(moved_scene, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.status_message().starts_with("Reload failed:"));
+        STRATUM_EXPECT_EQ(app.selected_entity(), cap_ent);
+
+        // Revert back to valid moved scene -> error clears cleanly
+        write_file_text(moved_scene, valid_moved_txt);
+        {
+            std::error_code ec;
+            fs::last_write_time(moved_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Ready"));
+
+        // Enter Play mode: 30 FPS fixed-step 10 N force -> exact 0.1 + 0.7 momentum conservation
+        app.set_sim_running(true);
+        const uint32_t cap_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(cap_ent)->body_handle;
+        const uint32_t sph_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(
+            app.entity_map().entities.at("TargetSphere"))->body_handle;
+        for (int f = 0; f < 30; ++f) {
+            app.physics().apply_force(cap_body, stratum::Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.physics().body_linear_velocity(sph_body).x > 2.0f);
+        STRATUM_EXPECT_NEAR(
+            app.physics().body_linear_velocity(cap_body).x + app.physics().body_linear_velocity(sph_body).x,
+            10.0f, 1e-2f);
+
+        // Load unused texture -> upload -> Evict Unused drops it from CPU & GPU
+        auto extra_tex = app.assets().load_texture("tex://checker", {}, true);
+        STRATUM_EXPECT_TRUE(extra_tex.has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        uint32_t gpu_ev = 0;
+        const auto ev = app.evict_unused_assets(&gpu_ev);
+        STRATUM_EXPECT_TRUE(ev.evicted_textures >= 1u);
+        STRATUM_EXPECT_TRUE(gpu_ev >= 1u);
+        STRATUM_EXPECT_EQ(app.assets().get_texture(*extra_tex), nullptr);
+
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ed_ppm).has_value());
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ed_ppm, 1280, 720);
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }

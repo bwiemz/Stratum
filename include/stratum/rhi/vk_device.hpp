@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -125,6 +126,14 @@ private:
     uint64_t allocated_bytes_ = 0;
 };
 
+struct ImageMipCopy {
+    uint32_t mip_level = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    size_t data_offset = 0;
+    size_t data_size = 0;
+};
+
 struct VkContextConfig {
     std::string app_name = "Stratum";
     bool enable_validation = false;
@@ -179,6 +188,13 @@ public:
                                            size_t byte_size,
                                            bool generate_mipmaps = true);
 
+    // Uploads pre-generated mip levels (including BC1/BC3/BC5 block-compressed mipchains)
+    // via multi-region vkCmdCopyBufferToImage without calling vkCmdBlitImage.
+    [[nodiscard]] Status upload_image_mips(GpuImage& dst_image,
+                                           const void* data,
+                                           size_t total_byte_size,
+                                           std::span<const ImageMipCopy> mips);
+
     void destroy_image(GpuImage& img) noexcept;
 
     [[nodiscard]] Status immediate_submit(const std::function<void(VkCommandBuffer)>& fn);
@@ -194,6 +210,7 @@ public:
     [[nodiscard]] bool has_memory_budget() const noexcept { return has_memory_budget_; }
     [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
+    [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] GpuAllocator& allocator() noexcept { return allocator_; }
     [[nodiscard]] const GpuAllocator& allocator() const noexcept { return allocator_; }
@@ -213,6 +230,7 @@ private:
     bool has_memory_budget_ = false;
     bool has_swapchain_ = false;
     bool has_bindless_textures_ = false;
+    bool has_texture_compression_bc_ = false;
 };
 
 } // namespace stratum::rhi

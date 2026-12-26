@@ -29,7 +29,10 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  set <scene.stscene> <ent> <key> <val>  Modify an entity property\n"
         "  remove <scene.stscene> <entity>        Remove an entity from a .stscene file\n"
         "  validate <scene.stscene>               Validate scene schema and references\n"
-        "  build <scene.stscene> [--out <dir>]    Pack scene and meshes into .stmesh bundle\n\n"
+        "  assets <scan|list|deps|reimport> ...   Manage asset UUIDs, .stmeta sidecars, and dependency graph\n"
+        "  cook <scene.stscene> [--cache <dir>]   Incrementally cook scene assets into cache\n"
+        "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
+        "                                         Build relocatable standalone bundle with cooked assets\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen]\n"
@@ -97,7 +100,8 @@ bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
 
 bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
-           cmd == "set" || cmd == "remove" || cmd == "validate" || cmd == "build";
+           cmd == "set" || cmd == "remove" || cmd == "validate" ||
+           cmd == "build" || cmd == "cook" || cmd == "assets";
 }
 
 int cmd_run_scene(int argc, char** argv) {

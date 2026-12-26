@@ -40,6 +40,8 @@ public:
     ClipId register_clip(std::string_view uri, AudioClip clip);
     [[nodiscard]] Result<ClipId> register_stream_asset(std::string_view uri,
                                                        const std::filesystem::path& base_dir = {});
+    [[nodiscard]] Result<ClipId> register_stream_path(std::string_view uri,
+                                                      const std::filesystem::path& resolved_path);
     [[nodiscard]] const AudioClip* get_clip(ClipId id) const noexcept;
     [[nodiscard]] std::optional<ClipId> find_clip_id(std::string_view uri) const noexcept;
     bool unload_clip(ClipId id) noexcept;

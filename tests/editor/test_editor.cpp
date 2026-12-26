@@ -1150,6 +1150,131 @@ scene "RevertScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank3_editor_asset_browser_filter_assign_reimport_and_evict) {
+    TempDirGuard tmp("editor_rank3_ab");
+    const fs::path scene_path = tmp.path / "browser.stscene";
+    const fs::path ppm_out = tmp.path / "editor_ab.ppm";
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    auto make_ppm = [](uint8_t r, uint8_t g, uint8_t b) {
+        const std::string h = "P6\n16 16\n255\n";
+        std::vector<uint8_t> out(h.begin(), h.end());
+        for (int i = 0; i < 256; ++i) { out.push_back(r); out.push_back(g); out.push_back(b); }
+        return out;
+    };
+
+    fs::create_directories(tmp.path / "assets");
+    write_text(tmp.path / "assets" / "custom_tri.obj",
+               "v -0.5 0 0\nv 0.5 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n");
+    write_bin(tmp.path / "assets" / "brick_albedo.ppm", make_ppm(220, 90, 60));
+    write_bin(tmp.path / "assets" / "unused_extra.ppm", make_ppm(40, 120, 230));
+    write_text(tmp.path / "assets" / "ai.stscript", "on_update { add_pos(0.0, 0.0, 0.0) }\n");
+    write_text(tmp.path / "assets" / "broken.stscript", "on_update { syntax_error_here((( }\n");
+    write_text(scene_path, R"stscene(
+scene "AssetBrowserScene" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "ShowcaseCube" {
+    pos: [0, 0.5, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.9, 0.9], roughness: 0.4, metallic: 0.1 }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        // Verify Asset Browser bottom dock layout & populated AssetDatabase
+        const UiRect ab_rect = app.asset_browser_rect();
+        STRATUM_EXPECT_NEAR(ab_rect.h, EditorApp::kAssetBrowserHeight, 1e-4f);
+        STRATUM_EXPECT_TRUE(app.asset_database().asset_count() >= 5u);
+
+        // Filter by Texture & search substring
+        app.set_asset_filter(assets::AssetType::Texture);
+        STRATUM_EXPECT_EQ(app.filtered_assets().size(), 2u);
+        app.set_asset_search("brick");
+        const auto matched = app.filtered_assets();
+        STRATUM_EXPECT_EQ(matched.size(), 1u);
+        const assets::AssetUuid brick_uuid = matched[0]->uuid;
+
+        // Assign brick_albedo.ppm to ShowcaseCube via Asset Browser action
+        app.select_entity("ShowcaseCube");
+        app.select_asset(brick_uuid);
+        STRATUM_EXPECT_TRUE(app.assign_selected_asset_to_entity().has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const ecs::Entity cube_ent = app.selected_entity();
+        STRATUM_EXPECT_NE(app.world().get<ecs::MaterialComponent>(cube_ent)->albedo_tex_id, 0ULL);
+        STRATUM_EXPECT_EQ(app.renderer().uploaded_texture_count(), 1u);
+
+        // Regression #1: Failed assign_selected_asset_to_entity() must NOT poison runtime_.scene_doc()!
+        const auto* broken_rec = app.asset_database().find_by_path("assets/broken.stscript");
+        STRATUM_EXPECT_TRUE(broken_rec != nullptr);
+        if (broken_rec) {
+            app.select_asset(broken_rec->uuid);
+            STRATUM_EXPECT_FALSE(app.assign_selected_asset_to_entity().has_value());
+            STRATUM_EXPECT_TRUE(app.status_message().starts_with("Assign failed:"));
+            STRATUM_EXPECT_FALSE(app.scene_doc().entities[0].script.has_value());
+            // Subsequent inspector mutation and save_scene MUST still succeed cleanly
+            STRATUM_EXPECT_TRUE(app.commit_inspector_mutation().has_value());
+            STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+            // Re-select brick texture for reimport test below
+            app.select_asset(brick_uuid);
+        }
+
+        // Reimport selected texture with BC3 compression & verify .stmeta updated + GPU texture re-uploaded as BC3!
+        STRATUM_EXPECT_TRUE(app.reimport_selected_asset(assets::TextureCompression::BC3, true).has_value());
+        const auto* brick_rec = app.asset_database().find_by_uuid(brick_uuid);
+        STRATUM_EXPECT_TRUE(brick_rec != nullptr);
+        STRATUM_EXPECT_EQ(brick_rec->meta.texture.compression, assets::TextureCompression::BC3);
+        STRATUM_EXPECT_EQ(app.renderer().uploaded_texture_count(), 0u); // invalidated prior to next frame
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const uint64_t reloaded_albedo = app.world().get<ecs::MaterialComponent>(cube_ent)->albedo_tex_id;
+        STRATUM_EXPECT_NE(reloaded_albedo, 0ULL);
+        STRATUM_EXPECT_EQ(app.renderer().uploaded_texture_count(), 1u);
+        if (app.renderer().context().has_texture_compression_bc()) {
+            STRATUM_EXPECT_EQ(app.renderer().texture_gpu_format(reloaded_albedo), VK_FORMAT_BC3_SRGB_BLOCK);
+        }
+
+        // Load an unused texture into AssetRegistry + upload to GPU -> Evict Unused reclaims it
+        auto unused_id = app.assets().load_texture("assets/unused_extra.ppm", tmp.path, true);
+        STRATUM_EXPECT_TRUE(unused_id.has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.renderer().uploaded_texture_count() >= 1u);
+
+        uint32_t gpu_evicted = 0;
+        const assets::EvictionReport ev = app.evict_unused_assets(&gpu_evicted);
+        STRATUM_EXPECT_TRUE(ev.evicted_textures >= 1u);
+        STRATUM_EXPECT_TRUE(gpu_evicted >= 1u);
+        STRATUM_EXPECT_EQ(app.assets().get_texture(*unused_id), nullptr);
+
+        // Reset filter & render final headless PPM with Asset Browser visible
+        app.set_asset_filter(std::nullopt);
+        app.set_asset_search("");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_out).has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(ppm_out) && fs::file_size(ppm_out) > 1000u);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

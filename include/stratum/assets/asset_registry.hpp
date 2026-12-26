@@ -1,23 +1,48 @@
 #pragma once
 
+#include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/meshlet.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/core/job_system.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::assets {
 
+struct AsyncLoadHandle {
+    uint64_t request_id = 0;
+    bool is_texture = false;
+
+    [[nodiscard]] constexpr bool is_valid() const noexcept { return request_id != 0; }
+    constexpr bool operator==(const AsyncLoadHandle&) const = default;
+};
+
+enum class AsyncLoadState : uint8_t {
+    NotFound = 0,
+    Pending = 1,
+    Ready = 2,
+    Failed = 3,
+};
+
+struct EvictionReport {
+    uint32_t evicted_meshes = 0;
+    uint32_t evicted_textures = 0;
+    uint64_t freed_bytes = 0;
+};
+
 class AssetRegistry {
 public:
-    AssetRegistry() = default;
+    AssetRegistry();
     ~AssetRegistry();
 
     AssetRegistry(const AssetRegistry&) = delete;
@@ -27,11 +52,13 @@ public:
 
     [[nodiscard]] static uint64_t compute_asset_id(std::string_view uri) noexcept;
 
-    // Loads or returns a cached mesh for URI (`proc://...`, `file://...`, or path to `.obj`/`.gltf`/`.stmesh`).
+    // Optional persistent AssetDatabase binding for resolving `asset://<uuid>` URIs
+    void set_asset_database(const AssetDatabase* db) noexcept { asset_db_ = db; }
+    [[nodiscard]] const AssetDatabase* asset_database() const noexcept { return asset_db_; }
+
+    // Synchronous mesh loading (`proc://...`, `asset://<uuid>`, `file://...`, or `.obj`/`.gltf`/`.stmesh`)
     [[nodiscard]] Result<uint64_t> load_mesh(std::string_view uri,
                                              const std::filesystem::path& base_dir = {});
-
-    // Registers an in-memory MeshData under the given URI (overwriting if already present).
     uint64_t register_mesh(std::string_view uri, MeshData mesh);
 
     [[nodiscard]] const MeshData* get_mesh(uint64_t id) const noexcept;
@@ -45,8 +72,11 @@ public:
     [[nodiscard]] uint64_t tracked_bytes() const noexcept { return total_tracked_bytes_; }
 
     bool unload_mesh(uint64_t id) noexcept;
+    void retain_mesh(uint64_t id) noexcept;
+    void release_mesh(uint64_t id) noexcept;
+    [[nodiscard]] uint32_t mesh_ref_count(uint64_t id) const noexcept;
 
-    // Texture assets (`tex://...`, `file://...`, or path to `.sttex`/`.png`/`.tga`/`.ppm`).
+    // Synchronous texture loading (`tex://...`, `asset://<uuid>`, `file://...`, or `.sttex`/`.png`/`.tga`/`.ppm`)
     [[nodiscard]] Result<uint64_t> load_texture(std::string_view uri,
                                                 const std::filesystem::path& base_dir = {},
                                                 bool srgb = true);
@@ -60,7 +90,30 @@ public:
         bool srgb = true) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_texture_ids() const;
     [[nodiscard]] size_t texture_count() const noexcept { return tex_entries_.size(); }
+
     bool unload_texture(uint64_t id) noexcept;
+    void retain_texture(uint64_t id) noexcept;
+    void release_texture(uint64_t id) noexcept;
+    [[nodiscard]] uint32_t texture_ref_count(uint64_t id) const noexcept;
+
+    // Asynchronous JobSystem-backed loading (disk I/O + CPU decode on worker threads;
+    // main-thread commit via pump_async_loads() / wait_async_loads()).
+    [[nodiscard]] AsyncLoadHandle load_mesh_async(core::JobSystem& jobs,
+                                                  std::string_view uri,
+                                                  const std::filesystem::path& base_dir = {});
+    [[nodiscard]] AsyncLoadHandle load_texture_async(core::JobSystem& jobs,
+                                                     std::string_view uri,
+                                                     const std::filesystem::path& base_dir = {},
+                                                     bool srgb = true);
+    uint32_t pump_async_loads();
+    void wait_async_loads(core::JobSystem& jobs);
+    [[nodiscard]] AsyncLoadState async_state(AsyncLoadHandle handle) const noexcept;
+    [[nodiscard]] Result<uint64_t> async_result(AsyncLoadHandle handle) const;
+    [[nodiscard]] size_t pending_async_count() const noexcept;
+
+    // Evicts all unreferenced meshes & textures not present in `keep_*_ids` and with ref_count == 0.
+    EvictionReport evict_unused(const std::unordered_set<uint64_t>& keep_mesh_ids,
+                                const std::unordered_set<uint64_t>& keep_texture_ids) noexcept;
 
     void clear() noexcept;
 
@@ -69,6 +122,7 @@ private:
         std::string uri;
         MeshData mesh;
         uint64_t tracked_bytes = 0;
+        uint32_t ref_count = 0;
     };
 
     struct TextureEntry {
@@ -76,13 +130,21 @@ private:
         std::string cache_key;
         TextureData texture;
         uint64_t tracked_bytes = 0;
+        uint32_t ref_count = 0;
     };
 
+    struct AsyncState;
+
+    void drain_async_state() noexcept;
+
+    const AssetDatabase* asset_db_ = nullptr;
     std::unordered_map<uint64_t, AssetEntry> entries_;
     std::unordered_map<std::string, uint64_t> uri_to_id_;
     std::unordered_map<uint64_t, TextureEntry> tex_entries_;
     std::unordered_map<std::string, uint64_t> tex_uri_to_id_;
     uint64_t total_tracked_bytes_ = 0;
+
+    std::shared_ptr<AsyncState> async_;
 };
 
 } // namespace stratum::assets

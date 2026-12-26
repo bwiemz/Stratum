@@ -130,6 +130,22 @@ Result<ClipId> AudioSystem::register_stream_asset(std::string_view uri,
     return id;
 }
 
+Result<ClipId> AudioSystem::register_stream_path(std::string_view uri,
+                                                 const std::filesystem::path& resolved_path) {
+    if (uri.empty() || resolved_path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Empty streaming audio URI or path"));
+    }
+    if (!std::filesystem::exists(resolved_path)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Streaming audio file not found: " + resolved_path.string()));
+    }
+    const ClipId id = compute_clip_id(uri);
+    stream_paths_.insert_or_assign(id, resolved_path);
+    uri_to_id_.insert_or_assign(std::string(uri), id);
+    return id;
+}
+
 const AudioClip* AudioSystem::get_clip(ClipId id) const noexcept {
     auto it = clips_.find(id);
     if (it == clips_.end()) {
