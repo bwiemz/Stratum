@@ -8,7 +8,9 @@
 #include "stratum/physics/bvh.hpp"
 #include "stratum/physics/narrowphase.hpp"
 
+#include <concepts>
 #include <cstdint>
+#include <utility>
 
 namespace stratum::physics {
 
@@ -42,12 +44,14 @@ struct PhysicsStats {
     uint32_t sleeping_count = 0;
     uint32_t active_contacts = 0;
     uint32_t island_count = 0;
+    uint32_t last_substeps = 0;
     float step_ms = 0.0f;
 };
 
 class PhysicsWorld {
 public:
     static constexpr float kFixedTimestep = 1.0f / 60.0f;
+    static constexpr double kFixedTimestepSec = 1.0 / 60.0;
     static constexpr uint32_t kMaxSubsteps = 4;
     static constexpr uint32_t kVelocityIterations = 8;
     static constexpr uint32_t kPositionIterations = 3;
@@ -71,8 +75,19 @@ public:
     [[nodiscard]] bool is_valid_body(uint32_t handle) const noexcept;
 
     void set_body_transform(uint32_t handle, Vec3 position, Quat rotation);
+
+    // Applies a continuous force (Newtons) or torque (N*m) to a dynamic body.
+    // - Inside a step(dt, on_fixed_step) callback: applies to that single fixed substep
+    //   and is cleared after that substep integrates.
+    // - Outside a callback before step(dt): acts across every fixed substep executed by
+    //   that step(dt) call and is cleared when step(dt) finishes (even if 0 substeps run),
+    //   preventing frame-rate-dependent force loss or over-accumulation.
     void apply_force(uint32_t handle, Vec3 force);
     void apply_torque(uint32_t handle, Vec3 torque);
+    void clear_forces(uint32_t handle) noexcept;
+
+    // Applies an instantaneous momentum impulse (N*s), immediately modifying velocity
+    // independent of dt. Intended for one-shot discrete events (jumps, impacts, launches).
     void apply_impulse(uint32_t handle, Vec3 impulse);
     void apply_impulse_at_point(uint32_t handle, Vec3 impulse, Vec3 world_point);
     void set_linear_velocity(uint32_t handle, Vec3 vel);
@@ -87,7 +102,34 @@ public:
 
     [[nodiscard]] RaycastHit raycast(Vec3 origin, Vec3 dir, float max_dist) const;
 
-    void step(float dt);
+    // Advances simulation by frame delta `dt` (seconds) in fixed `kFixedTimestep` substeps
+    // (clamped to `kMaxSubsteps` per call for spiral-of-death safety).
+    // Returns the number of fixed substeps executed.
+    uint32_t step(float dt);
+
+    // Advances simulation by frame delta `dt`, invoking `on_fixed_step(kFixedTimestep)`
+    // immediately before each fixed substep so gameplay controls, forces, and scripts run
+    // strictly on the fixed simulation step. Returns the number of substeps executed.
+    template <typename PreStepFn>
+        requires std::invocable<PreStepFn&, float>
+    uint32_t step(float dt, PreStepFn&& on_fixed_step) {
+        return step(dt, std::forward<PreStepFn>(on_fixed_step), [](float) noexcept {});
+    }
+
+    // Advances simulation by frame delta `dt`, invoking `on_pre_step(kFixedTimestep)` before
+    // each fixed substep and `on_post_step(kFixedTimestep)` immediately after each substep.
+    // Returns the number of fixed substeps executed.
+    template <typename PreStepFn, typename PostStepFn>
+        requires std::invocable<PreStepFn&, float> && std::invocable<PostStepFn&, float>
+    uint32_t step(float dt, PreStepFn&& on_pre_step, PostStepFn&& on_post_step);
+
+    // Executes a single fixed simulation step directly without consulting or modifying
+    // the frame-time accumulator.
+    void step_fixed(float dt = kFixedTimestep);
+
+    [[nodiscard]] double accumulator() const noexcept { return accumulator_ > 0.0 ? accumulator_ : 0.0; }
+    [[nodiscard]] float interpolation_alpha() const noexcept;
+    void reset_accumulator() noexcept { accumulator_ = 0.0; }
 
     void sync_from_ecs(ecs::World& world);
     void sync_to_ecs(ecs::World& world);
@@ -122,8 +164,11 @@ private:
         Quat rotation{Quat::identity()};
         Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
         Vec3 angular_velocity{0.0f, 0.0f, 0.0f};
-        Vec3 force{0.0f, 0.0f, 0.0f};
-        Vec3 torque{0.0f, 0.0f, 0.0f};
+        Vec3 frame_force{0.0f, 0.0f, 0.0f};
+        Vec3 frame_torque{0.0f, 0.0f, 0.0f};
+        Vec3 step_force{0.0f, 0.0f, 0.0f};
+        Vec3 step_torque{0.0f, 0.0f, 0.0f};
+        bool has_frame_force = false;
 
         float mass = 1.0f;
         float inv_mass = 1.0f;
@@ -258,12 +303,29 @@ private:
         return (gen << kIndexBits) | (index & kIndexMask);
     }
 
+    struct StepFrameScope {
+        PhysicsWorld* world = nullptr;
+        int64_t start_ns = 0;
+        uint32_t substeps = 0;
+        bool active = false;
+
+        StepFrameScope(PhysicsWorld* w, float dt) noexcept;
+        ~StepFrameScope() noexcept;
+        StepFrameScope(const StepFrameScope&) = delete;
+        StepFrameScope& operator=(const StepFrameScope&) = delete;
+    };
+
+    static constexpr double kAccumulatorEpsilon = 1e-6;
+
     [[nodiscard]] int32_t resolve_index(uint32_t handle) const noexcept;
     void compute_mass_properties(Body& b) noexcept;
     void update_world_inertia(Body& b) noexcept;
     void wake_index(uint32_t idx);
     void wake_bodies_in_aabb(const AABB& aabb);
     void wake_bodies_near_plane(const ColliderShape& plane, Vec3 pos, Quat rot);
+    [[nodiscard]] bool try_begin_substep(uint32_t substeps_so_far) noexcept;
+    void clear_frame_forces() noexcept;
+    void clear_step_forces() noexcept;
     void step_substep(float dt);
     void build_islands_and_sleep(float dt);
 
@@ -274,13 +336,15 @@ private:
     }
 
     Vec3 gravity_{0.0f, -9.81f, 0.0f};
-    float accumulator_ = 0.0f;
+    double accumulator_ = 0.0;
     uint64_t sync_epoch_ = 0;
+    bool in_fixed_step_ = false;
 
     DynamicBvh bvh_;
     detail::PhysicsVector<BodySlot> slots_;
     detail::PhysicsVector<uint32_t> free_indices_;
     detail::PhysicsVector<uint32_t> plane_indices_;
+    detail::PhysicsVector<uint32_t> frame_force_indices_;
 
     detail::PhysicsVector<SolverManifold> active_manifolds_;
     detail::PhysicsVector<SolverPoint> active_points_;
@@ -302,5 +366,34 @@ private:
 
     PhysicsStats stats_{};
 };
+
+template <typename PreStepFn, typename PostStepFn>
+    requires std::invocable<PreStepFn&, float> && std::invocable<PostStepFn&, float>
+uint32_t PhysicsWorld::step(float dt, PreStepFn&& on_pre_step, PostStepFn&& on_post_step) {
+    StepFrameScope scope(this, dt);
+    if (!scope.active) {
+        return 0;
+    }
+
+    while (try_begin_substep(scope.substeps)) {
+        {
+            struct FixedStepGuard {
+                PhysicsWorld* w;
+                explicit FixedStepGuard(PhysicsWorld* world) noexcept : w(world) {
+                    w->in_fixed_step_ = true;
+                }
+                ~FixedStepGuard() noexcept {
+                    w->in_fixed_step_ = false;
+                }
+            } guard(this);
+            on_pre_step(kFixedTimestep);
+        }
+        step_substep(kFixedTimestep);
+        ++scope.substeps;
+        on_post_step(kFixedTimestep);
+    }
+
+    return scope.substeps;
+}
 
 } // namespace stratum::physics

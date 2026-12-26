@@ -78,6 +78,8 @@ public:
     [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return doc_; }
     [[nodiscard]] ecs::World& world() noexcept { return world_; }
     [[nodiscard]] const ecs::World& world() const noexcept { return world_; }
+    [[nodiscard]] physics::PhysicsWorld& physics() noexcept { return physics_; }
+    [[nodiscard]] const physics::PhysicsWorld& physics() const noexcept { return physics_; }
     [[nodiscard]] assets::AssetRegistry& assets() noexcept { return assets_; }
     [[nodiscard]] const scene::EntityMap& entity_map() const noexcept { return entity_map_; }
     [[nodiscard]] const render::Renderer& renderer() const noexcept { return renderer_; }
@@ -86,7 +88,7 @@ public:
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] uint64_t frame_count() const noexcept { return frame_count_; }
     [[nodiscard]] bool sim_running() const noexcept { return sim_running_; }
-    void set_sim_running(bool running) noexcept { sim_running_ = running; }
+    void set_sim_running(bool running);
 
 private:
     static void overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);

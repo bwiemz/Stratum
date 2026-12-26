@@ -244,10 +244,14 @@ R"(#include "stratum/assets/asset_registry.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/scene/scene.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -338,31 +342,63 @@ int main(int argc, char** argv) {
 
     stratum::platform::InputSystem input;
     const stratum::ecs::Entity player = entity_map->entities["PlayerCrate"];
+    constexpr float kFixedDt = stratum::physics::PhysicsWorld::kFixedTimestep;
+    bool pending_jump = false;
+    auto wall_prev = std::chrono::steady_clock::now();
 
     for (uint32_t frame = 0; (!headless && !frames_explicit) || frame < max_frames; ++frame) {
+        float frame_dt = kFixedDt;
+        if (!headless) {
+            const auto now = std::chrono::steady_clock::now();
+            frame_dt = std::clamp(
+                std::chrono::duration<float>(now - wall_prev).count(),
+                0.0f,
+                0.1f);
+            wall_prev = now;
+        }
+
         input.begin_frame();
         window.poll_events(input);
         if (window.should_close() || input.is_pressed(stratum::platform::ActionId::Quit)) {
             break;
         }
 
-        if (frame == 5) {
-            input.inject_action(stratum::platform::ActionId::Jump, true);
-        } else if (frame == 6) {
-            input.inject_action(stratum::platform::ActionId::Jump, false);
-        }
-
-        if (input.just_pressed(stratum::platform::ActionId::Jump)) {
-            if (auto* rb = world.get<stratum::ecs::RigidBodyDescComponent>(player)) {
-                if (physics.is_valid_body(rb->body_handle)) {
-                    physics.apply_impulse(rb->body_handle, stratum::Vec3(0.0f, 12.0f, 0.0f));
-                }
+        if (headless) {
+            if (frame == 5) {
+                input.inject_action(stratum::platform::ActionId::Jump, true);
+            } else if (frame == 6) {
+                input.inject_action(stratum::platform::ActionId::Jump, false);
             }
         }
 
-        physics.sync_from_ecs(world);
-        physics.step(1.0f / 60.0f);
-        physics.sync_to_ecs(world);
+        if (input.just_pressed(stratum::platform::ActionId::Jump)) {
+            pending_jump = true;
+        }
+
+        physics.step(
+            frame_dt,
+            [&](float /*fixed_dt*/) {
+                const bool do_jump = std::exchange(pending_jump, false);
+                if (auto* rb = world.get<stratum::ecs::RigidBodyDescComponent>(player)) {
+                    if (physics.is_valid_body(rb->body_handle)) {
+                        const float mx = input.axis(stratum::platform::AxisId::MoveX);
+                        const float my = input.axis(stratum::platform::AxisId::MoveY);
+                        const stratum::Vec3 move(mx, 0.0f, -my);
+                        const float move_len_sq = stratum::length_sq(move);
+                        if (move_len_sq > 1e-4f) {
+                            const stratum::Vec3 dir = move * (1.0f / std::sqrt(move_len_sq));
+                            physics.apply_force(rb->body_handle, dir * 24.0f);
+                        }
+                        if (do_jump) {
+                            physics.apply_impulse(rb->body_handle, stratum::Vec3(0.0f, 12.0f, 0.0f));
+                        }
+                    }
+                }
+                physics.sync_from_ecs(world);
+            },
+            [&](float /*fixed_dt*/) {
+                physics.sync_to_ecs(world);
+            });
         stratum::ecs::propagate_transforms(world);
 
         if (auto res = renderer.render_world(world, assets); !res) {

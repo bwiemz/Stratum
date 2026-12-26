@@ -370,7 +370,7 @@ int cmd_run_scene(int argc, char** argv) {
             }
         }
 
-        constexpr float kFixedDt = 1.0f / 60.0f;
+        constexpr float kFixedDt = stratum::physics::PhysicsWorld::kFixedTimestep;
         stratum::render::FrameStats last_stats{};
         const auto loop_start = std::chrono::steady_clock::now();
         auto prev_tick = loop_start;
@@ -388,23 +388,28 @@ int cmd_run_scene(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 dt = std::clamp(
                     std::chrono::duration<float>(now - prev_tick).count(),
-                    1.0f / 240.0f,
-                    0.05f);
+                    0.0f,
+                    0.1f);
                 prev_tick = now;
             }
 
-            input.begin_frame();
             window.poll_events(input);
             if (input.is_pressed(stratum::platform::ActionId::Quit)) {
                 break;
             }
 
-            if (scripts) {
-                scripts->update(world, physics, input, audio.get(), dt);
-            }
-            physics.sync_from_ecs(world);
-            physics.step(dt);
-            physics.sync_to_ecs(world);
+            physics.step(
+                dt,
+                [&](float fixed_dt) {
+                    if (scripts) {
+                        scripts->update(world, physics, input, audio.get(), fixed_dt);
+                    }
+                    physics.sync_from_ecs(world);
+                    input.begin_frame();
+                },
+                [&](float /*fixed_dt*/) {
+                    physics.sync_to_ecs(world);
+                });
             if (anim) {
                 anim->update(world, dt);
             }

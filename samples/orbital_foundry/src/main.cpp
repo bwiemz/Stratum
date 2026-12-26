@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -444,9 +445,11 @@ int main(int argc, char** argv) {
             cam_base_pos = Vec3(ctf->position);
         }
 
-        constexpr float kFixedDt = 1.0f / 60.0f;
+        constexpr float kFixedDt = physics::PhysicsWorld::kFixedTimestep;
         float sim_time = 0.0f;
         Vec3 rover_aim_dir{0.0f, -0.05f, -1.0f};
+        bool pending_jump = false;
+        bool pending_fire = false;
         uint32_t projectiles_spawned = 0;
         uint32_t raycast_hits = 0;
         uint32_t executed_frames = 0;
@@ -467,11 +470,10 @@ int main(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 frame_dt = std::clamp(
                     std::chrono::duration<float>(now - wall_prev).count(),
-                    1.0f / 240.0f,
-                    0.05f);
+                    0.0f,
+                    0.1f);
                 wall_prev = now;
             }
-            sim_time += kFixedDt;
 
             input.begin_frame();
             window.poll_events(input);
@@ -483,126 +485,145 @@ int main(int argc, char** argv) {
                 break;
             }
 
-            // 1. Rover controls via InputSystem -> PhysicsWorld impulses/forces
-            if (world.is_alive(rover)) {
-                auto* rover_rb = world.get<ecs::RigidBodyDescComponent>(rover);
-                const auto* rover_tf = world.get<ecs::TransformComponent>(rover);
-                if (rover_rb && rover_tf && physics.is_valid_body(rover_rb->body_handle)) {
-                    const float move_x = input.axis(platform::AxisId::MoveX);
-                    const float move_y = input.axis(platform::AxisId::MoveY);
-                    const bool boosting = input.is_pressed(platform::ActionId::Boost);
-
-                    const Vec3 move_dir(move_x, 0.0f, -move_y);
-                    const float move_len_sq = length_sq(move_dir);
-                    if (move_len_sq > 1e-4f) {
-                        const Vec3 norm_move = move_dir * (1.0f / std::sqrt(move_len_sq));
-                        rover_aim_dir = normalize(Vec3(norm_move.x, -0.05f, norm_move.z));
-
-                        const float drive_force = boosting ? 340.0f : 190.0f;
-                        const float max_speed = boosting ? 14.0f : 8.5f;
-                        const Vec3 vel = physics.body_linear_velocity(rover_rb->body_handle);
-                        const Vec3 horiz_vel(vel.x, 0.0f, vel.z);
-                        if (length(horiz_vel) < max_speed) {
-                            physics.apply_force(rover_rb->body_handle, norm_move * drive_force);
-                        }
-                    }
-
-                    if (input.just_pressed(platform::ActionId::Jump)) {
-                        const Vec3 vel = physics.body_linear_velocity(rover_rb->body_handle);
-                        if (std::abs(vel.y) < 1.0f) {
-                            physics.apply_impulse(rover_rb->body_handle, Vec3(0.0f, 52.0f, 0.0f));
-                        }
-                    }
-
-                    // Raycast targeting from Rover turret
-                    const Vec3 rover_pos(rover_tf->position);
-                    const Vec3 ray_origin = rover_pos + Vec3(0.0f, 0.9f, 0.0f) + rover_aim_dir * 1.25f;
-                    const physics::RaycastHit hit = physics.raycast(ray_origin, rover_aim_dir, 50.0f);
-                    if (auto* ret_mr = world.get<ecs::MeshRendererComponent>(target_reticle)) {
-                        ret_mr->visible = hit.hit;
-                    }
-                    if (hit.hit) {
-                        ++raycast_hits;
-                        if (auto* ret_tf = world.get<ecs::TransformComponent>(target_reticle)) {
-                            ret_tf->position = (hit.point + hit.normal * 0.06f).to_float3();
-                            // Align cylinder +Y axis to hit normal
-                            const Vec3 up(0.0f, 1.0f, 0.0f);
-                            const float d = std::clamp(dot(up, hit.normal), -1.0f, 1.0f);
-                            if (d < 0.9995f) {
-                                Vec3 axis = cross(up, hit.normal);
-                                if (length_sq(axis) < 1e-6f) {
-                                    axis = Vec3(1.0f, 0.0f, 0.0f);
-                                }
-                                ret_tf->rotation = Quat::from_axis_angle(axis, std::acos(d));
-                            } else {
-                                ret_tf->rotation = Quat::identity();
-                            }
-                            ret_tf->dirty = true;
-                        }
-                    }
-
-                    // Fire launches a dynamic rigid-body sphere projectile
-                    if (input.just_pressed(platform::ActionId::Fire)) {
-                        const ecs::Entity proj = world.create_entity();
-                        ecs::NameComponent pnc;
-                        pnc.set_name("Projectile");
-                        world.add_component(proj, pnc);
-
-                        const Vec3 spawn_pos = rover_pos + Vec3(0.0f, 1.0f, 0.0f) + rover_aim_dir * 1.55f;
-                        ecs::TransformComponent ptf;
-                        ptf.position = spawn_pos.to_float3();
-                        ptf.scale = {0.48f, 0.48f, 0.48f};
-                        ptf.dirty = true;
-                        world.add_component(proj, ptf);
-
-                        ecs::MeshRendererComponent pmr;
-                        pmr.mesh_asset_id = proj_mesh_id;
-                        if (proj_mesh_data) {
-                            pmr.bounds_min = proj_mesh_data->aabb_min;
-                            pmr.bounds_max = proj_mesh_data->aabb_max;
-                        }
-                        pmr.visible = true;
-                        world.add_component(proj, pmr);
-
-                        ecs::MaterialComponent pmc;
-                        pmc.base_color = {1.0f, 0.42f, 0.12f, 1.0f};
-                        pmc.metallic = 0.7f;
-                        pmc.roughness = 0.18f;
-                        pmc.emissive = 1.6f;
-                        world.add_component(proj, pmc);
-
-                        const Vec3 launch_vel = normalize(Vec3(rover_aim_dir.x, 0.10f, rover_aim_dir.z)) * 22.0f;
-                        ecs::RigidBodyDescComponent prb;
-                        prb.type = ecs::BodyType::Dynamic;
-                        prb.mass = 2.5f;
-                        prb.restitution = 0.45f;
-                        prb.friction = 0.4f;
-                        prb.linear_velocity = launch_vel.to_float3();
-                        world.add_component(proj, prb);
-
-                        ecs::ColliderDescComponent pcol;
-                        pcol.shape = ecs::ShapeType::Sphere;
-                        pcol.radius = 0.24f;
-                        world.add_component(proj, pcol);
-
-                        // Apply slight impulse to targeted raycast body on fire for immediate tactile feedback
-                        if (hit.hit && physics.is_valid_body(hit.body_handle)) {
-                            physics.apply_impulse_at_point(hit.body_handle, rover_aim_dir * 4.5f, hit.point);
-                        }
-                        if (audio_ready && fire_clip_id != 0) {
-                            (void)audio.play_clip(
-                                fire_clip_id, 0.7f, 1.0f, false, true,
-                                spawn_pos, launch_vel, 1.5f, 40.0f);
-                        }
-                        ++projectiles_spawned;
-                    }
-                }
+            // Latch discrete one-shot actions so they are neither dropped on 0-substep
+            // frames nor duplicated across multi-substep frames.
+            if (input.just_pressed(platform::ActionId::Jump)) {
+                pending_jump = true;
+            }
+            if (input.just_pressed(platform::ActionId::Fire)) {
+                pending_fire = true;
             }
 
-            // 2. Fixed-timestep PhysicsWorld simulation + ECS synchronization
-            physics.sync_from_ecs(world);
-            physics.step(opts.headless ? kFixedDt : frame_dt);
-            physics.sync_to_ecs(world);
+            const float step_dt = opts.headless ? kFixedDt : frame_dt;
+
+            // 1-2. Fixed-timestep gameplay + PhysicsWorld simulation + ECS synchronization
+            physics.step(
+                step_dt,
+                [&](float fixed_dt) {
+                    sim_time += fixed_dt;
+                    const bool do_jump = std::exchange(pending_jump, false);
+                    const bool do_fire = std::exchange(pending_fire, false);
+
+                    // Rover controls via InputSystem -> PhysicsWorld forces/impulses
+                    if (world.is_alive(rover)) {
+                        auto* rover_rb = world.get<ecs::RigidBodyDescComponent>(rover);
+                        if (rover_rb && physics.is_valid_body(rover_rb->body_handle)) {
+                            const float move_x = input.axis(platform::AxisId::MoveX);
+                            const float move_y = input.axis(platform::AxisId::MoveY);
+                            const bool boosting = input.is_pressed(platform::ActionId::Boost);
+
+                            const Vec3 move_dir(move_x, 0.0f, -move_y);
+                            const float move_len_sq = length_sq(move_dir);
+                            if (move_len_sq > 1e-4f) {
+                                const Vec3 norm_move = move_dir * (1.0f / std::sqrt(move_len_sq));
+                                rover_aim_dir = normalize(Vec3(norm_move.x, -0.05f, norm_move.z));
+
+                                const float drive_force = boosting ? 340.0f : 190.0f;
+                                const float max_speed = boosting ? 14.0f : 8.5f;
+                                const Vec3 vel = physics.body_linear_velocity(rover_rb->body_handle);
+                                const Vec3 horiz_vel(vel.x, 0.0f, vel.z);
+                                if (length(horiz_vel) < max_speed) {
+                                    physics.apply_force(rover_rb->body_handle, norm_move * drive_force);
+                                }
+                            }
+
+                            if (do_jump) {
+                                const Vec3 vel = physics.body_linear_velocity(rover_rb->body_handle);
+                                if (std::abs(vel.y) < 1.0f) {
+                                    physics.apply_impulse(rover_rb->body_handle, Vec3(0.0f, 52.0f, 0.0f));
+                                }
+                            }
+
+                            // Raycast targeting from Rover turret using live fixed-step position
+                            const Vec3 rover_pos = physics.body_position(rover_rb->body_handle);
+                            const Vec3 ray_origin = rover_pos + Vec3(0.0f, 0.9f, 0.0f) + rover_aim_dir * 1.25f;
+                            const physics::RaycastHit hit = physics.raycast(ray_origin, rover_aim_dir, 50.0f);
+                            if (auto* ret_mr = world.get<ecs::MeshRendererComponent>(target_reticle)) {
+                                ret_mr->visible = hit.hit;
+                            }
+                            if (hit.hit) {
+                                ++raycast_hits;
+                                if (auto* ret_tf = world.get<ecs::TransformComponent>(target_reticle)) {
+                                    ret_tf->position = (hit.point + hit.normal * 0.06f).to_float3();
+                                    // Align cylinder +Y axis to hit normal
+                                    const Vec3 up(0.0f, 1.0f, 0.0f);
+                                    const float d = std::clamp(dot(up, hit.normal), -1.0f, 1.0f);
+                                    if (d < 0.9995f) {
+                                        Vec3 axis = cross(up, hit.normal);
+                                        if (length_sq(axis) < 1e-6f) {
+                                            axis = Vec3(1.0f, 0.0f, 0.0f);
+                                        }
+                                        ret_tf->rotation = Quat::from_axis_angle(axis, std::acos(d));
+                                    } else {
+                                        ret_tf->rotation = Quat::identity();
+                                    }
+                                    ret_tf->dirty = true;
+                                }
+                            }
+
+                            // Fire launches a dynamic rigid-body sphere projectile
+                            if (do_fire) {
+                                const ecs::Entity proj = world.create_entity();
+                                ecs::NameComponent pnc;
+                                pnc.set_name("Projectile");
+                                world.add_component(proj, pnc);
+
+                                const Vec3 spawn_pos = rover_pos + Vec3(0.0f, 1.0f, 0.0f) + rover_aim_dir * 1.55f;
+                                ecs::TransformComponent ptf;
+                                ptf.position = spawn_pos.to_float3();
+                                ptf.scale = {0.48f, 0.48f, 0.48f};
+                                ptf.dirty = true;
+                                world.add_component(proj, ptf);
+
+                                ecs::MeshRendererComponent pmr;
+                                pmr.mesh_asset_id = proj_mesh_id;
+                                if (proj_mesh_data) {
+                                    pmr.bounds_min = proj_mesh_data->aabb_min;
+                                    pmr.bounds_max = proj_mesh_data->aabb_max;
+                                }
+                                pmr.visible = true;
+                                world.add_component(proj, pmr);
+
+                                ecs::MaterialComponent pmc;
+                                pmc.base_color = {1.0f, 0.42f, 0.12f, 1.0f};
+                                pmc.metallic = 0.7f;
+                                pmc.roughness = 0.18f;
+                                pmc.emissive = 1.6f;
+                                world.add_component(proj, pmc);
+
+                                const Vec3 launch_vel = normalize(Vec3(rover_aim_dir.x, 0.10f, rover_aim_dir.z)) * 22.0f;
+                                ecs::RigidBodyDescComponent prb;
+                                prb.type = ecs::BodyType::Dynamic;
+                                prb.mass = 2.5f;
+                                prb.restitution = 0.45f;
+                                prb.friction = 0.4f;
+                                prb.linear_velocity = launch_vel.to_float3();
+                                world.add_component(proj, prb);
+
+                                ecs::ColliderDescComponent pcol;
+                                pcol.shape = ecs::ShapeType::Sphere;
+                                pcol.radius = 0.24f;
+                                world.add_component(proj, pcol);
+
+                                // Apply slight impulse to targeted raycast body on fire for immediate tactile feedback
+                                if (hit.hit && physics.is_valid_body(hit.body_handle)) {
+                                    physics.apply_impulse_at_point(hit.body_handle, rover_aim_dir * 4.5f, hit.point);
+                                }
+                                if (audio_ready && fire_clip_id != 0) {
+                                    (void)audio.play_clip(
+                                        fire_clip_id, 0.7f, 1.0f, false, true,
+                                        spawn_pos, launch_vel, 1.5f, 40.0f);
+                                }
+                                ++projectiles_spawned;
+                            }
+                        }
+                    }
+
+                    physics.sync_from_ecs(world);
+                },
+                [&](float /*fixed_dt*/) {
+                    physics.sync_to_ecs(world);
+                });
 
             // 3. Animate parented Orbital Beacon hierarchy
             if (auto* hub_tf = world.get<ecs::TransformComponent>(beacon_hub)) {

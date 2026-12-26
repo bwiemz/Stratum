@@ -648,23 +648,51 @@ void PhysicsWorld::set_body_transform(uint32_t handle, Vec3 position, Quat rotat
 void PhysicsWorld::apply_force(uint32_t handle, Vec3 force) {
     const int32_t idx_i = resolve_index(handle);
     if (idx_i < 0) return;
-    Body& b = slots_[static_cast<uint32_t>(idx_i)].body;
+    const uint32_t idx = static_cast<uint32_t>(idx_i);
+    Body& b = slots_[idx].body;
     if (b.type != ecs::BodyType::Dynamic) return;
-    b.force += force;
+    if (in_fixed_step_) {
+        b.step_force += force;
+    } else {
+        b.frame_force += force;
+        if (!b.has_frame_force) {
+            b.has_frame_force = true;
+            frame_force_indices_.push_back(idx);
+        }
+    }
     if (length_sq(force) > 0.0f) {
-        wake_index(static_cast<uint32_t>(idx_i));
+        wake_index(idx);
     }
 }
 
 void PhysicsWorld::apply_torque(uint32_t handle, Vec3 torque) {
     const int32_t idx_i = resolve_index(handle);
     if (idx_i < 0) return;
-    Body& b = slots_[static_cast<uint32_t>(idx_i)].body;
+    const uint32_t idx = static_cast<uint32_t>(idx_i);
+    Body& b = slots_[idx].body;
     if (b.type != ecs::BodyType::Dynamic) return;
-    b.torque += torque;
-    if (length_sq(torque) > 0.0f) {
-        wake_index(static_cast<uint32_t>(idx_i));
+    if (in_fixed_step_) {
+        b.step_torque += torque;
+    } else {
+        b.frame_torque += torque;
+        if (!b.has_frame_force) {
+            b.has_frame_force = true;
+            frame_force_indices_.push_back(idx);
+        }
     }
+    if (length_sq(torque) > 0.0f) {
+        wake_index(idx);
+    }
+}
+
+void PhysicsWorld::clear_forces(uint32_t handle) noexcept {
+    const int32_t idx_i = resolve_index(handle);
+    if (idx_i < 0) return;
+    Body& b = slots_[static_cast<uint32_t>(idx_i)].body;
+    b.frame_force = Vec3::zero();
+    b.frame_torque = Vec3::zero();
+    b.step_force = Vec3::zero();
+    b.step_torque = Vec3::zero();
 }
 
 void PhysicsWorld::apply_impulse(uint32_t handle, Vec3 impulse) {
@@ -821,23 +849,89 @@ RaycastHit PhysicsWorld::raycast(Vec3 origin, Vec3 dir, float max_dist) const {
     return best;
 }
 
-void PhysicsWorld::step(float dt) {
-    if (dt <= 0.0f) {
+PhysicsWorld::StepFrameScope::StepFrameScope(PhysicsWorld* w, float dt) noexcept
+    : world(w) {
+    start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count();
+    if (!std::isfinite(dt) || dt <= 0.0f) {
+        active = false;
+        return;
+    }
+    const double max_dt = kFixedTimestepSec * static_cast<double>(kMaxSubsteps);
+    world->accumulator_ += std::min(static_cast<double>(dt), max_dt);
+    active = true;
+}
+
+PhysicsWorld::StepFrameScope::~StepFrameScope() noexcept {
+    if (!world) {
+        return;
+    }
+    if (active && substeps == kMaxSubsteps && world->accumulator_ >= kFixedTimestepSec) {
+        world->accumulator_ = 0.0;
+    }
+    world->clear_frame_forces();
+    world->stats_.last_substeps = substeps;
+    if (active) {
+        const int64_t end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        world->stats_.step_ms = static_cast<float>(end_ns - start_ns) * 1e-6f;
+    } else {
+        world->stats_.step_ms = 0.0f;
+    }
+}
+
+bool PhysicsWorld::try_begin_substep(uint32_t substeps_so_far) noexcept {
+    if (substeps_so_far >= kMaxSubsteps || accumulator_ + kAccumulatorEpsilon < kFixedTimestepSec) {
+        return false;
+    }
+    accumulator_ -= kFixedTimestepSec;
+    return true;
+}
+
+void PhysicsWorld::clear_frame_forces() noexcept {
+    for (uint32_t idx : frame_force_indices_) {
+        if (idx < slots_.size() && slots_[idx].alive) {
+            Body& b = slots_[idx].body;
+            b.frame_force = Vec3::zero();
+            b.frame_torque = Vec3::zero();
+            b.has_frame_force = false;
+        }
+    }
+    frame_force_indices_.clear();
+}
+
+void PhysicsWorld::clear_step_forces() noexcept {
+    for (BodySlot& slot : slots_) {
+        if (slot.alive) {
+            slot.body.step_force = Vec3::zero();
+            slot.body.step_torque = Vec3::zero();
+        }
+    }
+}
+
+float PhysicsWorld::interpolation_alpha() const noexcept {
+    return static_cast<float>(std::clamp(accumulator_ / kFixedTimestepSec, 0.0, 1.0));
+}
+
+uint32_t PhysicsWorld::step(float dt) {
+    return step(dt, [](float) noexcept {}, [](float) noexcept {});
+}
+
+void PhysicsWorld::step_fixed(float dt) {
+    if (!std::isfinite(dt) || dt <= 0.0f) {
+        clear_frame_forces();
+        clear_step_forces();
+        stats_.last_substeps = 0;
         stats_.step_ms = 0.0f;
         return;
     }
-
     const auto t_start = std::chrono::steady_clock::now();
-
-    accumulator_ += std::min(dt, kFixedTimestep * static_cast<float>(kMaxSubsteps));
-    uint32_t substeps = 0;
-    while (accumulator_ >= kFixedTimestep && substeps < kMaxSubsteps) {
-        step_substep(kFixedTimestep);
-        accumulator_ -= kFixedTimestep;
-        ++substeps;
-    }
-
+    step_substep(dt);
+    clear_frame_forces();
     const auto t_end = std::chrono::steady_clock::now();
+    stats_.last_substeps = 1;
     stats_.step_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();
 }
 
@@ -894,6 +988,8 @@ void PhysicsWorld::step_substep(float dt) {
 
         // Dynamic body
         if (b.sleeping) {
+            b.step_force = Vec3::zero();
+            b.step_torque = Vec3::zero();
             solver_vels_[i] = SolverVel{};
             solver_pseudos_[i] = SolverPseudo{};
             ++sleeping_cnt;
@@ -903,10 +999,12 @@ void PhysicsWorld::step_substep(float dt) {
         update_world_inertia(b);
 
         // Semi-implicit Euler velocity update: v += (g + F/m)*dt, w += I^-1(tau - w x (Iw))*dt
-        b.linear_velocity += (gravity_ + b.force * b.inv_mass) * dt;
+        const Vec3 total_force = b.frame_force + b.step_force;
+        const Vec3 total_torque = b.frame_torque + b.step_torque;
+        b.linear_velocity += (gravity_ + total_force * b.inv_mass) * dt;
         const Vec3 gyro = cross(b.angular_velocity, b.inertia_world * b.angular_velocity);
-        const Vec3 dw = b.inv_inertia_world * (b.torque - gyro) * dt;
-        if (length_sq(b.torque) <= 1e-12f) {
+        const Vec3 dw = b.inv_inertia_world * (total_torque - gyro) * dt;
+        if (length_sq(total_torque) <= 1e-12f) {
             const Vec3 next_w = b.angular_velocity + dw;
             const float w2 = length_sq(b.angular_velocity);
             if (length_sq(next_w) <= w2 * 1.05f + 1e-6f) {
@@ -918,8 +1016,8 @@ void PhysicsWorld::step_substep(float dt) {
 
         b.linear_velocity *= std::clamp(1.0f - b.linear_damping * dt, 0.0f, 1.0f);
         b.angular_velocity *= std::clamp(1.0f - b.angular_damping * dt, 0.0f, 1.0f);
-        b.force = Vec3::zero();
-        b.torque = Vec3::zero();
+        b.step_force = Vec3::zero();
+        b.step_torque = Vec3::zero();
 
         solver_vels_[i] = SolverVel{b.linear_velocity, b.angular_velocity};
         solver_pseudos_[i] = SolverPseudo{};
@@ -1437,8 +1535,8 @@ void PhysicsWorld::build_islands_and_sleep(float dt) {
             b.sleeping = true;
             b.linear_velocity = Vec3::zero();
             b.angular_velocity = Vec3::zero();
-            b.force = Vec3::zero();
-            b.torque = Vec3::zero();
+            b.step_force = Vec3::zero();
+            b.step_torque = Vec3::zero();
             b.dirty_to_ecs = true;
         }
     }
@@ -1642,6 +1740,7 @@ void PhysicsWorld::clear() noexcept {
     slots_.clear();
     free_indices_.clear();
     plane_indices_.clear();
+    frame_force_indices_.clear();
     active_manifolds_.clear();
     active_points_.clear();
     solver_vels_.clear();
@@ -1657,8 +1756,9 @@ void PhysicsWorld::clear() noexcept {
     island_min_timer_.clear();
     island_has_awake_.clear();
     processed_awake_.clear();
-    accumulator_ = 0.0f;
+    accumulator_ = 0.0;
     sync_epoch_ = 0;
+    in_fixed_step_ = false;
     stats_ = PhysicsStats{};
 }
 

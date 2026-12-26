@@ -3,6 +3,7 @@
 #include "stratum/ecs/components.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <format>
 
@@ -329,10 +330,7 @@ void EditorApp::build_toolbar_ui() {
     }
     x += 88.0f;
     if (ui_.button("tb_sim", sim_running_ ? "Pause" : "Play", x, 4.0f, 64.0f, 24.0f, sim_running_)) {
-        sim_running_ = !sim_running_;
-        if (sim_running_) {
-            physics_.sync_from_ecs(world_);
-        }
+        set_sim_running(!sim_running_);
     }
     x += 72.0f;
     if (ui_.button("tb_save", "Save", x, 4.0f, 60.0f, 24.0f, sync_.is_dirty())) {
@@ -600,6 +598,17 @@ void EditorApp::handle_viewport_interaction(float dt) {
     viewport_.update(input_, dt, vp_hovered, ui_.wants_mouse() || gizmo_.dragging);
 }
 
+void EditorApp::set_sim_running(bool running) {
+    if (sim_running_ == running) {
+        return;
+    }
+    sim_running_ = running;
+    physics_.reset_accumulator();
+    if (sim_running_) {
+        physics_.sync_from_ecs(world_);
+    }
+}
+
 Result<render::FrameStats> EditorApp::step_frame(float dt) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
@@ -621,13 +630,20 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
     viewport_.sync_to_camera_entity(world_, editor_camera_entity_);
 
     if (sim_running_) {
-        physics_.sync_from_ecs(world_);
-        physics_.step(dt);
-        physics_.sync_to_ecs(world_);
-        for (scene::SceneEntity& se : doc_.entities) {
-            auto it = entity_map_.entities.find(se.name);
-            if (it != entity_map_.entities.end()) {
-                LiveSceneSync::sync_ecs_transform_to_doc(world_, it->second, se);
+        const uint32_t substeps = physics_.step(
+            dt,
+            [&](float /*fixed_dt*/) {
+                physics_.sync_from_ecs(world_);
+            },
+            [&](float /*fixed_dt*/) {
+                physics_.sync_to_ecs(world_);
+            });
+        if (substeps > 0) {
+            for (scene::SceneEntity& se : doc_.entities) {
+                auto it = entity_map_.entities.find(se.name);
+                if (it != entity_map_.entities.end()) {
+                    LiveSceneSync::sync_ecs_transform_to_doc(world_, it->second, se);
+                }
             }
         }
     }
@@ -653,12 +669,22 @@ Status EditorApp::run() {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
     }
 
-    constexpr float kFixedDt = 1.0f / 60.0f;
+    constexpr float kFixedDt = physics::PhysicsWorld::kFixedTimestep;
+    auto prev_tick = std::chrono::steady_clock::now();
     while (!window_.should_close()) {
         if (input_.is_pressed(platform::ActionId::Quit)) {
             break;
         }
-        auto rres = step_frame(kFixedDt);
+        float frame_dt = kFixedDt;
+        if (!config_.headless) {
+            const auto now = std::chrono::steady_clock::now();
+            frame_dt = std::clamp(
+                std::chrono::duration<float>(now - prev_tick).count(),
+                0.0f,
+                0.1f);
+            prev_tick = now;
+        }
+        auto rres = step_frame(frame_dt);
         if (!rres) {
             return std::unexpected(rres.error());
         }

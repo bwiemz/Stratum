@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <unordered_set>
 #include <vector>
 
@@ -641,6 +642,413 @@ STRATUM_TEST(physics_capsule_dynamics_and_multi_body_stress) {
             STRATUM_EXPECT_TRUE(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z));
             STRATUM_EXPECT_TRUE(p.y > 0.2f);
         }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Physics).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
+}
+
+STRATUM_TEST(physics_framerate_independent_constant_force) {
+    // Build deterministic variable/jittered frame delta sequence summing to exactly 1.0 s
+    // (individual frames span ~3 ms to ~42 ms, well within spiral-of-death clamp).
+    auto make_jittered_dts = []() -> std::vector<float> {
+        Xoroshiro128Plus rng(0xF1CED57E9001ULL);
+        std::vector<float> dts;
+        double elapsed = 0.0;
+        while (elapsed < 1.0 - 0.004) {
+            const float raw = rng.range_f32(0.003f, 0.042f);
+            const double remaining = 1.0 - elapsed;
+            const float dt = static_cast<float>(std::min<double>(raw, remaining));
+            dts.push_back(dt);
+            elapsed += static_cast<double>(dt);
+        }
+        if (elapsed < 1.0) {
+            dts.push_back(static_cast<float>(1.0 - elapsed));
+        }
+        return dts;
+    };
+
+    struct FrameSchedule {
+        const char* label;
+        std::vector<float> dts;
+    };
+
+    auto make_uniform_schedule = [](const char* label, uint32_t fps) -> FrameSchedule {
+        FrameSchedule s{label, {}};
+        s.dts.assign(fps, 1.0f / static_cast<float>(fps));
+        return s;
+    };
+
+    const std::vector<FrameSchedule> schedules = {
+        make_uniform_schedule("30fps", 30u),
+        make_uniform_schedule("60fps", 60u),
+        make_uniform_schedule("100fps", 100u),
+        make_uniform_schedule("120fps", 120u),
+        make_uniform_schedule("144fps", 144u),
+        make_uniform_schedule("240fps", 240u),
+        FrameSchedule{"jittered", make_jittered_dts()},
+    };
+
+    // Exact 60-step semi-implicit Euler reference for 1 kg body under 10 N for 1.0 s:
+    // v = 60 * 10 * (1/60) = 10.0 m/s
+    // x = sum_{k=1..60} (k * 10 / 60) * (1/60) = (60 * 61 / 2) * 10 / 3600 = 5.0833333 m
+    constexpr float kExpectedVel = 10.0f;
+    constexpr float kExpectedPos = (60.0f * 61.0f * 0.5f) * 10.0f * (1.0f / 3600.0f);
+
+    // 1. Fixed-step callback pattern AND per-frame apply_force pattern across all rates
+    for (int mode = 0; mode < 2; ++mode) {
+        for (const FrameSchedule& sched : schedules) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::sphere(0.5f);
+            bd.position = Vec3::zero();
+            bd.mass = 1.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t body = world.create_body(bd);
+
+            uint32_t total_substeps = 0;
+            for (float dt : sched.dts) {
+                if (mode == 0) {
+                    total_substeps += world.step(dt, [&](float /*fixed_dt*/) {
+                        world.apply_force(body, Vec3(10.0f, 0.0f, 0.0f));
+                    });
+                } else {
+                    world.apply_force(body, Vec3(10.0f, 0.0f, 0.0f));
+                    total_substeps += world.step(dt);
+                }
+            }
+
+            STRATUM_EXPECT_EQ(total_substeps, 60u);
+            const Vec3 vel = world.body_linear_velocity(body);
+            const Vec3 pos = world.body_position(body);
+            STRATUM_EXPECT_NEAR(vel.x, kExpectedVel, 1e-4f);
+            STRATUM_EXPECT_NEAR(vel.y, 0.0f, 1e-6f);
+            STRATUM_EXPECT_NEAR(vel.z, 0.0f, 1e-6f);
+            STRATUM_EXPECT_NEAR(pos.x, kExpectedPos, 1e-4f);
+        }
+    }
+
+    // 2. Constant torque across 30, 60, 120, 240 FPS and jittered dt
+    // Sphere r=0.5, m=1.0 -> I = 0.4 * 1 * 0.25 = 0.1 -> alpha = tau / I = 1.0 / 0.1 = 10 rad/s^2
+    {
+        for (const FrameSchedule& sched : schedules) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::sphere(0.5f);
+            bd.mass = 1.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t body = world.create_body(bd);
+
+            for (float dt : sched.dts) {
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    world.apply_torque(body, Vec3(0.0f, 1.0f, 0.0f));
+                });
+            }
+
+            const Vec3 w = world.body_angular_velocity(body);
+            STRATUM_EXPECT_NEAR(w.y, 10.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(w.x, 0.0f, 1e-6f);
+            STRATUM_EXPECT_NEAR(w.z, 0.0f, 1e-6f);
+        }
+    }
+
+    // 3. State-dependent gameplay force (speed-capped thruster inside fixed-step callback)
+    // Must produce bit-identical trajectories across 30, 60, 120, 240 FPS and jittered dt.
+    {
+        Vec3 ref_pos = Vec3::zero();
+        Vec3 ref_vel = Vec3::zero();
+        bool have_ref = false;
+
+        for (const FrameSchedule& sched : schedules) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::box(Vec3(0.5f, 0.5f, 0.5f));
+            bd.mass = 1.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t body = world.create_body(bd);
+
+            for (float dt : sched.dts) {
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    const Vec3 v = world.body_linear_velocity(body);
+                    if (v.x < 5.95f) {
+                        world.apply_force(body, Vec3(12.0f, 0.0f, 0.0f));
+                    }
+                });
+            }
+
+            const Vec3 pos = world.body_position(body);
+            const Vec3 vel = world.body_linear_velocity(body);
+            if (!have_ref) {
+                ref_pos = pos;
+                ref_vel = vel;
+                have_ref = true;
+                STRATUM_EXPECT_NEAR(ref_vel.x, 6.0f, 1e-4f);
+            } else {
+                STRATUM_EXPECT_NEAR(vel.x, ref_vel.x, 1e-5f);
+                STRATUM_EXPECT_NEAR(pos.x, ref_pos.x, 1e-5f);
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Physics).current_bytes, 0u);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
+}
+
+STRATUM_TEST(physics_framerate_independent_impulses_gravity_and_multibody) {
+    struct RateSpec {
+        std::vector<float> dts;
+    };
+    auto make_uniform = [](uint32_t fps) -> RateSpec {
+        return RateSpec{std::vector<float>(fps, 1.0f / static_cast<float>(fps))};
+    };
+    auto make_jittered = []() -> RateSpec {
+        Xoroshiro128Plus rng(0x51A7C0DE2026ULL);
+        std::vector<float> dts;
+        double t = 0.0;
+        while (t < 1.0 - 0.005) {
+            const float raw = rng.range_f32(0.004f, 0.045f);
+            const float dt = static_cast<float>(std::min<double>(raw, 1.0 - t));
+            dts.push_back(dt);
+            t += static_cast<double>(dt);
+        }
+        if (t < 1.0) {
+            dts.push_back(static_cast<float>(1.0 - t));
+        }
+        return RateSpec{std::move(dts)};
+    };
+
+    const std::vector<RateSpec> rates = {
+        make_uniform(30u),
+        make_uniform(60u),
+        make_uniform(120u),
+        make_uniform(240u),
+        make_jittered(),
+    };
+
+    // 1. Instantaneous impulse application (t=0 and mid-simulation latched impulse)
+    {
+        for (const RateSpec& r : rates) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::sphere(0.5f);
+            bd.mass = 1.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t b_t0 = world.create_body(bd);
+            bd.position = Vec3(0.0f, 5.0f, 0.0f);
+            const uint32_t b_mid = world.create_body(bd);
+
+            world.apply_impulse(b_t0, Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_NEAR(world.body_linear_velocity(b_t0).x, 10.0f, 1e-5f);
+
+            uint32_t step_idx = 0;
+            for (float dt : r.dts) {
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    if (step_idx == 15u) {
+                        world.apply_impulse(b_mid, Vec3(8.0f, 0.0f, 0.0f));
+                    }
+                    ++step_idx;
+                });
+            }
+
+            STRATUM_EXPECT_EQ(step_idx, 60u);
+            STRATUM_EXPECT_NEAR(world.body_linear_velocity(b_t0).x, 10.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(world.body_position(b_t0).x, 10.0f, 1e-4f);
+
+            // Mid-sim impulse applied at step 15 -> active for 45 steps (0.75 s)
+            STRATUM_EXPECT_NEAR(world.body_linear_velocity(b_mid).x, 8.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(world.body_position(b_mid).x, 8.0f * 0.75f, 1e-4f);
+        }
+    }
+
+    // 2. Gravity + external force combination (2 kg body, g = (0, -9.81, 0), F = (4, 29.62, 0))
+    // Net acceleration = (2.0, +5.0, 0.0) m/s^2 -> after 1.0 s: v = (2.0, 5.0, 0.0)
+    {
+        Vec3 ref_pos = Vec3::zero();
+        bool have_ref = false;
+
+        for (const RateSpec& r : rates) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3(0.0f, -9.81f, 0.0f));
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::sphere(0.4f);
+            bd.mass = 2.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t body = world.create_body(bd);
+
+            for (float dt : r.dts) {
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    world.apply_force(body, Vec3(4.0f, 29.62f, 0.0f));
+                });
+            }
+
+            const Vec3 v = world.body_linear_velocity(body);
+            const Vec3 p = world.body_position(body);
+            STRATUM_EXPECT_NEAR(v.x, 2.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(v.y, 5.0f, 1e-3f);
+            STRATUM_EXPECT_NEAR(v.z, 0.0f, 1e-6f);
+            if (!have_ref) {
+                ref_pos = p;
+                have_ref = true;
+            } else {
+                STRATUM_EXPECT_NEAR(p.x, ref_pos.x, 1e-4f);
+                STRATUM_EXPECT_NEAR(p.y, ref_pos.y, 1e-4f);
+            }
+        }
+    }
+
+    // 3. Multi-body collision interaction driven by continuous force (must match across all rates)
+    {
+        Vec3 ref_pos_a = Vec3::zero(), ref_vel_a = Vec3::zero();
+        Vec3 ref_pos_b = Vec3::zero(), ref_vel_b = Vec3::zero();
+        bool have_ref = false;
+
+        for (const RateSpec& r : rates) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd_a{};
+            bd_a.type = BodyType::Dynamic;
+            bd_a.collider = ColliderShape::sphere(0.5f);
+            bd_a.position = Vec3(0.0f, 0.0f, 0.0f);
+            bd_a.mass = 1.0f;
+            bd_a.restitution = 0.8f;
+            bd_a.friction = 0.0f;
+            bd_a.linear_damping = 0.0f;
+            bd_a.angular_damping = 0.0f;
+            const uint32_t a = world.create_body(bd_a);
+
+            BodyDesc bd_b = bd_a;
+            bd_b.position = Vec3(2.0f, 0.0f, 0.0f);
+            const uint32_t b = world.create_body(bd_b);
+
+            for (float dt : r.dts) {
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    world.apply_force(a, Vec3(15.0f, 0.0f, 0.0f));
+                });
+            }
+
+            const Vec3 pa = world.body_position(a);
+            const Vec3 va = world.body_linear_velocity(a);
+            const Vec3 pb = world.body_position(b);
+            const Vec3 vb = world.body_linear_velocity(b);
+
+            // Sphere B must have been struck and accelerated forward
+            STRATUM_EXPECT_TRUE(vb.x > 5.0f);
+            STRATUM_EXPECT_TRUE(pb.x > 2.5f);
+            // Total horizontal momentum of the two 1 kg spheres equals applied impulse (15 N * 1 s)
+            STRATUM_EXPECT_NEAR(va.x + vb.x, 15.0f, 5e-3f);
+
+            if (!have_ref) {
+                ref_pos_a = pa;
+                ref_vel_a = va;
+                ref_pos_b = pb;
+                ref_vel_b = vb;
+                have_ref = true;
+            } else {
+                STRATUM_EXPECT_NEAR(pa.x, ref_pos_a.x, 1e-4f);
+                STRATUM_EXPECT_NEAR(va.x, ref_vel_a.x, 1e-4f);
+                STRATUM_EXPECT_NEAR(pb.x, ref_pos_b.x, 1e-4f);
+                STRATUM_EXPECT_NEAR(vb.x, ref_vel_b.x, 1e-4f);
+            }
+        }
+    }
+
+    // 4. Mixed pre-step frame force + in-step callback force, spiral-of-death clamping,
+    //    NaN/Inf/<=0 safety, clear_forces, and step_fixed
+    {
+        for (const RateSpec& r : rates) {
+            PhysicsWorld world;
+            world.set_gravity(Vec3::zero());
+
+            BodyDesc bd{};
+            bd.type = BodyType::Dynamic;
+            bd.collider = ColliderShape::sphere(0.5f);
+            bd.mass = 1.0f;
+            bd.linear_damping = 0.0f;
+            bd.angular_damping = 0.0f;
+            const uint32_t body = world.create_body(bd);
+
+            for (float dt : r.dts) {
+                world.apply_force(body, Vec3(4.0f, 0.0f, 0.0f));
+                world.step(dt, [&](float /*fixed_dt*/) {
+                    world.apply_force(body, Vec3(6.0f, 0.0f, 0.0f));
+                });
+            }
+
+            STRATUM_EXPECT_NEAR(world.body_linear_velocity(body).x, 10.0f, 1e-4f);
+        }
+
+        // Spiral-of-death & invalid dt safety
+        PhysicsWorld world;
+        world.set_gravity(Vec3::zero());
+        BodyDesc bd{};
+        bd.type = BodyType::Dynamic;
+        bd.collider = ColliderShape::sphere(0.5f);
+        bd.mass = 1.0f;
+        bd.linear_damping = 0.0f;
+        bd.angular_damping = 0.0f;
+        const uint32_t body = world.create_body(bd);
+
+        // Large 2.0 s hitch must clamp to kMaxSubsteps (4) and leave accumulator < 1 step
+        world.apply_force(body, Vec3(10.0f, 0.0f, 0.0f));
+        const uint32_t hitch_steps = world.step(2.0f);
+        STRATUM_EXPECT_EQ(hitch_steps, PhysicsWorld::kMaxSubsteps);
+        STRATUM_EXPECT_EQ(world.stats().last_substeps, PhysicsWorld::kMaxSubsteps);
+        STRATUM_EXPECT_TRUE(world.accumulator() < PhysicsWorld::kFixedTimestepSec);
+        STRATUM_EXPECT_NEAR(world.body_linear_velocity(body).x,
+                            10.0f * static_cast<float>(PhysicsWorld::kMaxSubsteps) * PhysicsWorld::kFixedTimestep,
+                            1e-4f);
+
+        // Invalid dt values (0, negative, NaN, +Inf) must execute 0 substeps, clear pending
+        // frame forces, and not corrupt accumulator state.
+        const float vel_before = world.body_linear_velocity(body).x;
+        world.apply_force(body, Vec3(100.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_EQ(world.step(0.0f), 0u);
+        world.apply_force(body, Vec3(100.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_EQ(world.step(-0.5f), 0u);
+        world.apply_force(body, Vec3(100.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_EQ(world.step(std::numeric_limits<float>::quiet_NaN()), 0u);
+        world.apply_force(body, Vec3(100.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_EQ(world.step(std::numeric_limits<float>::infinity()), 0u);
+
+        // Subsequent normal step must execute cleanly with zero residual force from invalid calls
+        STRATUM_EXPECT_EQ(world.step(PhysicsWorld::kFixedTimestep), 1u);
+        STRATUM_EXPECT_NEAR(world.body_linear_velocity(body).x, vel_before, 1e-5f);
+
+        // clear_forces cancels pending force before step
+        world.apply_force(body, Vec3(50.0f, 0.0f, 0.0f));
+        world.clear_forces(body);
+        STRATUM_EXPECT_EQ(world.step(PhysicsWorld::kFixedTimestep), 1u);
+        STRATUM_EXPECT_NEAR(world.body_linear_velocity(body).x, vel_before, 1e-5f);
+
+        // step_fixed advances exactly one step without touching accumulator
+        world.reset_accumulator();
+        STRATUM_EXPECT_EQ(world.step(PhysicsWorld::kFixedTimestep * 0.5f), 0u);
+        STRATUM_EXPECT_NEAR(world.interpolation_alpha(), 0.5f, 1e-4f);
+        world.apply_force(body, Vec3(6.0f, 0.0f, 0.0f));
+        world.step_fixed();
+        STRATUM_EXPECT_NEAR(world.body_linear_velocity(body).x,
+                            vel_before + 6.0f * PhysicsWorld::kFixedTimestep, 1e-4f);
+        STRATUM_EXPECT_NEAR(world.interpolation_alpha(), 0.5f, 1e-4f);
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Physics).current_bytes, 0u);
