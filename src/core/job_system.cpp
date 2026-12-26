@@ -1,8 +1,10 @@
 #include "stratum/core/job_system.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/profiler.hpp"
 
 #include <algorithm>
 #include <memory>
+#include <string>
 
 namespace stratum {
 namespace {
@@ -132,6 +134,7 @@ JobSystem::~JobSystem() {
 
 void JobSystem::execute_job(JobNode* node) {
     if (node && node->run_and_destroy) {
+        STRATUM_PROFILE_CAT("JobSystem::Task", "jobs");
         node->run_and_destroy(node);
     }
 }
@@ -206,6 +209,7 @@ JobSystem::JobNode* JobSystem::try_acquire_job(uint32_t worker_idx) {
 void JobSystem::worker_loop(uint32_t worker_idx) {
     t_job_system = this;
     t_worker_index = worker_idx;
+    core::Profiler::set_thread_name("JobWorker-" + std::to_string(worker_idx));
 
     while (!stop_.load(std::memory_order_acquire)) {
         const uint64_t seq = work_seq_.load(std::memory_order_seq_cst);

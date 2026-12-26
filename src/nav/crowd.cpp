@@ -1,4 +1,5 @@
 #include "stratum/nav/crowd.hpp"
+#include "stratum/core/profiler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -555,6 +556,7 @@ void CrowdManager::compute_steering(float dt) {
 }
 
 void CrowdManager::update(float dt) {
+    STRATUM_PROFILE_CAT("CrowdManager::update", "nav");
     if (dt <= 0.0f || !std::isfinite(dt)) {
         return;
     }

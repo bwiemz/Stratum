@@ -56,6 +56,7 @@ inline constexpr int kEscape = 41;
 inline constexpr int kBackspace = 42;
 inline constexpr int kTab = 43;
 inline constexpr int kSpace = 44;
+inline constexpr int kF3 = 60;
 inline constexpr int kHome = 74;
 inline constexpr int kDelete = 76;
 inline constexpr int kEnd = 77;

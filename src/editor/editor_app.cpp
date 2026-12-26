@@ -1,8 +1,12 @@
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/mcp/authoring_api.hpp"
+#include "stratum/platform/stats.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 
@@ -1426,7 +1430,11 @@ void EditorApp::build_toolbar_ui() {
     if (ui_.button("tb_save", "Save", x, 4.0f, 48.0f, 24.0f, sync_.is_dirty() && !is_in_play_mode())) {
         (void)save_scene();
     }
-    x += 56.0f;
+    x += 54.0f;
+    if (ui_.button("tb_prof", "Profiler", x, 4.0f, 70.0f, 24.0f, profiler_overlay_visible_)) {
+        set_profiler_overlay_visible(!profiler_overlay_visible_);
+    }
+    x += 76.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -1943,12 +1951,188 @@ void EditorApp::build_asset_browser_ui() {
     ui_.end_panel();
 }
 
+void EditorApp::set_profiler_overlay_visible(bool visible) noexcept {
+    profiler_overlay_visible_ = visible;
+    if (visible) {
+        if (!core::Profiler::is_enabled()) {
+            core::Profiler::set_enabled(true);
+            core::Profiler::set_thread_name("EditorMain");
+            profiler_owned_enable_ = true;
+            profiler_used_by_editor_ = true;
+        }
+        status_message_ = "Profiler overlay ON (F3)";
+    } else {
+        if (profiler_owned_enable_) {
+            core::Profiler::set_enabled(false);
+            profiler_owned_enable_ = false;
+        }
+        status_message_ = "Profiler overlay OFF";
+    }
+}
+
+Status EditorApp::export_profiler_trace(const std::filesystem::path& out_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (runtime_.renderer().is_initialized()) {
+        render::FrameStats fs{};
+        (void)runtime_.flush_and_readback_stats(fs);
+    }
+    if (auto st = core::Profiler::export_chrome_trace_json(out_path); !st) {
+        status_message_ = "Trace export failed: " + st.error().message;
+        return st;
+    }
+    last_profiler_trace_path_ = out_path;
+    status_message_ = "Exported trace: " + out_path.filename().string();
+    return {};
+}
+
+void EditorApp::build_profiler_overlay_ui() {
+    if (!profiler_overlay_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::min(430.0f, std::max(240.0f, vp.w - 16.0f));
+    const float ph = std::min(386.0f, std::max(216.0f, vp.h - 16.0f));
+    const float px = vp.x + std::max(8.0f, vp.w - pw - 8.0f);
+    const float py = vp.y + 8.0f;
+
+    ui_.begin_panel("Profiler (CPU / GPU / Memory)", px, py, pw, ph, pack_rgba(18, 22, 30, 240));
+
+    float y = py + 28.0f;
+    const float inner_x = px + 8.0f;
+    const float inner_w = pw - 16.0f;
+
+    // Action row: [Export Trace] [Clear] ... [X]
+    if (ui_.button("prof_export", "Export Trace", inner_x, y, 108.0f, 22.0f, false)) {
+        const std::filesystem::path base = !config_.scene_path.empty()
+            ? config_.scene_path.parent_path()
+            : core::os_temp_dir();
+        (void)export_profiler_trace(base / "stratum_profile.json");
+    }
+    if (ui_.button("prof_clear", "Clear", inner_x + 114.0f, y, 56.0f, 22.0f, false)) {
+        core::Profiler::clear();
+        status_message_ = "Profiler history cleared";
+    }
+    if (ui_.button("prof_close", "X", px + pw - 30.0f, y, 22.0f, 22.0f, false)) {
+        set_profiler_overlay_visible(false);
+    }
+    y += 26.0f;
+
+    // Dedicated summary stats row below buttons (no overlap with [X])
+    const core::ProfilerSnapshot snap = core::Profiler::snapshot(60u);
+    char hdr_buf[128]{};
+    std::snprintf(hdr_buf, sizeof(hdr_buf), "Avg %.2fms | P95 %.2fms | Frames: %llu",
+                  snap.avg_frame_ms, snap.p95_frame_ms,
+                  static_cast<unsigned long long>(snap.total_frames_recorded));
+    ui_.add_text(inner_x, y, hdr_buf, pack_rgba(175, 225, 255, 255), 1.0f);
+    y += 16.0f;
+
+    // 1. Frame-time history bar graph
+    const float graph_h = 44.0f;
+    ui_.add_rect_filled(inner_x, y, inner_w, graph_h, pack_rgba(12, 15, 22, 235));
+    ui_.add_rect_border(inner_x, y, inner_w, graph_h, 1.0f, pack_rgba(52, 62, 82, 255));
+    if (!snap.frames.empty()) {
+        const size_t n = snap.frames.size();
+        const float max_scale_ms = std::max(16.67f, static_cast<float>(snap.max_frame_ms) * 1.1f);
+        const float bar_w = std::max(2.0f, (inner_w - 4.0f) / static_cast<float>(std::max<size_t>(n, 30u)));
+        for (size_t i = 0u; i < n; ++i) {
+            const float ms = static_cast<float>(snap.frames[i].frame_ms);
+            const float bh = std::clamp((ms / max_scale_ms) * (graph_h - 4.0f), 2.0f, graph_h - 4.0f);
+            const uint32_t col = (ms < 16.67f)
+                ? pack_rgba(65, 215, 130, 235)
+                : ((ms < 33.33f) ? pack_rgba(240, 190, 65, 235) : pack_rgba(235, 80, 75, 235));
+            const float bx = inner_x + 2.0f + static_cast<float>(i) * bar_w;
+            ui_.add_rect_filled(bx, y + graph_h - 2.0f - bh, std::max(1.0f, bar_w - 1.0f), bh, col);
+        }
+    }
+    y += graph_h + 6.0f;
+
+    // 2. Top CPU zones (inclusive / self ms + calls)
+    ui_.add_text(inner_x, y, "CPU Zones (Inc / Self / Calls)", pack_rgba(245, 220, 125, 255), 1.0f);
+    y += 14.0f;
+    const size_t max_cpu_rows = std::min<size_t>(snap.cpu_zones.size(), 5u);
+    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 96.0f); ++i) {
+        const auto& z = snap.cpu_zones[i];
+        char row[128]{};
+        std::snprintf(row, sizeof(row), "%-24.24s %5.2f / %5.2fms (%llu)",
+                      z.name.c_str(), z.avg_inclusive_ms, z.avg_exclusive_ms,
+                      static_cast<unsigned long long>(z.call_count));
+        ui_.add_text(inner_x + 2.0f, y, row, pack_rgba(205, 220, 240, 255), 1.0f);
+        y += 13.0f;
+    }
+    if (max_cpu_rows == 0u) {
+        ui_.add_text(inner_x + 2.0f, y, "(collecting CPU scopes...)", pack_rgba(140, 155, 175, 255), 1.0f);
+        y += 13.0f;
+    }
+    y += 4.0f;
+
+    // 3. GPU Pass Timestamps
+    ui_.add_text(inner_x, y, "GPU Passes (Vulkan Timestamps)", pack_rgba(125, 225, 255, 255), 1.0f);
+    y += 14.0f;
+    const size_t max_gpu_rows = std::min<size_t>(snap.gpu_passes.size(), 4u);
+    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 48.0f); ++i) {
+        const auto& gp = snap.gpu_passes[i];
+        const float frac = std::clamp(static_cast<float>(gp.avg_ms) / 4.0f, 0.02f, 1.0f);
+        ui_.add_rect_filled(inner_x, y, inner_w * 0.45f * frac, 11.0f, pack_rgba(45, 125, 195, 120));
+        char row[128]{};
+        std::snprintf(row, sizeof(row), "%-18.18s avg %5.3fms max %5.3fms",
+                      gp.name.c_str(), gp.avg_ms, gp.max_ms);
+        ui_.add_text(inner_x + 2.0f, y + 1.0f, row, pack_rgba(195, 235, 255, 255), 1.0f);
+        y += 13.0f;
+    }
+    if (max_gpu_rows == 0u) {
+        const auto& fs = runtime_.last_frame_stats();
+        char row[128]{};
+        std::snprintf(row, sizeof(row), "GPU %.3fms (PBR %.3f Shd %.3f TM %.3f)",
+                      fs.total_gpu_ms, fs.pbr_ms, fs.shadow_ms, fs.tonemap_ms);
+        ui_.add_text(inner_x + 2.0f, y, row, pack_rgba(170, 215, 240, 255), 1.0f);
+        y += 13.0f;
+    }
+    y += 4.0f;
+
+    // 4. MemoryTracker + VRAM + Process RSS
+    const rhi::VramStats vram = runtime_.renderer().is_initialized()
+        ? runtime_.renderer().vram_stats()
+        : rhi::VramStats{};
+    const platform::ProcessMemoryStats pmem = platform::query_process_memory();
+    const double live_mb = static_cast<double>(MemoryTracker::total_live_bytes()) / (1024.0 * 1024.0);
+    const double vram_mb = static_cast<double>(vram.tracked_used_bytes) / (1024.0 * 1024.0);
+    const double rss_mb = static_cast<double>(pmem.rss_bytes) / (1024.0 * 1024.0);
+    char mem_buf[128]{};
+    std::snprintf(mem_buf, sizeof(mem_buf), "Mem: Tracked %.2fMB | VRAM %.1fMB | RSS %.1fMB",
+                  live_mb, vram_mb, rss_mb);
+    ui_.add_text(inner_x, std::min(y, py + ph - 32.0f), mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
+
+    static constexpr const char* kTagNames[] = {
+        "Core", "ECS", "Render", "Phys", "Assets", "Scene", "Temp", "Anim",
+        "Editor", "Audio", "Script", "Net", "UI", "Nav", "Part"
+    };
+    const uint64_t total_live = std::max<uint64_t>(1ULL, MemoryTracker::total_live_bytes());
+    std::string tag_summary = "Tags:";
+    for (uint8_t t = 0u; t < static_cast<uint8_t>(MemoryTag::Count); ++t) {
+        const uint64_t bytes = MemoryTracker::stats(static_cast<MemoryTag>(t)).current_bytes;
+        if (bytes > 0ULL && tag_summary.size() < 60u) {
+            char tb[32]{};
+            std::snprintf(tb, sizeof(tb), " %s:%u%%", kTagNames[t],
+                          static_cast<unsigned int>((bytes * 100ULL) / total_live));
+            tag_summary += tb;
+        }
+    }
+    ui_.add_text(inner_x, std::min(y + 14.0f, py + ph - 18.0f), tag_summary, pack_rgba(150, 175, 200, 255), 1.0f);
+
+    ui_.end_panel();
+}
+
 void EditorApp::build_ui() {
+    STRATUM_PROFILE_CAT("EditorApp::build_ui", "editor");
     ui_.begin_frame(config_.width, config_.height, runtime_.input(), &runtime_.window());
     build_toolbar_ui();
     build_hierarchy_ui();
     build_inspector_ui();
     build_asset_browser_ui();
+    build_profiler_overlay_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
     if (marquee_active_) {
@@ -2011,6 +2195,10 @@ void EditorApp::handle_shortcuts() {
     }
     if (!ctrl && input.just_key_pressed(platform::scancode::kDelete)) {
         (void)remove_selected_entities(false);
+        return;
+    }
+    if (!ctrl && input.just_key_pressed(platform::scancode::kF3)) {
+        set_profiler_overlay_visible(!profiler_overlay_visible_);
     }
 }
 
@@ -2314,6 +2502,16 @@ void EditorApp::shutdown() noexcept {
     inspector_scroll_y_ = 0.0f;
     frame_count_ = 0;
     current_frame_slot_ = 0;
+    if (profiler_owned_enable_) {
+        core::Profiler::set_enabled(false);
+        profiler_owned_enable_ = false;
+    }
+    if (profiler_used_by_editor_ && !core::Profiler::is_enabled()) {
+        core::Profiler::clear();
+    }
+    profiler_used_by_editor_ = false;
+    profiler_overlay_visible_ = false;
+    last_profiler_trace_path_.clear();
     initialized_ = false;
 }
 

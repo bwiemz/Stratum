@@ -1,6 +1,7 @@
 #include "stratum/particles/particle_simulator.hpp"
 
 #include "stratum/core/hash.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 
 #include <algorithm>
@@ -864,6 +865,7 @@ void ParticleSystemCpu::step_emitter(
 }
 
 void ParticleSystemCpu::step(const ecs::World& world, float dt, Vec3 world_gravity) {
+    STRATUM_PROFILE_CAT("ParticleSystemCpu::step", "particles");
     sync_from_ecs(world);
     if (!std::isfinite(dt) || dt <= 0.0f) {
         return;

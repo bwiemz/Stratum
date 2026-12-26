@@ -3,6 +3,7 @@ add_library(stratum_core STATIC
     memory.cpp
     job_system.cpp
     os.cpp
+    profiler.cpp
 )
 
 add_library(Stratum::stratum_core ALIAS stratum_core)

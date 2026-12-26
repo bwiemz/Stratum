@@ -6,10 +6,12 @@
 #include "stratum/animation/root_motion.hpp"
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/audio/audio_types.hpp"
+#include "stratum/core/job_system.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/nav/crowd.hpp"
 #include "stratum/nav/nav_obstacle.hpp"
@@ -48,6 +50,7 @@ struct DemoOptions {
     std::filesystem::path dump_ppm_path;
     std::filesystem::path replay_out_path;
     std::filesystem::path replay_in_path;
+    std::filesystem::path profile_trace_path;
 };
 
 void print_usage(const char* argv0) {
@@ -61,6 +64,7 @@ void print_usage(const char* argv0) {
                  "  --dump-ppm <path>     Write final rendered frame to a binary P6 PPM file\n"
                  "  --replay-out <path>   Record deterministic .streplay trace to file\n"
                  "  --replay-in <path>    Play back & verify deterministic .streplay trace\n"
+                 "  --profile-trace <p>   Capture Rank 16 CPU+GPU profile and export Chrome Trace JSON\n"
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
@@ -113,6 +117,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.replay_out_path = argv[++i];
         } else if (arg == "--replay-in" && i + 1 < argc) {
             opts.replay_in_path = argv[++i];
+        } else if (arg == "--profile-trace" && i + 1 < argc) {
+            opts.profile_trace_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return false;
@@ -202,6 +208,25 @@ int main(int argc, char** argv) {
     uint32_t particles_alive = 0u;
     uint64_t sub_emits = 0u;
     uint32_t ribbon_verts = 0u;
+    uint64_t prof_frames = 0u;
+    size_t prof_cpu_zones = 0u;
+    uint64_t prof_gpu_spans = 0u;
+    const bool enable_profiler = !opts.profile_trace_path.empty();
+
+    struct ProfilerSessionGuard {
+        bool active = false;
+        ~ProfilerSessionGuard() noexcept {
+            if (active) {
+                core::Profiler::shutdown();
+            }
+        }
+    } prof_guard{enable_profiler};
+
+    if (enable_profiler) {
+        core::Profiler::clear();
+        core::Profiler::set_enabled(true);
+        core::Profiler::set_thread_name("DemoMain");
+    }
 
     {
         runtime::EngineRuntime rt;
@@ -212,6 +237,7 @@ int main(int argc, char** argv) {
         cfg.enable_ui = true;
         cfg.enable_audio = true;
         cfg.enable_particles = !opts.no_particles;
+        cfg.enable_job_system = true;
         cfg.width = opts.width;
         cfg.height = opts.height;
         cfg.title = "Stratum Citadel Demo";
@@ -689,6 +715,24 @@ int main(int argc, char** argv) {
             }
         };
 
+        hooks.on_variable_update = [&](runtime::EngineRuntime& r, float, float) {
+            if (enable_profiler && r.job_system() != nullptr) {
+                // Read-only parallel worker telemetry task so multi-thread JobSystem scopes
+                // appear in Chrome Trace without perturbing deterministic gameplay or replay!
+                const auto h = r.job_system()->parallel_for(4u, 1u, [](uint32_t, uint32_t) {
+                    STRATUM_PROFILE_CAT("Demo::WorkerAudit", "jobs");
+                    uint64_t acc = 0u;
+                    for (uint32_t k = 0u; k < 256u; ++k) {
+                        acc += static_cast<uint64_t>(k) * 2654435761ULL;
+                    }
+                    if (acc == 1ULL) {
+                        core::Profiler::record_counter("worker_audit_sentinel", 1.0);
+                    }
+                });
+                r.job_system()->wait(h);
+            }
+        };
+
         if (auto st = rt.init(cfg, std::move(hooks)); !st) {
             core::log_error("StratumDemo", "Failed to initialize demo: {}", st.error().message);
             return 1;
@@ -732,6 +776,22 @@ int main(int argc, char** argv) {
                 rt.shutdown();
                 return 1;
             }
+        }
+
+        if (enable_profiler) {
+            render::FrameStats final_fs{};
+            (void)rt.flush_and_readback_stats(final_fs);
+            const core::ProfilerSnapshot psnap = core::Profiler::snapshot();
+            prof_frames = psnap.total_frames_recorded;
+            prof_cpu_zones = psnap.cpu_zones.size();
+            prof_gpu_spans = psnap.total_gpu_spans;
+            if (auto st = core::Profiler::export_chrome_trace_json(opts.profile_trace_path); !st) {
+                core::log_error("StratumDemo", "Profile trace export failed: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
+            core::Profiler::shutdown();
+            prof_guard.active = false;
         }
 
         if (!opts.replay_in_path.empty()) {
@@ -780,7 +840,7 @@ int main(int argc, char** argv) {
         "ik2_err=%.5f | fabrik_err=%.5f | anim_events=%u | audio_voices=%u | morph_w=%.2f | "
         "checkpoint=%s | replay_ok=%s | nav_polys=%u | nav_detour=%s | crowd_agents=%u | "
         "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
-        "ribbon_verts=%u | live_bytes=%llu\n",
+        "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -800,6 +860,9 @@ int main(int argc, char** argv) {
         particles_alive,
         static_cast<unsigned long long>(sub_emits),
         ribbon_verts,
+        static_cast<unsigned long long>(prof_frames),
+        prof_cpu_zones,
+        static_cast<unsigned long long>(prof_gpu_spans),
         static_cast<unsigned long long>(live_bytes));
     if (live_bytes != 0ULL || !replay_verified) {
         if (live_bytes != 0ULL) {

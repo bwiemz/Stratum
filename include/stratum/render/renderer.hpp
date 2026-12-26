@@ -274,6 +274,7 @@ private:
     };
 
     struct FrameResources {
+        static constexpr uint32_t kMaxTimestampQueries = 32u;
         VkCommandPool cmd_pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence in_flight_fence = VK_NULL_HANDLE;
@@ -282,6 +283,10 @@ private:
         VkQueryPool timestamp_pool = VK_NULL_HANDLE;
         uint32_t slot_index = 0;
         bool query_submitted = false;
+        bool timestamps_read_back = false;
+        uint32_t submitted_pass_ts_mask = 0u;
+        uint64_t submitted_cpu_start_ns = 0u;
+        uint64_t submitted_frame_index = 0u;
         uint32_t submitted_instances = 0;
         uint32_t submitted_opaque_instances = 0;
         uint32_t submitted_nextgen_mask = 0;
@@ -393,6 +398,7 @@ private:
                                                uint32_t min_draw_cmds);
     void write_frame_descriptors(FrameResources& fr);
     void write_frame_postprocess_descriptors(FrameResources& fr);
+    void readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept;
 
     [[nodiscard]] Status sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t min_skinned_verts);
     [[nodiscard]] Status sync_texture_pool(const assets::AssetRegistry& assets);

@@ -691,6 +691,64 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_cpu_profiler_capture_zones_and_chrome_trace_export) {
+    TempDir tmp("mcp_cpu_prof");
+    const fs::path scene_path = tmp.path / "scenes" / "cpu_prof.stscene";
+    const fs::path trace_path = tmp.path / "cpu_trace.json";
+    fs::create_directories(scene_path.parent_path());
+    {
+        std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+        ofs << R"stscene(
+scene "CpuProfScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "CubeA" { pos: [0, 1, 0], mesh: "proc://cube" }
+}
+)stscene";
+    }
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        JsonValue args = JsonValue::make_object();
+        args.set("frames", 8);
+        args.set("include_gpu", false);
+        args.set("export_chrome_trace_path", trace_path.string());
+
+        auto res = sess.call_tool("profiler.capture", args);
+        STRATUM_EXPECT_TRUE(res.has_value());
+        if (res) {
+            STRATUM_EXPECT_EQ(res->find("frames")->number_val, 8.0);
+            STRATUM_EXPECT_FALSE(res->find("gpu")->find("gpu_active")->bool_val);
+            const auto* tl = res->find("timeline");
+            STRATUM_EXPECT_TRUE(tl != nullptr);
+            STRATUM_EXPECT_EQ(tl->find("captured_frames")->number_val, 8.0);
+            STRATUM_EXPECT_TRUE(tl->find("total_cpu_events")->number_val >= 16.0);
+            const auto* zones = res->find("cpu_zones");
+            STRATUM_EXPECT_TRUE(zones != nullptr && zones->is_array() && zones->array_val.size() >= 2u);
+            STRATUM_EXPECT_TRUE(res->find("chrome_trace_path") != nullptr);
+            STRATUM_EXPECT_TRUE(fs::exists(trace_path));
+
+            std::ifstream ifs(trace_path, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            auto parsed = scene::parse_json(body);
+            STRATUM_EXPECT_TRUE(parsed.has_value());
+            if (parsed) {
+                const auto* evs = parsed->find("traceEvents");
+                STRATUM_EXPECT_TRUE(evs != nullptr && evs->is_array() && evs->array_val.size() >= 16u);
+            }
+        }
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

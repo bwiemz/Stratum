@@ -1,4 +1,5 @@
 #include "stratum/animation/animation_system.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 
@@ -435,6 +436,7 @@ void AnimationSystem::clear_morph_weight_overrides(ecs::Entity entity) noexcept 
 }
 
 void AnimationSystem::update(ecs::World& world, float dt) {
+    STRATUM_PROFILE_CAT("AnimationSystem::update", "animation");
     last_world_ = &world;
     last_events_.clear();
     reclaim_orphaned_entities(world);

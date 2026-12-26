@@ -5352,6 +5352,169 @@ STRATUM_TEST(chained_rank15_citadel_vfx_subemitters_ribbons_ab_and_replay_e2e) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank16_profiler_live_citadel_demo_chrome_trace_and_replay_e2e) {
+    TempDir tmp("stratum_integ_rank16_prof");
+    const fs::path trace_file = tmp.path / "citadel_profile.json";
+    const fs::path replay_file = tmp.path / "citadel_prof.streplay";
+    const fs::path ppm_prof = tmp.path / "citadel_prof.ppm";
+    const fs::path ppm_rep = tmp.path / "citadel_prof_rep.ppm";
+
+    auto extract_metric = [](const std::string& s, std::string_view key, double& out_val) -> bool {
+        const std::string needle = std::string(key) + "=";
+        const size_t pos = s.find(needle);
+        if (pos == std::string::npos) return false;
+        const size_t vstart = pos + needle.size();
+        size_t vend = vstart;
+        while (vend < s.size() && (std::isdigit(static_cast<unsigned char>(s[vend])) ||
+                                   s[vend] == '.' || s[vend] == '-')) {
+            ++vend;
+        }
+        if (vend == vstart) return false;
+        out_val = std::stod(s.substr(vstart, vend - vstart));
+        return true;
+    };
+
+    // 1. Live `stratum_demo --headless --frames 60 --profile-trace <path>` chaining Ranks 1..16
+    {
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--profile-trace", trace_file.string(),
+            "--replay-out", replay_file.string(),
+            "--dump-ppm", ppm_prof.string()
+        }, {}, &out), 0);
+
+        STRATUM_EXPECT_TRUE(out.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+
+        double prof_frames = 0.0, prof_cpu_zones = 0.0, prof_gpu_spans = 0.0, p_alive = 0.0;
+        STRATUM_EXPECT_TRUE(extract_metric(out, "prof_frames", prof_frames));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "prof_cpu_zones", prof_cpu_zones));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "prof_gpu_spans", prof_gpu_spans));
+        STRATUM_EXPECT_TRUE(extract_metric(out, "particles_alive", p_alive));
+
+        STRATUM_EXPECT_EQ(prof_frames, 60.0);
+        STRATUM_EXPECT_TRUE(prof_cpu_zones >= 6.0);
+        STRATUM_EXPECT_TRUE(prof_gpu_spans >= 120.0);
+        STRATUM_EXPECT_TRUE(p_alive >= 40.0);
+        expect_valid_nonuniform_ppm(ppm_prof, 640, 360);
+    }
+
+    // 2. Parse exported Chrome Trace JSON and verify multi-thread CPU + real Vulkan GPU pass spans + counters
+    {
+        STRATUM_EXPECT_TRUE(fs::exists(trace_file) && fs::file_size(trace_file) > 1024u);
+        std::ifstream ifs(trace_file, std::ios::binary);
+        STRATUM_EXPECT_TRUE(ifs.is_open());
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto parsed = stratum::scene::parse_json(text);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        if (parsed) {
+            const auto* evs = parsed->find("traceEvents");
+            STRATUM_EXPECT_TRUE(evs != nullptr && evs->is_array() && evs->array_val.size() > 200u);
+
+            bool has_main_meta = false;
+            bool has_worker_meta = false;
+            bool has_gpu_meta = false;
+            bool has_step_frame = false;
+            bool has_physics = false;
+            bool has_anim = false;
+            bool has_audio = false;
+            bool has_crowd = false;
+            bool has_particles_cpu = false;
+            bool has_render_world = false;
+            bool has_worker_job = false;
+            bool has_gpu_pbr = false;
+            bool has_gpu_particles = false;
+            bool has_gpu_tonemap = false;
+            bool has_gpu_ui = false;
+            bool has_counter = false;
+
+            if (evs && evs->is_array()) {
+                for (const auto& ev : evs->array_val) {
+                    const auto* ph = ev.find("ph");
+                    const auto* nm = ev.find("name");
+                    if (!ph || !nm || !ph->is_string() || !nm->is_string()) continue;
+                    const std::string& p = ph->string_val;
+                    const std::string& n = nm->string_val;
+                    if (p == "M" && n == "thread_name") {
+                        const auto* args = ev.find("args");
+                        const auto* tn = args ? args->find("name") : nullptr;
+                        if (tn && tn->is_string()) {
+                            if (tn->string_val == "DemoMain") has_main_meta = true;
+                            if (tn->string_val.starts_with("JobWorker-")) has_worker_meta = true;
+                            if (tn->string_val == "GPU (Vulkan)") has_gpu_meta = true;
+                        }
+                    } else if (p == "X") {
+                        const auto* cat = ev.find("cat");
+                        const bool is_gpu = (cat && cat->is_string() && cat->string_val == "gpu");
+                        if (is_gpu) {
+                            if (n == "PBR") has_gpu_pbr = true;
+                            if (n == "Particles") has_gpu_particles = true;
+                            if (n == "Tonemap") has_gpu_tonemap = true;
+                            if (n == "UI") has_gpu_ui = true;
+                        } else {
+                            if (n == "EngineRuntime::step_frame") has_step_frame = true;
+                            if (n == "PhysicsWorld::step_fixed") has_physics = true;
+                            if (n == "AnimationSystem::update") has_anim = true;
+                            if (n == "AudioSystem::update") has_audio = true;
+                            if (n == "CrowdManager::update") has_crowd = true;
+                            if (n == "ParticleSystemCpu::step") has_particles_cpu = true;
+                            if (n == "Renderer::render_world") has_render_world = true;
+                            if (n == "Demo::WorkerAudit" || n == "JobSystem::Task") has_worker_job = true;
+                        }
+                    } else if (p == "C") {
+                        has_counter = true;
+                    }
+                }
+            }
+
+            STRATUM_EXPECT_TRUE(has_main_meta);
+            STRATUM_EXPECT_TRUE(has_worker_meta);
+            STRATUM_EXPECT_TRUE(has_gpu_meta);
+            STRATUM_EXPECT_TRUE(has_step_frame);
+            STRATUM_EXPECT_TRUE(has_physics);
+            STRATUM_EXPECT_TRUE(has_anim);
+            STRATUM_EXPECT_TRUE(has_audio);
+            STRATUM_EXPECT_TRUE(has_crowd);
+            STRATUM_EXPECT_TRUE(has_particles_cpu);
+            STRATUM_EXPECT_TRUE(has_render_world);
+            STRATUM_EXPECT_TRUE(has_worker_job);
+            STRATUM_EXPECT_TRUE(has_gpu_pbr);
+            STRATUM_EXPECT_TRUE(has_gpu_particles);
+            STRATUM_EXPECT_TRUE(has_gpu_tonemap);
+            STRATUM_EXPECT_TRUE(has_gpu_ui);
+            STRATUM_EXPECT_TRUE(has_counter);
+        }
+    }
+
+    // 3. Bit-exact `.streplay` playback parity proves Rank 16 profiling never perturbs determinism!
+    {
+        std::string out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "640", "--height", "360",
+            "--replay-in", replay_file.string(),
+            "--dump-ppm", ppm_rep.string()
+        }, {}, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp = stratum::test::compare_ppm(ppm_prof, ppm_rep);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_NEAR(cmp->ssim, 1.0, 1e-9);
+            STRATUM_EXPECT_EQ(cmp->max_channel_diff, 0u);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

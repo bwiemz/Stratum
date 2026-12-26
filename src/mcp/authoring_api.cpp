@@ -5,6 +5,7 @@
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/queries.hpp"
 #include "stratum/platform/stats.hpp"
@@ -2433,7 +2434,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("height", make_schema_prop("integer", "GPU profile render height (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active"));
         p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
-        defs.push_back({"profiler.capture", "Capture N-frame CPU/GPU timings, MemoryTracker per-tag breakdown, VRAM stats, and process RSS", make_tool_schema(std::move(p))});
+        p.set("export_chrome_trace_path", make_schema_prop("string", "Optional path to export Perfetto/Chrome Trace JSON (.json)"));
+        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -4095,12 +4097,34 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     uint32_t height = 480u;
     bool nextgen = false;
     bool include_gpu = true;
+    std::string export_trace_path_str;
     (void)try_get_u32(args.find("frames"), frames);
     (void)try_get_u32(args.find("width"), width);
     (void)try_get_u32(args.find("height"), height);
     (void)try_get_bool(args.find("nextgen"), nextgen);
     (void)try_get_bool(args.find("include_gpu"), include_gpu);
+    if (const auto* tp = args.find("export_chrome_trace_path")) {
+        if (!try_get_str(tp, export_trace_path_str) || export_trace_path_str.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid profiler.capture 'export_chrome_trace_path'"));
+        }
+    }
     frames = std::clamp(frames, 1u, 300u);
+
+    const bool prev_prof_enabled = core::Profiler::is_enabled();
+    struct ProfilerCaptureGuard {
+        bool restore_enabled = false;
+        ~ProfilerCaptureGuard() noexcept {
+            if (!restore_enabled) {
+                core::Profiler::set_enabled(false);
+                core::Profiler::clear();
+            }
+        }
+    } prof_guard{prev_prof_enabled};
+
+    core::Profiler::clear();
+    core::Profiler::set_enabled(true);
+    core::Profiler::set_thread_name("McpSession");
 
     JsonValue out = JsonValue::make_object();
     out.set("frames", frames);
@@ -4127,10 +4151,20 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         ecs::World& w = play_.active ? play_.world : edit_world_;
         ui::UiContext& uictx = play_.active ? play_.ui : edit_ui_;
         for (uint32_t i = 0; i < frames; ++i) {
-            ecs::propagate_transforms(w);
-            if (uictx.is_initialized()) {
-                uictx.layout_and_build(width, height);
+            core::Profiler::begin_frame();
+            {
+                STRATUM_PROFILE_CAT("McpProfileFrame", "mcp");
+                {
+                    STRATUM_PROFILE_CAT("ECS::propagate_transforms", "ecs");
+                    ecs::propagate_transforms(w);
+                }
+                if (uictx.is_initialized()) {
+                    STRATUM_PROFILE_CAT("UI::layout_and_build", "ui");
+                    uictx.layout_and_build(width, height);
+                }
             }
+            core::Profiler::record_counter("entity_count", static_cast<double>(w.alive_count()));
+            core::Profiler::end_frame();
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -4144,6 +4178,64 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         gj.set("vram_used_bytes", uint64_t{0});
         gj.set("vram_budget_bytes", uint64_t{0});
         out.set("gpu", std::move(gj));
+    }
+
+    const core::ProfilerSnapshot snap = core::Profiler::snapshot(
+        std::min<uint32_t>(frames + 4u, core::Profiler::kMaxHistoryFrames));
+
+    JsonValue timeline = JsonValue::make_object();
+    timeline.set("captured_frames", snap.total_frames_recorded);
+    timeline.set("total_cpu_events", snap.total_cpu_events);
+    timeline.set("total_gpu_spans", snap.total_gpu_spans);
+    timeline.set("avg_frame_ms", snap.avg_frame_ms);
+    timeline.set("min_frame_ms", snap.min_frame_ms);
+    timeline.set("max_frame_ms", snap.max_frame_ms);
+    timeline.set("p95_frame_ms", snap.p95_frame_ms);
+    timeline.set("dropped_events", snap.dropped_events);
+    out.set("timeline", std::move(timeline));
+
+    JsonValue cpu_zones = JsonValue::make_array();
+    for (const core::ProfileZoneSummary& z : snap.cpu_zones) {
+        JsonValue zj = JsonValue::make_object();
+        zj.set("name", z.name);
+        zj.set("category", z.category);
+        zj.set("call_count", z.call_count);
+        zj.set("total_inclusive_ms", z.total_inclusive_ms);
+        zj.set("total_exclusive_ms", z.total_exclusive_ms);
+        zj.set("avg_inclusive_ms", z.avg_inclusive_ms);
+        zj.set("avg_exclusive_ms", z.avg_exclusive_ms);
+        zj.set("min_ms", z.min_ms);
+        zj.set("max_ms", z.max_ms);
+        zj.set("p95_ms", z.p95_ms);
+        cpu_zones.push_back(std::move(zj));
+    }
+    out.set("cpu_zones", std::move(cpu_zones));
+
+    JsonValue gpu_passes = JsonValue::make_array();
+    for (const core::ProfileGpuPassSummary& gp : snap.gpu_passes) {
+        JsonValue gpj = JsonValue::make_object();
+        gpj.set("name", gp.name);
+        gpj.set("call_count", gp.call_count);
+        gpj.set("total_ms", gp.total_ms);
+        gpj.set("avg_ms", gp.avg_ms);
+        gpj.set("min_ms", gp.min_ms);
+        gpj.set("max_ms", gp.max_ms);
+        gpu_passes.push_back(std::move(gpj));
+    }
+    out.set("gpu_passes", std::move(gpu_passes));
+
+    if (!export_trace_path_str.empty()) {
+        std::filesystem::path trace_path(export_trace_path_str);
+        if (trace_path.is_relative() && !project_dir_.empty()) {
+            trace_path = project_dir_ / trace_path;
+        }
+        if (auto st = core::Profiler::export_chrome_trace_json(trace_path); !st) {
+            return std::unexpected(st.error());
+        }
+        std::error_code ec;
+        const uint64_t fbytes = std::filesystem::file_size(trace_path, ec);
+        out.set("chrome_trace_path", trace_path.generic_string());
+        out.set("chrome_trace_bytes", ec ? uint64_t{0} : fbytes);
     }
 
     out.set("memory", memory_tracker_to_json());

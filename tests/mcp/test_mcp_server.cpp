@@ -848,6 +848,120 @@ scene "ParityScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_mcp_profiler_capture_cpu_zones_gpu_passes_and_chrome_trace) {
+    TempDir tmp("mcp_rank16_prof");
+    const fs::path proj_dir = tmp.path / "project";
+    const fs::path scene_path = proj_dir / "scenes" / "prof_scene.stscene";
+    const fs::path trace_out = tmp.path / "mcp_chrome_trace.json";
+
+    write_text_file(scene_path, R"stscene(
+scene "Rank16ProfScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3.0, 9.0], look_at: [0, 0.5, 0], fov: 58 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.0 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [16, 1, 16]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.4, 0.45], roughness: 0.6, metallic: 0.1 }
+  }
+  entity "VfxTorch" {
+    pos: [0, 1.0, 0]
+    particle_emitter: { seed: 42, max_particles: 64, spawn_rate: 30, burst_count: 16 }
+  }
+}
+)stscene");
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", proj_dir.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        auto init_r = client.rpc_ndjson(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        STRATUM_EXPECT_TRUE(init_r.find("result") != nullptr);
+        client.notify_ndjson("notifications/initialized");
+
+        JsonValue args = JsonValue::make_object();
+        args.set("frames", 6);
+        args.set("width", 320);
+        args.set("height", 180);
+        args.set("include_gpu", true);
+        args.set("export_chrome_trace_path", trace_out.string());
+
+        auto res = client.call_tool(id++, "profiler.capture", std::move(args));
+
+        // Backward-compatible Rank 10 fields
+        STRATUM_EXPECT_EQ(res.find("frames")->number_val, 6.0);
+        const auto* gpu = res.find("gpu");
+        STRATUM_EXPECT_TRUE(gpu != nullptr && gpu->find("gpu_active")->bool_val);
+        STRATUM_EXPECT_TRUE(res.find("memory") != nullptr);
+        STRATUM_EXPECT_TRUE(res.find("process") != nullptr);
+
+        // New Rank 16 hierarchical CPU zones, GPU pass timestamps, timeline & Chrome Trace export
+        const auto* timeline = res.find("timeline");
+        STRATUM_EXPECT_TRUE(timeline != nullptr);
+        if (timeline) {
+            STRATUM_EXPECT_EQ(timeline->find("captured_frames")->number_val, 6.0);
+            STRATUM_EXPECT_TRUE(timeline->find("total_cpu_events")->number_val >= 6.0);
+            STRATUM_EXPECT_TRUE(timeline->find("total_gpu_spans")->number_val >= 12.0);
+        }
+
+        const auto* cpu_zones = res.find("cpu_zones");
+        STRATUM_EXPECT_TRUE(cpu_zones != nullptr && cpu_zones->is_array() && !cpu_zones->array_val.empty());
+        bool saw_render_world = false;
+        if (cpu_zones && cpu_zones->is_array()) {
+            for (const auto& z : cpu_zones->array_val) {
+                if (z.find("name") && z.find("name")->string_val == "Renderer::render_world") {
+                    saw_render_world = true;
+                    STRATUM_EXPECT_TRUE(z.find("call_count")->number_val >= 6.0);
+                    STRATUM_EXPECT_TRUE(z.find("total_inclusive_ms")->number_val >= z.find("total_exclusive_ms")->number_val - 1e-6);
+                }
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_render_world);
+
+        const auto* gpu_passes = res.find("gpu_passes");
+        STRATUM_EXPECT_TRUE(gpu_passes != nullptr && gpu_passes->is_array() && !gpu_passes->array_val.empty());
+        bool saw_pbr = false;
+        bool saw_tonemap = false;
+        if (gpu_passes && gpu_passes->is_array()) {
+            for (const auto& gp : gpu_passes->array_val) {
+                if (gp.find("name")) {
+                    if (gp.find("name")->string_val == "PBR") saw_pbr = true;
+                    if (gp.find("name")->string_val == "Tonemap") saw_tonemap = true;
+                }
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_pbr);
+        STRATUM_EXPECT_TRUE(saw_tonemap);
+
+        STRATUM_EXPECT_TRUE(res.find("chrome_trace_path") != nullptr);
+        STRATUM_EXPECT_TRUE(res.find("chrome_trace_bytes") != nullptr && res.find("chrome_trace_bytes")->number_val > 100.0);
+        STRATUM_EXPECT_TRUE(fs::exists(trace_out));
+
+        // Parse exported Chrome Trace JSON and verify traceEvents schema
+        std::ifstream ifs(trace_out, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto parsed_trace = scene::parse_json(text);
+        STRATUM_EXPECT_TRUE(parsed_trace.has_value());
+        if (parsed_trace) {
+            const auto* evs = parsed_trace->find("traceEvents");
+            STRATUM_EXPECT_TRUE(evs != nullptr && evs->is_array() && evs->array_val.size() >= 10u);
+        }
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

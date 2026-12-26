@@ -196,6 +196,14 @@ public:
     }
     void set_sim_running(bool running);
 
+    // Rank 16 Live CPU/GPU Profiler Overlay (toggleable via [Profiler] toolbar button, F3, or API)
+    void set_profiler_overlay_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_profiler_overlay_visible() const noexcept { return profiler_overlay_visible_; }
+    [[nodiscard]] Status export_profiler_trace(const std::filesystem::path& out_path);
+    [[nodiscard]] const std::filesystem::path& last_profiler_trace_path() const noexcept {
+        return last_profiler_trace_path_;
+    }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -235,6 +243,7 @@ private:
     void build_hierarchy_ui();
     void build_inspector_ui();
     void build_asset_browser_ui();
+    void build_profiler_overlay_ui();
     void handle_shortcuts();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
@@ -298,6 +307,10 @@ private:
     float inspector_scroll_y_ = 0.0f;
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
+    bool profiler_overlay_visible_ = false;
+    bool profiler_owned_enable_ = false;
+    bool profiler_used_by_editor_ = false;
+    std::filesystem::path last_profiler_trace_path_;
     bool initialized_ = false;
 };
 

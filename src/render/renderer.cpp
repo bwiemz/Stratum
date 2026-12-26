@@ -3,6 +3,7 @@
 #include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum_shaders.hpp"
 
@@ -1902,7 +1903,7 @@ Status Renderer::create_frame_resources() {
         VkQueryPoolCreateInfo qpci{};
         qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount = 16;
+        qpci.queryCount = FrameResources::kMaxTimestampQueries;
         if (vk.create_query_pool(dev, &qpci, nullptr, &fr.timestamp_pool) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "vkCreateQueryPool failed"));
         }
@@ -2739,6 +2740,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_gi_probes, RGUsage::StorageWrite);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 4);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 8);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gi_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2757,10 +2759,13 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_cluster_indices, RGUsage::StorageWrite);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 8);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 16);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, light_cluster_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             light_cluster_pipe_layout_, 0, 1, &fr.light_cluster_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, 1u, 1u, kClusterZ);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 17);
             });
     }
 
@@ -2775,6 +2780,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.write(rg_shadow_vis, RGUsage::StorageWrite);
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
+            fr.submitted_pass_ts_mask |= (1u << 0);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 0);
             const uint32_t inst_count = fr.submitted_opaque_instances;
             if (inst_count > 0) {
@@ -2803,6 +2809,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.write(fr.rg_shadow, RGUsage::DepthAttachment);
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
+            fr.submitted_pass_ts_mask |= (1u << 1);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 2);
 
             VkRenderingAttachmentInfo depth_att{};
@@ -2854,6 +2861,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 if (!fr.submitted_csm_active) {
                     return;
                 }
+                fr.submitted_pass_ts_mask |= (1u << 9);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 18);
                 const VkDeviceSize zero_off = 0;
                 for (uint32_t c = 0; c < kMaxCascades; ++c) {
                     VkRenderingAttachmentInfo datt{};
@@ -2899,6 +2908,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     }
                     vk.cmd_end_rendering(cmd);
                 }
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 19);
             });
 
         fr.graph.add_graphics_pass(
@@ -2910,6 +2920,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 if (fr.submitted_local_shadows.empty()) {
                     return;
                 }
+                fr.submitted_pass_ts_mask |= (1u << 10);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 20);
                 VkRenderingAttachmentInfo datt{};
                 datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 datt.imageView = local_shadow_atlas_img_.view;
@@ -2959,6 +2971,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     }
                 }
                 vk.cmd_end_rendering(cmd);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 21);
             });
     }
 
@@ -2987,6 +3000,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.write(fr.rg_depth, RGUsage::DepthAttachment);
         },
         [&, nextgen_pbr](VkCommandBuffer cmd, const RenderGraph&) {
+            fr.submitted_pass_ts_mask |= (1u << 2);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 4);
 
             VkRenderingAttachmentInfo color_atts[3]{};
@@ -3081,6 +3095,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 if (fr.submitted_transparent_draws.empty()) {
                     return;
                 }
+                fr.submitted_pass_ts_mask |= (1u << 11);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 22);
                 VkRenderingAttachmentInfo color_att{};
                 color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 color_att.imageView = hdr_img_.view;
@@ -3121,6 +3137,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                         item.first_index, item.vertex_offset, item.inst_idx);
                 }
                 vk.cmd_end_rendering(cmd);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 23);
             });
     }
 
@@ -3133,7 +3150,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(rg_ppool, RGUsage::StorageWrite);
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 12);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 24);
                 particle_renderer_.record_compute(cmd, slot);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 25);
             });
 
         fr.graph.add_graphics_pass(
@@ -3144,7 +3164,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 13);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 26);
                 particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 27);
             });
     }
 
@@ -3161,6 +3184,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_ssao_raw, RGUsage::StorageWrite);
             },
             [&, hw, hh](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 5);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 10);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssao_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -3196,10 +3220,13 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_hdr_lit, RGUsage::StorageWrite);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 14);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 28);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             ssr_pipe_layout_, 0, 1, &fr.ssr_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, (config_.width + 7u) / 8u, (config_.height + 7u) / 8u, 1);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 29);
             });
     }
 
@@ -3217,6 +3244,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_taa_out, RGUsage::StorageWrite);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1u << 7);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 14);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, taa_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -3277,6 +3305,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 },
                 [&, m, pc](VkCommandBuffer cmd, const RenderGraph&) {
                     if (m == 0) {
+                        fr.submitted_pass_ts_mask |= (1u << 6);
                         vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 12);
                     }
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_down_pipeline_);
@@ -3336,6 +3365,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.write(fr.rg_ldr, RGUsage::StorageWrite);
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
+            fr.submitted_pass_ts_mask |= (1u << 3);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 6);
             vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemap_pipeline_);
             vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4118,13 +4148,124 @@ void Renderer::reset_particles() noexcept {
     external_cpu_particles_ = nullptr;
 }
 
+void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
+    if (!fr.query_submitted || fr.timestamps_read_back) {
+        return;
+    }
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+    const VkQueryResultFlags flags = static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_64_BIT) |
+        (wait_for_results ? static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_WAIT_BIT) : 0u);
+    const double period_ns = static_cast<double>(ctx_.timestamp_period_ns());
+    const double ns_to_ms = period_ns * 1e-6;
+
+    uint64_t ts[FrameResources::kMaxTimestampQueries]{};
+    bool pair_ok[16]{};
+
+    struct PassDesc {
+        const char* name;
+        uint32_t bit;
+        uint32_t q_start;
+    };
+    static constexpr PassDesc kPasses[16] = {
+        {"Cull", 0u, 0u},
+        {"Shadow", 1u, 2u},
+        {"PBR", 2u, 4u},
+        {"Tonemap", 3u, 6u},
+        {"GI", 4u, 8u},
+        {"SSAO", 5u, 10u},
+        {"Bloom", 6u, 12u},
+        {"TAA", 7u, 14u},
+        {"LightCluster", 8u, 16u},
+        {"CSM", 9u, 18u},
+        {"LocalShadowAtlas", 10u, 20u},
+        {"Transparent", 11u, 22u},
+        {"ParticleSim", 12u, 24u},
+        {"Particles", 13u, 26u},
+        {"SSR", 14u, 28u},
+        {"UI", 15u, 30u},
+    };
+
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        if ((fr.submitted_pass_ts_mask & (1u << kPasses[p].bit)) == 0u) {
+            continue;
+        }
+        uint64_t pair[2]{};
+        if (vk.get_query_pool_results(dev, fr.timestamp_pool, kPasses[p].q_start, 2u,
+                                      sizeof(pair), pair, sizeof(uint64_t), flags) == VK_SUCCESS) {
+            ts[kPasses[p].q_start] = pair[0];
+            ts[kPasses[p].q_start + 1u] = pair[1];
+            pair_ok[p] = true;
+        }
+    }
+
+    auto pair_ms = [&](uint32_t p) noexcept -> float {
+        if (!pair_ok[p]) return 0.0f;
+        const uint64_t a = ts[kPasses[p].q_start];
+        const uint64_t b = ts[kPasses[p].q_start + 1u];
+        return (b >= a) ? static_cast<float>(static_cast<double>(b - a) * ns_to_ms) : 0.0f;
+    };
+
+    if (pair_ok[0] && pair_ok[1] && pair_ok[2] && pair_ok[3]) {
+        last_stats_.cull_ms = pair_ms(0u);
+        last_stats_.shadow_ms = pair_ms(1u);
+        last_stats_.pbr_ms = pair_ms(2u);
+        last_stats_.tonemap_ms = pair_ms(3u);
+        last_stats_.total_gpu_ms = (ts[7] >= ts[0])
+            ? static_cast<float>(static_cast<double>(ts[7] - ts[0]) * ns_to_ms)
+            : 0.0f;
+    }
+    last_stats_.gi_ms = pair_ms(4u);
+    last_stats_.ssao_ms = pair_ms(5u);
+    last_stats_.bloom_ms = pair_ms(6u);
+    last_stats_.taa_ms = pair_ms(7u);
+
+    if (core::Profiler::is_enabled()) {
+        uint64_t min_ticks = UINT64_MAX;
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            if (pair_ok[p] && ts[kPasses[p].q_start] < min_ticks) {
+                min_ticks = ts[kPasses[p].q_start];
+            }
+        }
+        if (min_ticks != UINT64_MAX) {
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                if (!pair_ok[p]) continue;
+                const uint64_t a = ts[kPasses[p].q_start];
+                const uint64_t b = ts[kPasses[p].q_start + 1u];
+                const uint64_t rel_a_ns = (a >= min_ticks)
+                    ? static_cast<uint64_t>(static_cast<double>(a - min_ticks) * period_ns)
+                    : 0ULL;
+                const uint64_t rel_b_ns = (b >= min_ticks)
+                    ? static_cast<uint64_t>(static_cast<double>(b - min_ticks) * period_ns)
+                    : rel_a_ns;
+                const uint64_t start_ns = fr.submitted_cpu_start_ns + rel_a_ns;
+                const uint64_t end_ns = fr.submitted_cpu_start_ns + std::max(rel_a_ns, rel_b_ns);
+                core::Profiler::record_gpu_span(kPasses[p].name, start_ns, end_ns, fr.submitted_frame_index);
+            }
+        }
+    }
+
+    if (fr.count_readback_buf.alloc.mapped) {
+        const uint32_t* counts = static_cast<const uint32_t*>(fr.count_readback_buf.alloc.mapped);
+        last_stats_.main_visible_draws = counts[0];
+        last_stats_.shadow_visible_draws = counts[1];
+        last_stats_.meshlet_visible_draws = ((fr.submitted_nextgen_mask & 2u) != 0u) ? counts[0] : 0u;
+        last_stats_.lod_draw_counts[0] = counts[2];
+        last_stats_.lod_draw_counts[1] = counts[3];
+        last_stats_.lod_draw_counts[2] = counts[4];
+    }
+    fr.timestamps_read_back = true;
+}
+
 Result<FrameStats> Renderer::render_world(const ecs::World& world,
                                           const assets::AssetRegistry& assets) {
+    STRATUM_PROFILE_CAT("Renderer::render_world", "render");
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
     }
 
     const auto cpu_start = std::chrono::steady_clock::now();
+    const uint64_t submit_cpu_start_ns = core::Profiler::now_ns();
 
     // Handle swapchain resize in windowed mode
     if (!config_.headless && config_.window && config_.window->was_resized()) {
@@ -4177,42 +4318,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     // Non-stalling readback of timestamps & draw counts from slot's previous execution
     if (fr.query_submitted) {
-        uint64_t ts[16]{};
-        const VkResult qr = vk.get_query_pool_results(
-            dev, fr.timestamp_pool, 0, 8, 8 * sizeof(uint64_t), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-        const double ns_to_ms = static_cast<double>(ctx_.timestamp_period_ns()) * 1e-6;
-        if (qr == VK_SUCCESS) {
-            last_stats_.cull_ms = static_cast<float>((ts[1] - ts[0]) * ns_to_ms);
-            last_stats_.shadow_ms = static_cast<float>((ts[3] - ts[2]) * ns_to_ms);
-            last_stats_.pbr_ms = static_cast<float>((ts[5] - ts[4]) * ns_to_ms);
-            last_stats_.tonemap_ms = static_cast<float>((ts[7] - ts[6]) * ns_to_ms);
-            last_stats_.total_gpu_ms = static_cast<float>((ts[7] - ts[0]) * ns_to_ms);
-        }
-        auto read_opt_pair = [&](uint32_t bit, uint32_t q_start, float& out_ms) {
-            if ((fr.submitted_nextgen_mask & bit) != 0u) {
-                uint64_t pair[2]{};
-                if (vk.get_query_pool_results(dev, fr.timestamp_pool, q_start, 2, sizeof(pair), pair,
-                                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-                    out_ms = static_cast<float>((pair[1] - pair[0]) * ns_to_ms);
-                }
-            } else {
-                out_ms = 0.0f;
-            }
-        };
-        read_opt_pair(1u << 2, 8, last_stats_.gi_ms);
-        read_opt_pair(1u << 4, 10, last_stats_.ssao_ms);
-        read_opt_pair(1u << 5, 12, last_stats_.bloom_ms);
-        read_opt_pair(1u << 6, 14, last_stats_.taa_ms);
-
-        if (fr.count_readback_buf.alloc.mapped) {
-            const uint32_t* counts = static_cast<const uint32_t*>(fr.count_readback_buf.alloc.mapped);
-            last_stats_.main_visible_draws = counts[0];
-            last_stats_.shadow_visible_draws = counts[1];
-            last_stats_.meshlet_visible_draws = ((fr.submitted_nextgen_mask & 2u) != 0u) ? counts[0] : 0u;
-            last_stats_.lod_draw_counts[0] = counts[2];
-            last_stats_.lod_draw_counts[1] = counts[3];
-            last_stats_.lod_draw_counts[2] = counts[4];
-        }
+        readback_slot_timestamps(fr, false);
         if (particle_renderer_.is_initialized()) {
             particle_renderer_.readback_slot_stats(slot);
         }
@@ -4252,7 +4358,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.begin_command_buffer(fr.cmd, &cbbi);
-    vk.cmd_reset_query_pool(fr.cmd, fr.timestamp_pool, 0, 16);
+    vk.cmd_reset_query_pool(fr.cmd, fr.timestamp_pool, 0, FrameResources::kMaxTimestampQueries);
+    fr.submitted_pass_ts_mask = 0u;
+    fr.timestamps_read_back = false;
+    fr.submitted_cpu_start_ns = submit_cpu_start_ns;
+    fr.submitted_frame_index = frame_index_ + 1u;
 
     // M2 Skinning Hook
     skinned_entity_mesh_override_.clear();
@@ -4747,7 +4857,10 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         fr.graph.set_image_state(fr.rg_local_shadow_atlas, local_shadow_atlas_state_);
     }
 
-    fr.graph.execute(fr.cmd, vk);
+    {
+        STRATUM_PROFILE_CAT("Renderer::GraphExecute", "render");
+        fr.graph.execute(fr.cmd, vk);
+    }
 
     // Sync persistent layouts & barrier states after graph execution
     shadow_state_ = fr.graph.get_image_state(fr.rg_shadow);
@@ -4824,11 +4937,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 depth_img_.view, depth_img_.format,
                 config_.width, config_.height, view_proj
             };
+            fr.submitted_pass_ts_mask |= (1u << 15);
+            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
             for (const OverlayEntry& ov : overlay_callbacks_) {
                 if (ov.cb) {
                     ov.cb(octx, ov.user_data);
                 }
             }
+            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
 
             VkImageMemoryBarrier2 to_src{};
             to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -4953,11 +5069,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 depth_img_.view, depth_img_.format,
                 swapchain_extent_.width, swapchain_extent_.height, view_proj
             };
+            fr.submitted_pass_ts_mask |= (1u << 15);
+            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
             for (const OverlayEntry& ov : overlay_callbacks_) {
                 if (ov.cb) {
                     ov.cb(octx, ov.user_data);
                 }
             }
+            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
 
             VkImageMemoryBarrier2 to_pres{};
             to_pres.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -5090,58 +5209,29 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
 
     const auto& vk = ctx_.vk();
     VkDevice dev = ctx_.device();
-    const FrameResources& fr = frames_[last_submitted_slot_];
+    const uint32_t older_slot = (last_submitted_slot_ + 1u) % kMaxFramesInFlight;
+    FrameResources& older_fr = frames_[older_slot];
+    FrameResources& latest_fr = frames_[last_submitted_slot_];
 
-    if (const VkResult r = vk.wait_for_fences(dev, 1, &fr.in_flight_fence, VK_TRUE, UINT64_MAX);
+    if (older_fr.query_submitted && !older_fr.timestamps_read_back) {
+        if (const VkResult r = vk.wait_for_fences(dev, 1, &older_fr.in_flight_fence, VK_TRUE, UINT64_MAX);
+            r != VK_SUCCESS) {
+            return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
+        }
+        readback_slot_timestamps(older_fr, true);
+    }
+    if (const VkResult r = vk.wait_for_fences(dev, 1, &latest_fr.in_flight_fence, VK_TRUE, UINT64_MAX);
         r != VK_SUCCESS) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
     }
 
-    if (fr.query_submitted) {
-        uint64_t ts[8]{};
-        const VkResult qr = vk.get_query_pool_results(
-            dev, fr.timestamp_pool, 0, 8, sizeof(ts), ts, sizeof(uint64_t),
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        const double ns_to_ms = static_cast<double>(ctx_.timestamp_period_ns()) * 1e-6;
-        if (qr == VK_SUCCESS) {
-            last_stats_.cull_ms = static_cast<float>((ts[1] - ts[0]) * ns_to_ms);
-            last_stats_.shadow_ms = static_cast<float>((ts[3] - ts[2]) * ns_to_ms);
-            last_stats_.pbr_ms = static_cast<float>((ts[5] - ts[4]) * ns_to_ms);
-            last_stats_.tonemap_ms = static_cast<float>((ts[7] - ts[6]) * ns_to_ms);
-            last_stats_.total_gpu_ms = static_cast<float>((ts[7] - ts[0]) * ns_to_ms);
-        }
-        auto read_opt_pair = [&](uint32_t bit, uint32_t q_start, float& out_ms) {
-            if ((fr.submitted_nextgen_mask & bit) != 0u) {
-                uint64_t pair[2]{};
-                if (vk.get_query_pool_results(dev, fr.timestamp_pool, q_start, 2, sizeof(pair), pair,
-                                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                    out_ms = static_cast<float>((pair[1] - pair[0]) * ns_to_ms);
-                }
-            } else {
-                out_ms = 0.0f;
-            }
-        };
-        read_opt_pair(1u << 2, 8, last_stats_.gi_ms);
-        read_opt_pair(1u << 4, 10, last_stats_.ssao_ms);
-        read_opt_pair(1u << 5, 12, last_stats_.bloom_ms);
-        read_opt_pair(1u << 6, 14, last_stats_.taa_ms);
-
-        if (fr.count_readback_buf.alloc.mapped) {
-            const uint32_t* counts = static_cast<const uint32_t*>(fr.count_readback_buf.alloc.mapped);
-            last_stats_.main_visible_draws = counts[0];
-            last_stats_.shadow_visible_draws = counts[1];
-            last_stats_.meshlet_visible_draws = ((fr.submitted_nextgen_mask & 2u) != 0u) ? counts[0] : 0u;
-            last_stats_.lod_draw_counts[0] = counts[2];
-            last_stats_.lod_draw_counts[1] = counts[3];
-            last_stats_.lod_draw_counts[2] = counts[4];
-        }
-        last_stats_.total_instances = fr.submitted_instances;
+    if (latest_fr.query_submitted) {
+        readback_slot_timestamps(latest_fr, true);
+        last_stats_.total_instances = latest_fr.submitted_instances;
     }
     if (particle_renderer_.is_initialized()) {
-        // After device_wait_idle, drain the earlier in-flight slot first so no frame's
-        // sub-emit count is lost, then read back the latest submitted slot.
-        const uint32_t older_slot =
-            (last_submitted_slot_ + 1u) % ParticleRenderer::kMaxFramesInFlight;
+        // After waiting on both in-flight fences, drain the earlier in-flight slot first so no
+        // frame's sub-emit count is lost, then read back the latest submitted slot.
         particle_renderer_.readback_slot_stats(older_slot);
         particle_renderer_.readback_slot_stats(last_submitted_slot_);
     }

@@ -1,4 +1,5 @@
 #include "stratum/audio/audio_system.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/core/log.hpp"
 
 #include <algorithm>
@@ -300,6 +301,7 @@ void AudioSystem::cleanup_finished_streams() noexcept {
 }
 
 void AudioSystem::update(ecs::World& world, float dt) {
+    STRATUM_PROFILE_CAT("AudioSystem::update", "audio");
     if (!initialized_) {
         return;
     }

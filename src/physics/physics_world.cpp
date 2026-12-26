@@ -1,4 +1,5 @@
 #include "stratum/physics/physics_world.hpp"
+#include "stratum/core/profiler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -942,6 +943,7 @@ void PhysicsWorld::step_fixed(float dt) {
 }
 
 void PhysicsWorld::step_fixed_keep_frame_forces(float dt) {
+    STRATUM_PROFILE_CAT("PhysicsWorld::step_fixed", "physics");
     if (!std::isfinite(dt) || dt <= 0.0f) {
         clear_step_forces();
         stats_.last_substeps = 0;

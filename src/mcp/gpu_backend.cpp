@@ -1,5 +1,6 @@
 #include "stratum/mcp/gpu_backend.hpp"
 
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/test/image_regression.hpp"
@@ -389,15 +390,22 @@ public:
 
         const auto t0 = std::chrono::steady_clock::now();
         render::FrameStats last_stats{};
+        const bool prof_on = core::Profiler::is_enabled();
         for (uint32_t i = 0; i < n; ++i) {
-            auto rres = renderer.render_world(world, assets);
-            if (!rres) {
-                if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
-                ui_ren.shutdown();
-                renderer.shutdown();
-                return std::unexpected(rres.error());
+            if (prof_on) core::Profiler::begin_frame();
+            {
+                STRATUM_PROFILE_CAT("McpProfileFrame", "mcp");
+                auto rres = renderer.render_world(world, assets);
+                if (!rres) {
+                    if (prof_on) core::Profiler::end_frame();
+                    if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
+                    ui_ren.shutdown();
+                    renderer.shutdown();
+                    return std::unexpected(rres.error());
+                }
+                last_stats = *rres;
             }
-            last_stats = *rres;
+            if (prof_on) core::Profiler::end_frame();
         }
         (void)renderer.flush_and_readback_stats(last_stats);
         const auto t1 = std::chrono::steady_clock::now();

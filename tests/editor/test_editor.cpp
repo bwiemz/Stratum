@@ -2,6 +2,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_app.hpp"
@@ -10,8 +11,10 @@
 #include "stratum/editor/gizmo.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <atomic>
@@ -2336,6 +2339,104 @@ prefab "Drone" {
         STRATUM_EXPECT_NEAR(
             app.world().get<ecs::MaterialComponent>(app.entity_map().entities.at("Drone_1"))->roughness,
             0.88f, 1e-5f);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank16_editor_profiler_overlay_toggle_f3_visual_and_trace_export) {
+    TempDirGuard tmp("editor_rank16_prof");
+    const fs::path scene_path = tmp.path / "prof_editor.stscene";
+    const fs::path ppm_off = tmp.path / "overlay_off.ppm";
+    const fs::path ppm_on = tmp.path / "overlay_on.ppm";
+    const fs::path trace_path = tmp.path / "editor_trace.json";
+
+    write_text(scene_path, R"stscene(
+scene "EditorProfScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.14, 0.16, 0.20] }
+  camera "MainCam" { pos: [0, 3.0, 9.0], look_at: [0, 0.5, 0], fov: 55 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Cube" {
+    pos: [0, 0.5, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.25, 0.72, 0.92], roughness: 0.4, metallic: 0.15 }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 540;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_FALSE(app.is_profiler_overlay_visible());
+
+        // Render baseline without profiler overlay
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_off).has_value());
+
+        // Toggle overlay ON via F3 shortcut (headless input injection!)
+        app.input().inject_key(platform::scancode::kF3, true);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.is_profiler_overlay_visible());
+        app.input().inject_key(platform::scancode::kF3, false);
+
+        for (int f = 0; f < 6; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_on).has_value());
+
+        // Overlay must visibly alter rendered frame
+        auto cmp = stratum::test::compare_ppm(ppm_off, ppm_on);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        if (cmp) {
+            STRATUM_EXPECT_TRUE(cmp->dimensions_match);
+            STRATUM_EXPECT_TRUE(cmp->ssim < 0.999);
+        }
+
+        // Export Chrome Trace JSON directly from EditorApp and validate contents
+        STRATUM_EXPECT_TRUE(app.export_profiler_trace(trace_path).has_value());
+        STRATUM_EXPECT_EQ(app.last_profiler_trace_path(), trace_path);
+        STRATUM_EXPECT_TRUE(fs::exists(trace_path) && fs::file_size(trace_path) > 200u);
+
+        std::ifstream ifs(trace_path, std::ios::binary);
+        std::string json_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto parsed = scene::parse_json(json_text);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        bool saw_editor_ui = false;
+        bool saw_step_frame = false;
+        bool saw_gpu_pbr = false;
+        if (parsed) {
+            const auto* evs = parsed->find("traceEvents");
+            STRATUM_EXPECT_TRUE(evs != nullptr && evs->is_array());
+            if (evs && evs->is_array()) {
+                for (const auto& ev : evs->array_val) {
+                    const auto* ph = ev.find("ph");
+                    const auto* nm = ev.find("name");
+                    if (!ph || !nm || !ph->is_string() || !nm->is_string()) continue;
+                    if (ph->string_val == "X") {
+                        if (nm->string_val == "EditorApp::build_ui") saw_editor_ui = true;
+                        if (nm->string_val == "EngineRuntime::step_frame") saw_step_frame = true;
+                        if (nm->string_val == "PBR") saw_gpu_pbr = true;
+                    }
+                }
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_editor_ui);
+        STRATUM_EXPECT_TRUE(saw_step_frame);
+        STRATUM_EXPECT_TRUE(saw_gpu_pbr);
+
+        // Programmatic hide
+        app.set_profiler_overlay_visible(false);
+        STRATUM_EXPECT_FALSE(app.is_profiler_overlay_visible());
 
         app.shutdown();
     }

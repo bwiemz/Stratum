@@ -4,6 +4,7 @@
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
@@ -993,6 +994,15 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
+    const bool profiling_frame = core::Profiler::is_enabled();
+    if (profiling_frame) {
+        core::Profiler::begin_frame();
+    }
+
+    render::FrameStats stats{};
+    {
+        STRATUM_PROFILE_CAT("EngineRuntime::step_frame", "runtime");
+
     // 1. Deferred transactional scene transition boundary (never mid-substep)
     if (pending_transition_.active) {
         PendingSceneTransition tr = std::move(pending_transition_);
@@ -1034,6 +1044,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     bool anim_stepped_in_fixed = false;
     uint32_t particle_ticks_this_frame = 0u;
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
+        STRATUM_PROFILE_CAT("EngineRuntime::FixedStep", "runtime");
         input_buffer_.begin_fixed_step(fixed_dt);
         const uint64_t tick = clock_.fixed_tick();
 
@@ -1116,11 +1127,11 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     }
 
     // 5. Render
-    render::FrameStats stats{};
     if (config_.enable_renderer && renderer_.is_initialized()) {
         const bool has_ui_draws = (ui_ && ui_renderer_ && ui_renderer_->is_initialized() && !ui_->draw_list().empty());
         if (has_ui_draws) {
             if (auto st = ui_renderer_->prepare_textures(ui_->draw_list(), &assets_); !st) {
+                if (profiling_frame) core::Profiler::end_frame();
                 return std::unexpected(st.error());
             }
             if (ui_overlay_handle_ == 0u) {
@@ -1146,6 +1157,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             input_.begin_frame();
         }
         if (!rres) {
+            if (profiling_frame) core::Profiler::end_frame();
             return std::unexpected(rres.error());
         }
         stats = *rres;
@@ -1153,7 +1165,19 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         input_.begin_frame();
     }
 
+    if (profiling_frame) {
+        core::Profiler::record_counter("fixed_ticks", static_cast<double>(particle_ticks_this_frame));
+        if (config_.enable_particles) {
+            core::Profiler::record_counter("particles_alive", static_cast<double>(particles_.stats().particles_alive));
+        }
+    }
+
     last_stats_ = stats;
+    }
+
+    if (profiling_frame) {
+        core::Profiler::end_frame();
+    }
     return stats;
 }
 
