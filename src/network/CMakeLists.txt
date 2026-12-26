@@ -1,0 +1,23 @@
+add_library(stratum_network STATIC
+    protocol.cpp
+    transport.cpp
+    interest.cpp
+    replication.cpp
+    prediction.cpp
+    network_system.cpp
+)
+
+add_library(Stratum::stratum_network ALIAS stratum_network)
+
+target_include_directories(stratum_network
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+)
+
+target_compile_features(stratum_network PUBLIC cxx_std_23)
+target_link_libraries(stratum_network
+    PUBLIC
+        stratum_core
+        stratum_ecs
+        stratum_physics
+)

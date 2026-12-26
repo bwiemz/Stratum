@@ -1,0 +1,58 @@
+#version 460
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(set = 0, binding = 1, rgba16f) uniform image3D gi_probes;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 dims = imageSize(gi_probes);
+    if (gid.x >= dims.x || gid.y >= dims.y || gid.z >= dims.z) {
+        return;
+    }
+
+    vec3 world_pos = ubo.gi_origin.xyz + (vec3(gid) + 0.5) * ubo.gi_origin.w;
+
+    vec3 sun_L = normalize(-ubo.sun_dir.xyz);
+    float sun_vis = clamp(sun_L.y * 0.8 + 0.2, 0.05, 1.0);
+    float height_factor = clamp((world_pos.y - ubo.gi_origin.y) / max(ubo.gi_extent.y, 1.0), 0.0, 1.0);
+
+    vec3 sky_radiance = ubo.ambient_color.rgb * 1.4 + ubo.sun_color.rgb * (ubo.sun_dir.w * 0.14 * sun_vis);
+    vec3 ground_bounce = ubo.sun_color.rgb * (ubo.sun_dir.w * 0.09 * sun_vis) * vec3(0.95, 0.82, 0.68);
+    vec3 curr_irrad = mix(ground_bounce, sky_radiance, 0.35 + 0.65 * height_factor);
+
+    if (ubo.frame_index > 0u) {
+        vec3 prev = imageLoad(gi_probes, gid).rgb;
+        curr_irrad = mix(prev, curr_irrad, 0.25);
+    }
+
+    imageStore(gi_probes, gid, vec4(curr_irrad, 1.0));
+}

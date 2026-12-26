@@ -1,0 +1,24 @@
+add_library(stratum_scripting STATIC
+    script_host.cpp
+    script_vm.cpp
+    script_system.cpp
+)
+
+add_library(Stratum::stratum_scripting ALIAS stratum_scripting)
+
+target_include_directories(stratum_scripting
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+)
+
+target_compile_features(stratum_scripting PUBLIC cxx_std_23)
+target_link_libraries(stratum_scripting
+    PUBLIC
+        stratum_core
+        stratum_ecs
+        stratum_physics
+        stratum_platform
+        stratum_audio
+    PRIVATE
+        dl
+)

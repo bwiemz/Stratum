@@ -1,0 +1,84 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/scene/scene.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <string_view>
+
+namespace stratum::editor {
+
+class LiveSceneSync {
+public:
+    void reset() noexcept;
+
+    [[nodiscard]] Status bind_file(const std::filesystem::path& path);
+
+    [[nodiscard]] Status save_atomic(const std::filesystem::path& path,
+                                     const scene::SceneDocument& doc);
+
+    [[nodiscard]] Status apply_editor_mutation(scene::SceneDocument& doc,
+                                               ecs::World& world,
+                                               assets::AssetRegistry& assets,
+                                               scene::EntityMap& entity_map,
+                                               const std::filesystem::path& scene_path,
+                                               const std::filesystem::path& base_dir = {},
+                                               bool save_to_disk = true);
+
+    [[nodiscard]] Result<bool> poll_disk_changes(scene::SceneDocument& doc,
+                                                 ecs::World& world,
+                                                 assets::AssetRegistry& assets,
+                                                 scene::EntityMap& entity_map,
+                                                 const std::filesystem::path& base_dir = {});
+
+    [[nodiscard]] static Status add_entity(scene::SceneDocument& doc,
+                                           ecs::World& world,
+                                           assets::AssetRegistry& assets,
+                                           scene::EntityMap& entity_map,
+                                           const scene::SceneEntity& entity_desc,
+                                           const std::filesystem::path& base_dir = {});
+
+    [[nodiscard]] static Status remove_entity(scene::SceneDocument& doc,
+                                              ecs::World& world,
+                                              scene::EntityMap& entity_map,
+                                              std::string_view name);
+
+    [[nodiscard]] static Status reparent_entity(scene::SceneDocument& doc,
+                                                ecs::World& world,
+                                                scene::EntityMap& entity_map,
+                                                std::string_view child_name,
+                                                std::string_view new_parent_name);
+
+    static void sync_ecs_transform_to_doc(const ecs::World& world,
+                                          ecs::Entity entity,
+                                          scene::SceneEntity& out_doc_entity) noexcept;
+
+    [[nodiscard]] static Status sync_doc_entity_to_ecs(const scene::SceneEntity& doc_entity,
+                                                       ecs::World& world,
+                                                       assets::AssetRegistry& assets,
+                                                       ecs::Entity entity,
+                                                       const std::filesystem::path& base_dir = {});
+
+    [[nodiscard]] static Vec3 quat_to_euler_xyz_deg(Quat q) noexcept;
+
+    [[nodiscard]] uint64_t last_written_hash() const noexcept { return last_written_hash_; }
+    [[nodiscard]] uint64_t last_loaded_hash() const noexcept { return last_loaded_hash_; }
+    [[nodiscard]] bool is_dirty() const noexcept { return dirty_; }
+    void mark_dirty() noexcept { dirty_ = true; }
+    [[nodiscard]] const std::filesystem::path& bound_path() const noexcept { return bound_path_; }
+
+private:
+    std::filesystem::path bound_path_;
+    std::filesystem::file_time_type last_mtime_{};
+    bool has_mtime_ = false;
+    uint64_t last_written_hash_ = 0;
+    uint64_t last_loaded_hash_ = 0;
+    bool dirty_ = false;
+};
+
+} // namespace stratum::editor

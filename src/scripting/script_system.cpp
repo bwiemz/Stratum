@@ -1,0 +1,893 @@
+#include "stratum/scripting/script_system.hpp"
+
+#include "stratum/core/log.hpp"
+
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <optional>
+#include <system_error>
+
+namespace stratum::scripting {
+
+namespace {
+
+[[nodiscard]] ecs::Entity unpack_entity(uint64_t packed) noexcept {
+    if (packed == STRATUM_SCRIPT_NULL_ENTITY) {
+        return ecs::Entity::null();
+    }
+    return ecs::Entity{
+        static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(packed >> 32)
+    };
+}
+
+[[nodiscard]] bool eq_ci_no_underscore(std::string_view a, std::string_view b) noexcept {
+    size_t ia = 0;
+    size_t ib = 0;
+    while (true) {
+        while (ia < a.size() && a[ia] == '_') ++ia;
+        while (ib < b.size() && b[ib] == '_') ++ib;
+        if (ia == a.size() || ib == b.size()) {
+            return ia == a.size() && ib == b.size();
+        }
+        const unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[ia])));
+        const unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b[ib])));
+        if (ca != cb) {
+            return false;
+        }
+        ++ia;
+        ++ib;
+    }
+}
+
+[[nodiscard]] std::optional<platform::ActionId> parse_action_id(const char* name) noexcept {
+    if (!name) return std::nullopt;
+    const std::string_view sv(name);
+    using platform::ActionId;
+    if (eq_ci_no_underscore(sv, "MoveForward"))  return ActionId::MoveForward;
+    if (eq_ci_no_underscore(sv, "MoveBackward")) return ActionId::MoveBackward;
+    if (eq_ci_no_underscore(sv, "MoveLeft"))     return ActionId::MoveLeft;
+    if (eq_ci_no_underscore(sv, "MoveRight"))    return ActionId::MoveRight;
+    if (eq_ci_no_underscore(sv, "Jump"))         return ActionId::Jump;
+    if (eq_ci_no_underscore(sv, "Fire"))         return ActionId::Fire;
+    if (eq_ci_no_underscore(sv, "Boost"))        return ActionId::Boost;
+    if (eq_ci_no_underscore(sv, "Quit"))         return ActionId::Quit;
+    if (eq_ci_no_underscore(sv, "Custom0"))      return ActionId::Custom0;
+    if (eq_ci_no_underscore(sv, "Custom1"))      return ActionId::Custom1;
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<platform::AxisId> parse_axis_id(const char* name) noexcept {
+    if (!name) return std::nullopt;
+    const std::string_view sv(name);
+    using platform::AxisId;
+    if (eq_ci_no_underscore(sv, "MoveX")) return AxisId::MoveX;
+    if (eq_ci_no_underscore(sv, "MoveY")) return AxisId::MoveY;
+    if (eq_ci_no_underscore(sv, "LookX")) return AxisId::LookX;
+    if (eq_ci_no_underscore(sv, "LookY")) return AxisId::LookY;
+    if (eq_ci_no_underscore(sv, "Zoom"))  return AxisId::Zoom;
+    return std::nullopt;
+}
+
+} // namespace
+
+// --- ScriptSystem ---
+
+ScriptSystem::ScriptSystem() {
+    host_api_.abi_version = STRATUM_SCRIPT_ABI_VERSION;
+    host_api_.reserved = 0;
+
+    host_api_.entity_find = [](void* ctx, const char* name) -> uint64_t {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world || !name) {
+            return STRATUM_SCRIPT_NULL_ENTITY;
+        }
+        uint64_t found = STRATUM_SCRIPT_NULL_ENTITY;
+        const std::string_view target(name);
+        c->world->each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+            if (found == STRATUM_SCRIPT_NULL_ENTITY && nc.view() == target) {
+                found = e.packed();
+            }
+        });
+        return found;
+    };
+
+    host_api_.entity_create = [](void* ctx, const char* name) -> uint64_t {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return STRATUM_SCRIPT_NULL_ENTITY;
+        }
+        ecs::Entity e = c->world->create_entity();
+        c->world->add_component<ecs::TransformComponent>(e);
+        if (name && name[0] != '\0') {
+            ecs::NameComponent nc{};
+            nc.set_name(name);
+            c->world->add_component<ecs::NameComponent>(e, nc);
+        }
+        return e.packed();
+    };
+
+    host_api_.entity_destroy = [](void* ctx, uint64_t entity_id) {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return;
+        }
+        if (auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e)) {
+            if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+                c->physics->destroy_body(rb->body_handle);
+                rb->body_handle = UINT32_MAX;
+            }
+        }
+        c->world->destroy_entity(e);
+    };
+
+    host_api_.get_position = [](void* ctx, uint64_t entity_id, StratumVec3* out_pos) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world || !out_pos) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        if (const auto* tf = c->world->get<ecs::TransformComponent>(e)) {
+            *out_pos = StratumVec3{tf->position.x, tf->position.y, tf->position.z};
+            return true;
+        }
+        if (const auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e)) {
+            if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+                const Vec3 p = c->physics->body_position(rb->body_handle);
+                *out_pos = StratumVec3{p.x, p.y, p.z};
+                return true;
+            }
+        }
+        return false;
+    };
+
+    host_api_.set_position = [](void* ctx, uint64_t entity_id, StratumVec3 pos) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        bool updated = false;
+        if (auto* tf = c->world->get<ecs::TransformComponent>(e)) {
+            tf->position = Float3{pos.x, pos.y, pos.z};
+            tf->dirty = true;
+            updated = true;
+        }
+        if (const auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e)) {
+            if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+                c->physics->set_body_transform(
+                    rb->body_handle,
+                    Vec3(pos.x, pos.y, pos.z),
+                    c->physics->body_rotation(rb->body_handle));
+                updated = true;
+            }
+        }
+        return updated;
+    };
+
+    host_api_.apply_impulse = [](void* ctx, uint64_t entity_id, StratumVec3 impulse) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e);
+        if (!rb) {
+            return false;
+        }
+        if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+            c->physics->apply_impulse(rb->body_handle, Vec3(impulse.x, impulse.y, impulse.z));
+            rb->linear_velocity = c->physics->body_linear_velocity(rb->body_handle).to_float3();
+            return true;
+        }
+        if (rb->type == ecs::BodyType::Dynamic && rb->mass > 0.0f) {
+            const float inv_m = 1.0f / rb->mass;
+            rb->linear_velocity.x += impulse.x * inv_m;
+            rb->linear_velocity.y += impulse.y * inv_m;
+            rb->linear_velocity.z += impulse.z * inv_m;
+            return true;
+        }
+        return false;
+    };
+
+    host_api_.get_velocity = [](void* ctx, uint64_t entity_id, StratumVec3* out_vel) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world || !out_vel) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        const auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e);
+        if (!rb) {
+            return false;
+        }
+        if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+            const Vec3 v = c->physics->body_linear_velocity(rb->body_handle);
+            *out_vel = StratumVec3{v.x, v.y, v.z};
+            return true;
+        }
+        *out_vel = StratumVec3{rb->linear_velocity.x, rb->linear_velocity.y, rb->linear_velocity.z};
+        return true;
+    };
+
+    host_api_.is_action_pressed = [](void* ctx, const char* action_name) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->input) {
+            return false;
+        }
+        const auto act = parse_action_id(action_name);
+        return act ? c->input->is_pressed(*act) : false;
+    };
+
+    host_api_.just_action_pressed = [](void* ctx, const char* action_name) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->input) {
+            return false;
+        }
+        const auto act = parse_action_id(action_name);
+        return act ? c->input->just_pressed(*act) : false;
+    };
+
+    host_api_.get_axis = [](void* ctx, const char* axis_name) -> float {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->input) {
+            return 0.0f;
+        }
+        const auto ax = parse_axis_id(axis_name);
+        return ax ? c->input->axis(*ax) : 0.0f;
+    };
+
+    host_api_.play_audio = [](void* ctx, const char* clip_uri, float volume, float pitch,
+                              bool spatial, StratumVec3 pos) -> uint32_t {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->audio || !c->audio->is_initialized() || !clip_uri || clip_uri[0] == '\0') {
+            return audio::kInvalidVoice;
+        }
+        auto clip_id = c->audio->find_clip_id(clip_uri);
+        if (!clip_id) {
+            auto loaded = c->audio->load_clip(clip_uri);
+            if (!loaded) {
+                return audio::kInvalidVoice;
+            }
+            clip_id = *loaded;
+        }
+        return c->audio->play_clip(
+            *clip_id, volume, pitch, false, spatial, Vec3(pos.x, pos.y, pos.z));
+    };
+
+    host_api_.log_info = [](void* ctx, const char* message) {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (c) {
+            ++c->log_count;
+        }
+        if (message) {
+            stratum::log_info("Scripting", "{}", message);
+        }
+    };
+
+    vm_ext_api_.set_velocity = [](void* ctx, uint64_t entity_id, StratumVec3 vel) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e);
+        if (!rb || rb->type == ecs::BodyType::Static) {
+            return false;
+        }
+        rb->linear_velocity = Float3{vel.x, vel.y, vel.z};
+        if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+            c->physics->set_linear_velocity(rb->body_handle, Vec3(vel.x, vel.y, vel.z));
+        }
+        return true;
+    };
+
+    vm_ext_api_.add_velocity = [](void* ctx, uint64_t entity_id, StratumVec3 dv) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->world) {
+            return false;
+        }
+        const ecs::Entity e = unpack_entity(entity_id);
+        if (!c->world->is_alive(e)) {
+            return false;
+        }
+        auto* rb = c->world->get<ecs::RigidBodyDescComponent>(e);
+        if (!rb || rb->type == ecs::BodyType::Static) {
+            return false;
+        }
+        if (c->physics && c->physics->is_valid_body(rb->body_handle)) {
+            const Vec3 next_v = c->physics->body_linear_velocity(rb->body_handle) +
+                                Vec3(dv.x, dv.y, dv.z);
+            c->physics->set_linear_velocity(rb->body_handle, next_v);
+            rb->linear_velocity = next_v.to_float3();
+        } else {
+            rb->linear_velocity.x += dv.x;
+            rb->linear_velocity.y += dv.y;
+            rb->linear_velocity.z += dv.z;
+        }
+        return true;
+    };
+}
+
+ScriptSystem::~ScriptSystem() {
+    clear();
+}
+
+Result<uint64_t> ScriptSystem::load_module(std::string_view name,
+                                           const std::filesystem::path& so_path) {
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Module name cannot be empty"));
+    }
+    const uint64_t id = compute_script_id(name);
+    if (vm_scripts_.contains(id)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Script ID collision between VM script and native module: " + std::string(name)));
+    }
+
+    auto it = modules_.find(id);
+    if (it != modules_.end()) {
+        if (auto st = it->second->reload_from(so_path); !st) {
+            return std::unexpected(st.error());
+        }
+        return id;
+    }
+
+    auto host = std::make_unique<ScriptModuleHost>();
+    if (auto st = host->load(so_path, &host_api_, &host_ctx_); !st) {
+        return std::unexpected(st.error());
+    }
+    modules_.emplace(id, std::move(host));
+    return id;
+}
+
+Result<uint64_t> ScriptSystem::load_module(const std::filesystem::path& so_path) {
+    return load_module(so_path.filename().string(), so_path);
+}
+
+Result<uint64_t> ScriptSystem::register_module(std::string_view name,
+                                               const StratumScriptModuleDesc* desc) {
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Module name cannot be empty"));
+    }
+    const uint64_t id = compute_script_id(name);
+    if (vm_scripts_.contains(id)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Script ID collision between VM script and static module: " + std::string(name)));
+    }
+
+    auto host = std::make_unique<ScriptModuleHost>();
+    if (auto st = host->load_static(desc, &host_api_, &host_ctx_); !st) {
+        return std::unexpected(st.error());
+    }
+    modules_.insert_or_assign(id, std::move(host));
+    return id;
+}
+
+Result<uint64_t> ScriptSystem::register_module(std::string_view name,
+                                               const std::filesystem::path& so_path) {
+    return load_module(name, so_path);
+}
+
+Status ScriptSystem::reload_module(uint64_t script_id) {
+    auto it = modules_.find(script_id);
+    if (it == modules_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "Native script module not registered for reload"));
+    }
+    return it->second->reload();
+}
+
+Status ScriptSystem::reload_module(uint64_t script_id,
+                                   const std::filesystem::path& new_so_path) {
+    auto it = modules_.find(script_id);
+    if (it == modules_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "Native script module not registered for reload"));
+    }
+    return it->second->reload_from(new_so_path);
+}
+
+void ScriptSystem::unload_module(uint64_t script_id) noexcept {
+    auto it = modules_.find(script_id);
+    if (it != modules_.end()) {
+        it->second->unload();
+        modules_.erase(it);
+    }
+}
+
+Result<uint64_t> ScriptSystem::load_script(std::string_view name,
+                                           std::string_view source_text) {
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Script name cannot be empty"));
+    }
+    const uint64_t id = compute_script_id(name);
+    if (modules_.contains(id)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Script ID collision with native module: " + std::string(name)));
+    }
+
+    auto prog = ScriptVm::compile(source_text);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+
+    auto it = vm_scripts_.find(id);
+    if (it != vm_scripts_.end()) {
+        const ScriptProgram old_prog = std::move(it->second.program);
+        for (VmInstanceSlot& slot : vm_instances_) {
+            if (slot.alive && slot.script_id == id) {
+                slot.vm_inst.preserve_from(old_prog, *prog);
+            }
+        }
+        it->second.program = std::move(*prog);
+        it->second.file_path.clear();
+        it->second.last_mtime = {};
+        ++it->second.reload_count;
+    } else {
+        VmScriptEntry entry;
+        entry.program = std::move(*prog);
+        vm_scripts_.emplace(id, std::move(entry));
+    }
+    return id;
+}
+
+Result<uint64_t> ScriptSystem::load_script_file(std::string_view name,
+                                                const std::filesystem::path& path) {
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Script name cannot be empty"));
+    }
+    const uint64_t id = compute_script_id(name);
+    if (modules_.contains(id)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+            "Script ID collision with native module: " + std::string(name)));
+    }
+
+    auto prog = ScriptVm::compile_file(path);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+
+    auto it = vm_scripts_.find(id);
+    if (it != vm_scripts_.end()) {
+        const ScriptProgram old_prog = std::move(it->second.program);
+        for (VmInstanceSlot& slot : vm_instances_) {
+            if (slot.alive && slot.script_id == id) {
+                slot.vm_inst.preserve_from(old_prog, *prog);
+            }
+        }
+        it->second.program = std::move(*prog);
+        it->second.file_path = path;
+        it->second.last_mtime = mtime;
+        ++it->second.reload_count;
+    } else {
+        VmScriptEntry entry;
+        entry.program = std::move(*prog);
+        entry.file_path = path;
+        entry.last_mtime = mtime;
+        vm_scripts_.emplace(id, std::move(entry));
+    }
+    return id;
+}
+
+Status ScriptSystem::reload_script(uint64_t script_id, std::string_view new_source_text) {
+    auto it = vm_scripts_.find(script_id);
+    if (it == vm_scripts_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "VM script not registered for reload"));
+    }
+    auto prog = ScriptVm::compile(new_source_text);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+    const ScriptProgram old_prog = std::move(it->second.program);
+    for (VmInstanceSlot& slot : vm_instances_) {
+        if (slot.alive && slot.script_id == script_id) {
+            slot.vm_inst.preserve_from(old_prog, *prog);
+        }
+    }
+    it->second.program = std::move(*prog);
+    ++it->second.reload_count;
+    return {};
+}
+
+Status ScriptSystem::reload_script_file(uint64_t script_id, const std::filesystem::path& path) {
+    auto it = vm_scripts_.find(script_id);
+    if (it == vm_scripts_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "VM script not registered for file reload"));
+    }
+    auto prog = ScriptVm::compile_file(path);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    const ScriptProgram old_prog = std::move(it->second.program);
+    for (VmInstanceSlot& slot : vm_instances_) {
+        if (slot.alive && slot.script_id == script_id) {
+            slot.vm_inst.preserve_from(old_prog, *prog);
+        }
+    }
+    it->second.program = std::move(*prog);
+    it->second.file_path = path;
+    it->second.last_mtime = mtime;
+    ++it->second.reload_count;
+    return {};
+}
+
+void ScriptSystem::unload_script(uint64_t script_id) noexcept {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(vm_instances_.size()); ++i) {
+        if (vm_instances_[i].alive && vm_instances_[i].script_id == script_id) {
+            vm_instances_[i].alive = false;
+            vm_instances_[i].script_id = 0;
+            vm_instances_[i].entity_packed = STRATUM_SCRIPT_NULL_ENTITY;
+            ++vm_instances_[i].generation;
+            if (vm_instances_[i].generation == 0) {
+                vm_instances_[i].generation = 1;
+            }
+            free_vm_indices_.push_back(i);
+        }
+    }
+    vm_scripts_.erase(script_id);
+}
+
+int32_t ScriptSystem::resolve_vm_index(uint32_t handle) const noexcept {
+    if (handle == UINT32_MAX) {
+        return -1;
+    }
+    const uint32_t idx = handle & kVmIndexMask;
+    const uint32_t gen = handle >> kVmIndexBits;
+    if (idx >= vm_instances_.size()) {
+        return -1;
+    }
+    const VmInstanceSlot& slot = vm_instances_[idx];
+    if (!slot.alive || slot.generation != gen) {
+        return -1;
+    }
+    return static_cast<int32_t>(idx);
+}
+
+Result<uint32_t> ScriptSystem::create_vm_instance(uint64_t script_id, uint64_t entity_packed) {
+    auto it = vm_scripts_.find(script_id);
+    if (it == vm_scripts_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "VM script not found during instance creation"));
+    }
+
+    uint32_t idx = 0;
+    if (!free_vm_indices_.empty()) {
+        idx = free_vm_indices_.back();
+        free_vm_indices_.pop_back();
+    } else {
+        if (vm_instances_.size() >= kVmIndexMask) {
+            return std::unexpected(make_error(ErrorCode::OutOfMemory,
+                "Exceeded maximum VM script instance capacity"));
+        }
+        idx = static_cast<uint32_t>(vm_instances_.size());
+        vm_instances_.push_back(VmInstanceSlot{});
+    }
+
+    VmInstanceSlot& slot = vm_instances_[idx];
+    slot.vm_inst.init_from(it->second.program);
+    slot.script_id = script_id;
+    slot.entity_packed = entity_packed;
+    slot.alive = true;
+    if (slot.generation == 0) {
+        slot.generation = 1;
+    }
+    return pack_vm_handle(idx, slot.generation);
+}
+
+void ScriptSystem::destroy_vm_instance(uint32_t handle) noexcept {
+    const int32_t idx = resolve_vm_index(handle);
+    if (idx < 0) {
+        return;
+    }
+    VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+    slot.alive = false;
+    slot.script_id = 0;
+    slot.entity_packed = STRATUM_SCRIPT_NULL_ENTITY;
+    ++slot.generation;
+    if (slot.generation == 0) {
+        slot.generation = 1;
+    }
+    free_vm_indices_.push_back(static_cast<uint32_t>(idx));
+}
+
+Status ScriptSystem::bind_entity(ecs::World& world, ecs::Entity entity, uint64_t script_id) {
+    if (!world.is_alive(entity)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Cannot bind script to dead or null entity"));
+    }
+
+    const bool is_mod = modules_.contains(script_id);
+    const bool is_vm = vm_scripts_.contains(script_id);
+    if (!is_mod && !is_vm) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+            "Unknown script_id passed to ScriptSystem::bind_entity"));
+    }
+
+    unbind_entity(world, entity);
+
+    uint32_t handle = UINT32_MAX;
+    if (is_mod) {
+        // Provide world temporarily if on_init queries entities or transforms.
+        host_ctx_.world = &world;
+        auto h = modules_.at(script_id)->create_instance(entity.packed());
+        host_ctx_.world = nullptr;
+        if (!h) {
+            return std::unexpected(h.error());
+        }
+        handle = *h;
+    } else {
+        auto h = create_vm_instance(script_id, entity.packed());
+        if (!h) {
+            return std::unexpected(h.error());
+        }
+        handle = *h;
+    }
+
+    ecs::ScriptComponent sc;
+    sc.script_id = script_id;
+    sc.instance_handle = handle;
+    sc.enabled = true;
+    world.add_component<ecs::ScriptComponent>(entity, sc);
+    return {};
+}
+
+void ScriptSystem::unbind_entity(ecs::World& world, ecs::Entity entity) noexcept {
+    if (!world.is_alive(entity)) {
+        return;
+    }
+    auto* sc = world.get<ecs::ScriptComponent>(entity);
+    if (!sc) {
+        return;
+    }
+    if (sc->instance_handle != UINT32_MAX) {
+        if (auto it = modules_.find(sc->script_id); it != modules_.end()) {
+            it->second->destroy_instance(sc->instance_handle);
+        } else if (vm_scripts_.contains(sc->script_id)) {
+            destroy_vm_instance(sc->instance_handle);
+        }
+        sc->instance_handle = UINT32_MAX;
+    }
+}
+
+void ScriptSystem::cleanup_orphaned_instances(ecs::World& world) noexcept {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(vm_instances_.size()); ++i) {
+        VmInstanceSlot& slot = vm_instances_[i];
+        if (!slot.alive) {
+            continue;
+        }
+        const ecs::Entity e = unpack_entity(slot.entity_packed);
+        const auto* sc = world.get<ecs::ScriptComponent>(e);
+        if (!sc || sc->script_id != slot.script_id ||
+            sc->instance_handle != pack_vm_handle(i, slot.generation)) {
+            slot.alive = false;
+            slot.script_id = 0;
+            slot.entity_packed = STRATUM_SCRIPT_NULL_ENTITY;
+            ++slot.generation;
+            if (slot.generation == 0) {
+                slot.generation = 1;
+            }
+            free_vm_indices_.push_back(i);
+        }
+    }
+}
+
+void ScriptSystem::update(ecs::World& world,
+                          physics::PhysicsWorld& physics,
+                          const platform::InputSystem& input,
+                          audio::AudioSystem* audio,
+                          float dt) {
+    host_ctx_.world = &world;
+    host_ctx_.physics = &physics;
+    host_ctx_.input = &input;
+    host_ctx_.audio = audio;
+
+    cleanup_orphaned_instances(world);
+
+    update_scratch_.clear();
+
+    // 1. Lazily instantiate unbound ScriptComponents and snapshot active update list
+    //    so script callbacks creating/destroying entities cannot invalidate ECS iteration.
+    world.each<ecs::ScriptComponent>([&](ecs::Entity e, ecs::ScriptComponent& sc) {
+        if (!sc.enabled || sc.script_id == 0) {
+            return;
+        }
+        if (sc.instance_handle == UINT32_MAX) {
+            if (auto it = modules_.find(sc.script_id); it != modules_.end()) {
+                if (auto h = it->second->create_instance(e.packed())) {
+                    sc.instance_handle = *h;
+                }
+            } else if (vm_scripts_.contains(sc.script_id)) {
+                if (auto h = create_vm_instance(sc.script_id, e.packed())) {
+                    sc.instance_handle = *h;
+                }
+            }
+        }
+        if (sc.instance_handle != UINT32_MAX) {
+            update_scratch_.push_back(PendingUpdateItem{e, sc.script_id, sc.instance_handle});
+        }
+    });
+
+    // 2. Execute each active script instance
+    for (const PendingUpdateItem& item : update_scratch_) {
+        if (!world.is_alive(item.entity)) {
+            continue;
+        }
+        if (auto mod_it = modules_.find(item.script_id); mod_it != modules_.end()) {
+            mod_it->second->update_instance(item.instance_handle, dt);
+        } else if (auto vm_it = vm_scripts_.find(item.script_id); vm_it != vm_scripts_.end()) {
+            const int32_t idx = resolve_vm_index(item.instance_handle);
+            if (idx >= 0) {
+                VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+                ScriptVm::execute_frame(
+                    vm_it->second.program,
+                    slot.vm_inst,
+                    host_api_,
+                    &host_ctx_,
+                    item.entity.packed(),
+                    dt,
+                    &vm_ext_api_);
+            }
+        }
+    }
+
+    host_ctx_.world = nullptr;
+    host_ctx_.physics = nullptr;
+    host_ctx_.input = nullptr;
+    host_ctx_.audio = nullptr;
+}
+
+void ScriptSystem::update(ecs::World& world,
+                          physics::PhysicsWorld& physics,
+                          const platform::InputSystem& input,
+                          float dt) {
+    update(world, physics, input, nullptr, dt);
+}
+
+Result<uint32_t> ScriptSystem::poll_hot_reload() {
+    uint32_t reloaded = 0;
+
+    for (auto& [id, host] : modules_) {
+        (void)id;
+        auto res = host->poll_reload();
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        if (*res) {
+            ++reloaded;
+        }
+    }
+
+    for (auto& [id, entry] : vm_scripts_) {
+        if (entry.file_path.empty()) {
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(entry.file_path, ec)) {
+            continue;
+        }
+        const auto mtime = std::filesystem::last_write_time(entry.file_path, ec);
+        if (ec) {
+            continue;
+        }
+
+        // Read file to verify content hash even if filesystem timestamp granularity didn't advance
+        std::ifstream ifs(entry.file_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            continue;
+        }
+        const uint64_t fsize = std::filesystem::file_size(entry.file_path, ec);
+        if (ec || fsize == 0 || fsize > ScriptVm::kMaxSourceBytes) {
+            continue;
+        }
+        std::string text;
+        text.resize(static_cast<size_t>(fsize));
+        ifs.read(text.data(), static_cast<std::streamsize>(fsize));
+        if (!ifs) {
+            continue;
+        }
+        const uint64_t h = fnv1a_64(text);
+        if (h == entry.program.source_hash) {
+            entry.last_mtime = mtime;
+            continue;
+        }
+
+        if (auto st = reload_script(id, text); !st) {
+            return std::unexpected(st.error());
+        }
+        entry.last_mtime = mtime;
+        ++reloaded;
+    }
+
+    return reloaded;
+}
+
+void ScriptSystem::clear() noexcept {
+    for (auto& [id, host] : modules_) {
+        (void)id;
+        if (host) {
+            host->unload();
+        }
+    }
+    modules_.clear();
+    vm_scripts_.clear();
+    vm_instances_.clear();
+    free_vm_indices_.clear();
+    update_scratch_.clear();
+    host_ctx_ = HostContext{};
+}
+
+size_t ScriptSystem::active_instance_count() const noexcept {
+    size_t count = 0;
+    for (const auto& [id, host] : modules_) {
+        (void)id;
+        if (host) {
+            count += host->live_instance_count();
+        }
+    }
+    for (const VmInstanceSlot& slot : vm_instances_) {
+        if (slot.alive) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t ScriptSystem::module_reload_count(uint64_t script_id) const noexcept {
+    if (auto it = modules_.find(script_id); it != modules_.end() && it->second) {
+        return it->second->reload_count();
+    }
+    return 0;
+}
+
+uint32_t ScriptSystem::script_reload_count(uint64_t script_id) const noexcept {
+    if (auto it = vm_scripts_.find(script_id); it != vm_scripts_.end()) {
+        return it->second.reload_count;
+    }
+    return 0;
+}
+
+const ScriptModuleHost* ScriptSystem::get_module_host(uint64_t script_id) const noexcept {
+    if (auto it = modules_.find(script_id); it != modules_.end()) {
+        return it->second.get();
+    }
+    return nullptr;
+}
+
+const ScriptProgram* ScriptSystem::get_vm_program(uint64_t script_id) const noexcept {
+    if (auto it = vm_scripts_.find(script_id); it != vm_scripts_.end()) {
+        return &it->second.program;
+    }
+    return nullptr;
+}
+
+} // namespace stratum::scripting

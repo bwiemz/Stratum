@@ -1,0 +1,306 @@
+#pragma once
+
+#include "stratum/core/math.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/physics/bvh.hpp"
+#include "stratum/physics/narrowphase.hpp"
+
+#include <cstdint>
+
+namespace stratum::physics {
+
+struct BodyDesc {
+    ecs::BodyType type = ecs::BodyType::Dynamic;
+    ColliderShape collider{};
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{Quat::identity()};
+    float mass = 1.0f;
+    float restitution = 0.2f;
+    float friction = 0.6f;
+    float linear_damping = 0.05f;
+    float angular_damping = 0.05f;
+    Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
+    Vec3 angular_velocity{0.0f, 0.0f, 0.0f};
+    ecs::Entity entity = ecs::Entity::null();
+};
+
+struct RaycastHit {
+    bool hit = false;
+    uint32_t body_handle = UINT32_MAX;
+    ecs::Entity entity = ecs::Entity::null();
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    float distance = 0.0f;
+};
+
+struct PhysicsStats {
+    uint32_t body_count = 0;
+    uint32_t awake_count = 0;
+    uint32_t sleeping_count = 0;
+    uint32_t active_contacts = 0;
+    uint32_t island_count = 0;
+    float step_ms = 0.0f;
+};
+
+class PhysicsWorld {
+public:
+    static constexpr float kFixedTimestep = 1.0f / 60.0f;
+    static constexpr uint32_t kMaxSubsteps = 4;
+    static constexpr uint32_t kVelocityIterations = 8;
+    static constexpr uint32_t kPositionIterations = 3;
+    static constexpr float kSleepLinearThreshold = 0.05f;
+    static constexpr float kSleepAngularThreshold = 0.05f;
+    static constexpr float kSleepTimeThreshold = 0.5f;
+
+    PhysicsWorld();
+    ~PhysicsWorld() = default;
+
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+    PhysicsWorld(PhysicsWorld&&) noexcept = default;
+    PhysicsWorld& operator=(PhysicsWorld&&) noexcept = default;
+
+    void set_gravity(Vec3 g) noexcept { gravity_ = g; }
+    [[nodiscard]] Vec3 gravity() const noexcept { return gravity_; }
+
+    [[nodiscard]] uint32_t create_body(const BodyDesc& desc);
+    void destroy_body(uint32_t handle);
+    [[nodiscard]] bool is_valid_body(uint32_t handle) const noexcept;
+
+    void set_body_transform(uint32_t handle, Vec3 position, Quat rotation);
+    void apply_force(uint32_t handle, Vec3 force);
+    void apply_torque(uint32_t handle, Vec3 torque);
+    void apply_impulse(uint32_t handle, Vec3 impulse);
+    void apply_impulse_at_point(uint32_t handle, Vec3 impulse, Vec3 world_point);
+    void set_linear_velocity(uint32_t handle, Vec3 vel);
+    void set_angular_velocity(uint32_t handle, Vec3 vel);
+    void wake_body(uint32_t handle);
+
+    [[nodiscard]] Vec3 body_position(uint32_t handle) const noexcept;
+    [[nodiscard]] Quat body_rotation(uint32_t handle) const noexcept;
+    [[nodiscard]] Vec3 body_linear_velocity(uint32_t handle) const noexcept;
+    [[nodiscard]] Vec3 body_angular_velocity(uint32_t handle) const noexcept;
+    [[nodiscard]] bool is_sleeping(uint32_t handle) const noexcept;
+
+    [[nodiscard]] RaycastHit raycast(Vec3 origin, Vec3 dir, float max_dist) const;
+
+    void step(float dt);
+
+    void sync_from_ecs(ecs::World& world);
+    void sync_to_ecs(ecs::World& world);
+
+    void clear() noexcept;
+
+    [[nodiscard]] PhysicsStats stats() const noexcept { return stats_; }
+    [[nodiscard]] const DynamicBvh& bvh() const noexcept { return bvh_; }
+    [[nodiscard]] size_t plane_count() const noexcept { return plane_indices_.size(); }
+
+private:
+    struct Mat3 {
+        Vec3 cols[3]{
+            Vec3(1.0f, 0.0f, 0.0f),
+            Vec3(0.0f, 1.0f, 0.0f),
+            Vec3(0.0f, 0.0f, 1.0f)
+        };
+
+        [[nodiscard]] static Mat3 zero() noexcept {
+            return Mat3{{Vec3::zero(), Vec3::zero(), Vec3::zero()}};
+        }
+
+        [[nodiscard]] Vec3 operator*(Vec3 v) const noexcept {
+            return cols[0] * v.x + cols[1] * v.y + cols[2] * v.z;
+        }
+    };
+
+    struct Body {
+        ecs::BodyType type = ecs::BodyType::Dynamic;
+        ColliderShape collider{};
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        Quat rotation{Quat::identity()};
+        Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
+        Vec3 angular_velocity{0.0f, 0.0f, 0.0f};
+        Vec3 force{0.0f, 0.0f, 0.0f};
+        Vec3 torque{0.0f, 0.0f, 0.0f};
+
+        float mass = 1.0f;
+        float inv_mass = 1.0f;
+        Vec3 inertia_local{1.0f, 1.0f, 1.0f};
+        Vec3 inv_inertia_local{1.0f, 1.0f, 1.0f};
+        Mat3 inv_inertia_world = Mat3::zero();
+        Mat3 inertia_world = Mat3::zero();
+
+        float restitution = 0.2f;
+        float friction = 0.6f;
+        float linear_damping = 0.05f;
+        float angular_damping = 0.05f;
+
+        int32_t bvh_node = -1;
+        AABB tight_aabb = AABB::empty();
+        bool sleeping = false;
+        float sleep_timer = 0.0f;
+        bool dirty_to_ecs = false;
+
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t sync_epoch = 0;
+        Float3 last_synced_pos{0.0f, 0.0f, 0.0f};
+        Quat last_synced_rot{Quat::identity()};
+        Float3 last_synced_lin_vel{0.0f, 0.0f, 0.0f};
+        Float3 last_synced_ang_vel{0.0f, 0.0f, 0.0f};
+    };
+
+    struct BodySlot {
+        Body body{};
+        uint32_t generation = 1;
+        bool alive = false;
+    };
+
+    struct SolverPoint {
+        Vec3 r_a{0.0f, 0.0f, 0.0f};
+        Vec3 r_b{0.0f, 0.0f, 0.0f};
+        Vec3 i_a_n{0.0f, 0.0f, 0.0f};
+        Vec3 i_b_n{0.0f, 0.0f, 0.0f};
+        Vec3 i_a_t1{0.0f, 0.0f, 0.0f};
+        Vec3 i_b_t1{0.0f, 0.0f, 0.0f};
+        Vec3 i_a_t2{0.0f, 0.0f, 0.0f};
+        Vec3 i_b_t2{0.0f, 0.0f, 0.0f};
+        float penetration = 0.0f;
+        float eff_mass_n = 0.0f;
+        float eff_mass_t1 = 0.0f;
+        float eff_mass_t2 = 0.0f;
+        float restitution_bias = 0.0f;
+        float normal_impulse = 0.0f;
+        float tangent_impulse[2]{0.0f, 0.0f};
+        float pseudo_impulse = 0.0f;
+        uint32_t feature_id = 0;
+    };
+
+    struct SolverVel {
+        Vec3 v{0.0f, 0.0f, 0.0f};
+        Vec3 w{0.0f, 0.0f, 0.0f};
+    };
+
+    struct SolverPseudo {
+        Vec3 pv{0.0f, 0.0f, 0.0f};
+        Vec3 pw{0.0f, 0.0f, 0.0f};
+    };
+
+    struct SolverManifold {
+        uint32_t idx_a = 0;
+        uint32_t idx_b = 0;
+        uint32_t point_offset = 0;
+        uint32_t point_count = 0;
+        float inv_mass_a = 0.0f;
+        float inv_mass_b = 0.0f;
+        float friction = 0.6f;
+        bool needs_pos_solve = false;
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 t1{1.0f, 0.0f, 0.0f};
+        Vec3 t2{0.0f, 0.0f, 1.0f};
+    };
+
+    struct CachedManifold {
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 t1{1.0f, 0.0f, 0.0f};
+        Vec3 t2{0.0f, 0.0f, 1.0f};
+        uint32_t point_count = 0;
+        struct Point {
+            Vec3 position{0.0f, 0.0f, 0.0f};
+            uint32_t feature_id = 0;
+            float normal_impulse = 0.0f;
+            float tangent_impulse[2]{0.0f, 0.0f};
+        } points[kMaxManifoldPoints]{};
+    };
+
+    struct FlatManifoldCache {
+        struct Entry {
+            uint64_t key = 0;
+            CachedManifold value{};
+        };
+
+        detail::PhysicsVector<uint8_t> occ;
+        detail::PhysicsVector<Entry> entries;
+        uint32_t count = 0;
+
+        [[nodiscard]] static uint64_t hash_key(uint64_t k) noexcept {
+            k ^= k >> 30;
+            k *= 0xbf58476d1ce4e5b9ULL;
+            k ^= k >> 27;
+            k *= 0x94d049bb133111ebULL;
+            k ^= k >> 31;
+            return k;
+        }
+
+        void ensure_capacity(size_t min_entries);
+        void reset_fast() noexcept;
+        void clear_all() noexcept;
+        [[nodiscard]] const CachedManifold* find(uint64_t key) const noexcept;
+        void insert(uint64_t key, const CachedManifold& val);
+        void invalidate_body(uint32_t body_idx) noexcept;
+
+    private:
+        void insert_no_grow(uint64_t key, const CachedManifold& val) noexcept;
+    };
+
+    struct PlaneInfo {
+        uint32_t idx = 0;
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        float d = 0.0f;
+    };
+
+    static constexpr uint32_t kIndexBits = 22u;
+    static constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1u;
+    static constexpr uint32_t kMaxGeneration = (1u << (32u - kIndexBits)) - 2u;
+
+    [[nodiscard]] static uint32_t pack_handle(uint32_t index, uint32_t gen) noexcept {
+        return (gen << kIndexBits) | (index & kIndexMask);
+    }
+
+    [[nodiscard]] int32_t resolve_index(uint32_t handle) const noexcept;
+    void compute_mass_properties(Body& b) noexcept;
+    void update_world_inertia(Body& b) noexcept;
+    void wake_index(uint32_t idx);
+    void wake_bodies_in_aabb(const AABB& aabb);
+    void wake_bodies_near_plane(const ColliderShape& plane, Vec3 pos, Quat rot);
+    void step_substep(float dt);
+    void build_islands_and_sleep(float dt);
+
+    [[nodiscard]] static uint64_t pair_key(uint32_t a, uint32_t b) noexcept {
+        const uint32_t lo = std::min(a, b);
+        const uint32_t hi = std::max(a, b);
+        return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+    }
+
+    Vec3 gravity_{0.0f, -9.81f, 0.0f};
+    float accumulator_ = 0.0f;
+    uint64_t sync_epoch_ = 0;
+
+    DynamicBvh bvh_;
+    detail::PhysicsVector<BodySlot> slots_;
+    detail::PhysicsVector<uint32_t> free_indices_;
+    detail::PhysicsVector<uint32_t> plane_indices_;
+
+    detail::PhysicsVector<SolverManifold> active_manifolds_;
+    detail::PhysicsVector<SolverPoint> active_points_;
+    detail::PhysicsVector<SolverVel> solver_vels_;
+    detail::PhysicsVector<SolverPseudo> solver_pseudos_;
+    FlatManifoldCache cache_prev_;
+    FlatManifoldCache cache_curr_;
+
+    // Scratch buffers reused across substeps to avoid per-step heap churn
+    detail::PhysicsVector<uint32_t> awake_dynamic_indices_;
+    detail::PhysicsVector<PlaneInfo> plane_infos_;
+    detail::PhysicsVector<uint32_t> query_scratch_;
+    detail::PhysicsVector<uint32_t> wake_queue_;
+    detail::PhysicsVector<uint8_t> wake_visited_;
+    detail::PhysicsVector<uint32_t> uf_parent_;
+    detail::PhysicsVector<float> island_min_timer_;
+    detail::PhysicsVector<uint8_t> island_has_awake_;
+    detail::PhysicsVector<uint8_t> processed_awake_;
+
+    PhysicsStats stats_{};
+};
+
+} // namespace stratum::physics

@@ -1,0 +1,39 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D ssao_raw;
+layout(set = 0, binding = 1) uniform sampler2D depth_map;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D ssao_blurred;
+
+void main() {
+    ivec2 half_size = imageSize(ssao_blurred);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= half_size.x || px.y >= half_size.y) {
+        return;
+    }
+
+    vec2 texel = 1.0 / vec2(half_size);
+    vec2 uv = (vec2(px) + 0.5) * texel;
+    float center_d = texture(depth_map, uv).r;
+    float center_ao = texture(ssao_raw, uv).r;
+
+    float sum = 0.0;
+    float weight_sum = 0.0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * texel, vec2(0.0), vec2(1.0));
+            float sd = texture(depth_map, suv).r;
+            float sao = texture(ssao_raw, suv).r;
+            float spatial_w = exp(-float(dx * dx + dy * dy) * 0.2);
+            float depth_w = exp(-abs(sd - center_d) * 400.0);
+            float w = spatial_w * depth_w;
+            sum += sao * w;
+            weight_sum += w;
+        }
+    }
+
+    float ao = (weight_sum > 1e-5) ? (sum / weight_sum) : center_ao;
+    imageStore(ssao_blurred, px, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

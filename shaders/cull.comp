@@ -1,0 +1,138 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuInstanceData {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uint mesh_id;
+    uint material_id;
+    uint color_rgba8;
+    uint flags;
+};
+
+struct GpuMeshDesc {
+    vec4 sphere;
+    uint index_offset;
+    uint index_count;
+    int vertex_offset;
+    uint pad;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuffer {
+    GpuInstanceData instances[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer MeshDescBuffer {
+    GpuMeshDesc meshes[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer MainIndirectBuffer {
+    DrawIndexedIndirectCommand main_cmds[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer MainVisibleBuffer {
+    uint main_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 5) buffer MainCountBuffer {
+    uint main_draw_count;
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer ShadowIndirectBuffer {
+    DrawIndexedIndirectCommand shadow_cmds[];
+};
+
+layout(std430, set = 0, binding = 7) writeonly buffer ShadowVisibleBuffer {
+    uint shadow_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 8) buffer ShadowCountBuffer {
+    uint shadow_draw_count;
+};
+
+bool sphere_in_frustum(vec4 planes[6], vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(planes[i].xyz, center) + planes[i].w + radius < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ubo.instance_count) {
+        return;
+    }
+
+    GpuInstanceData inst = instances[idx];
+    if ((inst.flags & 1u) == 0u) {
+        return;
+    }
+
+    GpuMeshDesc mesh = meshes[inst.mesh_id];
+    if (mesh.index_count == 0u) {
+        return;
+    }
+
+    vec3 local_c = mesh.sphere.xyz;
+    vec3 world_center = vec3(
+        dot(inst.row0.xyz, local_c) + inst.row0.w,
+        dot(inst.row1.xyz, local_c) + inst.row1.w,
+        dot(inst.row2.xyz, local_c) + inst.row2.w
+    );
+
+    float sx = length(vec3(inst.row0.x, inst.row1.x, inst.row2.x));
+    float sy = length(vec3(inst.row0.y, inst.row1.y, inst.row2.y));
+    float sz = length(vec3(inst.row0.z, inst.row1.z, inst.row2.z));
+    float world_radius = mesh.sphere.w * max(sx, max(sy, sz));
+
+    // Main camera frustum cull
+    if (sphere_in_frustum(ubo.cam_frustum, world_center, world_radius)) {
+        uint slot = atomicAdd(main_draw_count, 1u);
+        main_visible_instances[slot] = idx;
+        main_cmds[slot].indexCount = mesh.index_count;
+        main_cmds[slot].instanceCount = 1u;
+        main_cmds[slot].firstIndex = mesh.index_offset;
+        main_cmds[slot].vertexOffset = mesh.vertex_offset;
+        main_cmds[slot].firstInstance = slot;
+    }
+
+    // Separate directional light frustum cull (keeps off-camera shadow casters!)
+    if (sphere_in_frustum(ubo.light_frustum, world_center, world_radius)) {
+        uint sslot = atomicAdd(shadow_draw_count, 1u);
+        shadow_visible_instances[sslot] = idx;
+        shadow_cmds[sslot].indexCount = mesh.index_count;
+        shadow_cmds[sslot].instanceCount = 1u;
+        shadow_cmds[sslot].firstIndex = mesh.index_offset;
+        shadow_cmds[sslot].vertexOffset = mesh.vertex_offset;
+        shadow_cmds[sslot].firstInstance = sslot;
+    }
+}

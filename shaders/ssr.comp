@@ -1,0 +1,113 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D hdr_input;
+layout(set = 0, binding = 2) uniform sampler2D depth_map;
+layout(set = 0, binding = 3) uniform sampler2D normal_roughness_map;
+layout(set = 0, binding = 4) uniform sampler3D gi_probes;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D hdr_lit_output;
+
+vec3 reconstruct_world_pos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 world = ubo.inv_view_proj * clip;
+    return world.xyz / max(world.w, 1e-6);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.width) || px.y >= int(ubo.height)) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(float(ubo.width), float(ubo.height));
+    vec3 base_hdr = texture(hdr_input, uv).rgb;
+    float depth = texture(depth_map, uv).r;
+    vec4 nr = texture(normal_roughness_map, uv);
+    float roughness = nr.a;
+
+    if (depth >= 0.99999 || roughness >= 0.45 || ubo.post_params.w <= 0.0) {
+        imageStore(hdr_lit_output, px, vec4(base_hdr, 1.0));
+        return;
+    }
+
+    vec3 N = normalize(nr.rgb * 2.0 - 1.0);
+    vec3 world_pos = reconstruct_world_pos(uv, depth);
+    vec3 V = normalize(ubo.camera_pos.xyz - world_pos);
+    vec3 R = normalize(reflect(-V, N));
+
+    // Raymarch in world space projecting to screen UV + depth
+    float step_len = 0.25;
+    vec3 ray_pos = world_pos + N * 0.03;
+    bool hit = false;
+    vec2 hit_uv = uv;
+
+    for (int i = 0; i < 16; ++i) {
+        ray_pos += R * step_len;
+        step_len *= 1.18;
+
+        vec4 clip = ubo.view_proj * vec4(ray_pos, 1.0);
+        if (clip.w <= 0.0) {
+            break;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 ruv = ndc.xy * 0.5 + 0.5;
+        if (ruv.x < 0.0 || ruv.x > 1.0 || ruv.y < 0.0 || ruv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+            break;
+        }
+        float scene_d = texture(depth_map, ruv).r;
+        if (ndc.z > scene_d && (ndc.z - scene_d) < 0.02) {
+            hit = true;
+            hit_uv = ruv;
+            break;
+        }
+    }
+
+    vec3 refl_color = vec3(0.0);
+    float refl_weight = 0.0;
+    if (hit) {
+        vec2 edge = smoothstep(vec2(0.0), vec2(0.08), hit_uv) *
+                    smoothstep(vec2(1.0), vec2(0.92), hit_uv);
+        refl_color = texture(hdr_input, hit_uv).rgb;
+        refl_weight = edge.x * edge.y;
+    } else if ((ubo.nextgen_flags & 4u) != 0u) {
+        vec3 gi_uvw = clamp((world_pos - ubo.gi_origin.xyz) / max(ubo.gi_extent.xyz, vec3(1e-3)), vec3(0.0), vec3(1.0));
+        refl_color = texture(gi_probes, gi_uvw).rgb;
+        refl_weight = 0.35;
+    }
+
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    float gloss = 1.0 - clamp(roughness / 0.45, 0.0, 1.0);
+    float k = clamp((0.12 + 0.65 * fresnel) * gloss * refl_weight * ubo.post_params.w, 0.0, 0.75);
+
+    vec3 out_hdr = mix(base_hdr, base_hdr + refl_color, k);
+    imageStore(hdr_lit_output, px, vec4(out_hdr, 1.0));
+}

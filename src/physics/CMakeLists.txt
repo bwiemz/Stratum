@@ -1,0 +1,19 @@
+add_library(stratum_physics STATIC
+    bvh.cpp
+    narrowphase.cpp
+    physics_world.cpp
+)
+
+add_library(Stratum::stratum_physics ALIAS stratum_physics)
+
+target_include_directories(stratum_physics
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+)
+
+target_compile_features(stratum_physics PUBLIC cxx_std_23)
+target_link_libraries(stratum_physics
+    PUBLIC
+        stratum_core
+        stratum_ecs
+)

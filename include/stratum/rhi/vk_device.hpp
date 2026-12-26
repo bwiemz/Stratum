@@ -1,0 +1,218 @@
+#pragma once
+
+#include "stratum/core/error.hpp"
+#include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/vk_loader.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace stratum::rhi {
+
+struct VramStats {
+    uint64_t tracked_used_bytes = 0;
+    uint64_t tracked_peak_bytes = 0;
+    uint64_t tracked_allocated_bytes = 0;
+    uint64_t driver_usage_bytes = 0;
+    uint64_t driver_budget_bytes = 0;
+};
+
+struct GpuAllocation {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+    uint32_t memory_type_index = 0;
+    uint32_t slab_index = UINT32_MAX;
+    void* mapped = nullptr;
+
+    [[nodiscard]] bool is_valid() const noexcept { return memory != VK_NULL_HANDLE; }
+};
+
+struct GpuBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    GpuAllocation alloc{};
+    VkDeviceSize size = 0;
+    VkBufferUsageFlags usage = 0;
+    VkDeviceAddress device_address = 0;
+
+    [[nodiscard]] bool is_valid() const noexcept { return buffer != VK_NULL_HANDLE; }
+};
+
+struct GpuImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    GpuAllocation alloc{};
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t mip_levels = 1;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    [[nodiscard]] bool is_valid() const noexcept { return image != VK_NULL_HANDLE; }
+};
+
+class GpuAllocator {
+public:
+    GpuAllocator() = default;
+    ~GpuAllocator();
+
+    GpuAllocator(const GpuAllocator&) = delete;
+    GpuAllocator& operator=(const GpuAllocator&) = delete;
+
+    void init(const VkDispatchTable* vk,
+              VkPhysicalDevice physical_device,
+              VkDevice device,
+              bool has_memory_budget,
+              bool enable_bda,
+              uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL,
+              uint64_t slab_bytes = 32ULL * 1024ULL * 1024ULL);
+
+    void shutdown() noexcept;
+
+    [[nodiscard]] Result<uint32_t> find_memory_type(uint32_t type_bits,
+                                                    VkMemoryPropertyFlags required_flags,
+                                                    VkMemoryPropertyFlags preferred_flags = 0) const;
+
+    [[nodiscard]] Result<GpuAllocation> alloc(const VkMemoryRequirements& reqs,
+                                              VkMemoryPropertyFlags required_flags,
+                                              VkMemoryPropertyFlags preferred_flags = 0);
+
+    void free(const GpuAllocation& alloc) noexcept;
+
+    // Dedicated raw memory block for RenderGraph transient heap aliasing
+    [[nodiscard]] Result<GpuAllocation> alloc_raw(VkDeviceSize size,
+                                                  uint32_t memory_type_index,
+                                                  bool map_memory = false);
+    void free_raw(const GpuAllocation& alloc) noexcept;
+
+    [[nodiscard]] VramStats query_vram_stats() const;
+    [[nodiscard]] uint64_t used_bytes() const noexcept { return used_bytes_; }
+    [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_; }
+    [[nodiscard]] uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }
+
+private:
+    struct FreeRange {
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
+
+    struct Slab {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        uint32_t memory_type_index = 0;
+        uint32_t heap_index = 0;
+        bool host_visible = false;
+        void* mapped = nullptr;
+        std::vector<FreeRange> free_ranges;
+    };
+
+    const VkDispatchTable* vk_ = nullptr;
+    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    bool has_memory_budget_ = false;
+    bool enable_bda_ = false;
+    uint64_t initial_slab_bytes_ = 8ULL * 1024ULL * 1024ULL;
+    uint64_t slab_bytes_ = 32ULL * 1024ULL * 1024ULL;
+
+    std::vector<Slab> slabs_;
+    uint64_t used_bytes_ = 0;
+    uint64_t peak_used_bytes_ = 0;
+    uint64_t allocated_bytes_ = 0;
+};
+
+struct VkContextConfig {
+    std::string app_name = "Stratum";
+    bool enable_validation = false;
+    bool enable_surface = false;
+    std::vector<const char*> instance_extensions;
+    uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL;
+    uint64_t slab_bytes = 32ULL * 1024ULL * 1024ULL;
+};
+
+class VkContext {
+public:
+    VkContext() = default;
+    ~VkContext();
+
+    VkContext(const VkContext&) = delete;
+    VkContext& operator=(const VkContext&) = delete;
+
+    // Two-phase init allows creating a VkSurfaceKHR between instance and device creation.
+    [[nodiscard]] Status init_instance(const VkContextConfig& config);
+    [[nodiscard]] Status init_device(VkSurfaceKHR surface = VK_NULL_HANDLE);
+
+    // Single-call convenience for headless initialization
+    [[nodiscard]] Status init(const VkContextConfig& config);
+
+    void shutdown() noexcept;
+
+    [[nodiscard]] Result<GpuBuffer> create_buffer(VkDeviceSize size,
+                                                  VkBufferUsageFlags usage,
+                                                  VkMemoryPropertyFlags required_mem_flags,
+                                                  VkMemoryPropertyFlags preferred_mem_flags = 0);
+    void destroy_buffer(GpuBuffer& buf) noexcept;
+
+    [[nodiscard]] Result<GpuImage> create_image(uint32_t width,
+                                                uint32_t height,
+                                                VkFormat format,
+                                                VkImageUsageFlags usage,
+                                                VkImageAspectFlags aspect,
+                                                VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    [[nodiscard]] Result<GpuImage> create_image_ex(uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t depth,
+                                                   uint32_t mip_levels,
+                                                   VkFormat format,
+                                                   VkImageUsageFlags usage,
+                                                   VkImageAspectFlags aspect,
+                                                   VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D,
+                                                   VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    [[nodiscard]] Status upload_image_data(GpuImage& dst_image,
+                                           const void* pixel_data,
+                                           size_t byte_size,
+                                           bool generate_mipmaps = true);
+
+    void destroy_image(GpuImage& img) noexcept;
+
+    [[nodiscard]] Status immediate_submit(const std::function<void(VkCommandBuffer)>& fn);
+
+    [[nodiscard]] const VkDispatchTable& vk() const noexcept { return vk_; }
+    [[nodiscard]] VkInstance instance() const noexcept { return instance_; }
+    [[nodiscard]] VkPhysicalDevice physical_device() const noexcept { return physical_device_; }
+    [[nodiscard]] VkDevice device() const noexcept { return device_; }
+    [[nodiscard]] VkQueue graphics_queue() const noexcept { return graphics_queue_; }
+    [[nodiscard]] uint32_t graphics_queue_family() const noexcept { return graphics_queue_family_; }
+    [[nodiscard]] const VkPhysicalDeviceProperties& device_properties() const noexcept { return device_props_; }
+    [[nodiscard]] float timestamp_period_ns() const noexcept { return device_props_.limits.timestampPeriod; }
+    [[nodiscard]] bool has_memory_budget() const noexcept { return has_memory_budget_; }
+    [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
+    [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
+    [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
+    [[nodiscard]] GpuAllocator& allocator() noexcept { return allocator_; }
+    [[nodiscard]] const GpuAllocator& allocator() const noexcept { return allocator_; }
+
+private:
+    VkDispatchTable vk_{};
+    VkContextConfig config_{};
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue graphics_queue_ = VK_NULL_HANDLE;
+    uint32_t graphics_queue_family_ = UINT32_MAX;
+    VkPhysicalDeviceProperties device_props_{};
+    VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
+    VkFence immediate_fence_ = VK_NULL_HANDLE;
+    GpuAllocator allocator_{};
+    bool has_memory_budget_ = false;
+    bool has_swapchain_ = false;
+    bool has_bindless_textures_ = false;
+};
+
+} // namespace stratum::rhi

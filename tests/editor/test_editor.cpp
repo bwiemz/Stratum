@@ -1,0 +1,556 @@
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/editor/editor_app.hpp"
+#include "stratum/editor/editor_ui.hpp"
+#include "stratum/editor/editor_viewport.hpp"
+#include "stratum/editor/gizmo.hpp"
+#include "stratum/editor/scene_sync.hpp"
+#include "stratum/platform/input.hpp"
+#include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_builder.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <numbers>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace stratum;
+using namespace stratum::editor;
+
+struct TempDirGuard {
+    fs::path path;
+    explicit TempDirGuard(std::string_view prefix) {
+        static uint64_t seq = 0;
+        path = fs::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) +
+                "_" + std::to_string(++seq));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+Float2 project_world_to_screen(const EditorViewport& vp,
+                               Vec3 world_pos,
+                               uint32_t vp_w,
+                               uint32_t vp_h) {
+    const Mat4 view_proj = vp.view_proj_matrix(vp_w, vp_h);
+    const Vec4 clip = view_proj * Vec4(world_pos, 1.0f);
+    const float ndc_x = clip.x / clip.w;
+    const float ndc_y = clip.y / clip.w;
+    // Vulkan perspective uses negative Y scale in proj[1][1] (ndc_y = -1 top, +1 bottom)
+    const float px = (ndc_x * 0.5f + 0.5f) * static_cast<float>(vp_w);
+    const float py = (ndc_y * 0.5f + 0.5f) * static_cast<float>(vp_h);
+    return Float2{px, py};
+}
+
+void write_text(const fs::path& p, std::string_view txt) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+}
+
+std::string read_text(const fs::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+STRATUM_TEST(viewport_camera_controls_and_ray_picking) {
+    {
+        EditorViewport vp;
+        vp.yaw = 0.0f;
+        vp.pitch = 0.0f;
+        vp.distance = 10.0f;
+        vp.target = Vec3(0.0f, 0.0f, 0.0f);
+
+        const Vec3 init_pos = vp.camera_position();
+        STRATUM_EXPECT_NEAR(init_pos.x, 0.0f, 1e-4);
+        STRATUM_EXPECT_NEAR(init_pos.y, 0.0f, 1e-4);
+        STRATUM_EXPECT_NEAR(init_pos.z, 10.0f, 1e-4);
+
+        // Pick entities via screen_to_ray against MeshRendererComponent bounds
+        ecs::World world;
+        auto spawn_box = [&](Float3 pos) {
+            ecs::Entity e = world.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = pos;
+            tf.world_matrix = Mat4::trs(Vec3(pos), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+            tf.dirty = false;
+            world.add_component(e, tf);
+
+            ecs::MeshRendererComponent mr{};
+            mr.mesh_asset_id = 1u;
+            mr.bounds_min = {-0.5f, -0.5f, -0.5f};
+            mr.bounds_max = {0.5f, 0.5f, 0.5f};
+            mr.visible = true;
+            world.add_component(e, mr);
+            return e;
+        };
+
+        const ecs::Entity ent_a = spawn_box({0.0f, 0.0f, 0.0f});
+        const ecs::Entity ent_b = spawn_box({3.0f, 0.0f, 0.0f});
+
+        const Float2 px_a = project_world_to_screen(vp, Vec3(0.0f, 0.0f, 0.0f), 640u, 480u);
+        const Float2 px_b = project_world_to_screen(vp, Vec3(3.0f, 0.0f, 0.0f), 640u, 480u);
+
+        const PickResult hit_a = vp.pick_entity(world, px_a.x, px_a.y, 640u, 480u);
+        STRATUM_EXPECT_TRUE(hit_a.hit);
+        STRATUM_EXPECT_EQ(hit_a.entity, ent_a);
+
+        const PickResult hit_b = vp.pick_entity(world, px_b.x, px_b.y, 640u, 480u);
+        STRATUM_EXPECT_TRUE(hit_b.hit);
+        STRATUM_EXPECT_EQ(hit_b.entity, ent_b);
+
+        const PickResult miss = vp.pick_entity(world, 20.0f, 20.0f, 640u, 480u);
+        STRATUM_EXPECT_FALSE(miss.hit);
+
+        // Orbit & zoom controls via InputSystem
+        platform::InputSystem input;
+        input.begin_frame();
+        input.inject_mouse_position(320.0f, 240.0f);
+        input.inject_mouse_button(3, true); // right mouse button -> orbit
+        vp.update(input, 1.0f / 60.0f, true, false);
+
+        input.begin_frame();
+        input.inject_mouse_position(420.0f, 200.0f);
+        input.inject_axis(platform::AxisId::Zoom, 1.0f);
+        vp.update(input, 1.0f / 60.0f, true, false);
+
+        STRATUM_EXPECT_TRUE(std::abs(vp.yaw) > 0.1f);
+        STRATUM_EXPECT_TRUE(vp.distance < 10.0f);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(transform_gizmo_modes_hit_test_and_drag) {
+    {
+        ecs::World world;
+        const ecs::Entity ent = world.create_entity();
+        ecs::TransformComponent tf{};
+        tf.position = {0.0f, 0.0f, 0.0f};
+        tf.rotation = Quat::identity();
+        tf.scale = {1.0f, 1.0f, 1.0f};
+        tf.world_matrix = Mat4::identity();
+        tf.dirty = false;
+        world.add_component(ent, tf);
+
+        const Vec3 cam_pos(0.0f, 2.0f, 10.0f);
+        TransformGizmo gizmo;
+        const float gscale = gizmo.compute_scale(Vec3(0.0f, 0.0f, 0.0f), cam_pos);
+        STRATUM_EXPECT_TRUE(gscale > 0.1f);
+
+        auto ray_from_cam_to = [&](Vec3 target_pt) -> Ray {
+            return Ray{cam_pos, normalize(target_pt - cam_pos)};
+        };
+
+        // 1. Translate along X axis
+        gizmo.mode = GizmoMode::Translate;
+        const Ray ray_x_start = ray_from_cam_to(Vec3(0.55f * gscale, 0.0f, 0.0f));
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(gizmo.hit_test(ray_x_start, Vec3::zero(), Quat::identity(), gscale)),
+                          static_cast<uint8_t>(GizmoAxis::X));
+        STRATUM_EXPECT_TRUE(gizmo.begin_drag(ray_x_start, world, ent, cam_pos));
+        STRATUM_EXPECT_TRUE(gizmo.dragging);
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(gizmo.active_axis), static_cast<uint8_t>(GizmoAxis::X));
+
+        const Ray ray_x_drag = ray_from_cam_to(Vec3(0.55f * gscale + 2.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_TRUE(gizmo.update_drag(ray_x_drag, world, ent));
+        gizmo.end_drag();
+        STRATUM_EXPECT_FALSE(gizmo.dragging);
+
+        const auto* after_tr = world.get<ecs::TransformComponent>(ent);
+        STRATUM_EXPECT_TRUE(after_tr != nullptr);
+        if (after_tr) {
+            STRATUM_EXPECT_NEAR(after_tr->position.x, 2.0f, 0.05);
+            STRATUM_EXPECT_NEAR(after_tr->position.y, 0.0f, 1e-4);
+        }
+
+        // 2. Scale along Y axis
+        if (auto* reset_tf = world.get<ecs::TransformComponent>(ent)) {
+            reset_tf->position = {0.0f, 0.0f, 0.0f};
+            reset_tf->world_matrix = Mat4::identity();
+            reset_tf->dirty = false;
+        }
+        gizmo.mode = GizmoMode::Scale;
+        const Ray ray_y_start = ray_from_cam_to(Vec3(0.0f, 0.55f * gscale, 0.0f));
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(gizmo.hit_test(ray_y_start, Vec3::zero(), Quat::identity(), gscale)),
+                          static_cast<uint8_t>(GizmoAxis::Y));
+        STRATUM_EXPECT_TRUE(gizmo.begin_drag(ray_y_start, world, ent, cam_pos));
+        const Ray ray_y_drag = ray_from_cam_to(Vec3(0.0f, 0.55f * gscale + 1.0f, 0.0f));
+        STRATUM_EXPECT_TRUE(gizmo.update_drag(ray_y_drag, world, ent));
+        gizmo.end_drag();
+
+        const auto* after_sc = world.get<ecs::TransformComponent>(ent);
+        STRATUM_EXPECT_TRUE(after_sc != nullptr && after_sc->scale.y > 1.2f);
+
+        // 3. Rotate around Z axis (ring radius = 0.90 * gscale in XY plane; use 45 deg to avoid Y-ring overlap)
+        gizmo.mode = GizmoMode::Rotate;
+        const float r45 = 0.90f * gscale * 0.70710678f;
+        const Ray ray_z_ring = ray_from_cam_to(Vec3(r45, r45, 0.0f));
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(gizmo.hit_test(ray_z_ring, Vec3::zero(), Quat::identity(), gscale)),
+                          static_cast<uint8_t>(GizmoAxis::Z));
+        STRATUM_EXPECT_TRUE(gizmo.begin_drag(ray_z_ring, world, ent, cam_pos));
+        const Ray ray_z_drag = ray_from_cam_to(Vec3(-r45, r45, 0.0f));
+        STRATUM_EXPECT_TRUE(gizmo.update_drag(ray_z_drag, world, ent));
+        gizmo.end_drag();
+
+        const auto* after_rot = world.get<ecs::TransformComponent>(ent);
+        STRATUM_EXPECT_TRUE(after_rot != nullptr && std::abs(after_rot->rotation.z) > 0.2f);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(live_scene_sync_roundtrip_and_external_edit_reconcile) {
+    TempDirGuard tmp("editor_sync");
+    const fs::path scene_path = tmp.path / "live.stscene";
+
+    {
+        auto doc_res = scene::SceneBuilder("LiveSyncTest")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f})
+            .entity("Crate")
+                .pos(1.0f, 2.0f, 3.0f)
+                .mesh("proc://cube")
+                .pbr({0.8f, 0.3f, 0.2f}, 0.4f, 0.1f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        scene::SceneDocument doc = *doc_res;
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, doc).has_value());
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        auto emap_res = scene::instantiate_scene(doc, world, assets, tmp.path);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        scene::EntityMap emap = std::move(*emap_res);
+
+        LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(scene_path).has_value());
+
+        // No external change -> poll returns false
+        auto poll0 = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(poll0.has_value() && !*poll0);
+
+        // Editor mutation -> save_atomic -> self-reload prevented by last_written_hash_
+        const ecs::Entity crate_ent = emap.entities.at("Crate");
+        if (auto* tf = world.get<ecs::TransformComponent>(crate_ent)) {
+            tf->position = {4.5f, 2.0f, -1.5f};
+        }
+        LiveSceneSync::sync_ecs_transform_to_doc(world, crate_ent, doc.entities[0]);
+        STRATUM_EXPECT_TRUE(sync.apply_editor_mutation(doc, world, assets, emap, scene_path, tmp.path, true).has_value());
+        STRATUM_EXPECT_NE(sync.last_written_hash(), 0ULL);
+
+        auto poll_self = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(poll_self.has_value() && !*poll_self);
+
+        const std::string saved_txt = read_text(scene_path);
+        STRATUM_EXPECT_TRUE(saved_txt.find("4.5") != std::string::npos);
+
+        // Transient empty / partial external write is ignored cleanly without corrupting world
+        write_text(scene_path, "");
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+        auto poll_empty = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(!poll_empty.has_value() || !*poll_empty);
+        STRATUM_EXPECT_TRUE(world.is_alive(crate_ent));
+
+        write_text(scene_path, "scene \"Partial\" {\n  entity \"Broken\" {");
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        auto poll_partial = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(!poll_partial.has_value() || !*poll_partial);
+        STRATUM_EXPECT_TRUE(world.is_alive(crate_ent));
+
+        // Valid external edit adding ExternalOrb and moving Crate to [7, 3, -1]
+        auto ext_doc_res = scene::SceneBuilder("LiveSyncTest")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f})
+            .entity("Crate")
+                .pos(7.0f, 3.0f, -1.0f)
+                .mesh("proc://cube")
+                .pbr({0.8f, 0.3f, 0.2f}, 0.4f, 0.1f)
+            .entity("ExternalOrb")
+                .pos(-2.0f, 1.5f, 0.0f)
+                .mesh("proc://sphere")
+            .build();
+        STRATUM_EXPECT_TRUE(ext_doc_res.has_value());
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *ext_doc_res).has_value());
+        {
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(3), ec);
+        }
+
+        auto poll_ext = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(poll_ext.has_value() && *poll_ext);
+        STRATUM_EXPECT_TRUE(emap.entities.contains("ExternalOrb"));
+        const auto* crate_tf_after = world.get<ecs::TransformComponent>(emap.entities.at("Crate"));
+        STRATUM_EXPECT_TRUE(crate_tf_after != nullptr);
+        if (crate_tf_after) {
+            STRATUM_EXPECT_NEAR(crate_tf_after->position.x, 7.0f, 1e-4);
+            STRATUM_EXPECT_NEAR(crate_tf_after->position.y, 3.0f, 1e-4);
+            STRATUM_EXPECT_NEAR(crate_tf_after->position.z, -1.0f, 1e-4);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(headless_editor_app_ui_gizmo_and_overlay_ppm) {
+    TempDirGuard tmp("editor_app");
+    const fs::path scene_path = tmp.path / "editor_scene.stscene";
+    const fs::path ppm_path = tmp.path / "editor_overlay.ppm";
+
+    {
+        auto doc_res = scene::SceneBuilder("EditorScene")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 1.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f)
+            .entity("Ground")
+                .scale(20.0f, 1.0f, 20.0f)
+                .mesh("proc://plane")
+                .pbr({0.35f, 0.38f, 0.42f}, 0.7f, 0.0f)
+            .entity("PlayerCrate")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.9f, 0.3f, 0.15f}, 0.3f, 0.15f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *doc_res).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = true;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.is_initialized());
+        STRATUM_EXPECT_TRUE(app.ui().is_initialized());
+        STRATUM_EXPECT_TRUE(app.gizmo().is_initialized());
+
+        // Frame 0: initial build
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.ui().vertex_count() > 0u);
+
+        // Helper for synthetic press+release UI button click (UiCanvas triggers buttons on release)
+        auto click_ui = [&](float px, float py) {
+            app.input().inject_mouse_position(px, py);
+            app.input().inject_mouse_button(1, true);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+            app.input().inject_mouse_button(1, false);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        };
+
+        // 1. Click Toolbar "Rotate" button (x=76..144, y=4..28) -> switches gizmo mode
+        click_ui(110.0f, 16.0f);
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.gizmo().mode), static_cast<uint8_t>(GizmoMode::Rotate));
+
+        // Switch back to Translate via "Move" button (x=8..70, y=4..28)
+        click_ui(39.0f, 16.0f);
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.gizmo().mode), static_cast<uint8_t>(GizmoMode::Translate));
+
+        // 2. Click Hierarchy text_input ("hier_new_name" at x=8..142, y=62..84) and inject UTF-8 text
+        app.input().inject_mouse_position(70.0f, 73.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.ui().wants_keyboard());
+
+        app.input().inject_mouse_button(1, false);
+        app.input().inject_text_input("_Test");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // Click Hierarchy "+Add" button (x=148..190, y=62..84)
+        click_ui(168.0f, 73.0f);
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("Entity_Test"));
+
+        // 3. Select PlayerCrate, drag its Translate X gizmo handle in viewport
+        app.select_entity("PlayerCrate");
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("PlayerCrate"));
+        const float pre_drag_x = app.world().get<ecs::TransformComponent>(app.selected_entity())->position.x;
+
+        // Position camera squarely in front of PlayerCrate at (0, 1, 8) so viewport_rect contains gizmo X handle
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.0f;
+        app.viewport().distance = 8.0f;
+        app.viewport().target = Vec3(0.0f, 1.0f, 0.0f);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const Vec3 crate_pos(0.0f, 1.0f, 0.0f);
+        const float gscale = app.gizmo().compute_scale(crate_pos, app.viewport().camera_position());
+        const Float2 px_start = project_world_to_screen(app.viewport(), crate_pos + Vec3(0.55f * gscale, 0.0f, 0.0f), 1280u, 720u);
+        const Float2 px_drag = project_world_to_screen(app.viewport(), crate_pos + Vec3(0.55f * gscale + 1.5f, 0.0f, 0.0f), 1280u, 720u);
+
+        app.input().inject_mouse_position(px_start.x, px_start.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.gizmo().dragging);
+
+        app.input().inject_mouse_position(px_drag.x, px_drag.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.gizmo().dragging);
+
+        const float post_drag_x = app.world().get<ecs::TransformComponent>(app.selected_entity())->position.x;
+        STRATUM_EXPECT_TRUE(post_drag_x > pre_drag_x + 0.5f);
+
+        // 4. External disk edit preserves editor camera & selection while reconciling scene
+        app.viewport().yaw = 0.85f;
+        {
+            scene::SceneDocument ext_doc = app.scene_doc();
+            ext_doc.entities[0].material->albedo = {0.2f, 0.6f, 0.4f, 1.0f};
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, ext_doc).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(4), ec);
+        }
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("PlayerCrate"));
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.85f, 1e-4);
+
+        // 5. Render final frame & verify headless Vulkan composited PPM (scene + gizmo + UI)
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_path).has_value());
+        {
+            std::ifstream ifs(ppm_path, std::ios::binary);
+            STRATUM_EXPECT_TRUE(ifs.is_open());
+            std::string magic;
+            uint32_t pw = 0, ph = 0, pmax = 0;
+            ifs >> magic >> pw >> ph >> pmax;
+            char nl = 0;
+            ifs.get(nl);
+            STRATUM_EXPECT_EQ(magic, std::string("P6"));
+            STRATUM_EXPECT_EQ(pw, 1280u);
+            STRATUM_EXPECT_EQ(ph, 720u);
+            std::vector<uint8_t> pixels(static_cast<size_t>(pw) * ph * 3u);
+            ifs.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+            STRATUM_EXPECT_EQ(static_cast<size_t>(ifs.gcount()), pixels.size());
+
+            std::unordered_set<uint32_t> unique_colors;
+            for (size_t i = 0; i + 2 < pixels.size(); i += 3) {
+                unique_colors.insert((uint32_t(pixels[i]) << 16) | (uint32_t(pixels[i + 1]) << 8) | pixels[i + 2]);
+                if (unique_colors.size() > 64) break;
+            }
+            STRATUM_EXPECT_TRUE(unique_colors.size() > 32);
+        }
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(regression_concurrent_save_atomic_and_nextgen_depth_gizmo) {
+    TempDirGuard tmp("editor_reg");
+    const fs::path scene_path = tmp.path / "concurrent.stscene";
+    const fs::path ppm_path = tmp.path / "nextgen_depth_gizmo.ppm";
+
+    {
+        auto doc_res = scene::SceneBuilder("ConcurrentNextGen")
+            .camera("MainCam", {0.0f, 3.0f, 8.0f}, {0.0f, 0.5f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f)
+            .entity("Ground")
+                .scale(20.0f, 1.0f, 20.0f)
+                .mesh("proc://plane")
+                .pbr({0.35f, 0.4f, 0.45f}, 0.6f, 0.1f)
+            .entity("Box")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.9f, 0.35f, 0.2f}, 0.35f, 0.2f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        const scene::SceneDocument doc = *doc_res;
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, doc).has_value());
+
+        // 1. Concurrent 2-thread LiveSceneSync::save_atomic (50 saves/thread) -> 0 ENOENT errors
+        std::atomic<uint32_t> failures{0};
+        auto writer_fn = [&](float offset_x) {
+            LiveSceneSync local_sync;
+            scene::SceneDocument local_doc = doc;
+            for (int i = 0; i < 50; ++i) {
+                local_doc.entities[1].pos.x = offset_x + static_cast<float>(i) * 0.01f;
+                if (!local_sync.save_atomic(scene_path, local_doc).has_value()) {
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::thread t1(writer_fn, 0.0f);
+        std::thread t2(writer_fn, 10.0f);
+        t1.join();
+        t2.join();
+        STRATUM_EXPECT_EQ(failures.load(), 0u);
+
+        auto reloaded = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(reloaded.has_value());
+
+        // 2. EditorApp with nextgen_rendering = true and gizmo().depth_test = true
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        app.gizmo().depth_test = true;
+        app.select_entity("Box");
+
+        for (int f = 0; f < 4; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_path).has_value());
+        {
+            std::ifstream ifs(ppm_path, std::ios::binary);
+            STRATUM_EXPECT_TRUE(ifs.is_open());
+            std::string magic;
+            uint32_t pw = 0, ph = 0, pmax = 0;
+            ifs >> magic >> pw >> ph >> pmax;
+            char nl = 0;
+            ifs.get(nl);
+            STRATUM_EXPECT_EQ(magic, std::string("P6"));
+            STRATUM_EXPECT_EQ(pw, 640u);
+            STRATUM_EXPECT_EQ(ph, 480u);
+            std::vector<uint8_t> pixels(static_cast<size_t>(pw) * ph * 3u);
+            ifs.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+            STRATUM_EXPECT_EQ(static_cast<size_t>(ifs.gcount()), pixels.size());
+        }
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0) {
+        std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}

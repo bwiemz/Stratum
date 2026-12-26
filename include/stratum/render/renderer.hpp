@@ -1,0 +1,487 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/platform/window.hpp"
+#include "stratum/render/render_graph.hpp"
+#include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/vk_device.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::render {
+
+struct alignas(16) GpuInstanceData {
+    float model_rows[12]{}; // 3x4 row-major affine matrix (48B)
+    uint32_t mesh_id = 0;
+    uint32_t material_id = 0;
+    uint32_t color_rgba8 = 0xFFFFFFFFu;
+    uint32_t flags = 1u; // bit 0: visible, bit 1: cast_shadows, bits 8..9: lod_bias
+};
+static_assert(sizeof(GpuInstanceData) == 64);
+
+struct alignas(16) GpuPrevTransform {
+    float model_rows[12]{};
+    uint32_t pad[4]{0, 0, 0, 0};
+};
+static_assert(sizeof(GpuPrevTransform) == 64);
+
+struct alignas(16) GpuMeshDesc {
+    float sphere[4]{0.0f, 0.0f, 0.0f, 0.0f}; // xyz = local center, w = radius
+    uint32_t index_offset = 0;
+    uint32_t index_count = 0;
+    int32_t vertex_offset = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(GpuMeshDesc) == 32);
+
+struct alignas(16) GpuMeshLodDesc {
+    assets::MeshLodInfo lods[assets::kMaxMeshLods]{};
+    uint32_t lod_count = 0;
+    uint32_t pad[3]{0, 0, 0};
+};
+static_assert(sizeof(GpuMeshLodDesc) == 112);
+
+struct alignas(16) GpuMaterialData {
+    float base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float metallic = 0.0f;
+    float roughness = 0.5f;
+    float emissive = 0.0f;
+    uint32_t flags = 0;
+    uint32_t albedo_tex_idx = 0;
+    uint32_t normal_tex_idx = 1;
+    uint32_t orm_tex_idx = 2;
+    uint32_t emissive_tex_idx = 3;
+};
+static_assert(sizeof(GpuMaterialData) == 48);
+
+struct alignas(16) GpuSceneUniforms {
+    Mat4 view{};
+    Mat4 proj{};
+    Mat4 view_proj{};
+    Mat4 light_view_proj{};
+    Vec4 cam_frustum[6]{};
+    Vec4 light_frustum[6]{};
+    Float4 camera_pos{0.0f, 0.0f, 0.0f, 1.0f};    // w = exposure
+    Float4 sun_dir{-0.4f, -1.0f, -0.3f, 3.0f};    // w = intensity
+    Float4 sun_color{1.0f, 0.96f, 0.9f, 0.0025f}; // w = shadow_bias
+    Float4 ambient_color{0.12f, 0.14f, 0.18f, 1.0f};
+    uint32_t instance_count = 0;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    uint32_t shadow_res = 2048;
+    // Next-Gen extensions
+    Mat4 inv_proj{};
+    Mat4 inv_view_proj{};
+    Mat4 prev_view_proj{};
+    Mat4 jittered_view_proj{};
+    Float4 gi_origin{-32.0f, -4.0f, -32.0f, 2.0f}; // xyz = world min, w = cell_size
+    Float4 gi_extent{64.0f, 16.0f, 64.0f, 0.0f};
+    Float4 post_params{0.0f, 0.0f, 0.0f, 0.0f};    // x=ssao, y=bloom, z=taa_blend, w=ssr
+    uint32_t nextgen_flags = 0;
+    uint32_t frame_index = 0;
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+};
+
+struct RendererConfig {
+    bool headless = true;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool enable_validation = false;
+    uint32_t shadow_map_size = 2048;
+    float exposure = 1.0f;
+    float shadow_ortho_half_extent = 45.0f;
+    float shadow_bias = 0.0025f;
+    Float3 ambient_color{0.12f, 0.14f, 0.18f};
+    platform::PlatformWindow* window = nullptr;
+
+    // Phase 2 Next-Gen feature toggles (default false to preserve Phase 1 baseline)
+    bool enable_bindless_textures = false;
+    bool enable_meshlets = false;
+    bool enable_gi = false;
+    bool enable_ssr = false;
+    bool enable_ssao = false;
+    bool enable_bloom = false;
+    bool enable_taa = false;
+
+    void enable_nextgen_defaults() noexcept {
+        enable_bindless_textures = true;
+        enable_meshlets = true;
+        enable_gi = true;
+        enable_ssr = true;
+        enable_ssao = true;
+        enable_bloom = true;
+        enable_taa = true;
+    }
+
+    [[nodiscard]] static RendererConfig nextgen_defaults() noexcept {
+        RendererConfig cfg{};
+        cfg.enable_nextgen_defaults();
+        return cfg;
+    }
+};
+
+struct FrameStats {
+    uint32_t total_instances = 0;
+    uint32_t main_visible_draws = 0;
+    uint32_t shadow_visible_draws = 0;
+    uint32_t meshlet_visible_draws = 0;
+    uint32_t lod_draw_counts[3]{0, 0, 0};
+    float cull_ms = 0.0f;
+    float shadow_ms = 0.0f;
+    float pbr_ms = 0.0f;
+    float ssao_ms = 0.0f;
+    float gi_ms = 0.0f;
+    float bloom_ms = 0.0f;
+    float taa_ms = 0.0f;
+    float tonemap_ms = 0.0f;
+    float total_gpu_ms = 0.0f;
+    float cpu_record_ms = 0.0f;
+};
+
+// M2 Skinning Hook
+struct SkinningDispatchContext {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint32_t frame_slot = 0;
+    const rhi::VkDispatchTable* vk = nullptr;
+};
+using SkinningCallback = void (*)(const SkinningDispatchContext& ctx, void* user_data);
+
+struct SkinnedTargetSlice {
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VkDeviceSize byte_offset = 0;
+    uint32_t vertex_offset = 0;
+    uint32_t gpu_mesh_id = 0;
+};
+
+// M3 Overlay Hook
+struct OverlayRenderContext {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkImageView target_view = VK_NULL_HANDLE;
+    VkFormat color_format = VK_FORMAT_UNDEFINED;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Mat4 view_proj{};
+};
+using OverlayCallback = void (*)(const OverlayRenderContext& ctx, void* user_data);
+
+class Renderer {
+public:
+    static constexpr uint32_t kMaxFramesInFlight = 2;
+    static constexpr uint32_t kMaxBindlessTextures = 1024;
+    static constexpr uint32_t kFallbackTextureSlots = 64;
+    static constexpr uint32_t kBloomMips = 5;
+
+    Renderer() = default;
+    ~Renderer();
+
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    [[nodiscard]] Status init(const RendererConfig& config);
+    [[nodiscard]] Result<FrameStats> render_world(const ecs::World& world,
+                                                  const assets::AssetRegistry& assets);
+    [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
+
+    // Explicitly waits for the last submitted frame and populates GPU timings & draw counts.
+    // Never called inside render_world() so timed loops stay 100% non-stalling.
+    [[nodiscard]] Status flush_and_readback_stats(FrameStats& out_stats);
+
+    // Dynamic feature-toggle update (waits for GPU idle before rebuilding cached graphs)
+    [[nodiscard]] Status set_config(const RendererConfig& config);
+
+    // M2 skinning extension hooks
+    void set_skinning_callback(SkinningCallback cb, void* user_data) noexcept;
+    [[nodiscard]] Result<SkinnedTargetSlice> allocate_skinned_mesh_instance(uint64_t entity_packed,
+                                                                            uint64_t base_mesh_asset_id,
+                                                                            uint32_t vertex_count);
+
+    // M3 overlay extension hook
+    void set_overlay_callback(OverlayCallback cb, void* user_data) noexcept;
+
+    [[nodiscard]] rhi::VramStats vram_stats() const;
+    void shutdown() noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] const RendererConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const rhi::VkContext& context() const noexcept { return ctx_; }
+    [[nodiscard]] uint64_t frame_index() const noexcept { return frame_index_; }
+    [[nodiscard]] const FrameStats& last_frame_stats() const noexcept { return last_stats_; }
+    [[nodiscard]] uint64_t last_render_graph_alias_savings_bytes() const noexcept {
+        return last_alias_savings_bytes_;
+    }
+    [[nodiscard]] uint64_t last_render_graph_aliased_bytes() const noexcept {
+        return last_aliased_bytes_;
+    }
+    [[nodiscard]] uint64_t last_render_graph_unaliased_bytes() const noexcept {
+        return last_unaliased_bytes_;
+    }
+
+private:
+    struct FrameResources {
+        VkCommandPool cmd_pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence in_flight_fence = VK_NULL_HANDLE;
+        VkSemaphore image_available_sem = VK_NULL_HANDLE;
+        VkSemaphore render_finished_sem = VK_NULL_HANDLE;
+        VkQueryPool timestamp_pool = VK_NULL_HANDLE;
+        uint32_t slot_index = 0;
+        bool query_submitted = false;
+        uint32_t submitted_instances = 0;
+        uint32_t submitted_nextgen_mask = 0;
+
+        rhi::GpuBuffer ubo_buf{};
+        rhi::GpuBuffer instance_buf{};
+        rhi::GpuBuffer prev_instance_buf{};
+        rhi::GpuBuffer material_buf{};
+        rhi::GpuBuffer main_indirect_buf{};
+        rhi::GpuBuffer main_visible_buf{};
+        rhi::GpuBuffer shadow_indirect_buf{};
+        rhi::GpuBuffer shadow_visible_buf{};
+        rhi::GpuBuffer count_buf{};
+        rhi::GpuBuffer count_readback_buf{};
+        rhi::GpuBuffer skinned_desc_staging_buf{};
+
+        uint32_t instance_capacity = 0;
+        uint32_t material_capacity = 0;
+        uint32_t draw_cmd_capacity = 0;
+        uint32_t skinned_desc_capacity = 0;
+
+        VkDescriptorSet cull_set = VK_NULL_HANDLE;
+        VkDescriptorSet meshlet_cull_set = VK_NULL_HANDLE;
+        VkDescriptorSet shadow_set = VK_NULL_HANDLE;
+        VkDescriptorSet pbr_set = VK_NULL_HANDLE;
+        VkDescriptorSet pbr_nextgen_set = VK_NULL_HANDLE;
+        VkDescriptorSet gi_set = VK_NULL_HANDLE;
+        VkDescriptorSet ssao_set = VK_NULL_HANDLE;
+        VkDescriptorSet ssao_blur_set = VK_NULL_HANDLE;
+        VkDescriptorSet ssr_set = VK_NULL_HANDLE;
+        VkDescriptorSet taa_set = VK_NULL_HANDLE;
+        std::array<VkDescriptorSet, kBloomMips> bloom_down_sets{};
+        std::array<VkDescriptorSet, kBloomMips - 1> bloom_up_sets{};
+        VkDescriptorSet tonemap_set = VK_NULL_HANDLE;
+
+        // Cached compiled RenderGraph for this frame-in-flight slot
+        RenderGraph graph{};
+        uint64_t graph_signature = 0;
+        RGImageHandle rg_shadow{};
+        RGImageHandle rg_hdr{};
+        RGImageHandle rg_depth{};
+        RGImageHandle rg_ldr{};
+        RGImageHandle rg_velocity{};
+        RGImageHandle rg_normal_roughness{};
+        RGImageHandle rg_gi_probes{};
+        RGImageHandle rg_taa_history_read{};
+        RGImageHandle rg_taa_history_write{};
+        RGImageHandle rg_ssao_raw{};
+        RGImageHandle rg_ssao_blur{};
+        RGImageHandle rg_hdr_lit{};
+        RGImageHandle rg_taa_out{};
+        RGBufferHandle rg_main_ind{};
+        RGBufferHandle rg_main_vis{};
+        RGBufferHandle rg_shadow_ind{};
+        RGBufferHandle rg_shadow_vis{};
+        RGBufferHandle rg_counts{};
+        std::array<RGImageHandle, kBloomMips> rg_bloom_down{};
+        std::array<RGImageHandle, kBloomMips - 1> rg_bloom_up{};
+    };
+
+    [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
+        return config_.enable_bindless_textures || config_.enable_gi ||
+               config_.enable_ssr || config_.enable_ssao || config_.enable_taa;
+    }
+
+    [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
+    [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
+    void destroy_nextgen_targets() noexcept;
+
+    [[nodiscard]] Status rebuild_frame_graph(FrameResources& fr, uint32_t slot);
+
+    [[nodiscard]] Status create_render_targets(uint32_t width, uint32_t height);
+    void destroy_render_targets() noexcept;
+
+    [[nodiscard]] Status create_default_textures();
+    void destroy_textures() noexcept;
+
+    [[nodiscard]] Status create_swapchain(uint32_t width, uint32_t height);
+    void destroy_swapchain() noexcept;
+
+    [[nodiscard]] Status create_pipelines();
+    void destroy_pipelines() noexcept;
+
+    [[nodiscard]] Status create_frame_resources();
+    void destroy_frame_resources() noexcept;
+
+    [[nodiscard]] Status ensure_frame_capacity(FrameResources& fr,
+                                               uint32_t min_instances,
+                                               uint32_t min_materials,
+                                               uint32_t min_draw_cmds);
+    void write_frame_descriptors(FrameResources& fr);
+    void write_frame_postprocess_descriptors(FrameResources& fr);
+
+    [[nodiscard]] Status sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t min_skinned_verts);
+    [[nodiscard]] Status sync_texture_pool(const assets::AssetRegistry& assets);
+    [[nodiscard]] Status ensure_mesh_buffers(size_t vertex_count,
+                                             size_t index_count,
+                                             size_t mesh_desc_count,
+                                             size_t meshlet_count);
+
+    [[nodiscard]] VkShaderModule create_shader_module(const uint32_t* code, size_t size_bytes);
+
+    RendererConfig config_{};
+    rhi::VkContext ctx_{};
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D swapchain_extent_{0, 0};
+    std::vector<VkImage> swapchain_images_;
+    std::vector<VkImageView> swapchain_views_;
+    std::vector<VkImageLayout> swapchain_layouts_;
+
+    // Persistent render targets
+    rhi::GpuImage shadow_img_{};
+    rhi::GpuImage hdr_img_{};
+    rhi::GpuImage depth_img_{};
+    rhi::GpuImage ldr_img_{};
+    RenderGraph::RGImageState shadow_state_{};
+    RenderGraph::RGImageState hdr_state_{};
+    RenderGraph::RGImageState depth_state_{};
+    RenderGraph::RGImageState ldr_state_{};
+
+    // Next-Gen persistent render targets (allocated only when Next-Gen is active)
+    rhi::GpuImage velocity_img_{};
+    rhi::GpuImage normal_roughness_img_{};
+    RenderGraph::RGImageState velocity_state_{};
+    RenderGraph::RGImageState normal_roughness_state_{};
+    std::array<rhi::GpuImage, kMaxFramesInFlight> taa_history_imgs_{};
+    std::array<rhi::GpuImage, kMaxFramesInFlight> gi_probe_imgs_{};
+    std::array<RenderGraph::RGImageState, kMaxFramesInFlight> taa_history_states_{};
+    std::array<RenderGraph::RGImageState, kMaxFramesInFlight> gi_probe_states_{};
+    bool nextgen_targets_ready_ = false;
+
+    // Default reserved textures (slots 0..3) + bindless texture pool
+    rhi::GpuImage default_white_img_{};
+    rhi::GpuImage default_normal_img_{};
+    rhi::GpuImage default_orm_img_{};
+    rhi::GpuImage default_black_img_{};
+    std::vector<rhi::GpuImage> uploaded_textures_;
+    std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
+    uint32_t max_tex_slots_ = kFallbackTextureSlots;
+    uint32_t next_bindless_slot_ = 4;
+
+    VkSampler linear_sampler_ = VK_NULL_HANDLE;
+    VkSampler shadow_sampler_ = VK_NULL_HANDLE;
+    VkSampler tex_sampler_ = VK_NULL_HANDLE;
+    VkSampler depth_sampler_ = VK_NULL_HANDLE;
+
+    // Unified global mesh pool (+ optional meshlet/LOD buffers + per-slot dynamic skinning tail)
+    std::unordered_map<uint64_t, uint32_t> asset_to_gpu_mesh_;
+    std::vector<assets::PackedVertex> cpu_vertices_;
+    std::vector<uint32_t> cpu_indices_;
+    std::vector<GpuMeshDesc> cpu_mesh_descs_;
+    std::vector<GpuMeshLodDesc> cpu_mesh_lod_descs_;
+    std::vector<assets::MeshletDesc> cpu_meshlets_;
+    rhi::GpuBuffer vertex_buf_{};
+    rhi::GpuBuffer index_buf_{};
+    rhi::GpuBuffer mesh_desc_buf_{};
+    rhi::GpuBuffer mesh_lod_buf_{};
+    rhi::GpuBuffer meshlet_buf_{};
+    size_t gpu_vertex_capacity_ = 0;
+    size_t gpu_index_capacity_ = 0;
+    size_t gpu_mesh_desc_capacity_ = 0;
+    size_t gpu_meshlet_capacity_ = 0;
+    size_t uploaded_vertices_ = 0;
+    size_t uploaded_indices_ = 0;
+    size_t uploaded_mesh_descs_ = 0;
+    size_t uploaded_mesh_lods_ = 0;
+    size_t uploaded_meshlets_ = 0;
+    std::vector<bool> mesh_has_meshlets_;
+
+    // Dynamic skinning slice allocator state
+    uint32_t skinned_slot_vertex_cap_ = 0;
+    uint32_t active_skinning_slot_ = 0;
+    uint32_t active_skinning_vtx_cursor_ = 0;
+    uint32_t active_skinning_desc_cursor_ = 0;
+    std::unordered_map<uint64_t, uint32_t> skinned_entity_mesh_override_;
+
+    // Descriptor layouts, pool, pipeline layouts & pipelines
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout cull_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout meshlet_cull_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout shadow_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout pbr_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout pbr_nextgen_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bindless_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gi_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ssao_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ssao_blur_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ssr_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout taa_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bloom_down_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bloom_up_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout tonemap_set_layout_ = VK_NULL_HANDLE;
+
+    VkDescriptorSet bindless_tex_set_ = VK_NULL_HANDLE;
+
+    VkPipelineLayout cull_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout meshlet_cull_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout shadow_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pbr_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pbr_nextgen_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout gi_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ssao_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ssao_blur_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ssr_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout taa_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout bloom_down_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout bloom_up_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout tonemap_pipe_layout_ = VK_NULL_HANDLE;
+
+    VkPipeline cull_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline meshlet_cull_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_nextgen_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline gi_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline ssao_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline ssao_blur_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline ssr_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline taa_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline bloom_down_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline bloom_up_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline tonemap_pipeline_ = VK_NULL_HANDLE;
+
+    std::array<FrameResources, kMaxFramesInFlight> frames_{};
+
+    // Reusable per-frame CPU staging vectors (avoid heap churn in steady state)
+    std::vector<GpuInstanceData> cpu_instances_;
+    std::vector<GpuPrevTransform> cpu_prev_instances_;
+    std::vector<GpuMaterialData> cpu_materials_;
+    std::unordered_map<uint64_t, std::array<float, 12>> prev_entity_models_;
+    Mat4 prev_view_proj_{Mat4::identity()};
+    bool has_prev_frame_ = false;
+
+    SkinningCallback skinning_cb_ = nullptr;
+    void* skinning_user_data_ = nullptr;
+    OverlayCallback overlay_cb_ = nullptr;
+    void* overlay_user_data_ = nullptr;
+
+    uint64_t frame_index_ = 0;
+    uint32_t last_submitted_slot_ = 0;
+    uint64_t last_alias_savings_bytes_ = 0;
+    uint64_t last_aliased_bytes_ = 0;
+    uint64_t last_unaliased_bytes_ = 0;
+    FrameStats last_stats_{};
+    bool initialized_ = false;
+};
+
+} // namespace stratum::render

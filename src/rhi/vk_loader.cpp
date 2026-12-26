@@ -1,0 +1,222 @@
+#include "stratum/rhi/vk_loader.hpp"
+
+#include <dlfcn.h>
+#include <string>
+
+namespace stratum::rhi {
+
+namespace {
+
+template <typename Fn>
+[[nodiscard]] bool resolve_instance_fn(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+                                       const char* name, Fn& out_fn, bool required = true,
+                                       std::string* missing = nullptr) {
+    out_fn = reinterpret_cast<Fn>(gipa(instance, name));
+    if (!out_fn && required && missing) {
+        *missing = name;
+        return false;
+    }
+    return out_fn != nullptr || !required;
+}
+
+template <typename Fn>
+[[nodiscard]] bool resolve_device_fn(PFN_vkGetDeviceProcAddr gdpa, VkDevice device,
+                                     const char* name, Fn& out_fn, bool required = true,
+                                     std::string* missing = nullptr) {
+    out_fn = reinterpret_cast<Fn>(gdpa(device, name));
+    if (!out_fn && required && missing) {
+        *missing = name;
+        return false;
+    }
+    return out_fn != nullptr || !required;
+}
+
+} // namespace
+
+Status VkDispatchTable::load_global() {
+    if (!lib_handle) {
+        lib_handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib_handle) {
+            lib_handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!lib_handle) {
+            const char* err = dlerror();
+            return std::unexpected(make_error(
+                ErrorCode::VulkanError,
+                std::string("Failed to load libvulkan.so.1: ") + (err ? err : "unknown error")));
+        }
+    }
+
+    get_instance_proc_addr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        dlsym(lib_handle, "vkGetInstanceProcAddr"));
+    if (!get_instance_proc_addr) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "dlsym(vkGetInstanceProcAddr) failed"));
+    }
+
+    std::string missing;
+    if (!resolve_instance_fn(get_instance_proc_addr, nullptr, "vkEnumerateInstanceVersion",
+                             enumerate_instance_version, false, &missing) ||
+        !resolve_instance_fn(get_instance_proc_addr, nullptr, "vkEnumerateInstanceLayerProperties",
+                             enumerate_instance_layer_properties, true, &missing) ||
+        !resolve_instance_fn(get_instance_proc_addr, nullptr, "vkEnumerateInstanceExtensionProperties",
+                             enumerate_instance_extension_properties, true, &missing) ||
+        !resolve_instance_fn(get_instance_proc_addr, nullptr, "vkCreateInstance",
+                             create_instance, true, &missing)) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "Failed to resolve global Vulkan symbol: " + missing));
+    }
+    return {};
+}
+
+Status VkDispatchTable::load_instance(VkInstance instance, bool load_surface_ext) {
+    if (!get_instance_proc_addr || !instance) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "load_instance requires loaded global table and valid VkInstance"));
+    }
+
+    std::string missing;
+    const bool ok =
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkDestroyInstance", destroy_instance, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkEnumeratePhysicalDevices", enumerate_physical_devices, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceProperties", get_physical_device_properties, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceFeatures2", get_physical_device_features2, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceQueueFamilyProperties", get_physical_device_queue_family_properties, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceMemoryProperties", get_physical_device_memory_properties, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceMemoryProperties2", get_physical_device_memory_properties2, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkEnumerateDeviceExtensionProperties", enumerate_device_extension_properties, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkCreateDevice", create_device, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetDeviceProcAddr", get_device_proc_addr, true, &missing);
+
+    if (!ok) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "Failed to resolve Vulkan instance symbol: " + missing));
+    }
+
+    if (load_surface_ext) {
+        const bool surf_ok =
+            resolve_instance_fn(get_instance_proc_addr, instance, "vkDestroySurfaceKHR", destroy_surface_khr, true, &missing) &&
+            resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceSurfaceSupportKHR", get_physical_device_surface_support_khr, true, &missing) &&
+            resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", get_physical_device_surface_capabilities_khr, true, &missing) &&
+            resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceSurfaceFormatsKHR", get_physical_device_surface_formats_khr, true, &missing) &&
+            resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceSurfacePresentModesKHR", get_physical_device_surface_present_modes_khr, true, &missing);
+        if (!surf_ok) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "Failed to resolve VK_KHR_surface symbol: " + missing));
+        }
+    }
+    return {};
+}
+
+Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext) {
+    if (!get_device_proc_addr || !device) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "load_device requires valid vkGetDeviceProcAddr and VkDevice"));
+    }
+
+    std::string missing;
+    const bool ok =
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyDevice", destroy_device, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetDeviceQueue", get_device_queue, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDeviceWaitIdle", device_wait_idle, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkQueueSubmit", queue_submit, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkQueueWaitIdle", queue_wait_idle, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkAllocateMemory", allocate_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkFreeMemory", free_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkMapMemory", map_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkUnmapMemory", unmap_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateBuffer", create_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyBuffer", destroy_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetBufferMemoryRequirements", get_buffer_memory_requirements, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkBindBufferMemory", bind_buffer_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetBufferDeviceAddress", get_buffer_device_address, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateImage", create_image, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyImage", destroy_image, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetImageMemoryRequirements", get_image_memory_requirements, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkBindImageMemory", bind_image_memory, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateImageView", create_image_view, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyImageView", destroy_image_view, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateSampler", create_sampler, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroySampler", destroy_sampler, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateShaderModule", create_shader_module, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyShaderModule", destroy_shader_module, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateDescriptorSetLayout", create_descriptor_set_layout, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyDescriptorSetLayout", destroy_descriptor_set_layout, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateDescriptorPool", create_descriptor_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyDescriptorPool", destroy_descriptor_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkAllocateDescriptorSets", allocate_descriptor_sets, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkUpdateDescriptorSets", update_descriptor_sets, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreatePipelineLayout", create_pipeline_layout, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyPipelineLayout", destroy_pipeline_layout, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateGraphicsPipelines", create_graphics_pipelines, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateComputePipelines", create_compute_pipelines, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyPipeline", destroy_pipeline, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateCommandPool", create_command_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyCommandPool", destroy_command_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkResetCommandPool", reset_command_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkAllocateCommandBuffers", allocate_command_buffers, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkFreeCommandBuffers", free_command_buffers, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkBeginCommandBuffer", begin_command_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkEndCommandBuffer", end_command_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkResetCommandBuffer", reset_command_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateSemaphore", create_semaphore, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroySemaphore", destroy_semaphore, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateFence", create_fence, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyFence", destroy_fence, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkWaitForFences", wait_for_fences, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkResetFences", reset_fences, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreateQueryPool", create_query_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyQueryPool", destroy_query_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetQueryPoolResults", get_query_pool_results, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdPipelineBarrier2", cmd_pipeline_barrier2, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBeginRendering", cmd_begin_rendering, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdEndRendering", cmd_end_rendering, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBindPipeline", cmd_bind_pipeline, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBindDescriptorSets", cmd_bind_descriptor_sets, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdPushConstants", cmd_push_constants, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBindVertexBuffers", cmd_bind_vertex_buffers, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBindIndexBuffer", cmd_bind_index_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdSetViewport", cmd_set_viewport, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdSetScissor", cmd_set_scissor, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdSetDepthBias", cmd_set_depth_bias, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdDispatch", cmd_dispatch, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawIndexedIndirectCount", cmd_draw_indexed_indirect_count, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdDraw", cmd_draw, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawIndexed", cmd_draw_indexed, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdCopyBuffer", cmd_copy_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdCopyBufferToImage", cmd_copy_buffer_to_image, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdCopyImageToBuffer", cmd_copy_image_to_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdBlitImage", cmd_blit_image, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdFillBuffer", cmd_fill_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdResetQueryPool", cmd_reset_query_pool, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdWriteTimestamp", cmd_write_timestamp, true, &missing);
+
+    if (!ok) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "Failed to resolve Vulkan device symbol: " + missing));
+    }
+
+    if (load_swapchain_ext) {
+        const bool sw_ok =
+            resolve_device_fn(get_device_proc_addr, device, "vkCreateSwapchainKHR", create_swapchain_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkDestroySwapchainKHR", destroy_swapchain_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkGetSwapchainImagesKHR", get_swapchain_images_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkAcquireNextImageKHR", acquire_next_image_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkQueuePresentKHR", queue_present_khr, true, &missing);
+        if (!sw_ok) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "Failed to resolve VK_KHR_swapchain symbol: " + missing));
+        }
+    }
+    return {};
+}
+
+void VkDispatchTable::unload() noexcept {
+    void* handle = lib_handle;
+    *this = VkDispatchTable{};
+    if (handle) {
+        dlclose(handle);
+    }
+}
+
+} // namespace stratum::rhi

@@ -1,0 +1,110 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D curr_hdr;
+layout(set = 0, binding = 2) uniform sampler2D velocity_map;
+layout(set = 0, binding = 3) uniform sampler2D history_hdr;
+layout(set = 0, binding = 4) uniform sampler2D depth_map;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D taa_output;
+
+vec3 rgb_to_ycocg(vec3 c) {
+    float co = c.r - c.b;
+    float t = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y = t + cg * 0.5;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.width) || px.y >= int(ubo.height)) {
+        return;
+    }
+
+    vec2 texel = 1.0 / vec2(float(ubo.width), float(ubo.height));
+    vec2 uv = (vec2(px) + 0.5) * texel;
+    vec3 curr = texture(curr_hdr, uv).rgb;
+
+    if (ubo.frame_index == 0u || ubo.post_params.z <= 0.0) {
+        imageStore(taa_output, px, vec4(curr, 1.0));
+        return;
+    }
+
+    // 3x3 YCoCg variance bounding box & closest-depth velocity
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    float min_d = 1.0;
+    vec2 best_uv = uv;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * texel, vec2(0.0), vec2(1.0));
+            vec3 ycc = rgb_to_ycocg(texture(curr_hdr, suv).rgb);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            float d = texture(depth_map, suv).r;
+            if (d < min_d) {
+                min_d = d;
+                best_uv = suv;
+            }
+        }
+    }
+
+    vec3 mean = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
+    const float gamma = 1.15;
+    vec3 box_min = mean - gamma * sigma;
+    vec3 box_max = mean + gamma * sigma;
+
+    vec2 vel = texture(velocity_map, best_uv).rg;
+    vec2 prev_uv = uv - vel;
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        imageStore(taa_output, px, vec4(curr, 1.0));
+        return;
+    }
+
+    vec3 hist_ycc = rgb_to_ycocg(texture(history_hdr, prev_uv).rgb);
+    vec3 clipped_ycc = clamp(hist_ycc, box_min, box_max);
+    vec3 clipped_hist = ycocg_to_rgb(clipped_ycc);
+
+    float blend = clamp(ubo.post_params.z, 0.0, 0.95);
+    vec3 resolved = mix(curr, clipped_hist, blend);
+    imageStore(taa_output, px, vec4(resolved, 1.0));
+}

@@ -1,0 +1,948 @@
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/meshlet.hpp"
+#include "stratum/assets/texture.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/render/render_graph.hpp"
+#include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/vk_device.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+using namespace stratum;
+using namespace stratum::render;
+using namespace stratum::rhi;
+
+namespace {
+
+Quat make_look_at_quat(Float3 pos, Float3 target) {
+    Vec3 fwd = normalize(Vec3(target) - Vec3(pos));
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    if (std::abs(dot(fwd, up)) > 0.99f) {
+        up = Vec3(0.0f, 0.0f, -1.0f);
+    }
+    Vec3 right = normalize(cross(fwd, up));
+    Vec3 cam_up = cross(right, fwd);
+    // Rotation whose +X = right, +Y = cam_up, +Z = -fwd
+    Vec3 z = -fwd;
+    const float m00 = right.x, m01 = cam_up.x, m02 = z.x;
+    const float m10 = right.y, m11 = cam_up.y, m12 = z.y;
+    const float m20 = right.z, m21 = cam_up.z, m22 = z.z;
+    const float tr = m00 + m11 + m22;
+    Quat q;
+    if (tr > 0.0f) {
+        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+        q = Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s);
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q = Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s);
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q = Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s);
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q = Quat((m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s);
+    }
+    return q.normalized();
+}
+
+struct TempDirGuard {
+    std::filesystem::path path;
+    explicit TempDirGuard(std::string_view prefix) {
+        static uint64_t seq = 0;
+        path = std::filesystem::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) +
+                "_" + std::to_string(++seq));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+uint32_t crc32_ieee(std::span<const uint8_t> data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t mask = (crc & 1u) ? 0xEDB88320u : 0u;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+uint32_t adler32_calc(std::span<const uint8_t> data) {
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (uint8_t b : data) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+
+void push_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void push_png_chunk(std::vector<uint8_t>& out, const char type[4], std::span<const uint8_t> data) {
+    push_be32(out, static_cast<uint32_t>(data.size()));
+    const size_t crc_start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    const uint32_t crc = crc32_ieee(std::span<const uint8_t>(out.data() + crc_start, 4 + data.size()));
+    push_be32(out, crc);
+}
+
+std::vector<uint8_t> build_stored_rgba_png(uint32_t w, uint32_t h, std::span<const uint8_t> rgba) {
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, w);
+    push_be32(ihdr, h);
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(6); // RGBA
+    ihdr.push_back(0); // compression
+    ihdr.push_back(0); // filter
+    ihdr.push_back(0); // interlace
+    push_png_chunk(png, "IHDR", ihdr);
+
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (1u + w * 4u));
+    for (uint32_t y = 0; y < h; ++y) {
+        raw.push_back(0); // filter None
+        const size_t row_off = static_cast<size_t>(y) * w * 4u;
+        raw.insert(raw.end(), rgba.begin() + row_off, rgba.begin() + row_off + w * 4u);
+    }
+
+    std::vector<uint8_t> zlib;
+    zlib.push_back(0x78);
+    zlib.push_back(0x01);
+    zlib.push_back(0x01); // BFINAL=1, BTYPE=00 (stored)
+    const uint16_t raw_len = static_cast<uint16_t>(raw.size());
+    const uint16_t nlen = static_cast<uint16_t>(~raw_len);
+    zlib.push_back(static_cast<uint8_t>(raw_len & 0xFFu));
+    zlib.push_back(static_cast<uint8_t>((raw_len >> 8) & 0xFFu));
+    zlib.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+    zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFu));
+    zlib.insert(zlib.end(), raw.begin(), raw.end());
+    push_be32(zlib, adler32_calc(raw));
+    push_png_chunk(png, "IDAT", zlib);
+    push_png_chunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> read_ppm_verify_nonuniform(const std::filesystem::path& ppm_path,
+                                                uint32_t expected_w,
+                                                uint32_t expected_h) {
+    std::ifstream ifs(ppm_path, std::ios::binary);
+    STRATUM_EXPECT_TRUE(ifs.is_open());
+    if (!ifs.is_open()) {
+        return {};
+    }
+    std::string magic;
+    uint32_t pw = 0, ph = 0, pmax = 0;
+    ifs >> magic >> pw >> ph >> pmax;
+    char nl = 0;
+    ifs.get(nl);
+    STRATUM_EXPECT_EQ(magic, std::string("P6"));
+    STRATUM_EXPECT_EQ(pw, expected_w);
+    STRATUM_EXPECT_EQ(ph, expected_h);
+    STRATUM_EXPECT_EQ(pmax, 255u);
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(pw) * ph * 3u);
+    ifs.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    STRATUM_EXPECT_EQ(static_cast<size_t>(ifs.gcount()), pixels.size());
+
+    std::unordered_set<uint32_t> unique_colors;
+    for (size_t i = 0; i + 2 < pixels.size(); i += 3) {
+        const uint32_t rgb = (static_cast<uint32_t>(pixels[i]) << 16) |
+                             (static_cast<uint32_t>(pixels[i + 1]) << 8) |
+                             static_cast<uint32_t>(pixels[i + 2]);
+        unique_colors.insert(rgb);
+        if (unique_colors.size() > 64) break;
+    }
+    STRATUM_EXPECT_TRUE(unique_colors.size() > 32);
+    return pixels;
+}
+
+} // namespace
+
+STRATUM_TEST(vk_abi_and_gpu_structs_layout) {
+    STRATUM_EXPECT_EQ(sizeof(VkDrawIndexedIndirectCommand), 20u);
+    STRATUM_EXPECT_EQ(sizeof(VkImageMemoryBarrier2), 96u);
+    STRATUM_EXPECT_EQ(sizeof(VkRenderingInfo), 72u);
+    STRATUM_EXPECT_EQ(sizeof(VkPhysicalDeviceMemoryBudgetPropertiesEXT), 272u);
+    STRATUM_EXPECT_EQ(sizeof(GpuInstanceData), 64u);
+    STRATUM_EXPECT_EQ(sizeof(GpuMeshDesc), 32u);
+    STRATUM_EXPECT_EQ(sizeof(GpuMeshLodDesc), 112u);
+    STRATUM_EXPECT_EQ(sizeof(GpuMaterialData), 48u);
+    STRATUM_EXPECT_EQ(sizeof(assets::MeshletDesc), 32u);
+    STRATUM_EXPECT_EQ(sizeof(assets::MeshLodInfo), 32u);
+    STRATUM_EXPECT_EQ(sizeof(assets::StTexHeader), 24u);
+}
+
+STRATUM_TEST(render_graph_culling_and_transient_aliasing) {
+    RenderGraph rg;
+
+    RGImageDesc desc_a{};
+    desc_a.name = "TransientA";
+    desc_a.width = 512;
+    desc_a.height = 512;
+    desc_a.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    const RGImageHandle img_a = rg.create_image(desc_a);
+
+    RGImageDesc desc_b = desc_a;
+    desc_b.name = "TransientB";
+    const RGImageHandle img_b = rg.create_image(desc_b);
+
+    RGImageDesc desc_c = desc_a;
+    desc_c.name = "TransientC";
+    const RGImageHandle img_c = rg.create_image(desc_c);
+
+    RGImageDesc desc_dead = desc_a;
+    desc_dead.name = "UnusedTransient";
+    const RGImageHandle img_dead = rg.create_image(desc_dead);
+
+    RGImageDesc desc_out = desc_a;
+    desc_out.name = "FinalOut";
+    desc_out.format = VK_FORMAT_R8G8B8A8_UNORM;
+    const RGImageHandle img_out = rg.create_image(desc_out);
+    rg.mark_output(img_out);
+
+    rg.add_compute_pass(
+        "Pass0_WriteA",
+        [&](RGPassBuilder& b) { b.write(img_a, RGUsage::StorageWrite); },
+        nullptr);
+
+    rg.add_graphics_pass(
+        "DeadPass_Unused",
+        [&](RGPassBuilder& b) { b.write(img_dead, RGUsage::ColorAttachment); },
+        nullptr);
+
+    rg.add_compute_pass(
+        "Pass1_A_to_B",
+        [&](RGPassBuilder& b) {
+            b.read(img_a, RGUsage::ShaderRead);
+            b.write(img_b, RGUsage::StorageWrite);
+        },
+        nullptr);
+
+    rg.add_compute_pass(
+        "Pass2_B_to_C",
+        [&](RGPassBuilder& b) {
+            b.read(img_b, RGUsage::ShaderRead);
+            b.write(img_c, RGUsage::StorageWrite);
+        },
+        nullptr);
+
+    rg.add_compute_pass(
+        "Pass3_C_to_Out",
+        [&](RGPassBuilder& b) {
+            b.read(img_c, RGUsage::ShaderRead);
+            b.write(img_out, RGUsage::StorageWrite);
+        },
+        nullptr);
+
+    auto st = rg.compile(nullptr);
+    STRATUM_EXPECT_TRUE(st.has_value());
+    STRATUM_EXPECT_EQ(rg.total_pass_count(), 5u);
+    STRATUM_EXPECT_EQ(rg.compiled_pass_count(), 4u);
+    STRATUM_EXPECT_EQ(rg.culled_pass_count(), 1u);
+    STRATUM_EXPECT_TRUE(rg.is_pass_culled("DeadPass_Unused"));
+    STRATUM_EXPECT_FALSE(rg.is_pass_culled("Pass0_WriteA"));
+    STRATUM_EXPECT_FALSE(rg.image_lifetime(img_dead).alive);
+    STRATUM_EXPECT_TRUE(rg.image_lifetime(img_a).alive);
+    STRATUM_EXPECT_EQ(rg.image_lifetime(img_a).first_pass, 0u);
+    STRATUM_EXPECT_EQ(rg.image_lifetime(img_a).last_pass, 1u);
+    STRATUM_EXPECT_EQ(rg.image_lifetime(img_c).first_pass, 2u);
+    STRATUM_EXPECT_EQ(rg.image_lifetime(img_c).last_pass, 3u);
+
+    // img_a [0,1] and img_c [2,3] do not overlap -> must alias and save memory!
+    STRATUM_EXPECT_TRUE(rg.alias_savings_bytes() > 0ULL);
+    STRATUM_EXPECT_TRUE(rg.total_aliased_bytes() < rg.total_unaliased_bytes());
+}
+
+STRATUM_TEST(render_graph_live_vulkan_aliasing) {
+    VkContext ctx;
+    VkContextConfig cfg{};
+    cfg.enable_validation = false;
+    cfg.enable_surface = false;
+    cfg.initial_slab_bytes = 2ULL * 1024ULL * 1024ULL;
+    cfg.slab_bytes = 4ULL * 1024ULL * 1024ULL;
+
+    auto init_st = ctx.init(cfg);
+    STRATUM_EXPECT_TRUE(init_st.has_value());
+
+    RenderGraph rg;
+    RGImageDesc d{};
+    d.width = 256;
+    d.height = 256;
+    d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    d.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    d.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+
+    d.name = "LiveA";
+    const RGImageHandle a = rg.create_image(d);
+    d.name = "LiveB";
+    const RGImageHandle b = rg.create_image(d);
+    d.name = "LiveC";
+    const RGImageHandle c = rg.create_image(d);
+    rg.mark_output(c);
+
+    rg.add_compute_pass("P0", [&](RGPassBuilder& pb) { pb.write(a, RGUsage::StorageWrite); }, nullptr);
+    rg.add_compute_pass("P1", [&](RGPassBuilder& pb) {
+        pb.read(a, RGUsage::ShaderRead);
+        pb.write(b, RGUsage::StorageWrite);
+    }, nullptr);
+    rg.add_compute_pass("P2", [&](RGPassBuilder& pb) {
+        pb.read(b, RGUsage::ShaderRead);
+        pb.write(c, RGUsage::StorageWrite);
+    }, nullptr);
+
+    auto comp_st = rg.compile(&ctx);
+    STRATUM_EXPECT_TRUE(comp_st.has_value());
+    STRATUM_EXPECT_NE(rg.get_image(a), VK_NULL_HANDLE);
+    STRATUM_EXPECT_NE(rg.get_image_view(c), VK_NULL_HANDLE);
+    STRATUM_EXPECT_TRUE(rg.alias_savings_bytes() > 0ULL);
+
+    rg.reset(&ctx);
+    ctx.shutdown();
+}
+
+STRATUM_TEST(headless_gpu_driven_pbr_shadow_tonemap_and_cull) {
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        auto plane_id = assets.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+
+        // Camera at (0, 4, 12) looking at (0, 1, 0)
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = {0.0f, 4.0f, 12.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 1.0f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+        }
+
+        // Directional sun
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.5f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+        }
+
+        auto spawn_obj = [&](uint64_t mesh_id, Float3 pos, Float3 scale, Float4 albedo, float metallic, float roughness) {
+            ecs::Entity e = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = pos;
+            tf.scale = scale;
+            world.add_component(e, tf);
+            ecs::MeshRendererComponent mr;
+            mr.mesh_asset_id = mesh_id;
+            mr.visible = true;
+            world.add_component(e, mr);
+            ecs::MaterialComponent mc;
+            mc.base_color = albedo;
+            mc.metallic = metallic;
+            mc.roughness = roughness;
+            world.add_component(e, mc);
+        };
+
+        // 4 objects visible to both main camera and shadow map:
+        spawn_obj(*plane_id,  {0.0f, 0.0f, 0.0f},   {20.0f, 1.0f, 20.0f}, {0.4f, 0.45f, 0.5f, 1.0f}, 0.0f, 0.8f);
+        spawn_obj(*cube_id,   {-1.5f, 1.0f, 0.0f},  {1.5f, 1.5f, 1.5f},  {0.9f, 0.25f, 0.15f, 1.0f}, 0.1f, 0.35f);
+        spawn_obj(*sphere_id, {1.5f, 1.2f, 0.5f},   {1.5f, 1.5f, 1.5f},  {0.15f, 0.65f, 0.95f, 1.0f}, 0.85f, 0.2f);
+        spawn_obj(*cube_id,   {0.0f, 0.5f, -3.0f},  {1.2f, 1.0f, 1.2f},  {0.25f, 0.85f, 0.35f, 1.0f}, 0.2f, 0.5f);
+
+        // 1 off-camera shadow caster: behind camera at (0, 2, 16) -> outside camera frustum, INSIDE light ortho frustum!
+        spawn_obj(*cube_id,   {0.0f, 2.0f, 16.0f},  {1.0f, 1.0f, 1.0f},  {0.8f, 0.8f, 0.2f, 1.0f}, 0.0f, 0.5f);
+
+        // 1 far-away object: outside BOTH camera and shadow frustums!
+        spawn_obj(*cube_id,   {500.0f, 0.0f, 500.0f}, {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, 0.0f, 0.5f);
+
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        cfg.enable_validation = true; // Should gracefully skip if layer is missing
+
+        auto init_st = renderer.init(cfg);
+        STRATUM_EXPECT_TRUE(init_st.has_value());
+
+        FrameStats stats{};
+        for (int i = 0; i < 4; ++i) {
+            auto res = renderer.render_world(world, assets);
+            STRATUM_EXPECT_TRUE(res.has_value());
+            stats = *res;
+        }
+
+        // Verify non-stalling readback already populated GPU stats by frame 3/4
+        STRATUM_EXPECT_TRUE(stats.total_gpu_ms > 0.0f);
+        STRATUM_EXPECT_EQ(stats.main_visible_draws, 4u);
+        STRATUM_EXPECT_EQ(stats.shadow_visible_draws, 5u);
+
+        // Flush final frame timestamps & draw counts
+        auto flush_st = renderer.flush_and_readback_stats(stats);
+        STRATUM_EXPECT_TRUE(flush_st.has_value());
+
+        STRATUM_EXPECT_EQ(stats.total_instances, 6u);
+        STRATUM_EXPECT_EQ(stats.main_visible_draws, 4u);
+        STRATUM_EXPECT_EQ(stats.shadow_visible_draws, 5u);
+        STRATUM_EXPECT_TRUE(stats.total_gpu_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats.pbr_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats.tonemap_ms > 0.0f);
+
+        const VramStats vram = renderer.vram_stats();
+        STRATUM_EXPECT_TRUE(vram.tracked_allocated_bytes > 0ULL);
+        STRATUM_EXPECT_TRUE(vram.tracked_used_bytes > 0ULL);
+        STRATUM_EXPECT_TRUE(vram.tracked_peak_bytes >= vram.tracked_used_bytes);
+
+        const std::filesystem::path ppm_path = std::filesystem::temp_directory_path() / "stratum_test_render.ppm";
+        auto ppm_st = renderer.dump_ppm(ppm_path);
+        STRATUM_EXPECT_TRUE(ppm_st.has_value());
+
+        // Verify PPM format and non-constant RGB pixels
+        {
+            std::ifstream ifs(ppm_path, std::ios::binary);
+            STRATUM_EXPECT_TRUE(ifs.is_open());
+            std::string magic;
+            uint32_t pw = 0, ph = 0, pmax = 0;
+            ifs >> magic >> pw >> ph >> pmax;
+            char nl = 0;
+            ifs.get(nl);
+            STRATUM_EXPECT_EQ(magic, std::string("P6"));
+            STRATUM_EXPECT_EQ(pw, 320u);
+            STRATUM_EXPECT_EQ(ph, 240u);
+            STRATUM_EXPECT_EQ(pmax, 255u);
+
+            std::vector<uint8_t> pixels(static_cast<size_t>(pw) * ph * 3);
+            ifs.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+            STRATUM_EXPECT_EQ(static_cast<size_t>(ifs.gcount()), pixels.size());
+
+            std::unordered_set<uint32_t> unique_colors;
+            for (size_t i = 0; i < pixels.size(); i += 3) {
+                const uint32_t rgb = (static_cast<uint32_t>(pixels[i]) << 16) |
+                                     (static_cast<uint32_t>(pixels[i + 1]) << 8) |
+                                     static_cast<uint32_t>(pixels[i + 2]);
+                unique_colors.insert(rgb);
+                if (unique_colors.size() > 64) break;
+            }
+            STRATUM_EXPECT_TRUE(unique_colors.size() > 32);
+        }
+        std::filesystem::remove(ppm_path);
+
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(render_graph_war_ordering_and_culling) {
+    RenderGraph rg;
+
+    const RGBufferHandle shared_buf = rg.import_buffer("SharedBuf", VK_NULL_HANDLE, 1024);
+    RGBufferDesc aux_desc{};
+    aux_desc.name = "AuxBuf";
+    aux_desc.size = 512;
+    const RGBufferHandle aux_buf = rg.create_buffer(aux_desc);
+    rg.mark_output(shared_buf);
+
+    std::vector<int> exec_order;
+
+    // Pass 0: writes aux_buf
+    rg.add_compute_pass(
+        "ProducerAux",
+        [&](RGPassBuilder& b) { b.write(aux_buf, RGUsage::StorageWrite); },
+        [&](VkCommandBuffer, const RenderGraph&) { exec_order.push_back(0); });
+
+    // Pass 1: reads shared_buf (initial contents) and aux_buf -> must stay alive & run BEFORE OverwriteShared
+    rg.add_compute_pass(
+        "ReadShared",
+        [&](RGPassBuilder& b) {
+            b.read(aux_buf, RGUsage::StorageRead);
+            b.read(shared_buf, RGUsage::StorageRead);
+        },
+        [&](VkCommandBuffer, const RenderGraph&) { exec_order.push_back(1); });
+
+    // Pass 2: overwrites shared_buf (marked output) -> WAR dependency on Pass 1
+    rg.add_compute_pass(
+        "OverwriteShared",
+        [&](RGPassBuilder& b) { b.write(shared_buf, RGUsage::StorageWrite); },
+        [&](VkCommandBuffer, const RenderGraph&) { exec_order.push_back(2); });
+
+    auto st = rg.compile(nullptr);
+    STRATUM_EXPECT_TRUE(st.has_value());
+    STRATUM_EXPECT_EQ(rg.compiled_pass_count(), 3u);
+    STRATUM_EXPECT_EQ(rg.culled_pass_count(), 0u);
+    STRATUM_EXPECT_FALSE(rg.is_pass_culled("ProducerAux"));
+    STRATUM_EXPECT_FALSE(rg.is_pass_culled("ReadShared"));
+    STRATUM_EXPECT_FALSE(rg.is_pass_culled("OverwriteShared"));
+
+    rhi::VkDispatchTable dummy_vk{};
+    rg.execute(VK_NULL_HANDLE, dummy_vk);
+    STRATUM_EXPECT_EQ(exec_order.size(), 3u);
+    if (exec_order.size() == 3u) {
+        STRATUM_EXPECT_EQ(exec_order[0], 0);
+        STRATUM_EXPECT_EQ(exec_order[1], 1);
+        STRATUM_EXPECT_EQ(exec_order[2], 2);
+    }
+}
+
+STRATUM_TEST(texture_decoding_and_meshlet_lod_generation) {
+    TempDirGuard tmp("render_tex_meshlet");
+
+    {
+        // 1. Procedural textures
+        const char* proc_uris[] = {
+            "tex://white", "tex://flat_normal", "tex://default_orm",
+            "tex://checker", "tex://grid_orm", "tex://brick_normal"
+        };
+        for (const char* uri : proc_uris) {
+            auto tex = assets::generate_procedural_texture(uri);
+            STRATUM_EXPECT_TRUE(tex.has_value());
+            if (tex) {
+                STRATUM_EXPECT_TRUE(tex->width > 0u && tex->height > 0u);
+                STRATUM_EXPECT_EQ(tex->rgba8.size(), static_cast<size_t>(tex->width) * tex->height * 4u);
+            }
+        }
+
+        // 2. .sttex save/load roundtrip
+        auto checker = assets::generate_procedural_texture("tex://checker");
+        STRATUM_EXPECT_TRUE(checker.has_value());
+        const auto sttex_path = tmp.path / "checker.sttex";
+        STRATUM_EXPECT_TRUE(assets::save_sttex(sttex_path, *checker).has_value());
+        auto sttex_back = assets::load_sttex(sttex_path);
+        STRATUM_EXPECT_TRUE(sttex_back.has_value());
+        if (sttex_back) {
+            STRATUM_EXPECT_EQ(sttex_back->width, checker->width);
+            STRATUM_EXPECT_EQ(sttex_back->height, checker->height);
+            STRATUM_EXPECT_TRUE(sttex_back->rgba8 == checker->rgba8);
+        }
+
+        // 3. PPM (P6) decode
+        const std::string ppm_hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> ppm_bytes(ppm_hdr.begin(), ppm_hdr.end());
+        const std::array<uint8_t, 12> ppm_rgb = {
+            255, 0, 0,    0, 255, 0,
+            0, 0, 255,    255, 255, 255
+        };
+        ppm_bytes.insert(ppm_bytes.end(), ppm_rgb.begin(), ppm_rgb.end());
+        auto ppm_tex = assets::parse_ppm(ppm_bytes);
+        STRATUM_EXPECT_TRUE(ppm_tex.has_value());
+        if (ppm_tex) {
+            STRATUM_EXPECT_EQ(ppm_tex->width, 2u);
+            STRATUM_EXPECT_EQ(ppm_tex->height, 2u);
+            STRATUM_EXPECT_EQ(ppm_tex->rgba8[0], 255u);
+            STRATUM_EXPECT_EQ(ppm_tex->rgba8[3], 255u);
+            STRATUM_EXPECT_EQ(ppm_tex->rgba8[5], 255u);
+        }
+
+        // 4. TGA (2x2 uncompressed 32-bit BGRA, top-left origin) decode
+        std::vector<uint8_t> tga(18u + 16u, 0u);
+        tga[2] = 2;    // uncompressed true-color
+        tga[12] = 2;   // width = 2
+        tga[14] = 2;   // height = 2
+        tga[16] = 32;  // 32 bpp
+        tga[17] = 0x20; // top-left origin
+        // Pixel (0,0) BGRA = (10, 20, 200, 255) -> RGBA (200, 20, 10, 255)
+        tga[18] = 10; tga[19] = 20; tga[20] = 200; tga[21] = 255;
+        auto tga_tex = assets::parse_tga(tga);
+        STRATUM_EXPECT_TRUE(tga_tex.has_value());
+        if (tga_tex) {
+            STRATUM_EXPECT_EQ(tga_tex->width, 2u);
+            STRATUM_EXPECT_EQ(tga_tex->height, 2u);
+            STRATUM_EXPECT_EQ(tga_tex->rgba8[0], 200u);
+            STRATUM_EXPECT_EQ(tga_tex->rgba8[1], 20u);
+            STRATUM_EXPECT_EQ(tga_tex->rgba8[2], 10u);
+            STRATUM_EXPECT_EQ(tga_tex->rgba8[3], 255u);
+        }
+
+        // 5. Valid programmatic PNG decode + file load via AssetRegistry
+        const std::vector<uint8_t> png_rgba = {
+            250, 10, 20, 255,   10, 240, 30, 255,
+            20, 30, 230, 255,   255, 255, 0, 255
+        };
+        const std::vector<uint8_t> valid_png = build_stored_rgba_png(2u, 2u, png_rgba);
+        auto png_tex = assets::parse_png(valid_png);
+        STRATUM_EXPECT_TRUE(png_tex.has_value());
+        if (png_tex) {
+            STRATUM_EXPECT_EQ(png_tex->width, 2u);
+            STRATUM_EXPECT_EQ(png_tex->height, 2u);
+            STRATUM_EXPECT_TRUE(png_tex->rgba8 == png_rgba);
+        }
+
+        const auto png_path = tmp.path / "test_2x2.png";
+        {
+            std::ofstream ofs(png_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(valid_png.data()),
+                      static_cast<std::streamsize>(valid_png.size()));
+        }
+
+        assets::AssetRegistry reg;
+        auto tex_id = reg.load_texture("test_2x2.png", tmp.path);
+        STRATUM_EXPECT_TRUE(tex_id.has_value());
+        STRATUM_EXPECT_EQ(reg.texture_count(), 1u);
+        STRATUM_EXPECT_TRUE(reg.tracked_bytes() > 0u);
+
+        // 6. Malformed & OOB PNG rejection returning ErrorCode::ParseError
+        auto expect_png_parse_err = [](std::span<const uint8_t> bad) {
+            auto r = assets::parse_png(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            if (!r) {
+                STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ParseError);
+            }
+        };
+        // Truncated
+        expect_png_parse_err(std::span<const uint8_t>(valid_png.data(), 12));
+        // Bad signature
+        auto bad_sig = valid_png;
+        bad_sig[0] = 0x00;
+        expect_png_parse_err(bad_sig);
+        // Huge overflow dimensions in IHDR
+        auto oob_dims = valid_png;
+        oob_dims[16] = 0x7F; oob_dims[17] = 0xFF; oob_dims[18] = 0xFF; oob_dims[19] = 0xFF;
+        expect_png_parse_err(oob_dims);
+        // OOB chunk length
+        auto oob_chunk = valid_png;
+        oob_chunk[8] = 0x7F;
+        expect_png_parse_err(oob_chunk);
+
+        // 7. build_mesh_lods_and_meshlets (3 LODs, <=64 verts / <=124 tris per meshlet)
+        const char* mesh_uris[] = {"proc://sphere", "proc://torus"};
+        for (const char* uri : mesh_uris) {
+            auto mres = assets::generate_procedural_mesh(uri);
+            STRATUM_EXPECT_TRUE(mres.has_value());
+            if (mres) {
+                const assets::MeshletBuildResult mb = assets::build_mesh_lods_and_meshlets(*mres);
+                STRATUM_EXPECT_TRUE(!mb.meshlets.empty());
+                for (uint32_t l = 0; l < assets::kMaxMeshLods; ++l) {
+                    STRATUM_EXPECT_TRUE(mb.lods[l].meshlet_count > 0u);
+                    STRATUM_EXPECT_TRUE(mb.lods[l].index_count > 0u);
+                }
+                STRATUM_EXPECT_TRUE(mb.lods[0].index_count >= mb.lods[1].index_count);
+                STRATUM_EXPECT_TRUE(mb.lods[1].index_count >= mb.lods[2].index_count);
+                for (const assets::MeshletDesc& md : mb.meshlets) {
+                    STRATUM_EXPECT_TRUE(md.vertex_count > 0u && md.vertex_count <= assets::kMaxMeshletVertices);
+                    STRATUM_EXPECT_TRUE(md.triangle_count > 0u && md.triangle_count <= assets::kMaxMeshletTriangles);
+                    STRATUM_EXPECT_TRUE(md.sphere[3] > 0.0f);
+                    STRATUM_EXPECT_TRUE(md.lod_level < assets::kMaxMeshLods);
+                }
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(nextgen_bindless_pbr_meshlet_lods_gi_ssr_post_and_hooks) {
+    TempDirGuard tmp("render_nextgen");
+
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        auto cube_id = assets.load_mesh("proc://cube");
+        STRATUM_EXPECT_TRUE(plane_id.has_value() && sphere_id.has_value() && cube_id.has_value());
+
+        auto tex_albedo = assets.load_texture("tex://checker", {}, true);
+        auto tex_normal = assets.load_texture("tex://brick_normal", {}, false);
+        auto tex_orm = assets.load_texture("tex://grid_orm", {}, false);
+        STRATUM_EXPECT_TRUE(tex_albedo.has_value() && tex_normal.has_value() && tex_orm.has_value());
+
+        // Camera at (0, 2.5, 6.0) looking toward (0, 0.8, 0)
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = {0.0f, 2.5f, 6.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 0.8f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 300.0f, true});
+        }
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+        }
+
+        auto spawn_obj = [&](uint64_t mesh_id, Float3 pos, Float3 scale, Float4 albedo, float metallic, float roughness) {
+            ecs::Entity e = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = pos;
+            tf.scale = scale;
+            world.add_component(e, tf);
+            ecs::MeshRendererComponent mr;
+            mr.mesh_asset_id = mesh_id;
+            mr.visible = true;
+            world.add_component(e, mr);
+            ecs::MaterialComponent mc;
+            mc.base_color = albedo;
+            mc.metallic = metallic;
+            mc.roughness = roughness;
+            world.add_component(e, mc);
+            return e;
+        };
+
+        // Ground plane + close glossy/textured sphere (LOD0) + close cube (LOD0) + far sphere (LOD2)
+        spawn_obj(*plane_id, {0.0f, 0.0f, 0.0f}, {20.0f, 1.0f, 20.0f}, {0.35f, 0.38f, 0.42f, 1.0f}, 0.2f, 0.25f);
+        const ecs::Entity close_sphere = spawn_obj(*sphere_id, {-1.1f, 1.0f, 1.8f}, {1.2f, 1.2f, 1.2f}, {0.9f, 0.9f, 0.9f, 1.0f}, 0.1f, 0.35f);
+        const ecs::Entity close_cube = spawn_obj(*cube_id, {1.2f, 0.9f, 1.5f}, {1.2f, 1.2f, 1.2f}, {0.85f, 0.85f, 0.85f, 1.0f}, 0.85f, 0.15f);
+        // Far sphere at distance ~45m inside view frustum -> screen_radius < 0.06 -> selects LOD2
+        spawn_obj(*sphere_id, {0.0f, 1.0f, -40.0f}, {1.0f, 1.0f, 1.0f}, {0.2f, 0.7f, 0.95f, 1.0f}, 0.3f, 0.4f);
+
+        // Unrendered entity for testing skinning slice allocation without corrupting rendered geometry
+        const ecs::Entity unrendered_skin_ent = world.create_entity();
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg = RendererConfig::nextgen_defaults();
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        struct HookState {
+            Renderer* renderer = nullptr;
+            uint64_t entity_packed = 0;
+            uint64_t base_mesh_id = 0;
+            uint32_t skin_calls = 0;
+            uint32_t overlay_calls = 0;
+            bool slice_valid = false;
+            bool overlay_valid = false;
+        } hook_state{&renderer, unrendered_skin_ent.packed(), *cube_id};
+
+        renderer.set_skinning_callback([](const SkinningDispatchContext& ctx, void* ud) {
+            auto* st = static_cast<HookState*>(ud);
+            ++st->skin_calls;
+            if (ctx.cmd != VK_NULL_HANDLE && ctx.vk != nullptr) {
+                auto slice = st->renderer->allocate_skinned_mesh_instance(
+                    st->entity_packed, st->base_mesh_id, 24u);
+                if (slice && slice->vertex_buffer != VK_NULL_HANDLE && slice->gpu_mesh_id > 0u) {
+                    st->slice_valid = true;
+                }
+            }
+        }, &hook_state);
+
+        renderer.set_overlay_callback([](const OverlayRenderContext& ctx, void* ud) {
+            auto* st = static_cast<HookState*>(ud);
+            ++st->overlay_calls;
+            if (ctx.cmd != VK_NULL_HANDLE && ctx.target_view != VK_NULL_HANDLE &&
+                ctx.width == 320u && ctx.height == 240u) {
+                st->overlay_valid = true;
+            }
+        }, &hook_state);
+
+        // Pass 1: Untextured Next-Gen render
+        for (int i = 0; i < 4; ++i) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats stats_untex{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(stats_untex).has_value());
+
+        const auto ppm_untex = tmp.path / "nextgen_untex.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_untex).has_value());
+        const std::vector<uint8_t> pixels_untex = read_ppm_verify_nonuniform(ppm_untex, 320, 240);
+
+        // Pass 2: Attach bindless PBR textures (baseColor, normal, ORM) & render again
+        if (auto* mc = world.get<ecs::MaterialComponent>(close_sphere)) {
+            mc->albedo_tex_id = *tex_albedo;
+            mc->normal_tex_id = *tex_normal;
+            mc->orm_tex_id = *tex_orm;
+        }
+        if (auto* mc = world.get<ecs::MaterialComponent>(close_cube)) {
+            mc->albedo_tex_id = *tex_albedo;
+            mc->normal_tex_id = *tex_normal;
+            mc->orm_tex_id = *tex_orm;
+        }
+
+        for (int i = 0; i < 4; ++i) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats stats_tex{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(stats_tex).has_value());
+
+        const auto ppm_tex = tmp.path / "nextgen_tex.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_tex).has_value());
+        const std::vector<uint8_t> pixels_tex = read_ppm_verify_nonuniform(ppm_tex, 320, 240);
+
+        // Bindless textures produce distinct output vs untextured materials
+        STRATUM_EXPECT_TRUE(pixels_tex != pixels_untex);
+
+        // Meshlet + multi-LOD culling & Next-Gen stats
+        STRATUM_EXPECT_TRUE(stats_tex.meshlet_visible_draws > 0u);
+        STRATUM_EXPECT_TRUE(stats_tex.lod_draw_counts[0] > 0u);
+        STRATUM_EXPECT_TRUE((stats_tex.lod_draw_counts[1] + stats_tex.lod_draw_counts[2]) > 0u);
+        STRATUM_EXPECT_TRUE(stats_tex.total_gpu_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.pbr_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.gi_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.ssao_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.bloom_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.taa_ms > 0.0f);
+        STRATUM_EXPECT_TRUE(stats_tex.tonemap_ms > 0.0f);
+
+        // RenderGraph transient aliasing savings on Next-Gen graph
+        STRATUM_EXPECT_TRUE(renderer.last_render_graph_alias_savings_bytes() > 0ULL);
+
+        // Skinning & Overlay hooks invoked cleanly
+        STRATUM_EXPECT_EQ(hook_state.skin_calls, 8u);
+        STRATUM_EXPECT_EQ(hook_state.overlay_calls, 8u);
+        STRATUM_EXPECT_TRUE(hook_state.slice_valid);
+        STRATUM_EXPECT_TRUE(hook_state.overlay_valid);
+
+        // Dynamic config switch back to baseline mode works cleanly without leaks
+        RendererConfig base_cfg{};
+        base_cfg.headless = true;
+        base_cfg.width = 320;
+        base_cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.set_config(base_cfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(regression_ppm_integer_overflow_and_nextgen_capacity_growth) {
+    TempDirGuard tmp("render_reg_ng");
+
+    // 1. parse_ppm overflow, negative, trailing garbage, and huge maxval rejection
+    const char* bad_ppms[] = {
+        "P6\n4294967297 1\n255\n\x01\x02\x03",
+        "P6\n-5 2\n255\n\x01\x02\x03",
+        "P6\n1abc 2\n255\n\x01\x02\x03",
+        "P6\n1 1\n4294967551\n\x01\x02\x03",
+    };
+    for (const char* raw : bad_ppms) {
+        const std::vector<uint8_t> bytes(raw, raw + std::strlen(raw));
+        auto r = assets::parse_ppm(bytes);
+        STRATUM_EXPECT_FALSE(r.has_value());
+        if (!r) {
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ParseError);
+        }
+    }
+
+    // 2. Toggle enable_meshlets false -> true after adding new mesh, and grow > 64 instances
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto plane_id = assets.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(cube_id.has_value() && plane_id.has_value());
+
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf;
+            tf.position = {0.0f, 6.0f, 18.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 0.5f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 300.0f, true});
+        }
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+        }
+        {
+            ecs::Entity ground = world.create_entity();
+            world.add_component(ground, ecs::TransformComponent{.position = {0.0f, -0.5f, 0.0f}, .scale = {30.0f, 1.0f, 30.0f}});
+            world.add_component(ground, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true});
+            world.add_component(ground, ecs::MaterialComponent{.base_color = {0.35f, 0.4f, 0.45f, 1.0f}, .metallic = 0.1f, .roughness = 0.5f});
+        }
+        {
+            ecs::Entity first_cube = world.create_entity();
+            world.add_component(first_cube, ecs::TransformComponent{.position = {0.0f, 0.5f, 0.0f}});
+            world.add_component(first_cube, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true});
+            world.add_component(first_cube, ecs::MaterialComponent{.base_color = {0.9f, 0.3f, 0.2f, 1.0f}, .metallic = 0.2f, .roughness = 0.35f});
+        }
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        cfg.enable_meshlets = false;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        // Add new mesh + > 64 instances while switching to Next-Gen mode (meshlets = true)
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        for (int i = 0; i < 72; ++i) {
+            const int gx = i % 9 - 4;
+            const int gz = i / 9 - 4;
+            ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{
+                .position = {static_cast<float>(gx) * 1.4f, 0.6f, static_cast<float>(gz) * 1.4f},
+                .scale = {0.6f, 0.6f, 0.6f}});
+            world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true});
+            world.add_component(e, ecs::MaterialComponent{.base_color = {0.2f, 0.7f, 0.9f, 1.0f}, .metallic = 0.4f, .roughness = 0.3f});
+        }
+        ecs::propagate_transforms(world);
+
+        RendererConfig ng_cfg = RendererConfig::nextgen_defaults();
+        ng_cfg.headless = true;
+        ng_cfg.width = 320;
+        ng_cfg.height = 240;
+        STRATUM_EXPECT_TRUE(renderer.set_config(ng_cfg).has_value());
+
+        for (int f = 0; f < 4; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats stats{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(stats).has_value());
+        STRATUM_EXPECT_EQ(stats.total_instances, 74u);
+        STRATUM_EXPECT_TRUE(stats.meshlet_visible_draws > 0u);
+        STRATUM_EXPECT_TRUE(renderer.last_render_graph_alias_savings_bytes() > 0ULL);
+
+        const auto ppm_path = tmp.path / "reg_ng_grow.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_path).has_value());
+        (void)read_ppm_verify_nonuniform(ppm_path, 320u, 240u);
+
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0) {
+        std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}

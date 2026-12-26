@@ -1,0 +1,37 @@
+add_library(stratum_scene STATIC
+    json.cpp
+    scene.cpp
+    scene_builder.cpp
+)
+
+add_library(Stratum::stratum_scene ALIAS stratum_scene)
+
+target_include_directories(stratum_scene
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+)
+
+target_compile_features(stratum_scene PUBLIC cxx_std_23)
+target_link_libraries(stratum_scene
+    PUBLIC
+        stratum_core
+        stratum_ecs
+        stratum_assets
+)
+
+add_library(stratum_scene_cli STATIC
+    scene_cli.cpp
+)
+
+add_library(Stratum::stratum_scene_cli ALIAS stratum_scene_cli)
+
+target_include_directories(stratum_scene_cli
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+)
+
+target_compile_features(stratum_scene_cli PUBLIC cxx_std_23)
+target_link_libraries(stratum_scene_cli
+    PUBLIC
+        stratum_scene
+)

@@ -1,0 +1,104 @@
+#pragma once
+
+#include "stratum/animation/skeleton.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/vk_device.hpp"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::animation {
+
+class GpuSkinningSystem {
+public:
+    static constexpr uint32_t kMaxFramesInFlight = 2;
+    static constexpr uint32_t kDefaultPaletteCapacity = 4096; // Mat4s per frame slot (256 KiB)
+
+    GpuSkinningSystem() = default;
+    ~GpuSkinningSystem();
+
+    GpuSkinningSystem(const GpuSkinningSystem&) = delete;
+    GpuSkinningSystem& operator=(const GpuSkinningSystem&) = delete;
+
+    [[nodiscard]] Status init(rhi::VkContext& ctx);
+    void shutdown() noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+
+    // Uploads device-local rest-pose SkinnedVertex buffer for an asset.
+    [[nodiscard]] Status upload_rest_mesh(uint64_t asset_id,
+                                          std::span<const SkinnedVertex> vertices);
+    void release_rest_mesh(uint64_t asset_id) noexcept;
+    [[nodiscard]] uint32_t rest_vertex_count(uint64_t asset_id) const noexcept;
+
+    // Resets per-frame palette cursor and ensures capacity before recording frame dispatches.
+    [[nodiscard]] Status begin_frame(uint32_t frame_slot, uint32_t min_palette_matrices = 0);
+
+    // Records skinning compute dispatch transforming rest vertices into (dst_buf, dst_byte_offset)
+    // as PackedVertex elements.
+    [[nodiscard]] Status dispatch(VkCommandBuffer cmd,
+                                  uint32_t frame_slot,
+                                  uint64_t asset_id,
+                                  std::span<const Mat4> skin_matrices,
+                                  VkBuffer dst_buf,
+                                  VkDeviceSize dst_byte_offset = 0);
+
+    // Convenience barrier helper for standalone callers reading dst_buf after dispatch in the same cmd.
+    void insert_post_skinning_barrier(VkCommandBuffer cmd,
+                                      VkBuffer dst_buf,
+                                      VkDeviceSize offset = 0,
+                                      VkDeviceSize size = VK_WHOLE_SIZE,
+                                      VkPipelineStageFlags2 dst_stage = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+                                      VkAccessFlags2 dst_access = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT) const noexcept;
+
+private:
+    struct RestMeshGpu {
+        rhi::GpuBuffer buffer{};
+        uint32_t vertex_count = 0;
+    };
+
+    struct FramePalette {
+        rhi::GpuBuffer palette_buf{};
+        uint32_t capacity = 0;
+        uint32_t cursor = 0;
+    };
+
+    struct DescKey {
+        uint32_t frame_slot = 0;
+        VkBuffer rest_buf = VK_NULL_HANDLE;
+        VkBuffer palette_buf = VK_NULL_HANDLE;
+        VkBuffer dst_buf = VK_NULL_HANDLE;
+        VkDeviceSize dst_bind_offset = 0;
+
+        bool operator==(const DescKey&) const = default;
+    };
+
+    struct DescKeyHash {
+        size_t operator()(const DescKey& k) const noexcept;
+    };
+
+    [[nodiscard]] Status ensure_palette_capacity(uint32_t frame_slot, uint32_t min_matrices);
+    [[nodiscard]] Result<uint32_t> push_palette(uint32_t frame_slot, std::span<const Mat4> matrices);
+    [[nodiscard]] Result<VkDescriptorSet> acquire_descriptor_set(const DescKey& key);
+    [[nodiscard]] Status allocate_descriptor_pool();
+
+    rhi::VkContext* ctx_ = nullptr;
+    VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+
+    std::vector<VkDescriptorPool> desc_pools_;
+    uint32_t current_pool_remaining_ = 0;
+    std::unordered_map<DescKey, VkDescriptorSet, DescKeyHash> desc_cache_;
+
+    std::unordered_map<uint64_t, RestMeshGpu> rest_meshes_;
+    std::array<FramePalette, kMaxFramesInFlight> frames_{};
+    bool initialized_ = false;
+};
+
+} // namespace stratum::animation

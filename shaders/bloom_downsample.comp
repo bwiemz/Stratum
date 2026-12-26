@@ -1,0 +1,80 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform BloomDownPush {
+    vec2 inv_src_size;
+    uint dst_w;
+    uint dst_h;
+    uint is_first_pass;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_img;
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float karis_weight(vec3 c) {
+    return 1.0 / (1.0 + luminance(c));
+}
+
+vec3 bright_pass(vec3 c) {
+    const float threshold = 1.0;
+    const float knee = 0.5;
+    float br = max(c.r, max(c.g, c.b));
+    float soft = br - threshold + knee;
+    soft = clamp(soft, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-4);
+    float contrib = max(soft, br - threshold) / max(br, 1e-4);
+    return c * max(contrib, 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h)) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(float(pc.dst_w), float(pc.dst_h));
+    vec2 t = pc.inv_src_size;
+
+    // 13-tap Jimenez filter
+    vec3 a = texture(src_tex, uv + vec2(-2.0, -2.0) * t).rgb;
+    vec3 b = texture(src_tex, uv + vec2( 0.0, -2.0) * t).rgb;
+    vec3 c = texture(src_tex, uv + vec2( 2.0, -2.0) * t).rgb;
+    vec3 d = texture(src_tex, uv + vec2(-1.0, -1.0) * t).rgb;
+    vec3 e = texture(src_tex, uv + vec2( 1.0, -1.0) * t).rgb;
+    vec3 f = texture(src_tex, uv + vec2(-2.0,  0.0) * t).rgb;
+    vec3 g = texture(src_tex, uv).rgb;
+    vec3 h = texture(src_tex, uv + vec2( 2.0,  0.0) * t).rgb;
+    vec3 i = texture(src_tex, uv + vec2(-1.0,  1.0) * t).rgb;
+    vec3 j = texture(src_tex, uv + vec2( 1.0,  1.0) * t).rgb;
+    vec3 k = texture(src_tex, uv + vec2(-2.0,  2.0) * t).rgb;
+    vec3 l = texture(src_tex, uv + vec2( 0.0,  2.0) * t).rgb;
+    vec3 m = texture(src_tex, uv + vec2( 2.0,  2.0) * t).rgb;
+
+    vec3 out_col = vec3(0.0);
+    if (pc.is_first_pass != 0u) {
+        vec3 g0 = bright_pass((a + b + f + g) * 0.25);
+        vec3 g1 = bright_pass((b + c + g + h) * 0.25);
+        vec3 g2 = bright_pass((f + g + k + l) * 0.25);
+        vec3 g3 = bright_pass((g + h + l + m) * 0.25);
+        vec3 g4 = bright_pass((d + e + i + j) * 0.25);
+        float w0 = karis_weight(g0) * 0.125;
+        float w1 = karis_weight(g1) * 0.125;
+        float w2 = karis_weight(g2) * 0.125;
+        float w3 = karis_weight(g3) * 0.125;
+        float w4 = karis_weight(g4) * 0.5;
+        float ws = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        out_col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / ws;
+    } else {
+        out_col = g * 0.125;
+        out_col += (a + c + k + m) * 0.03125;
+        out_col += (b + f + h + l) * 0.0625;
+        out_col += (d + e + i + j) * 0.125;
+    }
+
+    imageStore(dst_img, px, vec4(max(out_col, vec3(0.0)), 1.0));
+}

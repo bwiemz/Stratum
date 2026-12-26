@@ -1,0 +1,157 @@
+#include "stratum/platform/input.hpp"
+
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_scancode.h>
+
+namespace stratum::platform {
+
+InputSystem::InputSystem() noexcept {
+    key_bindings_.fill(-1);
+    key_bindings_[static_cast<size_t>(ActionId::MoveForward)] = SDL_SCANCODE_W;
+    key_bindings_[static_cast<size_t>(ActionId::MoveBackward)] = SDL_SCANCODE_S;
+    key_bindings_[static_cast<size_t>(ActionId::MoveLeft)] = SDL_SCANCODE_A;
+    key_bindings_[static_cast<size_t>(ActionId::MoveRight)] = SDL_SCANCODE_D;
+    key_bindings_[static_cast<size_t>(ActionId::Jump)] = SDL_SCANCODE_SPACE;
+    key_bindings_[static_cast<size_t>(ActionId::Boost)] = SDL_SCANCODE_LSHIFT;
+    key_bindings_[static_cast<size_t>(ActionId::Quit)] = SDL_SCANCODE_ESCAPE;
+}
+
+void InputSystem::begin_frame() noexcept {
+    prev_actions_ = curr_actions_;
+    prev_mouse_buttons_ = curr_mouse_buttons_;
+    axes_[static_cast<size_t>(AxisId::LookX)] = 0.0f;
+    axes_[static_cast<size_t>(AxisId::LookY)] = 0.0f;
+    axes_[static_cast<size_t>(AxisId::Zoom)] = 0.0f;
+    axis_overridden_.fill(false);
+    text_input_.clear();
+}
+
+void InputSystem::bind_key(ActionId action, int sdl_scancode) noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    if (idx < kActionCount) {
+        key_bindings_[idx] = sdl_scancode;
+    }
+}
+
+void InputSystem::inject_action(ActionId action, bool pressed) noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    if (idx < kActionCount) {
+        curr_actions_[idx] = pressed;
+    }
+}
+
+void InputSystem::inject_axis(AxisId axis, float value) noexcept {
+    const size_t idx = static_cast<size_t>(axis);
+    if (idx < kAxisCount) {
+        axes_[idx] = value;
+        axis_overridden_[idx] = true;
+    }
+}
+
+void InputSystem::inject_mouse_position(float x, float y) noexcept {
+    mouse_pos_ = Float2{x, y};
+}
+
+void InputSystem::inject_mouse_button(uint8_t btn, bool pressed) noexcept {
+    if (btn < kMouseButtonCount) {
+        curr_mouse_buttons_[btn] = pressed;
+    }
+}
+
+void InputSystem::inject_text_input(std::string_view text) {
+    text_input_.append(text);
+}
+
+bool InputSystem::is_pressed(ActionId action) const noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    return idx < kActionCount ? curr_actions_[idx] : false;
+}
+
+bool InputSystem::just_pressed(ActionId action) const noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    return idx < kActionCount ? (curr_actions_[idx] && !prev_actions_[idx]) : false;
+}
+
+bool InputSystem::just_released(ActionId action) const noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    return idx < kActionCount ? (!curr_actions_[idx] && prev_actions_[idx]) : false;
+}
+
+bool InputSystem::is_mouse_button_pressed(uint8_t btn) const noexcept {
+    return btn < kMouseButtonCount ? curr_mouse_buttons_[btn] : false;
+}
+
+bool InputSystem::just_mouse_button_pressed(uint8_t btn) const noexcept {
+    return btn < kMouseButtonCount ? (curr_mouse_buttons_[btn] && !prev_mouse_buttons_[btn]) : false;
+}
+
+bool InputSystem::just_mouse_button_released(uint8_t btn) const noexcept {
+    return btn < kMouseButtonCount ? (!curr_mouse_buttons_[btn] && prev_mouse_buttons_[btn]) : false;
+}
+
+float InputSystem::axis(AxisId axis_id) const noexcept {
+    const size_t idx = static_cast<size_t>(axis_id);
+    if (idx >= kAxisCount) {
+        return 0.0f;
+    }
+    if (axis_overridden_[idx]) {
+        return axes_[idx];
+    }
+    if (axis_id == AxisId::MoveX) {
+        const float pos = is_pressed(ActionId::MoveRight) ? 1.0f : 0.0f;
+        const float neg = is_pressed(ActionId::MoveLeft) ? 1.0f : 0.0f;
+        return pos - neg;
+    }
+    if (axis_id == AxisId::MoveY) {
+        const float pos = is_pressed(ActionId::MoveForward) ? 1.0f : 0.0f;
+        const float neg = is_pressed(ActionId::MoveBackward) ? 1.0f : 0.0f;
+        return pos - neg;
+    }
+    return axes_[idx];
+}
+
+void InputSystem::on_sdl_key(int sdl_scancode, bool pressed, bool repeat) noexcept {
+    if (repeat) {
+        return;
+    }
+    for (size_t i = 0; i < kActionCount; ++i) {
+        if (key_bindings_[i] == sdl_scancode) {
+            curr_actions_[i] = pressed;
+        }
+    }
+}
+
+void InputSystem::on_sdl_mouse_button(uint8_t button, bool pressed) noexcept {
+    if (button < kMouseButtonCount) {
+        curr_mouse_buttons_[button] = pressed;
+    }
+    if (button == SDL_BUTTON_LEFT) {
+        curr_actions_[static_cast<size_t>(ActionId::Fire)] = pressed;
+    }
+}
+
+void InputSystem::on_sdl_mouse_motion(float rel_x, float rel_y) noexcept {
+    axes_[static_cast<size_t>(AxisId::LookX)] += rel_x;
+    axes_[static_cast<size_t>(AxisId::LookY)] += rel_y;
+}
+
+void InputSystem::on_sdl_mouse_motion(float rel_x, float rel_y, float abs_x, float abs_y) noexcept {
+    on_sdl_mouse_motion(rel_x, rel_y);
+    mouse_pos_ = Float2{abs_x, abs_y};
+}
+
+void InputSystem::on_sdl_mouse_wheel(float delta_y) noexcept {
+    axes_[static_cast<size_t>(AxisId::Zoom)] += delta_y;
+}
+
+void InputSystem::on_sdl_text_input(const char* text) {
+    if (text && text[0] != '\0') {
+        text_input_.append(text);
+    }
+}
+
+void InputSystem::on_quit_requested() noexcept {
+    curr_actions_[static_cast<size_t>(ActionId::Quit)] = true;
+}
+
+} // namespace stratum::platform

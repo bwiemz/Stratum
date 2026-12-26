@@ -1,0 +1,278 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuInstanceData {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uint mesh_id;
+    uint material_id;
+    uint color_rgba8;
+    uint flags;
+};
+
+struct GpuMeshDesc {
+    vec4 sphere;
+    uint index_offset;
+    uint index_count;
+    int vertex_offset;
+    uint pad;
+};
+
+struct MeshLodInfo {
+    uint meshlet_offset;
+    uint meshlet_count;
+    uint index_offset;
+    uint index_count;
+    float screen_threshold;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct GpuMeshLodDesc {
+    MeshLodInfo lods[3];
+    uint lod_count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct GpuMeshletDesc {
+    vec4 sphere;
+    uint vertex_offset;
+    uint triangle_offset;
+    uint counts_and_lod; // 0..7: vertex_count, 8..15: triangle_count, 16..31: lod_level
+    int cone_packed;     // 0..7: ax, 8..15: ay, 16..23: az, 24..31: cutoff
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuffer {
+    GpuInstanceData instances[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer MeshDescBuffer {
+    GpuMeshDesc meshes[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer MainIndirectBuffer {
+    DrawIndexedIndirectCommand main_cmds[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer MainVisibleBuffer {
+    uint main_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 5) buffer CountBuffer {
+    uint main_draw_count;
+    uint shadow_draw_count_alias;
+    uint lod_draw_counts[3];
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer ShadowIndirectBuffer {
+    DrawIndexedIndirectCommand shadow_cmds[];
+};
+
+layout(std430, set = 0, binding = 7) writeonly buffer ShadowVisibleBuffer {
+    uint shadow_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 8) buffer ShadowCountBuffer {
+    uint shadow_draw_count;
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer MeshLodBuffer {
+    GpuMeshLodDesc mesh_lods[];
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer MeshletBuffer {
+    GpuMeshletDesc meshlets[];
+};
+
+bool sphere_in_frustum(vec4 planes[6], vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(planes[i].xyz, center) + planes[i].w + radius < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+vec3 transform_point(GpuInstanceData inst, vec3 p) {
+    return vec3(
+        dot(inst.row0.xyz, p) + inst.row0.w,
+        dot(inst.row1.xyz, p) + inst.row1.w,
+        dot(inst.row2.xyz, p) + inst.row2.w
+    );
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ubo.instance_count) {
+        return;
+    }
+
+    GpuInstanceData inst = instances[idx];
+    if ((inst.flags & 1u) == 0u) {
+        return;
+    }
+
+    GpuMeshDesc mesh = meshes[inst.mesh_id];
+    if (mesh.index_count == 0u) {
+        return;
+    }
+
+    vec3 world_center = transform_point(inst, mesh.sphere.xyz);
+    float sx = length(vec3(inst.row0.x, inst.row1.x, inst.row2.x));
+    float sy = length(vec3(inst.row0.y, inst.row1.y, inst.row2.y));
+    float sz = length(vec3(inst.row0.z, inst.row1.z, inst.row2.z));
+    float max_scale = max(sx, max(sy, sz));
+    float min_scale = max(min(sx, min(sy, sz)), 1e-4);
+    float world_radius = mesh.sphere.w * max_scale;
+
+    GpuMeshLodDesc lod_desc = mesh_lods[inst.mesh_id];
+    if (lod_desc.lod_count == 0u) {
+        // Fallback for dynamic/un-meshletized meshes (e.g. skinned)
+        if (sphere_in_frustum(ubo.cam_frustum, world_center, world_radius)) {
+            uint slot = atomicAdd(main_draw_count, 1u);
+            atomicAdd(lod_draw_counts[0], 1u);
+            main_visible_instances[slot] = idx;
+            main_cmds[slot].indexCount = mesh.index_count;
+            main_cmds[slot].instanceCount = 1u;
+            main_cmds[slot].firstIndex = mesh.index_offset;
+            main_cmds[slot].vertexOffset = mesh.vertex_offset;
+            main_cmds[slot].firstInstance = slot;
+        }
+        if ((inst.flags & 2u) != 0u && sphere_in_frustum(ubo.light_frustum, world_center, world_radius)) {
+            uint sslot = atomicAdd(shadow_draw_count, 1u);
+            shadow_visible_instances[sslot] = idx;
+            shadow_cmds[sslot].indexCount = mesh.index_count;
+            shadow_cmds[sslot].instanceCount = 1u;
+            shadow_cmds[sslot].firstIndex = mesh.index_offset;
+            shadow_cmds[sslot].vertexOffset = mesh.vertex_offset;
+            shadow_cmds[sslot].firstInstance = sslot;
+        }
+        return;
+    }
+
+    // Screen-space LOD selection
+    float dist = max(distance(ubo.camera_pos.xyz, world_center), 0.001);
+    float screen_radius = (world_radius * abs(ubo.proj[1][1])) / dist;
+    uint lod_bias = (inst.flags >> 8u) & 3u;
+    uint lod_idx = 0u;
+    if (lod_desc.lod_count > 1u && screen_radius < lod_desc.lods[0].screen_threshold) {
+        lod_idx = 1u;
+    }
+    if (lod_desc.lod_count > 2u && screen_radius < lod_desc.lods[1].screen_threshold) {
+        lod_idx = 2u;
+    }
+    lod_idx = min(lod_idx + lod_bias, lod_desc.lod_count - 1u);
+
+    mat3 model3 = mat3(
+        vec3(inst.row0.x, inst.row1.x, inst.row2.x),
+        vec3(inst.row0.y, inst.row1.y, inst.row2.y),
+        vec3(inst.row0.z, inst.row1.z, inst.row2.z)
+    );
+    mat3 normal_mat = transpose(inverse(model3));
+    bool allow_cone_cull = (max_scale / min_scale) < 1.5;
+
+    // Main camera frustum + meshlet sphere + backface cone cull
+    if (sphere_in_frustum(ubo.cam_frustum, world_center, world_radius)) {
+        MeshLodInfo lod = lod_desc.lods[lod_idx];
+        for (uint m = 0u; m < lod.meshlet_count; ++m) {
+            GpuMeshletDesc md = meshlets[lod.meshlet_offset + m];
+            vec3 mc = transform_point(inst, md.sphere.xyz);
+            float mr = md.sphere.w * max_scale;
+
+            if (!sphere_in_frustum(ubo.cam_frustum, mc, mr)) {
+                continue;
+            }
+
+            if (allow_cone_cull) {
+                int cutoff_i = bitfieldExtract(md.cone_packed, 24, 8);
+                if (cutoff_i < 127) {
+                    vec3 local_axis = vec3(
+                        float(bitfieldExtract(md.cone_packed, 0, 8)),
+                        float(bitfieldExtract(md.cone_packed, 8, 8)),
+                        float(bitfieldExtract(md.cone_packed, 16, 8))
+                    ) / 127.0;
+                    vec3 world_axis = normalize(normal_mat * local_axis);
+                    vec3 view_vec = mc - ubo.camera_pos.xyz;
+                    float mdist = length(view_vec);
+                    float cutoff = float(cutoff_i) / 127.0;
+                    if (mdist > mr && dot(view_vec, world_axis) >= mdist * cutoff + mr) {
+                        continue;
+                    }
+                }
+            }
+
+            uint tri_count = (md.counts_and_lod >> 8u) & 0xFFu;
+            uint slot = atomicAdd(main_draw_count, 1u);
+            atomicAdd(lod_draw_counts[lod_idx], 1u);
+            main_visible_instances[slot] = idx;
+            main_cmds[slot].indexCount = tri_count * 3u;
+            main_cmds[slot].instanceCount = 1u;
+            main_cmds[slot].firstIndex = md.triangle_offset;
+            main_cmds[slot].vertexOffset = int(md.vertex_offset);
+            main_cmds[slot].firstInstance = slot;
+        }
+    }
+
+    // Shadow frustum cull using LOD meshlets (uses coarse LOD for faster shadow raster)
+    if ((inst.flags & 2u) != 0u && sphere_in_frustum(ubo.light_frustum, world_center, world_radius)) {
+        uint shad_lod_idx = min(lod_idx + 1u, lod_desc.lod_count - 1u);
+        MeshLodInfo shad_lod = lod_desc.lods[shad_lod_idx];
+        for (uint m = 0u; m < shad_lod.meshlet_count; ++m) {
+            GpuMeshletDesc md = meshlets[shad_lod.meshlet_offset + m];
+            vec3 mc = transform_point(inst, md.sphere.xyz);
+            float mr = md.sphere.w * max_scale;
+            if (!sphere_in_frustum(ubo.light_frustum, mc, mr)) {
+                continue;
+            }
+            uint tri_count = (md.counts_and_lod >> 8u) & 0xFFu;
+            uint sslot = atomicAdd(shadow_draw_count, 1u);
+            shadow_visible_instances[sslot] = idx;
+            shadow_cmds[sslot].indexCount = tri_count * 3u;
+            shadow_cmds[sslot].instanceCount = 1u;
+            shadow_cmds[sslot].firstIndex = md.triangle_offset;
+            shadow_cmds[sslot].vertexOffset = int(md.vertex_offset);
+            shadow_cmds[sslot].firstInstance = sslot;
+        }
+    }
+}

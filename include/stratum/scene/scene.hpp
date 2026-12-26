@@ -1,0 +1,183 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/scene/json.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::scene {
+
+struct SceneSettings {
+    Float3 gravity{0.0f, -9.81f, 0.0f};
+    Float3 ambient{0.08f, 0.10f, 0.14f};
+
+    constexpr bool operator==(const SceneSettings&) const = default;
+};
+
+struct SceneCamera {
+    std::string name = "MainCamera";
+    Float3 pos{0.0f, 5.0f, 12.0f};
+    Float3 look_at{0.0f, 0.0f, 0.0f};
+    float fov = 60.0f;
+    float near_z = 0.1f;
+    float far_z = 500.0f;
+    bool primary = true;
+
+    bool operator==(const SceneCamera&) const = default;
+};
+
+struct SceneLight {
+    std::string name = "Sun";
+    std::string type = "directional";
+    Float3 dir{-0.4f, -1.0f, -0.3f};
+    Float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 3.0f;
+
+    bool operator==(const SceneLight&) const = default;
+};
+
+struct SceneMaterial {
+    Float4 albedo{1.0f, 1.0f, 1.0f, 1.0f};
+    float roughness = 0.5f;
+    float metallic = 0.0f;
+    float emissive = 0.0f;
+    uint32_t flags = 0;
+    std::string albedo_tex;
+    std::string normal_tex;
+    std::string orm_tex;
+    std::string emissive_tex;
+
+    bool operator==(const SceneMaterial&) const = default;
+};
+
+struct SceneSkeleton {
+    std::string uri;
+    uint32_t clip = 0;
+    float speed = 1.0f;
+    bool playing = true;
+    bool looping = true;
+
+    bool operator==(const SceneSkeleton&) const = default;
+};
+
+struct SceneAudio {
+    std::string uri;
+    float volume = 1.0f;
+    float pitch = 1.0f;
+    float min_distance = 1.0f;
+    float max_distance = 50.0f;
+    bool looping = false;
+    bool spatial = true;
+    bool playing = true;
+    bool streamed = false;
+
+    bool operator==(const SceneAudio&) const = default;
+};
+
+struct SceneScript {
+    std::string uri;
+    std::string kind;
+    bool enabled = true;
+
+    bool operator==(const SceneScript&) const = default;
+};
+
+struct SceneNetwork {
+    uint32_t net_id = 0;
+    uint32_t owner_client_id = 0;
+    float interest_radius = 100.0f;
+    uint8_t authority = 0;
+    bool replicated = true;
+
+    constexpr bool operator==(const SceneNetwork&) const = default;
+};
+
+struct ScenePhysics {
+    ecs::BodyType body = ecs::BodyType::Dynamic;
+    float mass = 1.0f;
+    float restitution = 0.2f;
+    float friction = 0.6f;
+    float linear_damping = 0.05f;
+    float angular_damping = 0.05f;
+    ecs::ShapeType shape = ecs::ShapeType::Box;
+    Float3 half_extents{0.5f, 0.5f, 0.5f};
+    float radius = 0.5f;
+    float half_height = 0.5f;
+    Float3 plane_normal{0.0f, 1.0f, 0.0f};
+    float plane_offset = 0.0f;
+
+    constexpr bool operator==(const ScenePhysics&) const = default;
+};
+
+struct SceneEntity {
+    std::string name;
+    std::string parent;
+    Float3 pos{0.0f, 0.0f, 0.0f};
+    Float3 rot{0.0f, 0.0f, 0.0f}; // Euler XYZ in degrees
+    Float3 scale{1.0f, 1.0f, 1.0f};
+    std::string mesh;
+    bool visible = true;
+    std::optional<SceneMaterial> material;
+    std::optional<ScenePhysics> physics;
+    std::optional<SceneSkeleton> skeleton;
+    std::optional<SceneAudio> audio;
+    std::optional<SceneScript> script;
+    std::optional<SceneNetwork> network;
+
+    bool operator==(const SceneEntity&) const = default;
+};
+
+struct SceneDocument {
+    std::string name = "Untitled";
+    SceneSettings settings;
+    std::vector<SceneCamera> cameras;
+    std::vector<SceneLight> lights;
+    std::vector<SceneEntity> entities;
+
+    bool operator==(const SceneDocument&) const = default;
+};
+
+struct SceneResourceBinding {
+    ecs::Entity entity = ecs::Entity::null();
+    std::string uri;
+    std::string extra;
+    float param = 1.0f;
+    bool flag = false;
+};
+
+struct EntityMap {
+    std::unordered_map<std::string, ecs::Entity> entities;
+    std::unordered_map<std::string, ecs::Entity> cameras;
+    std::unordered_map<std::string, ecs::Entity> lights;
+    std::vector<SceneResourceBinding> skeleton_bindings;
+    std::vector<SceneResourceBinding> audio_bindings;
+    std::vector<SceneResourceBinding> script_bindings;
+};
+
+[[nodiscard]] Result<SceneDocument> parse_stscene(std::string_view src);
+[[nodiscard]] Result<SceneDocument> load_stscene(const std::filesystem::path& path);
+[[nodiscard]] std::string format_stscene(const SceneDocument& doc);
+[[nodiscard]] Status save_stscene(const std::filesystem::path& path, const SceneDocument& doc);
+
+[[nodiscard]] Result<SceneDocument> scene_from_json(const JsonValue& json);
+[[nodiscard]] JsonValue scene_to_json(const SceneDocument& doc);
+
+[[nodiscard]] Status validate_scene(const SceneDocument& doc);
+
+[[nodiscard]] Result<EntityMap> instantiate_scene(const SceneDocument& doc,
+                                                  ecs::World& world,
+                                                  assets::AssetRegistry& registry,
+                                                  const std::filesystem::path& base_dir = {});
+
+} // namespace stratum::scene

@@ -1,0 +1,356 @@
+#include "stratum/animation/state_machine.hpp"
+#include "stratum/animation/blending.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace stratum::animation {
+
+void AnimationStateMachine::bind(const Skeleton* skeleton, std::span<const AnimationClip> clips) noexcept {
+    bound_skeleton_ = skeleton;
+    bound_clips_ = clips;
+}
+
+uint32_t AnimationStateMachine::add_state(AnimState state) {
+    const uint32_t idx = static_cast<uint32_t>(states_.size());
+    states_.push_back(std::move(state));
+    return idx;
+}
+
+void AnimationStateMachine::add_transition(AnimTransition transition) {
+    transitions_.push_back(std::move(transition));
+}
+
+bool AnimationStateMachine::add_transition(std::string_view from_name,
+                                           std::string_view to_name,
+                                           float crossfade_sec,
+                                           std::vector<TransitionCondition> conditions,
+                                           bool has_exit_time,
+                                           float exit_time_normalized) {
+    auto from_idx = find_state(from_name);
+    auto to_idx = find_state(to_name);
+    if (!from_idx || !to_idx) {
+        return false;
+    }
+    AnimTransition tr{};
+    tr.from_state = *from_idx;
+    tr.to_state = *to_idx;
+    tr.crossfade_sec = std::max(0.0f, crossfade_sec);
+    tr.has_exit_time = has_exit_time;
+    tr.exit_time_normalized = std::clamp(exit_time_normalized, 0.0f, 1.0f);
+    tr.conditions = std::move(conditions);
+    transitions_.push_back(std::move(tr));
+    return true;
+}
+
+bool AnimationStateMachine::set_current_state(uint32_t state_index) noexcept {
+    if (state_index >= states_.size()) {
+        return false;
+    }
+    current_state_ = state_index;
+    current_time_ = 0.0f;
+    in_transition_ = false;
+    next_state_ = 0;
+    next_time_ = 0.0f;
+    transition_duration_ = 0.0f;
+    transition_elapsed_ = 0.0f;
+    return true;
+}
+
+bool AnimationStateMachine::set_current_state(std::string_view name) noexcept {
+    auto idx = find_state(name);
+    return idx ? set_current_state(*idx) : false;
+}
+
+void AnimationStateMachine::define_param(std::string name, AnimParamType type) {
+    auto& p = params_[std::move(name)];
+    p.type = type;
+}
+
+void AnimationStateMachine::set_trigger(std::string_view name) {
+    auto it = params_.find(std::string(name));
+    if (it == params_.end()) {
+        AnimParamValue v{};
+        v.type = AnimParamType::Trigger;
+        v.trigger_pending = true;
+        params_.emplace(std::string(name), v);
+    } else {
+        it->second.type = AnimParamType::Trigger;
+        it->second.trigger_pending = true;
+    }
+}
+
+void AnimationStateMachine::reset_trigger(std::string_view name) {
+    auto it = params_.find(std::string(name));
+    if (it != params_.end()) {
+        it->second.trigger_pending = false;
+    }
+}
+
+void AnimationStateMachine::set_float(std::string_view name, float value) {
+    auto it = params_.find(std::string(name));
+    if (it == params_.end()) {
+        AnimParamValue v{};
+        v.type = AnimParamType::Float;
+        v.float_val = value;
+        params_.emplace(std::string(name), v);
+    } else {
+        it->second.type = AnimParamType::Float;
+        it->second.float_val = value;
+    }
+}
+
+void AnimationStateMachine::set_bool(std::string_view name, bool value) {
+    auto it = params_.find(std::string(name));
+    if (it == params_.end()) {
+        AnimParamValue v{};
+        v.type = AnimParamType::Bool;
+        v.bool_val = value;
+        params_.emplace(std::string(name), v);
+    } else {
+        it->second.type = AnimParamType::Bool;
+        it->second.bool_val = value;
+    }
+}
+
+float AnimationStateMachine::get_float(std::string_view name, float fallback) const noexcept {
+    auto it = params_.find(std::string(name));
+    if (it == params_.end()) {
+        return fallback;
+    }
+    return it->second.float_val;
+}
+
+bool AnimationStateMachine::get_bool(std::string_view name, bool fallback) const noexcept {
+    auto it = params_.find(std::string(name));
+    if (it == params_.end()) {
+        return fallback;
+    }
+    return it->second.bool_val;
+}
+
+std::optional<uint32_t> AnimationStateMachine::find_state(std::string_view name) const noexcept {
+    for (uint32_t i = 0; i < states_.size(); ++i) {
+        if (states_[i].name == name) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string_view AnimationStateMachine::current_state_name() const noexcept {
+    if (current_state_ < states_.size()) {
+        return states_[current_state_].name;
+    }
+    return {};
+}
+
+float AnimationStateMachine::transition_alpha() const noexcept {
+    if (!in_transition_ || transition_duration_ <= 1e-6f) {
+        return 0.0f;
+    }
+    return std::clamp(transition_elapsed_ / transition_duration_, 0.0f, 1.0f);
+}
+
+bool AnimationStateMachine::evaluate_condition(const TransitionCondition& cond) const noexcept {
+    auto it = params_.find(cond.param_name);
+    if (it == params_.end()) {
+        return false;
+    }
+    const AnimParamValue& val = it->second;
+    switch (val.type) {
+        case AnimParamType::Trigger:
+            return val.trigger_pending;
+        case AnimParamType::Bool:
+            if (cond.op == CompareOp::NotEqual) {
+                return val.bool_val != cond.bool_value;
+            }
+            return val.bool_val == cond.bool_value;
+        case AnimParamType::Float:
+            switch (cond.op) {
+                case CompareOp::Equal: return std::abs(val.float_val - cond.float_threshold) <= 1e-5f;
+                case CompareOp::NotEqual: return std::abs(val.float_val - cond.float_threshold) > 1e-5f;
+                case CompareOp::Greater: return val.float_val > cond.float_threshold;
+                case CompareOp::Less: return val.float_val < cond.float_threshold;
+                case CompareOp::GreaterEqual: return val.float_val >= cond.float_threshold;
+                case CompareOp::LessEqual: return val.float_val <= cond.float_threshold;
+            }
+            return false;
+    }
+    return false;
+}
+
+bool AnimationStateMachine::can_transition(const AnimTransition& tr,
+                                           std::span<const AnimationClip> clips) const noexcept {
+    if (tr.from_state != current_state_ || tr.to_state >= states_.size()) {
+        return false;
+    }
+    if (tr.has_exit_time) {
+        const AnimState& st = states_[current_state_];
+        float dur = 0.0f;
+        if (st.clip_index < clips.size()) {
+            dur = clips[st.clip_index].duration_sec;
+        }
+        const float norm_t = (dur > 1e-6f) ? (current_time_ / dur) : 1.0f;
+        if (norm_t < tr.exit_time_normalized) {
+            return false;
+        }
+    }
+    for (const TransitionCondition& cond : tr.conditions) {
+        if (!evaluate_condition(cond)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AnimationStateMachine::sample_state_pose(uint32_t state_idx,
+                                              float time_sec,
+                                              const Skeleton* skel,
+                                              std::span<const AnimationClip> clips,
+                                              std::span<PoseTrs> out_pose) const noexcept {
+    if (skel != nullptr) {
+        skel->fill_rest_pose(out_pose);
+    }
+    if (state_idx >= states_.size()) {
+        return;
+    }
+    const AnimState& st = states_[state_idx];
+    if (st.clip_index < clips.size()) {
+        clips[st.clip_index].sample_pose(time_sec, st.looping, out_pose);
+    }
+}
+
+void AnimationStateMachine::step(float dt, std::span<PoseTrs> out_pose) {
+    if (bound_skeleton_ != nullptr) {
+        step(dt, *bound_skeleton_, bound_clips_, out_pose);
+    } else {
+        step(dt, bound_clips_, out_pose);
+    }
+}
+
+void AnimationStateMachine::step(float dt,
+                                 std::span<const AnimationClip> clips,
+                                 std::span<PoseTrs> out_pose) {
+    if (bound_skeleton_ != nullptr) {
+        step(dt, *bound_skeleton_, clips, out_pose);
+        return;
+    }
+    const float safe_dt = std::max(dt, 0.0f);
+    if (states_.empty() || current_state_ >= states_.size()) {
+        return;
+    }
+
+    current_time_ += safe_dt * states_[current_state_].speed;
+    if (in_transition_) {
+        next_time_ += safe_dt * states_[next_state_].speed;
+        transition_elapsed_ += safe_dt;
+    } else {
+        for (const AnimTransition& tr : transitions_) {
+            if (can_transition(tr, clips)) {
+                for (const TransitionCondition& cond : tr.conditions) {
+                    auto pit = params_.find(cond.param_name);
+                    if (pit != params_.end() && pit->second.type == AnimParamType::Trigger) {
+                        pit->second.trigger_pending = false;
+                    }
+                }
+                if (tr.crossfade_sec <= 1e-5f) {
+                    current_state_ = tr.to_state;
+                    current_time_ = 0.0f;
+                } else {
+                    in_transition_ = true;
+                    next_state_ = tr.to_state;
+                    next_time_ = 0.0f;
+                    transition_duration_ = tr.crossfade_sec;
+                    transition_elapsed_ = 0.0f;
+                }
+                break;
+            }
+        }
+    }
+
+    if (in_transition_) {
+        const size_t n = out_pose.size();
+        scratch_a_.assign(out_pose.begin(), out_pose.end());
+        scratch_b_.assign(out_pose.begin(), out_pose.end());
+        sample_state_pose(current_state_, current_time_, nullptr, clips, std::span<PoseTrs>(scratch_a_.data(), n));
+        sample_state_pose(next_state_, next_time_, nullptr, clips, std::span<PoseTrs>(scratch_b_.data(), n));
+        const float alpha = transition_alpha();
+        blend_poses(scratch_a_, scratch_b_, alpha, out_pose);
+
+        if (transition_elapsed_ >= transition_duration_) {
+            current_state_ = next_state_;
+            current_time_ = next_time_;
+            in_transition_ = false;
+            next_state_ = 0;
+            next_time_ = 0.0f;
+            transition_duration_ = 0.0f;
+            transition_elapsed_ = 0.0f;
+        }
+    } else {
+        sample_state_pose(current_state_, current_time_, nullptr, clips, out_pose);
+    }
+}
+
+void AnimationStateMachine::step(float dt,
+                                 const Skeleton& skel,
+                                 std::span<const AnimationClip> clips,
+                                 std::span<PoseTrs> out_pose) {
+    const float safe_dt = std::max(dt, 0.0f);
+    if (states_.empty() || current_state_ >= states_.size()) {
+        skel.fill_rest_pose(out_pose);
+        return;
+    }
+
+    current_time_ += safe_dt * states_[current_state_].speed;
+    if (in_transition_) {
+        next_time_ += safe_dt * states_[next_state_].speed;
+        transition_elapsed_ += safe_dt;
+    } else {
+        for (const AnimTransition& tr : transitions_) {
+            if (can_transition(tr, clips)) {
+                for (const TransitionCondition& cond : tr.conditions) {
+                    auto pit = params_.find(cond.param_name);
+                    if (pit != params_.end() && pit->second.type == AnimParamType::Trigger) {
+                        pit->second.trigger_pending = false;
+                    }
+                }
+                if (tr.crossfade_sec <= 1e-5f) {
+                    current_state_ = tr.to_state;
+                    current_time_ = 0.0f;
+                } else {
+                    in_transition_ = true;
+                    next_state_ = tr.to_state;
+                    next_time_ = 0.0f;
+                    transition_duration_ = tr.crossfade_sec;
+                    transition_elapsed_ = 0.0f;
+                }
+                break;
+            }
+        }
+    }
+
+    if (in_transition_) {
+        const size_t n = out_pose.size();
+        scratch_a_.resize(n);
+        scratch_b_.resize(n);
+        sample_state_pose(current_state_, current_time_, &skel, clips, std::span<PoseTrs>(scratch_a_.data(), n));
+        sample_state_pose(next_state_, next_time_, &skel, clips, std::span<PoseTrs>(scratch_b_.data(), n));
+        const float alpha = transition_alpha();
+        blend_poses(scratch_a_, scratch_b_, alpha, out_pose);
+
+        if (transition_elapsed_ >= transition_duration_) {
+            current_state_ = next_state_;
+            current_time_ = next_time_;
+            in_transition_ = false;
+            next_state_ = 0;
+            next_time_ = 0.0f;
+            transition_duration_ = 0.0f;
+            transition_elapsed_ = 0.0f;
+        }
+    } else {
+        sample_state_pose(current_state_, current_time_, &skel, clips, out_pose);
+    }
+}
+
+} // namespace stratum::animation

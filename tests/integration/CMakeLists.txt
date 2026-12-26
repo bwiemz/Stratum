@@ -1,0 +1,24 @@
+add_executable(test_integration
+    test_integration.cpp
+)
+
+target_compile_features(test_integration PRIVATE cxx_std_23)
+
+target_link_libraries(test_integration
+    PRIVATE
+        stratum_core
+        stratum_scene
+)
+
+target_compile_definitions(test_integration
+    PRIVATE
+        STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_ORBITAL_FOUNDRY_BIN="$<TARGET_FILE:orbital_foundry>"
+        STRATUM_BENCH_BIN="$<TARGET_FILE:stratum_bench>"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_dependencies(test_integration stratum_cli orbital_foundry stratum_bench)
+
+add_test(NAME test_integration COMMAND test_integration)

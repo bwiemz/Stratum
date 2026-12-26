@@ -1,0 +1,113 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SkinnedVertex {
+    float px, py, pz;
+    uint normal_oct;
+    uint tangent_oct;
+    uint uv_packed;
+    uint j01;
+    uint j23;
+    float w0, w1, w2, w3;
+};
+
+struct PackedVertex {
+    float px, py, pz;
+    uint normal_oct;
+    uint tangent_oct;
+    uint uv_packed;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RestVertices {
+    SkinnedVertex in_verts[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer JointPalette {
+    mat4 palette[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutVertices {
+    PackedVertex out_verts[];
+};
+
+layout(push_constant) uniform SkinPush {
+    uint vertex_count;
+    uint palette_offset;
+    uint dst_vertex_offset;
+    uint pad;
+} pc;
+
+vec3 decode_oct_snorm16x2(uint packed_val) {
+    vec2 e = unpackSnorm2x16(packed_val);
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return normalize(v);
+}
+
+uint encode_oct_snorm16x2(vec3 v) {
+    float l = length(v);
+    vec3 n = (l > 1e-8) ? (v / l) : vec3(0.0, 1.0, 0.0);
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 o = n.xy / max(l1, 1e-8);
+    if (n.z < 0.0) {
+        vec2 s = vec2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0);
+        o = (1.0 - abs(o.yx)) * s;
+    }
+    return packSnorm2x16(clamp(o, vec2(-1.0), vec2(1.0)));
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.vertex_count) {
+        return;
+    }
+
+    SkinnedVertex sv = in_verts[idx];
+
+    uint j0 = sv.j01 & 0xFFFFu;
+    uint j1 = sv.j01 >> 16u;
+    uint j2 = sv.j23 & 0xFFFFu;
+    uint j3 = sv.j23 >> 16u;
+
+    mat4 skin =
+        palette[pc.palette_offset + j0] * sv.w0 +
+        palette[pc.palette_offset + j1] * sv.w1 +
+        palette[pc.palette_offset + j2] * sv.w2 +
+        palette[pc.palette_offset + j3] * sv.w3;
+
+    vec4 rest_pos = vec4(sv.px, sv.py, sv.pz, 1.0);
+    vec3 skinned_pos = (skin * rest_pos).xyz;
+
+    mat3 skin3 = mat3(skin);
+    float det = determinant(skin3);
+    mat3 normal_mat = (abs(det) > 1e-12) ? transpose(inverse(skin3)) : skin3;
+
+    vec3 rest_n = decode_oct_snorm16x2(sv.normal_oct);
+    vec3 rest_t = decode_oct_snorm16x2(sv.tangent_oct);
+
+    vec3 skinned_n = normal_mat * rest_n;
+    float n_len = length(skinned_n);
+    skinned_n = (n_len > 1e-8) ? (skinned_n / n_len) : vec3(0.0, 1.0, 0.0);
+
+    vec3 skinned_t = skin3 * rest_t;
+    skinned_t = skinned_t - skinned_n * dot(skinned_n, skinned_t);
+    float t_len = length(skinned_t);
+    if (t_len <= 1e-8) {
+        vec3 up = abs(skinned_n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        skinned_t = normalize(cross(up, skinned_n));
+    } else {
+        skinned_t /= t_len;
+    }
+
+    uint dst_idx = pc.dst_vertex_offset + idx;
+    out_verts[dst_idx].px = skinned_pos.x;
+    out_verts[dst_idx].py = skinned_pos.y;
+    out_verts[dst_idx].pz = skinned_pos.z;
+    out_verts[dst_idx].normal_oct = encode_oct_snorm16x2(skinned_n);
+    out_verts[dst_idx].tangent_oct = encode_oct_snorm16x2(skinned_t);
+    out_verts[dst_idx].uv_packed = sv.uv_packed;
+}

@@ -1,0 +1,30 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+
+# CMake / Ninja / IDE generated files
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Compiled binaries and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Runtime / test / benchmark outputs
+*.ppm
+bench_results*.json

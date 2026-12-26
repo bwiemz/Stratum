@@ -1,0 +1,105 @@
+#pragma once
+
+#include "stratum/animation/gltf_skin.hpp"
+#include "stratum/animation/skinning_gpu.hpp"
+#include "stratum/animation/state_machine.hpp"
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/render/renderer.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::animation {
+
+class AnimationSystem {
+public:
+    AnimationSystem() = default;
+    ~AnimationSystem();
+
+    AnimationSystem(const AnimationSystem&) = delete;
+    AnimationSystem& operator=(const AnimationSystem&) = delete;
+
+    // Initializes GPU skinning against a live VkContext or initialized Renderer
+    // (optional if running CPU-only animation).
+    [[nodiscard]] Status init(rhi::VkContext& ctx);
+    [[nodiscard]] Status init(render::Renderer& renderer);
+    void shutdown() noexcept;
+
+    [[nodiscard]] Result<uint64_t> load_skinned_asset(std::string_view uri,
+                                                      const std::filesystem::path& base_dir = {},
+                                                      assets::AssetRegistry* registry = nullptr);
+
+    uint64_t register_skinned_asset(std::string_view uri,
+                                    SkinnedMeshAsset asset,
+                                    assets::AssetRegistry* registry = nullptr);
+
+    [[nodiscard]] const SkinnedMeshAsset* get_skinned_asset(uint64_t asset_id) const noexcept;
+    bool unload_skinned_asset(uint64_t asset_id) noexcept;
+
+    // Binds an entity to a registered skinned asset and creates/resets its state machine.
+    AnimationStateMachine& bind_entity(ecs::Entity entity, uint64_t asset_id);
+    [[nodiscard]] AnimationStateMachine* get_state_machine(ecs::Entity entity) noexcept;
+    [[nodiscard]] const AnimationStateMachine* get_state_machine(ecs::Entity entity) const noexcept;
+    void unbind_entity(ecs::Entity entity) noexcept;
+
+    // Advances animation clips / state machines and evaluates CPU skinning matrices.
+    void update(ecs::World& world, float dt);
+
+    [[nodiscard]] std::span<const Mat4> entity_skin_matrices(ecs::Entity entity) const noexcept;
+    [[nodiscard]] std::span<const PoseTrs> entity_local_pose(ecs::Entity entity) const noexcept;
+
+    // Registers AnimationSystem with Renderer::set_skinning_callback so skinned entities
+    // automatically skin into per-frame vertex_buf_ slices across Shadow and PBR passes.
+    void register_with_renderer(render::Renderer& renderer, const ecs::World* world = nullptr);
+    void detach_renderer() noexcept;
+
+    void dispatch_skinning(const render::SkinningDispatchContext& ctx,
+                           render::Renderer& renderer,
+                           const ecs::World& world);
+
+    [[nodiscard]] GpuSkinningSystem& gpu_skinning() noexcept { return gpu_; }
+    [[nodiscard]] const GpuSkinningSystem& gpu_skinning() const noexcept { return gpu_; }
+    [[nodiscard]] uint64_t tracked_bytes() const noexcept { return tracked_bytes_; }
+
+private:
+    struct AssetEntry {
+        std::string uri;
+        SkinnedMeshAsset asset;
+        uint64_t tracked_bytes = 0;
+    };
+
+    struct EntityAnimState {
+        uint64_t asset_id = 0;
+        bool use_state_machine = false;
+        AnimationStateMachine state_machine;
+        std::vector<PoseTrs> local_pose;
+        std::vector<Mat4> skin_matrices;
+        uint64_t tracked_bytes = 0;
+    };
+
+    static void renderer_skinning_callback(const render::SkinningDispatchContext& ctx,
+                                           void* user_data);
+
+    [[nodiscard]] static uint64_t compute_asset_bytes(const SkinnedMeshAsset& asset) noexcept;
+    void update_entity_tracked_bytes(EntityAnimState& inst);
+
+    GpuSkinningSystem gpu_;
+    std::unordered_map<uint64_t, AssetEntry> assets_;
+    std::unordered_map<std::string, uint64_t> uri_to_id_;
+    std::unordered_map<uint64_t, EntityAnimState> entities_;
+
+    render::Renderer* bound_renderer_ = nullptr;
+    const ecs::World* bound_world_ = nullptr;
+    const ecs::World* last_world_ = nullptr;
+    uint64_t tracked_bytes_ = 0;
+};
+
+} // namespace stratum::animation

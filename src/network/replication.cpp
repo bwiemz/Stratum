@@ -1,0 +1,949 @@
+#include "stratum/network/replication.hpp"
+
+#include "stratum/physics/physics_world.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace stratum::network {
+
+namespace {
+
+bool is_seq_acked(uint16_t seq, uint16_t ack, uint32_t ack_bits) noexcept {
+    if (seq == ack) {
+        return true;
+    }
+    const int32_t d = seq_diff(ack, seq);
+    if (d >= 1 && d <= 32) {
+        return (ack_bits & (1u << static_cast<uint32_t>(d - 1))) != 0u;
+    }
+    return false;
+}
+
+NetEntityState interpolate_state(const NetEntityState& a, const NetEntityState& b, float alpha) noexcept {
+    NetEntityState out = b;
+    out.position = Float3{
+        a.position.x + (b.position.x - a.position.x) * alpha,
+        a.position.y + (b.position.y - a.position.y) * alpha,
+        a.position.z + (b.position.z - a.position.z) * alpha
+    };
+    out.rotation = Quat::slerp(a.rotation, b.rotation, alpha);
+    out.velocity = Float3{
+        a.velocity.x + (b.velocity.x - a.velocity.x) * alpha,
+        a.velocity.y + (b.velocity.y - a.velocity.y) * alpha,
+        a.velocity.z + (b.velocity.z - a.velocity.z) * alpha
+    };
+    return out;
+}
+
+Status send_encoded_packet(ITransport& transport,
+                           const NetAddress& dst,
+                           const PacketHeader& hdr,
+                           std::span<const uint8_t> payload) {
+    std::array<uint8_t, kMaxDatagramSize> buf{};
+    size_t len = 0;
+    if (auto st = encode_packet(hdr, payload, buf, len); !st) {
+        return st;
+    }
+    return transport.send(dst, std::span<const uint8_t>(buf.data(), len));
+}
+
+} // namespace
+
+// --- Input / Snapshot Wire Serialization ---
+
+Status write_input_cmd(SpanWriter& w, const ClientInputCmd& cmd) noexcept {
+    if (!w.write_u16_le(cmd.input_seq) ||
+        !w.write_u32_le(cmd.client_tick) ||
+        !w.write_f32_le(cmd.move_x) ||
+        !w.write_f32_le(cmd.move_y) ||
+        !w.write_f32_le(cmd.move_z) ||
+        !w.write_u32_le(cmd.action_bits) ||
+        !w.write_f32_le(cmd.dt) ||
+        !w.write_u8(cmd.has_view_pos ? 1u : 0u)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for ClientInputCmd"));
+    }
+    if (cmd.has_view_pos) {
+        if (!w.write_f32_le(cmd.view_pos.x) ||
+            !w.write_f32_le(cmd.view_pos.y) ||
+            !w.write_f32_le(cmd.view_pos.z)) {
+            return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for ClientInputCmd view_pos"));
+        }
+    }
+    return {};
+}
+
+Status read_input_cmd(ByteReader& r, ClientInputCmd& out) noexcept {
+    uint8_t has_view = 0;
+    if (!r.read_u16_le(out.input_seq) ||
+        !r.read_u32_le(out.client_tick) ||
+        !r.read_f32_le(out.move_x) ||
+        !r.read_f32_le(out.move_y) ||
+        !r.read_f32_le(out.move_z) ||
+        !r.read_u32_le(out.action_bits) ||
+        !r.read_f32_le(out.dt) ||
+        !r.read_u8(has_view)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated ClientInputCmd"));
+    }
+    out.has_view_pos = (has_view != 0u);
+    if (out.has_view_pos) {
+        if (!r.read_f32_le(out.view_pos.x) ||
+            !r.read_f32_le(out.view_pos.y) ||
+            !r.read_f32_le(out.view_pos.z)) {
+            return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated ClientInputCmd view_pos"));
+        }
+    }
+    return {};
+}
+
+Status write_snapshot_header(SpanWriter& w, const SnapshotHeader& hdr) noexcept {
+    if (!w.write_u32_le(hdr.server_tick) ||
+        !w.write_u32_le(hdr.baseline_tick) ||
+        !w.write_u16_le(hdr.ack_input_seq) ||
+        !w.write_u16_le(hdr.entity_count) ||
+        !w.write_u16_le(hdr.removed_count)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for SnapshotHeader"));
+    }
+    return {};
+}
+
+Status read_snapshot_header(ByteReader& r, SnapshotHeader& out) noexcept {
+    if (!r.read_u32_le(out.server_tick) ||
+        !r.read_u32_le(out.baseline_tick) ||
+        !r.read_u16_le(out.ack_input_seq) ||
+        !r.read_u16_le(out.entity_count) ||
+        !r.read_u16_le(out.removed_count)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated SnapshotHeader"));
+    }
+    return {};
+}
+
+// --- SnapshotInterpolator ---
+
+SnapshotInterpolator::SnapshotInterpolator(double jitter_buffer_sec) noexcept
+    : jitter_buffer_sec_(std::max(0.0, jitter_buffer_sec)) {}
+
+void SnapshotInterpolator::push_snapshot(uint32_t server_tick,
+                                         double server_time_sec,
+                                         std::span<const NetEntityState> states,
+                                         std::span<const uint32_t> removed_ids) {
+    if (!snapshots_.empty() && server_tick <= snapshots_.back().server_tick) {
+        return;
+    }
+    BufferedSnapshot snap;
+    snap.server_tick = server_tick;
+    snap.time_sec = server_time_sec;
+    snap.states.assign(states.begin(), states.end());
+    snap.removed_ids.assign(removed_ids.begin(), removed_ids.end());
+
+    if (snapshots_.size() >= kMaxBufferedSnapshots) {
+        snapshots_.erase(snapshots_.begin());
+    }
+    snapshots_.push_back(std::move(snap));
+}
+
+void SnapshotInterpolator::sample(double render_time_sec,
+                                  std::vector<NetEntityState>& out_states,
+                                  std::vector<uint32_t>* out_removed) const {
+    out_states.clear();
+    if (out_removed) {
+        out_removed->clear();
+    }
+    if (snapshots_.empty()) {
+        return;
+    }
+
+    const double target_time = render_time_sec - jitter_buffer_sec_;
+    if (target_time <= snapshots_.front().time_sec || snapshots_.size() == 1) {
+        const auto& s = snapshots_.front();
+        out_states.assign(s.states.begin(), s.states.end());
+        if (out_removed) {
+            out_removed->assign(s.removed_ids.begin(), s.removed_ids.end());
+        }
+        return;
+    }
+
+    if (target_time >= snapshots_.back().time_sec) {
+        const auto& s = snapshots_.back();
+        out_states.assign(s.states.begin(), s.states.end());
+        if (out_removed) {
+            out_removed->assign(s.removed_ids.begin(), s.removed_ids.end());
+        }
+        return;
+    }
+
+    size_t idx1 = 1;
+    while (idx1 < snapshots_.size() && snapshots_[idx1].time_sec < target_time) {
+        ++idx1;
+    }
+    const BufferedSnapshot& s0 = snapshots_[idx1 - 1];
+    const BufferedSnapshot& s1 = snapshots_[idx1];
+    const double span = s1.time_sec - s0.time_sec;
+    const float alpha = (span > 1e-9)
+                            ? static_cast<float>(std::clamp((target_time - s0.time_sec) / span, 0.0, 1.0))
+                            : 1.0f;
+
+    out_states.reserve(s1.states.size());
+    for (const NetEntityState& b : s1.states) {
+        const NetEntityState* match_a = nullptr;
+        for (const NetEntityState& a : s0.states) {
+            if (a.net_id == b.net_id) {
+                match_a = &a;
+                break;
+            }
+        }
+        if (match_a) {
+            out_states.push_back(interpolate_state(*match_a, b, alpha));
+        } else {
+            out_states.push_back(b);
+        }
+    }
+    if (out_removed) {
+        out_removed->assign(s1.removed_ids.begin(), s1.removed_ids.end());
+    }
+}
+
+void SnapshotInterpolator::clear() noexcept {
+    snapshots_.clear();
+    snapshots_.shrink_to_fit();
+}
+
+uint32_t SnapshotInterpolator::latest_tick() const noexcept {
+    return snapshots_.empty() ? 0u : snapshots_.back().server_tick;
+}
+
+// --- ReplicationServer ---
+
+ReplicationServer::~ReplicationServer() {
+    clear();
+}
+
+void ReplicationServer::clear() noexcept {
+    clients_.clear();
+    addr_to_client_.clear();
+    interest_.clear();
+    server_tick_ = 0;
+    next_client_id_ = 1;
+    last_snapshot_bytes_sent_ = 0;
+    last_snapshot_entities_sent_ = 0;
+}
+
+bool ReplicationServer::has_client(uint32_t client_id) const noexcept {
+    return clients_.find(client_id) != clients_.end();
+}
+
+std::optional<ClientInputCmd> ReplicationServer::last_input(uint32_t client_id) const noexcept {
+    auto it = clients_.find(client_id);
+    if (it == clients_.end() || !it->second.has_input_seq) {
+        return std::nullopt;
+    }
+    return it->second.last_input;
+}
+
+void ReplicationServer::set_client_view(uint32_t client_id, Float3 view_pos, float view_radius) {
+    auto it = clients_.find(client_id);
+    if (it != clients_.end()) {
+        it->second.view_position = view_pos;
+        it->second.view_radius = std::max(0.0f, view_radius);
+    }
+}
+
+void ReplicationServer::remove_client(uint32_t client_id) noexcept {
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return;
+    }
+    addr_to_client_.erase(it->second.address);
+    clients_.erase(it);
+}
+
+void ReplicationServer::flush_reliable(ClientSession& client, double now_sec, ITransport& transport) {
+    client.reliable_tx.collect_due(
+        now_sec,
+        config_.rtt_resend_sec,
+        [&](const ReliableEntry& entry, uint16_t tx_seq) {
+            PacketHeader hdr;
+            hdr.type = entry.packet_type;
+            hdr.sequence = tx_seq;
+            hdr.ack = client.ack_rx.ack();
+            hdr.ack_bits = client.ack_rx.ack_bits();
+            (void)send_encoded_packet(transport, client.address, hdr, entry.payload);
+        });
+}
+
+void ReplicationServer::process_ack_for_snapshots(ClientSession& client,
+                                                  uint16_t ack,
+                                                  uint32_t ack_bits) {
+    uint32_t newest_acked_tick = client.acked_tick;
+    size_t newest_idx = client.sent_snapshots.size();
+    for (size_t i = 0; i < client.sent_snapshots.size(); ++i) {
+        const auto& rec = client.sent_snapshots[i];
+        if (is_seq_acked(rec.packet_seq, ack, ack_bits)) {
+            if (rec.server_tick > newest_acked_tick) {
+                newest_acked_tick = rec.server_tick;
+                newest_idx = i;
+            }
+        }
+    }
+
+    if (newest_idx < client.sent_snapshots.size()) {
+        client.acked_tick = newest_acked_tick;
+        client.acked_states.clear();
+        for (const NetEntityState& s : client.sent_snapshots[newest_idx].full_view) {
+            client.acked_states.insert_or_assign(s.net_id, s);
+        }
+    }
+}
+
+Status ReplicationServer::send_reliable(uint32_t client_id,
+                                        std::span<const uint8_t> payload,
+                                        double now_sec,
+                                        ITransport& transport) {
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Client not connected"));
+    }
+    auto seq_res = it->second.reliable_tx.enqueue(PacketType::Reliable, payload, now_sec);
+    if (!seq_res) {
+        return std::unexpected(seq_res.error());
+    }
+    flush_reliable(it->second, now_sec, transport);
+    return {};
+}
+
+void ReplicationServer::receive_packets(double now_sec, ITransport& transport) {
+    std::array<uint8_t, 2048> rx_buf{};
+    NetAddress src{};
+
+    while (true) {
+        auto recv_res = transport.recv(src, rx_buf);
+        if (!recv_res || *recv_res == 0) {
+            break;
+        }
+
+        PacketHeader hdr{};
+        std::span<const uint8_t> payload;
+        if (!decode_packet(std::span<const uint8_t>(rx_buf.data(), *recv_res), hdr, payload)) {
+            continue;
+        }
+
+        if (hdr.type == PacketType::Connect) {
+            Float3 init_pos{0.0f, 0.0f, 0.0f};
+            float init_radius = config_.default_view_radius;
+            if (payload.size() >= 20) {
+                ByteReader r(payload);
+                uint32_t nonce = 0;
+                (void)r.read_u32_le(nonce);
+                (void)r.read_f32_le(init_radius);
+                (void)r.read_f32_le(init_pos.x);
+                (void)r.read_f32_le(init_pos.y);
+                (void)r.read_f32_le(init_pos.z);
+            }
+
+            auto existing_it = addr_to_client_.find(src);
+            if (existing_it == addr_to_client_.end()) {
+                const uint32_t cid = next_client_id_++;
+                ClientSession session;
+                session.client_id = cid;
+                session.address = src;
+                session.view_position = init_pos;
+                session.view_radius = std::max(0.0f, init_radius);
+                session.last_heard_sec = now_sec;
+                (void)session.ack_rx.record_received(hdr.sequence);
+
+                std::array<uint8_t, 8> accept_payload{};
+                SpanWriter w(accept_payload);
+                (void)w.write_u32_le(cid);
+                (void)w.write_u32_le(server_tick_);
+                (void)session.reliable_tx.enqueue(PacketType::Accept, accept_payload, now_sec);
+
+                auto [ins_it, inserted] = clients_.emplace(cid, std::move(session));
+                addr_to_client_.emplace(src, cid);
+                if (inserted) {
+                    flush_reliable(ins_it->second, now_sec, transport);
+                }
+            } else {
+                auto cit = clients_.find(existing_it->second);
+                if (cit != clients_.end()) {
+                    cit->second.last_heard_sec = now_sec;
+                    (void)cit->second.ack_rx.record_received(hdr.sequence);
+                    cit->second.reliable_tx.on_ack(hdr.ack, hdr.ack_bits);
+                    flush_reliable(cit->second, now_sec, transport);
+                }
+            }
+            continue;
+        }
+
+        auto addr_it = addr_to_client_.find(src);
+        if (addr_it == addr_to_client_.end()) {
+            continue;
+        }
+        auto cit = clients_.find(addr_it->second);
+        if (cit == clients_.end()) {
+            continue;
+        }
+
+        ClientSession& client = cit->second;
+        client.last_heard_sec = now_sec;
+        (void)client.ack_rx.record_received(hdr.sequence);
+        client.reliable_tx.on_ack(hdr.ack, hdr.ack_bits);
+        process_ack_for_snapshots(client, hdr.ack, hdr.ack_bits);
+
+        if (hdr.type == PacketType::Disconnect) {
+            remove_client(client.client_id);
+            continue;
+        }
+
+        if (hdr.type == PacketType::Input) {
+            ByteReader r(payload);
+            ClientInputCmd cmd{};
+            if (read_input_cmd(r, cmd)) {
+                if (!client.has_input_seq || seq_greater_than(cmd.input_seq, client.last_input_seq)) {
+                    client.last_input_seq = cmd.input_seq;
+                    client.last_input = cmd;
+                    client.has_input_seq = true;
+                    client.input_ack_dirty = true;
+                }
+                if (cmd.has_view_pos) {
+                    client.view_position = cmd.view_pos;
+                }
+            }
+        }
+    }
+
+    // Idle timeout cleanup
+    NetworkVector<uint32_t> timed_out;
+    for (const auto& [cid, session] : clients_) {
+        if ((now_sec - session.last_heard_sec) >= static_cast<double>(config_.idle_timeout_sec)) {
+            timed_out.push_back(cid);
+        }
+    }
+    for (uint32_t cid : timed_out) {
+        remove_client(cid);
+    }
+}
+
+void ReplicationServer::send_snapshots(double now_sec,
+                                       ecs::World& world,
+                                       ITransport& transport,
+                                       const physics::PhysicsWorld* physics) {
+    ++server_tick_;
+    last_snapshot_bytes_sent_ = 0;
+    last_snapshot_entities_sent_ = 0;
+
+    if (clients_.empty()) {
+        return;
+    }
+
+    NetworkVector<NetEntityState> world_states;
+    NetworkVector<InterestEntity> interest_entities;
+    std::unordered_map<uint32_t, size_t, std::hash<uint32_t>, std::equal_to<uint32_t>,
+                       NetworkAllocator<std::pair<const uint32_t, size_t>>> id_to_idx;
+
+    world.each<ecs::NetworkIdentityComponent, ecs::TransformComponent>(
+        [&](ecs::Entity e, const ecs::NetworkIdentityComponent& net, const ecs::TransformComponent& xf) {
+            if (!net.replicated || net.net_id == 0) {
+                return;
+            }
+            NetEntityState state;
+            state.net_id = net.net_id;
+            state.position = xf.position;
+            state.rotation = xf.rotation;
+
+            if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(e)) {
+                state.velocity = rb->linear_velocity;
+                if (physics && physics->is_valid_body(rb->body_handle)) {
+                    if (physics->is_sleeping(rb->body_handle)) {
+                        state.flags |= NetEntityState::kFlagSleeping;
+                    }
+                } else if (rb->type == ecs::BodyType::Static || (net.dirty_mask & 0x80000000u) != 0u) {
+                    state.flags |= NetEntityState::kFlagSleeping;
+                }
+            } else if ((net.dirty_mask & 0x80000000u) != 0u) {
+                state.flags |= NetEntityState::kFlagSleeping;
+            }
+
+            const size_t idx = world_states.size();
+            world_states.push_back(state);
+            id_to_idx.emplace(net.net_id, idx);
+
+            interest_entities.push_back(InterestEntity{
+                net.net_id,
+                xf.position,
+                net.interest_radius,
+                1.0f,
+                0,
+                (state.flags & NetEntityState::kFlagSleeping) == 0u
+            });
+        });
+
+    interest_.rebuild(interest_entities);
+
+    std::vector<uint32_t> relevant_ids;
+    for (auto& [cid, client] : clients_) {
+        flush_reliable(client, now_sec, transport);
+
+        const size_t max_payload = std::min(config_.mtu_bytes, kMaxPacketPayload);
+        const size_t entity_budget = (max_payload > SnapshotHeader::kWireSize)
+                                         ? (max_payload - SnapshotHeader::kWireSize)
+                                         : 0;
+        const InterestClient ic{cid, client.view_position, client.view_radius};
+        interest_.query_relevant(ic, entity_budget, relevant_ids, NetEntityState::kWireSize);
+
+        NetworkVector<NetEntityState> full_view;
+        full_view.reserve(relevant_ids.size());
+        NetworkVector<NetEntityState> delta_entities;
+        NetworkVector<uint32_t> removed_ids;
+
+        for (uint32_t net_id : relevant_ids) {
+            auto idx_it = id_to_idx.find(net_id);
+            if (idx_it == id_to_idx.end()) {
+                continue;
+            }
+            const NetEntityState& cur = world_states[idx_it->second];
+            full_view.push_back(cur);
+
+            bool changed = true;
+            if (client.acked_tick != 0) {
+                auto prev_it = client.acked_states.find(net_id);
+                if (prev_it != client.acked_states.end() && prev_it->second.wire_equals(cur)) {
+                    changed = false;
+                }
+            }
+            if (changed) {
+                delta_entities.push_back(cur);
+            }
+        }
+
+        if (client.acked_tick != 0) {
+            for (const auto& [acked_id, acked_state] : client.acked_states) {
+                (void)acked_state;
+                if (id_to_idx.find(acked_id) == id_to_idx.end()) {
+                    removed_ids.push_back(acked_id);
+                }
+            }
+        }
+
+        // Enforce strict MTU budget across delta_entities + removed_ids
+        size_t max_entities = entity_budget / NetEntityState::kWireSize;
+        if (delta_entities.size() > max_entities) {
+            delta_entities.resize(max_entities);
+        }
+        const size_t used_by_entities = delta_entities.size() * NetEntityState::kWireSize;
+        const size_t rem_bytes = (entity_budget > used_by_entities) ? (entity_budget - used_by_entities) : 0;
+        const size_t max_removed = rem_bytes / sizeof(uint32_t);
+        if (removed_ids.size() > max_removed) {
+            removed_ids.resize(max_removed);
+        }
+
+        std::array<uint8_t, kMaxPacketPayload> payload_buf{};
+        SpanWriter w(std::span<uint8_t>(payload_buf.data(), max_payload));
+        SnapshotHeader sh;
+        sh.server_tick = server_tick_;
+        sh.baseline_tick = client.acked_tick;
+        sh.ack_input_seq = client.last_input_seq;
+        sh.entity_count = static_cast<uint16_t>(delta_entities.size());
+        sh.removed_count = static_cast<uint16_t>(removed_ids.size());
+        (void)write_snapshot_header(w, sh);
+
+        for (const NetEntityState& s : delta_entities) {
+            (void)write_entity_state(w, s);
+        }
+        for (uint32_t rid : removed_ids) {
+            (void)w.write_u32_le(rid);
+        }
+
+        const uint16_t pkt_seq = client.reliable_tx.allocate_sequence();
+        PacketHeader ph;
+        ph.type = PacketType::Snapshot;
+        ph.sequence = pkt_seq;
+        ph.ack = client.ack_rx.ack();
+        ph.ack_bits = client.ack_rx.ack_bits();
+
+        if (send_encoded_packet(transport, client.address, ph, w.written())) {
+            last_snapshot_bytes_sent_ += kPacketHeaderSize + w.offset();
+            last_snapshot_entities_sent_ += delta_entities.size();
+        }
+        client.input_ack_dirty = false;
+
+        if (client.sent_snapshots.size() >= kMaxSentHistory) {
+            client.sent_snapshots.erase(client.sent_snapshots.begin());
+        }
+        SentSnapshotRecord rec;
+        rec.packet_seq = pkt_seq;
+        rec.server_tick = server_tick_;
+        rec.full_view = std::move(full_view);
+        client.sent_snapshots.push_back(std::move(rec));
+    }
+}
+
+void ReplicationServer::tick(double now_sec,
+                             ecs::World& world,
+                             ITransport& transport,
+                             const physics::PhysicsWorld* physics) {
+    receive_packets(now_sec, transport);
+    send_snapshots(now_sec, world, transport, physics);
+}
+
+// --- ReplicationClient ---
+
+ReplicationClient::ReplicationClient(double jitter_buffer_sec)
+    : interpolator_(jitter_buffer_sec) {}
+
+ReplicationClient::~ReplicationClient() {
+    clear();
+}
+
+void ReplicationClient::clear() noexcept {
+    server_addr_ = NetAddress{};
+    connecting_ = false;
+    connected_ = false;
+    client_id_ = 0;
+    last_server_tick_ = 0;
+    last_ack_input_seq_ = 0;
+    reliable_tx_.clear();
+    ack_rx_.reset();
+    interpolator_.clear();
+    latest_auth_states_.clear();
+    baseline_history_.clear();
+    baseline_history_.shrink_to_fit();
+    reliable_inbox_.clear();
+    reliable_inbox_.shrink_to_fit();
+    pending_removals_.clear();
+    pending_removals_.shrink_to_fit();
+}
+
+void ReplicationClient::flush_reliable(double now_sec, ITransport& transport) {
+    reliable_tx_.collect_due(
+        now_sec,
+        rtt_resend_sec_,
+        [&](const ReliableEntry& entry, uint16_t tx_seq) {
+            PacketHeader hdr;
+            hdr.type = entry.packet_type;
+            hdr.sequence = tx_seq;
+            hdr.ack = ack_rx_.ack();
+            hdr.ack_bits = ack_rx_.ack_bits();
+            (void)send_encoded_packet(transport, server_addr_, hdr, entry.payload);
+        });
+}
+
+const ReplicationClient::ReconstructedTick* ReplicationClient::find_baseline(uint32_t tick) const noexcept {
+    for (const auto& rec : baseline_history_) {
+        if (rec.tick == tick) {
+            return &rec;
+        }
+    }
+    return nullptr;
+}
+
+Status ReplicationClient::connect(const NetAddress& server_addr,
+                                  double now_sec,
+                                  ITransport& transport,
+                                  Float3 view_pos,
+                                  float view_radius) {
+    clear();
+    server_addr_ = server_addr;
+    connecting_ = true;
+
+    std::array<uint8_t, 20> payload{};
+    SpanWriter w(payload);
+    (void)w.write_u32_le(0x5354524Du);
+    (void)w.write_f32_le(view_radius);
+    (void)w.write_f32_le(view_pos.x);
+    (void)w.write_f32_le(view_pos.y);
+    (void)w.write_f32_le(view_pos.z);
+
+    auto seq_res = reliable_tx_.enqueue(PacketType::Connect, payload, now_sec);
+    if (!seq_res) {
+        return std::unexpected(seq_res.error());
+    }
+    flush_reliable(now_sec, transport);
+    return {};
+}
+
+Status ReplicationClient::disconnect(double now_sec, ITransport& transport) {
+    (void)now_sec;
+    if (!connected_ && !connecting_) {
+        return {};
+    }
+    PacketHeader hdr;
+    hdr.type = PacketType::Disconnect;
+    hdr.sequence = reliable_tx_.allocate_sequence();
+    hdr.ack = ack_rx_.ack();
+    hdr.ack_bits = ack_rx_.ack_bits();
+    Status st = send_encoded_packet(transport, server_addr_, hdr, {});
+    clear();
+    return st;
+}
+
+Status ReplicationClient::send_input(const ClientInputCmd& cmd,
+                                     double now_sec,
+                                     ITransport& transport) {
+    if (!connected_) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "ReplicationClient is not connected"));
+    }
+    (void)now_sec;
+    std::array<uint8_t, 64> payload{};
+    SpanWriter w(payload);
+    if (auto st = write_input_cmd(w, cmd); !st) {
+        return st;
+    }
+
+    PacketHeader hdr;
+    hdr.type = PacketType::Input;
+    hdr.sequence = reliable_tx_.allocate_sequence();
+    hdr.ack = ack_rx_.ack();
+    hdr.ack_bits = ack_rx_.ack_bits();
+    return send_encoded_packet(transport, server_addr_, hdr, w.written());
+}
+
+void ReplicationClient::poll(double now_sec, ITransport& transport) {
+    if (connecting_ || connected_) {
+        flush_reliable(now_sec, transport);
+    }
+
+    std::array<uint8_t, 2048> rx_buf{};
+    NetAddress src{};
+    bool received_snapshot = false;
+
+    while (true) {
+        auto recv_res = transport.recv(src, rx_buf);
+        if (!recv_res || *recv_res == 0) {
+            break;
+        }
+        PacketHeader hdr{};
+        std::span<const uint8_t> payload;
+        if (!decode_packet(std::span<const uint8_t>(rx_buf.data(), *recv_res), hdr, payload)) {
+            continue;
+        }
+
+        const bool newly_seen = ack_rx_.record_received(hdr.sequence);
+        reliable_tx_.on_ack(hdr.ack, hdr.ack_bits);
+
+        if (hdr.type == PacketType::Accept) {
+            ByteReader r(payload);
+            uint32_t assigned_id = 0;
+            uint32_t srv_tick = 0;
+            if (r.read_u32_le(assigned_id) && r.read_u32_le(srv_tick)) {
+                client_id_ = assigned_id;
+                connected_ = true;
+                connecting_ = false;
+                reliable_tx_.clear(); // Connect accepted
+                // Send immediate lightweight ACK input/keepalive so server knows Accept arrived
+                PacketHeader ack_hdr;
+                ack_hdr.type = PacketType::Reliable;
+                ack_hdr.sequence = reliable_tx_.allocate_sequence();
+                ack_hdr.ack = ack_rx_.ack();
+                ack_hdr.ack_bits = ack_rx_.ack_bits();
+                (void)send_encoded_packet(transport, server_addr_, ack_hdr, {});
+            }
+            continue;
+        }
+
+        if (hdr.type == PacketType::Reliable) {
+            if (newly_seen && !payload.empty()) {
+                NetworkVector<uint8_t> msg;
+                msg.assign(payload.begin(), payload.end());
+                reliable_inbox_.push_back(std::move(msg));
+            }
+            continue;
+        }
+
+        if (hdr.type == PacketType::Snapshot) {
+            ByteReader r(payload);
+            SnapshotHeader sh{};
+            if (!read_snapshot_header(r, sh)) {
+                continue;
+            }
+            if (sh.server_tick <= last_server_tick_) {
+                continue;
+            }
+
+            if (static_cast<size_t>(sh.entity_count) > r.remaining() / NetEntityState::kWireSize) {
+                continue;
+            }
+            const size_t entity_bytes =
+                static_cast<size_t>(sh.entity_count) * NetEntityState::kWireSize;
+            const size_t rem_after_entities = r.remaining() - entity_bytes;
+            if (static_cast<size_t>(sh.removed_count) > rem_after_entities / sizeof(uint32_t)) {
+                continue;
+            }
+            const size_t removed_bytes =
+                static_cast<size_t>(sh.removed_count) * sizeof(uint32_t);
+            if (removed_bytes != rem_after_entities) {
+                continue;
+            }
+
+            NetworkVector<NetEntityState> delta_states;
+            delta_states.reserve(sh.entity_count);
+            bool parse_ok = true;
+            for (uint16_t i = 0; i < sh.entity_count; ++i) {
+                NetEntityState st;
+                if (!read_entity_state(r, st)) {
+                    parse_ok = false;
+                    break;
+                }
+                delta_states.push_back(st);
+            }
+            if (!parse_ok) {
+                continue;
+            }
+
+            NetworkVector<uint32_t> removed_ids;
+            removed_ids.reserve(sh.removed_count);
+            for (uint16_t i = 0; i < sh.removed_count; ++i) {
+                uint32_t rid = 0;
+                if (!r.read_u32_le(rid)) {
+                    parse_ok = false;
+                    break;
+                }
+                removed_ids.push_back(rid);
+            }
+            if (!parse_ok) {
+                continue;
+            }
+
+            // Reconstruct full world view from baseline_tick + delta_states - removed_ids
+            NetworkVector<NetEntityState> full_states;
+            if (sh.baseline_tick != 0) {
+                if (const ReconstructedTick* base = find_baseline(sh.baseline_tick)) {
+                    full_states.assign(base->states.begin(), base->states.end());
+                } else {
+                    for (const auto& [nid, st] : latest_auth_states_) {
+                        (void)nid;
+                        full_states.push_back(st);
+                    }
+                }
+            }
+
+            // Remove destroyed IDs
+            for (uint32_t rid : removed_ids) {
+                std::erase_if(full_states, [rid](const NetEntityState& s) { return s.net_id == rid; });
+                latest_auth_states_.erase(rid);
+                pending_removals_.push_back(rid);
+            }
+
+            // Apply delta updates
+            for (const NetEntityState& d : delta_states) {
+                latest_auth_states_.insert_or_assign(d.net_id, d);
+                auto it = std::find_if(full_states.begin(), full_states.end(),
+                                       [&](const NetEntityState& s) { return s.net_id == d.net_id; });
+                if (it != full_states.end()) {
+                    *it = d;
+                } else {
+                    full_states.push_back(d);
+                }
+            }
+
+            last_server_tick_ = sh.server_tick;
+            last_ack_input_seq_ = sh.ack_input_seq;
+
+            if (baseline_history_.size() >= kMaxBaselineHistory) {
+                baseline_history_.erase(baseline_history_.begin());
+            }
+            ReconstructedTick rec;
+            rec.tick = sh.server_tick;
+            rec.states = full_states;
+            baseline_history_.push_back(std::move(rec));
+
+            interpolator_.push_snapshot(sh.server_tick, now_sec, full_states, removed_ids);
+            received_snapshot = true;
+        }
+    }
+
+    if (received_snapshot && connected_) {
+        PacketHeader ack_hdr;
+        ack_hdr.type = PacketType::Reliable;
+        ack_hdr.sequence = reliable_tx_.allocate_sequence();
+        ack_hdr.ack = ack_rx_.ack();
+        ack_hdr.ack_bits = ack_rx_.ack_bits();
+        (void)send_encoded_packet(transport, server_addr_, ack_hdr, {});
+    }
+}
+
+const NetEntityState* ReplicationClient::latest_authoritative_state(uint32_t net_id) const noexcept {
+    auto it = latest_auth_states_.find(net_id);
+    if (it == latest_auth_states_.end()) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
+bool ReplicationClient::pop_reliable_message(std::vector<uint8_t>& out_payload) {
+    if (reliable_inbox_.empty()) {
+        return false;
+    }
+    out_payload.assign(reliable_inbox_.front().begin(), reliable_inbox_.front().end());
+    reliable_inbox_.erase(reliable_inbox_.begin());
+    return true;
+}
+
+void ReplicationClient::apply_to_world(double render_time_sec,
+                                       ecs::World& world,
+                                       uint32_t skip_predicted_net_id) {
+    std::vector<NetEntityState> sampled;
+    std::vector<uint32_t> removed;
+    interpolator_.sample(render_time_sec, sampled, &removed);
+
+    std::unordered_map<uint32_t, ecs::Entity, std::hash<uint32_t>, std::equal_to<uint32_t>,
+                       NetworkAllocator<std::pair<const uint32_t, ecs::Entity>>> net_to_entity;
+    world.each<ecs::NetworkIdentityComponent>(
+        [&](ecs::Entity e, const ecs::NetworkIdentityComponent& net) {
+            if (net.net_id != 0) {
+                net_to_entity.emplace(net.net_id, e);
+            }
+        });
+
+    for (uint32_t rid : pending_removals_) {
+        if (rid == skip_predicted_net_id) {
+            continue;
+        }
+        auto it = net_to_entity.find(rid);
+        if (it != net_to_entity.end() && world.is_alive(it->second)) {
+            world.destroy_entity(it->second);
+            net_to_entity.erase(it);
+        }
+    }
+    pending_removals_.clear();
+    for (uint32_t rid : removed) {
+        if (rid == skip_predicted_net_id) {
+            continue;
+        }
+        auto it = net_to_entity.find(rid);
+        if (it != net_to_entity.end() && world.is_alive(it->second)) {
+            world.destroy_entity(it->second);
+            net_to_entity.erase(it);
+        }
+    }
+
+    for (const NetEntityState& s : sampled) {
+        if (s.net_id == 0 || s.net_id == skip_predicted_net_id) {
+            continue;
+        }
+        ecs::Entity target = ecs::Entity::null();
+        auto it = net_to_entity.find(s.net_id);
+        if (it != net_to_entity.end() && world.is_alive(it->second)) {
+            target = it->second;
+        } else {
+            target = world.create_entity();
+            ecs::NetworkIdentityComponent nid{};
+            nid.net_id = s.net_id;
+            nid.replicated = true;
+            world.add_component<ecs::NetworkIdentityComponent>(target, nid);
+            world.add_component<ecs::TransformComponent>(target, ecs::TransformComponent{});
+            net_to_entity.emplace(s.net_id, target);
+        }
+
+        if (auto* xf = world.get<ecs::TransformComponent>(target)) {
+            xf->position = s.position;
+            xf->rotation = s.rotation;
+            xf->dirty = true;
+        }
+        if (auto* rb = world.get<ecs::RigidBodyDescComponent>(target)) {
+            rb->linear_velocity = s.velocity;
+        }
+    }
+}
+
+} // namespace stratum::network

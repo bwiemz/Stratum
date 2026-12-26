@@ -1,0 +1,1098 @@
+#include "stratum/rhi/vk_device.hpp"
+#include "stratum/core/log.hpp"
+#include "stratum/core/memory.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <format>
+#include <limits>
+#include <string_view>
+#include <vector>
+
+namespace stratum::rhi {
+
+namespace {
+
+std::string vk_err_str(VkResult res) {
+    return std::format("VkResult({})", static_cast<int32_t>(res));
+}
+
+bool contains_cstr(const std::vector<const char*>& list, const char* needle) {
+    for (const char* item : list) {
+        if (std::strcmp(item, needle) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+// --- GpuAllocator ---
+
+GpuAllocator::~GpuAllocator() {
+    shutdown();
+}
+
+void GpuAllocator::init(const VkDispatchTable* vk,
+                        VkPhysicalDevice physical_device,
+                        VkDevice device,
+                        bool has_memory_budget,
+                        bool enable_bda,
+                        uint64_t initial_slab_bytes,
+                        uint64_t slab_bytes) {
+    shutdown();
+    vk_ = vk;
+    physical_device_ = physical_device;
+    device_ = device;
+    has_memory_budget_ = has_memory_budget;
+    enable_bda_ = enable_bda;
+    initial_slab_bytes_ = std::max<uint64_t>(initial_slab_bytes, 64ULL * 1024ULL);
+    slab_bytes_ = std::max<uint64_t>(slab_bytes, initial_slab_bytes_);
+
+    if (vk_ && vk_->get_physical_device_memory_properties && physical_device_) {
+        vk_->get_physical_device_memory_properties(physical_device_, &mem_props_);
+    }
+}
+
+void GpuAllocator::shutdown() noexcept {
+    if (vk_ && device_) {
+        for (Slab& slab : slabs_) {
+            if (slab.mapped && vk_->unmap_memory) {
+                vk_->unmap_memory(device_, slab.memory);
+                slab.mapped = nullptr;
+            }
+            if (slab.memory != VK_NULL_HANDLE && vk_->free_memory) {
+                vk_->free_memory(device_, slab.memory, nullptr);
+                slab.memory = VK_NULL_HANDLE;
+            }
+        }
+    }
+    slabs_.clear();
+    used_bytes_ = 0;
+    peak_used_bytes_ = 0;
+    allocated_bytes_ = 0;
+    vk_ = nullptr;
+    physical_device_ = VK_NULL_HANDLE;
+    device_ = VK_NULL_HANDLE;
+}
+
+Result<uint32_t> GpuAllocator::find_memory_type(uint32_t type_bits,
+                                                VkMemoryPropertyFlags required_flags,
+                                                VkMemoryPropertyFlags preferred_flags) const {
+    uint32_t fallback = UINT32_MAX;
+    for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) == 0) {
+            continue;
+        }
+        const VkMemoryPropertyFlags flags = mem_props_.memoryTypes[i].propertyFlags;
+        if ((flags & required_flags) == required_flags) {
+            if ((flags & preferred_flags) == preferred_flags) {
+                return i;
+            }
+            if (fallback == UINT32_MAX) {
+                fallback = i;
+            }
+        }
+    }
+    if (fallback != UINT32_MAX) {
+        return fallback;
+    }
+    return std::unexpected(make_error(ErrorCode::OutOfMemory,
+                                      "No suitable Vulkan memory type found"));
+}
+
+Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
+                                          VkMemoryPropertyFlags required_flags,
+                                          VkMemoryPropertyFlags preferred_flags) {
+    if (!vk_ || !device_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuAllocator not initialized"));
+    }
+
+    auto type_res = find_memory_type(reqs.memoryTypeBits, required_flags, preferred_flags);
+    if (!type_res) {
+        return std::unexpected(type_res.error());
+    }
+    const uint32_t mem_type = *type_res;
+    const VkDeviceSize align = std::max<VkDeviceSize>(reqs.alignment, 16ULL);
+    const VkDeviceSize alloc_size = std::max<VkDeviceSize>(reqs.size, 1ULL);
+
+    // Search existing slabs of matching memory type
+    for (uint32_t si = 0; si < slabs_.size(); ++si) {
+        Slab& slab = slabs_[si];
+        if (slab.memory_type_index != mem_type) {
+            continue;
+        }
+        for (size_t ri = 0; ri < slab.free_ranges.size(); ++ri) {
+            const FreeRange fr = slab.free_ranges[ri];
+            const VkDeviceSize aligned_off = stratum::align_up(fr.offset, align);
+            const VkDeviceSize pad = aligned_off - fr.offset;
+            if (fr.size >= pad + alloc_size) {
+                // Consume [aligned_off, aligned_off + alloc_size)
+                const VkDeviceSize tail_off = aligned_off + alloc_size;
+                const VkDeviceSize tail_size = (fr.offset + fr.size) - tail_off;
+
+                slab.free_ranges.erase(slab.free_ranges.begin() + static_cast<ptrdiff_t>(ri));
+                if (pad > 0) {
+                    slab.free_ranges.insert(slab.free_ranges.begin() + static_cast<ptrdiff_t>(ri),
+                                            FreeRange{fr.offset, pad});
+                    ++ri;
+                }
+                if (tail_size > 0) {
+                    slab.free_ranges.insert(slab.free_ranges.begin() + static_cast<ptrdiff_t>(ri),
+                                            FreeRange{tail_off, tail_size});
+                }
+
+                used_bytes_ += alloc_size;
+                peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes_);
+
+                GpuAllocation out{};
+                out.memory = slab.memory;
+                out.offset = aligned_off;
+                out.size = alloc_size;
+                out.memory_type_index = mem_type;
+                out.slab_index = si;
+                if (slab.mapped) {
+                    out.mapped = static_cast<uint8_t*>(slab.mapped) + aligned_off;
+                }
+                return out;
+            }
+        }
+    }
+
+    // Allocate a new slab: lean initial slab on first allocation for this type, larger slabs thereafter
+    bool has_type_slab = false;
+    for (const Slab& s : slabs_) {
+        if (s.memory_type_index == mem_type) {
+            has_type_slab = true;
+            break;
+        }
+    }
+    const uint64_t target_slab = has_type_slab ? slab_bytes_ : initial_slab_bytes_;
+    const VkDeviceSize new_slab_size = std::max<VkDeviceSize>(
+        target_slab, stratum::align_up(alloc_size, 4096ULL));
+
+    auto raw_res = alloc_raw(new_slab_size, mem_type,
+                             (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0);
+    if (!raw_res) {
+        return std::unexpected(raw_res.error());
+    }
+
+    Slab slab{};
+    slab.memory = raw_res->memory;
+    slab.size = new_slab_size;
+    slab.memory_type_index = mem_type;
+    slab.heap_index = mem_props_.memoryTypes[mem_type].heapIndex;
+    slab.host_visible = (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    slab.mapped = raw_res->mapped;
+
+    if (new_slab_size > alloc_size) {
+        slab.free_ranges.push_back(FreeRange{alloc_size, new_slab_size - alloc_size});
+    }
+
+    const uint32_t si = static_cast<uint32_t>(slabs_.size());
+    slabs_.push_back(std::move(slab));
+
+    // alloc_raw already added new_slab_size to allocated_bytes_
+    used_bytes_ += alloc_size;
+    peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes_);
+
+    GpuAllocation out{};
+    out.memory = slabs_[si].memory;
+    out.offset = 0;
+    out.size = alloc_size;
+    out.memory_type_index = mem_type;
+    out.slab_index = si;
+    out.mapped = slabs_[si].mapped;
+    return out;
+}
+
+void GpuAllocator::free(const GpuAllocation& alloc) noexcept {
+    if (!alloc.is_valid() || alloc.slab_index >= slabs_.size()) {
+        return;
+    }
+    Slab& slab = slabs_[alloc.slab_index];
+    if (slab.memory != alloc.memory) {
+        return;
+    }
+
+    if (used_bytes_ >= alloc.size) {
+        used_bytes_ -= alloc.size;
+    } else {
+        used_bytes_ = 0;
+    }
+
+    // Insert free range sorted by offset and coalesce neighbors
+    FreeRange freed{alloc.offset, alloc.size};
+    auto it = std::lower_bound(slab.free_ranges.begin(), slab.free_ranges.end(), freed.offset,
+                               [](const FreeRange& r, VkDeviceSize off) { return r.offset < off; });
+    it = slab.free_ranges.insert(it, freed);
+
+    // Coalesce with next
+    if (it + 1 != slab.free_ranges.end() && it->offset + it->size == (it + 1)->offset) {
+        it->size += (it + 1)->size;
+        slab.free_ranges.erase(it + 1);
+    }
+    // Coalesce with previous
+    if (it != slab.free_ranges.begin() && (it - 1)->offset + (it - 1)->size == it->offset) {
+        (it - 1)->size += it->size;
+        slab.free_ranges.erase(it);
+    }
+}
+
+Result<GpuAllocation> GpuAllocator::alloc_raw(VkDeviceSize size,
+                                              uint32_t memory_type_index,
+                                              bool map_memory) {
+    if (!vk_ || !device_ || size == 0) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid alloc_raw call"));
+    }
+
+    VkMemoryAllocateFlagsInfo flags_info{};
+    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.pNext = enable_bda_ ? &flags_info : nullptr;
+    alloc_info.allocationSize = size;
+    alloc_info.memoryTypeIndex = memory_type_index;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    const VkResult res = vk_->allocate_memory(device_, &alloc_info, nullptr, &mem);
+    if (res != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::OutOfMemory,
+                                          "vkAllocateMemory failed: " + vk_err_str(res)));
+    }
+
+    void* mapped = nullptr;
+    if (map_memory) {
+        const VkResult map_res = vk_->map_memory(device_, mem, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (map_res != VK_SUCCESS) {
+            vk_->free_memory(device_, mem, nullptr);
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "vkMapMemory failed: " + vk_err_str(map_res)));
+        }
+    }
+
+    allocated_bytes_ += size;
+
+    GpuAllocation out{};
+    out.memory = mem;
+    out.offset = 0;
+    out.size = size;
+    out.memory_type_index = memory_type_index;
+    out.slab_index = UINT32_MAX;
+    out.mapped = mapped;
+    return out;
+}
+
+void GpuAllocator::free_raw(const GpuAllocation& alloc) noexcept {
+    if (!vk_ || !device_ || !alloc.is_valid() || alloc.slab_index != UINT32_MAX) {
+        return;
+    }
+    if (alloc.mapped && vk_->unmap_memory) {
+        vk_->unmap_memory(device_, alloc.memory);
+    }
+    vk_->free_memory(device_, alloc.memory, nullptr);
+    if (allocated_bytes_ >= alloc.size) {
+        allocated_bytes_ -= alloc.size;
+    } else {
+        allocated_bytes_ = 0;
+    }
+}
+
+VramStats GpuAllocator::query_vram_stats() const {
+    VramStats stats{};
+    stats.tracked_used_bytes = used_bytes_;
+    stats.tracked_peak_bytes = peak_used_bytes_;
+    stats.tracked_allocated_bytes = allocated_bytes_;
+
+    if (has_memory_budget_ && vk_ && vk_->get_physical_device_memory_properties2 && physical_device_) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+
+        VkPhysicalDeviceMemoryProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        props2.pNext = &budget;
+
+        vk_->get_physical_device_memory_properties2(physical_device_, &props2);
+
+        for (uint32_t h = 0; h < props2.memoryProperties.memoryHeapCount; ++h) {
+            if ((props2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                stats.driver_usage_bytes += budget.heapUsage[h];
+                stats.driver_budget_bytes += budget.heapBudget[h];
+            }
+        }
+    } else {
+        stats.driver_usage_bytes = allocated_bytes_;
+        for (uint32_t h = 0; h < mem_props_.memoryHeapCount; ++h) {
+            if ((mem_props_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                stats.driver_budget_bytes += mem_props_.memoryHeaps[h].size;
+            }
+        }
+    }
+    return stats;
+}
+
+// --- VkContext ---
+
+VkContext::~VkContext() {
+    shutdown();
+}
+
+Status VkContext::init_instance(const VkContextConfig& config) {
+    shutdown();
+    config_ = config;
+
+    if (auto st = vk_.load_global(); !st) {
+        return st;
+    }
+
+    uint32_t layer_count = 0;
+    vk_.enumerate_instance_layer_properties(&layer_count, nullptr);
+    std::vector<VkLayerProperties> avail_layers(layer_count);
+    if (layer_count > 0) {
+        vk_.enumerate_instance_layer_properties(&layer_count, avail_layers.data());
+    }
+
+    std::vector<const char*> enabled_layers;
+    if (config_.enable_validation) {
+        constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+        bool found = false;
+        for (const VkLayerProperties& lp : avail_layers) {
+            if (std::string_view(lp.layerName) == kValidationLayer) {
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            enabled_layers.push_back(kValidationLayer);
+        } else {
+            core::log_warn("RHI", "Validation layer {} not installed on host; continuing without it",
+                           kValidationLayer);
+        }
+    }
+
+    uint32_t ext_count = 0;
+    vk_.enumerate_instance_extension_properties(nullptr, &ext_count, nullptr);
+    std::vector<VkExtensionProperties> avail_exts(ext_count);
+    if (ext_count > 0) {
+        vk_.enumerate_instance_extension_properties(nullptr, &ext_count, avail_exts.data());
+    }
+
+    std::vector<const char*> enabled_exts;
+    for (const char* req : config_.instance_extensions) {
+        if (!contains_cstr(enabled_exts, req)) {
+            enabled_exts.push_back(req);
+        }
+    }
+    if (config_.enable_surface && !contains_cstr(enabled_exts, "VK_KHR_surface")) {
+        enabled_exts.push_back("VK_KHR_surface");
+    }
+
+    for (const char* req : enabled_exts) {
+        bool found = false;
+        for (const VkExtensionProperties& ep : avail_exts) {
+            if (std::string_view(ep.extensionName) == req) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return std::unexpected(make_error(ErrorCode::Unsupported,
+                                              std::string("Missing required Vulkan instance extension: ") + req));
+        }
+    }
+
+    uint32_t api_version = VK_API_VERSION_1_3;
+    if (vk_.enumerate_instance_version) {
+        uint32_t loader_ver = 0;
+        if (vk_.enumerate_instance_version(&loader_ver) == VK_SUCCESS && loader_ver < VK_API_VERSION_1_3) {
+            return std::unexpected(make_error(ErrorCode::Unsupported,
+                                              "Vulkan 1.3+ loader required"));
+        }
+    }
+
+    VkApplicationInfo app_info{};
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = config_.app_name.c_str();
+    app_info.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+    app_info.pEngineName = "Stratum";
+    app_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+    app_info.apiVersion = api_version;
+
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app_info;
+    ci.enabledLayerCount = static_cast<uint32_t>(enabled_layers.size());
+    ci.ppEnabledLayerNames = enabled_layers.empty() ? nullptr : enabled_layers.data();
+    ci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+    ci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
+
+    const VkResult res = vk_.create_instance(&ci, nullptr, &instance_);
+    if (res != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateInstance failed: " + vk_err_str(res)));
+    }
+
+    return vk_.load_instance(instance_, config_.enable_surface);
+}
+
+Status VkContext::init_device(VkSurfaceKHR surface) {
+    if (!instance_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "init_device called before init_instance"));
+    }
+
+    uint32_t phys_count = 0;
+    vk_.enumerate_physical_devices(instance_, &phys_count, nullptr);
+    if (phys_count == 0) {
+        return std::unexpected(make_error(ErrorCode::Unsupported, "No Vulkan physical devices found"));
+    }
+    std::vector<VkPhysicalDevice> phys_devs(phys_count);
+    vk_.enumerate_physical_devices(instance_, &phys_count, phys_devs.data());
+
+    struct Candidate {
+        VkPhysicalDevice dev = VK_NULL_HANDLE;
+        VkPhysicalDeviceProperties props{};
+        uint32_t queue_family = UINT32_MAX;
+        bool has_mem_budget = false;
+        bool has_swapchain = false;
+        bool has_bindless_textures = false;
+        bool has_dyn_sampled_array = false;
+        int32_t score = -1;
+    };
+
+    Candidate best{};
+    for (VkPhysicalDevice pd : phys_devs) {
+        VkPhysicalDeviceProperties props{};
+        vk_.get_physical_device_properties(pd, &props);
+        if (props.apiVersion < VK_API_VERSION_1_3) {
+            continue;
+        }
+
+        VkPhysicalDeviceVulkan11Features f11{};
+        f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        f11.pNext = &f12;
+        VkPhysicalDeviceVulkan13Features f13{};
+        f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        f12.pNext = &f13;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f11;
+
+        vk_.get_physical_device_features2(pd, &f2);
+
+        if (!f11.shaderDrawParameters ||
+            !f12.drawIndirectCount ||
+            !f12.descriptorIndexing ||
+            !f12.bufferDeviceAddress ||
+            !f13.synchronization2 ||
+            !f13.dynamicRendering) {
+            continue;
+        }
+
+        uint32_t qf_count = 0;
+        vk_.get_physical_device_queue_family_properties(pd, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vk_.get_physical_device_queue_family_properties(pd, &qf_count, qfs.data());
+
+        uint32_t chosen_qf = UINT32_MAX;
+        for (uint32_t q = 0; q < qf_count; ++q) {
+            const VkQueueFlags req = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((qfs[q].queueFlags & req) != req || qfs[q].queueCount == 0) {
+                continue;
+            }
+            if (surface != VK_NULL_HANDLE) {
+                VkBool32 present_supported = VK_FALSE;
+                vk_.get_physical_device_surface_support_khr(pd, q, surface, &present_supported);
+                if (!present_supported) {
+                    continue;
+                }
+            }
+            chosen_qf = q;
+            break;
+        }
+        if (chosen_qf == UINT32_MAX) {
+            continue;
+        }
+
+        uint32_t dext_count = 0;
+        vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, nullptr);
+        std::vector<VkExtensionProperties> dexts(dext_count);
+        if (dext_count > 0) {
+            vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, dexts.data());
+        }
+
+        bool has_mem_budget = false;
+        bool has_swapchain = false;
+        for (const VkExtensionProperties& ep : dexts) {
+            const std::string_view name(ep.extensionName);
+            if (name == "VK_EXT_memory_budget") has_mem_budget = true;
+            if (name == "VK_KHR_swapchain") has_swapchain = true;
+        }
+        if (surface != VK_NULL_HANDLE && !has_swapchain) {
+            continue;
+        }
+
+        const bool bindless_ok =
+            f12.shaderSampledImageArrayNonUniformIndexing &&
+            f12.descriptorBindingSampledImageUpdateAfterBind &&
+            f12.descriptorBindingPartiallyBound &&
+            f12.descriptorBindingVariableDescriptorCount &&
+            f12.runtimeDescriptorArray;
+
+        int32_t score = 0;
+        switch (props.deviceType) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   score = 10000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: score = 1000; break;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    score = 100; break;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU:            score = 10; break;
+            default:                                     score = 1; break;
+        }
+        if (has_mem_budget) score += 50;
+        if (bindless_ok) score += 25;
+
+        if (score > best.score) {
+            best = Candidate{
+                pd, props, chosen_qf, has_mem_budget, has_swapchain,
+                bindless_ok, f2.features.shaderSampledImageArrayDynamicIndexing != 0, score
+            };
+        }
+    }
+
+    if (best.dev == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "No Vulkan 1.3 GPU supporting dynamicRendering, synchronization2, and drawIndirectCount found"));
+    }
+
+    physical_device_ = best.dev;
+    device_props_ = best.props;
+    graphics_queue_family_ = best.queue_family;
+    has_memory_budget_ = best.has_mem_budget;
+    has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
+    has_bindless_textures_ = best.has_bindless_textures;
+
+    if (!has_memory_budget_) {
+        core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
+                       device_props_.deviceName);
+    }
+
+    std::vector<const char*> device_exts;
+    if (has_swapchain_) {
+        device_exts.push_back("VK_KHR_swapchain");
+    }
+    if (has_memory_budget_) {
+        device_exts.push_back("VK_EXT_memory_budget");
+    }
+
+    const float queue_prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = graphics_queue_family_;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &queue_prio;
+
+    VkPhysicalDeviceVulkan11Features en11{};
+    en11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    en11.shaderDrawParameters = VK_TRUE;
+
+    VkPhysicalDeviceVulkan12Features en12{};
+    en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    en12.drawIndirectCount = VK_TRUE;
+    en12.descriptorIndexing = VK_TRUE;
+    en12.bufferDeviceAddress = VK_TRUE;
+    if (has_bindless_textures_) {
+        en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        en12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        en12.descriptorBindingPartiallyBound = VK_TRUE;
+        en12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        en12.runtimeDescriptorArray = VK_TRUE;
+    }
+    en11.pNext = &en12;
+
+    VkPhysicalDeviceVulkan13Features en13{};
+    en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    en13.synchronization2 = VK_TRUE;
+    en13.dynamicRendering = VK_TRUE;
+    en12.pNext = &en13;
+
+    VkPhysicalDeviceFeatures2 en2{};
+    en2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    en2.pNext = &en11;
+    en2.features.multiDrawIndirect = VK_TRUE;
+    en2.features.drawIndirectFirstInstance = VK_TRUE;
+    en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
+
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &en2;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
+    dci.ppEnabledExtensionNames = device_exts.empty() ? nullptr : device_exts.data();
+
+    const VkResult res = vk_.create_device(physical_device_, &dci, nullptr, &device_);
+    if (res != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateDevice failed: " + vk_err_str(res)));
+    }
+
+    if (auto st = vk_.load_device(device_, has_swapchain_); !st) {
+        return st;
+    }
+
+    vk_.get_device_queue(device_, graphics_queue_family_, 0, &graphics_queue_);
+
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = graphics_queue_family_;
+    if (const VkResult r = vk_.create_command_pool(device_, &cpci, nullptr, &immediate_pool_); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateCommandPool(immediate) failed: " + vk_err_str(r)));
+    }
+
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (const VkResult r = vk_.create_fence(device_, &fci, nullptr, &immediate_fence_); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateFence(immediate) failed: " + vk_err_str(r)));
+    }
+
+    allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
+                    config_.initial_slab_bytes, config_.slab_bytes);
+
+    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns)",
+                   device_props_.deviceName, device_props_.limits.timestampPeriod);
+    return {};
+}
+
+Status VkContext::init(const VkContextConfig& config) {
+    if (auto st = init_instance(config); !st) {
+        return st;
+    }
+    return init_device(VK_NULL_HANDLE);
+}
+
+void VkContext::shutdown() noexcept {
+    if (device_ != VK_NULL_HANDLE) {
+        if (vk_.device_wait_idle) {
+            vk_.device_wait_idle(device_);
+        }
+        if (immediate_fence_ != VK_NULL_HANDLE && vk_.destroy_fence) {
+            vk_.destroy_fence(device_, immediate_fence_, nullptr);
+            immediate_fence_ = VK_NULL_HANDLE;
+        }
+        if (immediate_pool_ != VK_NULL_HANDLE && vk_.destroy_command_pool) {
+            vk_.destroy_command_pool(device_, immediate_pool_, nullptr);
+            immediate_pool_ = VK_NULL_HANDLE;
+        }
+        allocator_.shutdown();
+        if (vk_.destroy_device) {
+            vk_.destroy_device(device_, nullptr);
+        }
+        device_ = VK_NULL_HANDLE;
+    }
+    if (instance_ != VK_NULL_HANDLE) {
+        if (vk_.destroy_instance) {
+            vk_.destroy_instance(instance_, nullptr);
+        }
+        instance_ = VK_NULL_HANDLE;
+    }
+    vk_.unload();
+    physical_device_ = VK_NULL_HANDLE;
+    graphics_queue_ = VK_NULL_HANDLE;
+    graphics_queue_family_ = UINT32_MAX;
+    has_memory_budget_ = false;
+    has_swapchain_ = false;
+    has_bindless_textures_ = false;
+}
+
+Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,
+                                           VkBufferUsageFlags usage,
+                                           VkMemoryPropertyFlags required_mem_flags,
+                                           VkMemoryPropertyFlags preferred_mem_flags) {
+    if (!device_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "VkContext not initialized"));
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = std::max<VkDeviceSize>(size, 16ULL);
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buffer = VK_NULL_HANDLE;
+    const VkResult res = vk_.create_buffer(device_, &bci, nullptr, &buffer);
+    if (res != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateBuffer failed: " + vk_err_str(res)));
+    }
+
+    VkMemoryRequirements reqs{};
+    vk_.get_buffer_memory_requirements(device_, buffer, &reqs);
+
+    auto alloc_res = allocator_.alloc(reqs, required_mem_flags, preferred_mem_flags);
+    if (!alloc_res) {
+        vk_.destroy_buffer(device_, buffer, nullptr);
+        return std::unexpected(alloc_res.error());
+    }
+
+    const VkResult bind_res = vk_.bind_buffer_memory(device_, buffer, alloc_res->memory, alloc_res->offset);
+    if (bind_res != VK_SUCCESS) {
+        allocator_.free(*alloc_res);
+        vk_.destroy_buffer(device_, buffer, nullptr);
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkBindBufferMemory failed: " + vk_err_str(bind_res)));
+    }
+
+    GpuBuffer out{};
+    out.buffer = buffer;
+    out.alloc = *alloc_res;
+    out.size = bci.size;
+    out.usage = usage;
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 && vk_.get_buffer_device_address) {
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer = buffer;
+        out.device_address = vk_.get_buffer_device_address(device_, &bdai);
+    }
+    return out;
+}
+
+void VkContext::destroy_buffer(GpuBuffer& buf) noexcept {
+    if (!device_ || buf.buffer == VK_NULL_HANDLE) {
+        buf = GpuBuffer{};
+        return;
+    }
+    if (vk_.destroy_buffer) {
+        vk_.destroy_buffer(device_, buf.buffer, nullptr);
+    }
+    allocator_.free(buf.alloc);
+    buf = GpuBuffer{};
+}
+
+Result<GpuImage> VkContext::create_image(uint32_t width,
+                                         uint32_t height,
+                                         VkFormat format,
+                                         VkImageUsageFlags usage,
+                                         VkImageAspectFlags aspect,
+                                         VkMemoryPropertyFlags mem_flags) {
+    return create_image_ex(width, height, 1, 1, format, usage, aspect, VK_IMAGE_VIEW_TYPE_2D, mem_flags);
+}
+
+Result<GpuImage> VkContext::create_image_ex(uint32_t width,
+                                            uint32_t height,
+                                            uint32_t depth,
+                                            uint32_t mip_levels,
+                                            VkFormat format,
+                                            VkImageUsageFlags usage,
+                                            VkImageAspectFlags aspect,
+                                            VkImageViewType view_type,
+                                            VkMemoryPropertyFlags mem_flags) {
+    if (!device_ || width == 0 || height == 0 || depth == 0) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid create_image_ex arguments"));
+    }
+
+    const uint32_t mips = std::max<uint32_t>(mip_levels, 1u);
+    const VkImageType img_type = (view_type == VK_IMAGE_VIEW_TYPE_3D || depth > 1)
+        ? VK_IMAGE_TYPE_3D
+        : VK_IMAGE_TYPE_2D;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = img_type;
+    ici.format = format;
+    ici.extent = VkExtent3D{width, height, depth};
+    ici.mipLevels = mips;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage image = VK_NULL_HANDLE;
+    if (const VkResult r = vk_.create_image(device_, &ici, nullptr, &image); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateImage failed: " + vk_err_str(r)));
+    }
+
+    VkMemoryRequirements reqs{};
+    vk_.get_image_memory_requirements(device_, image, &reqs);
+
+    auto alloc_res = allocator_.alloc(reqs, mem_flags, mem_flags);
+    if (!alloc_res) {
+        vk_.destroy_image(device_, image, nullptr);
+        return std::unexpected(alloc_res.error());
+    }
+
+    if (const VkResult r = vk_.bind_image_memory(device_, image, alloc_res->memory, alloc_res->offset); r != VK_SUCCESS) {
+        allocator_.free(*alloc_res);
+        vk_.destroy_image(device_, image, nullptr);
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkBindImageMemory failed: " + vk_err_str(r)));
+    }
+
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = image;
+    ivci.viewType = view_type;
+    ivci.format = format;
+    ivci.components = VkComponentMapping{
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY
+    };
+    ivci.subresourceRange = VkImageSubresourceRange{aspect, 0, mips, 0, 1};
+
+    VkImageView view = VK_NULL_HANDLE;
+    if (const VkResult r = vk_.create_image_view(device_, &ivci, nullptr, &view); r != VK_SUCCESS) {
+        allocator_.free(*alloc_res);
+        vk_.destroy_image(device_, image, nullptr);
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkCreateImageView failed: " + vk_err_str(r)));
+    }
+
+    GpuImage out{};
+    out.image = image;
+    out.view = view;
+    out.alloc = *alloc_res;
+    out.width = width;
+    out.height = height;
+    out.depth = depth;
+    out.mip_levels = mips;
+    out.format = format;
+    out.aspect = aspect;
+    out.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return out;
+}
+
+Status VkContext::upload_image_data(GpuImage& dst_image,
+                                    const void* pixel_data,
+                                    size_t byte_size,
+                                    bool generate_mipmaps) {
+    if (!device_ || !dst_image.is_valid() || !pixel_data || byte_size == 0) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid upload_image_data arguments"));
+    }
+
+    auto staging_res = create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!staging_res) {
+        return std::unexpected(staging_res.error());
+    }
+    GpuBuffer staging = *staging_res;
+    std::memcpy(staging.alloc.mapped, pixel_data, byte_size);
+
+    const bool do_mips = generate_mipmaps && dst_image.mip_levels > 1 && dst_image.depth == 1;
+    const VkImageLayout old_layout = dst_image.layout;
+
+    Status st = immediate_submit([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier2 to_dst{};
+        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        to_dst.srcAccessMask = VK_ACCESS_2_NONE;
+        to_dst.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        to_dst.oldLayout = old_layout;
+        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.image = dst_image.image;
+        to_dst.subresourceRange = VkImageSubresourceRange{dst_image.aspect, 0, dst_image.mip_levels, 0, 1};
+
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &to_dst;
+        vk_.cmd_pipeline_barrier2(cmd, &dep);
+
+        VkBufferImageCopy region{};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource = VkImageSubresourceLayers{dst_image.aspect, 0, 0, 1};
+        region.imageOffset = VkOffset3D{0, 0, 0};
+        region.imageExtent = VkExtent3D{dst_image.width, dst_image.height, dst_image.depth};
+        vk_.cmd_copy_buffer_to_image(cmd, staging.buffer, dst_image.image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        if (do_mips) {
+            int32_t mip_w = static_cast<int32_t>(dst_image.width);
+            int32_t mip_h = static_cast<int32_t>(dst_image.height);
+
+            for (uint32_t i = 1; i < dst_image.mip_levels; ++i) {
+                VkImageMemoryBarrier2 src_bar{};
+                src_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                src_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                src_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                src_bar.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                src_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                src_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                src_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                src_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                src_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                src_bar.image = dst_image.image;
+                src_bar.subresourceRange = VkImageSubresourceRange{dst_image.aspect, i - 1, 1, 0, 1};
+
+                VkDependencyInfo dep_src{};
+                dep_src.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_src.imageMemoryBarrierCount = 1;
+                dep_src.pImageMemoryBarriers = &src_bar;
+                vk_.cmd_pipeline_barrier2(cmd, &dep_src);
+
+                const int32_t next_w = std::max<int32_t>(1, mip_w / 2);
+                const int32_t next_h = std::max<int32_t>(1, mip_h / 2);
+
+                VkImageBlit blit{};
+                blit.srcSubresource = VkImageSubresourceLayers{dst_image.aspect, i - 1, 0, 1};
+                blit.srcOffsets[0] = VkOffset3D{0, 0, 0};
+                blit.srcOffsets[1] = VkOffset3D{mip_w, mip_h, 1};
+                blit.dstSubresource = VkImageSubresourceLayers{dst_image.aspect, i, 0, 1};
+                blit.dstOffsets[0] = VkOffset3D{0, 0, 0};
+                blit.dstOffsets[1] = VkOffset3D{next_w, next_h, 1};
+
+                vk_.cmd_blit_image(cmd,
+                                  dst_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dst_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  1, &blit, VK_FILTER_LINEAR);
+
+                VkImageMemoryBarrier2 done_bar{};
+                done_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                done_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                done_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                done_bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                done_bar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                done_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                done_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                done_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                done_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                done_bar.image = dst_image.image;
+                done_bar.subresourceRange = VkImageSubresourceRange{dst_image.aspect, i - 1, 1, 0, 1};
+
+                VkDependencyInfo dep_done{};
+                dep_done.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_done.imageMemoryBarrierCount = 1;
+                dep_done.pImageMemoryBarriers = &done_bar;
+                vk_.cmd_pipeline_barrier2(cmd, &dep_done);
+
+                mip_w = next_w;
+                mip_h = next_h;
+            }
+
+            VkImageMemoryBarrier2 last_bar{};
+            last_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            last_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            last_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            last_bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            last_bar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            last_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            last_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            last_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            last_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            last_bar.image = dst_image.image;
+            last_bar.subresourceRange = VkImageSubresourceRange{dst_image.aspect, dst_image.mip_levels - 1, 1, 0, 1};
+
+            VkDependencyInfo dep_last{};
+            dep_last.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_last.imageMemoryBarrierCount = 1;
+            dep_last.pImageMemoryBarriers = &last_bar;
+            vk_.cmd_pipeline_barrier2(cmd, &dep_last);
+        } else {
+            VkImageMemoryBarrier2 to_ro{};
+            to_ro.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_ro.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            to_ro.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_ro.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            to_ro.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_ro.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_ro.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_ro.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro.image = dst_image.image;
+            to_ro.subresourceRange = VkImageSubresourceRange{dst_image.aspect, 0, dst_image.mip_levels, 0, 1};
+
+            VkDependencyInfo dep_ro{};
+            dep_ro.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_ro.imageMemoryBarrierCount = 1;
+            dep_ro.pImageMemoryBarriers = &to_ro;
+            vk_.cmd_pipeline_barrier2(cmd, &dep_ro);
+        }
+    });
+
+    destroy_buffer(staging);
+    if (st) {
+        dst_image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    return st;
+}
+
+void VkContext::destroy_image(GpuImage& img) noexcept {
+    if (!device_) {
+        img = GpuImage{};
+        return;
+    }
+    if (img.view != VK_NULL_HANDLE && vk_.destroy_image_view) {
+        vk_.destroy_image_view(device_, img.view, nullptr);
+    }
+    if (img.image != VK_NULL_HANDLE && vk_.destroy_image) {
+        vk_.destroy_image(device_, img.image, nullptr);
+    }
+    allocator_.free(img.alloc);
+    img = GpuImage{};
+}
+
+Status VkContext::immediate_submit(const std::function<void(VkCommandBuffer)>& fn) {
+    if (!device_ || !immediate_pool_ || !immediate_fence_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "VkContext not initialized"));
+    }
+
+    vk_.reset_fences(device_, 1, &immediate_fence_);
+    vk_.reset_command_pool(device_, immediate_pool_, 0);
+
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = immediate_pool_;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (const VkResult r = vk_.allocate_command_buffers(device_, &cbai, &cmd); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkAllocateCommandBuffers(immediate) failed: " + vk_err_str(r)));
+    }
+
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_.begin_command_buffer(cmd, &cbbi);
+
+    fn(cmd);
+
+    vk_.end_command_buffer(cmd);
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+
+    if (const VkResult r = vk_.queue_submit(graphics_queue_, 1, &si, immediate_fence_); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkQueueSubmit(immediate) failed: " + vk_err_str(r)));
+    }
+
+    if (const VkResult r = vk_.wait_for_fences(device_, 1, &immediate_fence_, VK_TRUE, UINT64_MAX); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkWaitForFences(immediate) failed: " + vk_err_str(r)));
+    }
+
+    return {};
+}
+
+} // namespace stratum::rhi

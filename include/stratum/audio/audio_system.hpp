@@ -1,0 +1,116 @@
+#pragma once
+
+#include "stratum/audio/audio_mixer.hpp"
+#include "stratum/audio/audio_stream.hpp"
+#include "stratum/audio/audio_types.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace stratum::audio {
+
+// Public header intentionally excludes <SDL3/SDL.h> to preserve vk_abi.hpp isolation.
+class AudioSystem {
+public:
+    AudioSystem() = default;
+    ~AudioSystem();
+
+    AudioSystem(const AudioSystem&) = delete;
+    AudioSystem& operator=(const AudioSystem&) = delete;
+    AudioSystem(AudioSystem&&) = delete;
+    AudioSystem& operator=(AudioSystem&&) = delete;
+
+    [[nodiscard]] Status init(const AudioConfig& config = {});
+    void shutdown() noexcept;
+
+    // Clip asset management
+    [[nodiscard]] Result<ClipId> load_clip(std::string_view uri,
+                                           const std::filesystem::path& base_dir = {});
+    ClipId register_clip(std::string_view uri, AudioClip clip);
+    [[nodiscard]] Result<ClipId> register_stream_asset(std::string_view uri,
+                                                       const std::filesystem::path& base_dir = {});
+    [[nodiscard]] const AudioClip* get_clip(ClipId id) const noexcept;
+    [[nodiscard]] std::optional<ClipId> find_clip_id(std::string_view uri) const noexcept;
+    bool unload_clip(ClipId id) noexcept;
+    [[nodiscard]] size_t clip_count() const noexcept { return clips_.size(); }
+
+    // Direct playback API
+    [[nodiscard]] VoiceHandle play_clip(ClipId clip_id,
+                                        float volume = 1.0f,
+                                        float pitch = 1.0f,
+                                        bool looping = false,
+                                        bool spatial = false,
+                                        Vec3 position = Vec3::zero(),
+                                        Vec3 velocity = Vec3::zero(),
+                                        float min_distance = 1.0f,
+                                        float max_distance = 50.0f);
+
+    [[nodiscard]] Result<VoiceHandle> play_stream(const std::filesystem::path& wav_path,
+                                                  float volume = 1.0f,
+                                                  float pitch = 1.0f,
+                                                  bool looping = false,
+                                                  bool spatial = false,
+                                                  Vec3 position = Vec3::zero(),
+                                                  Vec3 velocity = Vec3::zero(),
+                                                  float min_distance = 1.0f,
+                                                  float max_distance = 50.0f);
+
+    void stop_voice(VoiceHandle handle);
+    void set_voice_pose(VoiceHandle handle, Vec3 position, Vec3 velocity = Vec3::zero());
+    void set_voice_gain(VoiceHandle handle, float volume, float pitch = 1.0f);
+    void set_listener_pose(const AudioPose& pose, float gain = 1.0f);
+    void set_master_volume(float volume);
+    [[nodiscard]] bool is_voice_active(VoiceHandle handle) const noexcept;
+
+    // ECS synchronization + main-thread streaming prefetch
+    void update(ecs::World& world, float dt);
+
+    // Deterministic audio rendering (used in headless mode and unit tests)
+    void render_frames(std::span<float> stereo_out, uint32_t frames) noexcept;
+
+    [[nodiscard]] AudioStats stats() const noexcept;
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] bool is_headless() const noexcept { return headless_; }
+    [[nodiscard]] bool is_hardware_device_active() const noexcept { return hardware_active_; }
+    [[nodiscard]] AudioMixer& mixer() noexcept { return mixer_; }
+    [[nodiscard]] const AudioMixer& mixer() const noexcept { return mixer_; }
+
+private:
+    struct StreamVoiceEntry {
+        VoiceHandle handle = kInvalidVoice;
+        std::unique_ptr<StreamingAudioSource> source;
+    };
+
+    struct TrackedEntityPos {
+        uint64_t entity_packed = 0;
+        Vec3 last_pos{0.0f, 0.0f, 0.0f};
+    };
+
+    void cleanup_finished_streams() noexcept;
+
+    AudioMixer mixer_;
+    void* sdl_device_handle_ = nullptr;
+    bool initialized_ = false;
+    bool headless_ = false;
+    bool hardware_active_ = false;
+    uint32_t sample_rate_ = kCanonicalSampleRate;
+
+    std::unordered_map<ClipId, AudioClip> clips_;
+    std::unordered_map<ClipId, std::filesystem::path> stream_paths_;
+    std::unordered_map<std::string, ClipId> uri_to_id_;
+    std::vector<StreamVoiceEntry> active_streams_;
+    std::unordered_map<uint64_t, Vec3> prev_entity_positions_;
+};
+
+} // namespace stratum::audio

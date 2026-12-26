@@ -1,0 +1,662 @@
+#include "stratum/animation/animation_system.hpp"
+#include "stratum/animation/blending.hpp"
+#include "stratum/animation/clip.hpp"
+#include "stratum/animation/gltf_skin.hpp"
+#include "stratum/animation/skeleton.hpp"
+#include "stratum/animation/skinning_gpu.hpp"
+#include "stratum/animation/state_machine.hpp"
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/mesh.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/vk_device.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numbers>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace stratum;
+using namespace stratum::animation;
+
+struct TempDirGuard {
+    fs::path path;
+    explicit TempDirGuard(std::string_view prefix) {
+        static uint64_t seq = 0;
+        path = fs::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(static_cast<long>(::getpid())) +
+                "_" + std::to_string(++seq));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+std::string base64_encode(const std::vector<uint8_t>& data) {
+    static constexpr char kChars[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    size_t i = 0;
+    while (i < data.size()) {
+        const uint32_t b0 = data[i++];
+        const bool has1 = i < data.size();
+        const uint32_t b1 = has1 ? data[i++] : 0;
+        const bool has2 = i < data.size();
+        const uint32_t b2 = has2 ? data[i++] : 0;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kChars[(triple >> 18) & 0x3Fu]);
+        out.push_back(kChars[(triple >> 12) & 0x3Fu]);
+        out.push_back(has1 ? kChars[(triple >> 6) & 0x3Fu] : '=');
+        out.push_back(has2 ? kChars[triple & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+float quat_dot(Quat a, Quat b) noexcept {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+Quat make_look_at_quat(Float3 pos, Float3 target) {
+    Vec3 fwd = normalize(Vec3(target) - Vec3(pos));
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    if (std::abs(dot(fwd, up)) > 0.99f) {
+        up = Vec3(0.0f, 0.0f, -1.0f);
+    }
+    Vec3 right = normalize(cross(fwd, up));
+    Vec3 cam_up = cross(right, fwd);
+    Vec3 z = -fwd;
+    const float m00 = right.x, m01 = cam_up.x, m02 = z.x;
+    const float m10 = right.y, m11 = cam_up.y, m12 = z.y;
+    const float m20 = right.z, m21 = cam_up.z, m22 = z.z;
+    const float tr = m00 + m11 + m22;
+    Quat q;
+    if (tr > 0.0f) {
+        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+        q = Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s);
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q = Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s);
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q = Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s);
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q = Quat((m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s);
+    }
+    return q.normalized();
+}
+
+// Builds a self-contained glTF 2.0 JSON with embedded base64 buffer:
+// - 4 vertices forming a vertical quad [(-0.5, 0, 0)..(0.5, 2, 0)] facing +Z
+// - 2 joints: Root (index 0, node 0) and Upper (index 1, node 1, child of 0, rest pos (0,1,0))
+// - 2 clips: "Idle" (joint 1 rot = 0) and "Run" (joint 0 pos (0,0,0)->(1,0,0), joint 1 rot 0->+90 deg Z)
+std::string build_rigged_gltf_json() {
+    std::vector<uint8_t> bin;
+    auto append_bytes = [&](const void* ptr, size_t sz) -> size_t {
+        const size_t off = bin.size();
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        bin.insert(bin.end(), b, b + sz);
+        return off;
+    };
+
+    const float pos[12] = {
+        -0.5f, 0.0f, 0.0f,
+         0.5f, 0.0f, 0.0f,
+         0.5f, 2.0f, 0.0f,
+        -0.5f, 2.0f, 0.0f,
+    };
+    const float norm[12] = {
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+    };
+    const uint8_t joints0[16] = {
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 1, 0, 0, // blended 50/50 on vertex 3
+    };
+    const float weights0[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.5f, 0.5f, 0.0f, 0.0f,
+    };
+    const uint16_t indices[6] = {0, 1, 2, 0, 2, 3};
+
+    // Column-major 4x4 inverse bind matrices
+    const Mat4 ibm0 = Mat4::identity();
+    const Mat4 ibm1 = Mat4::trs(Vec3(0.0f, -1.0f, 0.0f), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+    float ibms[32]{};
+    std::memcpy(ibms, &ibm0.cols[0].x, 16 * sizeof(float));
+    std::memcpy(ibms + 16, &ibm1.cols[0].x, 16 * sizeof(float));
+
+    const float times[2] = {0.0f, 1.0f};
+    const Quat q_id = Quat::identity();
+    const Quat q_rot90 = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), std::numbers::pi_v<float> * 0.5f);
+    const float idle_rots[8] = {q_id.x, q_id.y, q_id.z, q_id.w, q_id.x, q_id.y, q_id.z, q_id.w};
+    const float run_rots[8] = {q_id.x, q_id.y, q_id.z, q_id.w, q_rot90.x, q_rot90.y, q_rot90.z, q_rot90.w};
+    const float run_trans[6] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+    const size_t off_pos = append_bytes(pos, sizeof(pos));
+    const size_t off_norm = append_bytes(norm, sizeof(norm));
+    const size_t off_joints = append_bytes(joints0, sizeof(joints0));
+    const size_t off_weights = append_bytes(weights0, sizeof(weights0));
+    const size_t off_idx = append_bytes(indices, sizeof(indices));
+    while (bin.size() % 4 != 0) bin.push_back(0);
+    const size_t off_ibm = append_bytes(ibms, sizeof(ibms));
+    const size_t off_time = append_bytes(times, sizeof(times));
+    const size_t off_idle_rot = append_bytes(idle_rots, sizeof(idle_rots));
+    const size_t off_run_rot = append_bytes(run_rots, sizeof(run_rots));
+    const size_t off_run_tr = append_bytes(run_trans, sizeof(run_trans));
+
+    const std::string data_uri = "data:application/octet-stream;base64," + base64_encode(bin);
+
+    return std::string(R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": ")") + data_uri + R"(", "byteLength": )" + std::to_string(bin.size()) + R"( }],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_pos) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_norm) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_joints) + R"(, "byteLength": 16 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_weights) + R"(, "byteLength": 64 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_idx) + R"(, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_ibm) + R"(, "byteLength": 128 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_time) + R"(, "byteLength": 8 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_idle_rot) + R"(, "byteLength": 32 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_run_rot) + R"(, "byteLength": 32 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(off_run_tr) + R"(, "byteLength": 24 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+    { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4" },
+    { "bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4" },
+    { "bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR" },
+    { "bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4" },
+    { "bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR" },
+    { "bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC4" },
+    { "bufferView": 8, "componentType": 5126, "count": 2, "type": "VEC4" },
+    { "bufferView": 9, "componentType": 5126, "count": 2, "type": "VEC3" }
+  ],
+  "nodes": [
+    { "name": "Root", "children": [1] },
+    { "name": "Upper", "translation": [0.0, 1.0, 0.0] },
+    { "name": "MeshNode", "mesh": 0, "skin": 0 }
+  ],
+  "skins": [
+    {
+      "name": "TestRig",
+      "inverseBindMatrices": 5,
+      "joints": [0, 1]
+    }
+  ],
+  "meshes": [{
+    "primitives": [{
+      "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 },
+      "indices": 4
+    }]
+  }],
+  "animations": [
+    {
+      "name": "Idle",
+      "channels": [
+        { "sampler": 0, "target": { "node": 1, "path": "rotation" } }
+      ],
+      "samplers": [
+        { "input": 6, "interpolation": "LINEAR", "output": 7 }
+      ]
+    },
+    {
+      "name": "Run",
+      "channels": [
+        { "sampler": 0, "target": { "node": 1, "path": "rotation" } },
+        { "sampler": 1, "target": { "node": 0, "path": "translation" } }
+      ],
+      "samplers": [
+        { "input": 6, "interpolation": "LINEAR", "output": 8 },
+        { "input": 6, "interpolation": "LINEAR", "output": 9 }
+      ]
+    }
+  ]
+})";
+}
+
+} // namespace
+
+STRATUM_TEST(gltf_skinned_loading_and_bounds_rejection) {
+    static_assert(sizeof(SkinnedVertex) == 48);
+    TempDirGuard tmp("anim_gltf");
+
+    {
+        const fs::path gltf_path = tmp.path / "rigged.gltf";
+        const std::string json_txt = build_rigged_gltf_json();
+        {
+            std::ofstream ofs(gltf_path, std::ios::binary | std::ios::trunc);
+            ofs.write(json_txt.data(), static_cast<std::streamsize>(json_txt.size()));
+        }
+
+        auto loaded = load_gltf_skinned(gltf_path);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (loaded) {
+            STRATUM_EXPECT_TRUE(loaded->skeleton.is_valid());
+            STRATUM_EXPECT_EQ(loaded->skeleton.joint_count(), 2u);
+            STRATUM_EXPECT_EQ(loaded->skeleton.joints[0].parent_index, -1);
+            STRATUM_EXPECT_EQ(loaded->skeleton.joints[1].parent_index, 0);
+            STRATUM_EXPECT_NEAR(loaded->skeleton.joints[1].rest_pos.y, 1.0f, 1e-5);
+            STRATUM_EXPECT_EQ(loaded->skinned_vertices.size(), 4u);
+            STRATUM_EXPECT_EQ(loaded->rest_mesh.indices.size(), 6u);
+            STRATUM_EXPECT_EQ(loaded->clips.size(), 2u);
+            if (loaded->clips.size() == 2u) {
+                STRATUM_EXPECT_EQ(loaded->clips[0].name, std::string("Idle"));
+                STRATUM_EXPECT_EQ(loaded->clips[1].name, std::string("Run"));
+                STRATUM_EXPECT_NEAR(loaded->clips[1].duration_sec, 1.0f, 1e-4);
+            }
+            // Vertex 3 has 50/50 split between joints 0 and 1
+            STRATUM_EXPECT_EQ(loaded->skinned_vertices[3].joints[0], 0u);
+            STRATUM_EXPECT_EQ(loaded->skinned_vertices[3].joints[1], 1u);
+            STRATUM_EXPECT_NEAR(loaded->skinned_vertices[3].weights[0], 0.5f, 1e-4);
+            STRATUM_EXPECT_NEAR(loaded->skinned_vertices[3].weights[1], 0.5f, 1e-4);
+        }
+
+        // Malformed glTF bounds / missing skin rejection returning ErrorCode::ParseError
+        const char* bad_gltfs[] = {
+            // Missing skins
+            R"({ "asset": { "version": "2.0" }, "meshes": [] })",
+            // Negative byteOffset wraparound
+            R"({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data:application/octet-stream;base64,AAAA", "byteLength": 3 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": -100, "byteLength": 16 }],
+                "accessors": [{ "bufferView": 0, "byteOffset": 100, "componentType": 5126, "count": 1, "type": "VEC3" }],
+                "skins": [{ "joints": [0] }],
+                "nodes": [{ "name": "R" }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+            })",
+            // Out-of-bounds accessor count
+            R"({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": "data:application/octet-stream;base64,AAAA", "byteLength": 3 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 3 }],
+                "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1000, "type": "VEC3" }],
+                "skins": [{ "joints": [0] }],
+                "nodes": [{ "name": "R" }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+            })",
+            // Unclosed JSON
+            "{ \"asset\": [ "
+        };
+        for (const char* bad : bad_gltfs) {
+            auto r = parse_gltf_skinned(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            if (!r) {
+                STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ParseError);
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(animation_blending_and_state_machine) {
+    {
+        auto asset_res = parse_gltf_skinned(build_rigged_gltf_json());
+        STRATUM_EXPECT_TRUE(asset_res.has_value());
+        const SkinnedMeshAsset& asset = *asset_res;
+        const Skeleton& skel = asset.skeleton;
+
+        // 1. Sample Run clip at t = 0.5s
+        std::vector<PoseTrs> pose_idle(2), pose_run_mid(2), pose_run_end(2), pose_blend(2), pose_masked(2), pose_add(2);
+        skel.fill_rest_pose(pose_idle);
+        skel.fill_rest_pose(pose_run_mid);
+        skel.fill_rest_pose(pose_run_end);
+
+        asset.clips[0].sample_pose(0.5f, true, pose_idle);
+        asset.clips[1].sample_pose(0.5f, false, pose_run_mid);
+        asset.clips[1].sample_pose(1.0f, false, pose_run_end);
+
+        STRATUM_EXPECT_NEAR(pose_run_mid[0].position.x, 0.5f, 1e-4);
+        const Quat q_45z = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), std::numbers::pi_v<float> * 0.25f);
+        STRATUM_EXPECT_NEAR(std::abs(quat_dot(pose_run_mid[1].rotation, q_45z)), 1.0, 1e-3);
+
+        // 2. SLERP blend_poses(Idle, Run@1.0, alpha=0.5) -> midpoint pos (0.5) & 45 deg Z rot
+        blend_poses(pose_idle, pose_run_end, 0.5f, pose_blend);
+        STRATUM_EXPECT_NEAR(pose_blend[0].position.x, 0.5f, 1e-4);
+        STRATUM_EXPECT_NEAR(std::abs(quat_dot(pose_blend[1].rotation, q_45z)), 1.0, 1e-3);
+
+        // 3. Masked blend affecting only subtree starting at joint 1 -> joint 0 stays at 0
+        const BoneMask upper_mask = BoneMask::from_subtree(skel, 1u, 1.0f);
+        blend_poses_masked(pose_idle, pose_run_end, 0.5f, upper_mask, pose_masked);
+        STRATUM_EXPECT_NEAR(pose_masked[0].position.x, 0.0f, 1e-5);
+        STRATUM_EXPECT_NEAR(std::abs(quat_dot(pose_masked[1].rotation, q_45z)), 1.0, 1e-3);
+
+        // 4. Additive blend: base + 0.5 * (run_end - idle)
+        blend_additive(pose_idle, pose_run_end, pose_idle, 0.5f, pose_add);
+        STRATUM_EXPECT_NEAR(pose_add[0].position.x, 0.5f, 1e-4);
+        STRATUM_EXPECT_NEAR(std::abs(quat_dot(pose_add[1].rotation, q_45z)), 1.0, 1e-3);
+
+        // 5. Hierarchy compute_skin_matrices on Run@1.0:
+        //    joint 0 translates (+1, 0, 0), joint 1 (rest=(0,1,0), IBM=T(0,-1,0)) rotates +90 deg Z
+        //    vertex (0, 2, 0) bound to joint 1 -> (1, 1, 0) + R_z(90)*(0, 1, 0) = (0, 1, 0)
+        std::vector<Mat4> skin_mats(2);
+        compute_skin_matrices(skel, pose_run_end, skin_mats);
+        const Vec4 transformed_v2 = skin_mats[1] * Vec4(0.0f, 2.0f, 0.0f, 1.0f);
+        STRATUM_EXPECT_NEAR(transformed_v2.x, 0.0f, 1e-4);
+        STRATUM_EXPECT_NEAR(transformed_v2.y, 1.0f, 1e-4);
+        STRATUM_EXPECT_NEAR(transformed_v2.z, 0.0f, 1e-4);
+
+        // 6. AnimationStateMachine crossfade transition Idle -> Run
+        AnimationStateMachine sm;
+        sm.bind(&skel, asset.clips);
+        sm.define_param("speed", AnimParamType::Float);
+        sm.add_state(AnimState{.name = "Idle", .clip_index = 0, .speed = 1.0f, .looping = true});
+        sm.add_state(AnimState{.name = "Run", .clip_index = 1, .speed = 1.0f, .looping = false});
+        STRATUM_EXPECT_TRUE(sm.add_transition(
+            "Idle", "Run", 0.4f,
+            {TransitionCondition{.param_name = "speed", .op = CompareOp::Greater, .float_threshold = 0.5f}}));
+        STRATUM_EXPECT_TRUE(sm.set_current_state("Idle"));
+
+        std::vector<PoseTrs> sm_pose(2);
+        sm.step(0.1f, sm_pose);
+        STRATUM_EXPECT_EQ(sm.current_state_name(), std::string_view("Idle"));
+        STRATUM_EXPECT_FALSE(sm.is_in_transition());
+        STRATUM_EXPECT_NEAR(sm_pose[0].position.x, 0.0f, 1e-5);
+
+        // Trigger transition (starts at elapsed=0), then step halfway through 0.4s crossfade
+        sm.set_float("speed", 1.0f);
+        sm.step(0.0f, sm_pose);
+        STRATUM_EXPECT_TRUE(sm.is_in_transition());
+        STRATUM_EXPECT_NEAR(sm.transition_alpha(), 0.0f, 1e-4);
+
+        sm.step(0.2f, sm_pose);
+        STRATUM_EXPECT_TRUE(sm.is_in_transition());
+        STRATUM_EXPECT_NEAR(sm.transition_alpha(), 0.5f, 1e-4);
+        // Intermediate blended root X = blend(0.0, 0.2, 0.5) = 0.1
+        STRATUM_EXPECT_TRUE(sm_pose[0].position.x > 0.05f && sm_pose[0].position.x < 0.18f);
+
+        // Complete transition -> state is Run and pose converges to Run clip
+        sm.step(0.25f, sm_pose);
+        STRATUM_EXPECT_FALSE(sm.is_in_transition());
+        STRATUM_EXPECT_EQ(sm.current_state_name(), std::string_view("Run"));
+        STRATUM_EXPECT_NEAR(sm_pose[0].position.x, 0.45f, 1e-3);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(gpu_skinning_parity_and_renderer_multi_instance) {
+    TempDirGuard tmp("anim_gpu");
+
+    {
+        auto asset_res = parse_gltf_skinned(build_rigged_gltf_json());
+        STRATUM_EXPECT_TRUE(asset_res.has_value());
+        const SkinnedMeshAsset& asset = *asset_res;
+
+        // --- Part A: Direct GpuSkinningSystem parity vs CPU skinning reference ---
+        {
+            rhi::VkContext ctx;
+            rhi::VkContextConfig vcfg{};
+            vcfg.enable_validation = false;
+            vcfg.enable_surface = false;
+            STRATUM_EXPECT_TRUE(ctx.init(vcfg).has_value());
+
+            GpuSkinningSystem gpu;
+            STRATUM_EXPECT_TRUE(gpu.init(ctx).has_value());
+            constexpr uint64_t kTestAssetId = 0x12345678ULL;
+            STRATUM_EXPECT_TRUE(gpu.upload_rest_mesh(kTestAssetId, asset.skinned_vertices).has_value());
+            STRATUM_EXPECT_EQ(gpu.rest_vertex_count(kTestAssetId), 4u);
+
+            std::vector<PoseTrs> pose(2);
+            asset.skeleton.fill_rest_pose(pose);
+            asset.clips[1].sample_pose(0.75f, false, pose); // Run @ 0.75s (non-trivial blend of 0 & 1)
+            std::vector<Mat4> skin_mats(2);
+            compute_skin_matrices(asset.skeleton, pose, skin_mats);
+
+            const VkDeviceSize dst_bytes = asset.skinned_vertices.size() * sizeof(assets::PackedVertex);
+            auto dst_res = ctx.create_buffer(
+                dst_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            STRATUM_EXPECT_TRUE(dst_res.has_value());
+
+            auto readback_res = ctx.create_buffer(
+                dst_bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            STRATUM_EXPECT_TRUE(readback_res.has_value());
+
+            STRATUM_EXPECT_TRUE(gpu.begin_frame(0u, 2u).has_value());
+            Status sub_st = ctx.immediate_submit([&](VkCommandBuffer cmd) {
+                auto dst_st = gpu.dispatch(cmd, 0u, kTestAssetId, skin_mats, dst_res->buffer, 0);
+                STRATUM_EXPECT_TRUE(dst_st.has_value());
+                gpu.insert_post_skinning_barrier(
+                    cmd, dst_res->buffer, 0, dst_bytes,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                VkBufferCopy region{0, 0, dst_bytes};
+                ctx.vk().cmd_copy_buffer(cmd, dst_res->buffer, readback_res->buffer, 1, &region);
+            });
+            STRATUM_EXPECT_TRUE(sub_st.has_value());
+
+            const auto* gpu_verts = static_cast<const assets::PackedVertex*>(readback_res->alloc.mapped);
+            for (size_t vi = 0; vi < asset.skinned_vertices.size(); ++vi) {
+                const SkinnedVertex& sv = asset.skinned_vertices[vi];
+                const Float3 rn = assets::decode_oct_snorm16x2(sv.base.normal_oct);
+                Vec4 ref_pos(0.0f, 0.0f, 0.0f, 0.0f);
+                Vec3 ref_norm(0.0f, 0.0f, 0.0f);
+                for (int k = 0; k < 4; ++k) {
+                    const float w = sv.weights[k];
+                    if (w <= 0.0f) continue;
+                    const Mat4& m = skin_mats[sv.joints[k]];
+                    ref_pos += (m * Vec4(sv.base.pos[0], sv.base.pos[1], sv.base.pos[2], 1.0f)) * w;
+                    ref_norm += m.transform_vector(Vec3(rn)) * w;
+                }
+                ref_norm = normalize(ref_norm);
+
+                const assets::PackedVertex& gv = gpu_verts[vi];
+                STRATUM_EXPECT_NEAR(gv.pos[0], ref_pos.x, 1e-3);
+                STRATUM_EXPECT_NEAR(gv.pos[1], ref_pos.y, 1e-3);
+                STRATUM_EXPECT_NEAR(gv.pos[2], ref_pos.z, 1e-3);
+                const Float3 gn = assets::decode_oct_snorm16x2(gv.normal_oct);
+                STRATUM_EXPECT_NEAR(gn.x, ref_norm.x, 1e-3);
+                STRATUM_EXPECT_NEAR(gn.y, ref_norm.y, 1e-3);
+                STRATUM_EXPECT_NEAR(gn.z, ref_norm.z, 1e-3);
+            }
+
+            ctx.destroy_buffer(*readback_res);
+            ctx.destroy_buffer(*dst_res);
+            gpu.shutdown();
+            ctx.shutdown();
+        }
+
+        // --- Part B: AnimationSystem + Renderer multi-instance pose independence ---
+        {
+            ecs::World world;
+            assets::AssetRegistry registry;
+            render::Renderer renderer;
+
+            render::RendererConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.width = 320;
+            rcfg.height = 240;
+            STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+            AnimationSystem anim;
+            STRATUM_EXPECT_TRUE(anim.init(renderer).has_value());
+            const uint64_t rig_id = anim.register_skinned_asset("rig://test_quad", asset, &registry);
+            anim.register_with_renderer(renderer, &world);
+
+            // Camera + DirectionalLight
+            {
+                ecs::Entity cam = world.create_entity();
+                ecs::TransformComponent tf;
+                tf.position = {0.0f, 1.5f, 6.0f};
+                tf.rotation = make_look_at_quat(tf.position, {0.0f, 1.0f, 0.0f});
+                world.add_component(cam, tf);
+                world.add_component(cam, ecs::CameraComponent{60.0f, 0.1f, 200.0f, true});
+            }
+            {
+                ecs::Entity sun = world.create_entity();
+                world.add_component(sun, ecs::DirectionalLightComponent{{-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f});
+            }
+
+            // Ground plane to receive shadows + two skinned entities sharing the SAME skeleton_asset_id
+            auto plane_id = registry.load_mesh("proc://plane");
+            STRATUM_EXPECT_TRUE(plane_id.has_value());
+            if (plane_id) {
+                ecs::Entity ground = world.create_entity();
+                world.add_component(ground, ecs::TransformComponent{
+                    .position = {0.0f, -0.05f, 0.0f}, .scale = {20.0f, 1.0f, 20.0f}});
+                world.add_component(ground, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true});
+                world.add_component(ground, ecs::MaterialComponent{
+                    .base_color = {0.4f, 0.45f, 0.5f, 1.0f}, .metallic = 0.2f, .roughness = 0.2f});
+            }
+
+            // Two entities sharing the SAME skeleton_asset_id in different poses
+            auto spawn_rigged = [&](Float3 pos, Float4 color, uint32_t clip_idx, float start_time) {
+                ecs::Entity e = world.create_entity();
+                world.add_component(e, ecs::TransformComponent{.position = pos});
+                world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = rig_id, .visible = true});
+                world.add_component(e, ecs::MaterialComponent{.base_color = color, .metallic = 0.1f, .roughness = 0.4f});
+                ecs::SkinnedMeshComponent sm{};
+                sm.skeleton_asset_id = rig_id;
+                sm.active_clip_index = clip_idx;
+                sm.time_sec = start_time;
+                sm.playing = true;
+                sm.looping = true;
+                world.add_component(e, sm);
+                return e;
+            };
+
+            const ecs::Entity ent_idle = spawn_rigged({-1.5f, 0.0f, 0.0f}, {0.9f, 0.25f, 0.2f, 1.0f}, 0u, 0.0f);
+            const ecs::Entity ent_run = spawn_rigged({1.5f, 0.0f, 0.0f}, {0.2f, 0.85f, 0.4f, 1.0f}, 1u, 0.75f);
+            ecs::propagate_transforms(world);
+
+            for (int f = 0; f < 4; ++f) {
+                anim.update(world, 1.0f / 60.0f);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, registry).has_value());
+            }
+
+            const auto mats_idle = anim.entity_skin_matrices(ent_idle);
+            const auto mats_run = anim.entity_skin_matrices(ent_run);
+            STRATUM_EXPECT_EQ(mats_idle.size(), 2u);
+            STRATUM_EXPECT_EQ(mats_run.size(), 2u);
+            // Pose matrices for the two instances must differ significantly
+            STRATUM_EXPECT_TRUE(std::abs(mats_idle[0].cols[3].x - mats_run[0].cols[3].x) > 0.2f);
+
+            render::FrameStats stats{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(stats).has_value());
+            STRATUM_EXPECT_EQ(stats.main_visible_draws, 3u);
+            STRATUM_EXPECT_EQ(stats.shadow_visible_draws, 3u);
+
+            const fs::path ppm_path = tmp.path / "skinned_multi.ppm";
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_path).has_value());
+            {
+                std::ifstream ifs(ppm_path, std::ios::binary);
+                STRATUM_EXPECT_TRUE(ifs.is_open());
+                std::string magic;
+                uint32_t pw = 0, ph = 0, pmax = 0;
+                ifs >> magic >> pw >> ph >> pmax;
+                char nl = 0;
+                ifs.get(nl);
+                STRATUM_EXPECT_EQ(magic, std::string("P6"));
+                STRATUM_EXPECT_EQ(pw, 320u);
+                STRATUM_EXPECT_EQ(ph, 240u);
+                std::vector<uint8_t> pixels(static_cast<size_t>(pw) * ph * 3u);
+                ifs.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+                std::unordered_set<uint32_t> colors;
+                bool saw_red = false;
+                bool saw_green = false;
+                for (size_t i = 0; i + 2 < pixels.size(); i += 3) {
+                    const uint8_t r = pixels[i];
+                    const uint8_t g = pixels[i + 1];
+                    const uint8_t b = pixels[i + 2];
+                    if (r > g + 30 && r > b + 30) saw_red = true;
+                    if (g > r + 30 && g > b + 30) saw_green = true;
+                    colors.insert((uint32_t(r) << 16) | (uint32_t(g) << 8) | b);
+                }
+                STRATUM_EXPECT_TRUE(saw_red);
+                STRATUM_EXPECT_TRUE(saw_green);
+                STRATUM_EXPECT_TRUE(colors.size() >= 8u);
+            }
+
+            anim.detach_renderer();
+            anim.shutdown();
+            renderer.shutdown();
+            world.clear();
+            registry.clear();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(regression_cyclic_skeleton_and_gltf_node_rejection) {
+    {
+        // 1. Skeleton::is_valid() rejects cyclic parent_index (0 <-> 1)
+        Skeleton cyc;
+        cyc.name = "CyclicSkel";
+        cyc.joints.push_back(Joint{.name = "A", .parent_index = 1});
+        cyc.joints.push_back(Joint{.name = "B", .parent_index = 0});
+        STRATUM_EXPECT_FALSE(cyc.is_valid());
+
+        // 2. parse_gltf_skinned rejects cyclic node/joint hierarchy (node 0 <-> node 1)
+        const char* cyclic_gltf = R"({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "byteLength": 36 }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "nodes": [
+                { "name": "N0", "children": [1] },
+                { "name": "N1", "children": [0] },
+                { "name": "Mesh", "mesh": 0, "skin": 0 }
+            ],
+            "skins": [{ "joints": [0, 1] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        })";
+        auto res = parse_gltf_skinned(cyclic_gltf);
+        STRATUM_EXPECT_FALSE(res.has_value());
+        if (!res) {
+            STRATUM_EXPECT_EQ(res.error().code, ErrorCode::ParseError);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0) {
+        std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}
