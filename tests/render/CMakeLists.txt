@@ -1,11 +1,26 @@
-add_executable(test_render
-    test_render.cpp
+add_executable(test_lighting_cpu
+    test_lighting_cpu.cpp
 )
 
-target_link_libraries(test_render
+target_link_libraries(test_lighting_cpu
     PRIVATE
-        stratum_render
-        stratum_ui
+        stratum_lighting_core
+        stratum_scene
+        stratum_mcp_core
 )
 
-add_test(NAME test_render COMMAND test_render)
+add_test(NAME test_lighting_cpu COMMAND test_lighting_cpu)
+
+if(NOT STRATUM_NO_VULKAN)
+    add_executable(test_render
+        test_render.cpp
+    )
+
+    target_link_libraries(test_render
+        PRIVATE
+            stratum_render
+            stratum_ui
+    )
+
+    add_test(NAME test_render COMMAND test_render)
+endif()

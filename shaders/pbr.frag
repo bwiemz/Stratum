@@ -18,6 +18,12 @@ struct GpuMaterialData {
     uint normal_tex_idx;
     uint orm_tex_idx;
     uint emissive_tex_idx;
+    float clearcoat;
+    float clearcoat_roughness;
+    float sheen;
+    float subsurface;
+    vec4 sheen_color_cutoff;    // xyz = sheen_color, w = alpha_cutoff
+    vec4 subsurface_color_mode; // xyz = subsurface_color, w = float(alpha_mode)
 };
 
 layout(std140, set = 0, binding = 0) uniform SceneUBO {
@@ -86,7 +92,6 @@ float sample_shadow_pcf4(vec3 world_pos, vec3 N, vec3 L) {
     float bias = max(base_bias * (1.0 - max(dot(N, L), 0.0)), base_bias * 0.25);
     vec2 texel = vec2(1.0 / float(max(ubo.shadow_res, 1u)));
 
-    // 4-tap rotated PCF kernel
     const vec2 offsets[4] = vec2[4](
         vec2(-0.5, -0.5),
         vec2( 0.5, -0.5),
@@ -103,6 +108,12 @@ float sample_shadow_pcf4(vec3 world_pos, vec3 N, vec3 L) {
 
 void main() {
     GpuMaterialData mat = materials[in_material_id];
+    uint alpha_mode = uint(mat.subsurface_color_mode.w + 0.5);
+    float alpha = mat.base_color.a * in_instance_tint.a;
+    if (alpha_mode == 1u && alpha < mat.sheen_color_cutoff.w) {
+        discard;
+    }
+
     vec3 albedo = mat.base_color.rgb * in_instance_tint.rgb;
     float metallic = clamp(mat.metallic, 0.0, 1.0);
     float roughness = clamp(mat.roughness, 0.045, 1.0);
@@ -125,7 +136,6 @@ void main() {
     vec3 radiance = ubo.sun_color.rgb * ubo.sun_dir.w;
     vec3 direct = (kD * albedo / PI + specular) * radiance * NdotL * shadow;
 
-    // Hemisphere ambient lighting (sky + ground bounce)
     float hemi = 0.5 * N.y + 0.5;
     vec3 ground_col = ubo.ambient_color.rgb * 0.45;
     vec3 sky_col = ubo.ambient_color.rgb * 1.45;

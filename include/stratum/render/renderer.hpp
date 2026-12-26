@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/render/lighting.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
@@ -59,8 +60,14 @@ struct alignas(16) GpuMaterialData {
     uint32_t normal_tex_idx = 1;
     uint32_t orm_tex_idx = 2;
     uint32_t emissive_tex_idx = 3;
+    float clearcoat = 0.0f;
+    float clearcoat_roughness = 0.1f;
+    float sheen = 0.0f;
+    float subsurface = 0.0f;
+    float sheen_color_cutoff[4]{1.0f, 1.0f, 1.0f, 0.5f};      // xyz=sheen_color, w=alpha_cutoff
+    float subsurface_color_mode[4]{1.0f, 0.25f, 0.15f, 0.0f}; // xyz=subsurface_color, w=float(alpha_mode)
 };
-static_assert(sizeof(GpuMaterialData) == 48);
+static_assert(sizeof(GpuMaterialData) == 96);
 
 struct alignas(16) GpuSceneUniforms {
     Mat4 view{};
@@ -97,13 +104,14 @@ struct RendererConfig {
     uint32_t height = 720;
     bool enable_validation = false;
     uint32_t shadow_map_size = 2048;
+    uint32_t csm_shadow_map_size = 1024;
     float exposure = 1.0f;
     float shadow_ortho_half_extent = 45.0f;
     float shadow_bias = 0.0025f;
     Float3 ambient_color{0.12f, 0.14f, 0.18f};
     platform::PlatformWindow* window = nullptr;
 
-    // Phase 2 Next-Gen feature toggles (default false to preserve Phase 1 baseline)
+    // Phase 2 Next-Gen & Rank 11 Advanced Lighting feature toggles (default false for Phase 1 baseline)
     bool enable_bindless_textures = false;
     bool enable_meshlets = false;
     bool enable_gi = false;
@@ -111,6 +119,7 @@ struct RendererConfig {
     bool enable_ssao = false;
     bool enable_bloom = false;
     bool enable_taa = false;
+    bool enable_advanced_lighting = false;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -120,6 +129,7 @@ struct RendererConfig {
         enable_ssao = true;
         enable_bloom = true;
         enable_taa = true;
+        enable_advanced_lighting = true;
     }
 
     [[nodiscard]] static RendererConfig nextgen_defaults() noexcept {
@@ -241,6 +251,14 @@ public:
     }
 
 private:
+    struct DirectDrawItem {
+        uint32_t inst_idx = 0;
+        uint32_t index_count = 0;
+        uint32_t first_index = 0;
+        int32_t vertex_offset = 0;
+        Float4 world_sphere{0.0f, 0.0f, 0.0f, 1.0f};
+    };
+
     struct FrameResources {
         VkCommandPool cmd_pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -251,9 +269,21 @@ private:
         uint32_t slot_index = 0;
         bool query_submitted = false;
         uint32_t submitted_instances = 0;
+        uint32_t submitted_opaque_instances = 0;
         uint32_t submitted_nextgen_mask = 0;
+        bool submitted_sun_cast_shadows = true;
+        bool submitted_csm_active = false;
+        std::array<Mat4, kMaxCascades> submitted_csm_vp{};
+        std::array<Frustum, kMaxCascades> submitted_csm_frustums{};
+        std::vector<LocalShadowSlotDesc> submitted_local_shadows;
+        std::vector<DirectDrawItem> submitted_shadow_draws;
+        std::vector<DirectDrawItem> submitted_transparent_draws;
 
         rhi::GpuBuffer ubo_buf{};
+        rhi::GpuBuffer lighting_ubo_buf{};
+        rhi::GpuBuffer light_buf{};
+        rhi::GpuBuffer cluster_header_buf{};
+        rhi::GpuBuffer cluster_index_buf{};
         rhi::GpuBuffer instance_buf{};
         rhi::GpuBuffer prev_instance_buf{};
         rhi::GpuBuffer material_buf{};
@@ -272,6 +302,7 @@ private:
 
         VkDescriptorSet cull_set = VK_NULL_HANDLE;
         VkDescriptorSet meshlet_cull_set = VK_NULL_HANDLE;
+        VkDescriptorSet light_cluster_set = VK_NULL_HANDLE;
         VkDescriptorSet shadow_set = VK_NULL_HANDLE;
         VkDescriptorSet pbr_set = VK_NULL_HANDLE;
         VkDescriptorSet pbr_nextgen_set = VK_NULL_HANDLE;
@@ -288,6 +319,8 @@ private:
         RenderGraph graph{};
         uint64_t graph_signature = 0;
         RGImageHandle rg_shadow{};
+        RGImageHandle rg_csm_shadow{};
+        RGImageHandle rg_local_shadow_atlas{};
         RGImageHandle rg_hdr{};
         RGImageHandle rg_depth{};
         RGImageHandle rg_ldr{};
@@ -305,18 +338,22 @@ private:
         RGBufferHandle rg_shadow_ind{};
         RGBufferHandle rg_shadow_vis{};
         RGBufferHandle rg_counts{};
+        RGBufferHandle rg_cluster_headers{};
+        RGBufferHandle rg_cluster_indices{};
         std::array<RGImageHandle, kBloomMips> rg_bloom_down{};
         std::array<RGImageHandle, kBloomMips - 1> rg_bloom_up{};
     };
 
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi ||
-               config_.enable_ssr || config_.enable_ssao || config_.enable_taa;
+               config_.enable_ssr || config_.enable_ssao || config_.enable_taa ||
+               config_.enable_advanced_lighting;
     }
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
     void destroy_nextgen_targets() noexcept;
+    [[nodiscard]] Status generate_ibl_maps(Vec3 sun_dir, float sun_intensity, Float3 ambient_color);
 
     [[nodiscard]] Status rebuild_frame_graph(FrameResources& fr, uint32_t slot);
 
@@ -380,6 +417,19 @@ private:
     std::array<rhi::GpuImage, kMaxFramesInFlight> gi_probe_imgs_{};
     std::array<RenderGraph::RGImageState, kMaxFramesInFlight> taa_history_states_{};
     std::array<RenderGraph::RGImageState, kMaxFramesInFlight> gi_probe_states_{};
+
+    // Rank 11 CSM, Local Shadow Atlas & Procedural Split-Sum IBL targets
+    rhi::GpuImage csm_shadow_img_{};
+    std::array<VkImageView, kMaxCascades> csm_layer_views_{};
+    rhi::GpuImage local_shadow_atlas_img_{};
+    rhi::GpuImage ibl_brdf_lut_img_{};
+    rhi::GpuImage ibl_irradiance_img_{};
+    rhi::GpuImage ibl_prefilter_img_{};
+    RenderGraph::RGImageState csm_shadow_state_{};
+    RenderGraph::RGImageState local_shadow_atlas_state_{};
+    bool ibl_generated_ = false;
+    Float4 ibl_last_sun_dir_int_{0.0f, 0.0f, 0.0f, -1.0f};
+    Float3 ibl_last_ambient_{-1.0f, -1.0f, -1.0f};
     bool nextgen_targets_ready_ = false;
 
     // Default reserved textures (slots 0..3) + bindless texture pool
@@ -402,6 +452,7 @@ private:
     VkSampler shadow_sampler_ = VK_NULL_HANDLE;
     VkSampler tex_sampler_ = VK_NULL_HANDLE;
     VkSampler depth_sampler_ = VK_NULL_HANDLE;
+    VkSampler ibl_sampler_ = VK_NULL_HANDLE;
 
     // Unified global mesh pool (+ optional meshlet/LOD buffers + per-slot dynamic skinning tail)
     std::unordered_map<uint64_t, uint32_t> asset_to_gpu_mesh_;
@@ -437,6 +488,8 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout cull_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout meshlet_cull_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout light_cluster_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ibl_prefilter_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout shadow_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout pbr_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout pbr_nextgen_set_layout_ = VK_NULL_HANDLE;
@@ -454,7 +507,10 @@ private:
 
     VkPipelineLayout cull_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout meshlet_cull_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout light_cluster_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ibl_prefilter_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout shadow_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout shadow_matrix_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pbr_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pbr_nextgen_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout gi_pipe_layout_ = VK_NULL_HANDLE;
@@ -468,9 +524,13 @@ private:
 
     VkPipeline cull_pipeline_ = VK_NULL_HANDLE;
     VkPipeline meshlet_cull_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline light_cluster_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline ibl_prefilter_pipeline_ = VK_NULL_HANDLE;
     VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline shadow_matrix_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_nextgen_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_transparent_pipeline_ = VK_NULL_HANDLE;
     VkPipeline gi_pipeline_ = VK_NULL_HANDLE;
     VkPipeline ssao_pipeline_ = VK_NULL_HANDLE;
     VkPipeline ssao_blur_pipeline_ = VK_NULL_HANDLE;
@@ -486,6 +546,7 @@ private:
     std::vector<GpuInstanceData> cpu_instances_;
     std::vector<GpuPrevTransform> cpu_prev_instances_;
     std::vector<GpuMaterialData> cpu_materials_;
+    FrameLightingExtract lighting_extract_{};
     std::unordered_map<uint64_t, std::array<float, 12>> prev_entity_models_;
     Mat4 prev_view_proj_{Mat4::identity()};
     bool has_prev_frame_ = false;

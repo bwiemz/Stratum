@@ -49,7 +49,7 @@ void main() {
     vec3 ground_bounce = ubo.sun_color.rgb * (ubo.sun_dir.w * 0.09 * sun_vis) * vec3(0.95, 0.82, 0.68);
     vec3 curr_irrad = mix(ground_bounce, sky_radiance, 0.35 + 0.65 * height_factor);
 
-    if (ubo.frame_index > 0u) {
+    if (ubo.frame_index >= 2u) {
         vec3 prev = imageLoad(gi_probes, gid).rgb;
         curr_irrad = mix(prev, curr_irrad, 0.25);
     }

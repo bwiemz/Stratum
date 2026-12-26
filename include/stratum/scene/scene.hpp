@@ -23,8 +23,15 @@ namespace stratum::scene {
 struct SceneSettings {
     Float3 gravity{0.0f, -9.81f, 0.0f};
     Float3 ambient{0.08f, 0.10f, 0.14f};
+    // Rank 11 IBL & Exponential Height Fog settings (backward-compatible defaults)
+    std::string sky_hdr;
+    float ibl_intensity = 1.0f;
+    float fog_density = 0.0f;
+    float fog_height_falloff = 0.15f;
+    float fog_start = 0.0f;
+    Float3 fog_color{0.55f, 0.65f, 0.78f};
 
-    constexpr bool operator==(const SceneSettings&) const = default;
+    bool operator==(const SceneSettings&) const = default;
 };
 
 struct SceneCamera {
@@ -49,6 +56,10 @@ struct SceneLight {
     float range = 0.0f;
     float inner_cone_deg = 0.0f;
     float outer_cone_deg = 45.0f;
+    Float2 size{2.0f, 1.0f};
+    Float3 right{1.0f, 0.0f, 0.0f};
+    Float3 up{0.0f, 1.0f, 0.0f};
+    bool cast_shadows = true; // default true for directional, overridden to false on point/spot/area unless specified
 
     bool operator==(const SceneLight&) const = default;
 };
@@ -63,6 +74,15 @@ struct SceneMaterial {
     std::string normal_tex;
     std::string orm_tex;
     std::string emissive_tex;
+    // Rank 11 PBR material extensions
+    float clearcoat = 0.0f;
+    float clearcoat_roughness = 0.1f;
+    float sheen = 0.0f;
+    Float3 sheen_color{1.0f, 1.0f, 1.0f};
+    float subsurface = 0.0f;
+    Float3 subsurface_color{1.0f, 0.35f, 0.25f};
+    uint8_t alpha_mode = 0u; // 0=Opaque, 1=Mask, 2=Blend
+    float alpha_cutoff = 0.5f;
 
     bool operator==(const SceneMaterial&) const = default;
 };
@@ -210,6 +230,7 @@ struct EntityMap {
     std::unordered_map<EntityId, ecs::Entity> by_id;
     std::unordered_map<std::string, ecs::Entity> cameras;
     std::unordered_map<std::string, ecs::Entity> lights;
+    ecs::Entity environment = ecs::Entity::null();
     std::vector<SceneResourceBinding> skeleton_bindings;
     std::vector<SceneResourceBinding> audio_bindings;
     std::vector<SceneResourceBinding> script_bindings;

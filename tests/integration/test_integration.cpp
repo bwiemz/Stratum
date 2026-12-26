@@ -3625,9 +3625,16 @@ STRATUM_TEST(chained_rank8_blender_gltf_prefab_build_render_and_live_reload) {
         const fs::path editor_after_tex_ppm = tmp.path / "rank8_editor_after_tex.ppm";
         STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
         STRATUM_EXPECT_TRUE(app.dump_ppm(editor_after_tex_ppm).has_value());
-        // Repainted GLB texture MUST propagate to GPU bindless texture and visibly change viewport pixels!
+        // Repainted GLB texture (copper -> vibrant teal) MUST propagate to GPU bindless texture
+        // and visibly change viewport pixels (verify RGB PSNR, MAE, peak channel swing, and SSIM).
+        // Repainted GLB texture (copper -> vibrant teal, nearly isoluminant in luma-only SSIM)
+        // MUST propagate to GPU bindless texture and produce a strong RGB pixel delta in the viewport!
         auto live_cmp = stratum::test::compare_ppm(editor_after_tex_ppm, editor_before_ppm);
-        STRATUM_EXPECT_TRUE(live_cmp.has_value() && live_cmp->ssim < 0.995);
+        STRATUM_EXPECT_TRUE(live_cmp.has_value() &&
+                            live_cmp->dimensions_match &&
+                            live_cmp->psnr_db < 30.0 &&
+                            live_cmp->mae >= 1.5 &&
+                            live_cmp->max_channel_diff >= 64u);
 
         // Now also update BlenderCrate.glb material roughness (0.40 -> 0.75) & reimport -> verify UUID + EntityId stability!
         write_crate_glb(src_glb, 0.75f, 65u, 200u, 180u);
@@ -4203,6 +4210,386 @@ scene "Rank10Chain" {
         STRATUM_EXPECT_TRUE(pr.has_value() && pr->find("relocatable")->bool_val);
 
         sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank11_glb_prefab_advanced_lighting_hud_mcp_and_package_e2e) {
+    TempDir tmp("rank11_chained_e2e");
+    const fs::path src_dir = tmp.path / "proj_src";
+    const fs::path dist_dir = tmp.path / "proj_dist";
+    const fs::path moved_dir = tmp.path / "proj_moved";
+    const fs::path src_glb = tmp.path / "shiny_beacon.glb";
+    const fs::path prefab_path = src_dir / "prefabs" / "velvet_totem.stprefab";
+    const fs::path scene_path = src_dir / "main.stscene";
+    const fs::path ppm_before = tmp.path / "r11_mcp_before.ppm";
+    const fs::path ppm_after = tmp.path / "r11_mcp_after.ppm";
+    const fs::path ppm_reloc = tmp.path / "r11_reloc_run.ppm";
+
+    fs::create_directories(src_dir / "prefabs");
+
+    // 1. Chain Rank 8: Emit minimal binary .glb prop
+    {
+        const stratum::assets::MeshData cube = stratum::assets::make_cube_mesh();
+        std::vector<float> pos;
+        std::vector<uint16_t> idx;
+        pos.reserve(cube.vertices.size() * 3u);
+        for (const auto& v : cube.vertices) {
+            pos.push_back(v.pos[0]);
+            pos.push_back(v.pos[1]);
+            pos.push_back(v.pos[2]);
+        }
+        for (uint32_t iv : cube.indices) idx.push_back(static_cast<uint16_t>(iv));
+
+        std::vector<uint8_t> bin;
+        const size_t pos_bytes = pos.size() * sizeof(float);
+        bin.insert(bin.end(), reinterpret_cast<const uint8_t*>(pos.data()),
+                   reinterpret_cast<const uint8_t*>(pos.data()) + pos_bytes);
+        while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+        const size_t idx_off = bin.size();
+        const size_t idx_bytes = idx.size() * sizeof(uint16_t);
+        bin.insert(bin.end(), reinterpret_cast<const uint8_t*>(idx.data()),
+                   reinterpret_cast<const uint8_t*>(idx.data()) + idx_bytes);
+        while ((bin.size() % 4u) != 0u) bin.push_back(0u);
+
+        std::ostringstream js;
+        js << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+           << R"("nodes":[{"name":"ShinyBeacon","mesh":0}],)"
+           << R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],)"
+           << R"("materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.9,0.2,0.18,1],"metallicFactor":0.65,"roughnessFactor":0.22}}],)"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" << pos_bytes << "},"
+           << "{\"buffer\":0,\"byteOffset\":" << idx_off << ",\"byteLength\":" << idx_bytes << "}],"
+           << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":" << cube.vertices.size() << ",\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5123,\"count\":" << idx.size() << ",\"type\":\"SCALAR\"}]}";
+        std::string jstr = js.str();
+        while ((jstr.size() % 4u) != 0u) jstr.push_back(' ');
+
+        auto push_le32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        const uint32_t total = 12u + 8u + static_cast<uint32_t>(jstr.size()) + 8u + static_cast<uint32_t>(bin.size());
+        std::vector<uint8_t> glb;
+        push_le32(glb, stratum::assets::kGlbMagic);
+        push_le32(glb, stratum::assets::kGlbVersion2);
+        push_le32(glb, total);
+        push_le32(glb, static_cast<uint32_t>(jstr.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeJson);
+        glb.insert(glb.end(), jstr.begin(), jstr.end());
+        push_le32(glb, static_cast<uint32_t>(bin.size()));
+        push_le32(glb, stratum::assets::kGlbChunkTypeBin);
+        glb.insert(glb.end(), bin.begin(), bin.end());
+        std::ofstream ofs(src_glb, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    }
+
+    // 2. Chain Rank 6 .stprefab with Rank 11 clearcoat + sheen + subsurface materials
+    write_file_text(prefab_path, R"stprefab(
+prefab "VelvetTotem" {
+  version: 2
+  entity "Core" {
+    pos: [0, 1.0, 0]
+    mesh: "proc://sphere"
+    material: {
+      albedo: [0.25, 0.18, 0.55, 1.0],
+      metallic: 0.1,
+      roughness: 0.65,
+      clearcoat: 0.85,
+      clearcoat_roughness: 0.08,
+      sheen: 0.9,
+      sheen_color: [1.0, 0.75, 0.95],
+      subsurface: 0.5,
+      subsurface_color: [0.95, 0.35, 0.25]
+    }
+  }
+}
+)stprefab");
+
+    // 3. Author Rank 11 .stscene with CSM sun + point + spot + area lights + transparent glass + IBL + light fog
+    write_file_text(scene_path, R"stscene(
+scene "Rank11ChainedScene" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.14, 0.16, 0.20],
+    sky_hdr: "proc://sky_day",
+    ibl_intensity: 1.15,
+    fog_density: 0.005,
+    fog_height_falloff: 0.15,
+    fog_start: 4.0,
+    fog_color: [0.55, 0.66, 0.82]
+  }
+  camera "MainCam" { pos: [0, 3.0, 9.0], look_at: [0, 1.0, 0], fov: 58, near: 0.1, far: 250 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.35], color: [1.0, 0.96, 0.9], intensity: 2.8, cast_shadows: true }
+  light "KeySpot" { type: spot, pos: [0.0, 5.0, 1.5], dir: [0.0, -0.95, -0.3], color: [0.4, 0.95, 0.6], intensity: 14.0, range: 18.0, inner_cone: 15.0, outer_cone: 32.0, cast_shadows: true }
+  light "StudioArea" { type: area, pos: [0.0, 3.2, -3.5], dir: [0.0, -0.2, 0.98], size: [3.6, 1.5], color: [0.95, 0.9, 1.0], intensity: 10.0, range: 16.0 }
+  entity "Floor" {
+    pos: [0, 0, 0], scale: [30, 1, 30]
+    mesh: "proc://plane"
+    material: { albedo: [0.35, 0.38, 0.42], metallic: 0.05, roughness: 0.6 }
+  }
+  entity "Backdrop" {
+    pos: [0, 5.0, -9.0], scale: [32, 14, 0.5]
+    mesh: "proc://cube"
+    material: { albedo: [0.22, 0.25, 0.30], metallic: 0.05, roughness: 0.7 }
+  }
+  entity "GlassWindow" {
+    pos: [0.0, 1.2, 2.5], scale: [2.4, 1.8, 0.12]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.78, 1.0, 0.42], metallic: 0.0, roughness: 0.08, clearcoat: 1.0, clearcoat_roughness: 0.05, alpha_mode: "blend" }
+  }
+  prefab_instance "Totem" {
+    prefab: "prefabs/velvet_totem.stprefab"
+    pos: [-2.2, 0.0, 0.0]
+    override { target: "Core", field: "material.clearcoat", value: 1.0 }
+  }
+}
+)stscene");
+
+    // 4. Chain Rank 10 MCP AuthoringSession (Vulkan GPU backend) + Rank 8 asset.import + Rank 9 HUD + Rank 11 fog/light patch
+    {
+        stratum::mcp::AuthoringSession sess;
+        sess.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+        stratum::mcp::AuthoringSessionConfig mcfg{};
+        mcfg.project_dir = src_dir;
+        mcfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(mcfg).has_value());
+
+        // Import Rank 8 .glb as prefab into project via MCP asset.import
+        stratum::scene::JsonValue imp_args = stratum::scene::JsonValue::make_object();
+        imp_args.set("path", src_glb.string());
+        imp_args.set("out_dir", src_dir.string());
+        imp_args.set("target", "prefab");
+        imp_args.set("name", "ShinyBeacon");
+        auto imp_res = sess.call_tool("asset.import", imp_args);
+        STRATUM_EXPECT_TRUE(imp_res.has_value());
+        const auto* out_path_v = imp_res ? imp_res->find("output_path") : nullptr;
+        STRATUM_EXPECT_TRUE(out_path_v != nullptr && out_path_v->is_string() && !out_path_v->string_val.empty());
+        const std::string prefab_uri = (out_path_v && out_path_v->is_string())
+            ? fs::relative(fs::path(out_path_v->string_val), src_dir).generic_string()
+            : std::string("ShinyBeacon.stprefab");
+
+        // Patch imported glTF prefab + Rank 9 HUD overlay into scene
+        stratum::scene::JsonValue p_init = stratum::scene::JsonValue::make_object();
+        p_init.set("label", "AddGlbAndHud");
+        stratum::scene::JsonValue ops = stratum::scene::JsonValue::make_array();
+        {
+            stratum::scene::JsonValue op = stratum::scene::JsonValue::make_object();
+            op.set("op", "add_prefab_instance");
+            op.set("name", "ImportedBeacon");
+            op.set("prefab_uri", prefab_uri);
+            stratum::scene::JsonValue pos_a = stratum::scene::JsonValue::make_array();
+            pos_a.push_back(2.2); pos_a.push_back(1.0); pos_a.push_back(0.0);
+            op.set("pos", std::move(pos_a));
+            ops.push_back(std::move(op));
+        }
+        {
+            auto hud_op = stratum::scene::parse_json(
+                R"({"op": "add_ui", "kind": "panel", "name": "LightHud", "pos": [12, 12], "size": [190, 42], "color": [0.08, 0.12, 0.2, 0.9]})");
+            STRATUM_EXPECT_TRUE(hud_op.has_value());
+            ops.push_back(std::move(*hud_op));
+        }
+        {
+            auto lbl_op = stratum::scene::parse_json(
+                R"({"op": "add_ui", "kind": "label", "name": "LightTxt", "parent": "LightHud", "pos": [10, 12], "text": "RANK 11 LIT", "color": [1.0, 0.92, 0.4, 1.0]})");
+            STRATUM_EXPECT_TRUE(lbl_op.has_value());
+            ops.push_back(std::move(*lbl_op));
+        }
+        p_init.set("ops", std::move(ops));
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", p_init).has_value());
+
+        // Capture BEFORE fog/light MCP patch
+        stratum::scene::JsonValue cap1 = stratum::scene::JsonValue::make_object();
+        cap1.set("out_path", ppm_before.string());
+        cap1.set("width", 400);
+        cap1.set("height", 225);
+        cap1.set("nextgen", true);
+        auto c1 = sess.call_tool("render.capture", cap1);
+        STRATUM_EXPECT_TRUE(c1.has_value() && c1->find("has_ui_overlay")->bool_val);
+
+        // Apply Rank 11 fog + warm shadow-casting point light patch via MCP scene.patch
+        auto p_lit = stratum::scene::parse_json(R"({
+            "label": "BoostFogAndPointLight",
+            "ops": [
+                {"op": "set_settings", "fog_density": 0.14, "fog_start": 0.5, "fog_color": [0.85, 0.55, 0.35], "ibl_intensity": 1.6},
+                {"op": "add_light", "name": "DramaPoint", "type": "point", "pos": [1.0, 2.2, 3.2], "color": [1.0, 0.45, 0.1], "intensity": 28.0, "range": 16.0, "cast_shadows": true}
+            ]
+        })");
+        STRATUM_EXPECT_TRUE(p_lit.has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", *p_lit).has_value());
+
+        // Capture AFTER patch and assert MCP SSIM diff detects clear visual delta!
+        stratum::scene::JsonValue cap2 = stratum::scene::JsonValue::make_object();
+        cap2.set("out_path", ppm_after.string());
+        cap2.set("width", 400);
+        cap2.set("height", 225);
+        cap2.set("nextgen", true);
+        cap2.set("reference_path", ppm_before.string());
+        auto c2 = sess.call_tool("render.capture", cap2);
+        STRATUM_EXPECT_TRUE(c2.has_value());
+        STRATUM_EXPECT_TRUE(c2->find("diff") != nullptr);
+        STRATUM_EXPECT_TRUE(c2->find("diff")->find("ssim")->number_val < 0.95);
+
+        // Package relocatable bundle via MCP project.package (Rank 3)
+        stratum::scene::JsonValue pkg = stratum::scene::JsonValue::make_object();
+        pkg.set("out_dir", dist_dir.string());
+        auto pr = sess.call_tool("project.package", pkg);
+        STRATUM_EXPECT_TRUE(pr.has_value() && pr->find("relocatable")->bool_val);
+
+        sess.shutdown();
+    }
+
+    // 5. Chain Rank 3: relocate packaged bundle, delete source project, and execute `stratum run --headless --nextgen`!
+    {
+        std::error_code ec;
+        fs::rename(dist_dir, moved_dir, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+
+    std::string run_out;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "run", (moved_dir / "main.stscene").string(),
+        "--headless", "--nextgen", "--frames", "6",
+        "--width", "320", "--height", "180",
+        "--dump-ppm", ppm_reloc.string()
+    }, {}, &run_out), 0);
+    STRATUM_EXPECT_TRUE(run_out.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(ppm_reloc, 320, 180);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_stratum_demo_playable_game_and_auto_lighting_cli) {
+    TempDir tmp("rank11_stratum_demo");
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) / "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path demo_ppm = tmp.path / "demo_lit.ppm";
+    const fs::path demo_sun_ppm = tmp.path / "demo_sun_only.ppm";
+    const fs::path demo_replay = tmp.path / "demo_run.streplay";
+    const fs::path cli_auto_ppm = tmp.path / "cli_auto_citadel.ppm";
+    const fs::path dist_dir = tmp.path / "citadel_dist";
+    const fs::path moved_dir = tmp.path / "citadel_moved";
+    const fs::path reloc_ppm = tmp.path / "citadel_reloc.ppm";
+    const fs::path plain_scene = tmp.path / "plain_sun_only.stscene";
+
+    STRATUM_EXPECT_TRUE(fs::exists(demo_scene));
+
+    // 1. Run real playable sample game `stratum_demo` (auto-enables Rank 11 lighting WITHOUT --nextgen,
+    //    exercises CharacterController, checkpoint trigger, clearcoat/sheen/subsurface/mask/blend,
+    //    CSM + point/spot/area shadows + IBL + height fog + live Rank 9 HUD + replay)
+    {
+        std::string out_lit;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "55",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", demo_ppm.string(),
+            "--replay-out", demo_replay.string()
+        }, {}, &out_lit), 0);
+        STRATUM_EXPECT_TRUE(out_lit.find("adv_lighting=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_lit.find("local_lights=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_lit.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_lit.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(demo_ppm, 480, 270);
+        STRATUM_EXPECT_TRUE(fs::exists(demo_replay) && fs::file_size(demo_replay) > 0u);
+    }
+
+    // 2. Run `stratum_demo --sun-only` and verify Rank 11 lighting visually transforms the citadel scene
+    {
+        std::string out_sun;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--sun-only", "--frames", "55",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", demo_sun_ppm.string()
+        }, {}, &out_sun), 0);
+        STRATUM_EXPECT_TRUE(out_sun.find("adv_lighting=false") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_sun.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(demo_sun_ppm, 480, 270);
+        auto cmp = stratum::test::compare_ppm(demo_ppm, demo_sun_ppm);
+        STRATUM_EXPECT_TRUE(cmp.has_value());
+        STRATUM_EXPECT_TRUE(cmp->ssim < 0.95);
+    }
+
+    // 3. Run `stratum run samples/stratum_demo/scenes/citadel.stscene` WITHOUT --nextgen
+    {
+        std::string cli_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", demo_scene.string(),
+            "--headless", "--frames", "6",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", cli_auto_ppm.string()
+        }, {}, &cli_out), 0);
+        STRATUM_EXPECT_TRUE(cli_out.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(cli_auto_ppm, 480, 270);
+    }
+
+    // 4. Verify EngineRuntime auto-enable in BOTH init() AND commit_staged_subsystems() (transition) with nextgen=false
+    write_file_text(plain_scene, R"stscene(
+scene "PlainSunOnly" {
+  version: 2
+  camera "MainCam" { pos: [0, 2, 6], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.5 }
+  entity "Floor" { mesh: "proc://plane", scale: [10, 1, 10] }
+}
+)stscene");
+    {
+        // 4a. Direct init() on citadel.stscene with nextgen=false -> auto-enables advanced lighting
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.nextgen = false;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.scene_path = demo_scene;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.renderer().config().enable_advanced_lighting);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        rt.shutdown();
+    }
+    {
+        // 4b. init() on plain sun-only scene (adv=false) -> transition to citadel.stscene -> auto-enables adv=true!
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.nextgen = false;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.scene_path = plain_scene;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_FALSE(rt.renderer().config().enable_advanced_lighting);
+        rt.request_scene_transition(demo_scene);
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.renderer().config().enable_advanced_lighting);
+        rt.shutdown();
+    }
+
+    // 5. Package citadel.stscene via `stratum build`, relocate bundle, and run via `stratum run` (no --nextgen)
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", demo_scene.string(), "--out", dist_dir.string()
+    }), 0);
+    {
+        std::error_code ec;
+        fs::rename(dist_dir, moved_dir, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+    }
+    {
+        std::string reloc_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", (moved_dir / "main.stscene").string(),
+            "--headless", "--frames", "6",
+            "--width", "320", "--height", "180",
+            "--dump-ppm", reloc_ppm.string()
+        }, {}, &reloc_out), 0);
+        STRATUM_EXPECT_TRUE(reloc_out.find("live_bytes=0") != std::string::npos);
+        expect_valid_nonuniform_ppm(reloc_ppm, 320, 180);
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

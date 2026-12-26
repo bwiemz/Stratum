@@ -160,6 +160,37 @@ private:
     ecs::Entity temp_cam_ = ecs::Entity::null();
 };
 
+bool scene_uses_advanced_lighting(const scene::SceneDocument& doc, const ecs::World& world) noexcept {
+    bool adv = doc.settings.fog_density > 0.0f ||
+               !doc.settings.sky_hdr.empty() ||
+               std::abs(doc.settings.ibl_intensity - 1.0f) > 1e-5f;
+    if (!adv) {
+        world.each<ecs::PointLightComponent>([&](ecs::Entity, const ecs::PointLightComponent&) { adv = true; });
+    }
+    if (!adv) {
+        world.each<ecs::SpotLightComponent>([&](ecs::Entity, const ecs::SpotLightComponent&) { adv = true; });
+    }
+    if (!adv) {
+        world.each<ecs::AreaLightComponent>([&](ecs::Entity, const ecs::AreaLightComponent&) { adv = true; });
+    }
+    if (!adv) {
+        world.each<ecs::EnvironmentComponent>([&](ecs::Entity, const ecs::EnvironmentComponent& env) {
+            if (env.fog_density > 0.0f || !env.sky_hdr_uri.empty() || std::abs(env.ibl_intensity - 1.0f) > 1e-5f) {
+                adv = true;
+            }
+        });
+    }
+    if (!adv) {
+        world.each<ecs::MaterialComponent>([&](ecs::Entity, const ecs::MaterialComponent& mc) {
+            if (mc.clearcoat > 0.0f || mc.sheen > 0.0f || mc.subsurface > 0.0f ||
+                mc.alpha_mode != static_cast<uint8_t>(ecs::AlphaMode::Opaque)) {
+                adv = true;
+            }
+        });
+    }
+    return adv;
+}
+
 class VulkanMcpBackend final : public IMcpGpuBackend {
 public:
     Result<RenderCaptureResponse> capture_render(
@@ -181,9 +212,13 @@ public:
         }
         const std::string camera_used = std::move(*cam_res);
 
+        const bool auto_adv = scene_uses_advanced_lighting(doc, world);
         render::RendererConfig rcfg = req.nextgen
             ? render::RendererConfig::nextgen_defaults()
             : render::RendererConfig{};
+        if (req.nextgen || auto_adv) {
+            rcfg.enable_advanced_lighting = true;
+        }
         rcfg.headless = true;
         rcfg.width = w;
         rcfg.height = h;
@@ -308,9 +343,13 @@ public:
             return std::unexpected(cam_st.error());
         }
 
+        const bool auto_adv = scene_uses_advanced_lighting(doc, world);
         render::RendererConfig rcfg = nextgen
             ? render::RendererConfig::nextgen_defaults()
             : render::RendererConfig{};
+        if (nextgen || auto_adv) {
+            rcfg.enable_advanced_lighting = true;
+        }
         rcfg.headless = true;
         rcfg.width = w;
         rcfg.height = h;

@@ -1,0 +1,102 @@
+scene "StratumDemoCitadel" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.12, 0.14, 0.20],
+    sky_hdr: "proc://sky_citadel",
+    ibl_intensity: 1.2,
+    fog_density: 0.032,
+    fog_height_falloff: 0.16,
+    fog_start: 2.5,
+    fog_color: [0.48, 0.60, 0.78]
+  }
+
+  camera "MainCamera" { pos: [0, 4.2, 11.5], look_at: [0, 1.4, -1.0], fov: 56, near: 0.1, far: 260, primary: true }
+
+  # Rank 11 Multi-Light Rig: 4-Cascade CSM Sun + Shadow Point + Fill Point + Shadow Spot + Rectangular Area
+  light "Sun" { type: directional, dir: [-0.42, -1.0, -0.35], color: [1.0, 0.96, 0.90], intensity: 2.8, cast_shadows: true }
+  light "ForgeBrazier" { type: point, pos: [-3.4, 2.8, 1.8], color: [1.0, 0.52, 0.16], intensity: 22.0, range: 18.0, cast_shadows: true }
+  light "CrystalBeacon" { type: point, pos: [3.6, 2.4, 2.2], color: [0.18, 0.78, 1.0], intensity: 16.0, range: 16.0 }
+  light "CourtyardSpot" { type: spot, pos: [0.0, 6.0, 1.8], dir: [0.0, -0.94, -0.34], color: [0.32, 1.0, 0.48], intensity: 28.0, range: 22.0, inner_cone: 16.0, outer_cone: 34.0, cast_shadows: true }
+  light "GallerySkylight" { type: area, pos: [0.0, 4.4, -4.2], dir: [0.0, -0.25, 0.97], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], size: [4.5, 1.8], color: [1.0, 0.88, 0.96], intensity: 14.0, range: 20.0 }
+
+  # Courtyard Architecture (shadow receivers & casters)
+  entity "CourtyardFloor" {
+    pos: [0, 0, 0], scale: [40, 1, 40]
+    mesh: "proc://plane"
+    material: { albedo: [0.30, 0.33, 0.38, 1.0], metallic: 0.08, roughness: 0.62 }
+    physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.15, friction: 0.8 }
+  }
+  entity "CitadelBackWall" {
+    pos: [0, 4.0, -9.0], scale: [24, 8, 0.8]
+    mesh: "proc://cube"
+    material: { albedo: [0.36, 0.39, 0.45, 1.0], metallic: 0.15, roughness: 0.58 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [12, 4, 0.4] }
+  }
+  entity "Pillar_West" {
+    pos: [-6.0, 2.5, -3.5], scale: [1.2, 5.0, 1.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.40, 0.42, 0.48, 1.0], metallic: 0.25, roughness: 0.50 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 2.5, 0.6] }
+  }
+  entity "Pillar_East" {
+    pos: [6.0, 2.5, -3.5], scale: [1.2, 5.0, 1.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.40, 0.42, 0.48, 1.0], metallic: 0.25, roughness: 0.50 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 2.5, 0.6] }
+  }
+
+  # Playable Character (Rank 7 CharacterController) + Checkpoint Trigger + Dynamic Clearcoat Orb
+  entity "Player" {
+    pos: [-3.5, 1.05, 1.5]
+    mesh: "proc://capsule"
+    material: { albedo: [0.22, 0.72, 0.96, 1.0], metallic: 0.35, roughness: 0.28, clearcoat: 0.8, clearcoat_roughness: 0.08 }
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 1 }
+  }
+  entity "CheckpointGate" {
+    pos: [-0.5, 1.4, 1.5], scale: [1.2, 2.8, 3.2]
+    mesh: "proc://cube"
+    visible: false
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 1.4, 1.6], collision_layer: 1, collision_mask: 7, is_trigger: true }
+  }
+  entity "PhysicsOrb" {
+    pos: [1.5, 1.2, 1.5], scale: [0.9, 0.9, 0.9]
+    mesh: "proc://sphere"
+    material: { albedo: [0.95, 0.68, 0.16, 1.0], metallic: 0.85, roughness: 0.22, clearcoat: 1.0, clearcoat_roughness: 0.05 }
+    physics: { body: dynamic, mass: 1.5, shape: sphere, radius: 0.45, restitution: 0.35, friction: 0.4, collision_layer: 1, collision_mask: 7 }
+  }
+
+  # Rank 11 Extended Material Showcase Entities
+  entity "VelvetBanner" {
+    pos: [-1.4, 1.4, -2.5], scale: [1.5, 1.5, 1.5]
+    mesh: "proc://sphere"
+    material: { albedo: [0.24, 0.12, 0.48, 1.0], metallic: 0.0, roughness: 0.85, sheen: 1.0, sheen_color: [1.0, 0.72, 0.95] }
+  }
+  entity "JadeCrystal" {
+    pos: [1.6, 1.4, -2.5], scale: [1.45, 1.45, 1.45]
+    mesh: "proc://sphere"
+    material: { albedo: [0.90, 0.74, 0.58, 1.0], metallic: 0.0, roughness: 0.38, subsurface: 0.92, subsurface_color: [1.0, 0.32, 0.14] }
+  }
+  entity "IronGrate" {
+    pos: [4.2, 1.3, -0.5], scale: [1.8, 2.2, 0.2]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 1.0, 1.0, 1.0], metallic: 0.3, roughness: 0.45, albedo_tex: "../assets/grate_cutout.png", alpha_mode: "mask", alpha_cutoff: 0.5 }
+  }
+  entity "StainedGlass_Back" {
+    pos: [-0.5, 1.5, 3.0], scale: [2.4, 2.0, 0.12]
+    mesh: "proc://cube"
+    material: { albedo: [0.95, 0.22, 0.25, 0.42], metallic: 0.0, roughness: 0.08, clearcoat: 1.0, clearcoat_roughness: 0.05, alpha_mode: "blend" }
+  }
+  entity "StainedGlass_Front" {
+    pos: [0.5, 1.5, 4.4], scale: [2.4, 2.0, 0.12]
+    mesh: "proc://cube"
+    material: { albedo: [0.18, 0.78, 1.0, 0.45], metallic: 0.0, roughness: 0.08, clearcoat: 1.0, clearcoat_roughness: 0.05, alpha_mode: "blend" }
+  }
+
+  # Rank 6 Prefab Instance with Rank 11 Clearcoat Override
+  prefab_instance "RelicPedestal" {
+    prefab: "../prefabs/relic_pedestal.stprefab"
+    pos: [-4.2, 0.0, -1.2]
+    override { target: "RelicOrb", field: "material.clearcoat", value: 1.0 }
+  }
+}

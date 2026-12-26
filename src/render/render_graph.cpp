@@ -227,13 +227,15 @@ RGImageHandle RenderGraph::import_image(std::string name,
                                         VkImageLayout initial_layout,
                                         uint32_t mip_levels,
                                         VkImageViewType view_type,
-                                        uint32_t depth) {
+                                        uint32_t depth,
+                                        uint32_t array_layers) {
     ImageResource res{};
     res.desc.name = std::move(name);
     res.desc.width = width;
     res.desc.height = height;
     res.desc.depth = std::max(1u, depth);
     res.desc.mip_levels = std::max(1u, mip_levels);
+    res.desc.array_layers = std::max(1u, array_layers);
     res.desc.format = format;
     res.desc.view_type = view_type;
     res.desc.aspect = aspect;
@@ -505,7 +507,7 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
             ici.format = img.desc.format;
             ici.extent = VkExtent3D{img.desc.width, img.desc.height, depth};
             ici.mipLevels = mips;
-            ici.arrayLayers = 1;
+            ici.arrayLayers = std::max(1u, img.desc.array_layers);
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
             ici.usage = img.desc.usage;
@@ -647,7 +649,7 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
                     VK_COMPONENT_SWIZZLE_IDENTITY,
                     VK_COMPONENT_SWIZZLE_IDENTITY
                 };
-                ivci.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, 1};
+                ivci.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, std::max(1u, img.desc.array_layers)};
                 if (vk.create_image_view(dev, &ivci, nullptr, &img.vk_view) != VK_SUCCESS) {
                     release_transient_vk_resources(ctx);
                     return std::unexpected(make_error(ErrorCode::VulkanError, "vkCreateImageView(RG) failed"));
@@ -779,7 +781,7 @@ void RenderGraph::execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk) {
                     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     b.image = img.vk_image;
-                    b.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, 1};
+                    b.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, std::max(1u, img.desc.array_layers)};
                     img_barriers.push_back(b);
                 }
 

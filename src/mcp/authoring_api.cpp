@@ -367,6 +367,15 @@ JsonValue light_to_json(const scene::SceneLight& l) {
     j.set("range", l.range);
     j.set("inner_cone_deg", l.inner_cone_deg);
     j.set("outer_cone_deg", l.outer_cone_deg);
+    if (l.type == "area") {
+        JsonValue sz = JsonValue::make_array();
+        sz.push_back(l.size.x);
+        sz.push_back(l.size.y);
+        j.set("size", std::move(sz));
+        j.set("right", float3_to_json(l.right));
+        j.set("up", float3_to_json(l.up));
+    }
+    j.set("cast_shadows", l.cast_shadows);
     return j;
 }
 
@@ -400,15 +409,41 @@ Result<scene::SceneLight> light_from_json(const JsonValue& j) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'range'"));
         }
     }
-    if (const auto* v = j.find("inner_cone_deg")) {
-        if (!try_get_f32(v, l.inner_cone_deg)) {
+    const auto* ic = j.find("inner_cone_deg");
+    if (!ic) ic = j.find("inner_cone");
+    if (ic) {
+        if (!try_get_f32(ic, l.inner_cone_deg)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'inner_cone_deg'"));
         }
     }
-    if (const auto* v = j.find("outer_cone_deg")) {
-        if (!try_get_f32(v, l.outer_cone_deg)) {
+    const auto* oc = j.find("outer_cone_deg");
+    if (!oc) oc = j.find("outer_cone");
+    if (oc) {
+        if (!try_get_f32(oc, l.outer_cone_deg)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'outer_cone_deg'"));
         }
+    }
+    if (const auto* v = j.find("size")) {
+        if (!try_get_float2(v, l.size) || l.size.x <= 0.0f || l.size.y <= 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'size'"));
+        }
+    }
+    if (const auto* v = j.find("right")) {
+        if (!try_get_float3(v, l.right)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'right'"));
+        }
+    }
+    if (const auto* v = j.find("up")) {
+        if (!try_get_float3(v, l.up)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'up'"));
+        }
+    }
+    if (const auto* v = j.find("cast_shadows")) {
+        if (!try_get_bool(v, l.cast_shadows)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid light 'cast_shadows'"));
+        }
+    } else {
+        l.cast_shadows = (l.type == "directional");
     }
     return l;
 }
@@ -441,6 +476,55 @@ Status parse_material_patch(scene::SceneMaterial& m, const JsonValue& j) {
     }
     if (const auto* v = j.find("emissive_tex")) {
         if (!try_get_str(v, m.emissive_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.emissive_tex"));
+    }
+    if (const auto* v = j.find("clearcoat")) {
+        if (!try_get_f32(v, m.clearcoat) || m.clearcoat < 0.0f || m.clearcoat > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.clearcoat"));
+        }
+    }
+    if (const auto* v = j.find("clearcoat_roughness")) {
+        if (!try_get_f32(v, m.clearcoat_roughness) || m.clearcoat_roughness < 0.0f || m.clearcoat_roughness > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.clearcoat_roughness"));
+        }
+    }
+    if (const auto* v = j.find("sheen")) {
+        if (!try_get_f32(v, m.sheen) || m.sheen < 0.0f || m.sheen > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.sheen"));
+        }
+    }
+    if (const auto* v = j.find("sheen_color")) {
+        if (!try_get_float3(v, m.sheen_color)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.sheen_color"));
+        }
+    }
+    if (const auto* v = j.find("subsurface")) {
+        if (!try_get_f32(v, m.subsurface) || m.subsurface < 0.0f || m.subsurface > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.subsurface"));
+        }
+    }
+    if (const auto* v = j.find("subsurface_color")) {
+        if (!try_get_float3(v, m.subsurface_color)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.subsurface_color"));
+        }
+    }
+    if (const auto* v = j.find("alpha_mode")) {
+        if (v->is_string()) {
+            if (v->string_val == "opaque" || v->string_val == "OPAQUE") m.alpha_mode = 0u;
+            else if (v->string_val == "mask" || v->string_val == "MASK") m.alpha_mode = 1u;
+            else if (v->string_val == "blend" || v->string_val == "BLEND") m.alpha_mode = 2u;
+            else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.alpha_mode"));
+        } else {
+            uint32_t am = 0u;
+            if (!try_get_u32(v, am) || am > 2u) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.alpha_mode"));
+            }
+            m.alpha_mode = static_cast<uint8_t>(am);
+        }
+    }
+    if (const auto* v = j.find("alpha_cutoff")) {
+        if (!try_get_f32(v, m.alpha_cutoff) || m.alpha_cutoff < 0.0f || m.alpha_cutoff > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.alpha_cutoff"));
+        }
     }
     return {};
 }
@@ -965,6 +1049,12 @@ Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
     JsonValue settings = JsonValue::make_object();
     settings.set("gravity", float3_to_json(doc.settings.gravity));
     settings.set("ambient", float3_to_json(doc.settings.ambient));
+    if (!doc.settings.sky_hdr.empty()) settings.set("sky_hdr", doc.settings.sky_hdr);
+    settings.set("ibl_intensity", doc.settings.ibl_intensity);
+    settings.set("fog_density", doc.settings.fog_density);
+    settings.set("fog_height_falloff", doc.settings.fog_height_falloff);
+    settings.set("fog_start", doc.settings.fog_start);
+    settings.set("fog_color", float3_to_json(doc.settings.fog_color));
     out.set("settings", std::move(settings));
 
     JsonValue entities_arr = JsonValue::make_array();
@@ -1662,6 +1752,40 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             if (const auto* a = ssrc.find("ambient")) {
                 if (!try_get_float3(a, res.candidate_doc.settings.ambient)) {
                     return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.ambient"));
+                }
+            }
+            if (const auto* v = ssrc.find("sky_hdr")) {
+                if (!try_get_str(v, res.candidate_doc.settings.sky_hdr)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.sky_hdr"));
+                }
+            } else if (const auto* v2 = ssrc.find("sky_hdr_uri")) {
+                if (!try_get_str(v2, res.candidate_doc.settings.sky_hdr)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.sky_hdr_uri"));
+                }
+            }
+            if (const auto* v = ssrc.find("ibl_intensity")) {
+                if (!try_get_f32(v, res.candidate_doc.settings.ibl_intensity) || res.candidate_doc.settings.ibl_intensity < 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.ibl_intensity"));
+                }
+            }
+            if (const auto* v = ssrc.find("fog_density")) {
+                if (!try_get_f32(v, res.candidate_doc.settings.fog_density) || res.candidate_doc.settings.fog_density < 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.fog_density"));
+                }
+            }
+            if (const auto* v = ssrc.find("fog_height_falloff")) {
+                if (!try_get_f32(v, res.candidate_doc.settings.fog_height_falloff) || res.candidate_doc.settings.fog_height_falloff < 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.fog_height_falloff"));
+                }
+            }
+            if (const auto* v = ssrc.find("fog_start")) {
+                if (!try_get_f32(v, res.candidate_doc.settings.fog_start) || res.candidate_doc.settings.fog_start < 0.0f) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.fog_start"));
+                }
+            }
+            if (const auto* v = ssrc.find("fog_color")) {
+                if (!try_get_float3(v, res.candidate_doc.settings.fog_color)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid settings.fog_color"));
                 }
             }
             ++res.ops_applied;

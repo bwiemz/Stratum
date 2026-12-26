@@ -55,6 +55,7 @@ set(_stratum_subdirs
     src/platform
     src/assets
     src/scene
+    src/render
     src/physics
     src/audio
     src/scripting
@@ -85,6 +86,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/mcp
         src/cli
         samples/orbital_foundry
+        samples/stratum_demo
         benchmarks
     )
 endif()
@@ -93,6 +95,7 @@ list(APPEND _stratum_subdirs
     tests/core
     tests/ecs_platform
     tests/assets_scene
+    tests/render
     tests/physics
     tests/audio
     tests/scripting
@@ -105,7 +108,6 @@ list(APPEND _stratum_subdirs
 
 if(NOT STRATUM_NO_VULKAN)
     list(APPEND _stratum_subdirs
-        tests/render
         tests/animation
         tests/integration
     )

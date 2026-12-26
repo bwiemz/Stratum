@@ -356,6 +356,8 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
         sm.roughness = std::clamp(gm.roughness_factor, 0.0f, 1.0f);
         sm.emissive = std::max({gm.emissive_factor.x, gm.emissive_factor.y, gm.emissive_factor.z, 0.0f});
         sm.flags = assets::encode_gltf_material_flags(gm.alpha_mode, gm.alpha_cutoff, gm.double_sided);
+        sm.alpha_mode = static_cast<uint8_t>(gm.alpha_mode);
+        sm.alpha_cutoff = std::clamp(gm.alpha_cutoff, 0.0f, 1.0f);
 
         if (gm.base_color_texture.valid()) {
             auto uri = emit_image_slot(gm.base_color_texture.image_index, "albedo", true, false);
@@ -515,6 +517,7 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
             if (gl.type == assets::GltfLightType::Point) sl.type = "point";
             else if (gl.type == assets::GltfLightType::Spot) sl.type = "spot";
             else sl.type = "directional";
+            sl.cast_shadows = (sl.type == "directional");
 
             Vec3 light_dir = world_rot.rotate(Vec3(0.0f, 0.0f, -1.0f));
             if (length_sq(light_dir) <= 1e-12f) {

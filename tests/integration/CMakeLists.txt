@@ -16,11 +16,12 @@ target_compile_definitions(test_integration
     PRIVATE
         STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
         STRATUM_ORBITAL_FOUNDRY_BIN="$<TARGET_FILE:orbital_foundry>"
+        STRATUM_DEMO_BIN="$<TARGET_FILE:stratum_demo>"
         STRATUM_BENCH_BIN="$<TARGET_FILE:stratum_bench>"
         STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
-add_dependencies(test_integration stratum_cli orbital_foundry stratum_bench)
+add_dependencies(test_integration stratum_cli orbital_foundry stratum_demo stratum_bench)
 
 add_test(NAME test_integration COMMAND test_integration)

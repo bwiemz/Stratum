@@ -1,0 +1,33 @@
+add_executable(stratum_demo
+    src/main.cpp
+)
+
+target_link_libraries(stratum_demo
+    PRIVATE
+        stratum_runtime
+)
+
+target_compile_features(stratum_demo PRIVATE cxx_std_23)
+
+target_compile_definitions(stratum_demo
+    PRIVATE
+        STRATUM_DEMO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_custom_command(
+    TARGET stratum_demo
+    POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/scenes"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/prefabs"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/assets"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/scenes/citadel.stscene"
+        "$<TARGET_FILE_DIR:stratum_demo>/scenes/citadel.stscene"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/prefabs/relic_pedestal.stprefab"
+        "$<TARGET_FILE_DIR:stratum_demo>/prefabs/relic_pedestal.stprefab"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/grate_cutout.png"
+        "$<TARGET_FILE_DIR:stratum_demo>/assets/grate_cutout.png"
+    COMMENT "Copying Stratum Demo scene, prefabs, and assets to executable directory"
+)

@@ -422,6 +422,10 @@ typedef VkFlags VkSemaphoreCreateFlags;
 typedef VkFlags VkFenceCreateFlags;
 typedef VkFlags VkQueryPoolCreateFlags;
 typedef VkFlags VkBufferCreateFlags;
+typedef enum VkImageCreateFlagBits {
+    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT = 0x00000010,
+} VkImageCreateFlagBits;
+
 typedef VkFlags VkImageCreateFlags;
 typedef VkFlags VkImageViewCreateFlags;
 typedef VkFlags VkShaderModuleCreateFlags;

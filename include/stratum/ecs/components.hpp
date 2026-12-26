@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -56,6 +57,12 @@ struct HierarchyComponent {
     Entity next_sibling = Entity::null();
 };
 
+enum class AlphaMode : uint8_t {
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2
+};
+
 struct MaterialComponent {
     Float4 base_color{1.0f, 1.0f, 1.0f, 1.0f};
     float metallic = 0.0f;
@@ -66,6 +73,15 @@ struct MaterialComponent {
     uint64_t normal_tex_id = 0;
     uint64_t orm_tex_id = 0;
     uint64_t emissive_tex_id = 0;
+    // Rank 11 PBR material extensions (backward-compatible defaults)
+    float clearcoat = 0.0f;
+    float clearcoat_roughness = 0.1f;
+    float sheen = 0.0f;
+    Float3 sheen_color{1.0f, 1.0f, 1.0f};
+    float subsurface = 0.0f;
+    Float3 subsurface_color{1.0f, 0.35f, 0.25f};
+    uint8_t alpha_mode = 0u; // 0=Opaque, 1=Mask, 2=Blend
+    float alpha_cutoff = 0.5f;
 };
 
 struct MeshRendererComponent {
@@ -133,6 +149,43 @@ struct DirectionalLightComponent {
     Float3 direction{-0.4f, -1.0f, -0.3f};
     Float3 color{1.0f, 1.0f, 1.0f};
     float intensity = 3.0f;
+    bool cast_shadows = true;
+};
+
+struct PointLightComponent {
+    Float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 10.0f;
+    float range = 12.0f;
+    bool cast_shadows = false;
+};
+
+struct SpotLightComponent {
+    Float3 direction{0.0f, -1.0f, 0.0f};
+    Float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 15.0f;
+    float range = 16.0f;
+    float inner_cone_deg = 20.0f;
+    float outer_cone_deg = 35.0f;
+    bool cast_shadows = false;
+};
+
+struct AreaLightComponent {
+    Float3 color{1.0f, 1.0f, 1.0f};
+    Float3 right{1.0f, 0.0f, 0.0f};
+    Float3 up{0.0f, 1.0f, 0.0f};
+    float intensity = 10.0f;
+    float width = 2.0f;
+    float height = 1.0f;
+    float range = 14.0f;
+};
+
+struct EnvironmentComponent {
+    std::string sky_hdr_uri;
+    float ibl_intensity = 1.0f;
+    float fog_density = 0.0f;
+    float fog_height_falloff = 0.15f;
+    float fog_start = 0.0f;
+    Float3 fog_color{0.55f, 0.65f, 0.78f};
 };
 
 enum class BodyType : uint8_t {

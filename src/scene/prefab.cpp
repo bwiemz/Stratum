@@ -982,6 +982,67 @@ Status apply_prefab_override(SceneEntity& entity,
             else entity.material->emissive_tex = rebased;
             return {};
         }
+        if (sub == "clearcoat") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->clearcoat = *r;
+            return {};
+        }
+        if (sub == "clearcoat_roughness") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->clearcoat_roughness = *r;
+            return {};
+        }
+        if (sub == "sheen") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->sheen = *r;
+            return {};
+        }
+        if (sub == "sheen_color") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->sheen_color = *r;
+            return {};
+        }
+        if (sub == "subsurface") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->subsurface = *r;
+            return {};
+        }
+        if (sub == "subsurface_color") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->subsurface_color = *r;
+            return {};
+        }
+        if (sub == "alpha_mode") {
+            if (ov.value.is_string()) {
+                if (ov.value.string_val == "opaque" || ov.value.string_val == "OPAQUE") entity.material->alpha_mode = 0u;
+                else if (ov.value.string_val == "mask" || ov.value.string_val == "MASK") entity.material->alpha_mode = 1u;
+                else if (ov.value.string_val == "blend" || ov.value.string_val == "BLEND") entity.material->alpha_mode = 2u;
+                else return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown alpha_mode override: " + ov.value.string_val));
+                return {};
+            }
+            if (ov.value.is_number()) {
+                const double d = ov.value.number_val;
+                const double r = std::round(d);
+                if (!std::isfinite(d) || std::abs(d - r) > 1e-6 || r < 0.0 || r > 2.0) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "alpha_mode override must be integer 0..2"));
+                }
+                entity.material->alpha_mode = static_cast<uint8_t>(r);
+                return {};
+            }
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Expected string or int for alpha_mode override"));
+        }
+        if (sub == "alpha_cutoff") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->alpha_cutoff = *r;
+            return {};
+        }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown material override field: " + std::string(fp)));
     }
 

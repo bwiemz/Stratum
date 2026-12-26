@@ -439,6 +439,12 @@ private:
         return vals;
     }
 
+    Result<Float2> parse_float2() {
+        auto arr = parse_float_array(2, 2);
+        if (!arr) return std::unexpected(arr.error());
+        return Float2{(*arr)[0], (*arr)[1]};
+    }
+
     Result<Float3> parse_float3() {
         auto arr = parse_float_array(3, 3);
         if (!arr) return std::unexpected(arr.error());
@@ -495,6 +501,30 @@ private:
                 auto v = parse_float3();
                 if (!v) return std::unexpected(v.error());
                 settings.ambient = *v;
+            } else if (key == "sky_hdr" || key == "sky_hdr_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                settings.sky_hdr = std::move(*v);
+            } else if (key == "ibl_intensity") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                settings.ibl_intensity = *v;
+            } else if (key == "fog_density") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                settings.fog_density = *v;
+            } else if (key == "fog_height_falloff") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                settings.fog_height_falloff = *v;
+            } else if (key == "fog_start") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                settings.fog_start = *v;
+            } else if (key == "fog_color") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                settings.fog_color = *v;
             } else {
                 return fail("Unknown settings field: " + key);
             }
@@ -544,7 +574,8 @@ private:
         auto name = parse_string();
         if (!name) return std::unexpected(name.error());
         light.name = std::move(*name);
-        return parse_block([&](const std::string& key) -> Status {
+        bool explicit_cast_shadows = false;
+        Status st = parse_block([&](const std::string& key) -> Status {
             if (key == "type") {
                 auto v = parse_string_or_ident();
                 if (!v) return std::unexpected(v.error());
@@ -577,11 +608,33 @@ private:
                 auto v = parse_float();
                 if (!v) return std::unexpected(v.error());
                 light.outer_cone_deg = *v;
+            } else if (key == "size") {
+                auto v = parse_float2();
+                if (!v) return std::unexpected(v.error());
+                light.size = *v;
+            } else if (key == "right") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                light.right = *v;
+            } else if (key == "up") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                light.up = *v;
+            } else if (key == "cast_shadows") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                light.cast_shadows = *v;
+                explicit_cast_shadows = true;
             } else {
                 return fail("Unknown light field: " + key);
             }
             return {};
         });
+        if (!st) return st;
+        if (!explicit_cast_shadows) {
+            light.cast_shadows = (light.type == "directional");
+        }
+        return {};
     }
 
     Status parse_material(SceneMaterial& mat) {
@@ -622,6 +675,48 @@ private:
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 mat.emissive_tex = std::move(*v);
+            } else if (key == "clearcoat") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                mat.clearcoat = *v;
+            } else if (key == "clearcoat_roughness") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                mat.clearcoat_roughness = *v;
+            } else if (key == "sheen") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                mat.sheen = *v;
+            } else if (key == "sheen_color") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                mat.sheen_color = *v;
+            } else if (key == "subsurface") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                mat.subsurface = *v;
+            } else if (key == "subsurface_color") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                mat.subsurface_color = *v;
+            } else if (key == "alpha_mode") {
+                skip_ws_and_comments();
+                if (peek() >= '0' && peek() <= '9') {
+                    auto v = parse_u32();
+                    if (!v || *v > 2u) return fail("alpha_mode must be opaque|mask|blend or 0..2");
+                    mat.alpha_mode = static_cast<uint8_t>(*v);
+                } else {
+                    auto v = parse_string_or_ident();
+                    if (!v) return std::unexpected(v.error());
+                    if (*v == "opaque" || *v == "OPAQUE") mat.alpha_mode = 0u;
+                    else if (*v == "mask" || *v == "MASK") mat.alpha_mode = 1u;
+                    else if (*v == "blend" || *v == "BLEND") mat.alpha_mode = 2u;
+                    else return fail("Unknown alpha_mode: " + *v);
+                }
+            } else if (key == "alpha_cutoff") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                mat.alpha_cutoff = *v;
             } else {
                 return fail("Unknown material field: " + key);
             }
@@ -1212,6 +1307,58 @@ JsonValue f3_to_json(Float3 v) {
     return arr;
 }
 
+JsonValue f2_to_json(Float2 v) {
+    JsonValue arr = JsonValue::make_array();
+    arr.push_back(v.x);
+    arr.push_back(v.y);
+    return arr;
+}
+
+Result<Float2> json_to_f2(const JsonValue* val, std::string_view field) {
+    if (!val || !val->is_array() || val->array_val.size() != 2) {
+        return std::unexpected(make_error(ErrorCode::ParseError,
+                                          "Expected [x, y] array for field: " + std::string(field)));
+    }
+    if (!val->array_val[0].is_number() || !val->array_val[1].is_number()) {
+        return std::unexpected(make_error(ErrorCode::ParseError,
+                                          "Expected numeric element in " + std::string(field)));
+    }
+    Float2 out{
+        static_cast<float>(val->array_val[0].number_val),
+        static_cast<float>(val->array_val[1].number_val)
+    };
+    if (!std::isfinite(out.x) || !std::isfinite(out.y)) {
+        return std::unexpected(make_error(ErrorCode::ParseError,
+                                          "Non-finite float element in " + std::string(field)));
+    }
+    return out;
+}
+
+const char* alpha_mode_to_string(uint8_t mode) noexcept {
+    switch (mode) {
+        case 1u: return "mask";
+        case 2u: return "blend";
+        default: return "opaque";
+    }
+}
+
+Result<uint8_t> json_to_alpha_mode(const JsonValue* v) {
+    if (!v) return uint8_t{0};
+    if (v->is_number()) {
+        const double d = v->number_val;
+        if (!std::isfinite(d) || std::floor(d) != d || d < 0.0 || d > 2.0) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "alpha_mode must be 0, 1, or 2"));
+        }
+        return static_cast<uint8_t>(d);
+    }
+    if (v->is_string()) {
+        if (v->string_val == "opaque" || v->string_val == "OPAQUE") return uint8_t{0};
+        if (v->string_val == "mask" || v->string_val == "MASK") return uint8_t{1};
+        if (v->string_val == "blend" || v->string_val == "BLEND") return uint8_t{2};
+    }
+    return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid material.alpha_mode (expected opaque|mask|blend or 0..2)"));
+}
+
 JsonValue f4_to_json(Float4 v) {
     JsonValue arr = JsonValue::make_array();
     arr.push_back(v.x);
@@ -1387,6 +1534,30 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         }
         if (!m.emissive_tex.empty()) {
             out << ", emissive_tex: " << escape_st_string(m.emissive_tex);
+        }
+        if (m.clearcoat > 0.0f) {
+            out << ", clearcoat: " << format_float(m.clearcoat);
+        }
+        if (std::abs(m.clearcoat_roughness - 0.1f) > 1e-6f) {
+            out << ", clearcoat_roughness: " << format_float(m.clearcoat_roughness);
+        }
+        if (m.sheen > 0.0f) {
+            out << ", sheen: " << format_float(m.sheen);
+        }
+        if (m.sheen_color != Float3{1.0f, 1.0f, 1.0f}) {
+            out << ", sheen_color: " << format_f3(m.sheen_color);
+        }
+        if (m.subsurface > 0.0f) {
+            out << ", subsurface: " << format_float(m.subsurface);
+        }
+        if (m.subsurface_color != Float3{1.0f, 0.35f, 0.25f}) {
+            out << ", subsurface_color: " << format_f3(m.subsurface_color);
+        }
+        if (m.alpha_mode != 0u) {
+            out << ", alpha_mode: " << alpha_mode_to_string(m.alpha_mode);
+        }
+        if (std::abs(m.alpha_cutoff - 0.5f) > 1e-6f) {
+            out << ", alpha_cutoff: " << format_float(m.alpha_cutoff);
         }
         out << " }\n";
     }
@@ -1567,7 +1738,26 @@ std::string format_stscene(const SceneDocument& doc) {
         out << "  version: " << doc.schema_version << "\n";
     }
     out << "  settings { gravity: " << format_f3(doc.settings.gravity)
-        << ", ambient: " << format_f3(doc.settings.ambient) << " }\n";
+        << ", ambient: " << format_f3(doc.settings.ambient);
+    if (!doc.settings.sky_hdr.empty()) {
+        out << ", sky_hdr: " << escape_st_string(doc.settings.sky_hdr);
+    }
+    if (std::abs(doc.settings.ibl_intensity - 1.0f) > 1e-6f) {
+        out << ", ibl_intensity: " << format_float(doc.settings.ibl_intensity);
+    }
+    if (doc.settings.fog_density > 0.0f) {
+        out << ", fog_density: " << format_float(doc.settings.fog_density);
+    }
+    if (std::abs(doc.settings.fog_height_falloff - 0.15f) > 1e-6f) {
+        out << ", fog_height_falloff: " << format_float(doc.settings.fog_height_falloff);
+    }
+    if (doc.settings.fog_start > 0.0f) {
+        out << ", fog_start: " << format_float(doc.settings.fog_start);
+    }
+    if (doc.settings.fog_color != Float3{0.55f, 0.65f, 0.78f}) {
+        out << ", fog_color: " << format_f3(doc.settings.fog_color);
+    }
+    out << " }\n";
 
     for (const SceneCamera& cam : doc.cameras) {
         out << "  camera " << escape_st_string(cam.name)
@@ -1596,6 +1786,22 @@ std::string format_stscene(const SceneDocument& doc) {
         if (l.type == "spot") {
             out << ", inner_cone: " << format_float(l.inner_cone_deg)
                 << ", outer_cone: " << format_float(l.outer_cone_deg);
+        }
+        if (l.type == "area") {
+            out << ", size: [" << format_float(l.size.x) << ", " << format_float(l.size.y) << "]";
+            if (l.right != Float3{1.0f, 0.0f, 0.0f}) {
+                out << ", right: " << format_f3(l.right);
+            }
+            if (l.up != Float3{0.0f, 1.0f, 0.0f}) {
+                out << ", up: " << format_f3(l.up);
+            }
+        }
+        if (l.type == "directional") {
+            if (!l.cast_shadows) {
+                out << ", cast_shadows: false";
+            }
+        } else if (l.cast_shadows) {
+            out << ", cast_shadows: true";
         }
         out << " }\n";
     }
@@ -1663,6 +1869,14 @@ JsonValue entity_to_json(const SceneEntity& e) {
         if (!e.material->normal_tex.empty()) mj.set("normal_tex", e.material->normal_tex);
         if (!e.material->orm_tex.empty()) mj.set("orm_tex", e.material->orm_tex);
         if (!e.material->emissive_tex.empty()) mj.set("emissive_tex", e.material->emissive_tex);
+        if (e.material->clearcoat > 0.0f) mj.set("clearcoat", e.material->clearcoat);
+        if (std::abs(e.material->clearcoat_roughness - 0.1f) > 1e-6f) mj.set("clearcoat_roughness", e.material->clearcoat_roughness);
+        if (e.material->sheen > 0.0f) mj.set("sheen", e.material->sheen);
+        if (e.material->sheen_color != Float3{1.0f, 1.0f, 1.0f}) mj.set("sheen_color", f3_to_json(e.material->sheen_color));
+        if (e.material->subsurface > 0.0f) mj.set("subsurface", e.material->subsurface);
+        if (e.material->subsurface_color != Float3{1.0f, 0.35f, 0.25f}) mj.set("subsurface_color", f3_to_json(e.material->subsurface_color));
+        if (e.material->alpha_mode != 0u) mj.set("alpha_mode", alpha_mode_to_string(e.material->alpha_mode));
+        if (std::abs(e.material->alpha_cutoff - 0.5f) > 1e-6f) mj.set("alpha_cutoff", e.material->alpha_cutoff);
         ej.set("material", std::move(mj));
     }
 
@@ -1797,6 +2011,46 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = mj->find("normal_tex"); v && v->is_string()) m.normal_tex = v->string_val;
         if (const auto* v = mj->find("orm_tex"); v && v->is_string()) m.orm_tex = v->string_val;
         if (const auto* v = mj->find("emissive_tex"); v && v->is_string()) m.emissive_tex = v->string_val;
+        if (const auto* v = mj->find("clearcoat"); v) {
+            auto r = json_to_f1(v, "material.clearcoat");
+            if (!r) return std::unexpected(r.error());
+            m.clearcoat = *r;
+        }
+        if (const auto* v = mj->find("clearcoat_roughness"); v) {
+            auto r = json_to_f1(v, "material.clearcoat_roughness");
+            if (!r) return std::unexpected(r.error());
+            m.clearcoat_roughness = *r;
+        }
+        if (const auto* v = mj->find("sheen"); v) {
+            auto r = json_to_f1(v, "material.sheen");
+            if (!r) return std::unexpected(r.error());
+            m.sheen = *r;
+        }
+        if (const auto* v = mj->find("sheen_color"); v) {
+            auto r = json_to_f3(v, "material.sheen_color");
+            if (!r) return std::unexpected(r.error());
+            m.sheen_color = *r;
+        }
+        if (const auto* v = mj->find("subsurface"); v) {
+            auto r = json_to_f1(v, "material.subsurface");
+            if (!r) return std::unexpected(r.error());
+            m.subsurface = *r;
+        }
+        if (const auto* v = mj->find("subsurface_color"); v) {
+            auto r = json_to_f3(v, "material.subsurface_color");
+            if (!r) return std::unexpected(r.error());
+            m.subsurface_color = *r;
+        }
+        if (const auto* v = mj->find("alpha_mode"); v) {
+            auto r = json_to_alpha_mode(v);
+            if (!r) return std::unexpected(r.error());
+            m.alpha_mode = *r;
+        }
+        if (const auto* v = mj->find("alpha_cutoff"); v) {
+            auto r = json_to_f1(v, "material.alpha_cutoff");
+            if (!r) return std::unexpected(r.error());
+            m.alpha_cutoff = *r;
+        }
         e.material = m;
     }
 
@@ -2115,6 +2369,12 @@ JsonValue scene_to_json(const SceneDocument& doc) {
     JsonValue settings_j = JsonValue::make_object();
     settings_j.set("gravity", f3_to_json(doc.settings.gravity));
     settings_j.set("ambient", f3_to_json(doc.settings.ambient));
+    if (!doc.settings.sky_hdr.empty()) settings_j.set("sky_hdr", doc.settings.sky_hdr);
+    settings_j.set("ibl_intensity", doc.settings.ibl_intensity);
+    settings_j.set("fog_density", doc.settings.fog_density);
+    settings_j.set("fog_height_falloff", doc.settings.fog_height_falloff);
+    settings_j.set("fog_start", doc.settings.fog_start);
+    settings_j.set("fog_color", f3_to_json(doc.settings.fog_color));
     root.set("settings", std::move(settings_j));
 
     JsonValue cams_j = JsonValue::make_array();
@@ -2149,6 +2409,18 @@ JsonValue scene_to_json(const SceneDocument& doc) {
         if (l.type == "spot") {
             lj.set("inner_cone", l.inner_cone_deg);
             lj.set("outer_cone", l.outer_cone_deg);
+        }
+        if (l.type == "area") {
+            lj.set("size", f2_to_json(l.size));
+            lj.set("right", f3_to_json(l.right));
+            lj.set("up", f3_to_json(l.up));
+        }
+        if (l.type == "directional") {
+            if (!l.cast_shadows) {
+                lj.set("cast_shadows", false);
+            }
+        } else if (l.cast_shadows) {
+            lj.set("cast_shadows", true);
         }
         lights_j.push_back(std::move(lj));
     }
@@ -2210,6 +2482,36 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
             auto r = json_to_f3(a, "settings.ambient");
             if (!r) return std::unexpected(r.error());
             doc.settings.ambient = *r;
+        }
+        if (const auto* sh = st->find("sky_hdr"); sh && sh->is_string()) {
+            doc.settings.sky_hdr = sh->string_val;
+        } else if (const auto* sh2 = st->find("sky_hdr_uri"); sh2 && sh2->is_string()) {
+            doc.settings.sky_hdr = sh2->string_val;
+        }
+        if (const auto* v = st->find("ibl_intensity")) {
+            auto r = json_to_f1(v, "settings.ibl_intensity");
+            if (!r) return std::unexpected(r.error());
+            doc.settings.ibl_intensity = *r;
+        }
+        if (const auto* v = st->find("fog_density")) {
+            auto r = json_to_f1(v, "settings.fog_density");
+            if (!r) return std::unexpected(r.error());
+            doc.settings.fog_density = *r;
+        }
+        if (const auto* v = st->find("fog_height_falloff")) {
+            auto r = json_to_f1(v, "settings.fog_height_falloff");
+            if (!r) return std::unexpected(r.error());
+            doc.settings.fog_height_falloff = *r;
+        }
+        if (const auto* v = st->find("fog_start")) {
+            auto r = json_to_f1(v, "settings.fog_start");
+            if (!r) return std::unexpected(r.error());
+            doc.settings.fog_start = *r;
+        }
+        if (const auto* v = st->find("fog_color")) {
+            auto r = json_to_f3(v, "settings.fog_color");
+            if (!r) return std::unexpected(r.error());
+            doc.settings.fog_color = *r;
         }
     }
 
@@ -2293,6 +2595,26 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
                 if (!r) return std::unexpected(r.error());
                 l.outer_cone_deg = *r;
             }
+            if (const auto* v = lj.find("size"); v) {
+                auto r = json_to_f2(v, "light.size");
+                if (!r) return std::unexpected(r.error());
+                l.size = *r;
+            }
+            if (const auto* v = lj.find("right"); v) {
+                auto r = json_to_f3(v, "light.right");
+                if (!r) return std::unexpected(r.error());
+                l.right = *r;
+            }
+            if (const auto* v = lj.find("up"); v) {
+                auto r = json_to_f3(v, "light.up");
+                if (!r) return std::unexpected(r.error());
+                l.up = *r;
+            }
+            if (const auto* v = lj.find("cast_shadows"); v && v->is_bool()) {
+                l.cast_shadows = v->bool_val;
+            } else {
+                l.cast_shadows = (l.type == "directional");
+            }
             doc.lights.push_back(std::move(l));
         }
     }
@@ -2336,8 +2658,13 @@ Status validate_scene(const SceneDocument& doc) {
     if (doc.name.empty()) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Scene name cannot be empty"));
     }
-    if (!is_finite_f3(doc.settings.gravity) || !is_finite_f3(doc.settings.ambient)) {
-        return std::unexpected(make_error(ErrorCode::ValidationError, "Scene settings must contain finite values"));
+    if (!is_finite_f3(doc.settings.gravity) || !is_finite_f3(doc.settings.ambient) ||
+        !is_finite_f3(doc.settings.fog_color) ||
+        !std::isfinite(doc.settings.ibl_intensity) || doc.settings.ibl_intensity < 0.0f ||
+        !std::isfinite(doc.settings.fog_density) || doc.settings.fog_density < 0.0f ||
+        !std::isfinite(doc.settings.fog_height_falloff) || doc.settings.fog_height_falloff < 0.0f ||
+        !std::isfinite(doc.settings.fog_start) || doc.settings.fog_start < 0.0f) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Scene settings must contain valid finite values"));
     }
 
     std::unordered_set<std::string> cam_names;
@@ -2367,14 +2694,33 @@ Status validate_scene(const SceneDocument& doc) {
         if (!light_names.insert(l.name).second) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Duplicate light name: " + l.name));
         }
+        if (l.type != "directional" && l.type != "point" && l.type != "spot" && l.type != "area") {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Unsupported light type '" + l.type + "' on light: " + l.name));
+        }
         if (!std::isfinite(l.intensity) || l.intensity < 0.0f) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Light intensity must be finite and non-negative: " + l.name));
         }
-        if (!is_finite_f3(l.color)) {
-            return std::unexpected(make_error(ErrorCode::ValidationError, "Light color must be finite: " + l.name));
+        if (!std::isfinite(l.range) || l.range < 0.0f) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Light range must be finite and non-negative: " + l.name));
+        }
+        if (!is_finite_f3(l.color) || !is_finite_f3(l.pos)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Light color/pos must be finite: " + l.name));
         }
         if (!is_finite_f3(l.dir) || !(length_sq(Vec3(l.dir)) > 1e-12f)) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Light direction must be finite and non-zero: " + l.name));
+        }
+        if (l.type == "area") {
+            if (!std::isfinite(l.size.x) || !std::isfinite(l.size.y) || l.size.x <= 0.0f || l.size.y <= 0.0f ||
+                !is_finite_f3(l.right) || !is_finite_f3(l.up)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Area light size/basis must be finite and positive: " + l.name));
+            }
+        }
+        if (l.type == "spot") {
+            if (!std::isfinite(l.inner_cone_deg) || !std::isfinite(l.outer_cone_deg) ||
+                l.inner_cone_deg < 0.0f || l.outer_cone_deg <= 0.0f || l.outer_cone_deg >= 90.0f ||
+                l.inner_cone_deg > l.outer_cone_deg) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Spot light cone angles must satisfy 0 <= inner <= outer < 90: " + l.name));
+            }
         }
     }
 
@@ -2423,7 +2769,15 @@ Status validate_scene(const SceneDocument& doc) {
             if (!is_finite_f4(m.albedo) ||
                 !std::isfinite(m.roughness) || m.roughness < 0.0f || m.roughness > 1.0f ||
                 !std::isfinite(m.metallic) || m.metallic < 0.0f || m.metallic > 1.0f ||
-                !std::isfinite(m.emissive) || m.emissive < 0.0f) {
+                !std::isfinite(m.emissive) || m.emissive < 0.0f ||
+                !std::isfinite(m.clearcoat) || m.clearcoat < 0.0f || m.clearcoat > 1.0f ||
+                !std::isfinite(m.clearcoat_roughness) || m.clearcoat_roughness < 0.0f || m.clearcoat_roughness > 1.0f ||
+                !std::isfinite(m.sheen) || m.sheen < 0.0f || m.sheen > 1.0f ||
+                !is_finite_f3(m.sheen_color) ||
+                !std::isfinite(m.subsurface) || m.subsurface < 0.0f || m.subsurface > 1.0f ||
+                !is_finite_f3(m.subsurface_color) ||
+                m.alpha_mode > 2u ||
+                !std::isfinite(m.alpha_cutoff) || m.alpha_cutoff < 0.0f || m.alpha_cutoff > 1.0f) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                                                   "Invalid PBR material parameters on entity: " + e.name));
             }
@@ -2737,6 +3091,8 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             deps.emplace_back(uri);
         }
     };
+
+    add_dep(doc.settings.sky_hdr);
 
     for (const SceneEntity& e : doc.entities) {
         add_dep(e.mesh);

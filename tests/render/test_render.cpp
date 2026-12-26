@@ -203,7 +203,10 @@ STRATUM_TEST(vk_abi_and_gpu_structs_layout) {
     STRATUM_EXPECT_EQ(sizeof(GpuInstanceData), 64u);
     STRATUM_EXPECT_EQ(sizeof(GpuMeshDesc), 32u);
     STRATUM_EXPECT_EQ(sizeof(GpuMeshLodDesc), 112u);
-    STRATUM_EXPECT_EQ(sizeof(GpuMaterialData), 48u);
+    STRATUM_EXPECT_EQ(sizeof(GpuMaterialData), 96u);
+    STRATUM_EXPECT_EQ(sizeof(GpuLightData), 96u);
+    STRATUM_EXPECT_EQ(sizeof(GpuClusterHeader), 16u);
+    STRATUM_EXPECT_EQ(sizeof(ClusterAabb), 32u);
     STRATUM_EXPECT_EQ(sizeof(assets::MeshletDesc), 32u);
     STRATUM_EXPECT_EQ(sizeof(assets::MeshLodInfo), 32u);
     STRATUM_EXPECT_EQ(sizeof(assets::StTexHeader), 24u);
@@ -1541,6 +1544,396 @@ STRATUM_TEST(runtime_ui_vulkan_overlay_sdf_nineslice_texture_scissor_and_determi
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::UI).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_advanced_lighting_csm_clustered_ibl_materials_transparent_and_fog) {
+    TempDirGuard tmp("render_rank11_lighting");
+    const auto ppm_sun_only = tmp.path / "r11_sun_only.ppm";
+    const auto ppm_full_a = tmp.path / "r11_full_a.ppm";
+    const auto ppm_full_b = tmp.path / "r11_full_b.ppm";
+    const auto ppm_no_fog = tmp.path / "r11_no_fog.ppm";
+
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(plane_id && cube_id && sphere_id);
+
+        // Alpha-mask cutout texture (checker with alpha 0 vs 255)
+        std::vector<uint8_t> cutout_rgba(16u * 16u * 4u, 255u);
+        for (uint32_t y = 0; y < 16u; ++y) {
+            for (uint32_t x = 0; x < 16u; ++x) {
+                const bool hole = (((x / 4u) + (y / 4u)) & 1u) != 0u;
+                const size_t idx = (y * 16u + x) * 4u;
+                cutout_rgba[idx + 0] = 60u;
+                cutout_rgba[idx + 1] = 220u;
+                cutout_rgba[idx + 2] = 95u;
+                cutout_rgba[idx + 3] = hole ? 0u : 255u;
+            }
+        }
+        const auto cutout_png = tmp.path / "cutout.png";
+        {
+            const auto png_bytes = build_stored_rgba_png(16u, 16u, cutout_rgba);
+            std::ofstream ofs(cutout_png, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+        }
+        auto cutout_tex = assets.load_texture(cutout_png.string(), {}, true);
+        STRATUM_EXPECT_TRUE(cutout_tex.has_value());
+
+        // Camera
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = {0.0f, 3.2f, 9.5f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 1.0f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{58.0f, 0.1f, 200.0f, true});
+        }
+
+        // Directional sun (4-cascade CSM)
+        {
+            ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.45f, -1.0f, -0.35f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 2.6f,
+                .cast_shadows = true
+            });
+        }
+
+        // Floor + background shadow receiver wall
+        {
+            ecs::Entity floor = world.create_entity();
+            world.add_component(floor, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}, .scale = {36.0f, 1.0f, 36.0f}});
+            world.add_component(floor, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true, .cast_shadows = false});
+            world.add_component(floor, ecs::MaterialComponent{.base_color = {0.35f, 0.37f, 0.42f, 1.0f}, .metallic = 0.05f, .roughness = 0.65f});
+
+            ecs::Entity back_wall = world.create_entity();
+            world.add_component(back_wall, ecs::TransformComponent{.position = {0.0f, 3.0f, -8.0f}, .scale = {18.0f, 6.0f, 0.5f}});
+            world.add_component(back_wall, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = true});
+            world.add_component(back_wall, ecs::MaterialComponent{.base_color = {0.42f, 0.44f, 0.48f, 1.0f}, .metallic = 0.1f, .roughness = 0.55f});
+        }
+
+        // Clearcoat sphere (left)
+        {
+            ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = {-3.0f, 1.1f, 0.5f}, .scale = {1.35f, 1.35f, 1.35f}});
+            world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true, .cast_shadows = true});
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {0.75f, 0.12f, 0.15f, 1.0f}, .metallic = 0.7f, .roughness = 0.35f,
+                .clearcoat = 1.0f, .clearcoat_roughness = 0.06f});
+        }
+        // Sheen velvet sphere (center-left)
+        {
+            ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = {-1.0f, 1.1f, 0.0f}, .scale = {1.3f, 1.3f, 1.3f}});
+            world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true, .cast_shadows = true});
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {0.22f, 0.12f, 0.45f, 1.0f}, .metallic = 0.0f, .roughness = 0.85f,
+                .sheen = 1.0f, .sheen_color = {0.95f, 0.72f, 1.0f}});
+        }
+        // Subsurface sphere (center-right)
+        {
+            ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = {1.2f, 1.1f, 0.0f}, .scale = {1.3f, 1.3f, 1.3f}});
+            world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true, .cast_shadows = true});
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {0.92f, 0.74f, 0.60f, 1.0f}, .metallic = 0.0f, .roughness = 0.42f,
+                .subsurface = 0.9f, .subsurface_color = {1.0f, 0.25f, 0.12f}});
+        }
+        // Alpha-mask cutout cube (right)
+        {
+            ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = {3.2f, 1.1f, 0.8f}, .scale = {1.4f, 1.4f, 1.4f}});
+            world.add_component(e, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = true});
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {1.0f, 1.0f, 1.0f, 1.0f}, .metallic = 0.0f, .roughness = 0.5f,
+                .albedo_tex_id = *cutout_tex,
+                .alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Mask), .alpha_cutoff = 0.5f});
+        }
+        // Two overlapping sorted transparent glass panels (back red, front cyan)
+        {
+            ecs::Entity glass_back = world.create_entity();
+            world.add_component(glass_back, ecs::TransformComponent{.position = {-0.4f, 1.3f, 2.2f}, .scale = {2.2f, 1.8f, 0.12f}});
+            world.add_component(glass_back, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = false});
+            world.add_component(glass_back, ecs::MaterialComponent{
+                .base_color = {0.95f, 0.25f, 0.2f, 0.42f}, .metallic = 0.0f, .roughness = 0.08f,
+                .clearcoat = 1.0f, .clearcoat_roughness = 0.05f,
+                .alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Blend)});
+
+            ecs::Entity glass_front = world.create_entity();
+            world.add_component(glass_front, ecs::TransformComponent{.position = {0.4f, 1.3f, 3.6f}, .scale = {2.2f, 1.8f, 0.12f}});
+            world.add_component(glass_front, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = false});
+            world.add_component(glass_front, ecs::MaterialComponent{
+                .base_color = {0.15f, 0.78f, 1.0f, 0.45f}, .metallic = 0.0f, .roughness = 0.08f,
+                .clearcoat = 1.0f, .clearcoat_roughness = 0.05f,
+                .alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Blend)});
+        }
+
+        // Local lights: shadow-casting point + non-shadow point + shadow-casting spot + rectangular area light
+        {
+            ecs::Entity pt1 = world.create_entity();
+            world.add_component(pt1, ecs::TransformComponent{.position = {-2.2f, 2.6f, 2.2f}});
+            world.add_component(pt1, ecs::PointLightComponent{
+                .color = {1.0f, 0.55f, 0.18f}, .intensity = 18.0f, .range = 16.0f, .cast_shadows = true});
+
+            ecs::Entity pt2 = world.create_entity();
+            world.add_component(pt2, ecs::TransformComponent{.position = {2.8f, 2.2f, 2.5f}});
+            world.add_component(pt2, ecs::PointLightComponent{
+                .color = {0.2f, 0.75f, 1.0f}, .intensity = 14.0f, .range = 14.0f, .cast_shadows = false});
+
+            ecs::Entity sp = world.create_entity();
+            world.add_component(sp, ecs::TransformComponent{.position = {0.0f, 5.2f, 1.5f}});
+            world.add_component(sp, ecs::SpotLightComponent{
+                .direction = {0.0f, -0.95f, -0.3f}, .color = {0.35f, 1.0f, 0.45f},
+                .intensity = 24.0f, .range = 20.0f, .inner_cone_deg = 16.0f, .outer_cone_deg = 32.0f,
+                .cast_shadows = true});
+
+            ecs::Entity ar = world.create_entity();
+            world.add_component(ar, ecs::TransformComponent{.position = {0.0f, 3.6f, -3.5f}});
+            world.add_component(ar, ecs::AreaLightComponent{
+                .color = {1.0f, 0.85f, 0.95f}, .right = {1.0f, 0.0f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                .intensity = 12.0f, .width = 4.0f, .height = 1.6f, .range = 18.0f});
+        }
+
+        // Environment with IBL + exponential height fog
+        ecs::Entity env_ent = world.create_entity();
+        world.add_component(env_ent, ecs::EnvironmentComponent{
+            .sky_hdr_uri = "proc://sky_day",
+            .ibl_intensity = 1.25f,
+            .fog_density = 0.045f,
+            .fog_height_falloff = 0.16f,
+            .fog_start = 1.5f,
+            .fog_color = {0.52f, 0.66f, 0.84f}
+        });
+        ecs::propagate_transforms(world);
+
+        // 1. Sun-only baseline capture (enable_advanced_lighting = false)
+        {
+            Renderer renderer;
+            RendererConfig base_cfg{};
+            base_cfg.headless = true;
+            base_cfg.width = 480;
+            base_cfg.height = 270;
+            base_cfg.enable_bindless_textures = true;
+            base_cfg.enable_advanced_lighting = false;
+            STRATUM_EXPECT_TRUE(renderer.init(base_cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_sun_only).has_value());
+            renderer.shutdown();
+        }
+
+        // 2. Full Rank 11 lighting + CSM + Local Shadow Atlas + IBL + Materials + Transparent + Fog
+        {
+            Renderer renderer;
+            RendererConfig adv_cfg{};
+            adv_cfg.headless = true;
+            adv_cfg.width = 480;
+            adv_cfg.height = 270;
+            adv_cfg.enable_validation = true; // Verify 0 Vulkan validation errors across all Rank 11 passes!
+            adv_cfg.enable_bindless_textures = true;
+            adv_cfg.enable_advanced_lighting = true;
+            STRATUM_EXPECT_TRUE(renderer.init(adv_cfg).has_value());
+
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_full_a).has_value());
+
+            // Second frame with identical world -> exact repeat determinism!
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_full_b).has_value());
+
+            // Disable height fog and re-render to verify exponential height fog visual contribution
+            world.get<ecs::EnvironmentComponent>(env_ent)->fog_density = 0.0f;
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_no_fog).has_value());
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+    }
+
+    (void)read_ppm_verify_nonuniform(ppm_sun_only, 480u, 270u);
+    (void)read_ppm_verify_nonuniform(ppm_full_a, 480u, 270u);
+    (void)read_ppm_verify_nonuniform(ppm_no_fog, 480u, 270u);
+
+    auto cmp_vs_sun = stratum::test::compare_ppm(ppm_full_a, ppm_sun_only);
+    STRATUM_EXPECT_TRUE(cmp_vs_sun.has_value());
+    STRATUM_EXPECT_TRUE(cmp_vs_sun->dimensions_match);
+    STRATUM_EXPECT_TRUE(cmp_vs_sun->ssim < 0.95);
+
+    auto cmp_repeat = stratum::test::compare_ppm(ppm_full_a, ppm_full_b);
+    STRATUM_EXPECT_TRUE(cmp_repeat.has_value());
+    STRATUM_EXPECT_NEAR(cmp_repeat->ssim, 1.0, 1e-9);
+    STRATUM_EXPECT_EQ(cmp_repeat->max_channel_diff, 0u);
+
+    auto cmp_fog = stratum::test::compare_ppm(ppm_full_a, ppm_no_fog);
+    STRATUM_EXPECT_TRUE(cmp_fog.has_value());
+    STRATUM_EXPECT_TRUE(cmp_fog->ssim < 0.99);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_directional_cast_shadows_false_and_antiparallel_view_light) {
+    TempDirGuard tmp("render_rank11_shadow_off");
+    const auto ppm_base_on = tmp.path / "base_shadow_on.ppm";
+    const auto ppm_base_off = tmp.path / "base_shadow_off.ppm";
+    const auto ppm_adv_on = tmp.path / "adv_shadow_on.ppm";
+    const auto ppm_adv_off = tmp.path / "adv_shadow_off.ppm";
+
+    {
+        ecs::World world;
+        assets::AssetRegistry assets;
+
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(plane_id && cube_id && sphere_id);
+
+        // Camera along +Z looking straight at origin (view direction = +Z on center pixel)
+        {
+            ecs::Entity cam = world.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = {0.0f, 3.0f, 8.0f};
+            tf.rotation = make_look_at_quat(tf.position, {0.0f, 1.0f, 0.0f});
+            world.add_component(cam, tf);
+            world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 150.0f, true});
+        }
+
+        // Directional sun casting a clear shadow across the bright floor
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.6f, -0.8f, -0.2f},
+            .color = {1.0f, 0.98f, 0.94f},
+            .intensity = 3.5f,
+            .cast_shadows = true
+        });
+
+        // Bright matte floor so sun shadow contrast is large and unmistakable
+        {
+            ecs::Entity floor = world.create_entity();
+            world.add_component(floor, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}, .scale = {24.0f, 1.0f, 24.0f}});
+            world.add_component(floor, ecs::MeshRendererComponent{.mesh_asset_id = *plane_id, .visible = true, .cast_shadows = false});
+            world.add_component(floor, ecs::MaterialComponent{.base_color = {0.75f, 0.75f, 0.78f, 1.0f}, .metallic = 0.0f, .roughness = 0.8f});
+        }
+
+        // Tall shadow caster cube offset to the left so its dark shadow stretches across center floor
+        {
+            ecs::Entity blocker = world.create_entity();
+            world.add_component(blocker, ecs::TransformComponent{.position = {-2.0f, 1.8f, 0.0f}, .scale = {2.2f, 3.6f, 2.2f}});
+            world.add_component(blocker, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = true});
+            world.add_component(blocker, ecs::MaterialComponent{.base_color = {0.25f, 0.35f, 0.55f, 1.0f}, .metallic = 0.1f, .roughness = 0.5f});
+        }
+
+        // Sphere directly on the camera-to-light axis for exact anti-parallel V == -L grazing test,
+        // plus a transparent velvet glass panel exercising local_shadow_atlas + Charlie sheen in pbr_transparent.frag
+        {
+            ecs::Entity orb = world.create_entity();
+            world.add_component(orb, ecs::TransformComponent{.position = {0.0f, 1.0f, 0.0f}, .scale = {1.1f, 1.1f, 1.1f}});
+            world.add_component(orb, ecs::MeshRendererComponent{.mesh_asset_id = *sphere_id, .visible = true, .cast_shadows = true});
+            world.add_component(orb, ecs::MaterialComponent{
+                .base_color = {0.7f, 0.25f, 0.2f, 1.0f}, .metallic = 0.1f, .roughness = 0.4f,
+                .sheen = 0.6f, .sheen_color = {1.0f, 0.9f, 0.95f}});
+
+            // Point light placed directly behind the orb along the exact camera->orb line so V == -L!
+            ecs::Entity anti_pt = world.create_entity();
+            world.add_component(anti_pt, ecs::TransformComponent{.position = {0.0f, -1.0f, -8.0f}});
+            world.add_component(anti_pt, ecs::PointLightComponent{
+                .color = {1.0f, 0.8f, 0.4f}, .intensity = 20.0f, .range = 24.0f, .cast_shadows = true});
+
+            // Transparent sheen panel in front of the scene
+            ecs::Entity veil = world.create_entity();
+            world.add_component(veil, ecs::TransformComponent{.position = {2.2f, 1.3f, 2.5f}, .scale = {1.8f, 1.8f, 0.1f}});
+            world.add_component(veil, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = false});
+            world.add_component(veil, ecs::MaterialComponent{
+                .base_color = {0.2f, 0.65f, 0.95f, 0.45f}, .metallic = 0.0f, .roughness = 0.35f,
+                .sheen = 0.85f, .sheen_color = {0.9f, 0.95f, 1.0f},
+                .alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Blend)});
+        }
+
+        ecs::propagate_transforms(world);
+
+        // 1. Baseline PBR (enable_advanced_lighting = false): toggle DirectionalLightComponent::cast_shadows
+        {
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320;
+            cfg.height = 180;
+            cfg.enable_validation = true;
+            cfg.enable_advanced_lighting = false;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            world.get<ecs::DirectionalLightComponent>(sun)->cast_shadows = true;
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_base_on).has_value());
+
+            world.get<ecs::DirectionalLightComponent>(sun)->cast_shadows = false;
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_base_off).has_value());
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 2. Advanced Lighting (enable_advanced_lighting = true): toggle DirectionalLightComponent::cast_shadows
+        {
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320;
+            cfg.height = 180;
+            cfg.enable_validation = true;
+            cfg.enable_advanced_lighting = true;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            world.get<ecs::DirectionalLightComponent>(sun)->cast_shadows = true;
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_adv_on).has_value());
+
+            world.get<ecs::DirectionalLightComponent>(sun)->cast_shadows = false;
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_adv_off).has_value());
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+    }
+
+    auto mean_luma = [](const std::filesystem::path& p) -> double {
+        auto img = stratum::test::load_ppm(p);
+        STRATUM_EXPECT_TRUE(img.has_value());
+        if (!img || img->rgb.empty()) return 0.0;
+        double sum = 0.0;
+        for (size_t i = 0; i < img->rgb.size(); i += 3u) {
+            sum += 0.2126 * img->rgb[i] + 0.7152 * img->rgb[i + 1] + 0.0722 * img->rgb[i + 2];
+        }
+        return sum / static_cast<double>(img->width * img->height);
+    };
+
+    // Turning sun cast_shadows off MUST visibly brighten both baseline and advanced lighting frames!
+    auto cmp_base = stratum::test::compare_ppm(ppm_base_on, ppm_base_off);
+    STRATUM_EXPECT_TRUE(cmp_base.has_value());
+    STRATUM_EXPECT_TRUE(cmp_base->mae > 0.5);
+    STRATUM_EXPECT_TRUE(mean_luma(ppm_base_off) > mean_luma(ppm_base_on) + 0.5);
+
+    auto cmp_adv = stratum::test::compare_ppm(ppm_adv_on, ppm_adv_off);
+    STRATUM_EXPECT_TRUE(cmp_adv.has_value());
+    STRATUM_EXPECT_TRUE(cmp_adv->mae > 0.5);
+    STRATUM_EXPECT_TRUE(mean_luma(ppm_adv_off) > mean_luma(ppm_adv_on) + 0.5);
+
+    // Center sphere pixel (where V == -L on the back silhouette) must be valid non-NaN lit output
+    auto adv_img = stratum::test::load_ppm(ppm_adv_on);
+    STRATUM_EXPECT_TRUE(adv_img.has_value());
+    if (adv_img) {
+        const size_t center = (90u * 320u + 160u) * 3u;
+        const uint32_t rgb_sum = adv_img->rgb[center] + adv_img->rgb[center + 1] + adv_img->rgb[center + 2];
+        STRATUM_EXPECT_TRUE(rgb_sum > 10u);
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

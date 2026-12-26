@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "f3d40aac-8b3e-4ac0-80bf-f659e4a5bdb7",
+  "source_path": "scenes/citadel.stscene",
+  "asset_type": "scene",
+  "content_hash": "5087c2d3be8a2870",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/grate_cutout.png",
+    "prefabs/relic_pedestal.stprefab"
+  ]
+}

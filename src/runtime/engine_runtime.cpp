@@ -455,8 +455,57 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         scripts_.reset();
     }
 
-    // 4. Renderer settings sync (ambient color & bindless texture enablement)
+    // 4. Renderer settings sync (ambient color, bindless textures & Rank 11 advanced lighting auto-enable)
     if (renderer_.is_initialized()) {
+        auto needs_advanced_lighting = [&](const scene::SceneDocument& doc, const ecs::World* w) noexcept {
+            const auto& s = doc.settings;
+            if (!s.sky_hdr.empty() ||
+                std::abs(s.ibl_intensity - 1.0f) > 1e-5f ||
+                s.fog_density > 0.0f ||
+                std::abs(s.fog_height_falloff - 0.15f) > 1e-5f ||
+                s.fog_start > 0.0f ||
+                s.fog_color != Float3{0.55f, 0.65f, 0.78f}) {
+                return true;
+            }
+            for (const auto& l : doc.lights) {
+                if (l.type != "directional") return true;
+            }
+            for (const auto& e : doc.entities) {
+                if (e.material &&
+                    (e.material->clearcoat > 0.0f || e.material->sheen > 0.0f ||
+                     e.material->subsurface > 0.0f || e.material->alpha_mode != 0u)) {
+                    return true;
+                }
+            }
+            if (w) {
+                bool found = false;
+                w->each<ecs::PointLightComponent>([&](ecs::Entity, const ecs::PointLightComponent&) { found = true; });
+                if (found) return true;
+                w->each<ecs::SpotLightComponent>([&](ecs::Entity, const ecs::SpotLightComponent&) { found = true; });
+                if (found) return true;
+                w->each<ecs::AreaLightComponent>([&](ecs::Entity, const ecs::AreaLightComponent&) { found = true; });
+                if (found) return true;
+                w->each<ecs::EnvironmentComponent>([&](ecs::Entity, const ecs::EnvironmentComponent& env) {
+                    if (!env.sky_hdr_uri.empty() ||
+                        std::abs(env.ibl_intensity - 1.0f) > 1e-5f ||
+                        env.fog_density > 0.0f ||
+                        std::abs(env.fog_height_falloff - 0.15f) > 1e-5f ||
+                        env.fog_start > 0.0f ||
+                        env.fog_color != Float3{0.55f, 0.65f, 0.78f}) {
+                        found = true;
+                    }
+                });
+                if (found) return true;
+                w->each<ecs::MaterialComponent>([&](ecs::Entity, const ecs::MaterialComponent& mc) {
+                    if (mc.clearcoat > 0.0f || mc.sheen > 0.0f || mc.subsurface > 0.0f || mc.alpha_mode != 0u) {
+                        found = true;
+                    }
+                });
+                if (found) return true;
+            }
+            return false;
+        };
+
         render::RendererConfig rcfg = renderer_.config();
         bool changed = false;
         if (rcfg.ambient_color != scene_doc_.settings.ambient) {
@@ -465,6 +514,10 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         }
         if (assets_.texture_count() > 0 && !rcfg.enable_bindless_textures) {
             rcfg.enable_bindless_textures = true;
+            changed = true;
+        }
+        if (!rcfg.enable_advanced_lighting && needs_advanced_lighting(scene_doc_, &world_)) {
+            rcfg.enable_advanced_lighting = true;
             changed = true;
         }
         if (changed) {
@@ -556,8 +609,38 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.window = &window_;
         if (config_.nextgen) {
             rcfg.enable_nextgen_defaults();
-        } else if (assets_.texture_count() > 0) {
-            rcfg.enable_bindless_textures = true;
+        } else {
+            if (assets_.texture_count() > 0) {
+                rcfg.enable_bindless_textures = true;
+            }
+            if (have_initial_scene) {
+                const scene::SceneDocument& exp = initial_staged.expanded_document();
+                const auto& s = exp.settings;
+                bool adv = !s.sky_hdr.empty() ||
+                           std::abs(s.ibl_intensity - 1.0f) > 1e-5f ||
+                           s.fog_density > 0.0f ||
+                           std::abs(s.fog_height_falloff - 0.15f) > 1e-5f ||
+                           s.fog_start > 0.0f ||
+                           s.fog_color != Float3{0.55f, 0.65f, 0.78f};
+                if (!adv) {
+                    for (const auto& l : exp.lights) {
+                        if (l.type != "directional") { adv = true; break; }
+                    }
+                }
+                if (!adv) {
+                    for (const auto& e : exp.entities) {
+                        if (e.material &&
+                            (e.material->clearcoat > 0.0f || e.material->sheen > 0.0f ||
+                             e.material->subsurface > 0.0f || e.material->alpha_mode != 0u)) {
+                            adv = true;
+                            break;
+                        }
+                    }
+                }
+                if (adv) {
+                    rcfg.enable_advanced_lighting = true;
+                }
+            }
         }
 
         if (auto st = renderer_.init(rcfg); !st) {

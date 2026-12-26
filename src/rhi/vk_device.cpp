@@ -906,23 +906,27 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
                                             VkImageUsageFlags usage,
                                             VkImageAspectFlags aspect,
                                             VkImageViewType view_type,
-                                            VkMemoryPropertyFlags mem_flags) {
+                                            VkMemoryPropertyFlags mem_flags,
+                                            uint32_t array_layers,
+                                            VkImageCreateFlags create_flags) {
     if (!device_ || width == 0 || height == 0 || depth == 0) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid create_image_ex arguments"));
     }
 
     const uint32_t mips = std::max<uint32_t>(mip_levels, 1u);
+    const uint32_t layers = std::max<uint32_t>(array_layers, 1u);
     const VkImageType img_type = (view_type == VK_IMAGE_VIEW_TYPE_3D || depth > 1)
         ? VK_IMAGE_TYPE_3D
         : VK_IMAGE_TYPE_2D;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.flags = create_flags;
     ici.imageType = img_type;
     ici.format = format;
     ici.extent = VkExtent3D{width, height, depth};
     ici.mipLevels = mips;
-    ici.arrayLayers = 1;
+    ici.arrayLayers = layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
@@ -962,7 +966,7 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
         VK_COMPONENT_SWIZZLE_IDENTITY,
         VK_COMPONENT_SWIZZLE_IDENTITY
     };
-    ivci.subresourceRange = VkImageSubresourceRange{aspect, 0, mips, 0, 1};
+    ivci.subresourceRange = VkImageSubresourceRange{aspect, 0, mips, 0, layers};
 
     VkImageView view = VK_NULL_HANDLE;
     if (const VkResult r = vk_.create_image_view(device_, &ivci, nullptr, &view); r != VK_SUCCESS) {
@@ -980,6 +984,7 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
     out.height = height;
     out.depth = depth;
     out.mip_levels = mips;
+    out.array_layers = layers;
     out.format = format;
     out.aspect = aspect;
     out.layout = VK_IMAGE_LAYOUT_UNDEFINED;

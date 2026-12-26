@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "071f1270-fc0f-40e0-9b02-0a953b813478",
+  "source_path": "prefabs/relic_pedestal.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "fd6a2f4d71371bb9",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

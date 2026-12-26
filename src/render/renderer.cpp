@@ -55,6 +55,32 @@ struct BloomUpPush {
     float filter_radius = 1.0f;
 };
 
+struct IblPush {
+    uint32_t mode = 0;
+    uint32_t face = 0;
+    uint32_t size = 0;
+    float roughness = 0.0f;
+    float sun_dir_intensity[4]{-0.4f, -1.0f, -0.3f, 3.0f};
+    float sky_ambient[4]{0.12f, 0.14f, 0.18f, 1.0f};
+};
+static_assert(sizeof(IblPush) == 48);
+
+struct ShadowMatrixPush {
+    Mat4 light_vp{};
+};
+static_assert(sizeof(ShadowMatrixPush) == 64);
+
+Float4 transform_local_sphere(const float rows[12], const float local_s[4]) noexcept {
+    const float cx = rows[0] * local_s[0] + rows[1] * local_s[1] + rows[2] * local_s[2] + rows[3];
+    const float cy = rows[4] * local_s[0] + rows[5] * local_s[1] + rows[6] * local_s[2] + rows[7];
+    const float cz = rows[8] * local_s[0] + rows[9] * local_s[1] + rows[10] * local_s[2] + rows[11];
+    const float sx = std::sqrt(rows[0] * rows[0] + rows[4] * rows[4] + rows[8] * rows[8]);
+    const float sy = std::sqrt(rows[1] * rows[1] + rows[5] * rows[5] + rows[9] * rows[9]);
+    const float sz = std::sqrt(rows[2] * rows[2] + rows[6] * rows[6] + rows[10] * rows[10]);
+    const float max_s = std::max({sx, sy, sz, 1e-4f});
+    return Float4{cx, cy, cz, local_s[3] * max_s};
+}
+
 } // namespace
 
 Renderer::~Renderer() {
@@ -88,6 +114,7 @@ Status Renderer::init(const RendererConfig& config) {
 
     config_ = config;
     config_.shadow_map_size = std::max<uint32_t>(config_.shadow_map_size, 256u);
+    config_.csm_shadow_map_size = std::max<uint32_t>(config_.csm_shadow_map_size, 256u);
 
     rhi::VkContextConfig vcfg{};
     vcfg.app_name = "Stratum";
@@ -173,6 +200,19 @@ Status Renderer::init(const RendererConfig& config) {
         if (ctx_.vk().create_sampler(ctx_.device(), &sci, nullptr, &depth_sampler_) != VK_SUCCESS) {
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create depth sampler"));
+        }
+
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.minLod = 0.0f;
+        sci.maxLod = static_cast<float>(kIblPrefilterMips);
+        if (ctx_.vk().create_sampler(ctx_.device(), &sci, nullptr, &ibl_sampler_) != VK_SUCCESS) {
+            shutdown();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create IBL sampler"));
         }
     }
 
@@ -324,7 +364,8 @@ void Renderer::destroy_render_targets() noexcept {
 
 Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
     if (nextgen_targets_ready_ &&
-        velocity_img_.width == width && velocity_img_.height == height) {
+        velocity_img_.width == width && velocity_img_.height == height &&
+        csm_shadow_img_.width == config_.csm_shadow_map_size) {
         return {};
     }
     destroy_nextgen_targets();
@@ -342,7 +383,10 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
         VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!nr_res) return std::unexpected(nr_res.error());
+    if (!nr_res) {
+        destroy_nextgen_targets();
+        return std::unexpected(nr_res.error());
+    }
     normal_roughness_img_ = *nr_res;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
@@ -370,30 +414,205 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
         gi_probe_imgs_[i] = *gi_res;
     }
 
-    // Initialize gi_probe_imgs_ & taa_history_imgs_ to SHADER_READ_ONLY_OPTIMAL
+    // Rank 11: 4-cascade CSM shadow map 2D array + per-cascade 2D layer views
+    {
+        auto csm_res = ctx_.create_image_ex(
+            config_.csm_shadow_map_size, config_.csm_shadow_map_size, 1, 1,
+            VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            kMaxCascades, 0u);
+        if (!csm_res) {
+            destroy_nextgen_targets();
+            return std::unexpected(csm_res.error());
+        }
+        csm_shadow_img_ = *csm_res;
+
+        for (uint32_t c = 0; c < kMaxCascades; ++c) {
+            VkImageViewCreateInfo ivci{};
+            ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            ivci.image = csm_shadow_img_.image;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_D32_SFLOAT;
+            ivci.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, c, 1};
+            if (ctx_.vk().create_image_view(ctx_.device(), &ivci, nullptr, &csm_layer_views_[c]) != VK_SUCCESS) {
+                destroy_nextgen_targets();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create CSM layer view"));
+            }
+        }
+    }
+
+    // Rank 11: 2048x2048 4x4 local shadow atlas (spot + point shadows)
+    {
+        auto atlas_res = ctx_.create_image(
+            kLocalShadowAtlasSize, kLocalShadowAtlasSize,
+            VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (!atlas_res) {
+            destroy_nextgen_targets();
+            return std::unexpected(atlas_res.error());
+        }
+        local_shadow_atlas_img_ = *atlas_res;
+    }
+
+    // Rank 11: Split-sum IBL targets (BRDF LUT + Diffuse Irradiance Cube + GGX Prefilter Cube)
+    {
+        auto brdf_res = ctx_.create_image_ex(
+            kIblBrdfLutSize, kIblBrdfLutSize, 1, 1,
+            VK_FORMAT_R16G16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_VIEW_TYPE_2D);
+        if (!brdf_res) {
+            destroy_nextgen_targets();
+            return std::unexpected(brdf_res.error());
+        }
+        ibl_brdf_lut_img_ = *brdf_res;
+
+        auto irr_res = ctx_.create_image_ex(
+            kIblIrradianceSize, kIblIrradianceSize, 1, 1,
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_VIEW_TYPE_CUBE,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            6u, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        if (!irr_res) {
+            destroy_nextgen_targets();
+            return std::unexpected(irr_res.error());
+        }
+        ibl_irradiance_img_ = *irr_res;
+
+        auto pref_res = ctx_.create_image_ex(
+            kIblPrefilterSize, kIblPrefilterSize, 1, kIblPrefilterMips,
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_VIEW_TYPE_CUBE,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            6u, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+        if (!pref_res) {
+            destroy_nextgen_targets();
+            return std::unexpected(pref_res.error());
+        }
+        ibl_prefilter_img_ = *pref_res;
+    }
+
+    // Initialize GI, TAA, IBL images to SHADER_READ_ONLY_OPTIMAL and clear CSM & Local Shadow Atlas to 1.0
     Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
-        VkImageMemoryBarrier2 bars[kMaxFramesInFlight * 2]{};
-        for (uint32_t i = 0; i < kMaxFramesInFlight * 2; ++i) {
-            bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            bars[i].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-            bars[i].srcAccessMask = VK_ACCESS_2_NONE;
-            bars[i].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            bars[i].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bars[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            bars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bars[i].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        }
+        const auto& vk = ctx_.vk();
+        std::vector<VkImageMemoryBarrier2> bars;
+        bars.reserve(kMaxFramesInFlight * 2 + 5);
+
+        auto push_ro = [&](VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers) {
+            VkImageMemoryBarrier2 b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            b.srcAccessMask = VK_ACCESS_2_NONE;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = VkImageSubresourceRange{aspect, 0, mips, 0, layers};
+            bars.push_back(b);
+        };
+
         for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-            bars[i * 2 + 0].image = gi_probe_imgs_[i].image;
-            bars[i * 2 + 1].image = taa_history_imgs_[i].image;
+            push_ro(gi_probe_imgs_[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+            push_ro(taa_history_imgs_[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
         }
-        VkDependencyInfo dep{};
-        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep.imageMemoryBarrierCount = kMaxFramesInFlight * 2;
-        dep.pImageMemoryBarriers = bars;
-        ctx_.vk().cmd_pipeline_barrier2(cmd, &dep);
+        push_ro(ibl_brdf_lut_img_.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        push_ro(ibl_irradiance_img_.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 6);
+        push_ro(ibl_prefilter_img_.image, VK_IMAGE_ASPECT_COLOR_BIT, kIblPrefilterMips, 6);
+
+        // Transition CSM & Local Shadow Atlas to DEPTH_ATTACHMENT_OPTIMAL to clear to 1.0
+        auto push_depth_att = [&](VkImage img, uint32_t layers) {
+            VkImageMemoryBarrier2 b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            b.srcAccessMask = VK_ACCESS_2_NONE;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, layers};
+            bars.push_back(b);
+        };
+        push_depth_att(csm_shadow_img_.image, kMaxCascades);
+        push_depth_att(local_shadow_atlas_img_.image, 1);
+
+        VkDependencyInfo dep0{};
+        dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep0.imageMemoryBarrierCount = static_cast<uint32_t>(bars.size());
+        dep0.pImageMemoryBarriers = bars.data();
+        vk.cmd_pipeline_barrier2(cmd, &dep0);
+
+        for (uint32_t c = 0; c < kMaxCascades; ++c) {
+            VkRenderingAttachmentInfo datt{};
+            datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            datt.imageView = csm_layer_views_[c];
+            datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            datt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            datt.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = VkRect2D{{0, 0}, {csm_shadow_img_.width, csm_shadow_img_.height}};
+            ri.layerCount = 1;
+            ri.pDepthAttachment = &datt;
+            vk.cmd_begin_rendering(cmd, &ri);
+            vk.cmd_end_rendering(cmd);
+        }
+        {
+            VkRenderingAttachmentInfo datt{};
+            datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            datt.imageView = local_shadow_atlas_img_.view;
+            datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            datt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            datt.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.renderArea = VkRect2D{{0, 0}, {local_shadow_atlas_img_.width, local_shadow_atlas_img_.height}};
+            ri.layerCount = 1;
+            ri.pDepthAttachment = &datt;
+            vk.cmd_begin_rendering(cmd, &ri);
+            vk.cmd_end_rendering(cmd);
+        }
+
+        VkImageMemoryBarrier2 to_ro[2]{};
+        for (int k = 0; k < 2; ++k) {
+            to_ro[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_ro[k].srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            to_ro[k].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            to_ro[k].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            to_ro[k].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_ro[k].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            to_ro[k].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_ro[k].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
+        to_ro[0].image = csm_shadow_img_.image;
+        to_ro[0].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, kMaxCascades};
+        to_ro[1].image = local_shadow_atlas_img_.image;
+        to_ro[1].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep1{};
+        dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep1.imageMemoryBarrierCount = 2;
+        dep1.pImageMemoryBarriers = to_ro;
+        vk.cmd_pipeline_barrier2(cmd, &dep1);
     });
     if (!st) {
         destroy_nextgen_targets();
@@ -413,11 +632,40 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
         gi_probe_states_[i] = init_ro;
         taa_history_states_[i] = init_ro;
     }
+    csm_shadow_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    local_shadow_atlas_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_brdf_lut_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_irradiance_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_prefilter_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    csm_shadow_state_ = init_ro;
+    local_shadow_atlas_state_ = init_ro;
+    ibl_generated_ = false;
     nextgen_targets_ready_ = true;
     return {};
 }
 
 void Renderer::destroy_nextgen_targets() noexcept {
+    if (ctx_.is_initialized() && ctx_.vk().destroy_image_view) {
+        for (VkImageView& v : csm_layer_views_) {
+            if (v != VK_NULL_HANDLE) {
+                ctx_.vk().destroy_image_view(ctx_.device(), v, nullptr);
+                v = VK_NULL_HANDLE;
+            }
+        }
+    } else {
+        csm_layer_views_.fill(VK_NULL_HANDLE);
+    }
+    ctx_.destroy_image(ibl_prefilter_img_);
+    ctx_.destroy_image(ibl_irradiance_img_);
+    ctx_.destroy_image(ibl_brdf_lut_img_);
+    ctx_.destroy_image(local_shadow_atlas_img_);
+    ctx_.destroy_image(csm_shadow_img_);
+    csm_shadow_state_ = RenderGraph::RGImageState{};
+    local_shadow_atlas_state_ = RenderGraph::RGImageState{};
+    ibl_generated_ = false;
+    ibl_last_sun_dir_int_ = Float4{0.0f, 0.0f, 0.0f, -1.0f};
+    ibl_last_ambient_ = Float3{-1.0f, -1.0f, -1.0f};
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         ctx_.destroy_image(gi_probe_imgs_[i]);
         ctx_.destroy_image(taa_history_imgs_[i]);
@@ -429,6 +677,233 @@ void Renderer::destroy_nextgen_targets() noexcept {
     velocity_state_ = RenderGraph::RGImageState{};
     normal_roughness_state_ = RenderGraph::RGImageState{};
     nextgen_targets_ready_ = false;
+}
+
+Status Renderer::generate_ibl_maps(Vec3 sun_dir, float sun_intensity, Float3 ambient_color) {
+    if (!ctx_.is_initialized() ||
+        !ibl_brdf_lut_img_.is_valid() ||
+        !ibl_irradiance_img_.is_valid() ||
+        !ibl_prefilter_img_.is_valid() ||
+        ibl_prefilter_pipeline_ == VK_NULL_HANDLE) {
+        return {};
+    }
+
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+
+    constexpr uint32_t kTotalSets = 1u + 6u + kIblPrefilterMips * 6u; // 37
+    const VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets * 2u};
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = kTotalSets;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &psz;
+    VkDescriptorPool temp_pool = VK_NULL_HANDLE;
+    if (vk.create_descriptor_pool(dev, &dpci, nullptr, &temp_pool) != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create temporary IBL descriptor pool"));
+    }
+
+    std::array<VkImageView, 6> irr_views{};
+    std::array<VkImageView, kIblPrefilterMips * 6> pref_views{};
+
+    auto cleanup_temp = [&]() noexcept {
+        for (VkImageView& v : irr_views) {
+            if (v != VK_NULL_HANDLE) {
+                vk.destroy_image_view(dev, v, nullptr);
+                v = VK_NULL_HANDLE;
+            }
+        }
+        for (VkImageView& v : pref_views) {
+            if (v != VK_NULL_HANDLE) {
+                vk.destroy_image_view(dev, v, nullptr);
+                v = VK_NULL_HANDLE;
+            }
+        }
+        if (temp_pool != VK_NULL_HANDLE) {
+            vk.destroy_descriptor_pool(dev, temp_pool, nullptr);
+            temp_pool = VK_NULL_HANDLE;
+        }
+    };
+
+    for (uint32_t f = 0; f < 6u; ++f) {
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = ibl_irradiance_img_.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ivci.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, f, 1};
+        if (vk.create_image_view(dev, &ivci, nullptr, &irr_views[f]) != VK_SUCCESS) {
+            cleanup_temp();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create IBL irradiance face view"));
+        }
+    }
+
+    for (uint32_t m = 0; m < kIblPrefilterMips; ++m) {
+        for (uint32_t f = 0; f < 6u; ++f) {
+            VkImageViewCreateInfo ivci{};
+            ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            ivci.image = ibl_prefilter_img_.image;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ivci.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, m, 1, f, 1};
+            if (vk.create_image_view(dev, &ivci, nullptr, &pref_views[m * 6u + f]) != VK_SUCCESS) {
+                cleanup_temp();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create IBL prefilter mip-face view"));
+            }
+        }
+    }
+
+    std::array<VkDescriptorSetLayout, kTotalSets> layouts{};
+    layouts.fill(ibl_prefilter_set_layout_);
+    std::array<VkDescriptorSet, kTotalSets> sets{};
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = temp_pool;
+    dsai.descriptorSetCount = kTotalSets;
+    dsai.pSetLayouts = layouts.data();
+    if (vk.allocate_descriptor_sets(dev, &dsai, sets.data()) != VK_SUCCESS) {
+        cleanup_temp();
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to allocate temporary IBL descriptor sets"));
+    }
+
+    std::array<VkDescriptorImageInfo, kTotalSets * 2> img_infos{};
+    std::array<VkWriteDescriptorSet, kTotalSets * 2> writes{};
+    auto write_pair = [&](uint32_t set_idx, VkImageView cube_face_view) {
+        const uint32_t base = set_idx * 2u;
+        img_infos[base + 0] = VkDescriptorImageInfo{VK_NULL_HANDLE, ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_GENERAL};
+        img_infos[base + 1] = VkDescriptorImageInfo{VK_NULL_HANDLE, cube_face_view, VK_IMAGE_LAYOUT_GENERAL};
+        for (uint32_t b = 0; b < 2u; ++b) {
+            writes[base + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[base + b].dstSet = sets[set_idx];
+            writes[base + b].dstBinding = b;
+            writes[base + b].descriptorCount = 1;
+            writes[base + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[base + b].pImageInfo = &img_infos[base + b];
+        }
+    };
+    write_pair(0u, irr_views[0]);
+    for (uint32_t f = 0; f < 6u; ++f) {
+        write_pair(1u + f, irr_views[f]);
+    }
+    for (uint32_t m = 0; m < kIblPrefilterMips; ++m) {
+        for (uint32_t f = 0; f < 6u; ++f) {
+            write_pair(7u + m * 6u + f, pref_views[m * 6u + f]);
+        }
+    }
+    vk.update_descriptor_sets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    const Vec3 sd = (length_sq(sun_dir) > 1e-6f) ? normalize(sun_dir) : normalize(Vec3(-0.4f, -1.0f, -0.3f));
+
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier2 to_gen[3]{};
+        for (int i = 0; i < 3; ++i) {
+            to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_gen[i].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            to_gen[i].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_gen[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            to_gen[i].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            to_gen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            to_gen[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_gen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
+        to_gen[0].oldLayout = ibl_brdf_lut_img_.layout;
+        to_gen[0].image = ibl_brdf_lut_img_.image;
+        to_gen[0].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        to_gen[1].oldLayout = ibl_irradiance_img_.layout;
+        to_gen[1].image = ibl_irradiance_img_.image;
+        to_gen[1].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
+        to_gen[2].oldLayout = ibl_prefilter_img_.layout;
+        to_gen[2].image = ibl_prefilter_img_.image;
+        to_gen[2].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, kIblPrefilterMips, 0, 6};
+
+        VkDependencyInfo dep0{};
+        dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep0.imageMemoryBarrierCount = 3;
+        dep0.pImageMemoryBarriers = to_gen;
+        vk.cmd_pipeline_barrier2(cmd, &dep0);
+
+        vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ibl_prefilter_pipeline_);
+
+        IblPush pc{};
+        pc.sun_dir_intensity[0] = sd.x;
+        pc.sun_dir_intensity[1] = sd.y;
+        pc.sun_dir_intensity[2] = sd.z;
+        pc.sun_dir_intensity[3] = std::max(0.0f, sun_intensity);
+        pc.sky_ambient[0] = ambient_color.x;
+        pc.sky_ambient[1] = ambient_color.y;
+        pc.sky_ambient[2] = ambient_color.z;
+        pc.sky_ambient[3] = 1.0f;
+
+        // Mode 0: Split-sum BRDF LUT (256x256)
+        pc.mode = 0u;
+        pc.face = 0u;
+        pc.size = kIblBrdfLutSize;
+        pc.roughness = 0.0f;
+        vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    ibl_prefilter_pipe_layout_, 0, 1, &sets[0], 0, nullptr);
+        vk.cmd_push_constants(cmd, ibl_prefilter_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vk.cmd_dispatch(cmd, (kIblBrdfLutSize + 7u) / 8u, (kIblBrdfLutSize + 7u) / 8u, 1u);
+
+        // Mode 1: Diffuse Irradiance Cubemap (32x32x6)
+        pc.mode = 1u;
+        pc.size = kIblIrradianceSize;
+        pc.roughness = 1.0f;
+        for (uint32_t f = 0; f < 6u; ++f) {
+            pc.face = f;
+            vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        ibl_prefilter_pipe_layout_, 0, 1, &sets[1u + f], 0, nullptr);
+            vk.cmd_push_constants(cmd, ibl_prefilter_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vk.cmd_dispatch(cmd, (kIblIrradianceSize + 7u) / 8u, (kIblIrradianceSize + 7u) / 8u, 1u);
+        }
+
+        // Mode 2: Specular GGX Prefilter Cubemap (128x128x6, 5 mips)
+        pc.mode = 2u;
+        for (uint32_t m = 0; m < kIblPrefilterMips; ++m) {
+            const uint32_t mip_sz = std::max(1u, kIblPrefilterSize >> m);
+            pc.size = mip_sz;
+            pc.roughness = static_cast<float>(m) / static_cast<float>(kIblPrefilterMips - 1u);
+            for (uint32_t f = 0; f < 6u; ++f) {
+                pc.face = f;
+                vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                            ibl_prefilter_pipe_layout_, 0, 1, &sets[7u + m * 6u + f], 0, nullptr);
+                vk.cmd_push_constants(cmd, ibl_prefilter_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vk.cmd_dispatch(cmd, (mip_sz + 7u) / 8u, (mip_sz + 7u) / 8u, 1u);
+            }
+        }
+
+        VkImageMemoryBarrier2 to_ro[3]{};
+        for (int i = 0; i < 3; ++i) {
+            to_ro[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_ro[i].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            to_ro[i].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            to_ro[i].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            to_ro[i].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_ro[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            to_ro[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_ro[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro[i].image = to_gen[i].image;
+            to_ro[i].subresourceRange = to_gen[i].subresourceRange;
+        }
+        VkDependencyInfo dep1{};
+        dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep1.imageMemoryBarrierCount = 3;
+        dep1.pImageMemoryBarriers = to_ro;
+        vk.cmd_pipeline_barrier2(cmd, &dep1);
+    });
+
+    cleanup_temp();
+    if (!st) {
+        return st;
+    }
+
+    ibl_brdf_lut_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_irradiance_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_prefilter_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ibl_generated_ = true;
+    ibl_last_sun_dir_int_ = Float4{sd.x, sd.y, sd.z, std::max(0.0f, sun_intensity)};
+    ibl_last_ambient_ = ambient_color;
+    return {};
 }
 
 Status Renderer::create_swapchain(uint32_t width, uint32_t height) {
@@ -571,17 +1046,17 @@ Status Renderer::create_pipelines() {
 
     // Descriptor Pool
     const VkDescriptorPoolSize pool_sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ctx_.has_bindless_textures() ? 1280u : 256u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ctx_.has_bindless_textures() ? 1536u : 512u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
     };
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = ctx_.has_bindless_textures()
         ? static_cast<VkDescriptorPoolCreateFlags>(VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
         : 0u;
-    dpci.maxSets = 64;
+    dpci.maxSets = 96;
     dpci.poolSizeCount = 4;
     dpci.pPoolSizes = pool_sizes;
     if (vk.create_descriptor_pool(dev, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -656,7 +1131,7 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b, 5, pbr_set_layout_); !st) return st;
     }
 
-    // 5. Next-Gen PBR Set 0 Layout (bindings 0..6) & Bindless Set 1 Layout (binding 0)
+    // 5. Next-Gen PBR Set 0 Layout (bindings 0..15) & Bindless Set 1 Layout (binding 0)
     {
         const VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -666,8 +1141,17 @@ Status Renderer::create_pipelines() {
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 7, pbr_nextgen_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 16, pbr_nextgen_set_layout_); !st) return st;
 
         VkDescriptorSetLayoutBinding bindless_b{};
         bindless_b.binding = 0;
@@ -808,6 +1292,24 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b, 5, tonemap_set_layout_); !st) return st;
     }
 
+    // 12. Rank 11 Light Cluster Set Layout (bindings 0..4) & IBL Prefilter Set Layout (bindings 0..1)
+    {
+        const VkDescriptorSetLayoutBinding b_cl[] = {
+            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        if (auto st = make_set_layout(b_cl, 5, light_cluster_set_layout_); !st) return st;
+
+        const VkDescriptorSetLayoutBinding b_ibl[] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        if (auto st = make_set_layout(b_ibl, 2, ibl_prefilter_set_layout_); !st) return st;
+    }
+
     auto make_pipe_layout = [&](const VkDescriptorSetLayout* dsls, uint32_t dsl_count,
                                 const VkPushConstantRange* pcr, uint32_t pcr_count,
                                 VkPipelineLayout& out_pl) -> Status {
@@ -825,7 +1327,16 @@ Status Renderer::create_pipelines() {
 
     if (auto st = make_pipe_layout(&cull_set_layout_, 1, nullptr, 0, cull_pipe_layout_); !st) return st;
     if (auto st = make_pipe_layout(&meshlet_cull_set_layout_, 1, nullptr, 0, meshlet_cull_pipe_layout_); !st) return st;
+    if (auto st = make_pipe_layout(&light_cluster_set_layout_, 1, nullptr, 0, light_cluster_pipe_layout_); !st) return st;
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(IblPush)};
+        if (auto st = make_pipe_layout(&ibl_prefilter_set_layout_, 1, &pcr, 1, ibl_prefilter_pipe_layout_); !st) return st;
+    }
     if (auto st = make_pipe_layout(&shadow_set_layout_, 1, nullptr, 0, shadow_pipe_layout_); !st) return st;
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(ShadowMatrixPush)};
+        if (auto st = make_pipe_layout(&shadow_set_layout_, 1, &pcr, 1, shadow_matrix_pipe_layout_); !st) return st;
+    }
     if (auto st = make_pipe_layout(&pbr_set_layout_, 1, nullptr, 0, pbr_pipe_layout_); !st) return st;
     {
         const VkDescriptorSetLayout ng_dsls[2] = {pbr_nextgen_set_layout_, bindless_set_layout_};
@@ -849,13 +1360,20 @@ Status Renderer::create_pipelines() {
     // Shader modules
     VkShaderModule cull_mod = create_shader_module(shaders::cull_comp_spv, shaders::cull_comp_spv_size);
     VkShaderModule meshlet_cull_mod = create_shader_module(shaders::meshlet_cull_comp_spv, shaders::meshlet_cull_comp_spv_size);
+    VkShaderModule light_cluster_mod = create_shader_module(shaders::light_cluster_comp_spv, shaders::light_cluster_comp_spv_size);
+    VkShaderModule ibl_prefilter_mod = create_shader_module(shaders::ibl_prefilter_comp_spv, shaders::ibl_prefilter_comp_spv_size);
     VkShaderModule shadow_vert_mod = create_shader_module(shaders::shadow_vert_spv, shaders::shadow_vert_spv_size);
+    VkShaderModule shadow_matrix_vert_mod = create_shader_module(shaders::shadow_matrix_vert_spv, shaders::shadow_matrix_vert_spv_size);
     VkShaderModule pbr_vert_mod = create_shader_module(shaders::pbr_vert_spv, shaders::pbr_vert_spv_size);
     VkShaderModule pbr_frag_mod = create_shader_module(shaders::pbr_frag_spv, shaders::pbr_frag_spv_size);
     VkShaderModule pbr_ng_vert_mod = create_shader_module(shaders::pbr_nextgen_vert_spv, shaders::pbr_nextgen_vert_spv_size);
     VkShaderModule pbr_ng_frag_mod = ctx_.has_bindless_textures()
         ? create_shader_module(shaders::pbr_nextgen_frag_spv, shaders::pbr_nextgen_frag_spv_size)
         : create_shader_module(shaders::pbr_nextgen_fallback_frag_spv, shaders::pbr_nextgen_fallback_frag_spv_size);
+    VkShaderModule pbr_tr_vert_mod = create_shader_module(shaders::pbr_transparent_vert_spv, shaders::pbr_transparent_vert_spv_size);
+    VkShaderModule pbr_tr_frag_mod = ctx_.has_bindless_textures()
+        ? create_shader_module(shaders::pbr_transparent_frag_spv, shaders::pbr_transparent_frag_spv_size)
+        : create_shader_module(shaders::pbr_transparent_fallback_frag_spv, shaders::pbr_transparent_fallback_frag_spv_size);
     VkShaderModule gi_mod = create_shader_module(shaders::gi_probe_comp_spv, shaders::gi_probe_comp_spv_size);
     VkShaderModule ssr_mod = create_shader_module(shaders::ssr_comp_spv, shaders::ssr_comp_spv_size);
     VkShaderModule ssao_mod = create_shader_module(shaders::ssao_comp_spv, shaders::ssao_comp_spv_size);
@@ -867,8 +1385,10 @@ Status Renderer::create_pipelines() {
 
     auto cleanup_mods = [&]() {
         const VkShaderModule mods[] = {
-            cull_mod, meshlet_cull_mod, shadow_vert_mod, pbr_vert_mod, pbr_frag_mod,
-            pbr_ng_vert_mod, pbr_ng_frag_mod, gi_mod, ssr_mod, ssao_mod, ssao_blur_mod,
+            cull_mod, meshlet_cull_mod, light_cluster_mod, ibl_prefilter_mod,
+            shadow_vert_mod, shadow_matrix_vert_mod, pbr_vert_mod, pbr_frag_mod,
+            pbr_ng_vert_mod, pbr_ng_frag_mod, pbr_tr_vert_mod, pbr_tr_frag_mod,
+            gi_mod, ssr_mod, ssao_mod, ssao_blur_mod,
             bloom_down_mod, bloom_up_mod, taa_mod, tonemap_mod
         };
         for (VkShaderModule m : mods) {
@@ -876,8 +1396,10 @@ Status Renderer::create_pipelines() {
         }
     };
 
-    if (!cull_mod || !meshlet_cull_mod || !shadow_vert_mod || !pbr_vert_mod || !pbr_frag_mod ||
-        !pbr_ng_vert_mod || !pbr_ng_frag_mod || !gi_mod || !ssr_mod || !ssao_mod || !ssao_blur_mod ||
+    if (!cull_mod || !meshlet_cull_mod || !light_cluster_mod || !ibl_prefilter_mod ||
+        !shadow_vert_mod || !shadow_matrix_vert_mod || !pbr_vert_mod || !pbr_frag_mod ||
+        !pbr_ng_vert_mod || !pbr_ng_frag_mod || !pbr_tr_vert_mod || !pbr_tr_frag_mod ||
+        !gi_mod || !ssr_mod || !ssao_mod || !ssao_blur_mod ||
         !bloom_down_mod || !bloom_up_mod || !taa_mod || !tonemap_mod) {
         cleanup_mods();
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create VkShaderModule"));
@@ -899,6 +1421,8 @@ Status Renderer::create_pipelines() {
 
     if (auto st = make_compute_pipe(cull_mod, cull_pipe_layout_, cull_pipeline_); !st) { cleanup_mods(); return st; }
     if (auto st = make_compute_pipe(meshlet_cull_mod, meshlet_cull_pipe_layout_, meshlet_cull_pipeline_); !st) { cleanup_mods(); return st; }
+    if (auto st = make_compute_pipe(light_cluster_mod, light_cluster_pipe_layout_, light_cluster_pipeline_); !st) { cleanup_mods(); return st; }
+    if (auto st = make_compute_pipe(ibl_prefilter_mod, ibl_prefilter_pipe_layout_, ibl_prefilter_pipeline_); !st) { cleanup_mods(); return st; }
     if (auto st = make_compute_pipe(gi_mod, gi_pipe_layout_, gi_pipeline_); !st) { cleanup_mods(); return st; }
     if (auto st = make_compute_pipe(ssr_mod, ssr_pipe_layout_, ssr_pipeline_); !st) { cleanup_mods(); return st; }
     if (auto st = make_compute_pipe(ssao_mod, ssao_pipe_layout_, ssao_pipeline_); !st) { cleanup_mods(); return st; }
@@ -999,6 +1523,14 @@ Status Renderer::create_pipelines() {
         if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &shadow_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create shadow graphics pipeline"));
+        }
+
+        // Shadow Matrix Graphics Pipeline (CSM cascades + local shadow atlas tiles)
+        stage.module = shadow_matrix_vert_mod;
+        gpci.layout = shadow_matrix_pipe_layout_;
+        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &shadow_matrix_pipeline_) != VK_SUCCESS) {
+            cleanup_mods();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create shadow matrix graphics pipeline"));
         }
     }
 
@@ -1144,6 +1676,85 @@ Status Renderer::create_pipelines() {
         }
     }
 
+    // Rank 11 Sorted Back-to-Front Transparent PBR Graphics Pipeline (1 HDR color attachment, read-only depth)
+    {
+        const VkPipelineShaderStageCreateInfo stages[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pbr_tr_vert_mod, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pbr_tr_frag_mod, "main", nullptr},
+        };
+
+        VkPipelineVertexInputStateCreateInfo visci{};
+        visci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        visci.vertexBindingDescriptionCount = 1;
+        visci.pVertexBindingDescriptions = &vbind;
+        visci.vertexAttributeDescriptionCount = 4;
+        visci.pVertexAttributeDescriptions = pbr_attrs;
+
+        VkPipelineRasterizationStateCreateInfo rsci{};
+        rsci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rsci.polygonMode = VK_POLYGON_MODE_FILL;
+        rsci.cullMode = VK_CULL_MODE_NONE;
+        rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rsci.lineWidth = 1.0f;
+
+        VkPipelineDepthStencilStateCreateInfo tr_ds = dssci;
+        tr_ds.depthTestEnable = VK_TRUE;
+        tr_ds.depthWriteEnable = VK_FALSE;
+        tr_ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.colorBlendOp = VK_BLEND_OP_ADD;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+        VkPipelineColorBlendStateCreateInfo cbsci{};
+        cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbsci.attachmentCount = 1;
+        cbsci.pAttachments = &cba;
+
+        const VkDynamicState dyn_states[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR
+        };
+        VkPipelineDynamicStateCreateInfo dsci{};
+        dsci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dsci.dynamicStateCount = 2;
+        dsci.pDynamicStates = dyn_states;
+
+        const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        VkPipelineRenderingCreateInfo prci{};
+        prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        prci.colorAttachmentCount = 1;
+        prci.pColorAttachmentFormats = &color_fmt;
+        prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.pNext = &prci;
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &visci;
+        gpci.pInputAssemblyState = &iasci;
+        gpci.pViewportState = &vsci;
+        gpci.pRasterizationState = &rsci;
+        gpci.pMultisampleState = &msci;
+        gpci.pDepthStencilState = &tr_ds;
+        gpci.pColorBlendState = &cbsci;
+        gpci.pDynamicState = &dsci;
+        gpci.layout = pbr_nextgen_pipe_layout_;
+
+        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pbr_transparent_pipeline_) != VK_SUCCESS) {
+            cleanup_mods();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Transparent PBR graphics pipeline"));
+        }
+    }
+
     cleanup_mods();
     return {};
 }
@@ -1176,9 +1787,13 @@ void Renderer::destroy_pipelines() noexcept {
 
     destroy_pipe(cull_pipeline_);
     destroy_pipe(meshlet_cull_pipeline_);
+    destroy_pipe(light_cluster_pipeline_);
+    destroy_pipe(ibl_prefilter_pipeline_);
     destroy_pipe(shadow_pipeline_);
+    destroy_pipe(shadow_matrix_pipeline_);
     destroy_pipe(pbr_pipeline_);
     destroy_pipe(pbr_nextgen_pipeline_);
+    destroy_pipe(pbr_transparent_pipeline_);
     destroy_pipe(gi_pipeline_);
     destroy_pipe(ssao_pipeline_);
     destroy_pipe(ssao_blur_pipeline_);
@@ -1190,7 +1805,10 @@ void Renderer::destroy_pipelines() noexcept {
 
     destroy_pl(cull_pipe_layout_);
     destroy_pl(meshlet_cull_pipe_layout_);
+    destroy_pl(light_cluster_pipe_layout_);
+    destroy_pl(ibl_prefilter_pipe_layout_);
     destroy_pl(shadow_pipe_layout_);
+    destroy_pl(shadow_matrix_pipe_layout_);
     destroy_pl(pbr_pipe_layout_);
     destroy_pl(pbr_nextgen_pipe_layout_);
     destroy_pl(gi_pipe_layout_);
@@ -1204,6 +1822,8 @@ void Renderer::destroy_pipelines() noexcept {
 
     destroy_dsl(cull_set_layout_);
     destroy_dsl(meshlet_cull_set_layout_);
+    destroy_dsl(light_cluster_set_layout_);
+    destroy_dsl(ibl_prefilter_set_layout_);
     destroy_dsl(shadow_set_layout_);
     destroy_dsl(pbr_set_layout_);
     destroy_dsl(pbr_nextgen_set_layout_);
@@ -1280,6 +1900,44 @@ Status Renderer::create_frame_resources() {
         if (!ubo_res) return std::unexpected(ubo_res.error());
         fr.ubo_buf = *ubo_res;
 
+        auto lubo_res = ctx_.create_buffer(
+            sizeof(GpuLightingUniforms),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!lubo_res) return std::unexpected(lubo_res.error());
+        fr.lighting_ubo_buf = *lubo_res;
+        {
+            GpuLightingUniforms def_lgt{};
+            def_lgt.csm_enabled = 0u;
+            def_lgt.ibl_enabled = 0u;
+            std::memcpy(fr.lighting_ubo_buf.alloc.mapped, &def_lgt, sizeof(def_lgt));
+        }
+
+        auto lbuf_res = ctx_.create_buffer(
+            static_cast<VkDeviceSize>(kMaxLights) * sizeof(GpuLightData),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!lbuf_res) return std::unexpected(lbuf_res.error());
+        fr.light_buf = *lbuf_res;
+
+        auto ch_res = ctx_.create_buffer(
+            static_cast<VkDeviceSize>(kTotalClusters) * sizeof(GpuClusterHeader),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!ch_res) return std::unexpected(ch_res.error());
+        fr.cluster_header_buf = *ch_res;
+
+        auto ci_res = ctx_.create_buffer(
+            static_cast<VkDeviceSize>(kTotalClusters) * kMaxLightsPerCluster * sizeof(uint32_t),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!ci_res) return std::unexpected(ci_res.error());
+        fr.cluster_index_buf = *ci_res;
+
         // 32 bytes: [0]=main_count, [1]=shadow_count, [2..4]=lod0..2 counts
         auto cnt_res = ctx_.create_buffer(
             32,
@@ -1307,7 +1965,7 @@ Status Renderer::create_frame_resources() {
         if (!sk_res) return std::unexpected(sk_res.error());
         fr.skinned_desc_staging_buf = *sk_res;
 
-        const VkDescriptorSetLayout layouts[20] = {
+        const VkDescriptorSetLayout layouts[21] = {
             cull_set_layout_,
             meshlet_cull_set_layout_,
             shadow_set_layout_,
@@ -1328,12 +1986,13 @@ Status Renderer::create_frame_resources() {
             bloom_up_set_layout_,
             bloom_up_set_layout_,
             tonemap_set_layout_,
+            light_cluster_set_layout_,
         };
-        VkDescriptorSet sets[20]{};
+        VkDescriptorSet sets[21]{};
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = desc_pool_;
-        dsai.descriptorSetCount = 20;
+        dsai.descriptorSetCount = 21;
         dsai.pSetLayouts = layouts;
         if (vk.allocate_descriptor_sets(dev, &dsai, sets) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "vkAllocateDescriptorSets failed"));
@@ -1351,6 +2010,7 @@ Status Renderer::create_frame_resources() {
         for (uint32_t m = 0; m < kBloomMips; ++m) fr.bloom_down_sets[m] = sets[10 + m];
         for (uint32_t m = 0; m < kBloomMips - 1; ++m) fr.bloom_up_sets[m] = sets[15 + m];
         fr.tonemap_set = sets[19];
+        fr.light_cluster_set = sets[20];
 
         if (auto st = ensure_frame_capacity(fr, 64, 64, 64); !st) {
             return st;
@@ -1369,6 +2029,10 @@ void Renderer::destroy_frame_resources() noexcept {
     for (FrameResources& fr : frames_) {
         fr.graph.reset(&ctx_);
         ctx_.destroy_buffer(fr.ubo_buf);
+        ctx_.destroy_buffer(fr.lighting_ubo_buf);
+        ctx_.destroy_buffer(fr.light_buf);
+        ctx_.destroy_buffer(fr.cluster_header_buf);
+        ctx_.destroy_buffer(fr.cluster_index_buf);
         ctx_.destroy_buffer(fr.instance_buf);
         ctx_.destroy_buffer(fr.prev_instance_buf);
         ctx_.destroy_buffer(fr.material_buf);
@@ -1403,7 +2067,13 @@ void Renderer::destroy_frame_resources() noexcept {
         fr.cmd = VK_NULL_HANDLE;
         fr.query_submitted = false;
         fr.submitted_instances = 0;
+        fr.submitted_opaque_instances = 0;
         fr.submitted_nextgen_mask = 0;
+        fr.submitted_sun_cast_shadows = true;
+        fr.submitted_csm_active = false;
+        fr.submitted_local_shadows.clear();
+        fr.submitted_shadow_draws.clear();
+        fr.submitted_transparent_draws.clear();
         fr.instance_capacity = 0;
         fr.material_capacity = 0;
         fr.draw_cmd_capacity = 0;
@@ -1411,6 +2081,7 @@ void Renderer::destroy_frame_resources() noexcept {
         fr.graph_signature = 0;
         fr.cull_set = VK_NULL_HANDLE;
         fr.meshlet_cull_set = VK_NULL_HANDLE;
+        fr.light_cluster_set = VK_NULL_HANDLE;
         fr.shadow_set = VK_NULL_HANDLE;
         fr.pbr_set = VK_NULL_HANDLE;
         fr.pbr_nextgen_set = VK_NULL_HANDLE;
@@ -1532,6 +2203,10 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
 void Renderer::write_frame_descriptors(FrameResources& fr) {
     const uint32_t slot = fr.slot_index;
     const VkDescriptorBufferInfo ubo_info{fr.ubo_buf.buffer, 0, sizeof(GpuSceneUniforms)};
+    const VkDescriptorBufferInfo lubo_info{fr.lighting_ubo_buf.buffer, 0, sizeof(GpuLightingUniforms)};
+    const VkDescriptorBufferInfo lbuf_info{fr.light_buf.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo ch_info{fr.cluster_header_buf.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo ci_info{fr.cluster_index_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo inst_info{fr.instance_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo prev_inst_info{fr.prev_instance_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo mesh_info{mesh_desc_buf_.buffer, 0, VK_WHOLE_SIZE};
@@ -1560,6 +2235,16 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         linear_sampler_,
         gi_probe_imgs_[slot].is_valid() ? gi_probe_imgs_[slot].view : default_white_img_.view,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo csm_img_info{
+        shadow_sampler_, csm_shadow_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo atlas_img_info{
+        shadow_sampler_, local_shadow_atlas_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ibl_irr_info{
+        ibl_sampler_, ibl_irradiance_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ibl_pref_info{
+        ibl_sampler_, ibl_prefilter_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ibl_brdf_info{
+        linear_sampler_, ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
     auto make_buf_write = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type,
                              const VkDescriptorBufferInfo* info) {
@@ -1633,6 +2318,32 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         writes.push_back(make_img_write(fr.pbr_nextgen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gi_samp_info));
     }
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &prev_inst_info));
+    writes.push_back(make_buf_write(fr.pbr_nextgen_set, 7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lubo_info));
+    writes.push_back(make_buf_write(fr.pbr_nextgen_set, 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &lbuf_info));
+    writes.push_back(make_buf_write(fr.pbr_nextgen_set, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ch_info));
+    writes.push_back(make_buf_write(fr.pbr_nextgen_set, 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ci_info));
+    if (csm_shadow_img_.is_valid()) {
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csm_img_info));
+    }
+    if (local_shadow_atlas_img_.is_valid()) {
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &atlas_img_info));
+    }
+    if (ibl_irradiance_img_.is_valid()) {
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_irr_info));
+    }
+    if (ibl_prefilter_img_.is_valid()) {
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_pref_info));
+    }
+    if (ibl_brdf_lut_img_.is_valid()) {
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_brdf_info));
+    }
+
+    // Light Cluster compute
+    writes.push_back(make_buf_write(fr.light_cluster_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_info));
+    writes.push_back(make_buf_write(fr.light_cluster_set, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lubo_info));
+    writes.push_back(make_buf_write(fr.light_cluster_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &lbuf_info));
+    writes.push_back(make_buf_write(fr.light_cluster_set, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ch_info));
+    writes.push_back(make_buf_write(fr.light_cluster_set, 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ci_info));
 
     // Tonemap baseline defaults (only before post-process graph takes ownership)
     writes.push_back(make_buf_write(fr.tonemap_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_info));
@@ -1689,6 +2400,26 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
                 gi_probe_imgs_[slot].view, VK_IMAGE_LAYOUT_GENERAL);
         add_img(fr.pbr_nextgen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
                 gi_probe_imgs_[slot].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (csm_shadow_img_.is_valid()) {
+        add_img(fr.pbr_nextgen_set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, shadow_sampler_,
+                csm_shadow_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (local_shadow_atlas_img_.is_valid()) {
+        add_img(fr.pbr_nextgen_set, 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, shadow_sampler_,
+                local_shadow_atlas_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (ibl_irradiance_img_.is_valid()) {
+        add_img(fr.pbr_nextgen_set, 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ibl_sampler_,
+                ibl_irradiance_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (ibl_prefilter_img_.is_valid()) {
+        add_img(fr.pbr_nextgen_set, 14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ibl_sampler_,
+                ibl_prefilter_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    if (ibl_brdf_lut_img_.is_valid()) {
+        add_img(fr.pbr_nextgen_set, 15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
+                ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     if (config_.enable_ssao) {
@@ -1798,6 +2529,7 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
     h = hash_combine(h, config_.width);
     h = hash_combine(h, config_.height);
     h = hash_combine(h, config_.shadow_map_size);
+    h = hash_combine(h, config_.csm_shadow_map_size);
     const uint64_t flags =
         (config_.enable_bindless_textures ? 1ULL : 0ULL) |
         (config_.enable_meshlets ? 2ULL : 0ULL) |
@@ -1805,7 +2537,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_ssr ? 8ULL : 0ULL) |
         (config_.enable_ssao ? 16ULL : 0ULL) |
         (config_.enable_bloom ? 32ULL : 0ULL) |
-        (config_.enable_taa ? 64ULL : 0ULL);
+        (config_.enable_taa ? 64ULL : 0ULL) |
+        (config_.enable_advanced_lighting ? 128ULL : 0ULL);
     h = hash_combine(h, flags);
     return h;
 }
@@ -1814,6 +2547,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     const uint32_t prev_slot = (slot + kMaxFramesInFlight - 1u) % kMaxFramesInFlight;
     const auto& vk = ctx_.vk();
     const bool nextgen_pbr = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE;
+    const bool adv_lighting = nextgen_pbr && config_.enable_advanced_lighting &&
+                              light_cluster_pipeline_ != VK_NULL_HANDLE &&
+                              shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
+                              pbr_transparent_pipeline_ != VK_NULL_HANDLE;
     const bool ssr_active = config_.enable_ssr || config_.enable_gi;
 
     if (nextgen_pbr || config_.enable_bloom) {
@@ -1864,6 +2601,15 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             "TaaHistoryWrite", taa_history_imgs_[slot].image, taa_history_imgs_[slot].view,
             taa_history_imgs_[slot].width, taa_history_imgs_[slot].height, taa_history_imgs_[slot].format,
             VK_IMAGE_ASPECT_COLOR_BIT, taa_history_states_[slot].layout);
+        fr.rg_csm_shadow = fr.graph.import_image(
+            "CsmShadowMap", csm_shadow_img_.image, csm_shadow_img_.view,
+            csm_shadow_img_.width, csm_shadow_img_.height, csm_shadow_img_.format,
+            VK_IMAGE_ASPECT_DEPTH_BIT, csm_shadow_state_.layout,
+            1, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, kMaxCascades);
+        fr.rg_local_shadow_atlas = fr.graph.import_image(
+            "LocalShadowAtlas", local_shadow_atlas_img_.image, local_shadow_atlas_img_.view,
+            local_shadow_atlas_img_.width, local_shadow_atlas_img_.height, local_shadow_atlas_img_.format,
+            VK_IMAGE_ASPECT_DEPTH_BIT, local_shadow_atlas_state_.layout);
     }
 
     fr.rg_main_ind = fr.graph.import_buffer(
@@ -1876,6 +2622,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         "ShadowVisible", fr.shadow_visible_buf.buffer, fr.shadow_visible_buf.size);
     fr.rg_counts = fr.graph.import_buffer(
         "DrawCounts", fr.count_buf.buffer, fr.count_buf.size);
+    fr.rg_cluster_headers = fr.graph.import_buffer(
+        "ClusterHeaders", fr.cluster_header_buf.buffer, fr.cluster_header_buf.size);
+    fr.rg_cluster_indices = fr.graph.import_buffer(
+        "ClusterIndices", fr.cluster_index_buf.buffer, fr.cluster_index_buf.size);
 
     const RGBufferHandle rg_main_ind = fr.rg_main_ind;
     const RGBufferHandle rg_main_vis = fr.rg_main_vis;
@@ -1976,6 +2726,22 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
+    // Optional Pass: Rank 11 Clustered Forward+ Light Assignment (16x9x24 froxels)
+    if (adv_lighting) {
+        fr.graph.add_compute_pass(
+            "LightCluster",
+            [&](RGPassBuilder& b) {
+                b.write(fr.rg_cluster_headers, RGUsage::StorageWrite);
+                b.write(fr.rg_cluster_indices, RGUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, light_cluster_pipeline_);
+                vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                            light_cluster_pipe_layout_, 0, 1, &fr.light_cluster_set, 0, nullptr);
+                vk.cmd_dispatch(cmd, 1u, 1u, kClusterZ);
+            });
+    }
+
     // Pass 1: Cull / MeshletCull
     fr.graph.add_compute_pass(
         "Cull",
@@ -1988,7 +2754,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 0);
-            const uint32_t inst_count = fr.submitted_instances;
+            const uint32_t inst_count = fr.submitted_opaque_instances;
             if (inst_count > 0) {
                 if (config_.enable_meshlets && meshlet_cull_pipeline_ != VK_NULL_HANDLE) {
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, meshlet_cull_pipeline_);
@@ -2033,7 +2799,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             ri.pDepthAttachment = &depth_att;
 
             vk.cmd_begin_rendering(cmd, &ri);
-            if (fr.submitted_instances > 0) {
+            if (fr.submitted_opaque_instances > 0 && fr.submitted_sun_cast_shadows) {
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline_);
                 VkViewport vp{0.0f, 0.0f, static_cast<float>(shadow_img_.width),
                               static_cast<float>(shadow_img_.height), 0.0f, 1.0f};
@@ -2055,6 +2821,125 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
         });
 
+    // Optional Passes: Rank 11 4-Cascade CSM Shadow Map & 2048x2048 Local Shadow Atlas
+    if (adv_lighting) {
+        fr.graph.add_graphics_pass(
+            "CsmShadow",
+            [&](RGPassBuilder& b) {
+                b.write(fr.rg_csm_shadow, RGUsage::DepthAttachment);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                if (!fr.submitted_csm_active) {
+                    return;
+                }
+                const VkDeviceSize zero_off = 0;
+                for (uint32_t c = 0; c < kMaxCascades; ++c) {
+                    VkRenderingAttachmentInfo datt{};
+                    datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                    datt.imageView = csm_layer_views_[c];
+                    datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    datt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    datt.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+                    VkRenderingInfo ri{};
+                    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                    ri.renderArea = VkRect2D{{0, 0}, {csm_shadow_img_.width, csm_shadow_img_.height}};
+                    ri.layerCount = 1;
+                    ri.pDepthAttachment = &datt;
+
+                    vk.cmd_begin_rendering(cmd, &ri);
+                    if (!fr.submitted_shadow_draws.empty()) {
+                        vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_matrix_pipeline_);
+                        VkViewport vp{0.0f, 0.0f, static_cast<float>(csm_shadow_img_.width),
+                                      static_cast<float>(csm_shadow_img_.height), 0.0f, 1.0f};
+                        VkRect2D sc{{0, 0}, {csm_shadow_img_.width, csm_shadow_img_.height}};
+                        vk.cmd_set_viewport(cmd, 0, 1, &vp);
+                        vk.cmd_set_scissor(cmd, 0, 1, &sc);
+                        vk.cmd_set_depth_bias(cmd, 1.25f, 0.0f, 1.75f);
+                        vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                    shadow_matrix_pipe_layout_, 0, 1, &fr.shadow_set, 0, nullptr);
+                        vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
+                        vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+                        const ShadowMatrixPush pc{fr.submitted_csm_vp[c]};
+                        vk.cmd_push_constants(cmd, shadow_matrix_pipe_layout_,
+                                              VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                        const Frustum& cf = fr.submitted_csm_frustums[c];
+                        for (const DirectDrawItem& item : fr.submitted_shadow_draws) {
+                            if (cf.intersects_sphere(
+                                    Vec3(item.world_sphere.x, item.world_sphere.y, item.world_sphere.z),
+                                    item.world_sphere.w)) {
+                                vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                                    item.first_index, item.vertex_offset, item.inst_idx);
+                            }
+                        }
+                    }
+                    vk.cmd_end_rendering(cmd);
+                }
+            });
+
+        fr.graph.add_graphics_pass(
+            "LocalShadowAtlas",
+            [&](RGPassBuilder& b) {
+                b.write(fr.rg_local_shadow_atlas, RGUsage::DepthAttachment);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                if (fr.submitted_local_shadows.empty()) {
+                    return;
+                }
+                VkRenderingAttachmentInfo datt{};
+                datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                datt.imageView = local_shadow_atlas_img_.view;
+                datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                datt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                datt.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
+
+                VkRenderingInfo ri{};
+                ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                ri.renderArea = VkRect2D{{0, 0}, {local_shadow_atlas_img_.width, local_shadow_atlas_img_.height}};
+                ri.layerCount = 1;
+                ri.pDepthAttachment = &datt;
+
+                vk.cmd_begin_rendering(cmd, &ri);
+                if (!fr.submitted_shadow_draws.empty()) {
+                    const VkDeviceSize zero_off = 0;
+                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_matrix_pipeline_);
+                    vk.cmd_set_depth_bias(cmd, 1.5f, 0.0f, 2.0f);
+                    vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                shadow_matrix_pipe_layout_, 0, 1, &fr.shadow_set, 0, nullptr);
+                    vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
+                    vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+                    for (const LocalShadowSlotDesc& sdesc : fr.submitted_local_shadows) {
+                        VkViewport vp{static_cast<float>(sdesc.tile_x),
+                                      static_cast<float>(sdesc.tile_y),
+                                      static_cast<float>(sdesc.tile_size),
+                                      static_cast<float>(sdesc.tile_size), 0.0f, 1.0f};
+                        VkRect2D sc{{static_cast<int32_t>(sdesc.tile_x), static_cast<int32_t>(sdesc.tile_y)},
+                                    {sdesc.tile_size, sdesc.tile_size}};
+                        vk.cmd_set_viewport(cmd, 0, 1, &vp);
+                        vk.cmd_set_scissor(cmd, 0, 1, &sc);
+
+                        const ShadowMatrixPush pc{sdesc.view_proj};
+                        vk.cmd_push_constants(cmd, shadow_matrix_pipe_layout_,
+                                              VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                        const Frustum lf = Frustum::from_view_proj(sdesc.view_proj);
+                        for (const DirectDrawItem& item : fr.submitted_shadow_draws) {
+                            if (lf.intersects_sphere(
+                                    Vec3(item.world_sphere.x, item.world_sphere.y, item.world_sphere.z),
+                                    item.world_sphere.w)) {
+                                vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                                    item.first_index, item.vertex_offset, item.inst_idx);
+                            }
+                        }
+                    }
+                }
+                vk.cmd_end_rendering(cmd);
+            });
+    }
+
     // Pass 3: Main PBR (Baseline or Next-Gen)
     fr.graph.add_graphics_pass(
         "PBR",
@@ -2065,6 +2950,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.read(fr.rg_shadow, RGUsage::ShaderRead);
             if (nextgen_pbr && config_.enable_gi) {
                 b.read(fr.rg_gi_probes, RGUsage::ShaderRead);
+            }
+            if (adv_lighting) {
+                b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
+                b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
+                b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
             }
             b.write(fr.rg_hdr, RGUsage::ColorAttachment);
             if (nextgen_pbr) {
@@ -2122,7 +3013,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             ri.pDepthAttachment = &depth_att;
 
             vk.cmd_begin_rendering(cmd, &ri);
-            if (fr.submitted_instances > 0) {
+            if (fr.submitted_opaque_instances > 0) {
                 if (nextgen_pbr) {
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_nextgen_pipeline_);
                     const VkDescriptorSet sets[2] = {fr.pbr_nextgen_set, bindless_tex_set_};
@@ -2149,6 +3040,65 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
         });
+
+    // Optional Pass: Rank 11 Sorted Back-to-Front Alpha-Blended Transparent Pass
+    if (adv_lighting) {
+        fr.graph.add_graphics_pass(
+            "Transparent",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
+                b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
+                b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+                b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+                b.write(fr.rg_depth, RGUsage::DepthAttachment);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                if (fr.submitted_transparent_draws.empty()) {
+                    return;
+                }
+                VkRenderingAttachmentInfo color_att{};
+                color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                color_att.imageView = hdr_img_.view;
+                color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+                VkRenderingAttachmentInfo depth_att{};
+                depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                depth_att.imageView = depth_img_.view;
+                depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+                VkRenderingInfo ri{};
+                ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                ri.renderArea = VkRect2D{{0, 0}, {hdr_img_.width, hdr_img_.height}};
+                ri.layerCount = 1;
+                ri.colorAttachmentCount = 1;
+                ri.pColorAttachments = &color_att;
+                ri.pDepthAttachment = &depth_att;
+
+                vk.cmd_begin_rendering(cmd, &ri);
+                vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_transparent_pipeline_);
+                const VkDescriptorSet sets[2] = {fr.pbr_nextgen_set, bindless_tex_set_};
+                vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            pbr_nextgen_pipe_layout_, 0, 2, sets, 0, nullptr);
+                VkViewport vp{0.0f, 0.0f, static_cast<float>(hdr_img_.width),
+                              static_cast<float>(hdr_img_.height), 0.0f, 1.0f};
+                VkRect2D sc{{0, 0}, {hdr_img_.width, hdr_img_.height}};
+                vk.cmd_set_viewport(cmd, 0, 1, &vp);
+                vk.cmd_set_scissor(cmd, 0, 1, &sc);
+                const VkDeviceSize zero_off = 0;
+                vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
+                vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                for (const DirectDrawItem& item : fr.submitted_transparent_draws) {
+                    vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                        item.first_index, item.vertex_offset, item.inst_idx);
+                }
+                vk.cmd_end_rendering(cmd);
+            });
+    }
 
     // Optional Pass: SSAO + Bilateral Blur (transient R8_UNORM)
     if (config_.enable_ssao) {
@@ -2976,10 +3926,13 @@ Status Renderer::set_config(const RendererConfig& config) {
     const uint32_t old_w = config_.width;
     const uint32_t old_h = config_.height;
     const uint32_t old_s = config_.shadow_map_size;
+    const uint32_t old_csm = config_.csm_shadow_map_size;
     config_ = config;
     config_.shadow_map_size = std::max<uint32_t>(config_.shadow_map_size, 256u);
+    config_.csm_shadow_map_size = std::max<uint32_t>(config_.csm_shadow_map_size, 256u);
 
-    if (config_.width != old_w || config_.height != old_h || config_.shadow_map_size != old_s) {
+    if (config_.width != old_w || config_.height != old_h ||
+        config_.shadow_map_size != old_s || config_.csm_shadow_map_size != old_csm) {
         if (auto st = create_render_targets(config_.width, config_.height); !st) return st;
         if (!config_.headless) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
@@ -3296,6 +4249,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     Vec3 sun_dir = normalize(Vec3(-0.4f, -1.0f, -0.3f));
     Float3 sun_color{1.0f, 0.96f, 0.9f};
     float sun_intensity = 3.0f;
+    bool sun_cast_shadows = true;
     bool found_light = false;
     world.each<ecs::DirectionalLightComponent>(
         [&](ecs::Entity, const ecs::DirectionalLightComponent& lc) {
@@ -3306,9 +4260,41 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 }
                 sun_color = lc.color;
                 sun_intensity = lc.intensity;
+                sun_cast_shadows = lc.cast_shadows;
                 found_light = true;
             }
         });
+
+    // Extract Rank 11 local lights (point/spot/area), local shadow atlas slots, and environment settings
+    extract_world_lighting(world, lighting_extract_);
+    const Float3 effective_ambient = config_.ambient_color;
+
+    const bool nextgen_pbr = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE;
+    const bool adv_lighting = nextgen_pbr && config_.enable_advanced_lighting &&
+                              light_cluster_pipeline_ != VK_NULL_HANDLE &&
+                              shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
+                              pbr_transparent_pipeline_ != VK_NULL_HANDLE;
+
+    // One-shot / lazy procedural sky + split-sum IBL generation (never per-frame in steady state)
+    if (adv_lighting && nextgen_targets_ready_) {
+        const bool ibl_dirty =
+            !ibl_generated_ ||
+            std::abs(ibl_last_sun_dir_int_.x - sun_dir.x) > 1e-3f ||
+            std::abs(ibl_last_sun_dir_int_.y - sun_dir.y) > 1e-3f ||
+            std::abs(ibl_last_sun_dir_int_.z - sun_dir.z) > 1e-3f ||
+            std::abs(ibl_last_sun_dir_int_.w - std::max(0.0f, sun_intensity)) > 1e-3f ||
+            std::abs(ibl_last_ambient_.x - effective_ambient.x) > 1e-3f ||
+            std::abs(ibl_last_ambient_.y - effective_ambient.y) > 1e-3f ||
+            std::abs(ibl_last_ambient_.z - effective_ambient.z) > 1e-3f;
+        if (ibl_dirty) {
+            if (frame_index_ > 0) {
+                vk.device_wait_idle(dev);
+            }
+            if (auto ist = generate_ibl_maps(sun_dir, sun_intensity, effective_ambient); !ist) {
+                return std::unexpected(ist.error());
+            }
+        }
+    }
 
     auto resolve_tex_slot = [&](uint64_t tex_id, uint32_t fallback) -> uint32_t {
         if (tex_id == 0) return fallback;
@@ -3316,11 +4302,35 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         return (tit != asset_to_bindless_slot_.end()) ? tit->second : fallback;
     };
 
+    auto lookup_mesh_desc = [&](uint32_t gpu_mesh_id) -> const GpuMeshDesc* {
+        if (gpu_mesh_id < cpu_mesh_descs_.size()) {
+            return &cpu_mesh_descs_[gpu_mesh_id];
+        }
+        const uint32_t base_slot = static_cast<uint32_t>(cpu_mesh_descs_.size()) + slot * fr.skinned_desc_capacity;
+        if (gpu_mesh_id >= base_slot && gpu_mesh_id < base_slot + fr.skinned_desc_capacity &&
+            fr.skinned_desc_staging_buf.alloc.mapped) {
+            const auto* staging_descs = static_cast<const GpuMeshDesc*>(fr.skinned_desc_staging_buf.alloc.mapped);
+            return &staging_descs[gpu_mesh_id - base_slot];
+        }
+        return nullptr;
+    };
+
     // Gather renderable instances + materials + previous transforms from ECS
+    // Partition: [0 .. opaque_count - 1] = Opaque + Mask; [opaque_count .. total - 1] = sorted back-to-front Blend
     cpu_instances_.clear();
     cpu_prev_instances_.clear();
     cpu_materials_.clear();
     cpu_materials_.push_back(GpuMaterialData{});
+    fr.submitted_shadow_draws.clear();
+    fr.submitted_transparent_draws.clear();
+
+    struct PendingTransparent {
+        GpuInstanceData inst{};
+        GpuPrevTransform prev_t{};
+        DirectDrawItem draw{};
+        float dist_sq = 0.0f;
+    };
+    std::vector<PendingTransparent> pending_transparent;
 
     uint32_t max_draw_cmds = 0;
 
@@ -3349,6 +4359,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 : tf.world_matrix;
 
             uint32_t mat_id = 0;
+            bool is_blend = false;
             if (const auto* mc = world.get<ecs::MaterialComponent>(e)) {
                 mat_id = static_cast<uint32_t>(cpu_materials_.size());
                 GpuMaterialData gm{};
@@ -3364,6 +4375,19 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 gm.normal_tex_idx = resolve_tex_slot(mc->normal_tex_id, 1u);
                 gm.orm_tex_idx = resolve_tex_slot(mc->orm_tex_id, 2u);
                 gm.emissive_tex_idx = resolve_tex_slot(mc->emissive_tex_id, 3u);
+                gm.clearcoat = std::clamp(mc->clearcoat, 0.0f, 1.0f);
+                gm.clearcoat_roughness = std::clamp(mc->clearcoat_roughness, 0.04f, 1.0f);
+                gm.sheen = std::clamp(mc->sheen, 0.0f, 1.0f);
+                gm.subsurface = std::clamp(mc->subsurface, 0.0f, 1.0f);
+                gm.sheen_color_cutoff[0] = mc->sheen_color.x;
+                gm.sheen_color_cutoff[1] = mc->sheen_color.y;
+                gm.sheen_color_cutoff[2] = mc->sheen_color.z;
+                gm.sheen_color_cutoff[3] = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
+                gm.subsurface_color_mode[0] = mc->subsurface_color.x;
+                gm.subsurface_color_mode[1] = mc->subsurface_color.y;
+                gm.subsurface_color_mode[2] = mc->subsurface_color.z;
+                gm.subsurface_color_mode[3] = static_cast<float>(mc->alpha_mode);
+                is_blend = adv_lighting && (mc->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend));
                 cpu_materials_.push_back(gm);
             }
 
@@ -3373,7 +4397,6 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             inst.material_id = mat_id;
             inst.color_rgba8 = 0xFFFFFFFFu;
             inst.flags = 1u | (mr.cast_shadows ? 2u : 0u) | ((mr.lod_bias & 3u) << 8u);
-            cpu_instances_.push_back(inst);
 
             GpuPrevTransform prev_t{};
             auto pit = prev_entity_models_.find(e.packed());
@@ -3382,11 +4405,42 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             } else {
                 std::memcpy(prev_t.model_rows, inst.model_rows, sizeof(prev_t.model_rows));
             }
-            cpu_prev_instances_.push_back(prev_t);
 
             std::array<float, 12> cur_arr{};
             std::memcpy(cur_arr.data(), inst.model_rows, sizeof(inst.model_rows));
             prev_entity_models_[e.packed()] = cur_arr;
+
+            const GpuMeshDesc* mdesc = lookup_mesh_desc(gpu_mesh_id);
+
+            if (is_blend) {
+                if (mdesc && mdesc->index_count > 0) {
+                    PendingTransparent pt{};
+                    pt.inst = inst;
+                    pt.prev_t = prev_t;
+                    pt.draw.index_count = mdesc->index_count;
+                    pt.draw.first_index = mdesc->index_offset;
+                    pt.draw.vertex_offset = mdesc->vertex_offset;
+                    pt.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                    const Vec3 c(pt.draw.world_sphere.x, pt.draw.world_sphere.y, pt.draw.world_sphere.z);
+                    pt.dist_sq = length_sq(c - cam_pos);
+                    pending_transparent.push_back(pt);
+                }
+                return;
+            }
+
+            const uint32_t inst_idx = static_cast<uint32_t>(cpu_instances_.size());
+            cpu_instances_.push_back(inst);
+            cpu_prev_instances_.push_back(prev_t);
+
+            if (adv_lighting && mr.cast_shadows && mdesc && mdesc->index_count > 0) {
+                DirectDrawItem sitem{};
+                sitem.inst_idx = inst_idx;
+                sitem.index_count = mdesc->index_count;
+                sitem.first_index = mdesc->index_offset;
+                sitem.vertex_offset = mdesc->vertex_offset;
+                sitem.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                fr.submitted_shadow_draws.push_back(sitem);
+            }
 
             if (config_.enable_meshlets && !is_skinned_override && gpu_mesh_id < cpu_mesh_lod_descs_.size()) {
                 const GpuMeshLodDesc& ldesc = cpu_mesh_lod_descs_[gpu_mesh_id];
@@ -3400,10 +4454,28 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             }
         });
 
+    const uint32_t opaque_count = static_cast<uint32_t>(cpu_instances_.size());
+
+    if (!pending_transparent.empty()) {
+        // Strict back-to-front painter's sort for alpha-blended geometry
+        std::stable_sort(pending_transparent.begin(), pending_transparent.end(),
+                         [](const PendingTransparent& a, const PendingTransparent& b) {
+                             return a.dist_sq > b.dist_sq;
+                         });
+        fr.submitted_transparent_draws.reserve(pending_transparent.size());
+        for (PendingTransparent& pt : pending_transparent) {
+            const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
+            cpu_instances_.push_back(pt.inst);
+            cpu_prev_instances_.push_back(pt.prev_t);
+            pt.draw.inst_idx = idx;
+            fr.submitted_transparent_draws.push_back(pt.draw);
+        }
+    }
+
     const uint32_t inst_count = static_cast<uint32_t>(cpu_instances_.size());
     const uint32_t mat_count = static_cast<uint32_t>(cpu_materials_.size());
 
-    if (auto st = ensure_frame_capacity(fr, inst_count, mat_count, max_draw_cmds); !st) {
+    if (auto st = ensure_frame_capacity(fr, inst_count, mat_count, std::max(max_draw_cmds, 1u)); !st) {
         return std::unexpected(st.error());
     }
 
@@ -3443,7 +4515,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         ((config_.enable_ssr || config_.enable_gi) ? 8u : 0u) |
         (config_.enable_ssao ? 16u : 0u) |
         (config_.enable_bloom ? 32u : 0u) |
-        (config_.enable_taa ? 64u : 0u);
+        (config_.enable_taa ? 64u : 0u) |
+        (config_.enable_advanced_lighting ? 128u : 0u);
 
     GpuSceneUniforms ubo{};
     ubo.view = view;
@@ -3457,8 +4530,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.camera_pos = Float4{cam_pos.x, cam_pos.y, cam_pos.z, config_.exposure};
     ubo.sun_dir = Float4{sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity};
     ubo.sun_color = Float4{sun_color.x, sun_color.y, sun_color.z, config_.shadow_bias};
-    ubo.ambient_color = Float4{config_.ambient_color.x, config_.ambient_color.y, config_.ambient_color.z, 1.0f};
-    ubo.instance_count = inst_count;
+    ubo.ambient_color = Float4{effective_ambient.x, effective_ambient.y, effective_ambient.z, 1.0f};
+    ubo.instance_count = opaque_count;
     ubo.width = config_.width;
     ubo.height = config_.height;
     ubo.shadow_res = config_.shadow_map_size;
@@ -3479,6 +4552,62 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.jitter_x = jx;
     ubo.jitter_y = jy;
 
+    // Populate Rank 11 Lighting UBO + Local Lights SSBO
+    GpuLightingUniforms lgt_ubo{};
+    lgt_ubo.cluster_params = Float4{near_z, far_z, static_cast<float>(kClusterX), static_cast<float>(kClusterY)};
+    lgt_ubo.cluster_z = kClusterZ;
+    lgt_ubo.csm_shadow_res = config_.csm_shadow_map_size;
+    lgt_ubo.atlas_shadow_res = kLocalShadowAtlasSize;
+
+    if (adv_lighting) {
+        const CsmCascadeData csm = compute_csm_cascades(
+            view, proj, near_z, far_z, sun_dir, config_.csm_shadow_map_size, 0.65f, std::min(far_z, 200.0f));
+        for (uint32_t c = 0; c < kMaxCascades; ++c) {
+            lgt_ubo.csm_view_proj[c] = csm.view_proj[c];
+            fr.submitted_csm_vp[c] = csm.view_proj[c];
+            fr.submitted_csm_frustums[c] = csm.frustums[c];
+        }
+        lgt_ubo.csm_splits = Float4{csm.splits[0], csm.splits[1], csm.splits[2], csm.splits[3]};
+        fr.submitted_csm_active = sun_cast_shadows;
+        lgt_ubo.csm_enabled = sun_cast_shadows ? 1u : 2u; // 2u = directional shadows explicitly disabled
+        lgt_ubo.ibl_enabled = ibl_generated_ ? 1u : 0u;
+
+        const uint32_t n_lights = static_cast<uint32_t>(std::min<size_t>(lighting_extract_.lights.size(), kMaxLights));
+        lgt_ubo.light_count = n_lights;
+        if (n_lights > 0) {
+            std::memcpy(fr.light_buf.alloc.mapped, lighting_extract_.lights.data(), n_lights * sizeof(GpuLightData));
+        }
+
+        const uint32_t n_slots = static_cast<uint32_t>(
+            std::min<size_t>(lighting_extract_.local_shadows.size(), kMaxLocalShadowSlots));
+        lgt_ubo.local_shadow_count = n_slots;
+        fr.submitted_local_shadows.assign(
+            lighting_extract_.local_shadows.begin(),
+            lighting_extract_.local_shadows.begin() + n_slots);
+        for (uint32_t s = 0; s < n_slots; ++s) {
+            lgt_ubo.local_shadow_vp[s] = fr.submitted_local_shadows[s].view_proj;
+            lgt_ubo.local_shadow_uv[s] = fr.submitted_local_shadows[s].uv_rect;
+        }
+
+        const ecs::EnvironmentComponent& env = lighting_extract_.environment;
+        lgt_ubo.fog_params = Float4{
+            std::max(0.0f, env.fog_density),
+            std::max(0.0f, env.fog_height_falloff),
+            std::max(0.0f, env.fog_start),
+            std::max(0.0f, env.ibl_intensity)
+        };
+        lgt_ubo.fog_color = Float4{env.fog_color.x, env.fog_color.y, env.fog_color.z, 0.95f};
+    } else {
+        fr.submitted_csm_active = false;
+        fr.submitted_local_shadows.clear();
+        lgt_ubo.csm_enabled = 0u;
+        lgt_ubo.ibl_enabled = 0u;
+        lgt_ubo.light_count = 0u;
+        lgt_ubo.local_shadow_count = 0u;
+        lgt_ubo.fog_params = Float4{0.0f, 0.15f, 0.0f, 0.0f};
+    }
+    std::memcpy(fr.lighting_ubo_buf.alloc.mapped, &lgt_ubo, sizeof(lgt_ubo));
+
     std::memcpy(fr.ubo_buf.alloc.mapped, &ubo, sizeof(ubo));
     if (inst_count > 0) {
         std::memcpy(fr.instance_buf.alloc.mapped, cpu_instances_.data(), inst_count * sizeof(GpuInstanceData));
@@ -3489,7 +4618,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     }
 
     fr.submitted_instances = inst_count;
+    fr.submitted_opaque_instances = opaque_count;
     fr.submitted_nextgen_mask = ng_mask;
+    fr.submitted_sun_cast_shadows = sun_cast_shadows;
 
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
@@ -3497,12 +4628,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.graph.set_image_state(fr.rg_hdr, hdr_state_);
     fr.graph.set_image_state(fr.rg_depth, depth_state_);
     fr.graph.set_image_state(fr.rg_ldr, ldr_state_);
-    if (uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE) {
+    if (nextgen_pbr) {
         fr.graph.set_image_state(fr.rg_velocity, velocity_state_);
         fr.graph.set_image_state(fr.rg_normal_roughness, normal_roughness_state_);
         fr.graph.set_image_state(fr.rg_gi_probes, gi_probe_states_[slot]);
         fr.graph.set_image_state(fr.rg_taa_history_read, taa_history_states_[prev_slot]);
         fr.graph.set_image_state(fr.rg_taa_history_write, taa_history_states_[slot]);
+        fr.graph.set_image_state(fr.rg_csm_shadow, csm_shadow_state_);
+        fr.graph.set_image_state(fr.rg_local_shadow_atlas, local_shadow_atlas_state_);
     }
 
     fr.graph.execute(fr.cmd, vk);
@@ -3516,17 +4649,21 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     hdr_img_.layout = hdr_state_.layout;
     depth_img_.layout = depth_state_.layout;
     ldr_img_.layout = ldr_state_.layout;
-    if (uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE) {
+    if (nextgen_pbr) {
         velocity_state_ = fr.graph.get_image_state(fr.rg_velocity);
         normal_roughness_state_ = fr.graph.get_image_state(fr.rg_normal_roughness);
         gi_probe_states_[slot] = fr.graph.get_image_state(fr.rg_gi_probes);
         taa_history_states_[prev_slot] = fr.graph.get_image_state(fr.rg_taa_history_read);
         taa_history_states_[slot] = fr.graph.get_image_state(fr.rg_taa_history_write);
+        csm_shadow_state_ = fr.graph.get_image_state(fr.rg_csm_shadow);
+        local_shadow_atlas_state_ = fr.graph.get_image_state(fr.rg_local_shadow_atlas);
         velocity_img_.layout = velocity_state_.layout;
         normal_roughness_img_.layout = normal_roughness_state_.layout;
         gi_probe_imgs_[slot].layout = gi_probe_states_[slot].layout;
         taa_history_imgs_[prev_slot].layout = taa_history_states_[prev_slot].layout;
         taa_history_imgs_[slot].layout = taa_history_states_[slot].layout;
+        csm_shadow_img_.layout = csm_shadow_state_.layout;
+        local_shadow_atlas_img_.layout = local_shadow_atlas_state_.layout;
     }
 
     // M3 / Rank 9 Overlay Hooks + Windowed Blit
@@ -4031,6 +5168,7 @@ void Renderer::shutdown() noexcept {
         destroy_samp(shadow_sampler_);
         destroy_samp(tex_sampler_);
         destroy_samp(depth_sampler_);
+        destroy_samp(ibl_sampler_);
     }
 
     destroy_render_targets();
@@ -4052,6 +5190,9 @@ void Renderer::shutdown() noexcept {
     cpu_instances_.clear();
     cpu_prev_instances_.clear();
     cpu_materials_.clear();
+    lighting_extract_.lights.clear();
+    lighting_extract_.local_shadows.clear();
+    lighting_extract_.has_environment = false;
     prev_entity_models_.clear();
     skinned_entity_mesh_override_.clear();
     gpu_vertex_capacity_ = 0;

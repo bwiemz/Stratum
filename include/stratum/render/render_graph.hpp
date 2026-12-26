@@ -47,6 +47,7 @@ struct RGImageDesc {
     uint32_t height = 1;
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
+    uint32_t array_layers = 1;
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -115,7 +116,8 @@ public:
                                VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
                                uint32_t mip_levels = 1,
                                VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D,
-                               uint32_t depth = 1);
+                               uint32_t depth = 1,
+                               uint32_t array_layers = 1);
 
     RGBufferHandle import_buffer(std::string name,
                                  VkBuffer buffer,

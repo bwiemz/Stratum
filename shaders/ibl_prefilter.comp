@@ -1,0 +1,177 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg16f) uniform writeonly image2D out_brdf_lut;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D out_cube_face;
+
+layout(push_constant) uniform IblPush {
+    uint mode;      // 0 = BRDF LUT, 1 = Irradiance face, 2 = Specular Prefilter mip face
+    uint face;      // 0..5 (+X,-X,+Y,-Y,+Z,-Z)
+    uint size;      // face or LUT dimension
+    float roughness;
+    vec4 sun_dir_intensity; // xyz = sun travel dir (toward surface), w = sun intensity
+    vec4 sky_ambient;       // xyz = base ambient tint, w = unused
+} pc;
+
+const float PI = 3.14159265359;
+
+float radical_inverse_vdc(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+vec2 hammersley(uint i, uint N) {
+    return vec2(float(i) / float(N), radical_inverse_vdc(i));
+}
+
+vec3 importance_sample_ggx(vec2 xi, vec3 N, float roughness) {
+    float a = roughness * roughness;
+    float phi = 2.0 * PI * xi.x;
+    float cos_theta = sqrt((1.0 - xi.y) / max(1.0 + (a * a - 1.0) * xi.y, 1e-6));
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+
+    vec3 H_tan = vec3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+    return normalize(tangent * H_tan.x + bitangent * H_tan.y + N * H_tan.z);
+}
+
+float geometry_schlick_ggx_ibl(float NdotV, float roughness) {
+    float k = (roughness * roughness) * 0.5;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+}
+
+float geometry_smith_ibl(vec3 N, vec3 V, vec3 L, float roughness) {
+    return geometry_schlick_ggx_ibl(max(dot(N, V), 0.0), roughness) *
+           geometry_schlick_ggx_ibl(max(dot(N, L), 0.0), roughness);
+}
+
+vec2 integrate_brdf(float NdotV, float roughness) {
+    vec3 V = vec3(sqrt(max(0.0, 1.0 - NdotV * NdotV)), 0.0, NdotV);
+    vec3 N = vec3(0.0, 0.0, 1.0);
+    float A = 0.0;
+    float B = 0.0;
+    const uint kSamples = 64u;
+    for (uint i = 0u; i < kSamples; ++i) {
+        vec2 xi = hammersley(i, kSamples);
+        vec3 H = importance_sample_ggx(xi, N, roughness);
+        vec3 L = normalize(2.0 * dot(V, H) * H - V);
+        float NdotL = max(L.z, 0.0);
+        float NdotH = max(H.z, 0.0);
+        float VdotH = max(dot(V, H), 0.0);
+        if (NdotL > 0.0) {
+            float G = geometry_smith_ibl(N, V, L, roughness);
+            float G_vis = (G * VdotH) / max(NdotH * NdotV, 1e-5);
+            float Fc = pow(1.0 - VdotH, 5.0);
+            A += (1.0 - Fc) * G_vis;
+            B += Fc * G_vis;
+        }
+    }
+    return vec2(A, B) / float(kSamples);
+}
+
+vec3 cube_face_dir(uint face, vec2 uv01) {
+    vec2 p = uv01 * 2.0 - 1.0;
+    if (face == 0u) return normalize(vec3( 1.0, -p.y, -p.x));
+    if (face == 1u) return normalize(vec3(-1.0, -p.y,  p.x));
+    if (face == 2u) return normalize(vec3( p.x,  1.0,  p.y));
+    if (face == 3u) return normalize(vec3( p.x, -1.0, -p.y));
+    if (face == 4u) return normalize(vec3( p.x, -p.y,  1.0));
+    return normalize(vec3(-p.x, -p.y, -1.0));
+}
+
+// Analytic Rayleigh/Mie-inspired Hosek sky dome + sun aureole + ground bounce
+vec3 eval_procedural_sky(vec3 dir) {
+    vec3 sun_to_sky = normalize(-pc.sun_dir_intensity.xyz);
+    float sun_elev = clamp(sun_to_sky.y, -0.2, 1.0);
+    float y = dir.y;
+
+    vec3 zenith_col = mix(vec3(0.10, 0.24, 0.56), vec3(0.18, 0.42, 0.85), clamp(sun_elev, 0.0, 1.0));
+    vec3 horizon_col = mix(vec3(0.70, 0.48, 0.36), vec3(0.62, 0.76, 0.94), clamp(sun_elev * 1.4, 0.0, 1.0));
+    vec3 ground_col = max(pc.sky_ambient.rgb * 0.75, vec3(0.08, 0.07, 0.06));
+
+    float sky_t = pow(clamp(max(y, 0.0), 0.0, 1.0), 0.45);
+    vec3 sky = mix(horizon_col, zenith_col, sky_t);
+
+    // Subtle Rayleigh/Mie forward scatter around the sun
+    float sun_cos = max(dot(dir, sun_to_sky), 0.0);
+    vec3 sun_halo = vec3(1.0, 0.90, 0.72) * (pow(sun_cos, 12.0) * 0.45 + pow(sun_cos, 192.0) * 3.5);
+    sky += sun_halo * clamp(pc.sun_dir_intensity.w * 0.35, 0.0, 3.0);
+
+    // Blend smoothly across the horizon to ground albedo bounce, calibrated to scene ambient energy
+    float above = smoothstep(-0.08, 0.06, y);
+    vec3 base = mix(ground_col, sky, above);
+    return base * max(0.18, dot(pc.sky_ambient.rgb, vec3(0.3333)) * 2.2);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size) || px.y >= int(pc.size)) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / float(max(pc.size, 1u));
+
+    if (pc.mode == 0u) {
+        vec2 brdf = integrate_brdf(max(uv.x, 1e-4), max(uv.y, 0.02));
+        imageStore(out_brdf_lut, px, vec4(brdf, 0.0, 1.0));
+        return;
+    }
+
+    vec3 N = cube_face_dir(pc.face, uv);
+
+    if (pc.mode == 1u) {
+        // Cosine-weighted hemisphere diffuse irradiance
+        vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 right = normalize(cross(up, N));
+        vec3 fwd = cross(N, right);
+
+        vec3 irradiance = vec3(0.0);
+        const uint kPhiSteps = 24u;
+        const uint kThetaSteps = 10u;
+        float sample_count = 0.0;
+        for (uint ip = 0u; ip < kPhiSteps; ++ip) {
+            float phi = (float(ip) + 0.5) * (2.0 * PI / float(kPhiSteps));
+            float cp = cos(phi);
+            float sp = sin(phi);
+            for (uint it = 0u; it < kThetaSteps; ++it) {
+                float theta = (float(it) + 0.5) * (0.5 * PI / float(kThetaSteps));
+                float st = sin(theta);
+                float ct = cos(theta);
+                vec3 sample_dir = right * (st * cp) + fwd * (st * sp) + N * ct;
+                irradiance += eval_procedural_sky(normalize(sample_dir)) * ct * st;
+                sample_count += 1.0;
+            }
+        }
+        irradiance = PI * irradiance / max(sample_count, 1.0);
+        imageStore(out_cube_face, px, vec4(irradiance, 1.0));
+        return;
+    }
+
+    // Mode 2: GGX specular prefilter cubemap mip
+    vec3 R = N;
+    vec3 V = R;
+    const uint kSamples = 64u;
+    float total_weight = 0.0;
+    vec3 prefiltered = vec3(0.0);
+    float rough = clamp(pc.roughness, 0.02, 1.0);
+
+    for (uint i = 0u; i < kSamples; ++i) {
+        vec2 xi = hammersley(i, kSamples);
+        vec3 H = importance_sample_ggx(xi, N, rough);
+        vec3 L = normalize(2.0 * dot(V, H) * H - V);
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0) {
+            prefiltered += eval_procedural_sky(L) * NdotL;
+            total_weight += NdotL;
+        }
+    }
+    prefiltered /= max(total_weight, 1e-4);
+    imageStore(out_cube_face, px, vec4(prefiltered, 1.0));
+}

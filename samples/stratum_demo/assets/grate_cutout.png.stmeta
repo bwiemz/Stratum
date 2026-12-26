@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "89a7cd67-0277-4f1a-93c5-8e75e4e085ca",
+  "source_path": "assets/grate_cutout.png",
+  "asset_type": "texture",
+  "content_hash": "3c45dbbd7e7ea9c8",
+  "settings_hash": "d3df8048e158bac5",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "none",
+    "max_size": 0
+  },
+  "dependencies": []
+}

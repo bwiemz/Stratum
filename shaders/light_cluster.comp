@@ -1,0 +1,182 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+
+const uint kMaxLights = 256u;
+const uint kMaxLightsPerCluster = 64u;
+const uint kMaxCascades = 4u;
+const uint kMaxLocalShadowSlots = 16u;
+
+struct GpuLightData {
+    vec4 pos_range;         // xyz = world pos, w = range
+    vec4 dir_type;          // xyz = normalized dir/normal, w = type (0=Point, 1=Spot, 2=Area)
+    vec4 color_intensity;   // xyz = color, w = intensity
+    vec4 spot_area_params;  // Spot:(cos_inner,cos_outer,0,0), Area:(width,height,0,0)
+    vec4 area_right;        // xyz = right axis, w = shadow atlas base slot (<0 if none)
+    vec4 area_up;           // xyz = up axis, w = shadow bias
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std140, set = 0, binding = 1) uniform LightingUBO {
+    mat4 csm_view_proj[kMaxCascades];
+    vec4 csm_splits;
+    mat4 local_shadow_vp[kMaxLocalShadowSlots];
+    vec4 local_shadow_uv[kMaxLocalShadowSlots];
+    vec4 fog_params;
+    vec4 fog_color;
+    vec4 cluster_params; // x=near, y=far, z=grid_x, w=grid_y
+    uint cluster_z;
+    uint light_count;
+    uint csm_enabled;
+    uint ibl_enabled;
+    uint local_shadow_count;
+    uint csm_shadow_res;
+    uint atlas_shadow_res;
+    uint pad;
+} lgt;
+
+layout(std430, set = 0, binding = 2) readonly buffer LightBuffer {
+    GpuLightData lights[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer ClusterHeaderBuffer {
+    uvec4 cluster_headers[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer ClusterIndexBuffer {
+    uint cluster_indices[];
+};
+
+vec3 unproject_ndc_to_view(float ndc_x, float ndc_y) {
+    vec4 v = ubo.inv_proj * vec4(ndc_x, ndc_y, 1.0, 1.0);
+    return v.xyz / max(abs(v.w), 1e-6) * (v.w < 0.0 ? -1.0 : 1.0);
+}
+
+vec3 ray_to_z_plane(vec3 ray_v, float target_z) {
+    float denom = abs(ray_v.z) > 1e-6 ? ray_v.z : -1e-6;
+    return ray_v * (target_z / denom);
+}
+
+bool sphere_intersects_aabb(vec3 center, float radius, vec3 bmin, vec3 bmax) {
+    vec3 closest = clamp(center, bmin, bmax);
+    vec3 d = center - closest;
+    return dot(d, d) <= radius * radius;
+}
+
+bool cone_intersects_aabb(vec3 apex, vec3 dir, float range, float cos_outer, vec3 bmin, vec3 bmax) {
+    if (!sphere_intersects_aabb(apex, range, bmin, bmax)) {
+        return false;
+    }
+    vec3 center = (bmin + bmax) * 0.5;
+    float sphere_r = length(bmax - center);
+    vec3 v = center - apex;
+    float v_len_sq = dot(v, v);
+    float v1_len = dot(v, dir);
+    if (v1_len < -sphere_r || (v1_len - sphere_r) > range) {
+        return false;
+    }
+    float cos_a = clamp(cos_outer, 0.0, 1.0);
+    float sin_a = sqrt(max(0.0, 1.0 - cos_a * cos_a));
+    float dist_closest = cos_a * sqrt(max(0.0, v_len_sq - v1_len * v1_len)) - v1_len * sin_a;
+    return dist_closest <= sphere_r;
+}
+
+void main() {
+    uint cx = gl_GlobalInvocationID.x;
+    uint cy = gl_GlobalInvocationID.y;
+    uint cz = gl_GlobalInvocationID.z;
+    uint gx = uint(max(lgt.cluster_params.z, 1.0));
+    uint gy = uint(max(lgt.cluster_params.w, 1.0));
+    uint gz = max(lgt.cluster_z, 1u);
+    if (cx >= gx || cy >= gy || cz >= gz) {
+        return;
+    }
+
+    float n = max(lgt.cluster_params.x, 0.01);
+    float f = max(lgt.cluster_params.y, n + 0.1);
+    float ratio = f / n;
+    float z0 = -n * pow(ratio, float(cz) / float(gz));
+    float z1 = -n * pow(ratio, float(cz + 1u) / float(gz));
+
+    float nx0 = (float(cx) / float(gx)) * 2.0 - 1.0;
+    float nx1 = (float(cx + 1u) / float(gx)) * 2.0 - 1.0;
+    float ny0 = (float(cy) / float(gy)) * 2.0 - 1.0;
+    float ny1 = (float(cy + 1u) / float(gy)) * 2.0 - 1.0;
+
+    vec3 r00 = unproject_ndc_to_view(nx0, ny0);
+    vec3 r10 = unproject_ndc_to_view(nx1, ny0);
+    vec3 r01 = unproject_ndc_to_view(nx0, ny1);
+    vec3 r11 = unproject_ndc_to_view(nx1, ny1);
+
+    vec3 p0 = ray_to_z_plane(r00, z0);
+    vec3 p1 = ray_to_z_plane(r10, z0);
+    vec3 p2 = ray_to_z_plane(r01, z0);
+    vec3 p3 = ray_to_z_plane(r11, z0);
+    vec3 q0 = ray_to_z_plane(r00, z1);
+    vec3 q1 = ray_to_z_plane(r10, z1);
+    vec3 q2 = ray_to_z_plane(r01, z1);
+    vec3 q3 = ray_to_z_plane(r11, z1);
+
+    vec3 bmin = min(min(min(p0, p1), min(p2, p3)), min(min(q0, q1), min(q2, q3)));
+    vec3 bmax = max(max(max(p0, p1), max(p2, p3)), max(max(q0, q1), max(q2, q3)));
+
+    uint cidx = cx + cy * gx + cz * (gx * gy);
+    uint base_offset = cidx * kMaxLightsPerCluster;
+    uint count = 0u;
+    uint n_lights = min(lgt.light_count, kMaxLights);
+
+    for (uint i = 0u; i < n_lights && count < kMaxLightsPerCluster; ++i) {
+        GpuLightData ld = lights[i];
+        float range = ld.pos_range.w;
+        if (range <= 0.0 || ld.color_intensity.w <= 0.0) {
+            continue;
+        }
+        vec3 pos_v = (ubo.view * vec4(ld.pos_range.xyz, 1.0)).xyz;
+        uint ltype = uint(ld.dir_type.w + 0.5);
+
+        bool hit = false;
+        if (ltype == 1u) {
+            vec3 dir_v = normalize((ubo.view * vec4(ld.dir_type.xyz, 0.0)).xyz);
+            hit = cone_intersects_aabb(pos_v, dir_v, range, ld.spot_area_params.y, bmin, bmax);
+        } else if (ltype == 2u) {
+            float half_diag = 0.5 * length(ld.spot_area_params.xy);
+            hit = sphere_intersects_aabb(pos_v, range + half_diag, bmin, bmax);
+        } else {
+            hit = sphere_intersects_aabb(pos_v, range, bmin, bmax);
+        }
+
+        if (hit) {
+            cluster_indices[base_offset + count] = i;
+            ++count;
+        }
+    }
+
+    cluster_headers[cidx] = uvec4(base_offset, count, 0u, 0u);
+}

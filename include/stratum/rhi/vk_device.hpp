@@ -51,6 +51,7 @@ struct GpuImage {
     uint32_t height = 0;
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
+    uint32_t array_layers = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -184,7 +185,9 @@ public:
                                                    VkImageUsageFlags usage,
                                                    VkImageAspectFlags aspect,
                                                    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D,
-                                                   VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                                                   VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                   uint32_t array_layers = 1,
+                                                   VkImageCreateFlags create_flags = 0);
 
     [[nodiscard]] Status upload_image_data(GpuImage& dst_image,
                                            const void* pixel_data,

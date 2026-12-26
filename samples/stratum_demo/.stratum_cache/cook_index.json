@@ -1,0 +1,23 @@
+{
+  "cooker_version": 1,
+  "entries": [
+    {
+      "cache_key": "89a7cd67-0277-4f1a-93c5-8e75e4e085ca:srgb:none",
+      "uuid": "89a7cd67-0277-4f1a-93c5-8e75e4e085ca",
+      "type": "texture",
+      "source_rel_path": "assets/grate_cutout.png",
+      "cooked_rel_name": "grate_cutout_89a7cd67_441d715c4bad9d9c.sttex",
+      "cook_key": "441d715c4bad9d9c",
+      "content_hash": "3c45dbbd7e7ea9c8",
+      "settings_hash": "d3df8048e158bac5",
+      "cooked_byte_size": 1048,
+      "texture_format": "rgba8",
+      "srgb": true,
+      "width": 16,
+      "height": 16,
+      "mip_levels": 5,
+      "vertex_count": 0,
+      "index_count": 0
+    }
+  ]
+}

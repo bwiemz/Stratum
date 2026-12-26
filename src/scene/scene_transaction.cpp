@@ -494,6 +494,14 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.normal_tex_id = resolved.normal_tex_id;
         mc.orm_tex_id = resolved.orm_tex_id;
         mc.emissive_tex_id = resolved.emissive_tex_id;
+        mc.clearcoat = se.material->clearcoat;
+        mc.clearcoat_roughness = se.material->clearcoat_roughness;
+        mc.sheen = se.material->sheen;
+        mc.sheen_color = se.material->sheen_color;
+        mc.subsurface = se.material->subsurface;
+        mc.subsurface_color = se.material->subsurface_color;
+        mc.alpha_mode = se.material->alpha_mode;
+        mc.alpha_cutoff = se.material->alpha_cutoff;
         world.add_component(target, mc);
     } else if (resolved.has_mesh || se.skeleton.has_value()) {
         world.add_component(target, ecs::MaterialComponent{});
@@ -763,25 +771,97 @@ Result<EntityMap> StagedScene::commit_instantiate(ecs::World& world) {
         out.cameras.emplace(cam.name, e);
     }
 
+    auto apply_light_components = [&](ecs::Entity le, const SceneLight& l) {
+        ecs::NameComponent nc{};
+        nc.set_name(l.name);
+        world.add_component(le, nc);
+
+        ecs::TransformComponent tf{};
+        tf.position = l.pos;
+        tf.dirty = true;
+        world.add_component(le, tf);
+
+        if (l.type == "point") {
+            ecs::PointLightComponent pl{};
+            pl.color = l.color;
+            pl.intensity = l.intensity;
+            pl.range = (l.range > 0.0f) ? l.range : 12.0f;
+            pl.cast_shadows = l.cast_shadows;
+            world.add_component(le, pl);
+        } else if (l.type == "spot") {
+            ecs::SpotLightComponent sl{};
+            sl.direction = normalize(Vec3(l.dir)).to_float3();
+            sl.color = l.color;
+            sl.intensity = l.intensity;
+            sl.range = (l.range > 0.0f) ? l.range : 16.0f;
+            sl.inner_cone_deg = l.inner_cone_deg;
+            sl.outer_cone_deg = l.outer_cone_deg;
+            sl.cast_shadows = l.cast_shadows;
+            world.add_component(le, sl);
+        } else if (l.type == "area") {
+            ecs::AreaLightComponent al{};
+            al.color = l.color;
+            Vec3 n = normalize(Vec3(l.dir));
+            Vec3 r = Vec3(l.right);
+            r = r - n * dot(r, n);
+            if (length_sq(r) <= 1e-8f) {
+                const Vec3 fb = (std::abs(n.y) > 0.95f) ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f);
+                r = cross(fb, n);
+            }
+            r = normalize(r);
+            Vec3 u = normalize(cross(n, r));
+            if (dot(u, Vec3(l.up)) < 0.0f && length_sq(Vec3(l.up)) > 1e-8f) {
+                u = -u;
+                r = -r;
+            }
+            al.right = r.to_float3();
+            al.up = u.to_float3();
+            al.intensity = l.intensity;
+            al.width = (l.size.x > 0.0f) ? l.size.x : 2.0f;
+            al.height = (l.size.y > 0.0f) ? l.size.y : 1.0f;
+            al.range = (l.range > 0.0f) ? l.range : 14.0f;
+            world.add_component(le, al);
+        } else {
+            ecs::DirectionalLightComponent dlc{};
+            dlc.direction = normalize(Vec3(l.dir)).to_float3();
+            dlc.color = l.color;
+            dlc.intensity = l.intensity;
+            dlc.cast_shadows = l.cast_shadows;
+            world.add_component(le, dlc);
+        }
+    };
+
     for (const SceneLight& l : expanded_doc_.lights) {
         const ecs::Entity e = world.create_entity();
         world_rollback.track(e);
-
-        ecs::NameComponent nc{};
-        nc.set_name(l.name);
-        world.add_component(e, nc);
-
-        ecs::TransformComponent tf{};
-        tf.dirty = true;
-        world.add_component(e, tf);
-
-        ecs::DirectionalLightComponent dlc{};
-        dlc.direction = normalize(Vec3(l.dir)).to_float3();
-        dlc.color = l.color;
-        dlc.intensity = l.intensity;
-        world.add_component(e, dlc);
-
+        apply_light_components(e, l);
         out.lights.emplace(l.name, e);
+    }
+
+    auto has_custom_environment = [](const SceneSettings& s) noexcept {
+        return !s.sky_hdr.empty() ||
+               std::abs(s.ibl_intensity - 1.0f) > 1e-6f ||
+               s.fog_density > 0.0f ||
+               std::abs(s.fog_height_falloff - 0.15f) > 1e-6f ||
+               s.fog_start > 0.0f ||
+               s.fog_color != Float3{0.55f, 0.65f, 0.78f};
+    };
+
+    if (has_custom_environment(expanded_doc_.settings)) {
+        const ecs::Entity env_e = world.create_entity();
+        world_rollback.track(env_e);
+        ecs::NameComponent nc{};
+        nc.set_name("__SceneEnvironment");
+        world.add_component(env_e, nc);
+        ecs::EnvironmentComponent ec{};
+        ec.sky_hdr_uri = expanded_doc_.settings.sky_hdr;
+        ec.ibl_intensity = expanded_doc_.settings.ibl_intensity;
+        ec.fog_density = expanded_doc_.settings.fog_density;
+        ec.fog_height_falloff = expanded_doc_.settings.fog_height_falloff;
+        ec.fog_start = expanded_doc_.settings.fog_start;
+        ec.fog_color = expanded_doc_.settings.fog_color;
+        world.add_component(env_e, ec);
+        out.environment = env_e;
     }
 
     for (size_t i = 0; i < expanded_doc_.entities.size(); ++i) {
@@ -965,14 +1045,90 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
             nc.set_name(l.name);
             world.add_component(le, nc);
             ecs::TransformComponent tf{};
+            tf.position = l.pos;
             tf.dirty = true;
             world.add_component(le, tf);
-            ecs::DirectionalLightComponent dlc{};
-            dlc.direction = normalize(Vec3(l.dir)).to_float3();
-            dlc.color = l.color;
-            dlc.intensity = l.intensity;
-            world.add_component(le, dlc);
+
+            if (l.type == "point") {
+                ecs::PointLightComponent pl{};
+                pl.color = l.color;
+                pl.intensity = l.intensity;
+                pl.range = (l.range > 0.0f) ? l.range : 12.0f;
+                pl.cast_shadows = l.cast_shadows;
+                world.add_component(le, pl);
+            } else if (l.type == "spot") {
+                ecs::SpotLightComponent sl{};
+                sl.direction = normalize(Vec3(l.dir)).to_float3();
+                sl.color = l.color;
+                sl.intensity = l.intensity;
+                sl.range = (l.range > 0.0f) ? l.range : 16.0f;
+                sl.inner_cone_deg = l.inner_cone_deg;
+                sl.outer_cone_deg = l.outer_cone_deg;
+                sl.cast_shadows = l.cast_shadows;
+                world.add_component(le, sl);
+            } else if (l.type == "area") {
+                ecs::AreaLightComponent al{};
+                al.color = l.color;
+                Vec3 n = normalize(Vec3(l.dir));
+                Vec3 r = Vec3(l.right);
+                r = r - n * dot(r, n);
+                if (length_sq(r) <= 1e-8f) {
+                    const Vec3 fb = (std::abs(n.y) > 0.95f) ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f);
+                    r = cross(fb, n);
+                }
+                r = normalize(r);
+                Vec3 u = normalize(cross(n, r));
+                if (dot(u, Vec3(l.up)) < 0.0f && length_sq(Vec3(l.up)) > 1e-8f) {
+                    u = -u;
+                    r = -r;
+                }
+                al.right = r.to_float3();
+                al.up = u.to_float3();
+                al.intensity = l.intensity;
+                al.width = (l.size.x > 0.0f) ? l.size.x : 2.0f;
+                al.height = (l.size.y > 0.0f) ? l.size.y : 1.0f;
+                al.range = (l.range > 0.0f) ? l.range : 14.0f;
+                world.add_component(le, al);
+            } else {
+                ecs::DirectionalLightComponent dlc{};
+                dlc.direction = normalize(Vec3(l.dir)).to_float3();
+                dlc.color = l.color;
+                dlc.intensity = l.intensity;
+                dlc.cast_shadows = l.cast_shadows;
+                world.add_component(le, dlc);
+            }
             entity_map.lights.emplace(l.name, le);
+        }
+    }
+
+    {
+        const SceneSettings& s = expanded_doc_.settings;
+        const bool custom_env = !s.sky_hdr.empty() ||
+                                std::abs(s.ibl_intensity - 1.0f) > 1e-6f ||
+                                s.fog_density > 0.0f ||
+                                std::abs(s.fog_height_falloff - 0.15f) > 1e-6f ||
+                                s.fog_start > 0.0f ||
+                                s.fog_color != Float3{0.55f, 0.65f, 0.78f};
+        if (custom_env) {
+            if (!entity_map.environment.is_valid() || !world.is_alive(entity_map.environment)) {
+                entity_map.environment = world.create_entity();
+                ecs::NameComponent nc{};
+                nc.set_name("__SceneEnvironment");
+                world.add_component(entity_map.environment, nc);
+            }
+            ecs::EnvironmentComponent ec{};
+            ec.sky_hdr_uri = s.sky_hdr;
+            ec.ibl_intensity = s.ibl_intensity;
+            ec.fog_density = s.fog_density;
+            ec.fog_height_falloff = s.fog_height_falloff;
+            ec.fog_start = s.fog_start;
+            ec.fog_color = s.fog_color;
+            world.add_component(entity_map.environment, ec);
+        } else if (entity_map.environment.is_valid()) {
+            if (world.is_alive(entity_map.environment)) {
+                world.destroy_entity(entity_map.environment);
+            }
+            entity_map.environment = ecs::Entity::null();
         }
     }
 
