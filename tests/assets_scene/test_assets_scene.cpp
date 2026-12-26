@@ -11,6 +11,7 @@
 #include "stratum/scene/scene_builder.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -18,9 +19,11 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -868,6 +871,340 @@ STRATUM_TEST(regression_cli_and_stscene_reject_nan_inf) {
     STRATUM_EXPECT_TRUE(!parsed_nan.has_value() || !validate_scene(*parsed_nan).has_value());
     auto parsed_inf = parse_stscene("scene \"Bad\" { entity \"E\" { pos: [inf, 0, 0] } }");
     STRATUM_EXPECT_TRUE(!parsed_inf.has_value() || !validate_scene(*parsed_inf).has_value());
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
+}
+
+STRATUM_TEST(scene_cli_build_packages_all_dependencies_and_survives_source_deletion) {
+    using namespace stratum::cli;
+    using namespace stratum::scene;
+    TempDirGuard tmp("cli_build_all_deps");
+
+    auto crc32_ieee = [](std::span<const uint8_t> data) -> uint32_t {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (uint8_t b : data) {
+            crc ^= b;
+            for (int i = 0; i < 8; ++i) {
+                crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+            }
+        }
+        return ~crc;
+    };
+    auto adler32 = [](std::span<const uint8_t> data) -> uint32_t {
+        uint32_t s1 = 1u, s2 = 0u;
+        for (uint8_t b : data) {
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        return (s2 << 16) | s1;
+    };
+    auto make_stored_png = [&](uint32_t w, uint32_t h, std::span<const uint8_t> rgba) {
+        auto push_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_chunk = [&](std::vector<uint8_t>& out, const char tag[4], std::span<const uint8_t> payload) {
+            push_be32(out, static_cast<uint32_t>(payload.size()));
+            const size_t start = out.size();
+            out.insert(out.end(), tag, tag + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            push_be32(out, crc32_ieee(std::span<const uint8_t>(out.data() + start, 4 + payload.size())));
+        };
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, w);
+        push_be32(ihdr, h);
+        ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+        push_chunk(png, "IHDR", ihdr);
+        std::vector<uint8_t> raw;
+        for (uint32_t y = 0; y < h; ++y) {
+            raw.push_back(0);
+            raw.insert(raw.end(), rgba.begin() + static_cast<ptrdiff_t>(y * w * 4u),
+                       rgba.begin() + static_cast<ptrdiff_t>((y + 1u) * w * 4u));
+        }
+        std::vector<uint8_t> zlib = {0x78, 0x01, 0x01};
+        const uint16_t len = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        zlib.push_back(static_cast<uint8_t>(len & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFu));
+        zlib.insert(zlib.end(), raw.begin(), raw.end());
+        push_be32(zlib, adler32(raw));
+        push_chunk(png, "IDAT", zlib);
+        push_chunk(png, "IEND", {});
+        return png;
+    };
+    auto make_minimal_wav = []() -> std::vector<uint8_t> {
+        std::vector<uint8_t> wav;
+        auto push_tag = [&](const char tag[4]) { wav.insert(wav.end(), tag, tag + 4); };
+        auto push_u16 = [&](uint16_t v) {
+            wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        constexpr uint32_t kSamples = 64u;
+        constexpr uint32_t kDataBytes = kSamples * 2u;
+        push_tag("RIFF"); push_u32(36u + kDataBytes); push_tag("WAVE");
+        push_tag("fmt "); push_u32(16u); push_u16(1u); push_u16(1u);
+        push_u32(48000u); push_u32(96000u); push_u16(2u); push_u16(16u);
+        push_tag("data"); push_u32(kDataBytes);
+        for (uint32_t i = 0; i < kSamples; ++i) {
+            const int16_t s = static_cast<int16_t>((i & 1u) ? 4000 : -4000);
+            push_u16(static_cast<uint16_t>(s));
+        }
+        return wav;
+    };
+
+    {
+        const fs::path src_dir = tmp.path / "source_project";
+        const fs::path dist_dir = tmp.path / "dist_bundle";
+        fs::create_directories(src_dir / "meshes");
+        fs::create_directories(src_dir / "textures");
+        fs::create_directories(src_dir / "rigs");
+        fs::create_directories(src_dir / "audio");
+        fs::create_directories(src_dir / "scripts");
+
+        // 1. OBJ mesh
+        write_file(src_dir / "meshes" / "tri.obj",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+            "vt 0 0\nvt 1 0\nvt 0 1\n"
+            "vn 0 0 1\n"
+            "f 1/1/1 2/2/1 3/3/1\n");
+
+        // 2. PNG (albedo), TGA (normal), PPM (orm)
+        const std::vector<uint8_t> png_rgba = {
+            220, 40, 20, 255,   30, 210, 40, 255,
+            25, 45, 230, 255,   240, 220, 10, 255
+        };
+        write_bytes(src_dir / "textures" / "albedo.png", make_stored_png(2u, 2u, png_rgba));
+
+        std::vector<uint8_t> tga(18u + 16u, 0u);
+        tga[2] = 2; tga[12] = 2; tga[14] = 2; tga[16] = 32; tga[17] = 0x20;
+        // BGRA = (255, 128, 128, 255) -> RGBA = (128, 128, 255, 255) flat tangent-space normal
+        for (size_t p = 0; p < 4u; ++p) {
+            tga[18 + p * 4 + 0] = 255;
+            tga[18 + p * 4 + 1] = 128;
+            tga[18 + p * 4 + 2] = 128;
+            tga[18 + p * 4 + 3] = 255;
+        }
+        write_bytes(src_dir / "textures" / "normal.tga", tga);
+
+        const std::string ppm_hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> ppm(ppm_hdr.begin(), ppm_hdr.end());
+        const std::array<uint8_t, 12> orm_rgb = {
+            255, 120, 20,   255, 120, 20,
+            255, 120, 20,   255, 120, 20
+        };
+        ppm.insert(ppm.end(), orm_rgb.begin(), orm_rgb.end());
+        write_bytes(src_dir / "textures" / "orm.ppm", ppm);
+
+        // 3. Skeleton .gltf referencing external .bin buffer
+        const std::vector<uint8_t> rig_bin = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        write_bytes(src_dir / "rigs" / "hero_data.bin", rig_bin);
+        write_file(src_dir / "rigs" / "hero.gltf",
+            R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": "hero_data.bin", "byteLength": 16 }]
+})");
+
+        // 4. File-backed WAV audio & scripts (including a valid 0-byte empty script stub)
+        const std::vector<uint8_t> wav_bytes = make_minimal_wav();
+        write_bytes(src_dir / "audio" / "beep.wav", wav_bytes);
+        const std::string script_txt = "on_update { add_pos(0.5 * dt, 0.0, 0.0) }\n";
+        write_file(src_dir / "scripts" / "mover.stscript", script_txt);
+        write_file(src_dir / "scripts" / "empty_stub.stscript", "");
+
+        // 5. Author scene referencing every dependency type
+        auto doc_res = SceneBuilder("PackAllDeps")
+            .camera("MainCam", {0.0f, 3.0f, 8.0f}, {0.0f, 0.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f})
+            .entity("TexturedMesh")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("meshes/tri.obj")
+                .pbr({1.0f, 1.0f, 1.0f}, 0.4f, 0.1f)
+            .entity("Hero")
+                .pos(2.0f, 0.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.8f, 0.3f, 0.2f}, 0.5f, 0.0f)
+            .entity("SynthBeacon")
+                .pos(-2.0f, 0.0f, 0.0f)
+                .mesh("proc://sphere")
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        SceneDocument doc = *doc_res;
+        doc.entities[0].material->albedo_tex = "textures/albedo.png";
+        doc.entities[0].material->normal_tex = "textures/normal.tga";
+        doc.entities[0].material->orm_tex = "textures/orm.ppm";
+        doc.entities[0].material->emissive_tex = "tex://checker";
+        doc.entities[1].skeleton = SceneSkeleton{.uri = "rigs/hero.gltf", .clip = 0, .speed = 1.0f, .playing = true, .looping = true};
+        doc.entities[1].audio = SceneAudio{.uri = "audio/beep.wav", .volume = 0.7f, .playing = true};
+        doc.entities[1].script = SceneScript{.uri = "scripts/mover.stscript", .kind = "vm", .enabled = true};
+        doc.entities[2].audio = SceneAudio{.uri = "audio://sine/440", .volume = 0.4f, .playing = true};
+        doc.entities[2].script = SceneScript{.uri = "scripts/empty_stub.stscript", .kind = "vm", .enabled = true};
+
+        const fs::path scene_path = src_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(save_stscene(scene_path, doc).has_value());
+
+        // Build self-contained bundle
+        STRATUM_EXPECT_TRUE(cmd_build(scene_path, dist_dir).has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "manifest.json"));
+
+        // Inspect manifest for all asset types
+        auto manifest = parse_json(read_file_str(dist_dir / "manifest.json"));
+        STRATUM_EXPECT_TRUE(manifest.has_value());
+        std::unordered_map<std::string, uint32_t> type_counts;
+        if (manifest) {
+            const auto* arr = manifest->find("assets");
+            STRATUM_EXPECT_TRUE(arr && arr->is_array());
+            if (arr) {
+                for (const JsonValue& item : arr->array_val) {
+                    const auto* ty = item.find("type");
+                    const auto* packed = item.find("packed_path");
+                    STRATUM_EXPECT_TRUE(ty && ty->is_string());
+                    STRATUM_EXPECT_TRUE(packed && packed->is_string());
+                    if (ty && packed) {
+                        ++type_counts[ty->string_val];
+                        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / packed->string_val));
+                    }
+                }
+            }
+        }
+        STRATUM_EXPECT_EQ(type_counts["mesh"], 3u);
+        STRATUM_EXPECT_EQ(type_counts["texture"], 4u);
+        STRATUM_EXPECT_EQ(type_counts["skeleton"], 1u);
+        STRATUM_EXPECT_EQ(type_counts["buffer"], 1u);
+        STRATUM_EXPECT_EQ(type_counts["audio"], 1u);
+        STRATUM_EXPECT_EQ(type_counts["script"], 2u);
+
+        // DELETE entire original source directory before loading exported bundle!
+        std::error_code rm_ec;
+        fs::remove_all(src_dir, rm_ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+
+        // Load exported bundle through a brand-new AssetRegistry & ecs::World
+        auto dist_doc_res = load_stscene(dist_dir / "main.stscene");
+        STRATUM_EXPECT_TRUE(dist_doc_res.has_value());
+        const SceneDocument& dist_doc = *dist_doc_res;
+
+        // Verify all file-backed URIs were rewritten to assets/ while audio:// stayed untouched
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].mesh.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].material->albedo_tex.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].material->albedo_tex.ends_with(".sttex"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].material->normal_tex.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].material->orm_tex.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[0].material->emissive_tex.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[1].skeleton->uri.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[1].audio->uri.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(dist_doc.entities[1].script->uri.starts_with("assets/"));
+        STRATUM_EXPECT_EQ(dist_doc.entities[2].audio->uri, std::string("audio://sine/440"));
+
+        stratum::ecs::World fresh_world;
+        stratum::assets::AssetRegistry fresh_registry;
+        auto emap = instantiate_scene(dist_doc, fresh_world, fresh_registry, dist_dir);
+        STRATUM_EXPECT_TRUE(emap.has_value());
+        if (emap) {
+            const stratum::ecs::Entity tm = emap->entities.at("TexturedMesh");
+            const auto* mc = fresh_world.get<stratum::ecs::MaterialComponent>(tm);
+            STRATUM_EXPECT_TRUE(mc != nullptr);
+            if (mc) {
+                const auto* alb = fresh_registry.get_texture(mc->albedo_tex_id);
+                const auto* nrm = fresh_registry.get_texture(mc->normal_tex_id);
+                const auto* orm = fresh_registry.get_texture(mc->orm_tex_id);
+                const auto* emi = fresh_registry.get_texture(mc->emissive_tex_id);
+                STRATUM_EXPECT_TRUE(alb != nullptr && alb->width == 2u && alb->height == 2u && alb->srgb);
+                STRATUM_EXPECT_TRUE(nrm != nullptr && nrm->width == 2u && nrm->height == 2u && !nrm->srgb);
+                STRATUM_EXPECT_TRUE(orm != nullptr && orm->width == 2u && orm->height == 2u && !orm->srgb);
+                STRATUM_EXPECT_TRUE(emi != nullptr && emi->srgb);
+                if (alb) {
+                    STRATUM_EXPECT_TRUE(alb->rgba8 == png_rgba);
+                }
+                if (nrm) {
+                    STRATUM_EXPECT_EQ(nrm->rgba8[0], 128u);
+                    STRATUM_EXPECT_EQ(nrm->rgba8[1], 128u);
+                    STRATUM_EXPECT_EQ(nrm->rgba8[2], 255u);
+                }
+                if (orm) {
+                    STRATUM_EXPECT_EQ(orm->rgba8[0], 255u);
+                    STRATUM_EXPECT_EQ(orm->rgba8[1], 120u);
+                    STRATUM_EXPECT_EQ(orm->rgba8[2], 20u);
+                }
+            }
+        }
+
+        // Verify packed skeleton .gltf rewrote its buffer URI to a co-located .bin inside assets/
+        const fs::path packed_gltf = dist_dir / dist_doc.entities[1].skeleton->uri;
+        auto gltf_j = parse_json(read_file_str(packed_gltf));
+        STRATUM_EXPECT_TRUE(gltf_j.has_value());
+        if (gltf_j) {
+            const auto* bufs = gltf_j->find("buffers");
+            STRATUM_EXPECT_TRUE(bufs && bufs->is_array() && bufs->array_val.size() == 1u);
+            if (bufs && bufs->is_array() && !bufs->array_val.empty()) {
+                const auto* bu = bufs->array_val[0].find("uri");
+                STRATUM_EXPECT_TRUE(bu && bu->is_string() && bu->string_val.ends_with(".bin"));
+                if (bu) {
+                    const fs::path packed_bin = packed_gltf.parent_path() / bu->string_val;
+                    STRATUM_EXPECT_TRUE(fs::exists(packed_bin));
+                    STRATUM_EXPECT_EQ(fs::file_size(packed_bin), rig_bin.size());
+                }
+            }
+        }
+
+        // Verify packed audio and script contents (including 0-byte empty stub)
+        STRATUM_EXPECT_EQ(fs::file_size(dist_dir / dist_doc.entities[1].audio->uri), wav_bytes.size());
+        STRATUM_EXPECT_EQ(read_file_str(dist_dir / dist_doc.entities[1].script->uri), script_txt);
+        STRATUM_EXPECT_TRUE(dist_doc.entities[2].script->uri.starts_with("assets/"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / dist_doc.entities[2].script->uri));
+        STRATUM_EXPECT_EQ(fs::file_size(dist_dir / dist_doc.entities[2].script->uri), 0u);
+
+        // Missing dependency failure checks (NotFound)
+        const fs::path bad_dir = tmp.path / "missing_dep_tests";
+        fs::create_directories(bad_dir);
+        auto expect_missing_fails = [&](const std::string& tag, auto mutate_fn) {
+            auto base = SceneBuilder("BadDep")
+                .camera("MainCam", {0.0f, 2.0f, 6.0f}, {0.0f, 0.0f, 0.0f})
+                .entity("E")
+                    .mesh("proc://cube")
+                    .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.0f)
+                .build();
+            STRATUM_EXPECT_TRUE(base.has_value());
+            mutate_fn(*base);
+            const fs::path sp = bad_dir / (tag + ".stscene");
+            STRATUM_EXPECT_TRUE(save_stscene(sp, *base).has_value());
+            const auto res = cmd_build(sp, bad_dir / ("out_" + tag));
+            STRATUM_EXPECT_FALSE(res.has_value());
+            if (!res) {
+                STRATUM_EXPECT_EQ(static_cast<uint32_t>(res.error().code),
+                                  static_cast<uint32_t>(stratum::ErrorCode::NotFound));
+            }
+        };
+
+        expect_missing_fails("tex", [](SceneDocument& d) {
+            d.entities[0].material->albedo_tex = "missing_albedo.png";
+        });
+        expect_missing_fails("skel", [](SceneDocument& d) {
+            d.entities[0].skeleton = SceneSkeleton{.uri = "missing_rig.gltf"};
+        });
+        write_file(bad_dir / "dangling_buf.gltf",
+                   R"({ "asset": { "version": "2.0" }, "buffers": [{ "uri": "missing.bin", "byteLength": 16 }] })");
+        expect_missing_fails("bin", [](SceneDocument& d) {
+            d.entities[0].skeleton = SceneSkeleton{.uri = "dangling_buf.gltf"};
+        });
+        expect_missing_fails("audio", [](SceneDocument& d) {
+            d.entities[0].audio = SceneAudio{.uri = "missing.wav"};
+        });
+        expect_missing_fails("script", [](SceneDocument& d) {
+            d.entities[0].script = SceneScript{.uri = "missing.stscript", .kind = "vm"};
+        });
+    }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0u);
 }

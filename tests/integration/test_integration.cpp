@@ -1,16 +1,19 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/editor/scene_sync.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -698,6 +701,257 @@ scene "DisabledScriptAndMeshPlusSkeleton" {
     }
     STRATUM_EXPECT_TRUE(saw_red);
     STRATUM_EXPECT_TRUE(saw_green);
+}
+
+STRATUM_TEST(chained_0_1_0_2_0_3_packaged_bundle_run_and_failed_reload) {
+    TempDir tmp("stratum_integ_chain_0123");
+    const fs::path src_dir = tmp.path / "author_src";
+    const fs::path dist_dir = tmp.path / "dist_bundle";
+    const fs::path ppm_path = tmp.path / "bundle_run.ppm";
+
+    fs::create_directories(src_dir / "textures");
+    fs::create_directories(src_dir / "rigs");
+    fs::create_directories(src_dir / "audio");
+    fs::create_directories(src_dir / "scripts");
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+
+    // 1. Write external textures (PPM albedo, TGA normal, PPM orm)
+    {
+        const std::string hdr = "P6\n2 2\n255\n";
+        std::vector<uint8_t> alb(hdr.begin(), hdr.end());
+        const std::array<uint8_t, 12> rgb = {230, 80, 40,  220, 90, 50,  210, 70, 35,  240, 100, 55};
+        alb.insert(alb.end(), rgb.begin(), rgb.end());
+        write_bin(src_dir / "textures" / "crate_albedo.ppm", alb);
+
+        std::vector<uint8_t> nrm(18u + 16u, 0u);
+        nrm[2] = 2; nrm[12] = 2; nrm[14] = 2; nrm[16] = 32; nrm[17] = 0x20;
+        for (size_t i = 0; i < 4u; ++i) {
+            nrm[18 + i * 4 + 0] = 255;
+            nrm[18 + i * 4 + 1] = 128;
+            nrm[18 + i * 4 + 2] = 128;
+            nrm[18 + i * 4 + 3] = 255;
+        }
+        write_bin(src_dir / "textures" / "crate_normal.tga", nrm);
+
+        std::vector<uint8_t> orm(hdr.begin(), hdr.end());
+        const std::array<uint8_t, 12> orm_rgb = {255, 110, 30,  255, 110, 30,  255, 110, 30,  255, 110, 30};
+        orm.insert(orm.end(), orm_rgb.begin(), orm_rgb.end());
+        write_bin(src_dir / "textures" / "crate_orm.ppm", orm);
+    }
+
+    // 2. Write rigged .gltf referencing an EXTERNAL rig_data.bin buffer
+    {
+        std::vector<uint8_t> bin;
+        auto append = [&](const void* p, size_t sz) -> size_t {
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(p);
+            bin.insert(bin.end(), b, b + sz);
+            return off;
+        };
+        const float pos[9] = {-0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.5f, 0.0f};
+        const float norm[9] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+        const uint8_t joints[12] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+        const float weights[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        const uint16_t idx[3] = {0, 1, 2};
+        const float ibms[32] = {
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1
+        };
+        const float times[2] = {0.0f, 1.0f};
+        const float rots[8] = {0, 0, 0, 1, 0, 0, 0.70710678f, 0.70710678f};
+
+        const size_t op = append(pos, sizeof(pos));
+        const size_t on = append(norm, sizeof(norm));
+        const size_t oj = append(joints, sizeof(joints));
+        const size_t ow = append(weights, sizeof(weights));
+        const size_t oi = append(idx, sizeof(idx));
+        while (bin.size() % 4 != 0) bin.push_back(0);
+        const size_t oibm = append(ibms, sizeof(ibms));
+        const size_t ot = append(times, sizeof(times));
+        const size_t orot = append(rots, sizeof(rots));
+
+        write_bin(src_dir / "rigs" / "rig_data.bin", bin);
+        const std::string gltf = std::string(R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": "rig_data.bin", "byteLength": )") + std::to_string(bin.size()) + R"( }],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": )" + std::to_string(op) + R"(, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(on) + R"(, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oj) + R"(, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(ow) + R"(, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oi) + R"(, "byteLength": 6 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(oibm) + R"(, "byteLength": 128 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(ot) + R"(, "byteLength": 8 },
+    { "buffer": 0, "byteOffset": )" + std::to_string(orot) + R"(, "byteLength": 32 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" },
+    { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
+    { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" },
+    { "bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4" },
+    { "bufferView": 6, "componentType": 5126, "count": 2, "type": "SCALAR" },
+    { "bufferView": 7, "componentType": 5126, "count": 2, "type": "VEC4" }
+  ],
+  "nodes": [
+    { "name": "Root", "children": [1] },
+    { "name": "Top", "translation": [0.0, 1.0, 0.0] },
+    { "name": "Mesh", "mesh": 0, "skin": 0 }
+  ],
+  "skins": [{ "inverseBindMatrices": 5, "joints": [0, 1] }],
+  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3 }, "indices": 4 }] }],
+  "animations": [{
+    "name": "Wave",
+    "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }],
+    "samplers": [{ "input": 6, "interpolation": "LINEAR", "output": 7 }]
+  }]
+})";
+        write_file_text(src_dir / "rigs" / "hero.gltf", gltf);
+    }
+
+    // 3. Write valid PCM16 WAV clip & script
+    {
+        std::vector<uint8_t> wav;
+        auto push_tag = [&](const char tag[4]) { wav.insert(wav.end(), tag, tag + 4); };
+        auto push_u16 = [&](uint16_t v) {
+            wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            wav.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        constexpr uint32_t kSamples = 128u;
+        constexpr uint32_t kDataBytes = kSamples * 2u;
+        push_tag("RIFF"); push_u32(36u + kDataBytes); push_tag("WAVE");
+        push_tag("fmt "); push_u32(16u); push_u16(1u); push_u16(1u);
+        push_u32(48000u); push_u32(96000u); push_u16(2u); push_u16(16u);
+        push_tag("data"); push_u32(kDataBytes);
+        for (uint32_t i = 0; i < kSamples; ++i) {
+            push_u16(static_cast<uint16_t>(static_cast<int16_t>((i % 4u < 2u) ? 3000 : -3000)));
+        }
+        write_bin(src_dir / "audio" / "beep.wav", wav);
+        write_file_text(src_dir / "scripts" / "mover.stscript",
+                        "on_update { add_pos(0.8 * dt, 0.0, 0.0) }\n");
+    }
+
+    // 4. Write source scene combining textures, external-.bin skeleton, WAV, script, and dynamic physics
+    const fs::path src_scene = src_dir / "bundle_src.stscene";
+    write_file_text(src_scene, R"stscene(
+scene "ChainedBundle0123" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCamera" { pos: [0, 3.5, 9], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "Ground" {
+    pos: [0, 0, 0], scale: [20, 1, 20]
+    mesh: "proc://plane"
+    material: { albedo: [0.4, 0.45, 0.5], roughness: 0.35, metallic: 0.1, albedo_tex: "tex://checker" }
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0 }
+  }
+  entity "TexturedCrate" {
+    pos: [-1.2, 2.0, 0], scale: [1.2, 1.2, 1.2]
+    mesh: "proc://cube"
+    material: {
+      albedo: [1.0, 1.0, 1.0], roughness: 0.4, metallic: 0.1
+      albedo_tex: "textures/crate_albedo.ppm"
+      normal_tex: "textures/crate_normal.tga"
+      orm_tex: "textures/crate_orm.ppm"
+      emissive_tex: "tex://checker"
+    }
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.6, 0.6, 0.6], restitution: 0.2, friction: 0.6 }
+  }
+  entity "RiggedHero" {
+    pos: [1.5, 0.3, 0], scale: [1.4, 1.4, 1.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.8, 0.9], roughness: 0.3, metallic: 0.2 }
+    skeleton: { uri: "rigs/hero.gltf", clip: 0, speed: 1.0, playing: true, looping: true }
+    audio: { uri: "audio/beep.wav", volume: 0.5, min_distance: 1.0, max_distance: 40.0, spatial: true, looping: true, playing: true }
+    script: { uri: "scripts/mover.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+
+    // 5. Package via `stratum build` (Item 0.3)
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN,
+        "build",
+        src_scene.string(),
+        "--out", dist_dir.string()
+    }), 0);
+
+    // 6. Delete entire source directory to prove bundle is 100% self-contained!
+    {
+        std::error_code ec;
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+
+    // 7. Execute packaged bundle via `stratum run --headless --nextgen` (chains 0.1 + 0.3)
+    const fs::path dist_scene = dist_dir / "main.stscene";
+    std::string run_stdout;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN,
+        "run",
+        dist_scene.string(),
+        "--headless",
+        "--nextgen",
+        "--frames", "10",
+        "--dump-ppm", ppm_path.string()
+    }, {}, &run_stdout), 0);
+    STRATUM_EXPECT_TRUE(run_stdout.find("live_bytes=0") != std::string::npos);
+    expect_valid_nonuniform_ppm(ppm_path, 1280, 720);
+
+    // 8. Chain Item 0.2: load packaged bundle into fresh AssetRegistry & test failed LiveSceneSync reload
+    {
+        auto doc_res = stratum::scene::load_stscene(dist_scene);
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        stratum::scene::SceneDocument doc = *doc_res;
+
+        stratum::ecs::World world;
+        stratum::assets::AssetRegistry fresh_assets;
+        auto emap_res = stratum::scene::instantiate_scene(doc, world, fresh_assets, dist_dir);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        stratum::scene::EntityMap emap = std::move(*emap_res);
+
+        stratum::editor::LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(dist_scene).has_value());
+
+        const stratum::ecs::Entity crate_ent = emap.entities.at("TexturedCrate");
+        const size_t orig_meshes = fresh_assets.mesh_count();
+        const size_t orig_tex = fresh_assets.texture_count();
+        const uint64_t orig_bytes = fresh_assets.tracked_bytes();
+        STRATUM_EXPECT_TRUE(orig_tex >= 4u);
+
+        // Overwrite dist_scene with a broken entity referencing a missing mesh
+        write_file_text(dist_scene, R"stscene(
+scene "BrokenBundleEdit" {
+  camera "MainCamera" { pos: [0, 3.5, 9], look_at: [0, 1, 0] }
+  entity "Missing" { mesh: "assets/missing_mesh.stmesh" }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(dist_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+
+        auto poll_res = sync.poll_disk_changes(doc, world, fresh_assets, emap, dist_dir);
+        STRATUM_EXPECT_FALSE(poll_res.has_value());
+        STRATUM_EXPECT_EQ(doc.entities.size(), 3u);
+        STRATUM_EXPECT_EQ(emap.entities.size(), 3u);
+        STRATUM_EXPECT_TRUE(world.is_alive(crate_ent));
+        STRATUM_EXPECT_EQ(fresh_assets.mesh_count(), orig_meshes);
+        STRATUM_EXPECT_EQ(fresh_assets.texture_count(), orig_tex);
+        STRATUM_EXPECT_EQ(fresh_assets.tracked_bytes(), orig_bytes);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 int main() {

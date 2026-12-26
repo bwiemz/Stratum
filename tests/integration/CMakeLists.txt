@@ -8,6 +8,7 @@ target_link_libraries(test_integration
     PRIVATE
         stratum_core
         stratum_scene
+        stratum_editor
 )
 
 target_compile_definitions(test_integration
