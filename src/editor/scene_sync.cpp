@@ -10,6 +10,8 @@
 #include <sstream>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace stratum::editor {
 
@@ -31,6 +33,230 @@ struct TempFileGuard {
 
     void release() noexcept { armed = false; }
 };
+
+struct ResolvedEntityAssets {
+    bool has_mesh = false;
+    uint64_t mesh_id = 0;
+    Float3 bounds_min{0.0f, 0.0f, 0.0f};
+    Float3 bounds_max{0.0f, 0.0f, 0.0f};
+
+    uint64_t albedo_tex_id = 0;
+    uint64_t normal_tex_id = 0;
+    uint64_t orm_tex_id = 0;
+    uint64_t emissive_tex_id = 0;
+};
+
+class AssetRollbackGuard {
+public:
+    explicit AssetRollbackGuard(assets::AssetRegistry& registry)
+        : registry_(&registry) {
+        const auto mesh_ids = registry.all_mesh_ids();
+        existing_meshes_.reserve(mesh_ids.size());
+        for (uint64_t id : mesh_ids) {
+            existing_meshes_.insert(id);
+        }
+        const auto tex_ids = registry.all_texture_ids();
+        existing_textures_.reserve(tex_ids.size());
+        for (uint64_t id : tex_ids) {
+            existing_textures_.insert(id);
+        }
+    }
+
+    ~AssetRollbackGuard() noexcept {
+        rollback();
+    }
+
+    AssetRollbackGuard(const AssetRollbackGuard&) = delete;
+    AssetRollbackGuard& operator=(const AssetRollbackGuard&) = delete;
+
+    void record_mesh(uint64_t id) {
+        if (existing_meshes_.insert(id).second) {
+            new_meshes_.push_back(id);
+        }
+    }
+
+    void record_texture(uint64_t id) {
+        if (existing_textures_.insert(id).second) {
+            new_textures_.push_back(id);
+        }
+    }
+
+    void dismiss() noexcept { armed_ = false; }
+
+    void rollback() noexcept {
+        if (!armed_ || !registry_) {
+            return;
+        }
+        armed_ = false;
+        for (uint64_t id : new_meshes_) {
+            (void)registry_->unload_mesh(id);
+        }
+        for (uint64_t id : new_textures_) {
+            (void)registry_->unload_texture(id);
+        }
+    }
+
+private:
+    assets::AssetRegistry* registry_ = nullptr;
+    std::unordered_set<uint64_t> existing_meshes_;
+    std::unordered_set<uint64_t> existing_textures_;
+    std::vector<uint64_t> new_meshes_;
+    std::vector<uint64_t> new_textures_;
+    bool armed_ = true;
+};
+
+Result<ResolvedEntityAssets> resolve_entity_assets(const scene::SceneEntity& doc_entity,
+                                                   assets::AssetRegistry& assets,
+                                                   const std::filesystem::path& base_dir,
+                                                   AssetRollbackGuard& rollback) {
+    ResolvedEntityAssets resolved{};
+
+    if (!doc_entity.mesh.empty()) {
+        auto asset_res = assets.load_mesh(doc_entity.mesh, base_dir);
+        if (!asset_res) {
+            return std::unexpected(asset_res.error());
+        }
+        rollback.record_mesh(*asset_res);
+        resolved.has_mesh = true;
+        resolved.mesh_id = *asset_res;
+        if (const assets::MeshData* md = assets.get_mesh(*asset_res)) {
+            resolved.bounds_min = md->aabb_min;
+            resolved.bounds_max = md->aabb_max;
+        }
+    }
+
+    if (doc_entity.material) {
+        auto load_tex = [&](const std::string& uri, bool srgb, uint64_t& out_id) -> Status {
+            if (uri.empty()) {
+                out_id = 0;
+                return {};
+            }
+            auto tex_res = assets.load_texture(uri, base_dir, srgb);
+            if (!tex_res) {
+                return std::unexpected(tex_res.error());
+            }
+            rollback.record_texture(*tex_res);
+            out_id = *tex_res;
+            return {};
+        };
+
+        if (auto st = load_tex(doc_entity.material->albedo_tex, true, resolved.albedo_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(doc_entity.material->normal_tex, false, resolved.normal_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(doc_entity.material->orm_tex, false, resolved.orm_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+        if (auto st = load_tex(doc_entity.material->emissive_tex, true, resolved.emissive_tex_id); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    return resolved;
+}
+
+void apply_resolved_entity_to_ecs(const scene::SceneEntity& doc_entity,
+                                  const ResolvedEntityAssets& resolved,
+                                  ecs::World& world,
+                                  ecs::Entity entity) {
+    if (auto* nc = world.get<ecs::NameComponent>(entity)) {
+        nc->set_name(doc_entity.name);
+    } else {
+        ecs::NameComponent n{};
+        n.set_name(doc_entity.name);
+        world.add_component(entity, n);
+    }
+
+    {
+        ecs::TransformComponent tf{};
+        tf.position = doc_entity.pos;
+        tf.rotation = Quat::from_euler_xyz(
+            radians(doc_entity.rot.x), radians(doc_entity.rot.y), radians(doc_entity.rot.z));
+        tf.scale = doc_entity.scale;
+        tf.dirty = true;
+        if (auto* existing = world.get<ecs::TransformComponent>(entity)) {
+            existing->position = tf.position;
+            existing->rotation = tf.rotation;
+            existing->scale = tf.scale;
+            existing->dirty = true;
+        } else {
+            world.add_component(entity, tf);
+        }
+    }
+
+    if (resolved.has_mesh) {
+        ecs::MeshRendererComponent mr{};
+        mr.mesh_asset_id = resolved.mesh_id;
+        mr.bounds_min = resolved.bounds_min;
+        mr.bounds_max = resolved.bounds_max;
+        mr.visible = doc_entity.visible;
+        if (auto* existing = world.get<ecs::MeshRendererComponent>(entity)) {
+            existing->mesh_asset_id = mr.mesh_asset_id;
+            existing->bounds_min = mr.bounds_min;
+            existing->bounds_max = mr.bounds_max;
+            existing->visible = mr.visible;
+        } else {
+            world.add_component(entity, mr);
+        }
+    } else if (world.has<ecs::MeshRendererComponent>(entity)) {
+        world.remove_component<ecs::MeshRendererComponent>(entity);
+    }
+
+    if (doc_entity.material) {
+        ecs::MaterialComponent mc{};
+        if (const auto* old = world.get<ecs::MaterialComponent>(entity)) {
+            mc = *old;
+        }
+        mc.base_color = doc_entity.material->albedo;
+        mc.metallic = doc_entity.material->metallic;
+        mc.roughness = doc_entity.material->roughness;
+        mc.emissive = doc_entity.material->emissive;
+        mc.flags = doc_entity.material->flags;
+        mc.albedo_tex_id = resolved.albedo_tex_id;
+        mc.normal_tex_id = resolved.normal_tex_id;
+        mc.orm_tex_id = resolved.orm_tex_id;
+        mc.emissive_tex_id = resolved.emissive_tex_id;
+        world.add_component(entity, mc);
+    } else if (resolved.has_mesh) {
+        if (!world.has<ecs::MaterialComponent>(entity)) {
+            world.add_component(entity, ecs::MaterialComponent{});
+        }
+    } else if (world.has<ecs::MaterialComponent>(entity)) {
+        world.remove_component<ecs::MaterialComponent>(entity);
+    }
+
+    if (doc_entity.physics) {
+        ecs::RigidBodyDescComponent rb{};
+        if (const auto* old_rb = world.get<ecs::RigidBodyDescComponent>(entity)) {
+            rb = *old_rb;
+        }
+        rb.type = doc_entity.physics->body;
+        rb.mass = doc_entity.physics->mass;
+        rb.restitution = doc_entity.physics->restitution;
+        rb.friction = doc_entity.physics->friction;
+        rb.linear_damping = doc_entity.physics->linear_damping;
+        rb.angular_damping = doc_entity.physics->angular_damping;
+        world.add_component(entity, rb);
+
+        ecs::ColliderDescComponent col{};
+        col.shape = doc_entity.physics->shape;
+        col.half_extents = doc_entity.physics->half_extents;
+        col.radius = doc_entity.physics->radius;
+        col.half_height = doc_entity.physics->half_height;
+        col.plane_normal = doc_entity.physics->plane_normal;
+        col.plane_offset = doc_entity.physics->plane_offset;
+        world.add_component(entity, col);
+    } else {
+        if (world.has<ecs::RigidBodyDescComponent>(entity)) {
+            world.remove_component<ecs::RigidBodyDescComponent>(entity);
+        }
+        if (world.has<ecs::ColliderDescComponent>(entity)) {
+            world.remove_component<ecs::ColliderDescComponent>(entity);
+        }
+    }
+}
 
 Result<std::string> read_file_bytes(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -175,105 +401,16 @@ Status LiveSceneSync::sync_doc_entity_to_ecs(const scene::SceneEntity& doc_entit
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Target ECS entity is not alive"));
     }
 
-    if (auto* nc = world.get<ecs::NameComponent>(entity)) {
-        nc->set_name(doc_entity.name);
-    } else {
-        ecs::NameComponent n{};
-        n.set_name(doc_entity.name);
-        world.add_component(entity, n);
+    // Phase 1: Resolve all referenced assets before touching ECS components.
+    AssetRollbackGuard rollback(assets);
+    auto resolved = resolve_entity_assets(doc_entity, assets, base_dir, rollback);
+    if (!resolved) {
+        return std::unexpected(resolved.error());
     }
 
-    {
-        ecs::TransformComponent tf{};
-        tf.position = doc_entity.pos;
-        tf.rotation = Quat::from_euler_xyz(
-            radians(doc_entity.rot.x), radians(doc_entity.rot.y), radians(doc_entity.rot.z));
-        tf.scale = doc_entity.scale;
-        tf.dirty = true;
-        if (auto* existing = world.get<ecs::TransformComponent>(entity)) {
-            existing->position = tf.position;
-            existing->rotation = tf.rotation;
-            existing->scale = tf.scale;
-            existing->dirty = true;
-        } else {
-            world.add_component(entity, tf);
-        }
-    }
-
-    if (!doc_entity.mesh.empty()) {
-        auto asset_res = assets.load_mesh(doc_entity.mesh, base_dir);
-        if (!asset_res) {
-            return std::unexpected(asset_res.error());
-        }
-        const assets::MeshData* md = assets.get_mesh(*asset_res);
-        ecs::MeshRendererComponent mr{};
-        mr.mesh_asset_id = *asset_res;
-        if (md) {
-            mr.bounds_min = md->aabb_min;
-            mr.bounds_max = md->aabb_max;
-        }
-        mr.visible = doc_entity.visible;
-        if (auto* existing = world.get<ecs::MeshRendererComponent>(entity)) {
-            existing->mesh_asset_id = mr.mesh_asset_id;
-            existing->bounds_min = mr.bounds_min;
-            existing->bounds_max = mr.bounds_max;
-            existing->visible = mr.visible;
-        } else {
-            world.add_component(entity, mr);
-        }
-    } else if (world.has<ecs::MeshRendererComponent>(entity)) {
-        world.remove_component<ecs::MeshRendererComponent>(entity);
-    }
-
-    if (doc_entity.material) {
-        ecs::MaterialComponent mc{};
-        if (const auto* old = world.get<ecs::MaterialComponent>(entity)) {
-            mc = *old;
-        }
-        mc.base_color = doc_entity.material->albedo;
-        mc.metallic = doc_entity.material->metallic;
-        mc.roughness = doc_entity.material->roughness;
-        mc.emissive = doc_entity.material->emissive;
-        mc.flags = doc_entity.material->flags;
-        world.add_component(entity, mc);
-    } else if (!doc_entity.mesh.empty()) {
-        if (!world.has<ecs::MaterialComponent>(entity)) {
-            world.add_component(entity, ecs::MaterialComponent{});
-        }
-    } else if (world.has<ecs::MaterialComponent>(entity)) {
-        world.remove_component<ecs::MaterialComponent>(entity);
-    }
-
-    if (doc_entity.physics) {
-        ecs::RigidBodyDescComponent rb{};
-        if (const auto* old_rb = world.get<ecs::RigidBodyDescComponent>(entity)) {
-            rb = *old_rb;
-        }
-        rb.type = doc_entity.physics->body;
-        rb.mass = doc_entity.physics->mass;
-        rb.restitution = doc_entity.physics->restitution;
-        rb.friction = doc_entity.physics->friction;
-        rb.linear_damping = doc_entity.physics->linear_damping;
-        rb.angular_damping = doc_entity.physics->angular_damping;
-        world.add_component(entity, rb);
-
-        ecs::ColliderDescComponent col{};
-        col.shape = doc_entity.physics->shape;
-        col.half_extents = doc_entity.physics->half_extents;
-        col.radius = doc_entity.physics->radius;
-        col.half_height = doc_entity.physics->half_height;
-        col.plane_normal = doc_entity.physics->plane_normal;
-        col.plane_offset = doc_entity.physics->plane_offset;
-        world.add_component(entity, col);
-    } else {
-        if (world.has<ecs::RigidBodyDescComponent>(entity)) {
-            world.remove_component<ecs::RigidBodyDescComponent>(entity);
-        }
-        if (world.has<ecs::ColliderDescComponent>(entity)) {
-            world.remove_component<ecs::ColliderDescComponent>(entity);
-        }
-    }
-
+    // Phase 2: Infallible ECS component commit.
+    apply_resolved_entity_to_ecs(doc_entity, *resolved, world, entity);
+    rollback.dismiss();
     return {};
 }
 
@@ -289,11 +426,16 @@ Status LiveSceneSync::add_entity(scene::SceneDocument& doc,
         return st;
     }
 
-    const ecs::Entity e = world.create_entity();
-    if (auto st = sync_doc_entity_to_ecs(entity_desc, world, assets, e, base_dir); !st) {
-        world.destroy_entity(e);
-        return st;
+    // Phase 1: Resolve assets before allocating an entity slot or mutating doc/world.
+    AssetRollbackGuard rollback(assets);
+    auto resolved = resolve_entity_assets(entity_desc, assets, base_dir, rollback);
+    if (!resolved) {
+        return std::unexpected(resolved.error());
     }
+
+    // Phase 2: Infallible entity creation & hierarchy attachment.
+    const ecs::Entity e = world.create_entity();
+    apply_resolved_entity_to_ecs(entity_desc, *resolved, world, e);
 
     doc = std::move(candidate);
     entity_map.entities.emplace(entity_desc.name, e);
@@ -306,6 +448,7 @@ Status LiveSceneSync::add_entity(scene::SceneDocument& doc,
     }
 
     ecs::propagate_transforms(world);
+    rollback.dismiss();
     return {};
 }
 
@@ -415,15 +558,33 @@ Status LiveSceneSync::apply_editor_mutation(scene::SceneDocument& doc,
         return st;
     }
 
+    // Phase 1: Resolve assets for all target entities before mutating any ECS state.
+    AssetRollbackGuard rollback(assets);
+    struct StagedMutation {
+        const scene::SceneEntity* doc_entity = nullptr;
+        ecs::Entity entity = ecs::Entity::null();
+        ResolvedEntityAssets resolved{};
+    };
+    std::vector<StagedMutation> staged;
+    staged.reserve(doc.entities.size());
+
     for (const scene::SceneEntity& se : doc.entities) {
         auto it = entity_map.entities.find(se.name);
         if (it != entity_map.entities.end() && world.is_alive(it->second)) {
-            if (auto st = sync_doc_entity_to_ecs(se, world, assets, it->second, base_dir); !st) {
-                return st;
+            auto res = resolve_entity_assets(se, assets, base_dir, rollback);
+            if (!res) {
+                return std::unexpected(res.error());
             }
+            staged.push_back(StagedMutation{&se, it->second, *res});
         }
     }
+
+    // Phase 2: Infallible ECS commit.
+    for (const StagedMutation& item : staged) {
+        apply_resolved_entity_to_ecs(*item.doc_entity, item.resolved, world, item.entity);
+    }
     ecs::propagate_transforms(world);
+    rollback.dismiss();
     dirty_ = true;
 
     if (save_to_disk && !scene_path.empty()) {
@@ -472,7 +633,22 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return false;
     }
 
-    // Hot-reconcile ecs::World while preserving editor camera and existing entity handles
+    // Phase 1: Stage & validate all referenced assets before touching world/entity_map/doc.
+    // On any load failure, AssetRollbackGuard unloads newly loaded assets and leaves the
+    // active world, entity handles, hierarchies, doc, and AssetRegistry completely intact.
+    AssetRollbackGuard rollback(assets);
+    std::vector<ResolvedEntityAssets> resolved_entities;
+    resolved_entities.reserve(parsed->entities.size());
+    for (const scene::SceneEntity& se : parsed->entities) {
+        auto res = resolve_entity_assets(se, assets, base_dir, rollback);
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        resolved_entities.push_back(*res);
+    }
+
+    // Phase 2: Infallible commit — hot-reconcile ecs::World while preserving editor camera
+    // and existing entity handles for surviving entity names.
     std::unordered_set<std::string> incoming_names;
     incoming_names.reserve(parsed->entities.size());
     for (const scene::SceneEntity& se : parsed->entities) {
@@ -498,21 +674,18 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         }
     }
 
-    // Update or create entities
-    for (const scene::SceneEntity& se : parsed->entities) {
+    // Update or create entities using pre-resolved assets (infallible)
+    for (size_t i = 0; i < parsed->entities.size(); ++i) {
+        const scene::SceneEntity& se = parsed->entities[i];
         auto it = entity_map.entities.find(se.name);
+        ecs::Entity target = ecs::Entity::null();
         if (it != entity_map.entities.end() && world.is_alive(it->second)) {
-            if (auto st = sync_doc_entity_to_ecs(se, world, assets, it->second, base_dir); !st) {
-                return std::unexpected(st.error());
-            }
+            target = it->second;
         } else {
-            const ecs::Entity e = world.create_entity();
-            if (auto st = sync_doc_entity_to_ecs(se, world, assets, e, base_dir); !st) {
-                world.destroy_entity(e);
-                return std::unexpected(st.error());
-            }
-            entity_map.entities[se.name] = e;
+            target = world.create_entity();
+            entity_map.entities[se.name] = target;
         }
+        apply_resolved_entity_to_ecs(se, resolved_entities[i], world, target);
     }
 
     // Re-wire hierarchy links
@@ -554,6 +727,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
     last_mtime_ = mtime;
     has_mtime_ = true;
     dirty_ = false;
+    rollback.dismiss();
     return true;
 }
 

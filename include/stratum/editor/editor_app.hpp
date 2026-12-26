@@ -85,6 +85,7 @@ public:
     [[nodiscard]] const render::Renderer& renderer() const noexcept { return renderer_; }
     [[nodiscard]] ecs::Entity selected_entity() const noexcept { return selected_entity_; }
     [[nodiscard]] const std::string& selected_entity_name() const noexcept { return selected_entity_name_; }
+    [[nodiscard]] const std::string& status_message() const noexcept { return status_message_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] uint64_t frame_count() const noexcept { return frame_count_; }
     [[nodiscard]] bool sim_running() const noexcept { return sim_running_; }

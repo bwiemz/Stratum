@@ -545,6 +545,304 @@ STRATUM_TEST(regression_concurrent_save_atomic_and_nextgen_depth_gizmo) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(failed_scene_reload_preserves_world_and_assets) {
+    TempDirGuard tmp("editor_failed_reload");
+    const fs::path scene_path = tmp.path / "reload_safety.stscene";
+
+    {
+        auto doc_res = scene::SceneBuilder("ReloadSafety")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f})
+            .entity("Crate")
+                .pos(1.0f, 2.0f, 3.0f)
+                .mesh("proc://cube")
+                .pbr({0.8f, 0.3f, 0.2f}, 0.4f, 0.1f)
+            .entity("ChildOrb")
+                .parent("Crate")
+                .pos(0.0f, 1.5f, 0.0f)
+                .mesh("proc://sphere")
+                .pbr({0.2f, 0.7f, 0.9f}, 0.2f, 0.6f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        scene::SceneDocument doc = *doc_res;
+        doc.entities[0].material->albedo_tex = "tex://checker";
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, doc).has_value());
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        auto emap_res = scene::instantiate_scene(doc, world, assets, tmp.path);
+        STRATUM_EXPECT_TRUE(emap_res.has_value());
+        scene::EntityMap emap = std::move(*emap_res);
+
+        LiveSceneSync sync;
+        STRATUM_EXPECT_TRUE(sync.bind_file(scene_path).has_value());
+
+        const ecs::Entity crate_ent = emap.entities.at("Crate");
+        const ecs::Entity child_ent = emap.entities.at("ChildOrb");
+        const uint64_t orig_crate_mesh_id = world.get<ecs::MeshRendererComponent>(crate_ent)->mesh_asset_id;
+        const uint64_t orig_crate_tex_id = world.get<ecs::MaterialComponent>(crate_ent)->albedo_tex_id;
+        const size_t orig_mesh_count = assets.mesh_count();
+        const size_t orig_tex_count = assets.texture_count();
+        const uint64_t orig_tracked_bytes = assets.tracked_bytes();
+        STRATUM_EXPECT_NE(orig_crate_tex_id, 0ULL);
+
+        // 1. Exact repro: replace existing entities with one referencing a missing mesh
+        {
+            auto broken_res = scene::SceneBuilder("ReloadSafety")
+                .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("Missing")
+                    .pos(0.0f, 0.0f, 0.0f)
+                    .mesh("does_not_exist.obj")
+                .build();
+            STRATUM_EXPECT_TRUE(broken_res.has_value());
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *broken_res).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+
+        auto poll_missing = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_FALSE(poll_missing.has_value());
+
+        // Active world, doc, entity_map, surviving handles, hierarchy, transforms, and assets must be untouched
+        STRATUM_EXPECT_EQ(doc.entities.size(), 2u);
+        STRATUM_EXPECT_EQ(emap.entities.size(), 2u);
+        STRATUM_EXPECT_TRUE(emap.entities.contains("Crate"));
+        STRATUM_EXPECT_TRUE(emap.entities.contains("ChildOrb"));
+        STRATUM_EXPECT_EQ(emap.entities.at("Crate"), crate_ent);
+        STRATUM_EXPECT_EQ(emap.entities.at("ChildOrb"), child_ent);
+        STRATUM_EXPECT_TRUE(world.is_alive(crate_ent));
+        STRATUM_EXPECT_TRUE(world.is_alive(child_ent));
+        STRATUM_EXPECT_TRUE(world.has<ecs::HierarchyComponent>(child_ent));
+        STRATUM_EXPECT_EQ(world.get<ecs::HierarchyComponent>(child_ent)->parent, crate_ent);
+        STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.x, 1.0f, 1e-5);
+        STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.y, 2.0f, 1e-5);
+        STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(child_ent)->world_matrix.cols[3].y, 3.5f, 1e-4);
+        STRATUM_EXPECT_EQ(assets.mesh_count(), orig_mesh_count);
+        STRATUM_EXPECT_EQ(assets.texture_count(), orig_tex_count);
+        STRATUM_EXPECT_EQ(assets.tracked_bytes(), orig_tracked_bytes);
+
+        // 2. Multi-entity partial failure (valid new mesh/texture + missing texture on later entity)
+        {
+            auto partial_res = scene::SceneBuilder("ReloadSafety")
+                .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("Crate")
+                    .pos(9.0f, 8.0f, 7.0f)
+                    .mesh("proc://torus")
+                    .pbr({0.1f, 0.9f, 0.2f}, 0.5f, 0.2f)
+                .entity("NewValid")
+                    .pos(-4.0f, 1.0f, 0.0f)
+                    .mesh("proc://cylinder")
+                .entity("BrokenTex")
+                    .pos(2.0f, 1.0f, 0.0f)
+                    .mesh("proc://cube")
+                    .pbr({1.0f, 1.0f, 1.0f}, 0.5f, 0.0f)
+                .build();
+            STRATUM_EXPECT_TRUE(partial_res.has_value());
+            partial_res->entities[0].material->normal_tex = "tex://brick_normal";
+            partial_res->entities[2].material->albedo_tex = "missing_texture_file.png";
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *partial_res).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+
+        auto poll_partial = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_FALSE(poll_partial.has_value());
+
+        // Zero partial mutations and newly loaded torus/cylinder/brick_normal rolled back
+        STRATUM_EXPECT_EQ(doc.entities.size(), 2u);
+        STRATUM_EXPECT_EQ(emap.entities.size(), 2u);
+        STRATUM_EXPECT_FALSE(emap.entities.contains("NewValid"));
+        STRATUM_EXPECT_FALSE(emap.entities.contains("BrokenTex"));
+        STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.x, 1.0f, 1e-5);
+        STRATUM_EXPECT_EQ(world.get<ecs::MeshRendererComponent>(crate_ent)->mesh_asset_id, orig_crate_mesh_id);
+        STRATUM_EXPECT_EQ(world.get<ecs::MaterialComponent>(crate_ent)->albedo_tex_id, orig_crate_tex_id);
+        STRATUM_EXPECT_EQ(world.get<ecs::HierarchyComponent>(child_ent)->parent, crate_ent);
+        STRATUM_EXPECT_EQ(assets.mesh_count(), orig_mesh_count);
+        STRATUM_EXPECT_EQ(assets.texture_count(), orig_tex_count);
+        STRATUM_EXPECT_EQ(assets.tracked_bytes(), orig_tracked_bytes);
+
+        // 3. Direct sync_doc_entity_to_ecs and apply_editor_mutation atomicity on asset failure
+        {
+            scene::SceneEntity bad_desc = doc.entities[0];
+            bad_desc.name = "RenamedBeforeFail";
+            bad_desc.pos = {99.0f, 99.0f, 99.0f};
+            bad_desc.mesh = "missing_direct.obj";
+            auto st = LiveSceneSync::sync_doc_entity_to_ecs(bad_desc, world, assets, crate_ent, tmp.path);
+            STRATUM_EXPECT_FALSE(st.has_value());
+            STRATUM_EXPECT_EQ(world.get<ecs::NameComponent>(crate_ent)->view(), std::string_view("Crate"));
+            STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.x, 1.0f, 1e-5);
+            STRATUM_EXPECT_EQ(assets.mesh_count(), orig_mesh_count);
+        }
+        {
+            scene::SceneDocument bad_doc = doc;
+            bad_doc.entities[0].pos = {55.0f, 0.0f, 0.0f};
+            bad_doc.entities[0].mesh = "proc://cone";
+            bad_doc.entities[1].mesh = "missing_mutation.obj";
+            auto st = sync.apply_editor_mutation(bad_doc, world, assets, emap, scene_path, tmp.path, false);
+            STRATUM_EXPECT_FALSE(st.has_value());
+            STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.x, 1.0f, 1e-5);
+            STRATUM_EXPECT_EQ(world.get<ecs::MeshRendererComponent>(crate_ent)->mesh_asset_id, orig_crate_mesh_id);
+            STRATUM_EXPECT_EQ(assets.mesh_count(), orig_mesh_count);
+            STRATUM_EXPECT_EQ(assets.tracked_bytes(), orig_tracked_bytes);
+        }
+
+        // 4. Subsequent valid external edit recovers cleanly while preserving surviving entity handle
+        {
+            auto valid_res = scene::SceneBuilder("ReloadSafety")
+                .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 0.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("Crate")
+                    .pos(5.0f, 2.0f, -1.0f)
+                    .mesh("proc://cube")
+                    .pbr({0.4f, 0.8f, 0.3f}, 0.3f, 0.1f)
+                .entity("RecoveredOrb")
+                    .parent("Crate")
+                    .pos(0.0f, 2.0f, 0.0f)
+                    .mesh("proc://sphere")
+                .build();
+            STRATUM_EXPECT_TRUE(valid_res.has_value());
+            valid_res->entities[0].material->normal_tex = "tex://brick_normal";
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *valid_res).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(3), ec);
+        }
+
+        auto poll_ok = sync.poll_disk_changes(doc, world, assets, emap, tmp.path);
+        STRATUM_EXPECT_TRUE(poll_ok.has_value() && *poll_ok);
+        STRATUM_EXPECT_EQ(emap.entities.at("Crate"), crate_ent);
+        STRATUM_EXPECT_TRUE(emap.entities.contains("RecoveredOrb"));
+        STRATUM_EXPECT_FALSE(emap.entities.contains("ChildOrb"));
+        STRATUM_EXPECT_FALSE(world.is_alive(child_ent));
+        STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(crate_ent)->position.x, 5.0f, 1e-5);
+        STRATUM_EXPECT_EQ(world.get<ecs::MaterialComponent>(crate_ent)->albedo_tex_id, 0ULL);
+        STRATUM_EXPECT_NE(world.get<ecs::MaterialComponent>(crate_ent)->normal_tex_id, 0ULL);
+        STRATUM_EXPECT_EQ(
+            world.get<ecs::HierarchyComponent>(emap.entities.at("RecoveredOrb"))->parent,
+            crate_ent);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_editor_failed_reload_and_fixed_step_play) {
+    TempDirGuard tmp("editor_chain_01_02");
+    const fs::path scene_path = tmp.path / "chain.stscene";
+
+    {
+        auto doc_res = scene::SceneBuilder("Chain0102")
+            .settings({0.0f, 0.0f, 0.0f}, {0.1f, 0.1f, 0.12f})
+            .camera("MainCam", {0.0f, 4.0f, 12.0f}, {0.0f, 1.0f, 0.0f})
+            .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.5f)
+            .entity("Ground")
+                .pos(0.0f, -2.0f, 0.0f)
+                .scale(20.0f, 1.0f, 20.0f)
+                .mesh("proc://plane")
+                .pbr({0.35f, 0.38f, 0.42f}, 0.7f, 0.0f)
+            .entity("DynamicCrate")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.9f, 0.3f, 0.15f}, 0.3f, 0.15f)
+                .box_physics(ecs::BodyType::Dynamic, 1.0f, {0.5f, 0.5f, 0.5f}, 0.0f, 0.5f)
+            .build();
+        STRATUM_EXPECT_TRUE(doc_res.has_value());
+        doc_res->entities[1].physics->linear_damping = 0.0f;
+        doc_res->entities[1].physics->angular_damping = 0.0f;
+        STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *doc_res).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.select_entity("DynamicCrate");
+        app.viewport().yaw = 0.65f;
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const ecs::Entity crate_handle = app.selected_entity();
+        const size_t orig_mesh_count = app.assets().mesh_count();
+        const uint64_t orig_bytes = app.assets().tracked_bytes();
+        STRATUM_EXPECT_TRUE(app.world().is_alive(crate_handle));
+
+        // 1. Write broken external scene replacing DynamicCrate with missing mesh (Item 0.2)
+        {
+            auto broken_res = scene::SceneBuilder("Chain0102")
+                .settings({0.0f, 0.0f, 0.0f}, {0.1f, 0.1f, 0.12f})
+                .camera("MainCam", {0.0f, 4.0f, 12.0f}, {0.0f, 1.0f, 0.0f})
+                .light("Sun", {-0.4f, -1.0f, -0.3f})
+                .entity("BrokenEntity")
+                    .mesh("nonexistent_asset.obj")
+                .build();
+            STRATUM_EXPECT_TRUE(broken_res.has_value());
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, *broken_res).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(1), ec);
+        }
+
+        auto poll_fail = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(poll_fail.has_value());
+        STRATUM_EXPECT_TRUE(app.status_message().find("Reload failed:") != std::string::npos);
+
+        // Selection, entity handle, doc, camera, and AssetRegistry remain completely undamaged
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 2u);
+        STRATUM_EXPECT_EQ(app.entity_map().entities.size(), 2u);
+        STRATUM_EXPECT_EQ(app.selected_entity(), crate_handle);
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("DynamicCrate"));
+        STRATUM_EXPECT_TRUE(app.world().is_alive(crate_handle));
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.65f, 1e-5);
+        STRATUM_EXPECT_EQ(app.assets().mesh_count(), orig_mesh_count);
+        STRATUM_EXPECT_EQ(app.assets().tracked_bytes(), orig_bytes);
+
+        // 2. Restore valid scene on disk (with extra marker) -> clean recovery preserving handle/selection/camera
+        {
+            scene::SceneDocument valid_doc = *doc_res;
+            scene::SceneEntity marker{};
+            marker.name = "Marker";
+            marker.pos = {0.0f, 4.0f, 0.0f};
+            marker.mesh = "proc://sphere";
+            valid_doc.entities.push_back(marker);
+            STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, valid_doc).has_value());
+            std::error_code ec;
+            fs::last_write_time(scene_path, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Reloaded from disk"));
+        STRATUM_EXPECT_EQ(app.selected_entity(), crate_handle);
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("DynamicCrate"));
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.65f, 1e-5);
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("Marker"));
+
+        // 3. Chain Item 0.1: Play mode fixed-step physics runs cleanly at 30 FPS (2 substeps/frame)
+        app.set_sim_running(true);
+        const auto* rb = app.world().get<ecs::RigidBodyDescComponent>(crate_handle);
+        STRATUM_EXPECT_TRUE(rb != nullptr && app.physics().is_valid_body(rb->body_handle));
+        const uint32_t body_h = rb->body_handle;
+
+        // Constant 10 N force for 1.0 s at 30 FPS (1 kg, gravity=0, damping=0) -> 10.0 m/s
+        for (int f = 0; f < 30; ++f) {
+            app.physics().apply_force(body_h, Vec3(10.0f, 0.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+        }
+
+        STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(body_h).x, 10.0f, 1e-3f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(crate_handle)->position.x,
+                            (60.0f * 61.0f * 0.5f) * 10.0f / 3600.0f, 1e-3f);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x,
+                            (60.0f * 61.0f * 0.5f) * 10.0f / 3600.0f, 1e-3f);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

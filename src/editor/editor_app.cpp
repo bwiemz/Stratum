@@ -243,11 +243,15 @@ Result<bool> EditorApp::poll_disk_changes() {
     }
     auto res = sync_.poll_disk_changes(doc_, world_, assets_, entity_map_, config_.scene_path.parent_path());
     if (!res) {
+        status_message_ = "Reload failed: " + res.error().message;
         return res;
     }
     if (*res) {
         resolve_selection_after_reconcile();
         ensure_editor_camera();
+        if (sim_running_) {
+            physics_.sync_from_ecs(world_);
+        }
         status_message_ = "Reloaded from disk";
     }
     return res;
