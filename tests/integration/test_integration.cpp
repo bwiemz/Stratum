@@ -2519,6 +2519,203 @@ scene "Rank4ReplayCLI" {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank5_editor_isolation_undo_autosave_and_replay) {
+    TempDir tmp("rank5_chained_e2e");
+    const fs::path src_dir = tmp.path / "src";
+    const fs::path dist_dir = tmp.path / "dist";
+    const fs::path ppm_out = tmp.path / "rank5_editor.ppm";
+    fs::create_directories(src_dir / "assets");
+
+    // 1. Author source scene with texture, script, audio, and 0.7 capsule + sphere colliders
+    {
+        const std::string hdr = "P6\n16 16\n255\n";
+        std::vector<uint8_t> tex(hdr.begin(), hdr.end());
+        for (int i = 0; i < 256; ++i) {
+            tex.push_back(static_cast<uint8_t>((i % 16) * 14 + 30));
+            tex.push_back(static_cast<uint8_t>((i / 16) * 12 + 40));
+            tex.push_back(180u);
+        }
+        std::ofstream ofs(src_dir / "assets" / "panel.ppm", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(tex.data()), static_cast<std::streamsize>(tex.size()));
+    }
+    write_file_text(src_dir / "assets" / "ticker.stscript",
+                    "var t = 0.0\non_update {\n  t = t + dt\n  add_pos(0.0, 0.5 * dt, 0.0)\n}\n");
+
+    const fs::path src_scene = src_dir / "main.stscene";
+    write_file_text(src_scene, R"stscene(
+scene "Rank5ChainedE2E" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 3, 10], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 300 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.5 }
+  entity "MoverCapsule" {
+    pos: [-2.0, 1.0, 0.0]
+    mesh: "proc://capsule"
+    material: { albedo: [1.0, 1.0, 1.0], roughness: 0.4, metallic: 0.1, albedo_tex: "assets/panel.ppm" }
+    physics: { body: dynamic, mass: 1.0, shape: capsule, radius: 0.5, half_height: 0.5, restitution: 1.0, friction: 0.0, linear_damping: 0.0 }
+  }
+  entity "TargetSphere" {
+    pos: [1.0, 1.0, 0.0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.85, 0.9], roughness: 0.3, metallic: 0.2 }
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5, restitution: 1.0, friction: 0.0, linear_damping: 0.0 }
+  }
+  entity "ScriptBeacon" {
+    pos: [0.0, 3.0, 0.0]
+    mesh: "proc://cube"
+    script: { uri: "assets/ticker.stscript", kind: "vm", enabled: true }
+    audio: { uri: "audio://sine/440", volume: 0.35, looping: true, spatial: false, playing: true }
+  }
+}
+)stscene");
+
+    // 2. Chain Rank 3: build relocatable standalone bundle & delete source directory
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_CLI_BIN, "build", src_scene.string(),
+        "--out", dist_dir.string(), "--compress", "none"
+    }), 0);
+    {
+        std::error_code ec;
+        fs::remove_all(src_dir, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_dir));
+    }
+    const fs::path bundle_scene = dist_dir / "main.stscene";
+    const fs::path autosave_path = stratum::editor::LiveSceneSync::autosave_path_for(bundle_scene);
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    // 3. Session 1: multi-select, duplicate, copy/paste, reparent, undo/redo, then crash leaving .autosave
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = bundle_scene;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.set_selection({"MoverCapsule", "TargetSphere"}, "TargetSphere");
+        STRATUM_EXPECT_TRUE(app.duplicate_selected_entities().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 5u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 3u);
+
+        app.select_entity("ScriptBeacon");
+        app.copy_selected_entities();
+        STRATUM_EXPECT_TRUE(app.paste_clipboard_entities().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 4u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 3u);
+
+        // Add unsaved prop entity and exit dirty (simulates crash before Ctrl+S)
+        stratum::scene::SceneEntity prop{};
+        prop.name = "RecoveredProp";
+        prop.pos = {0.0f, -1.5f, 0.0f};
+        prop.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app.add_entity(prop).has_value());
+        STRATUM_EXPECT_TRUE(app.add_component_to_selected(stratum::editor::ComponentKind::Network).has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+
+        app.shutdown();
+    }
+    STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+
+    // 4. Session 2: reopen -> recover .autosave -> save -> run isolated Play TWICE and assert
+    //    deterministic state hash parity + untouched authoring doc/disk + Rank 2 failed reload resilience!
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = bundle_scene;
+        cfg.auto_save = false;
+        cfg.poll_disk = true;
+        cfg.nextgen_rendering = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        STRATUM_EXPECT_TRUE(app.has_pending_recovery());
+        STRATUM_EXPECT_TRUE(app.recover_autosave().has_value());
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredProp"));
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+        STRATUM_EXPECT_FALSE(fs::exists(autosave_path));
+
+        app.select_entity("MoverCapsule");
+        const stratum::scene::SceneDocument pre_play_doc = app.scene_doc();
+        const std::string pre_play_disk = read_all_bytes(bundle_scene);
+
+        auto run_isolated_play_pass = [&]() -> uint64_t {
+            STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+            const auto cap_ent = app.entity_map().entities.at("MoverCapsule");
+            const auto sph_ent = app.entity_map().entities.at("TargetSphere");
+            const uint32_t cap_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(cap_ent)->body_handle;
+            const uint32_t sph_body = app.world().get<stratum::ecs::RigidBodyDescComponent>(sph_ent)->body_handle;
+
+            // 0.1 constant 10 N force at 30 FPS (60 fixed substeps = 1.0 s) + 0.7 capsule-sphere impact
+            for (int f = 0; f < 30; ++f) {
+                app.physics().apply_force(cap_body, stratum::Vec3(10.0f, 0.0f, 0.0f));
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 30.0f).has_value());
+            }
+            STRATUM_EXPECT_TRUE(app.physics().body_linear_velocity(sph_body).x > 2.0f);
+            STRATUM_EXPECT_NEAR(
+                app.physics().body_linear_velocity(cap_body).x + app.physics().body_linear_velocity(sph_body).x,
+                10.0f, 1e-2f);
+            STRATUM_EXPECT_TRUE(app.world().get<stratum::ecs::TransformComponent>(
+                app.entity_map().entities.at("ScriptBeacon"))->position.y > 3.4f);
+
+            // Authoring doc and disk file MUST be 100% untouched during Play!
+            STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+            STRATUM_EXPECT_EQ(read_all_bytes(bundle_scene), pre_play_disk);
+
+            const uint64_t hash = stratum::runtime::compute_simulation_state_hash(app.world(), app.physics());
+            STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+            STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+            STRATUM_EXPECT_EQ(read_all_bytes(bundle_scene), pre_play_disk);
+            STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("MoverCapsule"));
+            STRATUM_EXPECT_NEAR(
+                app.world().get<stratum::ecs::TransformComponent>(
+                    app.entity_map().entities.at("MoverCapsule"))->position.x,
+                -2.0f, 1e-5f);
+            return hash;
+        };
+
+        // Two consecutive Play -> Stop passes MUST produce identical deterministic Rank 4 state hashes!
+        const uint64_t play_hash_1 = run_isolated_play_pass();
+        const uint64_t play_hash_2 = run_isolated_play_pass();
+        STRATUM_EXPECT_EQ(play_hash_1, play_hash_2);
+
+        // Chain 0.2 / Rank 2: broken external disk edit preserves recovered world & assets atomically
+        const size_t meshes_before = app.assets().mesh_count();
+        const size_t tex_before = app.assets().texture_count();
+        write_file_text(bundle_scene, R"stscene(
+scene "BrokenExternal" {
+  camera "MainCam" { pos: [0, 3, 10], look_at: [0, 1, 0] }
+  entity "Missing" { mesh: "assets/does_not_exist.stmesh" }
+}
+)stscene");
+        {
+            std::error_code ec;
+            fs::last_write_time(bundle_scene, fs::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        }
+        STRATUM_EXPECT_FALSE(app.poll_disk_changes().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        STRATUM_EXPECT_EQ(app.assets().mesh_count(), meshes_before);
+        STRATUM_EXPECT_EQ(app.assets().texture_count(), tex_before);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_out).has_value());
+        app.shutdown();
+    }
+    expect_valid_nonuniform_ppm(ppm_out, 640, 480);
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

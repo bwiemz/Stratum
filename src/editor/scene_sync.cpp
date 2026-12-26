@@ -228,6 +228,9 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
     }
     tmp_guard.release();
 
+    // Clean explicit save supersedes any crash-recovery autosave sidecar
+    remove_autosave(path);
+
     bound_path_ = path;
     last_written_hash_ = hash;
     last_loaded_hash_ = hash;
@@ -238,6 +241,117 @@ Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
     last_mtime_ = std::filesystem::last_write_time(path, mtime_ec);
     has_mtime_ = !mtime_ec;
     return {};
+}
+
+std::filesystem::path LiveSceneSync::autosave_path_for(const std::filesystem::path& scene_path) {
+    if (scene_path.empty()) {
+        return {};
+    }
+    std::filesystem::path p = scene_path;
+    p += ".autosave";
+    return p;
+}
+
+Status LiveSceneSync::write_autosave(const std::filesystem::path& scene_path,
+                                     const scene::SceneDocument& doc) {
+    const std::filesystem::path auto_path = autosave_path_for(scene_path);
+    if (auto_path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty scene path for autosave"));
+    }
+    if (auto vst = scene::validate_scene(doc); !vst) {
+        return vst;
+    }
+
+    if (auto_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(auto_path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(make_error(ErrorCode::IoError,
+                                              "Failed to create directory for autosave: " + ec.message()));
+        }
+    }
+
+    const std::string text = scene::format_stscene(doc);
+    static std::atomic<uint64_t> s_auto_tmp_seq{0};
+    const uint64_t seq = s_auto_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::filesystem::path tmp_path = auto_path;
+    tmp_path += std::format(".{}.{}.tmp", static_cast<long>(::getpid()), seq);
+    TempFileGuard tmp_guard(tmp_path);
+
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected(make_error(ErrorCode::IoError,
+                                              "Failed to open temp autosave file: " + tmp_path.string()));
+        }
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return std::unexpected(make_error(ErrorCode::IoError,
+                                              "Failed writing temp autosave file: " + tmp_path.string()));
+        }
+    }
+
+    std::error_code ren_ec;
+    std::filesystem::rename(tmp_path, auto_path, ren_ec);
+    if (ren_ec) {
+        return std::unexpected(make_error(ErrorCode::IoError,
+                                          "Atomic autosave rename failed: " + ren_ec.message()));
+    }
+    tmp_guard.release();
+    return {};
+}
+
+void LiveSceneSync::remove_autosave(const std::filesystem::path& scene_path) noexcept {
+    const std::filesystem::path auto_path = autosave_path_for(scene_path);
+    if (auto_path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(auto_path, ec);
+}
+
+Result<std::optional<scene::SceneDocument>> LiveSceneSync::detect_pending_autosave(
+    const std::filesystem::path& scene_path) {
+    const std::filesystem::path auto_path = autosave_path_for(scene_path);
+    if (auto_path.empty()) {
+        return std::optional<scene::SceneDocument>{};
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(auto_path, ec) || ec) {
+        return std::optional<scene::SceneDocument>{};
+    }
+
+    auto auto_bytes = read_file_bytes(auto_path);
+    if (!auto_bytes || auto_bytes->empty()) {
+        return std::optional<scene::SceneDocument>{};
+    }
+
+    auto parsed = scene::parse_stscene(*auto_bytes);
+    if (!parsed) {
+        return std::optional<scene::SceneDocument>{};
+    }
+    if (auto vst = scene::validate_scene(*parsed); !vst) {
+        return std::optional<scene::SceneDocument>{};
+    }
+
+    // Compare against on-disk scene: if identical, delete redundant autosave and report none.
+    if (std::filesystem::exists(scene_path, ec) && !ec) {
+        if (auto disk_bytes = read_file_bytes(scene_path)) {
+            if (auto disk_doc = scene::parse_stscene(*disk_bytes)) {
+                if (*disk_doc == *parsed) {
+                    remove_autosave(scene_path);
+                    return std::optional<scene::SceneDocument>{};
+                }
+            } else if (*disk_bytes == *auto_bytes) {
+                remove_autosave(scene_path);
+                return std::optional<scene::SceneDocument>{};
+            }
+        }
+    }
+
+    return std::optional<scene::SceneDocument>{std::move(*parsed)};
 }
 
 Vec3 LiveSceneSync::quat_to_euler_xyz_deg(Quat q) noexcept {

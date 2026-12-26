@@ -6,6 +6,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/editor/editor_commands.hpp"
 #include "stratum/editor/editor_ui.hpp"
 #include "stratum/editor/editor_viewport.hpp"
 #include "stratum/editor/gizmo.hpp"
@@ -25,6 +26,22 @@
 #include <vector>
 
 namespace stratum::editor {
+
+enum class EditorPlayState : uint8_t {
+    Edit = 0,
+    Playing = 1,
+    Paused = 2
+};
+
+enum class ComponentKind : uint8_t {
+    Mesh = 0,
+    Material = 1,
+    Physics = 2,
+    Audio = 3,
+    Script = 4,
+    Skeleton = 5,
+    Network = 6
+};
 
 struct EditorConfig {
     bool headless = true;
@@ -58,14 +75,65 @@ public:
     [[nodiscard]] Status save_scene();
     [[nodiscard]] Result<bool> poll_disk_changes();
 
+    // Crash-safe autosave recovery (`<scene_path>.autosave`)
+    [[nodiscard]] bool has_pending_recovery() const noexcept { return pending_recovery_doc_.has_value(); }
+    [[nodiscard]] Status recover_autosave();
+    void discard_autosave() noexcept;
+    [[nodiscard]] Status write_autosave_now();
+
+    // Isolated Play / Pause / Step / Stop mode (never mutates authoring doc or disk during Play)
+    [[nodiscard]] EditorPlayState play_state() const noexcept { return play_state_; }
+    [[nodiscard]] bool is_in_play_mode() const noexcept {
+        return initialized_ && play_state_ != EditorPlayState::Edit;
+    }
+    [[nodiscard]] Status enter_play_mode();
+    void pause_play_mode() noexcept;
+    [[nodiscard]] Status step_play_tick();
+    [[nodiscard]] Status stop_play_mode();
+
+    // Command-pattern Undo / Redo (routed through UndoStack)
+    [[nodiscard]] Status undo();
+    [[nodiscard]] Status redo();
+    [[nodiscard]] bool can_undo() const noexcept { return undo_stack_.can_undo(); }
+    [[nodiscard]] bool can_redo() const noexcept { return undo_stack_.can_redo(); }
+    [[nodiscard]] UndoStack& undo_stack() noexcept { return undo_stack_; }
+    [[nodiscard]] const UndoStack& undo_stack() const noexcept { return undo_stack_; }
+
+    // Authoring mutations (all undoable and blocked during Play mode)
     [[nodiscard]] Status add_entity(const scene::SceneEntity& desc);
     [[nodiscard]] Status remove_selected_entity();
+    [[nodiscard]] Status remove_selected_entities(bool include_descendants = false);
     [[nodiscard]] Status reparent_entity(std::string_view child, std::string_view new_parent);
+    [[nodiscard]] Status duplicate_selected_entities();
+    void copy_selected_entities();
+    [[nodiscard]] Status paste_clipboard_entities();
+    [[nodiscard]] const std::vector<scene::SceneEntity>& clipboard() const noexcept { return clipboard_; }
+
+    [[nodiscard]] Status add_component_to_selected(ComponentKind kind, std::string_view uri = {});
+    [[nodiscard]] Status remove_component_from_selected(ComponentKind kind);
+    [[nodiscard]] Status reset_selected_transform();
+    [[nodiscard]] Status reset_selected_component(ComponentKind kind);
+    [[nodiscard]] Status add_scene_camera(const scene::SceneCamera& cam);
+    [[nodiscard]] Status remove_scene_camera(std::string_view name);
+    [[nodiscard]] Status add_scene_light(const scene::SceneLight& light);
+    [[nodiscard]] Status remove_scene_light(std::string_view name);
     [[nodiscard]] Status commit_inspector_mutation();
 
+    // Single & multi-selection + viewport marquee selection
     void select_entity(std::string_view name);
     void select_entity(ecs::Entity entity);
+    void toggle_select_entity(std::string_view name);
+    void toggle_select_entity(ecs::Entity entity);
+    void set_selection(const std::vector<std::string>& names, std::string_view primary = {});
+    void select_entities_in_rect(float x0, float y0, float x1, float y1, bool additive = false);
     void clear_selection() noexcept;
+    [[nodiscard]] bool is_entity_selected(std::string_view name) const noexcept {
+        return selected_set_.contains(std::string(name));
+    }
+    [[nodiscard]] const std::vector<std::string>& selected_entity_names() const noexcept {
+        return selected_names_;
+    }
+    [[nodiscard]] size_t selected_count() const noexcept { return selected_names_.size(); }
 
     // Asset Browser panel actions & state (full headless parity)
     [[nodiscard]] Status refresh_asset_browser();
@@ -111,18 +179,51 @@ public:
     [[nodiscard]] const std::string& status_message() const noexcept { return status_message_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] uint64_t frame_count() const noexcept { return frame_count_; }
-    [[nodiscard]] bool sim_running() const noexcept { return initialized_ && !runtime_.clock().is_paused(); }
+    [[nodiscard]] bool sim_running() const noexcept {
+        return initialized_ && play_state_ == EditorPlayState::Playing;
+    }
     void set_sim_running(bool running);
 
 private:
+    struct PlayModeSnapshot {
+        scene::SceneDocument authoring_doc{};
+        std::vector<std::string> selected_names;
+        std::string primary_selected;
+        Vec3 vp_target{0.0f, 0.0f, 0.0f};
+        float vp_yaw = 0.45f;
+        float vp_pitch = 0.35f;
+        float vp_dist = 14.0f;
+        bool was_dirty = false;
+        bool active = false;
+    };
+
+    struct GizmoDragSnapshot {
+        std::string name;
+        ecs::Entity entity = ecs::Entity::null();
+        Float3 before_pos{0.0f, 0.0f, 0.0f};
+        Float3 before_rot{0.0f, 0.0f, 0.0f};
+        Float3 before_scale{1.0f, 1.0f, 1.0f};
+    };
+
     static void overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);
     void render_overlay(const render::OverlayRenderContext& ctx);
+
+    [[nodiscard]] std::filesystem::path scene_base_dir() const;
+    [[nodiscard]] EditorCommandContext make_command_context();
+    [[nodiscard]] Status execute_undoable(std::unique_ptr<IEditorCommand> cmd,
+                                          std::string_view success_msg = {});
+    [[nodiscard]] Status finalize_authoring_mutation(bool write_disk_or_autosave = true);
+    [[nodiscard]] std::vector<ecs::Entity> resolve_selected_entities() const;
+    [[nodiscard]] std::string lookup_entity_name(ecs::Entity entity) const;
+    void sync_primary_selection_from_list();
+    void cancel_active_gizmo_drag() noexcept;
 
     void build_ui();
     void build_toolbar_ui();
     void build_hierarchy_ui();
     void build_inspector_ui();
     void build_asset_browser_ui();
+    void handle_shortcuts();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
     void ensure_editor_camera();
@@ -137,12 +238,40 @@ private:
     UiCanvas ui_{};
     LiveSceneSync sync_{};
 
+    UndoStack undo_stack_{};
+    std::vector<scene::SceneEntity> clipboard_;
+    EditorPlayState play_state_ = EditorPlayState::Edit;
+    PlayModeSnapshot play_snapshot_{};
+    std::optional<scene::SceneDocument> pending_recovery_doc_;
+
     ecs::Entity editor_camera_entity_ = ecs::Entity::null();
     ecs::Entity selected_entity_ = ecs::Entity::null();
     std::string selected_entity_name_;
+    std::vector<std::string> selected_names_;
+    std::unordered_set<std::string> selected_set_;
+
     std::unordered_set<std::string> collapsed_nodes_;
     std::string new_entity_name_ = "Entity";
     std::string status_message_ = "Ready";
+
+    // Hierarchy drag-and-drop reparenting state
+    std::string dragged_entity_name_;
+    float hierarchy_drag_start_y_ = 0.0f;
+    bool hierarchy_dragging_ = false;
+
+    // Viewport marquee/box selection state
+    bool marquee_pending_ = false;
+    bool marquee_active_ = false;
+    bool marquee_additive_ = false;
+    Float2 marquee_start_{0.0f, 0.0f};
+    Float2 marquee_end_{0.0f, 0.0f};
+
+    // Coalesced gizmo & inspector undo drag tracking
+    std::vector<GizmoDragSnapshot> gizmo_drag_before_;
+    uint64_t gizmo_drag_merge_token_ = 0;
+    bool gizmo_drag_pushed_ = false;
+    uint64_t inspector_active_widget_ = 0;
+    uint64_t inspector_merge_token_ = 0;
 
     // Asset Browser UI state
     std::filesystem::path asset_root_dir_;

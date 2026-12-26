@@ -152,12 +152,22 @@ void PlatformWindow::poll_events(InputSystem& input) {
                     resized_ = true;
                 }
                 break;
-            case SDL_EVENT_KEY_DOWN:
-                input.on_sdl_key(static_cast<int>(ev.key.scancode), true, ev.key.repeat);
+            case SDL_EVENT_KEY_DOWN: {
+                uint8_t mods = KeyMod_None;
+                if ((ev.key.mod & SDL_KMOD_CTRL) != 0) mods |= KeyMod_Ctrl;
+                if ((ev.key.mod & SDL_KMOD_SHIFT) != 0) mods |= KeyMod_Shift;
+                if ((ev.key.mod & SDL_KMOD_ALT) != 0) mods |= KeyMod_Alt;
+                input.on_sdl_key(static_cast<int>(ev.key.scancode), true, ev.key.repeat, mods);
                 break;
-            case SDL_EVENT_KEY_UP:
-                input.on_sdl_key(static_cast<int>(ev.key.scancode), false, false);
+            }
+            case SDL_EVENT_KEY_UP: {
+                uint8_t mods = KeyMod_None;
+                if ((ev.key.mod & SDL_KMOD_CTRL) != 0) mods |= KeyMod_Ctrl;
+                if ((ev.key.mod & SDL_KMOD_SHIFT) != 0) mods |= KeyMod_Shift;
+                if ((ev.key.mod & SDL_KMOD_ALT) != 0) mods |= KeyMod_Alt;
+                input.on_sdl_key(static_cast<int>(ev.key.scancode), false, false, mods);
                 break;
+            }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 input.on_sdl_mouse_button(ev.button.button, true);
                 break;

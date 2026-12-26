@@ -1,10 +1,25 @@
-add_executable(test_editor
-    test_editor.cpp
+add_executable(test_editor_commands
+    test_editor_commands.cpp
 )
 
-target_link_libraries(test_editor
+target_compile_features(test_editor_commands PRIVATE cxx_std_23)
+
+target_link_libraries(test_editor_commands
     PRIVATE
-        stratum_editor
+        stratum_editor_core
 )
 
-add_test(NAME test_editor COMMAND test_editor)
+add_test(NAME test_editor_commands COMMAND test_editor_commands)
+
+if(NOT STRATUM_NO_VULKAN)
+    add_executable(test_editor
+        test_editor.cpp
+    )
+
+    target_link_libraries(test_editor
+        PRIVATE
+            stratum_editor
+    )
+
+    add_test(NAME test_editor COMMAND test_editor)
+endif()

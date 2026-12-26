@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -27,6 +28,14 @@ public:
 
     [[nodiscard]] Status save_atomic(const std::filesystem::path& path,
                                      const scene::SceneDocument& doc);
+
+    // Crash-safe autosave recovery helpers (`<scene_path>.autosave`).
+    [[nodiscard]] static std::filesystem::path autosave_path_for(const std::filesystem::path& scene_path);
+    [[nodiscard]] static Status write_autosave(const std::filesystem::path& scene_path,
+                                               const scene::SceneDocument& doc);
+    static void remove_autosave(const std::filesystem::path& scene_path) noexcept;
+    [[nodiscard]] static Result<std::optional<scene::SceneDocument>> detect_pending_autosave(
+        const std::filesystem::path& scene_path);
 
     [[nodiscard]] Status apply_editor_mutation(scene::SceneDocument& doc,
                                                ecs::World& world,
@@ -85,6 +94,7 @@ public:
     }
     [[nodiscard]] bool is_dirty() const noexcept { return dirty_; }
     void mark_dirty() noexcept { dirty_ = true; }
+    void set_dirty(bool dirty) noexcept { dirty_ = dirty; }
     [[nodiscard]] const std::filesystem::path& bound_path() const noexcept { return bound_path_; }
 
 private:

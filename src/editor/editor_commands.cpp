@@ -1,0 +1,810 @@
+#include "stratum/editor/editor_commands.hpp"
+
+#include "stratum/ecs/components.hpp"
+#include "stratum/scene/scene_transaction.hpp"
+
+#include <algorithm>
+#include <format>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace stratum::editor {
+
+namespace {
+
+Quat euler_xyz_deg_to_quat(Float3 deg) noexcept {
+    const Quat qx = Quat::from_axis_angle(Vec3::unit_x(), radians(deg.x));
+    const Quat qy = Quat::from_axis_angle(Vec3::unit_y(), radians(deg.y));
+    const Quat qz = Quat::from_axis_angle(Vec3::unit_z(), radians(deg.z));
+    return (qz * qy * qx).normalized();
+}
+
+Status commit_candidate_doc(EditorCommandContext& ctx, const scene::SceneDocument& candidate) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorCommandContext missing doc"));
+    }
+    if (auto vst = scene::validate_scene(candidate); !vst) {
+        return vst;
+    }
+    if (ctx.commit_doc) {
+        return ctx.commit_doc(candidate);
+    }
+    if (ctx.world && ctx.assets && ctx.entity_map) {
+        auto staged = scene::StagedScene::stage_document(candidate, *ctx.assets, ctx.base_dir, true);
+        if (!staged) {
+            return std::unexpected(staged.error());
+        }
+        return staged->commit_reconcile(
+            *ctx.doc, *ctx.world, *ctx.entity_map, scene::ReconcileOptions{true, true});
+    }
+    *ctx.doc = candidate;
+    return {};
+}
+
+std::vector<scene::SceneEntity> materialize_cloned_entities(
+    const scene::SceneDocument& existing_doc,
+    const std::vector<scene::SceneEntity>& templates,
+    Float3 root_offset,
+    std::vector<std::string>& out_created_names) {
+    scene::SceneDocument scratch = existing_doc;
+    std::unordered_set<std::string> template_names;
+    template_names.reserve(templates.size());
+    for (const scene::SceneEntity& t : templates) {
+        template_names.insert(t.name);
+    }
+
+    std::unordered_map<std::string, std::string> remap;
+    remap.reserve(templates.size());
+
+    std::vector<scene::SceneEntity> result;
+    result.reserve(templates.size());
+    out_created_names.clear();
+    out_created_names.reserve(templates.size());
+
+    for (const scene::SceneEntity& t : templates) {
+        const std::string new_name = generate_unique_entity_name(scratch, t.name + "_Copy");
+        remap.emplace(t.name, new_name);
+        scene::SceneEntity placeholder{};
+        placeholder.name = new_name;
+        scratch.entities.push_back(std::move(placeholder));
+        out_created_names.push_back(new_name);
+    }
+
+    for (const scene::SceneEntity& t : templates) {
+        scene::SceneEntity clone = t;
+        clone.name = remap.at(t.name);
+        const bool parent_inside_clone = !t.parent.empty() && template_names.contains(t.parent);
+        if (parent_inside_clone) {
+            clone.parent = remap.at(t.parent);
+        } else {
+            // If the original parent no longer exists in the document, attach at root.
+            if (!t.parent.empty()) {
+                const bool parent_exists = std::any_of(
+                    existing_doc.entities.begin(), existing_doc.entities.end(),
+                    [&](const scene::SceneEntity& e) { return e.name == t.parent; });
+                if (!parent_exists) {
+                    clone.parent.clear();
+                }
+            }
+            // Offset only top-level cloned roots so internal subtree offsets stay intact.
+            clone.pos.x += root_offset.x;
+            clone.pos.y += root_offset.y;
+            clone.pos.z += root_offset.z;
+        }
+        result.push_back(std::move(clone));
+    }
+
+    return result;
+}
+
+} // namespace
+
+std::string generate_unique_entity_name(const scene::SceneDocument& doc,
+                                        std::string_view base) {
+    const std::string stem = base.empty() ? std::string("Entity") : std::string(base);
+    auto exists = [&](std::string_view cand) {
+        return std::any_of(doc.entities.begin(), doc.entities.end(),
+                           [&](const scene::SceneEntity& e) { return e.name == cand; });
+    };
+    if (!exists(stem)) {
+        return stem;
+    }
+    uint32_t suffix = 2;
+    while (true) {
+        std::string cand = std::format("{}_{}", stem, suffix++);
+        if (!exists(cand)) {
+            return cand;
+        }
+    }
+}
+
+std::vector<scene::SceneEntity> collect_subtree_entities(
+    const scene::SceneDocument& doc,
+    const std::vector<std::string>& root_names) {
+    std::unordered_set<std::string> included;
+    for (const std::string& rn : root_names) {
+        included.insert(rn);
+    }
+
+    // Fixed-point expansion to gather all descendants in arbitrary parent order
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (const scene::SceneEntity& e : doc.entities) {
+            if (!e.parent.empty() && included.contains(e.parent) && !included.contains(e.name)) {
+                included.insert(e.name);
+                grew = true;
+            }
+        }
+    }
+
+    std::vector<scene::SceneEntity> ordered;
+    ordered.reserve(included.size());
+    for (const scene::SceneEntity& e : doc.entities) {
+        if (included.contains(e.name)) {
+            ordered.push_back(e);
+        }
+    }
+    return ordered;
+}
+
+bool would_create_hierarchy_cycle(const scene::SceneDocument& doc,
+                                  std::string_view child_name,
+                                  std::string_view new_parent_name) noexcept {
+    if (new_parent_name.empty()) {
+        return false;
+    }
+    if (child_name == new_parent_name) {
+        return true;
+    }
+    std::unordered_map<std::string_view, std::string_view> parent_of;
+    parent_of.reserve(doc.entities.size());
+    for (const scene::SceneEntity& e : doc.entities) {
+        parent_of.emplace(e.name, e.parent);
+    }
+
+    std::string_view cur = new_parent_name;
+    size_t hops = 0;
+    const size_t max_hops = doc.entities.size() + 1;
+    while (!cur.empty() && hops <= max_hops) {
+        if (cur == child_name) {
+            return true;
+        }
+        auto it = parent_of.find(cur);
+        if (it == parent_of.end()) {
+            break;
+        }
+        cur = it->second;
+        ++hops;
+    }
+    return false;
+}
+
+// --- UndoStack ---
+
+Status UndoStack::execute_and_push(std::unique_ptr<IEditorCommand> cmd,
+                                   EditorCommandContext& ctx) {
+    if (locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (!cmd) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Null editor command"));
+    }
+
+    if (auto st = cmd->execute(ctx); !st) {
+        return st;
+    }
+
+    redo_stack_.clear();
+    if (!undo_stack_.empty() && undo_stack_.back()->try_merge(*cmd)) {
+        return {};
+    }
+
+    undo_stack_.push_back(std::move(cmd));
+    if (undo_stack_.size() > kMaxUndoDepth) {
+        undo_stack_.erase(undo_stack_.begin());
+    }
+    return {};
+}
+
+Status UndoStack::undo(EditorCommandContext& ctx) {
+    if (locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (undo_stack_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Nothing to undo"));
+    }
+
+    std::unique_ptr<IEditorCommand> cmd = std::move(undo_stack_.back());
+    undo_stack_.pop_back();
+    if (auto st = cmd->undo(ctx); !st) {
+        undo_stack_.push_back(std::move(cmd));
+        return st;
+    }
+    redo_stack_.push_back(std::move(cmd));
+    return {};
+}
+
+Status UndoStack::redo(EditorCommandContext& ctx) {
+    if (locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (redo_stack_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Nothing to redo"));
+    }
+
+    std::unique_ptr<IEditorCommand> cmd = std::move(redo_stack_.back());
+    redo_stack_.pop_back();
+    if (auto st = cmd->execute(ctx); !st) {
+        redo_stack_.push_back(std::move(cmd));
+        return st;
+    }
+    undo_stack_.push_back(std::move(cmd));
+    return {};
+}
+
+std::string UndoStack::undo_label() const {
+    return undo_stack_.empty() ? std::string{} : undo_stack_.back()->label();
+}
+
+std::string UndoStack::redo_label() const {
+    return redo_stack_.empty() ? std::string{} : redo_stack_.back()->label();
+}
+
+uint64_t UndoStack::begin_merge_group() noexcept {
+    active_merge_token_ = next_merge_token_++;
+    if (active_merge_token_ == 0) {
+        active_merge_token_ = next_merge_token_++;
+    }
+    return active_merge_token_;
+}
+
+void UndoStack::discard_top_undo() noexcept {
+    if (!undo_stack_.empty()) {
+        undo_stack_.pop_back();
+    }
+}
+
+void UndoStack::clear() noexcept {
+    undo_stack_.clear();
+    redo_stack_.clear();
+    active_merge_token_ = 0;
+}
+
+// --- AddEntityCommand ---
+
+AddEntityCommand::AddEntityCommand(scene::SceneEntity entity)
+    : entity_(std::move(entity)) {}
+
+Status AddEntityCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (ctx.selected_names) {
+        prev_selection_ = *ctx.selected_names;
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    candidate.entities.push_back(entity_);
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = {entity_.name};
+    }
+    return {};
+}
+
+Status AddEntityCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    auto it = std::find_if(candidate.entities.begin(), candidate.entities.end(),
+                           [&](const scene::SceneEntity& e) { return e.name == entity_.name; });
+    if (it == candidate.entities.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Cannot undo AddEntity: missing " + entity_.name));
+    }
+    for (scene::SceneEntity& se : candidate.entities) {
+        if (se.parent == entity_.name) {
+            se.parent.clear();
+        }
+    }
+    candidate.entities.erase(it);
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- DeleteEntitiesCommand ---
+
+DeleteEntitiesCommand::DeleteEntitiesCommand(std::vector<std::string> names,
+                                             bool include_descendants)
+    : requested_names_(std::move(names)),
+      include_descendants_(include_descendants) {}
+
+std::string DeleteEntitiesCommand::label() const {
+    if (deleted_names_.size() == 1) {
+        return "Delete " + deleted_names_[0];
+    }
+    if (!deleted_names_.empty()) {
+        return std::format("Delete {} Entities", deleted_names_.size());
+    }
+    return "Delete Entities";
+}
+
+Status DeleteEntitiesCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (requested_names_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No entities to delete"));
+    }
+
+    if (!captured_) {
+        if (ctx.selected_names) {
+            prev_selection_ = *ctx.selected_names;
+        }
+        std::unordered_set<std::string> del_set;
+        for (const std::string& n : requested_names_) {
+            del_set.insert(n);
+        }
+        if (include_descendants_) {
+            const auto subtree = collect_subtree_entities(*ctx.doc, requested_names_);
+            for (const scene::SceneEntity& e : subtree) {
+                del_set.insert(e.name);
+            }
+        }
+
+        saved_entities_.clear();
+        deleted_names_.clear();
+        reparented_children_.clear();
+
+        for (size_t i = 0; i < ctx.doc->entities.size(); ++i) {
+            const scene::SceneEntity& e = ctx.doc->entities[i];
+            if (del_set.contains(e.name)) {
+                saved_entities_.push_back(SavedEntity{i, e});
+                deleted_names_.push_back(e.name);
+            } else if (!e.parent.empty() && del_set.contains(e.parent)) {
+                reparented_children_.push_back(ReparentedChild{e.name, e.parent});
+            }
+        }
+        if (saved_entities_.empty()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "Requested entities not found"));
+        }
+        captured_ = true;
+    }
+
+    std::unordered_set<std::string> del_set(deleted_names_.begin(), deleted_names_.end());
+    scene::SceneDocument candidate = *ctx.doc;
+    std::vector<scene::SceneEntity> kept;
+    kept.reserve(candidate.entities.size());
+    for (scene::SceneEntity& e : candidate.entities) {
+        if (del_set.contains(e.name)) {
+            continue;
+        }
+        if (!e.parent.empty() && del_set.contains(e.parent)) {
+            e.parent.clear();
+        }
+        kept.push_back(std::move(e));
+    }
+    candidate.entities = std::move(kept);
+
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        std::erase_if(*ctx.selected_names, [&](const std::string& n) { return del_set.contains(n); });
+    }
+    return {};
+}
+
+Status DeleteEntitiesCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc || !captured_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "DeleteEntitiesCommand not executed"));
+    }
+
+    scene::SceneDocument candidate = *ctx.doc;
+
+    // Re-insert deleted entities in ascending original_index order so exact document indices are restored
+    std::vector<SavedEntity> sorted = saved_entities_;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const SavedEntity& a, const SavedEntity& b) noexcept {
+                  return a.original_index < b.original_index;
+              });
+    for (const SavedEntity& se : sorted) {
+        const size_t idx = std::min(se.original_index, candidate.entities.size());
+        candidate.entities.insert(candidate.entities.begin() + static_cast<ptrdiff_t>(idx), se.entity);
+    }
+
+    // Restore surviving children's prior parent links
+    for (const ReparentedChild& rc : reparented_children_) {
+        for (scene::SceneEntity& e : candidate.entities) {
+            if (e.name == rc.child_name) {
+                e.parent = rc.previous_parent;
+                break;
+            }
+        }
+    }
+
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- TransformCommand ---
+
+TransformCommand::TransformCommand(std::vector<EntityTransformDelta> deltas,
+                                   uint64_t merge_token,
+                                   std::string action_label)
+    : deltas_(std::move(deltas)),
+      merge_token_(merge_token),
+      label_(std::move(action_label)) {}
+
+Status TransformCommand::apply_transforms(EditorCommandContext& ctx, bool use_after) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (deltas_.empty()) {
+        return {};
+    }
+
+    // Fast path: verify all target entities exist first (atomic check)
+    std::vector<size_t> indices;
+    indices.reserve(deltas_.size());
+    for (const EntityTransformDelta& d : deltas_) {
+        bool found = false;
+        for (size_t i = 0; i < ctx.doc->entities.size(); ++i) {
+            if (ctx.doc->entities[i].name == d.name) {
+                indices.push_back(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "TransformCommand entity not found: " + d.name));
+        }
+    }
+
+    for (size_t k = 0; k < deltas_.size(); ++k) {
+        const EntityTransformDelta& d = deltas_[k];
+        scene::SceneEntity& se = ctx.doc->entities[indices[k]];
+        se.pos = use_after ? d.after_pos : d.before_pos;
+        se.rot = use_after ? d.after_rot : d.before_rot;
+        se.scale = use_after ? d.after_scale : d.before_scale;
+
+        if (ctx.world && ctx.entity_map) {
+            auto it = ctx.entity_map->entities.find(se.name);
+            if (it != ctx.entity_map->entities.end() && ctx.world->is_alive(it->second)) {
+                if (auto* tf = ctx.world->get<ecs::TransformComponent>(it->second)) {
+                    tf->position = se.pos;
+                    tf->rotation = euler_xyz_deg_to_quat(se.rot);
+                    tf->scale = se.scale;
+                    tf->dirty = true;
+                }
+            }
+        }
+    }
+
+    if (ctx.world) {
+        ecs::propagate_transforms(*ctx.world);
+    }
+    return {};
+}
+
+Status TransformCommand::execute(EditorCommandContext& ctx) {
+    return apply_transforms(ctx, true);
+}
+
+Status TransformCommand::undo(EditorCommandContext& ctx) {
+    return apply_transforms(ctx, false);
+}
+
+bool TransformCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const TransformCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->deltas_.size() != deltas_.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < deltas_.size(); ++i) {
+        if (deltas_[i].name != other->deltas_[i].name) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < deltas_.size(); ++i) {
+        deltas_[i].after_pos = other->deltas_[i].after_pos;
+        deltas_[i].after_rot = other->deltas_[i].after_rot;
+        deltas_[i].after_scale = other->deltas_[i].after_scale;
+    }
+    return true;
+}
+
+// --- ModifyEntityCommand ---
+
+ModifyEntityCommand::ModifyEntityCommand(std::string entity_name,
+                                         scene::SceneEntity before,
+                                         scene::SceneEntity after,
+                                         std::string action_label,
+                                         uint64_t merge_token)
+    : entity_name_(std::move(entity_name)),
+      before_(std::move(before)),
+      after_(std::move(after)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token) {}
+
+Status ModifyEntityCommand::apply_state(EditorCommandContext& ctx,
+                                        const scene::SceneEntity& target_state) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    bool found = false;
+    for (scene::SceneEntity& se : candidate.entities) {
+        if (se.name == entity_name_) {
+            se = target_state;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "ModifyEntityCommand entity not found: " + entity_name_));
+    }
+    return commit_candidate_doc(ctx, candidate);
+}
+
+Status ModifyEntityCommand::execute(EditorCommandContext& ctx) {
+    return apply_state(ctx, after_);
+}
+
+Status ModifyEntityCommand::undo(EditorCommandContext& ctx) {
+    return apply_state(ctx, before_);
+}
+
+bool ModifyEntityCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const ModifyEntityCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->entity_name_ != entity_name_) {
+        return false;
+    }
+    after_ = other->after_;
+    return true;
+}
+
+// --- ModifySceneExtrasCommand ---
+
+ModifySceneExtrasCommand::ModifySceneExtrasCommand(std::vector<scene::SceneCamera> before_cameras,
+                                                   std::vector<scene::SceneCamera> after_cameras,
+                                                   std::vector<scene::SceneLight> before_lights,
+                                                   std::vector<scene::SceneLight> after_lights,
+                                                   std::string action_label)
+    : before_cameras_(std::move(before_cameras)),
+      after_cameras_(std::move(after_cameras)),
+      before_lights_(std::move(before_lights)),
+      after_lights_(std::move(after_lights)),
+      label_(std::move(action_label)) {}
+
+Status ModifySceneExtrasCommand::apply_extras(EditorCommandContext& ctx,
+                                              const std::vector<scene::SceneCamera>& cams,
+                                              const std::vector<scene::SceneLight>& lights) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    scene::SceneDocument candidate = *ctx.doc;
+    candidate.cameras = cams;
+    candidate.lights = lights;
+    return commit_candidate_doc(ctx, candidate);
+}
+
+Status ModifySceneExtrasCommand::execute(EditorCommandContext& ctx) {
+    return apply_extras(ctx, after_cameras_, after_lights_);
+}
+
+Status ModifySceneExtrasCommand::undo(EditorCommandContext& ctx) {
+    return apply_extras(ctx, before_cameras_, before_lights_);
+}
+
+// --- ReparentEntityCommand ---
+
+ReparentEntityCommand::ReparentEntityCommand(std::string child_name,
+                                             std::string old_parent,
+                                             std::string new_parent)
+    : child_name_(std::move(child_name)),
+      old_parent_(std::move(old_parent)),
+      new_parent_(std::move(new_parent)) {}
+
+Status ReparentEntityCommand::apply_parent(EditorCommandContext& ctx,
+                                           const std::string& parent_name) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (would_create_hierarchy_cycle(*ctx.doc, child_name_, parent_name)) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Reparenting '" + child_name_ + "' under '" + parent_name + "' would create a cycle"));
+    }
+
+    scene::SceneDocument candidate = *ctx.doc;
+    bool found = false;
+    for (scene::SceneEntity& se : candidate.entities) {
+        if (se.name == child_name_) {
+            se.parent = parent_name;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "ReparentEntityCommand entity not found: " + child_name_));
+    }
+    return commit_candidate_doc(ctx, candidate);
+}
+
+Status ReparentEntityCommand::execute(EditorCommandContext& ctx) {
+    return apply_parent(ctx, new_parent_);
+}
+
+Status ReparentEntityCommand::undo(EditorCommandContext& ctx) {
+    return apply_parent(ctx, old_parent_);
+}
+
+// --- DuplicateEntitiesCommand ---
+
+DuplicateEntitiesCommand::DuplicateEntitiesCommand(std::vector<std::string> source_names,
+                                                   Float3 root_offset)
+    : source_names_(std::move(source_names)),
+      root_offset_(root_offset) {}
+
+Status DuplicateEntitiesCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (!materialized_ready_) {
+        if (ctx.selected_names) {
+            prev_selection_ = *ctx.selected_names;
+        }
+        const auto templates = collect_subtree_entities(*ctx.doc, source_names_);
+        if (templates.empty()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "No entities to duplicate"));
+        }
+        materialized_ = materialize_cloned_entities(*ctx.doc, templates, root_offset_, created_names_);
+        materialized_ready_ = true;
+    }
+
+    scene::SceneDocument candidate = *ctx.doc;
+    for (const scene::SceneEntity& se : materialized_) {
+        candidate.entities.push_back(se);
+    }
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = created_names_;
+    }
+    return {};
+}
+
+Status DuplicateEntitiesCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc || !materialized_ready_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "DuplicateEntitiesCommand not executed"));
+    }
+    std::unordered_set<std::string> created_set(created_names_.begin(), created_names_.end());
+    scene::SceneDocument candidate = *ctx.doc;
+    std::erase_if(candidate.entities,
+                  [&](const scene::SceneEntity& se) { return created_set.contains(se.name); });
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- PasteEntitiesCommand ---
+
+PasteEntitiesCommand::PasteEntitiesCommand(std::vector<scene::SceneEntity> clipboard_entities,
+                                           Float3 root_offset)
+    : clipboard_(std::move(clipboard_entities)),
+      root_offset_(root_offset) {}
+
+Status PasteEntitiesCommand::execute(EditorCommandContext& ctx) {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Missing SceneDocument"));
+    }
+    if (clipboard_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Clipboard is empty"));
+    }
+    if (!materialized_ready_) {
+        if (ctx.selected_names) {
+            prev_selection_ = *ctx.selected_names;
+        }
+        materialized_ = materialize_cloned_entities(*ctx.doc, clipboard_, root_offset_, created_names_);
+        materialized_ready_ = true;
+    }
+
+    scene::SceneDocument candidate = *ctx.doc;
+    for (const scene::SceneEntity& se : materialized_) {
+        candidate.entities.push_back(se);
+    }
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = created_names_;
+    }
+    return {};
+}
+
+Status PasteEntitiesCommand::undo(EditorCommandContext& ctx) {
+    if (!ctx.doc || !materialized_ready_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "PasteEntitiesCommand not executed"));
+    }
+    std::unordered_set<std::string> created_set(created_names_.begin(), created_names_.end());
+    scene::SceneDocument candidate = *ctx.doc;
+    std::erase_if(candidate.entities,
+                  [&](const scene::SceneEntity& se) { return created_set.contains(se.name); });
+    if (auto st = commit_candidate_doc(ctx, candidate); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        *ctx.selected_names = prev_selection_;
+    }
+    return {};
+}
+
+// --- CompoundCommand ---
+
+CompoundCommand::CompoundCommand(std::string action_label,
+                                 std::vector<std::unique_ptr<IEditorCommand>> children)
+    : label_(std::move(action_label)),
+      children_(std::move(children)) {}
+
+Status CompoundCommand::execute(EditorCommandContext& ctx) {
+    size_t executed = 0;
+    for (; executed < children_.size(); ++executed) {
+        if (!children_[executed]) {
+            continue;
+        }
+        if (auto st = children_[executed]->execute(ctx); !st) {
+            for (size_t r = executed; r > 0; --r) {
+                if (children_[r - 1]) {
+                    (void)children_[r - 1]->undo(ctx);
+                }
+            }
+            return st;
+        }
+    }
+    return {};
+}
+
+Status CompoundCommand::undo(EditorCommandContext& ctx) {
+    for (size_t r = children_.size(); r > 0; --r) {
+        if (!children_[r - 1]) {
+            continue;
+        }
+        if (auto st = children_[r - 1]->undo(ctx); !st) {
+            return st;
+        }
+    }
+    return {};
+}
+
+} // namespace stratum::editor

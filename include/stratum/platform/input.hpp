@@ -33,11 +33,42 @@ enum class AxisId : uint16_t {
     Count
 };
 
+enum KeyMod : uint8_t {
+    KeyMod_None = 0,
+    KeyMod_Ctrl = 1u << 0,
+    KeyMod_Shift = 1u << 1,
+    KeyMod_Alt = 1u << 2,
+};
+
+// Standard USB HID Usage Table scancodes (identical to SDL3 SDL_Scancode values)
+// so editor shortcuts and tests stay 100% independent of SDL3 headers.
+namespace scancode {
+inline constexpr int kA = 4;
+inline constexpr int kC = 6;
+inline constexpr int kD = 7;
+inline constexpr int kS = 22;
+inline constexpr int kV = 25;
+inline constexpr int kW = 26;
+inline constexpr int kY = 28;
+inline constexpr int kZ = 29;
+inline constexpr int kEscape = 41;
+inline constexpr int kBackspace = 42;
+inline constexpr int kSpace = 44;
+inline constexpr int kDelete = 76;
+inline constexpr int kLCtrl = 224;
+inline constexpr int kLShift = 225;
+inline constexpr int kLAlt = 226;
+inline constexpr int kRCtrl = 228;
+inline constexpr int kRShift = 229;
+inline constexpr int kRAlt = 230;
+} // namespace scancode
+
 class InputSystem {
 public:
     static constexpr size_t kActionCount = static_cast<size_t>(ActionId::Count);
     static constexpr size_t kAxisCount = static_cast<size_t>(AxisId::Count);
     static constexpr size_t kMouseButtonCount = 8;
+    static constexpr size_t kMaxScancodes = 512;
 
     InputSystem() noexcept;
 
@@ -54,11 +85,21 @@ public:
     void inject_mouse_position(float x, float y) noexcept;
     void inject_mouse_button(uint8_t btn, bool pressed) noexcept;
     void inject_text_input(std::string_view text);
+    void inject_key(int scancode, bool pressed) noexcept;
+    void inject_key_mods(uint8_t mods) noexcept;
 
     [[nodiscard]] bool is_pressed(ActionId action) const noexcept;
     [[nodiscard]] bool just_pressed(ActionId action) const noexcept;
     [[nodiscard]] bool just_released(ActionId action) const noexcept;
     [[nodiscard]] float axis(AxisId axis) const noexcept;
+
+    [[nodiscard]] bool is_key_pressed(int scancode) const noexcept;
+    [[nodiscard]] bool just_key_pressed(int scancode) const noexcept;
+    [[nodiscard]] bool just_key_released(int scancode) const noexcept;
+    [[nodiscard]] uint8_t key_mods() const noexcept;
+    [[nodiscard]] bool has_mod(uint8_t mod_mask) const noexcept {
+        return (key_mods() & mod_mask) == mod_mask;
+    }
 
     [[nodiscard]] Float2 mouse_position() const noexcept { return mouse_pos_; }
     [[nodiscard]] bool is_mouse_button_pressed(uint8_t btn) const noexcept;
@@ -67,7 +108,7 @@ public:
     [[nodiscard]] std::string_view text_input() const noexcept { return text_input_; }
 
     // Live SDL3 event callbacks invoked by PlatformWindow::poll_events.
-    void on_sdl_key(int sdl_scancode, bool pressed, bool repeat) noexcept;
+    void on_sdl_key(int sdl_scancode, bool pressed, bool repeat, uint8_t mods = 0) noexcept;
     void on_sdl_mouse_button(uint8_t button, bool pressed) noexcept;
     void on_sdl_mouse_motion(float rel_x, float rel_y) noexcept;
     void on_sdl_mouse_motion(float rel_x, float rel_y, float abs_x, float abs_y) noexcept;
@@ -86,6 +127,9 @@ private:
     Float2 mouse_pos_{0.0f, 0.0f};
     std::array<bool, kMouseButtonCount> curr_mouse_buttons_{};
     std::array<bool, kMouseButtonCount> prev_mouse_buttons_{};
+    std::array<bool, kMaxScancodes> curr_keys_{};
+    std::array<bool, kMaxScancodes> prev_keys_{};
+    uint8_t key_mods_ = KeyMod_None;
     std::string text_input_;
 };
 

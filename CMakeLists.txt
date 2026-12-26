@@ -60,17 +60,10 @@ set(_stratum_subdirs
     src/scripting
     src/network
     src/runtime
+    src/editor
 )
 
 if(NOT STRATUM_NO_VULKAN)
-    list(APPEND _stratum_subdirs
-        src/render
-        src/animation
-        src/editor
-        src/cli
-        samples/orbital_foundry
-        benchmarks
-    )
     # Ensure GPU libs precede dependents (runtime/editor/cli/samples/benchmarks) in DAG order
     set(_stratum_subdirs
         src/core
@@ -101,13 +94,13 @@ list(APPEND _stratum_subdirs
     tests/scripting
     tests/network
     tests/runtime
+    tests/editor
 )
 
 if(NOT STRATUM_NO_VULKAN)
     list(APPEND _stratum_subdirs
         tests/render
         tests/animation
-        tests/editor
         tests/integration
     )
 endif()

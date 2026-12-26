@@ -485,9 +485,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.emissive_tex_id = resolved.emissive_tex_id;
         world.add_component(target, mc);
     } else if (resolved.has_mesh || se.skeleton.has_value()) {
-        if (!world.has<ecs::MaterialComponent>(target)) {
-            world.add_component(target, ecs::MaterialComponent{});
-        }
+        world.add_component(target, ecs::MaterialComponent{});
     } else if (world.has<ecs::MaterialComponent>(target)) {
         world.remove_component<ecs::MaterialComponent>(target);
     }

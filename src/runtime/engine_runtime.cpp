@@ -952,9 +952,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         anim_->update(world_, vis_dt);
     }
     ecs::propagate_transforms(world_);
-    if (audio_) {
+    if (audio_ && vis_dt > 0.0f) {
         audio_->update(world_, vis_dt);
-        if (config_.headless && vis_dt > 0.0f) {
+        if (config_.headless) {
             float mix_scratch[512 * 2]{};
             audio_->render_frames(mix_scratch, 512);
         }

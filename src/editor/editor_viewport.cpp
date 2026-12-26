@@ -299,4 +299,78 @@ PickResult EditorViewport::pick_entity(const ecs::World& world,
     return pick_entity(world, screen_to_ray(px, py, vp_w, vp_h));
 }
 
+std::vector<ecs::Entity> EditorViewport::pick_entities_in_rect(
+    const ecs::World& world,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    uint32_t vp_w,
+    uint32_t vp_h) const {
+    const float rmin_x = std::min(x0, x1);
+    const float rmax_x = std::max(x0, x1);
+    const float rmin_y = std::min(y0, y1);
+    const float rmax_y = std::max(y0, y1);
+    const float w = static_cast<float>(std::max(1u, vp_w));
+    const float h = static_cast<float>(std::max(1u, vp_h));
+    const Mat4 vp = view_proj_matrix(vp_w, vp_h);
+
+    std::vector<ecs::Entity> hits;
+    world.each<ecs::TransformComponent, ecs::MeshRendererComponent>(
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::MeshRendererComponent& mr) {
+            if (!mr.visible) {
+                return;
+            }
+            const Mat4 wm = tf.dirty
+                ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale))
+                : tf.world_matrix;
+
+            Vec3 bmin(mr.bounds_min);
+            Vec3 bmax(mr.bounds_max);
+            if (bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z) {
+                bmin = Vec3(-0.5f, -0.5f, -0.5f);
+                bmax = Vec3(0.5f, 0.5f, 0.5f);
+            }
+
+            float smin_x = std::numeric_limits<float>::max();
+            float smax_x = std::numeric_limits<float>::lowest();
+            float smin_y = std::numeric_limits<float>::max();
+            float smax_y = std::numeric_limits<float>::lowest();
+            bool any_in_front = false;
+
+            for (int c = 0; c < 8; ++c) {
+                const Vec3 lc(
+                    (c & 1) ? bmax.x : bmin.x,
+                    (c & 2) ? bmax.y : bmin.y,
+                    (c & 4) ? bmax.z : bmin.z);
+                const Vec3 wp = wm.transform_point(lc);
+                const Vec4 clip = vp * Vec4(wp, 1.0f);
+                if (clip.w <= 1e-5f) {
+                    continue;
+                }
+                const float ndc_x = clip.x / clip.w;
+                const float ndc_y = clip.y / clip.w;
+                const float ndc_z = clip.z / clip.w;
+                if (ndc_z < -0.1f || ndc_z > 1.1f) {
+                    continue;
+                }
+                const float sx = (ndc_x * 0.5f + 0.5f) * w;
+                const float sy = (ndc_y * 0.5f + 0.5f) * h;
+                smin_x = std::min(smin_x, sx);
+                smax_x = std::max(smax_x, sx);
+                smin_y = std::min(smin_y, sy);
+                smax_y = std::max(smax_y, sy);
+                any_in_front = true;
+            }
+
+            if (any_in_front &&
+                smax_x >= rmin_x && smin_x <= rmax_x &&
+                smax_y >= rmin_y && smin_y <= rmax_y) {
+                hits.push_back(e);
+            }
+        });
+
+    return hits;
+}
+
 } // namespace stratum::editor

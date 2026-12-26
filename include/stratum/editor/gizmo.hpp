@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace stratum::editor {
@@ -68,12 +69,27 @@ public:
                                      Quat gizmo_rot,
                                      float gizmo_scale) const noexcept;
 
+    [[nodiscard]] bool compute_selection_gizmo_pose(const ecs::World& world,
+                                                    std::span<const ecs::Entity> entities,
+                                                    Vec3& out_pos,
+                                                    Quat& out_rot) const noexcept;
+
     [[nodiscard]] bool begin_drag(const Ray& ray,
                                   ecs::World& world,
                                   ecs::Entity entity,
                                   Vec3 camera_pos);
 
     bool update_drag(const Ray& ray, ecs::World& world, ecs::Entity entity);
+
+    // Multi-entity gizmo drag operating around the selection centroid and applying
+    // shared translation/rotation/scale deltas to top-level selected entities.
+    [[nodiscard]] bool begin_drag_multi(const Ray& ray,
+                                        ecs::World& world,
+                                        std::span<const ecs::Entity> entities,
+                                        Vec3 camera_pos);
+
+    bool update_drag_multi(const Ray& ray, ecs::World& world);
+
     void end_drag() noexcept;
 
     [[nodiscard]] Status render(const render::OverlayRenderContext& ctx,
@@ -107,6 +123,16 @@ private:
     std::vector<GizmoVertex> vertices_;
     uint64_t tracked_cpu_bytes_ = 0;
 
+    struct DragTarget {
+        ecs::Entity entity = ecs::Entity::null();
+        Float3 start_local_pos{0.0f, 0.0f, 0.0f};
+        Quat start_local_rot{Quat::identity()};
+        Float3 start_local_scale{1.0f, 1.0f, 1.0f};
+        Vec3 start_world_pos{0.0f, 0.0f, 0.0f};
+        Mat4 parent_inv_world{Mat4::identity()};
+        bool has_parent = false;
+    };
+
     // Active drag state
     Vec3 drag_origin_world_{0.0f, 0.0f, 0.0f};
     Vec3 drag_axis_world_{1.0f, 0.0f, 0.0f};
@@ -117,6 +143,7 @@ private:
     Float3 drag_start_local_scale_{1.0f, 1.0f, 1.0f};
     Mat4 drag_parent_inv_world_{Mat4::identity()};
     bool drag_has_parent_ = false;
+    std::vector<DragTarget> multi_targets_;
     bool initialized_ = false;
 };
 

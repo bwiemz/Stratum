@@ -43,6 +43,7 @@ InputSystem::InputSystem() noexcept {
 void InputSystem::begin_frame() noexcept {
     prev_actions_ = curr_actions_;
     prev_mouse_buttons_ = curr_mouse_buttons_;
+    prev_keys_ = curr_keys_;
     axes_[static_cast<size_t>(AxisId::LookX)] = 0.0f;
     axes_[static_cast<size_t>(AxisId::LookY)] = 0.0f;
     axes_[static_cast<size_t>(AxisId::Zoom)] = 0.0f;
@@ -84,6 +85,61 @@ void InputSystem::inject_mouse_button(uint8_t btn, bool pressed) noexcept {
 
 void InputSystem::inject_text_input(std::string_view text) {
     text_input_.append(text);
+}
+
+void InputSystem::inject_key(int scancode, bool pressed) noexcept {
+    if (scancode >= 0 && static_cast<size_t>(scancode) < kMaxScancodes) {
+        curr_keys_[static_cast<size_t>(scancode)] = pressed;
+    }
+    for (size_t i = 0; i < kActionCount; ++i) {
+        if (key_bindings_[i] == scancode) {
+            curr_actions_[i] = pressed;
+        }
+    }
+}
+
+void InputSystem::inject_key_mods(uint8_t mods) noexcept {
+    key_mods_ = mods;
+}
+
+bool InputSystem::is_key_pressed(int scancode) const noexcept {
+    if (scancode < 0 || static_cast<size_t>(scancode) >= kMaxScancodes) {
+        return false;
+    }
+    return curr_keys_[static_cast<size_t>(scancode)];
+}
+
+bool InputSystem::just_key_pressed(int scancode) const noexcept {
+    if (scancode < 0 || static_cast<size_t>(scancode) >= kMaxScancodes) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(scancode);
+    return curr_keys_[idx] && !prev_keys_[idx];
+}
+
+bool InputSystem::just_key_released(int scancode) const noexcept {
+    if (scancode < 0 || static_cast<size_t>(scancode) >= kMaxScancodes) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(scancode);
+    return !curr_keys_[idx] && prev_keys_[idx];
+}
+
+uint8_t InputSystem::key_mods() const noexcept {
+    uint8_t mods = key_mods_;
+    if (curr_keys_[static_cast<size_t>(scancode::kLCtrl)] ||
+        curr_keys_[static_cast<size_t>(scancode::kRCtrl)]) {
+        mods |= KeyMod_Ctrl;
+    }
+    if (curr_keys_[static_cast<size_t>(scancode::kLShift)] ||
+        curr_keys_[static_cast<size_t>(scancode::kRShift)]) {
+        mods |= KeyMod_Shift;
+    }
+    if (curr_keys_[static_cast<size_t>(scancode::kLAlt)] ||
+        curr_keys_[static_cast<size_t>(scancode::kRAlt)]) {
+        mods |= KeyMod_Alt;
+    }
+    return mods;
 }
 
 bool InputSystem::is_pressed(ActionId action) const noexcept {
@@ -134,9 +190,13 @@ float InputSystem::axis(AxisId axis_id) const noexcept {
     return axes_[idx];
 }
 
-void InputSystem::on_sdl_key(int sdl_scancode, bool pressed, bool repeat) noexcept {
+void InputSystem::on_sdl_key(int sdl_scancode, bool pressed, bool repeat, uint8_t mods) noexcept {
+    key_mods_ = mods;
     if (repeat) {
         return;
+    }
+    if (sdl_scancode >= 0 && static_cast<size_t>(sdl_scancode) < kMaxScancodes) {
+        curr_keys_[static_cast<size_t>(sdl_scancode)] = pressed;
     }
     for (size_t i = 0; i < kActionCount; ++i) {
         if (key_bindings_[i] == sdl_scancode) {

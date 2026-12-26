@@ -819,7 +819,8 @@ STRATUM_TEST(chained_editor_failed_reload_and_fixed_step_play) {
         STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.65f, 1e-5);
         STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("Marker"));
 
-        // 3. Chain Item 0.1: Play mode fixed-step physics runs cleanly at 30 FPS (2 substeps/frame)
+        // 3. Chain Item 0.1 + Rank 5: Play mode fixed-step physics runs cleanly at 30 FPS (2 substeps/frame)
+        //    while keeping authoring scene_doc() strictly isolated and restoring pre-Play poses on Stop!
         app.set_sim_running(true);
         const auto* rb = app.world().get<ecs::RigidBodyDescComponent>(crate_handle);
         STRATUM_EXPECT_TRUE(rb != nullptr && app.physics().is_valid_body(rb->body_handle));
@@ -834,8 +835,18 @@ STRATUM_TEST(chained_editor_failed_reload_and_fixed_step_play) {
         STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(body_h).x, 10.0f, 1e-3f);
         STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(crate_handle)->position.x,
                             (60.0f * 61.0f * 0.5f) * 10.0f / 3600.0f, 1e-3f);
-        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x,
-                            (60.0f * 61.0f * 0.5f) * 10.0f / 3600.0f, 1e-3f);
+        // Rank 5 Play/Stop isolation: authoring SceneDocument MUST remain completely untouched during Play
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x, 0.0f, 1e-5f);
+
+        // Stopping Play mode restores exact pre-Play ECS transform and zero velocity
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        const ecs::Entity restored_crate = app.entity_map().entities.at("DynamicCrate");
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(restored_crate)->position.x, 0.0f, 1e-5f);
+        const auto* restored_rb = app.world().get<ecs::RigidBodyDescComponent>(restored_crate);
+        STRATUM_EXPECT_TRUE(restored_rb != nullptr);
+        if (restored_rb) {
+            STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(restored_rb->body_handle).x, 0.0f, 1e-5f);
+        }
 
         app.shutdown();
     }
@@ -1268,6 +1279,778 @@ scene "AssetBrowserScene" {
         STRATUM_EXPECT_TRUE(app.step_frame().has_value());
         STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_out).has_value());
         STRATUM_EXPECT_TRUE(fs::exists(ppm_out) && fs::file_size(ppm_out) > 1000u);
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_play_pause_step_stop_isolation_and_midplay_shutdown) {
+    TempDirGuard tmp("editor_rank5_play");
+    const fs::path scene_path = tmp.path / "play_iso.stscene";
+    const fs::path script_path = tmp.path / "mover.stscript";
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    write_text(script_path, "var count = 0.0\non_update {\n  count = count + 1.0\n  add_pos(2.0 * dt, 0.0, 0.0)\n}\n");
+    write_text(scene_path, R"stscene(
+scene "PlayIsolation" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "FallingBox" {
+    pos: [-2, 6, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5], linear_damping: 0.0 }
+  }
+  entity "ScriptedOrb" {
+    pos: [2, 1, 0]
+    mesh: "proc://sphere"
+    script: { uri: "mover.stscript", kind: "vm", enabled: true }
+    audio: { uri: "audio://sine/440", volume: 0.4, looping: true, spatial: false, playing: true }
+  }
+}
+)stscene");
+
+    const std::string orig_disk = read_all_bytes(scene_path);
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = true;
+        cfg.poll_disk = true;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.select_entity("FallingBox");
+        app.viewport().yaw = 0.72f;
+        app.viewport().pitch = 0.28f;
+        app.viewport().distance = 11.5f;
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // In Edit mode: audio voices remain silent (paused) & authoring doc matches initial state
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.play_state()), static_cast<uint8_t>(EditorPlayState::Edit));
+        STRATUM_EXPECT_FALSE(app.is_in_play_mode());
+        if (app.runtime().audio()) {
+            STRATUM_EXPECT_EQ(app.runtime().audio()->stats().active_voices, 0u);
+        }
+        const scene::SceneDocument pre_play_doc = app.scene_doc();
+
+        // Enter Play mode: mutations, undo/redo, and saving MUST be blocked
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.play_state()), static_cast<uint8_t>(EditorPlayState::Playing));
+        STRATUM_EXPECT_TRUE(app.is_in_play_mode());
+        STRATUM_EXPECT_TRUE(app.undo_stack().is_locked());
+
+        scene::SceneEntity blocked{};
+        blocked.name = "ShouldNotExist";
+        blocked.mesh = "proc://cube";
+        STRATUM_EXPECT_FALSE(app.add_entity(blocked).has_value());
+        STRATUM_EXPECT_FALSE(app.save_scene().has_value());
+        STRATUM_EXPECT_FALSE(app.undo().has_value());
+        STRATUM_EXPECT_FALSE(app.reparent_entity("ScriptedOrb", "FallingBox").has_value());
+
+        // Run 20 fixed-step frames during Play; mutate camera & selection mid-Play
+        app.select_entity("ScriptedOrb");
+        app.viewport().yaw = 1.95f;
+        for (int i = 0; i < 20; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        const ecs::Entity box_play = app.entity_map().entities.at("FallingBox");
+        const ecs::Entity orb_play = app.entity_map().entities.at("ScriptedOrb");
+        const float box_y_after_20 = app.world().get<ecs::TransformComponent>(box_play)->position.y;
+        const float orb_x_after_20 = app.world().get<ecs::TransformComponent>(orb_play)->position.x;
+        STRATUM_EXPECT_TRUE(box_y_after_20 < 5.7f);
+        STRATUM_EXPECT_TRUE(orb_x_after_20 > 2.5f);
+        STRATUM_EXPECT_TRUE(app.runtime().audio() != nullptr);
+        if (app.runtime().audio()) {
+            STRATUM_EXPECT_TRUE(app.runtime().audio()->stats().active_voices >= 1u);
+        }
+        // Strict isolation: authoring SceneDocument and disk file MUST be 100% untouched!
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        STRATUM_EXPECT_EQ(read_all_bytes(scene_path), orig_disk);
+
+        // Pause freezes simulation across frames
+        app.pause_play_mode();
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.play_state()), static_cast<uint8_t>(EditorPlayState::Paused));
+        for (int i = 0; i < 5; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(box_play)->position.y, box_y_after_20, 1e-6f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(orb_play)->position.x, orb_x_after_20, 1e-6f);
+
+        // Step advances exactly 1 fixed tick, then remains paused
+        STRATUM_EXPECT_TRUE(app.step_play_tick().has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        const float orb_x_after_step = app.world().get<ecs::TransformComponent>(orb_play)->position.x;
+        STRATUM_EXPECT_NEAR(orb_x_after_step - orb_x_after_20, 2.0f / 60.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(orb_play)->position.x, orb_x_after_step, 1e-6f);
+
+        // Stop destroys transient state and restores exact pre-Play authoring world, selection, camera & audio
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(static_cast<uint8_t>(app.play_state()), static_cast<uint8_t>(EditorPlayState::Edit));
+        STRATUM_EXPECT_FALSE(app.undo_stack().is_locked());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        STRATUM_EXPECT_EQ(read_all_bytes(scene_path), orig_disk);
+        STRATUM_EXPECT_EQ(app.selected_entity_name(), std::string("FallingBox"));
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.72f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.viewport().pitch, 0.28f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.viewport().distance, 11.5f, 1e-5f);
+
+        const ecs::Entity box_restored = app.entity_map().entities.at("FallingBox");
+        const ecs::Entity orb_restored = app.entity_map().entities.at("ScriptedOrb");
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(box_restored)->position.y, 6.0f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(orb_restored)->position.x, 2.0f, 1e-5f);
+        const auto* rb_restored = app.world().get<ecs::RigidBodyDescComponent>(box_restored);
+        STRATUM_EXPECT_TRUE(rb_restored != nullptr);
+        if (rb_restored) {
+            STRATUM_EXPECT_NEAR(app.physics().body_linear_velocity(rb_restored->body_handle).y, 0.0f, 1e-5f);
+        }
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        if (app.runtime().audio()) {
+            STRATUM_EXPECT_EQ(app.runtime().audio()->stats().active_voices, 0u);
+        }
+
+        // Second Play run starts from identical initial state and matches first 20-frame outcome!
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        for (int i = 0; i < 20; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::TransformComponent>(app.entity_map().entities.at("FallingBox"))->position.y,
+            box_y_after_20, 1e-5f);
+        STRATUM_EXPECT_NEAR(
+            app.world().get<ecs::TransformComponent>(app.entity_map().entities.at("ScriptedOrb"))->position.x,
+            orb_x_after_20, 1e-5f);
+
+        // Mid-Play shutdown MUST leak zero bytes!
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_multi_select_marquee_gizmo_shortcuts_components_reparent) {
+    TempDirGuard tmp("editor_rank5_ergo");
+    const fs::path scene_path = tmp.path / "ergo.stscene";
+    fs::create_directories(tmp.path / "assets");
+    write_text(tmp.path / "assets" / "idle.stscript", "on_update { add_pos(0.0, 0.0, 0.0) }\n");
+
+    write_text(scene_path, R"stscene(
+scene "Rank5Ergonomics" {
+  settings { gravity: [0, 0, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 1, 10], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "CrateA" {
+    pos: [-1.5, 1.0, 0.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.3, 0.2], roughness: 0.4, metallic: 0.1 }
+  }
+  entity "CrateB" {
+    pos: [1.5, 1.0, 0.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.7, 0.9], roughness: 0.4, metallic: 0.1 }
+  }
+  entity "FarOrb" {
+    pos: [24.0, 1.0, 0.0]
+    mesh: "proc://sphere"
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.0f;
+        app.viewport().distance = 10.0f;
+        app.viewport().target = Vec3(0.0f, 1.0f, 0.0f);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        const scene::SceneDocument initial_doc = app.scene_doc();
+
+        // 1. Viewport Ctrl-click multi-selection toggle
+        const Float2 px_a = project_world_to_screen(app.viewport(), Vec3(-1.5f, 1.0f, 0.0f), 1280u, 720u);
+        const Float2 px_b = project_world_to_screen(app.viewport(), Vec3(1.5f, 1.0f, 0.0f), 1280u, 720u);
+
+        app.input().inject_key_mods(platform::KeyMod_None);
+        app.input().inject_mouse_position(px_a.x, px_a.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.selected_count(), 1u);
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateA"));
+
+        app.input().inject_key_mods(platform::KeyMod_Ctrl);
+        app.input().inject_mouse_position(px_b.x, px_b.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.selected_count(), 2u);
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateA"));
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateB"));
+
+        // Ctrl-click CrateA again -> toggles CrateA off
+        app.input().inject_mouse_position(px_a.x, px_a.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_key_mods(platform::KeyMod_None);
+        STRATUM_EXPECT_EQ(app.selected_count(), 1u);
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateB"));
+
+        // 2. Viewport Marquee box selection (drag over CrateA + CrateB, excluding FarOrb)
+        app.clear_selection();
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const float box_x0 = std::min(px_a.x, px_b.x) - 100.0f;
+        const float box_y0 = std::min(px_a.y, px_b.y) - 100.0f;
+        const float box_x1 = std::max(px_a.x, px_b.x) + 100.0f;
+        const float box_y1 = std::max(px_a.y, px_b.y) + 100.0f;
+        app.input().inject_mouse_position(box_x0, box_y0);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_position(box_x1, box_y1);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.selected_count(), 2u);
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateA"));
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("CrateB"));
+        STRATUM_EXPECT_FALSE(app.is_entity_selected("FarOrb"));
+
+        // 3. Multi-entity gizmo Translate X drag across 3 frames -> coalesced into 1 Undo step!
+        const Vec3 centroid(0.0f, 1.0f, 0.0f);
+        const float gscale = app.gizmo().compute_scale(centroid, app.viewport().camera_position());
+        const Float2 gx0 = project_world_to_screen(app.viewport(), centroid + Vec3(0.55f * gscale, 0.0f, 0.0f), 1280u, 720u);
+        const Float2 gx1 = project_world_to_screen(app.viewport(), centroid + Vec3(0.55f * gscale + 0.8f, 0.0f, 0.0f), 1280u, 720u);
+        const Float2 gx2 = project_world_to_screen(app.viewport(), centroid + Vec3(0.55f * gscale + 1.6f, 0.0f, 0.0f), 1280u, 720u);
+
+        const size_t undo_before_drag = app.undo_stack().undo_count();
+        app.input().inject_mouse_position(gx0.x, gx0.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.gizmo().dragging);
+
+        app.input().inject_mouse_position(gx1.x, gx1.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_position(gx2.x, gx2.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.gizmo().dragging);
+
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), undo_before_drag + 1u);
+        const float ax_after = app.scene_doc().entities[0].pos.x;
+        const float bx_after = app.scene_doc().entities[1].pos.x;
+        STRATUM_EXPECT_TRUE(ax_after > -1.5f + 1.0f);
+        STRATUM_EXPECT_NEAR((bx_after - 1.5f), (ax_after - (-1.5f)), 1e-3f);
+
+        // Helper for synthetic keyboard shortcut press+release
+        auto press_shortcut = [&](uint8_t mods, uint16_t sc) {
+            app.input().inject_key_mods(mods);
+            app.input().inject_key(sc, true);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+            app.input().inject_key(sc, false);
+            app.input().inject_key_mods(platform::KeyMod_None);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        };
+
+        // 4. Ctrl+Z reverts BOTH entities in 1 undo step; Ctrl+Shift+Z redoes BOTH!
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kZ);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, -1.5f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x, 1.5f, 1e-4f);
+
+        press_shortcut(static_cast<uint8_t>(platform::KeyMod_Ctrl | platform::KeyMod_Shift),
+                       platform::scancode::kZ);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, ax_after, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x, bx_after, 1e-4f);
+
+        // 5. Ctrl+D duplicates selection; Ctrl+Z undoes; Ctrl+Y redoes; Delete removes; Ctrl+Z restores
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kD);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 5u);
+        STRATUM_EXPECT_EQ(app.selected_count(), 2u);
+
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kZ);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 3u);
+
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kY);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 5u);
+
+        // Ctrl+C / Ctrl+V clipboard copy/paste + Delete
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kC);
+        STRATUM_EXPECT_EQ(app.clipboard().size(), 2u);
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kV);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 7u);
+
+        press_shortcut(platform::KeyMod_None, platform::scancode::kDelete);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 5u);
+
+        // 6. Keyboard shortcut gating when text_input has focus (`ui_.wants_keyboard() == true`)
+        app.input().inject_mouse_position(70.0f, 73.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.ui().wants_keyboard());
+
+        const size_t count_before_gated = app.scene_doc().entities.size();
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kZ);
+        press_shortcut(platform::KeyMod_None, platform::scancode::kDelete);
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), count_before_gated);
+
+        // Click empty viewport area to blur text input
+        app.input().inject_mouse_position(900.0f, 100.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.ui().wants_keyboard());
+
+        // 7. Inspector component +Add / Reset / Remove + Camera/Light + Hierarchy reparent & cycle reject
+        app.select_entity("CrateA");
+        STRATUM_EXPECT_TRUE(app.add_component_to_selected(ComponentKind::Physics).has_value());
+        STRATUM_EXPECT_TRUE(app.add_component_to_selected(ComponentKind::Audio).has_value());
+        STRATUM_EXPECT_TRUE(app.add_component_to_selected(ComponentKind::Script, "assets/idle.stscript").has_value());
+        STRATUM_EXPECT_TRUE(app.add_component_to_selected(ComponentKind::Network).has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].physics.has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].audio.has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].script.has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].network.has_value());
+
+        STRATUM_EXPECT_TRUE(app.reset_selected_transform().has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, 0.0f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.reset_selected_component(ComponentKind::Material).has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->albedo.x, 1.0f, 1e-5f);
+
+        STRATUM_EXPECT_TRUE(app.remove_component_from_selected(ComponentKind::Network).has_value());
+        STRATUM_EXPECT_FALSE(app.scene_doc().entities[0].network.has_value());
+
+        scene::SceneCamera cam2{};
+        cam2.name = "SideCam";
+        cam2.primary = false;
+        STRATUM_EXPECT_TRUE(app.add_scene_camera(cam2).has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 2u);
+        STRATUM_EXPECT_TRUE(app.remove_scene_camera("SideCam").has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 1u);
+
+        scene::SceneLight fill{};
+        fill.name = "FillLight";
+        STRATUM_EXPECT_TRUE(app.add_scene_light(fill).has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 2u);
+        STRATUM_EXPECT_TRUE(app.remove_scene_light("FillLight").has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 1u);
+
+        // Reparent CrateB under CrateA + reject cyclic reparent CrateA under CrateB
+        STRATUM_EXPECT_TRUE(app.reparent_entity("CrateB", "CrateA").has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities[1].parent, std::string("CrateA"));
+        STRATUM_EXPECT_FALSE(app.reparent_entity("CrateA", "CrateB").has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities[0].parent, std::string(""));
+        STRATUM_EXPECT_TRUE(app.reparent_entity("CrateB", "").has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities[1].parent, std::string(""));
+
+        // Undo ALL edits back to exact initial SceneDocument!
+        while (app.can_undo()) {
+            STRATUM_EXPECT_TRUE(app.undo().has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.scene_doc() == initial_doc);
+
+        // Ctrl+S saves cleanly to disk
+        press_shortcut(platform::KeyMod_Ctrl, platform::scancode::kS);
+        STRATUM_EXPECT_EQ(app.status_message(), std::string("Saved scene"));
+        STRATUM_EXPECT_FALSE(app.sync().is_dirty());
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_crash_safe_autosave_recovery_and_discard) {
+    TempDirGuard tmp("editor_rank5_autosave");
+    const fs::path scene_path = tmp.path / "recoverable.stscene";
+    const fs::path autosave_path = LiveSceneSync::autosave_path_for(scene_path);
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    write_text(scene_path, R"stscene(
+scene "AutosaveDemo" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.12, 0.14] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "OriginalCube" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+    const std::string orig_disk = read_all_bytes(scene_path);
+
+    // Session 1: make unsaved edits with auto_save=false, then shut down dirty (simulates crash)
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_FALSE(app.has_pending_recovery());
+
+        scene::SceneEntity added{};
+        added.name = "RecoveredBox";
+        added.pos = {3.5f, 2.0f, -1.0f};
+        added.mesh = "proc://sphere";
+        STRATUM_EXPECT_TRUE(app.add_entity(added).has_value());
+        STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+        STRATUM_EXPECT_EQ(read_all_bytes(scene_path), orig_disk);
+        STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+
+        // Dirty shutdown preserves .autosave sidecar for crash recovery
+        app.shutdown();
+    }
+    STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+    STRATUM_EXPECT_EQ(read_all_bytes(scene_path), orig_disk);
+
+    // Session 2: reopen -> detect pending recovery -> recover -> save removes .autosave
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.has_pending_recovery());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 1u);
+
+        STRATUM_EXPECT_TRUE(app.recover_autosave().has_value());
+        STRATUM_EXPECT_FALSE(app.has_pending_recovery());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 2u);
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredBox"));
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[1].pos.x, 3.5f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+
+        // Saving commits recovered scene to disk and deletes .autosave
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+        STRATUM_EXPECT_FALSE(fs::exists(autosave_path));
+        STRATUM_EXPECT_FALSE(app.sync().is_dirty());
+
+        // Make another unsaved edit and leave dirty on shutdown to test Discard in Session 3
+        scene::SceneEntity temp{};
+        temp.name = "DiscardMe";
+        temp.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app.add_entity(temp).has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+        app.shutdown();
+    }
+    STRATUM_EXPECT_TRUE(fs::exists(autosave_path));
+
+    // Session 3: reopen -> discard pending autosave -> clean shutdown leaves zero sidecar
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.has_pending_recovery());
+
+        app.discard_autosave();
+        STRATUM_EXPECT_FALSE(app.has_pending_recovery());
+        STRATUM_EXPECT_FALSE(fs::exists(autosave_path));
+        STRATUM_EXPECT_EQ(app.scene_doc().entities.size(), 2u);
+        STRATUM_EXPECT_FALSE(app.entity_map().entities.contains("DiscardMe"));
+
+        app.shutdown();
+    }
+    STRATUM_EXPECT_FALSE(fs::exists(autosave_path));
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_verifier_regressions_drag_coalescing_dnd_material_reimport) {
+    TempDirGuard tmp("editor_rank5_reg");
+    const fs::path scene_path = tmp.path / "reg.stscene";
+    fs::create_directories(tmp.path / "assets");
+
+    {
+        const std::string hdr = "P6\n16 16\n255\n";
+        std::vector<uint8_t> tex(hdr.begin(), hdr.end());
+        for (int i = 0; i < 256; ++i) {
+            tex.push_back(220u);
+            tex.push_back(80u);
+            tex.push_back(40u);
+        }
+        std::ofstream ofs(tmp.path / "assets" / "brick.ppm", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(tex.data()), static_cast<std::streamsize>(tex.size()));
+    }
+
+    write_text(scene_path, R"stscene(
+scene "Rank5Regressions" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 1, 8], look_at: [0, 1, 0] }
+  camera "ExtraCam" { pos: [3, 4, 9], look_at: [0, 1, 0], primary: false }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  light "Fill" { type: directional, dir: [0.5, -0.5, 0.2], intensity: 1.0 }
+  entity "RowA" {
+    pos: [0.0, 1.0, 0.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.85, 0.3], roughness: 0.25, metallic: 0.9, emissive: 2.5, albedo_tex: "assets/brick.ppm" }
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5], linear_damping: 0.0 }
+  }
+  entity "RowB" {
+    pos: [4.0, 1.0, 0.0]
+    mesh: "proc://sphere"
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.0f;
+        app.viewport().distance = 8.0f;
+        app.viewport().target = Vec3(0.0f, 1.0f, 0.0f);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // Regression #1: Gizmo drag away to +2 then back to origin before release MUST sync doc+world & leave no stale undo entry
+        app.select_entity("RowA");
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const Vec3 origin_pos(0.0f, 1.0f, 0.0f);
+        const float gscale = app.gizmo().compute_scale(origin_pos, app.viewport().camera_position());
+        const Float2 px0 = project_world_to_screen(app.viewport(), origin_pos + Vec3(0.55f * gscale, 0.0f, 0.0f), 1280u, 720u);
+        const Float2 px2 = project_world_to_screen(app.viewport(), origin_pos + Vec3(0.55f * gscale + 2.0f, 0.0f, 0.0f), 1280u, 720u);
+
+        const size_t undo_before_roundtrip = app.undo_stack().undo_count();
+        app.input().inject_mouse_position(px0.x, px0.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.gizmo().dragging);
+
+        app.input().inject_mouse_position(px2.x, px2.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].pos.x > 1.5f);
+
+        // Drag back to exact start point and release
+        app.input().inject_mouse_position(px0.x, px0.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.gizmo().dragging);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, 0.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(app.selected_entity())->position.x, 0.0f, 1e-4f);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), undo_before_roundtrip);
+
+        // Regression #6: Pressing Ctrl+Z mid-gizmo-drag while holding LMB cancels drag & stays reverted
+        app.input().inject_mouse_position(px0.x, px0.y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.gizmo().dragging);
+        app.input().inject_mouse_position(px2.x, px2.y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].pos.x > 1.5f);
+
+        // While LMB is STILL held at px2, press Ctrl+Z
+        app.input().inject_key_mods(platform::KeyMod_Ctrl);
+        app.input().inject_key(platform::scancode::kZ, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_key(platform::scancode::kZ, false);
+        app.input().inject_key_mods(platform::KeyMod_None);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.gizmo().dragging);
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].pos.x, 0.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(app.selected_entity())->position.x, 0.0f, 1e-4f);
+
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+
+        // Regression #2: Back-to-back checkbox clicks NEVER coalesce; back-to-back slider drags without idle frame produce 2 undo steps
+        // Inspector panel: px = 1280 - 280 = 1000, x = 1010, full_w = 256.
+        // view_y = 60, y starts at 64: header(+18=82), Transform(+22=104), pos(+26=130), rot(+26=156), scl(+28=184) -> insp_vis is y=184..206!
+        const float vis_x = 1040.0f;
+        const float vis_y = 195.0f;
+        const size_t undo_before_vis = app.undo_stack().undo_count();
+        // Click 1: true -> false
+        app.input().inject_mouse_position(vis_x, vis_y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_FALSE(app.scene_doc().entities[0].visible);
+        // Click 2 immediately on next frame (no idle frame): false -> true
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].visible);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), undo_before_vis + 2u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_FALSE(app.scene_doc().entities[0].visible);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_TRUE(app.scene_doc().entities[0].visible);
+
+        // mat_r slider: vis(+28=212), Mesh(+22=234), Material(+22=256) -> mat_r is y=256..276, x=1010..1266
+        const float sl_y = 266.0f;
+        const size_t undo_before_sl = app.undo_stack().undo_count();
+        // Drag 1 (2 frames -> 1 coalesced step)
+        app.input().inject_mouse_position(1060.0f, sl_y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_position(1120.0f, sl_y);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        const float r_after_drag1 = app.scene_doc().entities[0].material->albedo.x;
+        // Drag 2 immediately (no idle frame between!) -> MUST push a separate 2nd undo step!
+        app.input().inject_mouse_position(1230.0f, sl_y);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), undo_before_sl + 2u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->albedo.x, r_after_drag1, 1e-4f);
+
+        // Regression #3: Hierarchy 2-frame drag-and-drop reparent (RowB -> RowA, then RowB -> root header)
+        // Hierarchy rows: y = 32 + 30 + 28 = 90; RowA is y=90..112, RowB is y=112..134; root header is y=32..58.
+        app.input().inject_mouse_position(80.0f, 122.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_position(80.0f, 100.0f);
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities[1].parent, std::string("RowA"));
+
+        // 2-frame drag back to root header unparents RowB cleanly
+        app.input().inject_mouse_position(80.0f, 122.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_position(80.0f, 44.0f);
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().entities[1].parent, std::string(""));
+
+        // Regression #5: reimport_selected_asset() MUST be blocked during Play mode and NOT snap falling bodies
+        const auto* brick_rec = app.asset_database().find_by_path("assets/brick.ppm");
+        STRATUM_EXPECT_TRUE(brick_rec != nullptr);
+        if (brick_rec) {
+            app.select_asset(brick_rec->uuid);
+            STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+            for (int i = 0; i < 15; ++i) {
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            }
+            const ecs::Entity rowa_play = app.entity_map().entities.at("RowA");
+            const float y_falling = app.world().get<ecs::TransformComponent>(rowa_play)->position.y;
+            STRATUM_EXPECT_TRUE(y_falling < 0.8f);
+            STRATUM_EXPECT_FALSE(app.reimport_selected_asset(assets::TextureCompression::BC3, true).has_value());
+            STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(rowa_play)->position.y, y_falling, 1e-5f);
+            STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        }
+
+        // Regression #4: Removing Material component on a mesh entity MUST reset ECS MaterialComponent to defaults
+        app.select_entity("RowA");
+        const ecs::Entity rowa_ent = app.selected_entity();
+        STRATUM_EXPECT_TRUE(app.world().get<ecs::MaterialComponent>(rowa_ent)->metallic > 0.5f);
+        STRATUM_EXPECT_TRUE(app.remove_component_from_selected(ComponentKind::Material).has_value());
+        STRATUM_EXPECT_FALSE(app.scene_doc().entities[0].material.has_value());
+        const auto* mc_after = app.world().get<ecs::MaterialComponent>(rowa_ent);
+        STRATUM_EXPECT_TRUE(mc_after != nullptr);
+        if (mc_after) {
+            STRATUM_EXPECT_NEAR(mc_after->base_color.x, 1.0f, 1e-5f);
+            STRATUM_EXPECT_NEAR(mc_after->base_color.y, 1.0f, 1e-5f);
+            STRATUM_EXPECT_NEAR(mc_after->base_color.z, 1.0f, 1e-5f);
+            STRATUM_EXPECT_NEAR(mc_after->metallic, 0.0f, 1e-5f);
+            STRATUM_EXPECT_NEAR(mc_after->emissive, 0.0f, 1e-5f);
+            STRATUM_EXPECT_EQ(mc_after->albedo_tex_id, 0ULL);
+        }
+
+        // Regression #7: Inspector no-selection UI per-camera / per-light Remove buttons work & are undoable
+        app.clear_selection();
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        // No-selection layout: view_y=60, y=64; title(+18=82), +Add buttons(+28=110), "Cameras (2)"(+18=128),
+        // cam 0 ("MainCam") y=128..146, cam 1 ("ExtraCam") y=150..168, Remove button x = 1010 + 256 - 56 = 1210..1266.
+        app.input().inject_mouse_position(1235.0f, 159.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 1u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 2u);
+
+        // Lights section: after 2 cams (128+44=172), +6=178 ("Lights (2)"), +18=196:
+        // lgt 0 ("Sun") y=196..214, lgt 1 ("Fill") y=218..236.
+        app.input().inject_mouse_position(1235.0f, 227.0f);
+        app.input().inject_mouse_button(1, true);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        app.input().inject_mouse_button(1, false);
+        STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 1u);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 2u);
+
+        // Regression #7b: Clicking +Add Camera / +Add Light repeatedly (and add-delete-add) generates unique names
+        // +Add Camera button: x=1010..1132.88, y=82..104; +Add Light button: x=1143.12..1266, y=82..104.
+        auto click_btn = [&](float bx, float by) {
+            app.input().inject_mouse_position(bx, by);
+            app.input().inject_mouse_button(1, true);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+            app.input().inject_mouse_button(1, false);
+            STRATUM_EXPECT_TRUE(app.step_frame().has_value());
+        };
+        click_btn(1070.0f, 93.0f); // +Add Camera -> Camera_1
+        click_btn(1070.0f, 93.0f); // +Add Camera -> Camera_2
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 4u);
+        STRATUM_EXPECT_TRUE(app.remove_scene_camera("Camera_1").has_value());
+        click_btn(1070.0f, 93.0f); // add-delete-add skips Camera_2 and picks free name without collision!
+        STRATUM_EXPECT_EQ(app.scene_doc().cameras.size(), 4u);
+
+        click_btn(1200.0f, 93.0f); // +Add Light in scene with existing "Sun" -> Light_1
+        click_btn(1200.0f, 93.0f); // +Add Light -> Light_2
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 4u);
+        STRATUM_EXPECT_TRUE(app.remove_scene_light("Light_1").has_value());
+        click_btn(1200.0f, 93.0f); // add-delete-add never collides
+        STRATUM_EXPECT_EQ(app.scene_doc().lights.size(), 4u);
 
         app.shutdown();
     }

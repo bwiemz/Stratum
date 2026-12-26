@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 
 namespace stratum::editor {
 
@@ -426,6 +427,8 @@ void TransformGizmo::shutdown() noexcept {
 
     vertices_.clear();
     vertices_.shrink_to_fit();
+    multi_targets_.clear();
+    multi_targets_.shrink_to_fit();
     overlay_color_fmt_ = VK_FORMAT_UNDEFINED;
     depth_color_fmt_ = VK_FORMAT_UNDEFINED;
     depth_fmt_ = VK_FORMAT_UNDEFINED;
@@ -615,6 +618,234 @@ bool TransformGizmo::update_drag(const Ray& ray, ecs::World& world, ecs::Entity 
 void TransformGizmo::end_drag() noexcept {
     dragging = false;
     active_axis = GizmoAxis::None;
+    multi_targets_.clear();
+}
+
+bool TransformGizmo::compute_selection_gizmo_pose(const ecs::World& world,
+                                                  std::span<const ecs::Entity> entities,
+                                                  Vec3& out_pos,
+                                                  Quat& out_rot) const noexcept {
+    Vec3 sum = Vec3::zero();
+    uint32_t count = 0;
+    Quat single_rot = Quat::identity();
+
+    for (ecs::Entity e : entities) {
+        if (!world.is_alive(e)) {
+            continue;
+        }
+        const auto* tf = world.get<ecs::TransformComponent>(e);
+        if (!tf) {
+            continue;
+        }
+        const Mat4 wm = tf->dirty
+            ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
+            : tf->world_matrix;
+        sum += wm.cols[3].xyz();
+        if (count == 0) {
+            single_rot = tf->rotation;
+        }
+        ++count;
+    }
+
+    if (count == 0) {
+        return false;
+    }
+    out_pos = sum / static_cast<float>(count);
+    out_rot = (count == 1) ? single_rot : Quat::identity();
+    return true;
+}
+
+bool TransformGizmo::begin_drag_multi(const Ray& ray,
+                                      ecs::World& world,
+                                      std::span<const ecs::Entity> entities,
+                                      Vec3 camera_pos) {
+    if (entities.empty()) {
+        return false;
+    }
+
+    Vec3 gizmo_pos = Vec3::zero();
+    Quat gizmo_rot = Quat::identity();
+    if (!compute_selection_gizmo_pose(world, entities, gizmo_pos, gizmo_rot)) {
+        return false;
+    }
+
+    const float gscale = compute_scale(gizmo_pos, camera_pos);
+    if (active_axis == GizmoAxis::None) {
+        active_axis = hit_test(ray, gizmo_pos, gizmo_rot, gscale);
+    }
+    if (active_axis == GizmoAxis::None) {
+        return false;
+    }
+
+    std::unordered_set<uint64_t> selected_packed;
+    selected_packed.reserve(entities.size());
+    for (ecs::Entity e : entities) {
+        if (world.is_alive(e)) {
+            selected_packed.insert(e.packed());
+        }
+    }
+
+    multi_targets_.clear();
+    multi_targets_.reserve(entities.size());
+    for (ecs::Entity e : entities) {
+        if (!world.is_alive(e)) {
+            continue;
+        }
+        const auto* tf = world.get<ecs::TransformComponent>(e);
+        if (!tf) {
+            continue;
+        }
+
+        // Skip descendants whose ancestor is also in the selection so parent+child
+        // do not receive double translation/rotation.
+        bool ancestor_selected = false;
+        if (const auto* hc = world.get<ecs::HierarchyComponent>(e)) {
+            ecs::Entity cur = hc->parent;
+            uint32_t hops = 0;
+            while (cur.is_valid() && world.is_alive(cur) && hops < 64u) {
+                if (selected_packed.contains(cur.packed())) {
+                    ancestor_selected = true;
+                    break;
+                }
+                const auto* phc = world.get<ecs::HierarchyComponent>(cur);
+                cur = phc ? phc->parent : ecs::Entity::null();
+                ++hops;
+            }
+        }
+        if (ancestor_selected) {
+            continue;
+        }
+
+        const Mat4 wm = tf->dirty
+            ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
+            : tf->world_matrix;
+        DragTarget tgt{};
+        tgt.entity = e;
+        tgt.start_local_pos = tf->position;
+        tgt.start_local_rot = tf->rotation;
+        tgt.start_local_scale = tf->scale;
+        tgt.start_world_pos = wm.cols[3].xyz();
+        tgt.parent_inv_world = Mat4::identity();
+        tgt.has_parent = false;
+        if (const auto* hc = world.get<ecs::HierarchyComponent>(e)) {
+            if (hc->parent.is_valid() && world.is_alive(hc->parent)) {
+                if (const auto* ptf = world.get<ecs::TransformComponent>(hc->parent)) {
+                    const Mat4 pwm = ptf->dirty
+                        ? Mat4::trs(Vec3(ptf->position), ptf->rotation, Vec3(ptf->scale))
+                        : ptf->world_matrix;
+                    tgt.parent_inv_world = pwm.inverse();
+                    tgt.has_parent = true;
+                }
+            }
+        }
+        multi_targets_.push_back(tgt);
+    }
+
+    if (multi_targets_.empty()) {
+        active_axis = GizmoAxis::None;
+        return false;
+    }
+
+    dragging = true;
+    drag_origin_world_ = gizmo_pos;
+    drag_axis_world_ = normalize(gizmo_rot.rotate(axis_unit_vector(active_axis)));
+
+    if (mode == GizmoMode::Rotate) {
+        drag_plane_normal_ = drag_axis_world_;
+    } else {
+        const Vec3 view_dir = normalize(camera_pos - drag_origin_world_);
+        Vec3 tangent = cross(drag_axis_world_, view_dir);
+        if (length_sq(tangent) < 1e-6f) {
+            Vec3 alt = (std::abs(drag_axis_world_.y) < 0.9f) ? Vec3::unit_y() : Vec3::unit_x();
+            tangent = cross(drag_axis_world_, alt);
+        }
+        drag_plane_normal_ = normalize(cross(tangent, drag_axis_world_));
+    }
+
+    float hit_t = 0.0f;
+    if (!intersect_ray_plane(ray, drag_origin_world_, drag_plane_normal_, hit_t, drag_start_hit_)) {
+        drag_start_hit_ = drag_origin_world_;
+    }
+    return true;
+}
+
+bool TransformGizmo::update_drag_multi(const Ray& ray, ecs::World& world) {
+    if (!dragging || active_axis == GizmoAxis::None || multi_targets_.empty()) {
+        return false;
+    }
+
+    float hit_t = 0.0f;
+    Vec3 curr_hit{};
+    if (!intersect_ray_plane(ray, drag_origin_world_, drag_plane_normal_, hit_t, curr_hit)) {
+        return false;
+    }
+
+    if (mode == GizmoMode::Translate) {
+        float axis_delta = dot(curr_hit - drag_start_hit_, drag_axis_world_);
+        if (snap_enabled && translate_snap > 1e-4f) {
+            axis_delta = std::round(axis_delta / translate_snap) * translate_snap;
+        }
+        const Vec3 world_delta = drag_axis_world_ * axis_delta;
+        for (const DragTarget& tgt : multi_targets_) {
+            if (!world.is_alive(tgt.entity)) continue;
+            auto* tf = world.get<ecs::TransformComponent>(tgt.entity);
+            if (!tf) continue;
+            const Vec3 local_delta = tgt.has_parent
+                ? tgt.parent_inv_world.transform_vector(world_delta)
+                : world_delta;
+            tf->position = (Vec3(tgt.start_local_pos) + local_delta).to_float3();
+            tf->dirty = true;
+        }
+    } else if (mode == GizmoMode::Scale) {
+        float delta_s = dot(curr_hit - drag_start_hit_, drag_axis_world_);
+        if (snap_enabled && scale_snap > 1e-4f) {
+            delta_s = std::round(delta_s / scale_snap) * scale_snap;
+        }
+        for (const DragTarget& tgt : multi_targets_) {
+            if (!world.is_alive(tgt.entity)) continue;
+            auto* tf = world.get<ecs::TransformComponent>(tgt.entity);
+            if (!tf) continue;
+            Float3 s = tgt.start_local_scale;
+            if (active_axis == GizmoAxis::X) s.x = std::max(0.01f, s.x + delta_s);
+            if (active_axis == GizmoAxis::Y) s.y = std::max(0.01f, s.y + delta_s);
+            if (active_axis == GizmoAxis::Z) s.z = std::max(0.01f, s.z + delta_s);
+            tf->scale = s;
+            tf->dirty = true;
+        }
+    } else if (mode == GizmoMode::Rotate) {
+        const Vec3 v0 = drag_start_hit_ - drag_origin_world_;
+        const Vec3 v1 = curr_hit - drag_origin_world_;
+        if (length_sq(v0) > 1e-8f && length_sq(v1) > 1e-8f) {
+            const Vec3 n0 = normalize(v0);
+            const Vec3 n1 = normalize(v1);
+            float angle = std::atan2(dot(drag_axis_world_, cross(n0, n1)), dot(n0, n1));
+            if (snap_enabled && rotate_snap_deg > 1e-4f) {
+                const float step = radians(rotate_snap_deg);
+                angle = std::round(angle / step) * step;
+            }
+            const Quat dq_world = Quat::from_axis_angle(drag_axis_world_, angle);
+            for (const DragTarget& tgt : multi_targets_) {
+                if (!world.is_alive(tgt.entity)) continue;
+                auto* tf = world.get<ecs::TransformComponent>(tgt.entity);
+                if (!tf) continue;
+                const Vec3 offset = tgt.start_world_pos - drag_origin_world_;
+                const Vec3 rotated_world = drag_origin_world_ + dq_world.rotate(offset);
+                const Vec3 world_delta = rotated_world - tgt.start_world_pos;
+                const Vec3 local_delta = tgt.has_parent
+                    ? tgt.parent_inv_world.transform_vector(world_delta)
+                    : world_delta;
+                const Vec3 rot_axis = tgt.has_parent
+                    ? normalize(tgt.parent_inv_world.transform_vector(drag_axis_world_))
+                    : drag_axis_world_;
+                tf->position = (Vec3(tgt.start_local_pos) + local_delta).to_float3();
+                tf->rotation = (Quat::from_axis_angle(rot_axis, angle) * tgt.start_local_rot).normalized();
+                tf->dirty = true;
+            }
+        }
+    }
+
+    ecs::propagate_transforms(world);
+    return true;
 }
 
 void TransformGizmo::build_geometry(Vec3 gizmo_pos, Quat gizmo_rot, float scale) {

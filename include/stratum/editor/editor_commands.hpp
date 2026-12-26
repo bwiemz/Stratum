@@ -1,0 +1,288 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/scene/scene.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace stratum::editor {
+
+// Pure-CPU execution context for transactional editor commands.
+// Works both in CPU-only builds (direct StagedScene commit against SceneDocument + World)
+// and in EditorApp (via `commit_doc` routed through EngineRuntime::load_scene_document_transactional).
+struct EditorCommandContext {
+    scene::SceneDocument* doc = nullptr;
+    ecs::World* world = nullptr;
+    assets::AssetRegistry* assets = nullptr;
+    scene::EntityMap* entity_map = nullptr;
+    std::filesystem::path base_dir{};
+
+    // Optional full-subsystem transactional commit callback (used by EditorApp).
+    // If unset, commands commit directly against doc + (world, assets, entity_map) via StagedScene.
+    std::function<Status(const scene::SceneDocument& next_doc)> commit_doc;
+
+    // Optional selection list updated by add/delete/duplicate/paste commands if provided.
+    std::vector<std::string>* selected_names = nullptr;
+};
+
+[[nodiscard]] std::string generate_unique_entity_name(const scene::SceneDocument& doc,
+                                                      std::string_view base);
+
+[[nodiscard]] std::vector<scene::SceneEntity> collect_subtree_entities(
+    const scene::SceneDocument& doc,
+    const std::vector<std::string>& root_names);
+
+[[nodiscard]] bool would_create_hierarchy_cycle(const scene::SceneDocument& doc,
+                                                std::string_view child_name,
+                                                std::string_view new_parent_name) noexcept;
+
+class IEditorCommand {
+public:
+    virtual ~IEditorCommand() = default;
+
+    [[nodiscard]] virtual Status execute(EditorCommandContext& ctx) = 0;
+    [[nodiscard]] virtual Status undo(EditorCommandContext& ctx) = 0;
+    [[nodiscard]] virtual bool try_merge(const IEditorCommand& /*next*/) { return false; }
+    [[nodiscard]] virtual std::string label() const = 0;
+};
+
+class UndoStack {
+public:
+    static constexpr size_t kMaxUndoDepth = 256;
+
+    [[nodiscard]] Status execute_and_push(std::unique_ptr<IEditorCommand> cmd,
+                                          EditorCommandContext& ctx);
+    [[nodiscard]] Status undo(EditorCommandContext& ctx);
+    [[nodiscard]] Status redo(EditorCommandContext& ctx);
+
+    [[nodiscard]] bool can_undo() const noexcept { return !locked_ && !undo_stack_.empty(); }
+    [[nodiscard]] bool can_redo() const noexcept { return !locked_ && !redo_stack_.empty(); }
+    [[nodiscard]] size_t undo_count() const noexcept { return undo_stack_.size(); }
+    [[nodiscard]] size_t redo_count() const noexcept { return redo_stack_.size(); }
+    [[nodiscard]] std::string undo_label() const;
+    [[nodiscard]] std::string redo_label() const;
+
+    void set_locked(bool locked) noexcept { locked_ = locked; }
+    [[nodiscard]] bool is_locked() const noexcept { return locked_; }
+
+    [[nodiscard]] uint64_t begin_merge_group() noexcept;
+    void end_merge_group() noexcept { active_merge_token_ = 0; }
+    [[nodiscard]] uint64_t active_merge_token() const noexcept { return active_merge_token_; }
+    void discard_top_undo() noexcept;
+
+    void clear() noexcept;
+
+private:
+    std::vector<std::unique_ptr<IEditorCommand>> undo_stack_;
+    std::vector<std::unique_ptr<IEditorCommand>> redo_stack_;
+    uint64_t next_merge_token_ = 1;
+    uint64_t active_merge_token_ = 0;
+    bool locked_ = false;
+};
+
+class AddEntityCommand final : public IEditorCommand {
+public:
+    explicit AddEntityCommand(scene::SceneEntity entity);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return "Add " + entity_.name; }
+    [[nodiscard]] const std::string& entity_name() const noexcept { return entity_.name; }
+
+private:
+    scene::SceneEntity entity_;
+    std::vector<std::string> prev_selection_;
+};
+
+class DeleteEntitiesCommand final : public IEditorCommand {
+public:
+    explicit DeleteEntitiesCommand(std::vector<std::string> names,
+                                   bool include_descendants = false);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override;
+    [[nodiscard]] const std::vector<std::string>& deleted_names() const noexcept { return deleted_names_; }
+
+private:
+    struct SavedEntity {
+        size_t original_index = 0;
+        scene::SceneEntity entity;
+    };
+    struct ReparentedChild {
+        std::string child_name;
+        std::string previous_parent;
+    };
+
+    std::vector<std::string> requested_names_;
+    bool include_descendants_ = false;
+    std::vector<std::string> deleted_names_;
+    std::vector<SavedEntity> saved_entities_;
+    std::vector<ReparentedChild> reparented_children_;
+    std::vector<std::string> prev_selection_;
+    bool captured_ = false;
+};
+
+struct EntityTransformDelta {
+    std::string name;
+    Float3 before_pos{0.0f, 0.0f, 0.0f};
+    Float3 before_rot{0.0f, 0.0f, 0.0f};
+    Float3 before_scale{1.0f, 1.0f, 1.0f};
+    Float3 after_pos{0.0f, 0.0f, 0.0f};
+    Float3 after_rot{0.0f, 0.0f, 0.0f};
+    Float3 after_scale{1.0f, 1.0f, 1.0f};
+};
+
+class TransformCommand final : public IEditorCommand {
+public:
+    TransformCommand(std::vector<EntityTransformDelta> deltas,
+                     uint64_t merge_token = 0,
+                     std::string action_label = "Transform");
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] uint64_t merge_token() const noexcept { return merge_token_; }
+    [[nodiscard]] const std::vector<EntityTransformDelta>& deltas() const noexcept { return deltas_; }
+
+private:
+    [[nodiscard]] Status apply_transforms(EditorCommandContext& ctx, bool use_after) const;
+
+    std::vector<EntityTransformDelta> deltas_;
+    uint64_t merge_token_ = 0;
+    std::string label_;
+};
+
+class ModifyEntityCommand final : public IEditorCommand {
+public:
+    ModifyEntityCommand(std::string entity_name,
+                        scene::SceneEntity before,
+                        scene::SceneEntity after,
+                        std::string action_label = "Modify Entity",
+                        uint64_t merge_token = 0);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+
+private:
+    [[nodiscard]] Status apply_state(EditorCommandContext& ctx,
+                                     const scene::SceneEntity& target_state) const;
+
+    std::string entity_name_;
+    scene::SceneEntity before_;
+    scene::SceneEntity after_;
+    std::string label_;
+    uint64_t merge_token_ = 0;
+};
+
+class ModifySceneExtrasCommand final : public IEditorCommand {
+public:
+    ModifySceneExtrasCommand(std::vector<scene::SceneCamera> before_cameras,
+                             std::vector<scene::SceneCamera> after_cameras,
+                             std::vector<scene::SceneLight> before_lights,
+                             std::vector<scene::SceneLight> after_lights,
+                             std::string action_label = "Modify Scene Cameras/Lights");
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+
+private:
+    [[nodiscard]] Status apply_extras(EditorCommandContext& ctx,
+                                      const std::vector<scene::SceneCamera>& cams,
+                                      const std::vector<scene::SceneLight>& lights) const;
+
+    std::vector<scene::SceneCamera> before_cameras_;
+    std::vector<scene::SceneCamera> after_cameras_;
+    std::vector<scene::SceneLight> before_lights_;
+    std::vector<scene::SceneLight> after_lights_;
+    std::string label_;
+};
+
+class ReparentEntityCommand final : public IEditorCommand {
+public:
+    ReparentEntityCommand(std::string child_name,
+                          std::string old_parent,
+                          std::string new_parent);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override {
+        return "Reparent " + child_name_;
+    }
+
+private:
+    [[nodiscard]] Status apply_parent(EditorCommandContext& ctx,
+                                      const std::string& parent_name) const;
+
+    std::string child_name_;
+    std::string old_parent_;
+    std::string new_parent_;
+};
+
+class DuplicateEntitiesCommand final : public IEditorCommand {
+public:
+    explicit DuplicateEntitiesCommand(std::vector<std::string> source_names,
+                                      Float3 root_offset = Float3{0.5f, 0.0f, 0.5f});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return "Duplicate"; }
+    [[nodiscard]] const std::vector<std::string>& created_names() const noexcept { return created_names_; }
+
+private:
+    std::vector<std::string> source_names_;
+    Float3 root_offset_{0.5f, 0.0f, 0.5f};
+    std::vector<scene::SceneEntity> materialized_;
+    std::vector<std::string> created_names_;
+    std::vector<std::string> prev_selection_;
+    bool materialized_ready_ = false;
+};
+
+class PasteEntitiesCommand final : public IEditorCommand {
+public:
+    explicit PasteEntitiesCommand(std::vector<scene::SceneEntity> clipboard_entities,
+                                  Float3 root_offset = Float3{0.5f, 0.0f, 0.5f});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return "Paste"; }
+    [[nodiscard]] const std::vector<std::string>& created_names() const noexcept { return created_names_; }
+
+private:
+    std::vector<scene::SceneEntity> clipboard_;
+    Float3 root_offset_{0.5f, 0.0f, 0.5f};
+    std::vector<scene::SceneEntity> materialized_;
+    std::vector<std::string> created_names_;
+    std::vector<std::string> prev_selection_;
+    bool materialized_ready_ = false;
+};
+
+class CompoundCommand final : public IEditorCommand {
+public:
+    CompoundCommand(std::string action_label,
+                    std::vector<std::unique_ptr<IEditorCommand>> children);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+
+private:
+    std::string label_;
+    std::vector<std::unique_ptr<IEditorCommand>> children_;
+};
+
+} // namespace stratum::editor

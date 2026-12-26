@@ -7,6 +7,7 @@
 #include "stratum/scene/scene.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace stratum::editor {
 
@@ -69,6 +70,17 @@ public:
                                          float py,
                                          uint32_t vp_w,
                                          uint32_t vp_h) const;
+
+    // Projects entity world AABBs into screen space and returns all visible entities
+    // intersecting the pixel rectangle [x0, x1] x [y0, y1].
+    [[nodiscard]] std::vector<ecs::Entity> pick_entities_in_rect(
+        const ecs::World& world,
+        float x0,
+        float y0,
+        float x1,
+        float y1,
+        uint32_t vp_w,
+        uint32_t vp_h) const;
 
 private:
     Float2 prev_mouse_{0.0f, 0.0f};
