@@ -7,6 +7,7 @@
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/queries.hpp"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -34,6 +36,81 @@ namespace stratum::mcp {
 namespace {
 
 using scene::JsonValue;
+
+struct DiskFileSnapshot {
+    bool existed = false;
+    std::string bytes;
+};
+
+DiskFileSnapshot capture_disk_file_snapshot(const std::filesystem::path& path) {
+    DiskFileSnapshot snap{};
+    std::error_code ec;
+    if (!path.empty() && std::filesystem::exists(path, ec) && !ec &&
+        std::filesystem::is_regular_file(path, ec) && !ec) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs.is_open()) {
+            snap.existed = true;
+            snap.bytes.assign((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+        }
+    }
+    return snap;
+}
+
+void restore_disk_file_snapshot(const std::filesystem::path& path, const DiskFileSnapshot& snap) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    auto lock = scene::SceneFileLock::acquire(path);
+    (void)lock;
+    std::error_code ec;
+    if (!snap.existed) {
+        std::filesystem::remove(path, ec);
+        return;
+    }
+    static std::atomic<uint64_t> s_restore_seq{0u};
+    const uint64_t seq = s_restore_seq.fetch_add(1u, std::memory_order_relaxed);
+    std::filesystem::path tmp = path;
+    tmp += std::format(".restore.{}.{}", core::os_pid(), seq);
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return;
+        }
+        ofs.write(snap.bytes.data(), static_cast<std::streamsize>(snap.bytes.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    if (!core::os_atomic_replace_file(tmp, path)) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
+Status verify_scene_target_parent_exists(const std::filesystem::path& target) {
+    if (target.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene path configured for save"));
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(target, ec) && !ec &&
+        std::filesystem::is_directory(target, ec) && !ec) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError, "Target scene path is a directory: " + target.string()));
+    }
+    if (target.has_parent_path()) {
+        const std::filesystem::path parent = target.parent_path();
+        if (!std::filesystem::exists(parent, ec) || ec ||
+            !std::filesystem::is_directory(parent, ec) || ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target scene parent directory does not exist: " + parent.string()));
+        }
+    }
+    return {};
+}
 
 // --- Safe JSON helpers (bounds + finiteness checked; zero float-cast-overflow UB) ---
 
@@ -2743,8 +2820,8 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
                                     std::string_view expected_disk_rev,
                                     bool force) {
     const std::filesystem::path target = path.empty() ? scene_path_ : path;
-    if (target.empty()) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene path configured for save"));
+    if (auto pst = verify_scene_target_parent_exists(target); !pst) {
+        return pst;
     }
     std::string_view eff_expected = expected_disk_rev;
     if (!force && eff_expected.empty() && target == scene_path_ && base_revision_.valid()) {
@@ -2806,6 +2883,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         JsonValue p = JsonValue::make_object();
         p.set("action", make_schema_prop("string", "Checkpoint action: restore | create | list | disk"));
         p.set("checkpoint", make_schema_prop("string", "Named checkpoint identifier for create/restore"));
+        p.set("save", make_schema_prop("boolean", "Persist restored checkpoint atomically to disk (defaults to session auto_save)"));
         defs.push_back({"scene.rollback", "Create, list, or restore named scene checkpoints or revert cleanly to disk via StagedScene", make_tool_schema(std::move(p))});
     }
     {
@@ -2888,6 +2966,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         JsonValue p = JsonValue::make_object();
         p.set("direction", make_schema_prop("string", "undo | redo (default undo)"));
         p.set("steps", make_schema_prop("integer", "Number of undo/redo steps to execute (default 1)"));
+        p.set("save", make_schema_prop("boolean", "Persist resulting scene atomically to disk (defaults to session auto_save)"));
         defs.push_back({"editor.undo", "Execute UndoStack undo or redo operations and return stack depth and labels", make_tool_schema(std::move(p))});
     }
     {
@@ -3043,6 +3122,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
 
     bool dry_run = false;
     bool save = auto_save_;
+    bool save_explicit = false;
     bool verify_external_deps = true;
     std::string expected_rev_arg;
     std::string conflict_policy = "fail";
@@ -3052,6 +3132,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     }
     if (const auto* v = args.find("save")) {
         if (!try_get_bool(v, save)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'save' (expected boolean)"));
+        save_explicit = true;
     }
     if (const auto* v = args.find("verify_external_deps")) {
         if (!try_get_bool(v, verify_external_deps)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'verify_external_deps' (expected boolean)"));
@@ -3116,16 +3197,36 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     const std::string mem_rev = scene::compute_scene_revision(doc_).token;
     std::optional<scene::SceneDocument> disk_doc;
     std::string disk_rev;
+    bool scene_path_is_dir = false;
     if (!scene_path_.empty()) {
         std::error_code ec;
         if (std::filesystem::exists(scene_path_, ec) && !ec) {
-            auto ddoc = scene::load_stscene(scene_path_);
-            if (ddoc) {
-                disk_rev = scene::compute_scene_revision(*ddoc).token;
-                disk_doc = std::move(*ddoc);
+            if (std::filesystem::is_directory(scene_path_, ec) && !ec) {
+                scene_path_is_dir = true;
             } else {
-                disk_rev = "<unparseable>";
+                auto ddoc = scene::load_stscene(scene_path_);
+                if (ddoc) {
+                    disk_rev = scene::compute_scene_revision(*ddoc).token;
+                    disk_doc = std::move(*ddoc);
+                } else {
+                    disk_rev = "<unparseable>";
+                }
             }
+        }
+    }
+    if (!dry_run && save && scene_path_is_dir) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Target scene path is a directory: " + scene_path_.string()));
+    }
+    if (!dry_run && save && save_explicit && scene_path_.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Cannot save scene.patch: no scene_path configured"));
+    }
+    if (!dry_run && save && !scene_path_.empty()) {
+        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+            return std::unexpected(pst.error());
         }
     }
 
@@ -3255,11 +3356,19 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     // Roll back pre-stage probe before atomic disk CAS + UndoStack commit cleanly (no leaked assets)
     staged->rollback();
 
+    if (undo_stack_.is_locked()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+
     // Perform atomic CAS disk write BEFORE mutating live session/UndoStack so any conflict or I/O
-    // failure leaves in-memory state and UndoStack completely untouched.
+    // failure leaves in-memory state, UI, physics, and BOTH undo & redo stacks 100% untouched.
+    // Capture prior raw disk bytes so even an unexpected post-save in-memory failure restores disk.
+    DiskFileSnapshot prev_disk{};
     scene::SceneRevision saved_rev{};
     bool did_save = false;
     if (save && !scene_path_.empty()) {
+        prev_disk = capture_disk_file_snapshot(scene_path_);
         std::string_view cas_expected{};
         if (conflict_policy != "force") {
             if (!disk_rev.empty()) {
@@ -3310,10 +3419,15 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         built->label);
 
     editor::EditorCommandContext ctx = make_command_context();
-
-    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+    auto undo_tx = undo_stack_.begin_transaction(&ctx);
+    if (auto st = undo_tx.execute_and_push(std::move(cmd), ctx); !st) {
+        undo_tx.rollback();
+        if (did_save) {
+            restore_disk_file_snapshot(scene_path_, prev_disk);
+        }
         return std::unexpected(st.error());
     }
+    undo_tx.commit();
 
     const scene::SceneRevision final_rev = did_save ? saved_rev : scene::compute_scene_revision(doc_);
     if (did_save) {
@@ -3332,6 +3446,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     out.set("applied", true);
     out.set("dry_run", false);
     out.set("valid", true);
+    out.set("saved", did_save);
     out.set("merged", merged_with_disk);
     out.set("forced", conflict_policy == "force");
     out.set("revision", final_rev.token);
@@ -3339,6 +3454,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     out.set("ops_applied", built->ops_applied);
     out.set("label", built->label);
     out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+    out.set("redo_depth", static_cast<uint64_t>(undo_stack_.redo_count()));
     out.set("ui_widget_count", static_cast<uint64_t>(ui_specs_.size()));
     out.set("diff", std::move(effective_diff));
     return out;
@@ -3458,22 +3574,74 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
         if (cp.empty()) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "scene.rollback action='restore' requires 'checkpoint' name"));
         }
+        bool save = auto_save_;
+        bool save_explicit = false;
+        if (const auto* sv = args.find("save")) {
+            if (!try_get_bool(sv, save)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'save' (expected boolean)"));
+            }
+            save_explicit = true;
+        }
         auto it = checkpoints_.find(cp);
         if (it == checkpoints_.end()) {
             return std::unexpected(make_error(ErrorCode::NotFound, "Checkpoint not found: " + cp));
         }
+        if (save && save_explicit && scene_path_.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Cannot save scene.rollback: no scene_path configured"));
+        }
+
+        // Phase 1: Dry-stage checkpoint document BEFORE touching disk, memory, or UndoStack!
+        ensure_asset_database();
+        auto probe = scene::StagedScene::stage_document(
+            it->second.doc, edit_assets_, resolve_base_dir(), it->second.verify_external_deps);
+        if (!probe) {
+            return std::unexpected(probe.error());
+        }
+        probe->rollback();
+
+        // Phase 2: Persist atomically to disk BEFORE mutating live session or clearing UndoStack!
+        DiskFileSnapshot prev_disk{};
+        scene::SceneRevision saved_rev{};
+        bool did_save = false;
+        if (save && !scene_path_.empty()) {
+            if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+                return std::unexpected(pst.error());
+            }
+            prev_disk = capture_disk_file_snapshot(scene_path_);
+            const std::string_view expected_disk = base_revision_.valid()
+                ? std::string_view(base_revision_.token)
+                : std::string_view{};
+            if (auto st = scene::save_stscene_atomic(scene_path_, it->second.doc, expected_disk, &saved_rev); !st) {
+                return std::unexpected(st.error());
+            }
+            did_save = true;
+        }
+
+        // Phase 3: Commit in-memory world, UI, and clear UndoStack (restoring disk if commit fails).
         const JsonValue diff = diff_scene_documents(doc_, it->second.doc);
         if (auto st = rebuild_edit_world_from_doc(it->second.doc, it->second.verify_external_deps); !st) {
+            if (did_save) {
+                restore_disk_file_snapshot(scene_path_, prev_disk);
+            }
             return std::unexpected(st.error());
         }
         ui_specs_ = it->second.ui_specs;
         rebuild_ui_context(edit_ui_, edit_assets_, ui_specs_);
         undo_stack_.clear();
+        if (did_save) {
+            base_doc_ = doc_;
+            base_revision_ = saved_rev;
+            has_base_doc_ = true;
+        }
 
         JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
         out.set("action", "restore");
         out.set("checkpoint", cp);
         out.set("restored", true);
+        out.set("saved", did_save);
+        out.set("revision", scene::compute_scene_revision(doc_).token);
         out.set("entity_count", static_cast<uint64_t>(doc_.entities.size()));
         out.set("diff", diff);
         return out;
@@ -5143,32 +5311,75 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
 
     std::string dir = "undo";
     uint32_t steps = 1u;
+    bool save = auto_save_;
+    bool save_explicit = false;
     (void)try_get_str(args.find("direction"), dir);
     if (const auto* sv = args.find("steps")) {
         if (!try_get_u32(sv, steps) || steps == 0u || steps > 256u) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'steps' (must be in [1, 256])"));
         }
     }
+    if (const auto* sv_arg = args.find("save")) {
+        if (!try_get_bool(sv_arg, save)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'save' (expected boolean)"));
+        }
+        save_explicit = true;
+    }
     if (dir != "undo" && dir != "redo") {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "direction must be 'undo' or 'redo'"));
     }
+    if (save && save_explicit && scene_path_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot save editor.undo: no scene_path configured"));
+    }
 
     editor::EditorCommandContext ctx = make_command_context();
+    auto undo_tx = undo_stack_.begin_transaction(&ctx);
     uint32_t executed = 0u;
     for (uint32_t i = 0; i < steps; ++i) {
         if (dir == "undo") {
             if (!undo_stack_.can_undo()) break;
-            if (auto st = undo_stack_.undo(ctx); !st) return std::unexpected(st.error());
+            if (auto st = undo_tx.undo(ctx); !st) {
+                undo_tx.rollback();
+                return std::unexpected(st.error());
+            }
         } else {
             if (!undo_stack_.can_redo()) break;
-            if (auto st = undo_stack_.redo(ctx); !st) return std::unexpected(st.error());
+            if (auto st = undo_tx.redo(ctx); !st) {
+                undo_tx.rollback();
+                return std::unexpected(st.error());
+            }
         }
         ++executed;
     }
 
+    bool did_save = false;
+    if (executed > 0u && save && !scene_path_.empty()) {
+        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+            undo_tx.rollback();
+            return std::unexpected(pst.error());
+        }
+        const std::string_view expected_disk = base_revision_.valid()
+            ? std::string_view(base_revision_.token)
+            : std::string_view{};
+        scene::SceneRevision saved_rev{};
+        if (auto st = scene::save_stscene_atomic(scene_path_, doc_, expected_disk, &saved_rev); !st) {
+            undo_tx.rollback();
+            return std::unexpected(st.error());
+        }
+        base_doc_ = doc_;
+        base_revision_ = saved_rev;
+        has_base_doc_ = true;
+        did_save = true;
+    }
+    undo_tx.commit();
+
     JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
     out.set("direction", dir);
     out.set("executed_steps", executed);
+    out.set("saved", did_save);
+    out.set("revision", scene::compute_scene_revision(doc_).token);
     out.set("can_undo", undo_stack_.can_undo());
     out.set("can_redo", undo_stack_.can_redo());
     out.set("undo_count", static_cast<uint64_t>(undo_stack_.undo_count()));
@@ -5347,6 +5558,14 @@ Result<JsonValue> AuthoringSession::tool_blueprint_edit(const JsonValue& args) {
     if (const auto* cj = args.find("create"); cj && cj->is_bool()) allow_create = cj->bool_val;
 
     scripting::BlueprintGraph graph{};
+    {
+        std::error_code bp_ec;
+        if (std::filesystem::exists(*pres, bp_ec) && !bp_ec &&
+            std::filesystem::is_directory(*pres, bp_ec) && !bp_ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Target Blueprint path is a directory: " + pres->string()));
+        }
+    }
     if (std::filesystem::exists(*pres)) {
         auto gres = scripting::load_stbp(*pres);
         if (!gres) return std::unexpected(gres.error());

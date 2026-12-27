@@ -70,6 +70,58 @@ class UndoStack {
 public:
     static constexpr size_t kMaxUndoDepth = 256;
 
+    // RAII transactional guard for UndoStack mutations (push, undo, redo, clear).
+    // Preserves BOTH undo_stack_ and redo_stack_ (including the previous redo_stack_
+    // and any oldest command evicted at kMaxUndoDepth) until `commit()` is called.
+    // On `rollback()` or destruction without `commit()`, reverses all staged mutations
+    // (and, when `ctx != nullptr`, reverses executed command effects in reverse order).
+    class TransactionGuard {
+    public:
+        explicit TransactionGuard(UndoStack& stack, EditorCommandContext* ctx = nullptr) noexcept;
+        ~TransactionGuard() noexcept;
+
+        TransactionGuard(const TransactionGuard&) = delete;
+        TransactionGuard& operator=(const TransactionGuard&) = delete;
+        TransactionGuard(TransactionGuard&& other) noexcept;
+        TransactionGuard& operator=(TransactionGuard&& other) noexcept = delete;
+
+        [[nodiscard]] Status execute_and_push(std::unique_ptr<IEditorCommand> cmd,
+                                              EditorCommandContext& ctx);
+        [[nodiscard]] Status undo(EditorCommandContext& ctx);
+        [[nodiscard]] Status redo(EditorCommandContext& ctx);
+        void clear() noexcept;
+
+        void commit() noexcept;
+        void rollback() noexcept;
+        [[nodiscard]] bool is_active() const noexcept { return active_; }
+
+    private:
+        enum class OpKind : uint8_t {
+            Push = 0,
+            Undo = 1,
+            Redo = 2,
+            Clear = 3,
+        };
+
+        struct StepRecord {
+            OpKind kind = OpKind::Push;
+            std::vector<std::unique_ptr<IEditorCommand>> saved_redo;
+            std::vector<std::unique_ptr<IEditorCommand>> saved_undo;
+            std::unique_ptr<IEditorCommand> evicted_oldest;
+        };
+
+        UndoStack* stack_ = nullptr;
+        EditorCommandContext* ctx_ = nullptr;
+        std::vector<StepRecord> log_;
+        uint64_t saved_next_merge_token_ = 1;
+        uint64_t saved_active_merge_token_ = 0;
+        bool active_ = false;
+    };
+
+    [[nodiscard]] TransactionGuard begin_transaction(EditorCommandContext* ctx = nullptr) noexcept {
+        return TransactionGuard(*this, ctx);
+    }
+
     [[nodiscard]] Status execute_and_push(std::unique_ptr<IEditorCommand> cmd,
                                           EditorCommandContext& ctx);
     [[nodiscard]] Status undo(EditorCommandContext& ctx);

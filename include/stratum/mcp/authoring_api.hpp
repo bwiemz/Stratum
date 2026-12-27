@@ -255,6 +255,14 @@ public:
     [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
     [[nodiscard]] const editor::UndoStack& undo_stack() const noexcept { return undo_stack_; }
     [[nodiscard]] const ui::UiContext& ui() const noexcept { return play_.active ? play_.ui : edit_ui_; }
+    [[nodiscard]] const ecs::World& edit_world() const noexcept { return edit_world_; }
+    [[nodiscard]] const physics::PhysicsWorld& edit_physics() const noexcept { return edit_physics_; }
+    [[nodiscard]] const std::vector<UiWidgetSpec>& ui_specs() const noexcept { return ui_specs_; }
+    [[nodiscard]] uint64_t compute_edit_state_hash() const noexcept {
+        return runtime::compute_simulation_state_hash(edit_world_, edit_physics_);
+    }
+    void set_auto_save(bool enable) noexcept { auto_save_ = enable; }
+    [[nodiscard]] bool auto_save() const noexcept { return auto_save_; }
 
 private:
     struct CheckpointSnapshot {

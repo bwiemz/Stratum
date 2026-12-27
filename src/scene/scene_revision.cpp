@@ -862,6 +862,25 @@ Status save_stscene_atomic(const std::filesystem::path& path,
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty path for save_stscene_atomic"));
     }
 
+    {
+        std::error_code pre_ec;
+        if (std::filesystem::exists(path, pre_ec) && !pre_ec) {
+            if (std::filesystem::is_directory(path, pre_ec) && !pre_ec) {
+                return std::unexpected(make_error(
+                    ErrorCode::IoError,
+                    "Target scene path is a directory: " + path.string()));
+            }
+            const auto perms = std::filesystem::status(path, pre_ec).permissions();
+            if (!pre_ec && (perms & (std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
+                return std::unexpected(make_error(
+                    ErrorCode::IoError,
+                    "Target scene file is read-only: " + path.string()));
+            }
+        }
+    }
+
     std::string expected_norm;
     if (!expected_disk_rev.empty()) {
         auto parsed_rev = parse_scene_revision(expected_disk_rev);

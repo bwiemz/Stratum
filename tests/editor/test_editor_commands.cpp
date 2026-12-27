@@ -298,6 +298,136 @@ STRATUM_TEST(editor_commands_compound_rollback_and_depth_limit) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank4_undo_stack_transaction_guard_preserves_undo_redo_and_evicted_history) {
+    {
+        scene::SceneDocument doc = make_base_doc();
+        ecs::World world;
+        assets::AssetRegistry assets;
+        auto map_res = scene::instantiate_scene(doc, world, assets);
+        STRATUM_EXPECT_TRUE(map_res.has_value());
+        scene::EntityMap emap = std::move(*map_res);
+
+        EditorCommandContext ctx{};
+        ctx.doc = &doc;
+        ctx.world = &world;
+        ctx.assets = &assets;
+        ctx.entity_map = &emap;
+
+        UndoStack stack;
+
+        // 1. Push Edit #1 & Edit #2, then undo Edit #2 -> undo_count == 1, redo_count == 1
+        scene::SceneEntity e1{};
+        e1.name = "Edit1Box";
+        e1.pos = {1.0f, 2.0f, 3.0f};
+        e1.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(stack.execute_and_push(std::make_unique<AddEntityCommand>(e1), ctx).has_value());
+
+        scene::SceneEntity e2{};
+        e2.name = "Edit2Sphere";
+        e2.pos = {4.0f, 5.0f, 6.0f};
+        e2.mesh = "proc://sphere";
+        STRATUM_EXPECT_TRUE(stack.execute_and_push(std::make_unique<AddEntityCommand>(e2), ctx).has_value());
+        const scene::SceneDocument after_e2_doc = doc;
+
+        STRATUM_EXPECT_TRUE(stack.undo(ctx).has_value());
+        const scene::SceneDocument mid_doc = doc;
+        STRATUM_EXPECT_EQ(stack.undo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.redo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.undo_label(), std::string("Add Edit1Box"));
+        STRATUM_EXPECT_EQ(stack.redo_label(), std::string("Add Edit2Sphere"));
+
+        // 2. Uncommitted TransactionGuard push (RAII rollback on scope exit) MUST preserve redo_stack_!
+        {
+            auto tx = stack.begin_transaction(&ctx);
+            scene::SceneEntity e3{};
+            e3.name = "TransientBox";
+            e3.mesh = "proc://cube";
+            STRATUM_EXPECT_TRUE(tx.execute_and_push(std::make_unique<AddEntityCommand>(e3), ctx).has_value());
+            STRATUM_EXPECT_EQ(stack.undo_count(), 2u);
+            STRATUM_EXPECT_EQ(stack.redo_count(), 0u);
+            STRATUM_EXPECT_TRUE(emap.entities.contains("TransientBox"));
+            // Do NOT commit -> destructor rolls back!
+        }
+        STRATUM_EXPECT_TRUE(doc == mid_doc);
+        STRATUM_EXPECT_FALSE(emap.entities.contains("TransientBox"));
+        STRATUM_EXPECT_EQ(stack.undo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.redo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.undo_label(), std::string("Add Edit1Box"));
+        STRATUM_EXPECT_EQ(stack.redo_label(), std::string("Add Edit2Sphere"));
+
+        // 3. Multi-step undo + explicit rollback restores doc, world, and both stacks identically!
+        {
+            auto tx = stack.begin_transaction(&ctx);
+            STRATUM_EXPECT_TRUE(tx.undo(ctx).has_value());
+            STRATUM_EXPECT_EQ(stack.undo_count(), 0u);
+            STRATUM_EXPECT_EQ(stack.redo_count(), 2u);
+            tx.rollback();
+        }
+        STRATUM_EXPECT_TRUE(doc == mid_doc);
+        STRATUM_EXPECT_EQ(stack.undo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.redo_count(), 1u);
+
+        // 4. Clear + rollback preserves BOTH undo_stack_ and redo_stack_!
+        {
+            auto tx = stack.begin_transaction(&ctx);
+            tx.clear();
+            STRATUM_EXPECT_EQ(stack.undo_count(), 0u);
+            STRATUM_EXPECT_EQ(stack.redo_count(), 0u);
+            tx.rollback();
+        }
+        STRATUM_EXPECT_EQ(stack.undo_count(), 1u);
+        STRATUM_EXPECT_EQ(stack.redo_count(), 1u);
+
+        // 5. Subsequent redo STILL replays Edit #2 identically!
+        STRATUM_EXPECT_TRUE(stack.redo(ctx).has_value());
+        STRATUM_EXPECT_TRUE(doc == after_e2_doc);
+        STRATUM_EXPECT_TRUE(emap.entities.contains("Edit2Sphere"));
+        STRATUM_EXPECT_EQ(stack.undo_count(), 2u);
+        STRATUM_EXPECT_EQ(stack.redo_count(), 0u);
+
+        // 6. kMaxUndoDepth eviction rollback restores evicted oldest command!
+        while (stack.undo_count() < UndoStack::kMaxUndoDepth) {
+            const Float3 before = doc.entities[0].pos;
+            const Float3 after{before.x + 0.25f, before.y, before.z};
+            std::vector<EntityTransformDelta> d = {
+                EntityTransformDelta{"RootA", before, doc.entities[0].rot, doc.entities[0].scale,
+                                     after, doc.entities[0].rot, doc.entities[0].scale}
+            };
+            STRATUM_EXPECT_TRUE(stack.execute_and_push(
+                std::make_unique<TransformCommand>(std::move(d), 0u), ctx).has_value());
+        }
+        STRATUM_EXPECT_EQ(stack.undo_count(), UndoStack::kMaxUndoDepth);
+        const scene::SceneDocument at_cap_doc = doc;
+        {
+            auto tx = stack.begin_transaction(&ctx);
+            const Float3 before = doc.entities[0].pos;
+            const Float3 after{before.x + 1.0f, before.y, before.z};
+            std::vector<EntityTransformDelta> d = {
+                EntityTransformDelta{"RootA", before, doc.entities[0].rot, doc.entities[0].scale,
+                                     after, doc.entities[0].rot, doc.entities[0].scale}
+            };
+            STRATUM_EXPECT_TRUE(tx.execute_and_push(
+                std::make_unique<TransformCommand>(std::move(d), 0u, "OverflowMove"), ctx).has_value());
+            STRATUM_EXPECT_EQ(stack.undo_count(), UndoStack::kMaxUndoDepth);
+            tx.rollback();
+        }
+        STRATUM_EXPECT_TRUE(doc == at_cap_doc);
+        STRATUM_EXPECT_EQ(stack.undo_count(), UndoStack::kMaxUndoDepth);
+        STRATUM_EXPECT_NE(stack.undo_label(), std::string("OverflowMove"));
+
+        // Undo all 256 steps -> oldest command (Edit1Box) MUST still be intact at the bottom!
+        while (stack.can_undo()) {
+            STRATUM_EXPECT_TRUE(stack.undo(ctx).has_value());
+        }
+        STRATUM_EXPECT_FALSE(emap.entities.contains("Edit1Box"));
+        STRATUM_EXPECT_EQ(stack.redo_count(), UndoStack::kMaxUndoDepth);
+
+        stack.clear();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

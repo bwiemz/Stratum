@@ -1060,6 +1060,142 @@ scene "BpMcpScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank4_subprocess_mcp_failed_save_rollback_aether_citadel_stdio) {
+    TempDir tmp("mcp_rank4_citadel_rb");
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    const fs::path src_citadel = repo_root / "samples" / "aether_citadel";
+    const fs::path dst_citadel = tmp.path / "aether_citadel";
+    STRATUM_EXPECT_TRUE(fs::exists(src_citadel / "scenes" / "level1_courtyard.stscene"));
+
+    std::error_code copy_ec;
+    fs::copy(src_citadel, dst_citadel, fs::copy_options::recursive, copy_ec);
+    STRATUM_EXPECT_FALSE(copy_ec);
+    const fs::path scene_path = dst_citadel / "scenes" / "level1_courtyard.stscene";
+    STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+    // Match aether_citadel's standalone non-plugin fallback so MCP loads without AetherGamePlugin
+    {
+        std::ifstream ifs(scene_path, std::ios::binary);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        const std::string from = "aether_relic_variant.stprefab";
+        const std::string to = "base_relic.stprefab";
+        for (size_t pos = txt.find(from); pos != std::string::npos; pos = txt.find(from, pos + to.size())) {
+            txt.replace(pos, from.size(), to);
+        }
+        std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+        ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    }
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    auto set_readonly = [](const fs::path& p, bool ro) {
+        std::error_code ec;
+        constexpr auto kWriteBits = fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+        if (ro) {
+            fs::permissions(p, kWriteBits, fs::perm_options::remove, ec);
+        } else {
+            fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, ec);
+        }
+    };
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", dst_citadel.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        auto init_r = client.rpc_ndjson(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        STRATUM_EXPECT_TRUE(init_r.find("result") != nullptr);
+        client.notify_ndjson("notifications/initialized");
+
+        auto q0 = client.call_tool(id++, "scene.query", parse_ok(R"({})"));
+        const double base_count = q0.find("entity_count")->number_val;
+        STRATUM_EXPECT_TRUE(base_count > 0.0);
+
+        // Edit #1 (save=true) -> Edit #2 (save=true) -> undo 1 (save=true): undo_count=1, redo_count=1
+        auto p1 = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "label": "CitadelEdit1",
+            "save": true,
+            "ops": [
+                {"op": "add", "name": "Rank4Beacon1", "pos": [1.0, 2.0, -3.0], "mesh": "proc://cube"},
+                {"op": "add_ui", "kind": "panel", "name": "Rank4Hud", "pos": [8, 8], "size": [180, 48]}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(p1.find("applied")->bool_val && p1.find("saved")->bool_val);
+
+        (void)client.call_tool(id++, "scene.rollback", parse_ok(R"({"action": "create", "checkpoint": "after_edit1"})"));
+
+        auto p2 = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "label": "CitadelEdit2",
+            "save": true,
+            "ops": [
+                {"op": "add", "name": "Rank4Beacon2", "pos": [-2.0, 2.5, -3.0], "mesh": "proc://sphere"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(p2.find("applied")->bool_val && p2.find("saved")->bool_val);
+        const std::string rev_after_p2 = p2.find("revision")->string_val;
+
+        auto u1 = client.call_tool(id++, "editor.undo", parse_ok(R"({"direction": "undo", "steps": 1, "save": true})"));
+        STRATUM_EXPECT_EQ(u1.find("undo_count")->number_val, 1.0);
+        STRATUM_EXPECT_EQ(u1.find("redo_count")->number_val, 1.0);
+        const std::string rev_pre_fail = u1.find("revision")->string_val;
+        const std::string disk_pre_fail = read_all_bytes(scene_path);
+
+        // Make Aether Citadel scene read-only -> patch, undo, redo, AND rollback(save=true) MUST return isError=true!
+        set_readonly(scene_path, true);
+        auto fail_p = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "label": "CitadelBlockedWrite",
+            "save": true,
+            "ops": [{"op": "add", "name": "Rank4Ghost", "pos": [9, 9, 9], "mesh": "proc://cube"}]
+        })"), /*expect_ok=*/false);
+        STRATUM_EXPECT_FALSE(fail_p.find("ok")->bool_val);
+
+        auto fail_u = client.call_tool(id++, "editor.undo", parse_ok(R"({
+            "direction": "undo",
+            "steps": 1,
+            "save": true
+        })"), /*expect_ok=*/false);
+        STRATUM_EXPECT_FALSE(fail_u.find("ok")->bool_val);
+
+        auto fail_rb = client.call_tool(id++, "scene.rollback", parse_ok(R"({
+            "action": "restore",
+            "checkpoint": "after_edit1",
+            "save": true
+        })"), /*expect_ok=*/false);
+        STRATUM_EXPECT_FALSE(fail_rb.find("ok")->bool_val);
+
+        // Verify live session state & disk are 100% untouched!
+        auto q_after = client.call_tool(id++, "scene.query", parse_ok(R"({})"));
+        STRATUM_EXPECT_EQ(q_after.find("revision")->string_val, rev_pre_fail);
+        STRATUM_EXPECT_EQ(q_after.find("entity_count")->number_val, base_count + 1.0);
+        STRATUM_EXPECT_EQ(read_all_bytes(scene_path), disk_pre_fail);
+
+        // Restore write permission -> redo MUST still replay CitadelEdit2 and commit cleanly!
+        set_readonly(scene_path, false);
+        auto redo_r = client.call_tool(id++, "editor.undo", parse_ok(R"({
+            "direction": "redo",
+            "steps": 1,
+            "save": true
+        })"));
+        STRATUM_EXPECT_TRUE(redo_r.find("saved")->bool_val);
+        STRATUM_EXPECT_EQ(redo_r.find("revision")->string_val, rev_after_p2);
+        STRATUM_EXPECT_EQ(redo_r.find("undo_count")->number_val, 2.0);
+        STRATUM_EXPECT_EQ(redo_r.find("redo_count")->number_val, 0.0);
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

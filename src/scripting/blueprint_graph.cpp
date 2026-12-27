@@ -1,6 +1,8 @@
 #include "stratum/scripting/blueprint_graph.hpp"
+#include "stratum/core/os.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -1311,19 +1313,70 @@ Result<BlueprintGraph> load_stbp(const std::filesystem::path& path) {
 }
 
 Status save_stbp(const std::filesystem::path& path, const BlueprintGraph& graph) {
+    if (path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty path for save_stbp"));
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !ec) {
+        if (std::filesystem::is_directory(path, ec) && !ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Target Blueprint path is a directory: " + path.string()));
+        }
+        const auto perms = std::filesystem::status(path, ec).permissions();
+        if (!ec && (perms & (std::filesystem::perms::owner_write |
+                             std::filesystem::perms::group_write |
+                             std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Target Blueprint file is read-only: " + path.string()));
+        }
+    }
     if (path.has_parent_path()) {
-        std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed to prepare directory for Blueprint file '" + path.string() + "': " + ec.message()));
+        }
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return std::unexpected(make_error(ErrorCode::IoError, "Failed to write Blueprint file: " + path.string()));
-    }
+
     const std::string text = format_stbp(graph);
-    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!ofs) {
-        return std::unexpected(make_error(ErrorCode::IoError, "Failed while writing Blueprint file: " + path.string()));
+
+    static std::atomic<uint64_t> s_stbp_tmp_seq{0u};
+    const uint64_t seq = s_stbp_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp." + std::to_string(core::os_pid()) + "." + std::to_string(seq);
+
+    struct StbpTempGuard {
+        std::filesystem::path tmp;
+        bool armed = true;
+        ~StbpTempGuard() noexcept {
+            if (armed && !tmp.empty()) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp, rm_ec);
+            }
+        }
+    } tmp_guard{tmp_path, true};
+
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Failed to open temp Blueprint file: " + tmp_path.string()));
+        }
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Failed while writing temp Blueprint file: " + tmp_path.string()));
+        }
     }
+
+    if (auto st = core::os_atomic_replace_file(tmp_path, path); !st) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Atomic replace failed for Blueprint file '" + path.string() + "': " + st.error().message));
+    }
+    tmp_guard.armed = false;
     return {};
 }
 

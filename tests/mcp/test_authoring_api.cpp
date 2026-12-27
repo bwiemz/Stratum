@@ -1244,6 +1244,362 @@ scene "McpRevisionScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank4_mcp_failed_save_rollback_all_mutating_tools) {
+    TempDir tmp("r4_mcp_rollback");
+    const fs::path scene_path = tmp.path / "rank4_scene.stscene";
+    const fs::path bp_path = tmp.path / "rank4_gate.stbp";
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    auto set_readonly = [](const fs::path& p, bool ro) {
+        std::error_code ec;
+        constexpr auto kWriteBits = fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+        if (ro) {
+            fs::permissions(p, kWriteBits, fs::perm_options::remove, ec);
+        } else {
+            fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, ec);
+        }
+    };
+    auto assert_no_temp_or_lock_files = [](const fs::path& dir) {
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            const std::string fn = entry.path().filename().string();
+            STRATUM_EXPECT_TRUE(fn.find(".tmp.") == std::string::npos);
+            STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+            STRATUM_EXPECT_TRUE(fn.find(".restore.") == std::string::npos);
+        }
+    };
+
+    {
+        const std::string initial_scene = R"(
+scene "Rank4RollbackScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.12, 0.16] }
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 200, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 1, 1], intensity: 3.0 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [16, 1, 16]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [8, 0.5, 8] }
+  }
+  entity "ActorA" {
+    pos: [0, 2, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.8, 0.3, 0.2, 1.0], roughness: 0.4, metallic: 0.1 }
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }
+  }
+}
+)";
+        {
+            std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+            ofs << initial_scene;
+        }
+
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // Edit #1 (save=true): add Crate1 + HUD panel + label
+        auto e1 = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "Edit1AddCrateAndHud",
+            "save": true,
+            "ops": [
+                {"op": "add", "name": "Crate1", "pos": [2.0, 1.5, 0.0], "mesh": "proc://cube",
+                 "physics": {"body": "dynamic", "shape": "box", "half_extents": [0.5, 0.5, 0.5], "mass": 1.0}},
+                {"op": "add_ui", "kind": "panel", "name": "HudRoot", "pos": [10, 10], "size": [200, 60]},
+                {"op": "add_ui", "kind": "label", "name": "HudTitle", "parent": "HudRoot", "text": "EDIT1"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(e1.has_value() && e1->find("applied")->bool_val && e1->find("saved")->bool_val);
+
+        // Create checkpoint "cp1" after Edit #1
+        auto cp1 = sess.call_tool("scene.rollback", parse_ok(R"({"action": "create", "checkpoint": "cp1"})"));
+        STRATUM_EXPECT_TRUE(cp1.has_value());
+
+        // Edit #2 (save=true): add Crate2 + progress bar
+        auto e2 = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "Edit2AddCrate2AndBar",
+            "save": true,
+            "ops": [
+                {"op": "add", "name": "Crate2", "pos": [-2.0, 2.0, 0.0], "mesh": "proc://sphere",
+                 "physics": {"body": "dynamic", "shape": "sphere", "radius": 0.4, "mass": 1.0}},
+                {"op": "add_ui", "kind": "progress_bar", "name": "HudBar", "parent": "HudRoot", "value": 0.75}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(e2.has_value() && e2->find("applied")->bool_val && e2->find("saved")->bool_val);
+        const scene::SceneDocument doc_after_e2 = sess.scene_doc();
+        const std::vector<UiWidgetSpec> ui_after_e2 = sess.ui_specs();
+
+        // Undo Edit #2 (save=true) -> BOTH undo_count == 1 AND redo_count == 1!
+        auto u1 = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1, "save": true})"));
+        STRATUM_EXPECT_TRUE(u1.has_value() && u1->find("saved")->bool_val);
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), 1u);
+
+        // Snapshot complete pre-fault invariants!
+        const scene::SceneDocument pre_doc = sess.scene_doc();
+        const std::string pre_rev = sess.current_revision().token;
+        const std::string pre_base_rev = sess.base_revision().token;
+        const uint64_t pre_edit_hash = sess.compute_edit_state_hash();
+        const uint32_t pre_body_count = sess.edit_physics().stats().body_count;
+        const std::vector<UiWidgetSpec> pre_ui_specs = sess.ui_specs();
+        const size_t pre_ui_nodes = sess.ui().tree().live_count();
+        const size_t pre_undo = sess.undo_stack().undo_count();
+        const size_t pre_redo = sess.undo_stack().redo_count();
+        const std::string pre_undo_lbl = sess.undo_stack().undo_label();
+        const std::string pre_redo_lbl = sess.undo_stack().redo_label();
+        const std::string pre_disk_bytes = read_all_bytes(scene_path);
+
+        auto assert_session_untouched = [&]() {
+            STRATUM_EXPECT_TRUE(sess.scene_doc() == pre_doc);
+            STRATUM_EXPECT_EQ(sess.current_revision().token, pre_rev);
+            STRATUM_EXPECT_EQ(sess.base_revision().token, pre_base_rev);
+            STRATUM_EXPECT_EQ(sess.compute_edit_state_hash(), pre_edit_hash);
+            STRATUM_EXPECT_EQ(sess.edit_physics().stats().body_count, pre_body_count);
+            STRATUM_EXPECT_TRUE(sess.ui_specs() == pre_ui_specs);
+            STRATUM_EXPECT_EQ(sess.ui().tree().live_count(), pre_ui_nodes);
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), pre_undo);
+            STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), pre_redo);
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_label(), pre_undo_lbl);
+            STRATUM_EXPECT_EQ(sess.undo_stack().redo_label(), pre_redo_lbl);
+            assert_no_temp_or_lock_files(tmp.path);
+        };
+
+        const JsonValue failing_patch = parse_ok(R"({
+            "label": "MustNotCommit",
+            "save": true,
+            "ops": [
+                {"op": "add", "name": "GhostEntity", "pos": [9, 9, 9], "mesh": "proc://cube"},
+                {"op": "add_ui", "kind": "label", "name": "GhostLabel", "parent": "HudRoot", "text": "GHOST"}
+            ]
+        })");
+
+        // --- Mode 1: Read-only scene file (cross-platform Linux/macOS/Windows) ---
+        set_readonly(scene_path, true);
+        {
+            auto r_patch = sess.call_tool("scene.patch", failing_patch);
+            STRATUM_EXPECT_FALSE(r_patch.has_value());
+            STRATUM_EXPECT_EQ(r_patch.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+            STRATUM_EXPECT_EQ(read_all_bytes(scene_path), pre_disk_bytes);
+
+            // Also verify McpServer wraps failed save with JSON-RPC isError=true!
+            McpServer server(sess);
+            JsonValue rpc = JsonValue::make_object();
+            rpc.set("jsonrpc", "2.0");
+            rpc.set("id", static_cast<int64_t>(401));
+            rpc.set("method", "tools/call");
+            JsonValue params = JsonValue::make_object();
+            params.set("name", "scene.patch");
+            params.set("arguments", failing_patch);
+            rpc.set("params", std::move(params));
+            auto resp = server.handle_message(rpc);
+            STRATUM_EXPECT_TRUE(resp.has_value());
+            const auto* res_obj = resp->find("result");
+            STRATUM_EXPECT_TRUE(res_obj && res_obj->find("isError") && res_obj->find("isError")->bool_val);
+            assert_session_untouched();
+
+            // Failing editor.undo AND editor.redo with auto_save=true MUST roll back cursor + world + UI!
+            sess.set_auto_save(true);
+            auto r_undo = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1})"));
+            STRATUM_EXPECT_FALSE(r_undo.has_value());
+            STRATUM_EXPECT_EQ(r_undo.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+
+            auto r_redo = sess.call_tool("editor.undo", parse_ok(R"({"direction": "redo", "steps": 1})"));
+            STRATUM_EXPECT_FALSE(r_redo.has_value());
+            STRATUM_EXPECT_EQ(r_redo.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+            sess.set_auto_save(false);
+
+            // Failing scene.rollback(action="restore", save=true) MUST preserve world + undo/redo!
+            auto r_rb = sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "cp1", "save": true})"));
+            STRATUM_EXPECT_FALSE(r_rb.has_value());
+            STRATUM_EXPECT_EQ(r_rb.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+        }
+        set_readonly(scene_path, false);
+
+        // --- Mode 2: Directory colliding with scene filename (100% portable Linux root/non-root + Windows) ---
+        {
+            const fs::path parked = tmp.path / "parked_rank4_scene.stscene";
+            fs::rename(scene_path, parked);
+            fs::create_directory(scene_path);
+
+            auto r_patch = sess.call_tool("scene.patch", failing_patch);
+            STRATUM_EXPECT_FALSE(r_patch.has_value());
+            STRATUM_EXPECT_EQ(r_patch.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+
+            auto r_undo = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1, "save": true})"));
+            STRATUM_EXPECT_FALSE(r_undo.has_value());
+            STRATUM_EXPECT_EQ(r_undo.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+
+            auto r_rb = sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "cp1", "save": true})"));
+            STRATUM_EXPECT_FALSE(r_rb.has_value());
+            STRATUM_EXPECT_EQ(r_rb.error().code, ErrorCode::IoError);
+            assert_session_untouched();
+
+            fs::remove(scene_path);
+            fs::rename(parked, scene_path);
+        }
+
+        // --- Mode 3: Conflicting external disk revision rejects patch, undo(save=true), and rollback(save=true) ---
+        {
+            auto ext_doc = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(ext_doc.has_value());
+            ext_doc->entities[0].pos.x += 5.0f;
+            STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_doc, pre_base_rev).has_value());
+            const std::string ext_bytes = read_all_bytes(scene_path);
+
+            auto r_patch = sess.call_tool("scene.patch", failing_patch);
+            STRATUM_EXPECT_TRUE(r_patch.has_value());
+            STRATUM_EXPECT_FALSE(r_patch->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(r_patch->find("conflict")->bool_val);
+            assert_session_untouched();
+            STRATUM_EXPECT_EQ(read_all_bytes(scene_path), ext_bytes);
+
+            auto r_undo = sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1, "save": true})"));
+            STRATUM_EXPECT_FALSE(r_undo.has_value());
+            STRATUM_EXPECT_EQ(r_undo.error().code, ErrorCode::Conflict);
+            assert_session_untouched();
+            STRATUM_EXPECT_EQ(read_all_bytes(scene_path), ext_bytes);
+
+            auto r_rb = sess.call_tool("scene.rollback", parse_ok(R"({"action": "restore", "checkpoint": "cp1", "save": true})"));
+            STRATUM_EXPECT_FALSE(r_rb.has_value());
+            STRATUM_EXPECT_EQ(r_rb.error().code, ErrorCode::Conflict);
+            assert_session_untouched();
+            STRATUM_EXPECT_EQ(read_all_bytes(scene_path), ext_bytes);
+
+            // Restore pre_disk_bytes so disk matches base_revision_ again
+            std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+            ofs.write(pre_disk_bytes.data(), static_cast<std::streamsize>(pre_disk_bytes.size()));
+        }
+
+        // --- Proof that previous redo stack survived EVERY failed save above: redo replays Edit #2 cleanly! ---
+        {
+            auto redo_ok = sess.call_tool("editor.undo", parse_ok(R"({"direction": "redo", "steps": 1, "save": true})"));
+            STRATUM_EXPECT_TRUE(redo_ok.has_value());
+            STRATUM_EXPECT_TRUE(redo_ok->find("saved")->bool_val);
+            STRATUM_EXPECT_TRUE(sess.scene_doc() == doc_after_e2);
+            STRATUM_EXPECT_TRUE(sess.ui_specs() == ui_after_e2);
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 2u);
+            STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), 0u);
+            STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, sess.current_revision().token);
+        }
+
+        // --- Mode 4: Non-existent parent directory fails cleanly on Linux AND Windows without creating dir ---
+        {
+            const fs::path missing_dir = tmp.path / "nonexistent_parent_rank4";
+            const fs::path missing_scene = missing_dir / "unwritable.stscene";
+            AuthoringSession sess2;
+            AuthoringSessionConfig cfg2{};
+            cfg2.project_dir = tmp.path;
+            cfg2.scene_path = missing_scene;
+            cfg2.allow_missing_scene = true;
+            STRATUM_EXPECT_TRUE(sess2.init(cfg2).has_value());
+
+            STRATUM_EXPECT_TRUE(sess2.call_tool("scene.patch", parse_ok(R"({
+                "ops": [{"op": "add", "name": "B1", "mesh": "proc://cube"}]
+            })")).has_value());
+            STRATUM_EXPECT_TRUE(sess2.call_tool("scene.patch", parse_ok(R"({
+                "ops": [{"op": "add", "name": "B2", "mesh": "proc://sphere"}]
+            })")).has_value());
+            STRATUM_EXPECT_TRUE(sess2.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1})")).has_value());
+            STRATUM_EXPECT_EQ(sess2.undo_stack().undo_count(), 1u);
+            STRATUM_EXPECT_EQ(sess2.undo_stack().redo_count(), 1u);
+
+            auto r_np = sess2.call_tool("scene.patch", parse_ok(R"({
+                "save": true,
+                "ops": [{"op": "add", "name": "B3", "mesh": "proc://cube"}]
+            })"));
+            STRATUM_EXPECT_FALSE(r_np.has_value());
+            STRATUM_EXPECT_EQ(r_np.error().code, ErrorCode::IoError);
+            STRATUM_EXPECT_FALSE(fs::exists(missing_dir));
+            STRATUM_EXPECT_EQ(sess2.undo_stack().undo_count(), 1u);
+            STRATUM_EXPECT_EQ(sess2.undo_stack().redo_count(), 1u);
+
+            auto r_nu = sess2.call_tool("editor.undo", parse_ok(R"({"direction": "undo", "steps": 1, "save": true})"));
+            STRATUM_EXPECT_FALSE(r_nu.has_value());
+            STRATUM_EXPECT_EQ(r_nu.error().code, ErrorCode::IoError);
+            STRATUM_EXPECT_FALSE(fs::exists(missing_dir));
+            STRATUM_EXPECT_EQ(sess2.undo_stack().undo_count(), 1u);
+            STRATUM_EXPECT_EQ(sess2.undo_stack().redo_count(), 1u);
+            sess2.shutdown();
+        }
+
+        // --- Mode 5: blueprint.edit atomic save failure preserves existing .stbp & leaves zero .tmp files ---
+        {
+            JsonValue create_bp = parse_ok(R"({
+                "create": true,
+                "name": "Rank4AtomicGate",
+                "save": true,
+                "ops": [
+                    {"op": "add_var", "name": "energy", "type": "Float", "default": 1.0},
+                    {"op": "add_node", "id": 1, "kind": "OnUpdate", "pos": [10, 10]}
+                ]
+            })");
+            create_bp.set("path", bp_path.string());
+            STRATUM_EXPECT_TRUE(sess.call_tool("blueprint.edit", std::move(create_bp)).has_value());
+            const std::string orig_bp_bytes = read_all_bytes(bp_path);
+            STRATUM_EXPECT_FALSE(orig_bp_bytes.empty());
+
+            // Read-only .stbp target -> fails cleanly with IoError, original bytes intact, zero .tmp files!
+            set_readonly(bp_path, true);
+            JsonValue fail_bp = parse_ok(R"({
+                "save": true,
+                "ops": [{"op": "add_var", "name": "should_not_persist", "type": "Bool", "default": true}]
+            })");
+            fail_bp.set("path", bp_path.string());
+            auto bp_ro = sess.call_tool("blueprint.edit", std::move(fail_bp));
+            STRATUM_EXPECT_FALSE(bp_ro.has_value());
+            STRATUM_EXPECT_EQ(bp_ro.error().code, ErrorCode::IoError);
+            STRATUM_EXPECT_EQ(read_all_bytes(bp_path), orig_bp_bytes);
+            assert_no_temp_or_lock_files(tmp.path);
+            set_readonly(bp_path, false);
+
+            // File-blocked parent path (portable unwritable path) -> fails cleanly, zero .tmp files!
+            const fs::path file_blocker = tmp.path / "blocker_regular_file";
+            {
+                std::ofstream ofs(file_blocker, std::ios::binary | std::ios::trunc);
+                ofs << "blocker";
+            }
+            JsonValue blocked_bp = parse_ok(R"({
+                "create": true,
+                "name": "BlockedBp",
+                "save": true,
+                "ops": [{"op": "add_node", "id": 1, "kind": "OnUpdate", "pos": [0, 0]}]
+            })");
+            blocked_bp.set("path", (file_blocker / "child.stbp").string());
+            auto bp_blk = sess.call_tool("blueprint.edit", std::move(blocked_bp));
+            STRATUM_EXPECT_FALSE(bp_blk.has_value());
+            STRATUM_EXPECT_EQ(bp_blk.error().code, ErrorCode::IoError);
+            assert_no_temp_or_lock_files(tmp.path);
+
+            // Writable again -> edit succeeds atomically!
+            JsonValue ok_bp = parse_ok(R"({
+                "save": true,
+                "ops": [{"op": "add_var", "name": "restored_ok", "type": "Bool", "default": true}]
+            })");
+            ok_bp.set("path", bp_path.string());
+            STRATUM_EXPECT_TRUE(sess.call_tool("blueprint.edit", std::move(ok_bp)).has_value());
+            STRATUM_EXPECT_TRUE(read_all_bytes(bp_path).find("restored_ok") != std::string::npos);
+            assert_no_temp_or_lock_files(tmp.path);
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

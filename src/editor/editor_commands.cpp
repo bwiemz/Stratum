@@ -187,6 +187,215 @@ bool would_create_hierarchy_cycle(const scene::SceneDocument& doc,
     return false;
 }
 
+// --- UndoStack::TransactionGuard ---
+
+UndoStack::TransactionGuard::TransactionGuard(UndoStack& stack, EditorCommandContext* ctx) noexcept
+    : stack_(&stack),
+      ctx_(ctx),
+      saved_next_merge_token_(stack.next_merge_token_),
+      saved_active_merge_token_(stack.active_merge_token_),
+      active_(true) {}
+
+UndoStack::TransactionGuard::~TransactionGuard() noexcept {
+    if (active_) {
+        rollback();
+    }
+}
+
+UndoStack::TransactionGuard::TransactionGuard(TransactionGuard&& other) noexcept
+    : stack_(other.stack_),
+      ctx_(other.ctx_),
+      log_(std::move(other.log_)),
+      saved_next_merge_token_(other.saved_next_merge_token_),
+      saved_active_merge_token_(other.saved_active_merge_token_),
+      active_(other.active_) {
+    other.stack_ = nullptr;
+    other.ctx_ = nullptr;
+    other.active_ = false;
+}
+
+Status UndoStack::TransactionGuard::execute_and_push(std::unique_ptr<IEditorCommand> cmd,
+                                                     EditorCommandContext& ctx) {
+    if (!active_ || !stack_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack::TransactionGuard is no longer active"));
+    }
+    if (stack_->locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (!cmd) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Null editor command"));
+    }
+
+    if (auto st = cmd->execute(ctx); !st) {
+        return st;
+    }
+
+    StepRecord rec{};
+    rec.kind = OpKind::Push;
+    rec.saved_redo = std::move(stack_->redo_stack_);
+    stack_->redo_stack_.clear();
+
+    stack_->undo_stack_.push_back(std::move(cmd));
+    if (stack_->undo_stack_.size() > kMaxUndoDepth) {
+        rec.evicted_oldest = std::move(stack_->undo_stack_.front());
+        stack_->undo_stack_.erase(stack_->undo_stack_.begin());
+    }
+    log_.push_back(std::move(rec));
+    return {};
+}
+
+Status UndoStack::TransactionGuard::undo(EditorCommandContext& ctx) {
+    if (!active_ || !stack_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack::TransactionGuard is no longer active"));
+    }
+    if (stack_->locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (stack_->undo_stack_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Nothing to undo"));
+    }
+
+    std::unique_ptr<IEditorCommand> cmd = std::move(stack_->undo_stack_.back());
+    stack_->undo_stack_.pop_back();
+    if (auto st = cmd->undo(ctx); !st) {
+        stack_->undo_stack_.push_back(std::move(cmd));
+        return st;
+    }
+    stack_->redo_stack_.push_back(std::move(cmd));
+
+    StepRecord rec{};
+    rec.kind = OpKind::Undo;
+    log_.push_back(std::move(rec));
+    return {};
+}
+
+Status UndoStack::TransactionGuard::redo(EditorCommandContext& ctx) {
+    if (!active_ || !stack_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack::TransactionGuard is no longer active"));
+    }
+    if (stack_->locked_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "UndoStack is locked during Play mode"));
+    }
+    if (stack_->redo_stack_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Nothing to redo"));
+    }
+
+    std::unique_ptr<IEditorCommand> cmd = std::move(stack_->redo_stack_.back());
+    stack_->redo_stack_.pop_back();
+    if (auto st = cmd->execute(ctx); !st) {
+        stack_->redo_stack_.push_back(std::move(cmd));
+        return st;
+    }
+    stack_->undo_stack_.push_back(std::move(cmd));
+
+    StepRecord rec{};
+    rec.kind = OpKind::Redo;
+    log_.push_back(std::move(rec));
+    return {};
+}
+
+void UndoStack::TransactionGuard::clear() noexcept {
+    if (!active_ || !stack_) {
+        return;
+    }
+    StepRecord rec{};
+    rec.kind = OpKind::Clear;
+    rec.saved_undo = std::move(stack_->undo_stack_);
+    rec.saved_redo = std::move(stack_->redo_stack_);
+    stack_->undo_stack_.clear();
+    stack_->redo_stack_.clear();
+    stack_->active_merge_token_ = 0;
+    log_.push_back(std::move(rec));
+}
+
+void UndoStack::TransactionGuard::commit() noexcept {
+    if (!active_ || !stack_) {
+        return;
+    }
+    // Apply command coalescing only on commit so uncommitted pushes remain 100% reversible.
+    bool had_push = false;
+    for (const StepRecord& rec : log_) {
+        if (rec.kind == OpKind::Push) {
+            had_push = true;
+            break;
+        }
+    }
+    if (had_push && stack_->undo_stack_.size() >= 2u) {
+        for (size_t i = 1u; i < stack_->undo_stack_.size();) {
+            if (stack_->undo_stack_[i - 1u]->try_merge(*stack_->undo_stack_[i])) {
+                stack_->undo_stack_.erase(stack_->undo_stack_.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+    log_.clear();
+    active_ = false;
+}
+
+void UndoStack::TransactionGuard::rollback() noexcept {
+    if (!active_ || !stack_) {
+        return;
+    }
+    for (auto it = log_.rbegin(); it != log_.rend(); ++it) {
+        StepRecord& rec = *it;
+        switch (rec.kind) {
+            case OpKind::Push: {
+                if (!stack_->undo_stack_.empty()) {
+                    std::unique_ptr<IEditorCommand> cmd = std::move(stack_->undo_stack_.back());
+                    stack_->undo_stack_.pop_back();
+                    if (ctx_ != nullptr && cmd) {
+                        (void)cmd->undo(*ctx_);
+                    }
+                }
+                if (rec.evicted_oldest) {
+                    stack_->undo_stack_.insert(stack_->undo_stack_.begin(),
+                                               std::move(rec.evicted_oldest));
+                }
+                stack_->redo_stack_ = std::move(rec.saved_redo);
+                break;
+            }
+            case OpKind::Undo: {
+                if (!stack_->redo_stack_.empty()) {
+                    std::unique_ptr<IEditorCommand> cmd = std::move(stack_->redo_stack_.back());
+                    stack_->redo_stack_.pop_back();
+                    if (ctx_ != nullptr && cmd) {
+                        (void)cmd->execute(*ctx_);
+                    }
+                    stack_->undo_stack_.push_back(std::move(cmd));
+                }
+                break;
+            }
+            case OpKind::Redo: {
+                if (!stack_->undo_stack_.empty()) {
+                    std::unique_ptr<IEditorCommand> cmd = std::move(stack_->undo_stack_.back());
+                    stack_->undo_stack_.pop_back();
+                    if (ctx_ != nullptr && cmd) {
+                        (void)cmd->undo(*ctx_);
+                    }
+                    stack_->redo_stack_.push_back(std::move(cmd));
+                }
+                break;
+            }
+            case OpKind::Clear: {
+                stack_->undo_stack_ = std::move(rec.saved_undo);
+                stack_->redo_stack_ = std::move(rec.saved_redo);
+                break;
+            }
+        }
+    }
+    stack_->next_merge_token_ = saved_next_merge_token_;
+    stack_->active_merge_token_ = saved_active_merge_token_;
+    log_.clear();
+    active_ = false;
+}
+
 // --- UndoStack ---
 
 Status UndoStack::execute_and_push(std::unique_ptr<IEditorCommand> cmd,
