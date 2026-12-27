@@ -138,9 +138,27 @@ struct VkDispatchTable {
     PFN_vkCmdResetQueryPool cmd_reset_query_pool = nullptr;
     PFN_vkCmdWriteTimestamp cmd_write_timestamp = nullptr;
 
+    // VK_KHR_acceleration_structure (Rank 29)
+    PFN_vkCreateAccelerationStructureKHR create_acceleration_structure_khr = nullptr;
+    PFN_vkDestroyAccelerationStructureKHR destroy_acceleration_structure_khr = nullptr;
+    PFN_vkGetAccelerationStructureBuildSizesKHR get_acceleration_structure_build_sizes_khr = nullptr;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR get_acceleration_structure_device_address_khr = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR cmd_build_acceleration_structures_khr = nullptr;
+    PFN_vkCmdCopyAccelerationStructureKHR cmd_copy_acceleration_structure_khr = nullptr;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR cmd_write_acceleration_structures_properties_khr = nullptr;
+
+    // VK_KHR_ray_tracing_pipeline (Rank 29)
+    PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing_pipelines_khr = nullptr;
+    PFN_vkGetRayTracingShaderGroupHandlesKHR get_ray_tracing_shader_group_handles_khr = nullptr;
+    PFN_vkCmdTraceRaysKHR cmd_trace_rays_khr = nullptr;
+
     [[nodiscard]] Status load_global();
     [[nodiscard]] Status load_instance(VkInstance instance, bool load_surface_ext);
-    [[nodiscard]] Status load_device(VkDevice device, bool load_swapchain_ext, bool load_mesh_shader_ext = false);
+    [[nodiscard]] Status load_device(VkDevice device,
+                                     bool load_swapchain_ext,
+                                     bool load_mesh_shader_ext = false,
+                                     bool load_accel_struct_ext = false,
+                                     bool load_rt_pipeline_ext = false);
     void unload() noexcept;
 };
 

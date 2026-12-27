@@ -1,6 +1,7 @@
 add_library(stratum_lighting_core STATIC
     lighting.cpp
     gi_core.cpp
+    rt_core.cpp
 )
 
 add_library(Stratum::stratum_lighting_core ALIAS stratum_lighting_core)
@@ -22,6 +23,7 @@ if(NOT STRATUM_NO_VULKAN)
     add_library(stratum_render STATIC
         ../rhi/vk_loader.cpp
         ../rhi/vk_device.cpp
+        ../rhi/vk_rt.cpp
         render_graph.cpp
         particles.cpp
         terrain_renderer.cpp
@@ -29,6 +31,7 @@ if(NOT STRATUM_NO_VULKAN)
         ddgi_renderer.cpp
         virtual_geometry_renderer.cpp
         virtual_texture_renderer.cpp
+        ray_tracing_renderer.cpp
         renderer.cpp
     )
 
@@ -134,6 +137,24 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "nonuniformEXT(" "min(63u, " _gi_vox_src "${_gi_vox_src}")
     file(WRITE "${_gi_vox_fallback_comp}" "${_gi_vox_src}")
 
+    set(_rt_rchit "${CMAKE_SOURCE_DIR}/shaders/rt_reflections.rchit")
+    set(_rt_rchit_fallback "${CMAKE_CURRENT_BINARY_DIR}/generated/rt_reflections_fallback.rchit")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rt_rchit}")
+    file(READ "${_rt_rchit}" _rt_rchit_src)
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _rt_rchit_src "${_rt_rchit_src}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _rt_rchit_src "${_rt_rchit_src}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _rt_rchit_src "${_rt_rchit_src}")
+    file(WRITE "${_rt_rchit_fallback}" "${_rt_rchit_src}")
+
+    set(_rt_gi_comp "${CMAKE_SOURCE_DIR}/shaders/rt_gi_trace.comp")
+    set(_rt_gi_fallback_comp "${CMAKE_CURRENT_BINARY_DIR}/generated/rt_gi_trace_fallback.comp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rt_gi_comp}")
+    file(READ "${_rt_gi_comp}" _rt_gi_src)
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _rt_gi_src "${_rt_gi_src}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _rt_gi_src "${_rt_gi_src}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _rt_gi_src "${_rt_gi_src}")
+    file(WRITE "${_rt_gi_fallback_comp}" "${_rt_gi_src}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -180,6 +201,14 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/vgeo.mesh"
             "${CMAKE_SOURCE_DIR}/shaders/vgeo_indirect.vert"
             "${CMAKE_SOURCE_DIR}/shaders/vt_feedback_resolve.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_shadows.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_denoise.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_gi_trace.comp"
+            "${_rt_gi_fallback_comp}"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_reflections.rgen"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_reflections.rmiss"
+            "${CMAKE_SOURCE_DIR}/shaders/rt_reflections.rchit"
+            "${_rt_rchit_fallback}"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao_blur.comp"

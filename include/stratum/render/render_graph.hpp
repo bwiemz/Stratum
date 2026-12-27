@@ -27,7 +27,8 @@ struct RGBufferHandle {
 enum class RGPassType : uint8_t {
     Compute = 0,
     Graphics = 1,
-    Transfer = 2
+    Transfer = 2,
+    RayTracing = 3
 };
 
 enum class RGUsage : uint8_t {
@@ -129,6 +130,7 @@ public:
     uint32_t add_compute_pass(std::string name, SetupFn setup, ExecFn exec);
     uint32_t add_graphics_pass(std::string name, SetupFn setup, ExecFn exec);
     uint32_t add_transfer_pass(std::string name, SetupFn setup, ExecFn exec);
+    uint32_t add_ray_tracing_pass(std::string name, SetupFn setup, ExecFn exec);
 
     // Compiles DAG: dead-pass culling, topological sort, lifetime intervals,
     // and transient memory aliasing. Passing ctx == nullptr runs virtual-only

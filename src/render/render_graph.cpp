@@ -304,6 +304,10 @@ uint32_t RenderGraph::add_transfer_pass(std::string name, SetupFn setup, ExecFn 
     return add_pass_internal(std::move(name), RGPassType::Transfer, std::move(setup), std::move(exec));
 }
 
+uint32_t RenderGraph::add_ray_tracing_pass(std::string name, SetupFn setup, ExecFn exec) {
+    return add_pass_internal(std::move(name), RGPassType::RayTracing, std::move(setup), std::move(exec));
+}
+
 Status RenderGraph::compile(rhi::VkContext* ctx) {
     release_transient_vk_resources(ctx ? ctx : bound_ctx_);
     bound_ctx_ = ctx;
@@ -695,9 +699,11 @@ void RenderGraph::usage_to_sync2(RGPassType pass_type,
                                  VkImageLayout& out_layout) {
     switch (usage) {
         case RGUsage::ShaderRead:
-            out_stage = (pass_type == RGPassType::Compute)
-                ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            out_stage = (pass_type == RGPassType::RayTracing)
+                ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                : ((pass_type == RGPassType::Compute)
+                    ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                    : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
             out_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             out_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             break;
@@ -712,16 +718,20 @@ void RenderGraph::usage_to_sync2(RGPassType pass_type,
             out_layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
             break;
         case RGUsage::StorageWrite:
-            out_stage = (pass_type == RGPassType::Compute)
-                ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                : VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+            out_stage = (pass_type == RGPassType::RayTracing)
+                ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                : ((pass_type == RGPassType::Compute)
+                    ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                    : VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             out_access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
             out_layout = VK_IMAGE_LAYOUT_GENERAL;
             break;
         case RGUsage::StorageRead:
-            out_stage = (pass_type == RGPassType::Compute)
-                ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                : (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+            out_stage = (pass_type == RGPassType::RayTracing)
+                ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                : ((pass_type == RGPassType::Compute)
+                    ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                    : (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
             out_access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
             out_layout = VK_IMAGE_LAYOUT_GENERAL;
             break;

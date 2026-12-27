@@ -47,6 +47,8 @@ struct DemoOptions {
     bool enable_vgeo = false;
     bool no_mesh_shader = false;
     bool enable_vt = false;
+    bool enable_rt = false;
+    bool rt_flag_seen = false;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -91,6 +93,8 @@ void print_usage(const char* argv0) {
                  "  --no-mesh-shader      Force universal indirect fallback path when --vgeo is active\n"
                  "  --vt                  Enable Rank 28 Virtual Texturing (8K Sparse-Page VT inside <= 16 MiB)\n"
                  "  --no-vt               Disable Rank 28 Virtual Texturing for A/B comparison\n"
+                 "  --rt                  Enable Rank 29 Hardware Ray Tracing (RT Soft Shadows, SBT Reflections, RT-DDGI)\n"
+                 "  --no-rt               Disable Rank 29 Hardware Ray Tracing for A/B comparison (same mirror showcase)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -141,6 +145,12 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.enable_vt = true;
         } else if (arg == "--no-vt") {
             opts.enable_vt = false;
+        } else if (arg == "--rt") {
+            opts.enable_rt = true;
+            opts.rt_flag_seen = true;
+        } else if (arg == "--no-rt") {
+            opts.enable_rt = false;
+            opts.rt_flag_seen = true;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -340,6 +350,12 @@ int main(int argc, char** argv) {
     double vt_vram_mb = 0.0;
     uint32_t vt_finest_mip = 255u;
     float vt_ms = 0.0f;
+    bool rt_on = false;
+    uint32_t rt_blas = 0u;
+    uint32_t rt_tlas = 0u;
+    uint32_t rt_refits = 0u;
+    bool rt_gi_on = false;
+    float rt_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -377,6 +393,10 @@ int main(int argc, char** argv) {
         cfg.enable_virtual_geometry = opts.enable_vgeo;
         cfg.prefer_mesh_shaders = !opts.no_mesh_shader;
         cfg.enable_virtual_texturing = opts.enable_vt;
+        cfg.enable_ray_tracing = opts.enable_rt;
+        cfg.rt_shadows = opts.enable_rt;
+        cfg.rt_reflections = opts.enable_rt;
+        cfg.rt_gi = opts.enable_rt && opts.enable_gi;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -491,6 +511,109 @@ int main(int argc, char** argv) {
                 if (r.renderer().register_procedural_virtual_texture(vt_land_id, land_src, 2.0f).has_value()) {
                     r.renderer().set_terrain_virtual_texture(vt_land_id, 2.0f, 0.52f);
                 }
+            }
+
+            // Rank 29 Hardware Ray Tracing showcase (spawned for BOTH --rt and --no-rt for apples-to-apples A/B):
+            //   - Polished obsidian Courtyard floor & glossy Sanctum pillars
+            //   - Front-facing chrome Mirror Shield + polished Chrome Orb
+            //   - Vivid glowing Sanctum Portal Arch strictly BEHIND MainCamera (z = +17.0 > cam_z = 11.5)
+            //     so hardware SBT reflections reveal it vividly while SSR (--no-rt) cannot see behind the camera!
+            if (opts.rt_flag_seen) {
+                if (auto fit = r.entity_map().entities.find("CourtyardFloor");
+                    fit != r.entity_map().entities.end()) {
+                    if (auto* fmat = r.world().get<ecs::MaterialComponent>(fit->second)) {
+                        fmat->roughness = opts.enable_vt ? 0.14f : 0.07f;
+                        fmat->metallic = 0.16f;
+                    }
+                }
+                for (const char* pname : {"Pillar_West", "Pillar_East"}) {
+                    if (auto pit = r.entity_map().entities.find(pname);
+                        pit != r.entity_map().entities.end()) {
+                        if (auto* pmat = r.world().get<ecs::MaterialComponent>(pit->second)) {
+                            pmat->roughness = 0.08f;
+                            pmat->metallic = 0.82f;
+                        }
+                    }
+                }
+
+                auto cube_id = r.assets().load_mesh("proc://cube");
+                auto sphere_id = r.assets().load_mesh("proc://sphere");
+                if (cube_id.has_value()) {
+                    // Front-facing Polished Chrome Sanctum Mirror Shield mounted on GiArch center divider
+                    const ecs::Entity mirror_shield = r.world().create_entity();
+                    r.world().add_component(mirror_shield, ecs::TransformComponent{
+                        .position = {0.0f, 2.1f, -4.85f},
+                        .scale = {2.1f, 3.6f, 0.18f},
+                        .dirty = true
+                    });
+                    r.world().add_component(mirror_shield, ecs::MeshRendererComponent{
+                        .mesh_asset_id = *cube_id,
+                        .bounds_min = {-0.5f, -0.5f, -0.5f},
+                        .bounds_max = { 0.5f,  0.5f,  0.5f},
+                        .visible = true,
+                        .cast_shadows = true
+                    });
+                    r.world().add_component(mirror_shield, ecs::MaterialComponent{
+                        .base_color = {0.16f, 0.17f, 0.20f, 1.0f},
+                        .metallic = 0.96f,
+                        .roughness = 0.025f
+                    });
+
+                    // Off-Screen Radiant Sanctum Portal Arch strictly BEHIND MainCamera (z = +17.0)
+                    struct ArchBeam {
+                        Float3 pos;
+                        Float3 scale;
+                        Float4 color;
+                    };
+                    const ArchBeam beams[3] = {
+                        {{-3.4f, 3.2f, 17.2f}, {1.2f, 6.4f, 0.9f}, {1.0f, 0.08f, 0.74f, 1.0f}}, // Magenta West Pillar
+                        {{ 3.4f, 3.2f, 17.2f}, {1.2f, 6.4f, 0.9f}, {0.06f, 0.90f, 1.0f, 1.0f}}, // Cyan East Pillar
+                        {{ 0.0f, 6.0f, 17.2f}, {8.2f, 1.2f, 0.9f}, {1.0f, 0.78f, 0.12f, 1.0f}}, // Gold Lintel
+                    };
+                    for (const ArchBeam& bm : beams) {
+                        const ecs::Entity be = r.world().create_entity();
+                        r.world().add_component(be, ecs::TransformComponent{
+                            .position = bm.pos,
+                            .scale = bm.scale,
+                            .dirty = true
+                        });
+                        r.world().add_component(be, ecs::MeshRendererComponent{
+                            .mesh_asset_id = *cube_id,
+                            .bounds_min = {-0.5f, -0.5f, -0.5f},
+                            .bounds_max = { 0.5f,  0.5f,  0.5f},
+                            .visible = true,
+                            .cast_shadows = false
+                        });
+                        r.world().add_component(be, ecs::MaterialComponent{
+                            .base_color = bm.color,
+                            .metallic = 0.0f,
+                            .roughness = 0.35f,
+                            .emissive = 4.8f
+                        });
+                    }
+                }
+                if (sphere_id.has_value()) {
+                    // Polished Chrome Sanctum Orb in foreground right reflecting both courtyard & off-screen arch
+                    const ecs::Entity chrome_orb = r.world().create_entity();
+                    r.world().add_component(chrome_orb, ecs::TransformComponent{
+                        .position = {3.2f, 1.15f, 4.2f},
+                        .scale = {1.35f, 1.35f, 1.35f},
+                        .dirty = true
+                    });
+                    r.world().add_component(chrome_orb, ecs::MeshRendererComponent{
+                        .mesh_asset_id = *sphere_id,
+                        .bounds_min = {-0.5f, -0.5f, -0.5f},
+                        .bounds_max = { 0.5f,  0.5f,  0.5f},
+                        .visible = true,
+                        .cast_shadows = true
+                    });
+                    r.world().add_component(chrome_orb, ecs::MaterialComponent{
+                        .base_color = {0.20f, 0.21f, 0.24f, 1.0f},
+                        .metallic = 0.98f,
+                        .roughness = 0.02f
+                    });
+                }
+                ecs::propagate_transforms(r.world());
             }
 
             // Rank 27 Virtualized Geometry showcase: 3 high-poly (51.5k-tri each) sculpted monoliths
@@ -1444,6 +1567,13 @@ int main(int argc, char** argv) {
             vt_vram_mb = static_cast<double>(vtstats.total_vt_vram_bytes) / (1024.0 * 1024.0);
             vt_finest_mip = vtstats.finest_resident_mip;
             vt_ms = final_fs.vt_ms;
+            const render::RtGpuStats& rtstats = rt.renderer().rt_gpu_stats();
+            rt_on = rtstats.active;
+            rt_blas = rtstats.blas_count;
+            rt_tlas = rtstats.tlas_instances;
+            rt_refits = rtstats.blas_refits_last_frame;
+            rt_gi_on = rtstats.rt_gi_active;
+            rt_ms = final_fs.rt_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1497,7 +1627,8 @@ int main(int argc, char** argv) {
         "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
         "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | "
         "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | "
-        "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | live_bytes=%llu\n",
+        "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | "
+        "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1560,6 +1691,12 @@ int main(int argc, char** argv) {
         vt_vram_mb,
         vt_finest_mip,
         static_cast<double>(vt_ms),
+        rt_on ? "true" : "false",
+        rt_blas,
+        rt_tlas,
+        rt_refits,
+        rt_gi_on ? "true" : "false",
+        static_cast<double>(rt_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

@@ -1,0 +1,243 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint kMaxCascades = 4u;
+const uint kMaxLocalShadowSlots = 16u;
+const float kGoldenAngle = 2.39996322972865332;
+const float TWO_PI = 6.28318530718;
+
+struct GpuLightData {
+    vec4 pos_range;
+    vec4 dir_type;
+    vec4 color_intensity;
+    vec4 spot_area_params;
+    vec4 area_right;
+    vec4 area_up;
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std140, set = 0, binding = 1) uniform LightingUBO {
+    mat4 csm_view_proj[kMaxCascades];
+    vec4 csm_splits;
+    mat4 local_shadow_vp[kMaxLocalShadowSlots];
+    vec4 local_shadow_uv[kMaxLocalShadowSlots];
+    vec4 fog_params;
+    vec4 fog_color;
+    vec4 cluster_params;
+    uint cluster_z;
+    uint light_count;
+    uint csm_enabled;
+    uint ibl_enabled;
+    uint local_shadow_count;
+    uint csm_shadow_res;
+    uint atlas_shadow_res;
+    uint pad;
+} lgt;
+
+layout(std140, set = 0, binding = 2) uniform RtUBO {
+    uvec4 flags_and_samples; // x=flags (bit0=shadows, bit1=refl, bit2=gi, bit3=has_tlas), y=samples, z=inst_cnt, w=frame_idx
+    vec4 shadow_params;      // x=sun_ang_rad, y=normal_bias, z=max_dist, w=local_rad
+    vec4 refl_params;        // x=rough_cutoff, y=max_dist, z=intensity, w=sky_intensity
+    vec4 denoise_params;     // x=sigma_depth, y=sigma_normal, z=sigma_luma, w=strength
+    uvec4 dims;              // x=width, y=height, z=primary_local_light_idx, w=denoise_iters
+} rt;
+
+layout(set = 0, binding = 3) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 4) uniform sampler2D depth_map;
+layout(std430, set = 0, binding = 5) readonly buffer LightBuffer {
+    GpuLightData lights[];
+};
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D out_rt_shadow_raw;
+
+vec3 reconstruct_world_pos(ivec2 px, float depth) {
+    vec2 uv = (vec2(px) + 0.5) / max(vec2(rt.dims.xy), vec2(1.0));
+    // Un-jitter NDC to match unjittered inv_view_proj
+    vec2 ndc_xy = (uv * 2.0 - 1.0) + vec2(ubo.jitter_x, ubo.jitter_y);
+    vec4 world = ubo.inv_view_proj * vec4(ndc_xy, depth, 1.0);
+    return world.xyz / max(world.w, 1e-6);
+}
+
+vec3 reconstruct_normal_from_depth(ivec2 px, vec3 center_pos) {
+    ivec2 max_px = ivec2(rt.dims.xy) - ivec2(1);
+    ivec2 px_l = clamp(px + ivec2(-1, 0), ivec2(0), max_px);
+    ivec2 px_r = clamp(px + ivec2( 1, 0), ivec2(0), max_px);
+    ivec2 px_u = clamp(px + ivec2( 0,-1), ivec2(0), max_px);
+    ivec2 px_d = clamp(px + ivec2( 0, 1), ivec2(0), max_px);
+
+    float dl = texelFetch(depth_map, px_l, 0).r;
+    float dr = texelFetch(depth_map, px_r, 0).r;
+    float du = texelFetch(depth_map, px_u, 0).r;
+    float dd = texelFetch(depth_map, px_d, 0).r;
+
+    vec3 pl = (dl < 0.99999) ? reconstruct_world_pos(px_l, dl) : center_pos;
+    vec3 pr = (dr < 0.99999) ? reconstruct_world_pos(px_r, dr) : center_pos;
+    vec3 pu = (du < 0.99999) ? reconstruct_world_pos(px_u, du) : center_pos;
+    vec3 pd = (dd < 0.99999) ? reconstruct_world_pos(px_d, dd) : center_pos;
+
+    vec3 dxl = center_pos - pl;
+    vec3 dxr = pr - center_pos;
+    vec3 dx = (dot(dxl, dxl) < dot(dxr, dxr) && dl < 0.99999) ? dxl : dxr;
+
+    vec3 dyu = center_pos - pu;
+    vec3 dyd = pd - center_pos;
+    vec3 dy = (dot(dyu, dyu) < dot(dyd, dyd) && du < 0.99999) ? dyu : dyd;
+
+    vec3 n = cross(dx, dy);
+    float len2 = dot(n, n);
+    if (len2 < 1e-12) {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    n *= inversesqrt(len2);
+    vec3 V = normalize(ubo.camera_pos.xyz - center_pos);
+    if (dot(n, V) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bb = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bb, -s * n.x);
+    b = vec3(bb, s + n.y * n.y * a, -n.y);
+}
+
+float interleaved_gradient_noise(ivec2 px, uint frame) {
+    vec2 p = vec2(px) + 5.588238 * float(frame & 63u);
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
+bool trace_shadow_ray(vec3 origin, vec3 dir, float t_min, float t_max) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        tlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0x02u,
+        origin,
+        t_min,
+        dir,
+        t_max);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(rt.dims.x) || px.y >= int(rt.dims.y)) {
+        return;
+    }
+
+    float depth = texelFetch(depth_map, px, 0).r;
+    if (depth >= 0.99999 || (rt.flags_and_samples.x & 8u) == 0u) {
+        imageStore(out_rt_shadow_raw, px, vec4(1.0, 1.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 world_pos = reconstruct_world_pos(px, depth);
+    vec3 N = reconstruct_normal_from_depth(px, world_pos);
+    float cam_dist = length(ubo.camera_pos.xyz - world_pos);
+    float normal_bias = rt.shadow_params.y * (1.0 + cam_dist * 0.025);
+    vec3 origin = world_pos + N * normal_bias;
+
+    uint sample_cnt = clamp(rt.flags_and_samples.y, 1u, 16u);
+    float noise_angle = interleaved_gradient_noise(px, rt.flags_and_samples.w) * TWO_PI;
+
+    // 1. Soft Directional Sun Shadow via multi-sample Vogel disk cone
+    float sun_vis = 1.0;
+    if (lgt.csm_enabled != 2u) {
+        vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+        if (dot(N, L_sun) <= 0.002) {
+            sun_vis = 0.0;
+        } else {
+            vec3 T, B;
+            build_onb(L_sun, T, B);
+            float tan_ang = tan(clamp(rt.shadow_params.x, 0.0, 0.35));
+            float max_d = max(rt.shadow_params.z, 1.0);
+
+            uint lit_hits = 0u;
+            for (uint s = 0u; s < sample_cnt; ++s) {
+                vec3 ray_dir = L_sun;
+                if (tan_ang > 1e-6) {
+                    float r = sqrt((float(s) + 0.5) / float(sample_cnt));
+                    float theta = float(s) * kGoldenAngle + noise_angle;
+                    vec2 disk = vec2(cos(theta), sin(theta)) * r;
+                    ray_dir = normalize(L_sun + (T * disk.x + B * disk.y) * tan_ang);
+                }
+                if (!trace_shadow_ray(origin, ray_dir, 0.002, max_d)) {
+                    ++lit_hits;
+                }
+            }
+            sun_vis = float(lit_hits) / float(sample_cnt);
+        }
+    }
+
+    // 2. Soft Local Light Shadow (primary shadow-casting point/spot light)
+    float local_vis = 1.0;
+    uint primary_li = rt.dims.z;
+    if (primary_li != 0xFFFFFFFFu && primary_li < lgt.light_count) {
+        GpuLightData ld = lights[primary_li];
+        vec3 to_l = ld.pos_range.xyz - world_pos;
+        float dist = length(to_l);
+        if (dist > 0.05 && dist < ld.pos_range.w) {
+            vec3 L = to_l / dist;
+            if (dot(N, L) <= 0.002) {
+                local_vis = 0.0;
+            } else {
+                vec3 T, B;
+                build_onb(L, T, B);
+                float light_rad = min(rt.shadow_params.w, dist * 0.25);
+                uint local_samples = min(sample_cnt, 4u);
+                uint lit_hits = 0u;
+                for (uint s = 0u; s < local_samples; ++s) {
+                    vec3 target = ld.pos_range.xyz;
+                    if (light_rad > 1e-4) {
+                        float r = sqrt((float(s) + 0.5) / float(local_samples));
+                        float theta = float(s) * kGoldenAngle + noise_angle + 1.1;
+                        target += (T * cos(theta) + B * sin(theta)) * (r * light_rad);
+                    }
+                    vec3 seg = target - origin;
+                    float seg_len = length(seg);
+                    if (seg_len <= 0.01) {
+                        ++lit_hits;
+                    } else if (!trace_shadow_ray(origin, seg / seg_len, 0.002, max(seg_len - 0.04, 0.01))) {
+                        ++lit_hits;
+                    }
+                }
+                local_vis = float(lit_hits) / float(local_samples);
+            }
+        }
+    }
+
+    imageStore(out_rt_shadow_raw, px, vec4(sun_vis, local_vis, 0.0, 1.0));
+}

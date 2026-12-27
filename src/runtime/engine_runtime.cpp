@@ -862,6 +862,10 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_virtual_geometry = config_.enable_virtual_geometry;
         rcfg.prefer_mesh_shaders = config_.prefer_mesh_shaders;
         rcfg.enable_virtual_texturing = config_.enable_virtual_texturing;
+        rcfg.enable_ray_tracing = config_.enable_ray_tracing;
+        rcfg.rt_shadows = config_.rt_shadows;
+        rcfg.rt_reflections = config_.rt_reflections;
+        rcfg.rt_gi = config_.rt_gi;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }

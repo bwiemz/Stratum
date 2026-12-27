@@ -10,7 +10,9 @@
 #include "stratum/render/gi_core.hpp"
 #include "stratum/render/lighting.hpp"
 #include "stratum/render/particles.hpp"
+#include "stratum/render/ray_tracing_renderer.hpp"
 #include "stratum/render/render_graph.hpp"
+#include "stratum/render/rt_core.hpp"
 #include "stratum/render/terrain_renderer.hpp"
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
@@ -141,6 +143,11 @@ struct RendererConfig {
     uint64_t vt_max_physical_vram_bytes = 16ULL * 1024ULL * 1024ULL;
     uint32_t vt_max_uploads_per_frame = 12u;
     float vt_mip_bias = 0.0f;
+    bool enable_ray_tracing = false;
+    bool rt_shadows = true;
+    bool rt_reflections = true;
+    bool rt_gi = true;
+    RtQualityConfig rt_config{};
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -165,6 +172,10 @@ struct RendererConfig {
         enable_ddgi = true;
         enable_virtual_geometry = true;
         enable_virtual_texturing = true;
+        enable_ray_tracing = true;
+        rt_shadows = true;
+        rt_reflections = true;
+        rt_gi = true;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -190,6 +201,7 @@ struct FrameStats {
     float ddgi_ms = 0.0f;
     float vgeo_ms = 0.0f;
     float vt_ms = 0.0f;
+    float rt_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -201,6 +213,9 @@ struct FrameStats {
     uint32_t vt_resident_tiles = 0u;
     uint32_t vt_streamed_tiles = 0u;
     uint32_t vt_evicted_tiles = 0u;
+    uint32_t rt_blas_count = 0u;
+    uint32_t rt_tlas_instances = 0u;
+    bool rt_active = false;
 };
 
 // M2 Skinning Hook
@@ -309,6 +324,18 @@ public:
         return vt_renderer_.gpu_stats();
     }
 
+    // Rank 29 Hardware Ray Tracing (VK_KHR_acceleration_structure + ray_query + ray_tracing_pipeline) hooks
+    [[nodiscard]] const RtGpuStats& rt_gpu_stats() const noexcept {
+        return rt_renderer_.gpu_stats();
+    }
+    [[nodiscard]] bool ray_tracing_active() const noexcept {
+        return uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE &&
+               config_.enable_ray_tracing && rt_renderer_.is_initialized();
+    }
+    // Updates an existing uploaded mesh's vertex slice in-place and schedules a dynamic BLAS UPDATE_KHR refit.
+    [[nodiscard]] Status update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
+                                                      std::span<const assets::PackedVertex> vertices);
+
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
     void set_shader_time(float time_sec) noexcept {
         shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
@@ -407,10 +434,12 @@ private:
         bool submitted_sun_cast_shadows = true;
         bool submitted_csm_active = false;
         Mat4 submitted_light_vp{Mat4::identity()};
+        Mat4 submitted_jittered_vp{Mat4::identity()};
         std::array<Mat4, kMaxCascades> submitted_csm_vp{};
         std::array<Frustum, kMaxCascades> submitted_csm_frustums{};
         std::vector<LocalShadowSlotDesc> submitted_local_shadows;
         std::vector<DirectDrawItem> submitted_shadow_draws;
+        std::vector<DirectDrawItem> submitted_prepass_draws;
         std::vector<DirectDrawItem> submitted_vgeo_shadow_draws;
         std::vector<DirectDrawItem> submitted_custom_opaque_draws;
         std::vector<DirectDrawItem> submitted_transparent_draws;
@@ -471,6 +500,13 @@ private:
         RGImageHandle rg_vt_atlas{};
         RGImageHandle rg_vt_page_table{};
         RGImageHandle rg_vt_feedback{};
+        RGBufferHandle rg_rt_inst_descs{};
+        RGImageHandle rg_rt_prepass_depth{};
+        RGImageHandle rg_rt_shadow_raw{};
+        RGImageHandle rg_rt_shadow_ping{};
+        RGImageHandle rg_rt_shadow_denoised{};
+        RGImageHandle rg_rt_refl_raw{};
+        RGImageHandle rg_rt_refl_ping{};
         RGImageHandle rg_taa_history_read{};
         RGImageHandle rg_taa_history_write{};
         RGImageHandle rg_ssao_raw{};
@@ -492,6 +528,7 @@ private:
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi || config_.enable_ddgi ||
                config_.enable_virtual_geometry || config_.enable_virtual_texturing ||
+               config_.enable_ray_tracing ||
                config_.enable_ssr || config_.enable_ssao ||
                config_.enable_taa || config_.enable_advanced_lighting ||
                !custom_material_pipelines_.empty();
@@ -500,6 +537,7 @@ private:
     [[nodiscard]] Status sync_ddgi_renderer_state();
     [[nodiscard]] Status sync_vgeo_renderer_state();
     [[nodiscard]] Status sync_vt_renderer_state();
+    [[nodiscard]] Status sync_rt_renderer_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -729,6 +767,7 @@ private:
     DdgiRenderer ddgi_renderer_{};
     VirtualGeometryRenderer vgeo_renderer_{};
     VirtualTextureRenderer vt_renderer_{};
+    RayTracingRenderer rt_renderer_{};
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
     rhi::GpuBuffer dummy_vt_ubo_buf_{};
     RenderGraph::RGImageState ddgi_irradiance_state_{};

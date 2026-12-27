@@ -977,6 +977,42 @@ void DdgiRenderer::record_update(VkCommandBuffer cmd, uint32_t frame_slot) {
     }
 
     // 4. Update octahedral irradiance (8x8 + 1px border) & Chebyshev visibility (16x16 + 1px border) + relocation
+    record_probe_update_only(cmd, frame_slot);
+}
+
+void DdgiRenderer::prepare_frame_rt_only(uint32_t frame_slot,
+                                         uint32_t frame_index,
+                                         uint32_t tlas_instances) noexcept {
+    if (!initialized_ || frame_slot >= kMaxFramesInFlight) {
+        return;
+    }
+    SlotBuffers& sb = slots_[frame_slot];
+    const GpuDdgiUniforms u = build_ddgi_uniforms(
+        config_, true, frame_index, history_reset_pending_, tlas_instances, 0u);
+    if (sb.ddgi_ubo_buf.alloc.mapped) {
+        std::memcpy(sb.ddgi_ubo_buf.alloc.mapped, &u, sizeof(u));
+    }
+    sb.submitted_instances = tlas_instances;
+    sb.submitted_tris = 0u;
+    history_reset_pending_ = false;
+
+    gpu_stats_.probe_count = probe_count_x_ * probe_count_y_ * probe_count_z_;
+    gpu_stats_.rays_per_probe = kDdgiRaysPerProbe;
+    gpu_stats_.voxelized_instances = tlas_instances;
+    gpu_stats_.voxelized_triangles = 0u;
+    gpu_stats_.volume_frame_count += 1u;
+    gpu_stats_.active = true;
+}
+
+void DdgiRenderer::record_probe_update_only(VkCommandBuffer cmd, uint32_t frame_slot) {
+    if (!initialized_ || frame_slot >= kMaxFramesInFlight) {
+        return;
+    }
+    const auto& vk = ctx_->vk();
+    const SlotBuffers& sb = slots_[frame_slot];
+    const uint32_t cols = probe_count_x_ * probe_count_y_;
+    const uint32_t rows = probe_count_z_;
+
     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, update_pipeline_);
     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 update_pipe_layout_, 0u, 1u, &sb.update_set, 0u, nullptr);

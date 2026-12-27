@@ -22,6 +22,17 @@ target_link_libraries(test_gi_cpu
 
 add_test(NAME test_gi_cpu COMMAND test_gi_cpu)
 
+add_executable(test_rt_cpu
+    test_rt_cpu.cpp
+)
+
+target_link_libraries(test_rt_cpu
+    PRIVATE
+        stratum_lighting_core
+)
+
+add_test(NAME test_rt_cpu COMMAND test_rt_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp

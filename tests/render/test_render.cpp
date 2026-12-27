@@ -11,6 +11,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/render/rt_core.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
@@ -4153,10 +4154,10 @@ STRATUM_TEST(rank28_virtual_texturing_8k_budget_seams_and_streaming) {
             cfg.vt_max_uploads_per_frame = 6u;
             STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
 
-            ProceduralVirtualTextureSource stone_src{};
+            assets::ProceduralVirtualTextureSource stone_src{};
             stone_src.virtual_width = 8192u;
             stone_src.virtual_height = 8192u;
-            stone_src.pattern = ProceduralVtPattern::CitadelStoneRunes;
+            stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
             STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value());
 
             // View A: stream tiles in region (-6, -6)
@@ -4278,10 +4279,10 @@ STRATUM_TEST(rank28_virtual_texturing_8k_budget_seams_and_streaming) {
             cfg.ddgi_config.probe_count_z = 6u;
             STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
 
-            ProceduralVirtualTextureSource stone_src{};
+            assets::ProceduralVirtualTextureSource stone_src{};
             stone_src.virtual_width = 8192u;
             stone_src.virtual_height = 8192u;
-            stone_src.pattern = ProceduralVtPattern::CitadelStoneRunes;
+            stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
             STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value());
 
             ProceduralVirtualTextureSource terrain_src{};
@@ -4353,6 +4354,629 @@ STRATUM_TEST(rank28_virtual_texturing_8k_budget_seams_and_streaming) {
             }
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
             STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().dirty_page_tables, 0u);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+            renderer.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "stratum_test_rank29_rt";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    struct CleanupGuard {
+        std::filesystem::path dir;
+        ~CleanupGuard() {
+            std::error_code cec;
+            std::filesystem::remove_all(dir, cec);
+        }
+    } cleanup{tmp_dir};
+
+    auto load_ppm_rgb = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) {
+        std::vector<uint8_t> rgb;
+        std::ifstream f(p, std::ios::binary);
+        std::string magic;
+        uint32_t maxv = 0u;
+        f >> magic >> out_w >> out_h >> maxv;
+        f.get();
+        rgb.resize(static_cast<size_t>(out_w) * out_h * 3u);
+        f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        return rgb;
+    };
+    auto roi_mean_rgb = [&](const std::filesystem::path& p, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        uint32_t w = 0u, h = 0u;
+        const auto rgb = load_ppm_rgb(p, w, h);
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        uint64_t cnt = 0u;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 3u;
+                sr += rgb[off + 0u];
+                sg += rgb[off + 1u];
+                sb += rgb[off + 2u];
+                ++cnt;
+            }
+        }
+        const double inv = cnt > 0u ? (1.0 / static_cast<double>(cnt)) : 0.0;
+        return std::array<double, 3>{sr * inv, sg * inv, sb * inv};
+    };
+    auto roi_mean_luma = [&](const std::filesystem::path& p, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        const auto c = roi_mean_rgb(p, x0, y0, x1, y1);
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto mono_id = assets.load_mesh("proc://monolith");
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        STRATUM_EXPECT_TRUE(mono_id.has_value());
+
+        // --------------------------------------------------------------------
+        // 1. Off-screen Hardware RT Reflection (vkCmdTraceRaysKHR + SBT) vs SSR
+        //    A vivid magenta arch sits strictly BEHIND the camera (+Z > cam_z).
+        //    A vertical mirror monolith facing +Z reflects it in RT mode, while
+        //    SSR (--no-rt) has zero screen-space pixels behind the camera!
+        // --------------------------------------------------------------------
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, 5.0f},
+                .rotation = make_look_at_quat({0.0f, 2.0f, 5.0f}, {0.0f, 2.0f, -2.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{54.0f, 0.1f, 200.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.35f, -0.95f, -0.35f},
+                .color = {1.0f, 0.96f, 0.92f},
+                .intensity = 2.4f,
+                .cast_shadows = true
+            });
+
+            // Floor
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_ent, ecs::MaterialComponent{
+                .base_color = {0.22f, 0.24f, 0.28f, 1.0f},
+                .metallic = 0.15f,
+                .roughness = 0.06f
+            });
+
+            // Vertical Mirror Wall directly in front of camera facing +Z
+            const ecs::Entity mirror_ent = world.create_entity();
+            world.add_component(mirror_ent, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, -2.0f},
+                .scale = {6.0f, 3.8f, 0.25f}
+            });
+            world.add_component(mirror_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(mirror_ent, ecs::MaterialComponent{
+                .base_color = {0.14f, 0.14f, 0.16f, 1.0f},
+                .metallic = 0.95f,
+                .roughness = 0.03f
+            });
+
+            // Bright Emissive Magenta Portal Arch STRICTLY BEHIND THE CAMERA (z = +11.5 > cam_z = 5.0)!
+            const ecs::Entity arch_ent = world.create_entity();
+            world.add_component(arch_ent, ecs::TransformComponent{
+                .position = {0.0f, 2.4f, 11.5f},
+                .scale = {9.0f, 5.2f, 0.5f}
+            });
+            world.add_component(arch_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(arch_ent, ecs::MaterialComponent{
+                .base_color = {1.0f, 0.04f, 0.72f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.4f,
+                .emissive = 2.4f
+            });
+            ecs::propagate_transforms(world);
+
+            const std::filesystem::path ppm_rt_on = tmp_dir / "refl_rt_on.ppm";
+            const std::filesystem::path ppm_rt_off = tmp_dir / "refl_rt_off.ppm";
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_advanced_lighting = true;
+            cfg.enable_ssr = true;
+            cfg.enable_taa = false;
+            cfg.enable_ssao = false;
+            cfg.enable_bloom = false;
+            cfg.enable_ray_tracing = true;
+            cfg.rt_shadows = true;
+            cfg.rt_reflections = true;
+            cfg.rt_gi = false;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+            // Before any frame executes RT passes, rt_gpu_stats().active must be false
+            STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().active);
+
+            const VkContext& ctx = renderer.context();
+            STRATUM_EXPECT_TRUE(ctx.has_acceleration_structure());
+            STRATUM_EXPECT_TRUE(ctx.has_ray_query());
+            STRATUM_EXPECT_TRUE(ctx.has_ray_tracing_pipeline());
+            STRATUM_EXPECT_TRUE(ctx.acceleration_structure_properties().minAccelerationStructureScratchOffsetAlignment > 0u);
+            STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupHandleSize > 0u);
+            STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupBaseAlignment > 0u);
+
+            for (uint32_t f = 0u; f < 3u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_on{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_on).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_rt_on).has_value());
+
+            const RtGpuStats st_on = renderer.rt_gpu_stats();
+            STRATUM_EXPECT_TRUE(st_on.active);
+            STRATUM_EXPECT_TRUE(st_on.rt_shadows_active);
+            STRATUM_EXPECT_TRUE(st_on.rt_reflections_active);
+            STRATUM_EXPECT_TRUE(st_on.blas_count >= 2u);
+            STRATUM_EXPECT_TRUE(st_on.tlas_instances >= 3u);
+            STRATUM_EXPECT_TRUE(st_on.sbt_bytes > 0ULL);
+            STRATUM_EXPECT_TRUE(fs_on.rt_active);
+            STRATUM_EXPECT_TRUE(fs_on.rt_blas_count >= 2u);
+            STRATUM_EXPECT_TRUE(fs_on.rt_tlas_instances >= 3u);
+            STRATUM_EXPECT_TRUE(fs_on.rt_ms >= 0.0f);
+
+            // Toggle RT OFF -> SSR fallback on exact same world!
+            cfg.enable_ray_tracing = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_off{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_off).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_rt_off).has_value());
+            STRATUM_EXPECT_FALSE(fs_off.rt_active);
+
+            const auto rgb_on = roi_mean_rgb(ppm_rt_on, 110u, 55u, 210u, 115u);
+            const auto rgb_off = roi_mean_rgb(ppm_rt_off, 110u, 55u, 210u, 115u);
+            const double magenta_on = rgb_on[0] - rgb_on[1];
+            const double magenta_off = rgb_off[0] - rgb_off[1];
+            std::printf("  [Rank29] Off-screen Reflection (Behind-Camera Arch): "
+                        "RT=(%.1f,%.1f,%.1f) vs SSR=(%.1f,%.1f,%.1f), sbt=%lluB, blas=%u, tlas=%u, rt_ms=%.3f\n",
+                        rgb_on[0], rgb_on[1], rgb_on[2],
+                        rgb_off[0], rgb_off[1], rgb_off[2],
+                        static_cast<unsigned long long>(st_on.sbt_bytes),
+                        st_on.blas_count, st_on.tlas_instances, static_cast<double>(fs_on.rt_ms));
+            STRATUM_EXPECT_TRUE(rgb_on[0] > 110.0);
+            STRATUM_EXPECT_TRUE(rgb_on[2] > 90.0);
+            STRATUM_EXPECT_TRUE(magenta_on > 55.0);
+            STRATUM_EXPECT_TRUE(magenta_on > magenta_off + 50.0);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // --------------------------------------------------------------------
+        // 2. RT Soft Shadow Penumbra (Hard vs Soft Gradient) &
+        //    Dynamic BLAS UPDATE_KHR Refit (Moving Vertex Positions In-Place)
+        // --------------------------------------------------------------------
+        {
+            auto make_blocker_mesh = [](float x_shift) {
+                assets::MeshData md{};
+                const Float3 n{0.0f, 1.0f, 0.0f};
+                const Float3 t{1.0f, 0.0f, 0.0f};
+                const float x0 = -1.1f + x_shift;
+                const float x1 =  0.5f + x_shift;
+                const float y = 2.6f;
+                const float z0 = -2.2f;
+                const float z1 =  2.2f;
+                md.vertices = {
+                    assets::pack_vertex({x0, y, z0}, n, t, {0.0f, 0.0f}),
+                    assets::pack_vertex({x0, y, z1}, n, t, {0.0f, 1.0f}),
+                    assets::pack_vertex({x1, y, z1}, n, t, {1.0f, 1.0f}),
+                    assets::pack_vertex({x1, y, z0}, n, t, {1.0f, 0.0f}),
+                    // Thin bottom face so blocker is double-sided under backface culling too
+                    assets::pack_vertex({x0, y - 0.08f, z0}, {0.0f, -1.0f, 0.0f}, t, {0.0f, 0.0f}),
+                    assets::pack_vertex({x1, y - 0.08f, z0}, {0.0f, -1.0f, 0.0f}, t, {1.0f, 0.0f}),
+                    assets::pack_vertex({x1, y - 0.08f, z1}, {0.0f, -1.0f, 0.0f}, t, {1.0f, 1.0f}),
+                    assets::pack_vertex({x0, y - 0.08f, z1}, {0.0f, -1.0f, 0.0f}, t, {0.0f, 1.0f}),
+                };
+                md.indices = {0u, 1u, 2u, 0u, 2u, 3u, 4u, 5u, 6u, 4u, 6u, 7u};
+                assets::compute_mesh_bounds(md);
+                return md;
+            };
+
+            const uint64_t dyn_mesh_id = assets.register_mesh("proc://rt_dyn_blocker", make_blocker_mesh(0.0f));
+
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 5.0f, 6.2f},
+                .rotation = make_look_at_quat({0.0f, 5.0f, 6.2f}, {0.0f, 0.0f, 0.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{52.0f, 0.1f, 150.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {0.0f, -1.0f, -0.02f},
+                .color = {1.0f, 0.98f, 0.95f},
+                .intensity = 3.2f,
+                .cast_shadows = true
+            });
+
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {18.0f, 1.0f, 18.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_ent, ecs::MaterialComponent{
+                .base_color = {0.88f, 0.88f, 0.88f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.85f
+            });
+
+            const ecs::Entity blocker_ent = world.create_entity();
+            world.add_component(blocker_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f}
+            });
+            world.add_component(blocker_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = dyn_mesh_id,
+                .bounds_min = {-4.0f, 0.0f, -4.0f},
+                .bounds_max = { 4.0f, 4.0f,  4.0f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(blocker_ent, ecs::MaterialComponent{
+                .base_color = {0.4f, 0.4f, 0.45f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.8f
+            });
+            ecs::propagate_transforms(world);
+
+            const std::filesystem::path ppm_hard = tmp_dir / "shadow_hard.ppm";
+            const std::filesystem::path ppm_soft = tmp_dir / "shadow_soft.ppm";
+            const std::filesystem::path ppm_refit = tmp_dir / "shadow_refit.ppm";
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_advanced_lighting = true;
+            cfg.enable_taa = false;
+            cfg.enable_ssao = false;
+            cfg.enable_ssr = false;
+            cfg.enable_bloom = false;
+            cfg.enable_ray_tracing = true;
+            cfg.rt_shadows = true;
+            cfg.rt_reflections = false;
+            cfg.rt_gi = false;
+            cfg.rt_config.shadow_samples = 8u;
+            cfg.rt_config.sun_angular_radius_rad = 0.0f; // Hard baseline first
+            cfg.rt_config.denoise_iterations = 0u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            FrameStats fs_sh{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_sh).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hard).has_value());
+
+            // Now enable wide soft penumbra + À-Trous denoise!
+            cfg.rt_config.sun_angular_radius_rad = 0.11f;
+            cfg.rt_config.shadow_samples = 12u;
+            cfg.rt_config.denoise_iterations = 3u;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_sh).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_soft).has_value());
+
+            // Measure horizontal shadow profile across the floor (y = 110..135)
+            auto count_penumbra_pixels = [&](const std::filesystem::path& p, double& out_umbra, double& out_lit) {
+                uint32_t w = 0u, h = 0u;
+                const auto rgb = load_ppm_rgb(p, w, h);
+                out_umbra = roi_mean_luma(p, 130u, 112u, 160u, 132u);
+                out_lit = roi_mean_luma(p, 245u, 112u, 290u, 132u);
+                const double lo = out_umbra + 0.15 * (out_lit - out_umbra);
+                const double hi = out_lit - 0.15 * (out_lit - out_umbra);
+                uint32_t mid = 0u;
+                for (uint32_t y = 112u; y < 132u; ++y) {
+                    for (uint32_t x = 140u; x < 245u; ++x) {
+                        const size_t off = (static_cast<size_t>(y) * w + x) * 3u;
+                        const double l = 0.2126 * rgb[off] + 0.7152 * rgb[off + 1u] + 0.0722 * rgb[off + 2u];
+                        if (l > lo && l < hi) ++mid;
+                    }
+                }
+                return mid;
+            };
+
+            double hard_umbra = 0.0, hard_lit = 0.0;
+            double soft_umbra = 0.0, soft_lit = 0.0;
+            const uint32_t hard_mid = count_penumbra_pixels(ppm_hard, hard_umbra, hard_lit);
+            const uint32_t soft_mid = count_penumbra_pixels(ppm_soft, soft_umbra, soft_lit);
+            std::printf("  [Rank29] RT Soft Shadows: hard(umbra=%.1f, lit=%.1f, mid_px=%u) vs "
+                        "soft(umbra=%.1f, lit=%.1f, mid_px=%u)\n",
+                        hard_umbra, hard_lit, hard_mid, soft_umbra, soft_lit, soft_mid);
+            STRATUM_EXPECT_TRUE(hard_lit > hard_umbra + 55.0);
+            STRATUM_EXPECT_TRUE(soft_lit > soft_umbra + 55.0);
+            STRATUM_EXPECT_TRUE(soft_mid > hard_mid + 30u);
+
+            // Dynamic BLAS UPDATE_KHR Refit:
+            // Step 1 transitions blocker to ALLOW_UPDATE dynamic BLAS;
+            // Step 2 shifts vertices by +2.4 in X and executes in-place GPU UPDATE_KHR refit!
+            const assets::MeshData shifted_a = make_blocker_mesh(0.2f);
+            STRATUM_EXPECT_TRUE(renderer.update_dynamic_mesh_vertices(dyn_mesh_id, shifted_a.vertices).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+            const double left_before = roi_mean_luma(ppm_soft, 125u, 112u, 155u, 132u);
+            const double right_before = roi_mean_luma(ppm_soft, 210u, 112u, 240u, 132u);
+
+            const assets::MeshData shifted_b = make_blocker_mesh(2.3f);
+            STRATUM_EXPECT_TRUE(renderer.update_dynamic_mesh_vertices(dyn_mesh_id, shifted_b.vertices).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_sh).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_refit).has_value());
+
+            const RtGpuStats st_refit = renderer.rt_gpu_stats();
+            const double left_after = roi_mean_luma(ppm_refit, 125u, 112u, 155u, 132u);
+            const double right_after = roi_mean_luma(ppm_refit, 210u, 112u, 240u, 132u);
+            std::printf("  [Rank29] Dynamic BLAS UPDATE_KHR Refit: refits=%u, dyn_blases=%u, "
+                        "left(%.1f->%.1f), right(%.1f->%.1f)\n",
+                        st_refit.blas_refits_last_frame, st_refit.dynamic_blas_count,
+                        left_before, left_after, right_before, right_after);
+            STRATUM_EXPECT_TRUE(st_refit.dynamic_blas_count >= 1u);
+            STRATUM_EXPECT_TRUE(st_refit.blas_refits_last_frame >= 1u);
+            STRATUM_EXPECT_TRUE(left_after > left_before + 40.0);
+            STRATUM_EXPECT_TRUE(right_before > right_after + 40.0);
+
+            // cast_shadows = false parity: disabling cast_shadows on the blocker must eliminate its RT shadow
+            // completely (matching CSM parity), while it remains in TLAS for primary reflection/GI rays!
+            if (auto* bmr = world.get<ecs::MeshRendererComponent>(blocker_ent)) {
+                bmr->cast_shadows = false;
+            }
+            const std::filesystem::path ppm_no_shadow = tmp_dir / "shadow_cast_false.ppm";
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_sh).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_no_shadow).has_value());
+            const double right_noshadow = roi_mean_luma(ppm_no_shadow, 210u, 112u, 240u, 132u);
+            std::printf("  [Rank29] cast_shadows=false Parity: right_luma shadowed=%.1f -> cast_shadows=false=%.1f\n",
+                        right_after, right_noshadow);
+            STRATUM_EXPECT_TRUE(right_noshadow > right_after + 45.0);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // --------------------------------------------------------------------
+        // 3. Full Chained P3 Scene: Rank 29 RT (Shadows + Reflections + RT-DDGI)
+        //    + Rank 26 DDGI + Rank 27 VGeo + Rank 28 8K VT + Dynamic Toggles!
+        // --------------------------------------------------------------------
+        {
+            const uint64_t vt_id = assets::AssetRegistry::compute_asset_id("vt://rank29_chained_floor_8k");
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 3.0f, 8.2f},
+                .rotation = make_look_at_quat({0.0f, 3.0f, 8.2f}, {0.0f, 1.4f, -2.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{54.0f, 0.1f, 200.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.45f, -0.95f, -0.30f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 2.8f,
+                .cast_shadows = true
+            });
+
+            // 8K VT glossy floor
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {0.92f, 0.92f, 0.94f, 1.0f};
+            fmat.roughness = 0.16f;
+            fmat.metallic = 0.10f;
+            fmat.virtual_tex_id = vt_id;
+            world.add_component(floor_ent, fmat);
+
+            // Bright crimson emissive wall for RT-DDGI colored bounce
+            const ecs::Entity red_wall = world.create_entity();
+            world.add_component(red_wall, ecs::TransformComponent{
+                .position = {-3.8f, 2.0f, -2.0f},
+                .scale = {0.4f, 4.0f, 4.5f}
+            });
+            world.add_component(red_wall, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(red_wall, ecs::MaterialComponent{
+                .base_color = {0.98f, 0.08f, 0.06f, 1.0f},
+                .roughness = 0.7f,
+                .emissive = 3.2f
+            });
+
+            // Neutral receiver backdrop wall
+            const ecs::Entity neutral_wall = world.create_entity();
+            world.add_component(neutral_wall, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, -4.4f},
+                .scale = {8.0f, 4.0f, 0.4f}
+            });
+            world.add_component(neutral_wall, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(neutral_wall, ecs::MaterialComponent{
+                .base_color = {0.88f, 0.88f, 0.88f, 1.0f},
+                .roughness = 0.82f
+            });
+
+            // Rank 27 VGeo sculpted monolith
+            const ecs::Entity mono = world.create_entity();
+            world.add_component(mono, ecs::TransformComponent{
+                .position = {1.4f, 0.0f, -1.2f},
+                .scale = {0.75f, 0.75f, 0.75f}
+            });
+            world.add_component(mono, ecs::MeshRendererComponent{
+                .mesh_asset_id = *mono_id,
+                .bounds_min = {-1.0f, 0.0f, -1.0f},
+                .bounds_max = { 1.0f, 4.4f,  1.0f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(mono, ecs::MaterialComponent{
+                .base_color = {0.85f, 0.86f, 0.90f, 1.0f},
+                .metallic = 0.25f,
+                .roughness = 0.18f
+            });
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg = RendererConfig::p3_defaults();
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_taa = false;
+            cfg.enable_ssao = false;
+            cfg.enable_bloom = false;
+            cfg.ddgi_config.probe_count_x = 6u;
+            cfg.ddgi_config.probe_count_y = 4u;
+            cfg.ddgi_config.probe_count_z = 6u;
+            cfg.ddgi_config.volume_min = {-6.0f, 0.0f, -6.0f};
+            cfg.ddgi_config.volume_max = { 6.0f, 5.5f,  6.0f};
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            assets::ProceduralVirtualTextureSource stone_src{};
+            stone_src.virtual_width = 8192u;
+            stone_src.virtual_height = 8192u;
+            stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_id, stone_src, 1.0f).has_value());
+
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_chain{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            const std::filesystem::path ppm_chain = tmp_dir / "p3_chained.ppm";
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_chain).has_value());
+
+            const RtGpuStats st_chain = renderer.rt_gpu_stats();
+            const auto wall_rgb = roi_mean_rgb(ppm_chain, 95u, 45u, 150u, 95u);
+            std::printf("  [Rank29] Chained P3 (RT+RT-DDGI+VGeo+VT): rt_gi=%s, blas=%u, tlas=%u, "
+                        "vgeo_clusters=%u, vt_streamed=%llu, wall_rgb=(%.1f,%.1f,%.1f)\n",
+                        st_chain.rt_gi_active ? "true" : "false",
+                        st_chain.blas_count, st_chain.tlas_instances,
+                        renderer.vgeo_gpu_stats().drawn_clusters,
+                        static_cast<unsigned long long>(renderer.vt_gpu_stats().total_streamed_tiles),
+                        wall_rgb[0], wall_rgb[1], wall_rgb[2]);
+
+            STRATUM_EXPECT_TRUE(st_chain.active);
+            STRATUM_EXPECT_TRUE(st_chain.rt_shadows_active);
+            STRATUM_EXPECT_TRUE(st_chain.rt_reflections_active);
+            STRATUM_EXPECT_TRUE(st_chain.rt_gi_active);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
+            STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().total_streamed_tiles >= 4u);
+            STRATUM_EXPECT_TRUE(fs_chain.rt_active);
+            // RT-DDGI crimson bounce warms the neutral backdrop wall near the red emitter!
+            STRATUM_EXPECT_TRUE(wall_rgb[0] > wall_rgb[2] + 8.0);
+
+            // Runtime dynamic toggle: RT ON -> OFF -> partial (shadows+RT-GI only) -> full ON
+            cfg.enable_ray_tracing = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_FALSE(fs_chain.rt_active);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+
+            cfg.enable_ray_tracing = true;
+            cfg.rt_shadows = true;
+            cfg.rt_reflections = false;
+            cfg.rt_gi = true;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
+            STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_reflections_active);
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+
+            cfg.rt_reflections = true;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
+
+            // Runtime toggle DDGI OFF -> ON while RT remains active (verifies zero dangling DDGI descriptors
+            // in RayTracingRenderer::fs.gi_set / bound_ddgi_* under Khronos Vulkan Validation!)
+            cfg.enable_ddgi = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 3u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
+            STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_gi_active);
+            STRATUM_EXPECT_EQ(renderer.ddgi_gpu_stats().probe_count, 0u);
+
+            cfg.enable_ddgi = true;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
 
             renderer.shutdown();

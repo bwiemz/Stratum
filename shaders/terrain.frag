@@ -130,6 +130,7 @@ layout(std140, set = 0, binding = 20) uniform VtUBO {
 layout(set = 0, binding = 21) uniform usampler2DArray vt_page_table;
 layout(set = 0, binding = 22) uniform sampler2D vt_physical_atlas;
 layout(set = 0, binding = 23, r32ui) uniform writeonly uimage2D vt_feedback_img;
+layout(set = 0, binding = 24) uniform sampler2D rt_shadow_mask;
 
 layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
 
@@ -532,9 +533,15 @@ void main() {
     vec3 view_pos = (ubo.view * vec4(in_world_pos, 1.0)).xyz;
     float linear_depth = max(-view_pos.z, lgt.cluster_params.x);
 
-    // 1. Directional Sun + 4-Cascade CSM / Shadow Map
+    // 1. Directional Sun + 4-Cascade CSM / Shadow Map / Rank 29 RT Soft Shadows
     vec3 L_sun = normalize(-ubo.sun_dir.xyz);
-    float sun_shadow = sample_csm_shadow(in_world_pos, linear_depth, N, L_sun);
+    vec2 screen_uv = gl_FragCoord.xy / max(vec2(float(ubo.width), float(ubo.height)), vec2(1.0));
+    vec2 rt_shadow_s = ((ubo.nextgen_flags & 256u) != 0u)
+        ? textureLod(rt_shadow_mask, screen_uv, 0.0).rg
+        : vec2(1.0);
+    float sun_shadow = ((ubo.nextgen_flags & 256u) != 0u)
+        ? rt_shadow_s.r
+        : sample_csm_shadow(in_world_pos, linear_depth, N, L_sun);
     vec3 sun_radiance = ubo.sun_color.rgb * ubo.sun_dir.w * sun_shadow;
     vec3 direct = eval_terrain_brdf(N, V, L_sun, sun_radiance, albedo, metallic, roughness);
 
@@ -568,8 +575,12 @@ void main() {
                     vec3 L = to_l / max(dist, 1e-5);
                     float vis = 1.0;
                     if (shadow_slot >= 0) {
-                        uint face = select_point_shadow_face(in_world_pos - ld.pos_range.xyz);
-                        vis = sample_local_atlas_shadow(uint(shadow_slot) + face, in_world_pos, N, L, ld.area_up.w);
+                        if ((ubo.nextgen_flags & 256u) != 0u && shadow_slot == 0) {
+                            vis = rt_shadow_s.g;
+                        } else {
+                            uint face = select_point_shadow_face(in_world_pos - ld.pos_range.xyz);
+                            vis = sample_local_atlas_shadow(uint(shadow_slot) + face, in_world_pos, N, L, ld.area_up.w);
+                        }
                     }
                     direct += eval_terrain_brdf(N, V, L, light_col * atten * vis, albedo, metallic, roughness);
                 }
@@ -587,7 +598,11 @@ void main() {
                     if (cone > 1e-5) {
                         float vis = 1.0;
                         if (shadow_slot >= 0) {
-                            vis = sample_local_atlas_shadow(uint(shadow_slot), in_world_pos, N, L, ld.area_up.w);
+                            if ((ubo.nextgen_flags & 256u) != 0u && shadow_slot == 0) {
+                                vis = rt_shadow_s.g;
+                            } else {
+                                vis = sample_local_atlas_shadow(uint(shadow_slot), in_world_pos, N, L, ld.area_up.w);
+                            }
                         }
                         direct += eval_terrain_brdf(N, V, L, light_col * atten * cone * vis, albedo, metallic, roughness);
                     }

@@ -168,6 +168,11 @@ public:
                                                   VkBufferUsageFlags usage,
                                                   VkMemoryPropertyFlags required_mem_flags,
                                                   VkMemoryPropertyFlags preferred_mem_flags = 0);
+    [[nodiscard]] Result<GpuBuffer> create_buffer_aligned(VkDeviceSize size,
+                                                          VkBufferUsageFlags usage,
+                                                          VkMemoryPropertyFlags required_mem_flags,
+                                                          VkMemoryPropertyFlags preferred_mem_flags,
+                                                          VkDeviceSize min_alignment);
     void destroy_buffer(GpuBuffer& buf) noexcept;
 
     [[nodiscard]] Result<GpuImage> create_image(uint32_t width,
@@ -221,8 +226,17 @@ public:
     [[nodiscard]] bool has_fragment_stores_and_atomics() const noexcept { return has_fragment_stores_and_atomics_; }
     [[nodiscard]] bool has_sparse_binding() const noexcept { return has_sparse_binding_; }
     [[nodiscard]] bool has_sparse_residency_image2d() const noexcept { return has_sparse_residency_image2d_; }
+    [[nodiscard]] bool has_acceleration_structure() const noexcept { return has_acceleration_structure_; }
+    [[nodiscard]] bool has_ray_query() const noexcept { return has_ray_query_; }
+    [[nodiscard]] bool has_ray_tracing_pipeline() const noexcept { return has_ray_tracing_pipeline_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_properties() const noexcept {
         return mesh_shader_props_;
+    }
+    [[nodiscard]] const VkPhysicalDeviceAccelerationStructurePropertiesKHR& acceleration_structure_properties() const noexcept {
+        return accel_struct_props_;
+    }
+    [[nodiscard]] const VkPhysicalDeviceRayTracingPipelinePropertiesKHR& ray_tracing_pipeline_properties() const noexcept {
+        return rt_pipeline_props_;
     }
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
     [[nodiscard]] bool validation_required() const noexcept { return validation_required_; }
@@ -255,6 +269,8 @@ private:
     uint32_t graphics_queue_family_ = UINT32_MAX;
     VkPhysicalDeviceProperties device_props_{};
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_props_{};
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_struct_props_{};
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_pipeline_props_{};
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
     VkFence immediate_fence_ = VK_NULL_HANDLE;
     GpuAllocator allocator_{};
@@ -266,6 +282,9 @@ private:
     bool has_fragment_stores_and_atomics_ = false;
     bool has_sparse_binding_ = false;
     bool has_sparse_residency_image2d_ = false;
+    bool has_acceleration_structure_ = false;
+    bool has_ray_query_ = false;
+    bool has_ray_tracing_pipeline_ = false;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
     std::atomic<uint64_t> validation_error_count_{0};

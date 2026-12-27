@@ -559,6 +559,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         VkPhysicalDevice dev = VK_NULL_HANDLE;
         VkPhysicalDeviceProperties props{};
         VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{};
         uint32_t queue_family = UINT32_MAX;
         bool has_mem_budget = false;
         bool has_swapchain = false;
@@ -571,6 +573,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_fragment_stores_and_atomics = false;
         bool has_sparse_binding = false;
         bool has_sparse_residency_image2d = false;
+        bool has_acceleration_structure = false;
+        bool has_ray_query = false;
+        bool has_ray_tracing_pipeline = false;
         int32_t score = -1;
     };
 
@@ -592,11 +597,19 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_mem_budget = false;
         bool has_swapchain = false;
         bool has_mesh_shader_ext = false;
+        bool has_deferred_host_ext = false;
+        bool has_accel_struct_ext = false;
+        bool has_ray_query_ext = false;
+        bool has_rt_pipeline_ext = false;
         for (const VkExtensionProperties& ep : dexts) {
             const std::string_view name(ep.extensionName);
             if (name == "VK_EXT_memory_budget") has_mem_budget = true;
             if (name == "VK_KHR_swapchain") has_swapchain = true;
             if (name == VK_EXT_MESH_SHADER_EXTENSION_NAME) has_mesh_shader_ext = true;
+            if (name == VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) has_deferred_host_ext = true;
+            if (name == VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) has_accel_struct_ext = true;
+            if (name == VK_KHR_RAY_QUERY_EXTENSION_NAME) has_ray_query_ext = true;
+            if (name == VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) has_rt_pipeline_ext = true;
         }
         if (surface != VK_NULL_HANDLE && !has_swapchain) {
             continue;
@@ -610,11 +623,37 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         VkPhysicalDeviceVulkan13Features f13{};
         f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         f12.pNext = &f13;
+        void** f_tail = &f13.pNext;
+
         VkPhysicalDeviceMeshShaderFeaturesEXT fmesh{};
         fmesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         if (has_mesh_shader_ext) {
-            f13.pNext = &fmesh;
+            *f_tail = &fmesh;
+            f_tail = &fmesh.pNext;
         }
+
+        const bool probe_as = has_deferred_host_ext && has_accel_struct_ext;
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR fas{};
+        fas.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        if (probe_as) {
+            *f_tail = &fas;
+            f_tail = &fas.pNext;
+        }
+
+        VkPhysicalDeviceRayQueryFeaturesKHR frq{};
+        frq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        if (probe_as && has_ray_query_ext) {
+            *f_tail = &frq;
+            f_tail = &frq.pNext;
+        }
+
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR frtp{};
+        frtp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+        if (probe_as && has_rt_pipeline_ext) {
+            *f_tail = &frtp;
+            f_tail = &frtp.pNext;
+        }
+
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f11;
@@ -631,12 +670,32 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         }
 
         const bool mesh_shader_ok = has_mesh_shader_ext && fmesh.taskShader && fmesh.meshShader;
+        const bool accel_struct_ok = probe_as && (fas.accelerationStructure != 0);
+        const bool ray_query_ok = accel_struct_ok && has_ray_query_ext && (frq.rayQuery != 0);
+        const bool rt_pipeline_ok = accel_struct_ok && has_rt_pipeline_ext && (frtp.rayTracingPipeline != 0);
+
         VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
-        if (mesh_shader_ok && vk_.get_physical_device_properties2) {
-            mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{};
+        if (vk_.get_physical_device_properties2 && (mesh_shader_ok || accel_struct_ok || rt_pipeline_ok)) {
             VkPhysicalDeviceProperties2 p2{};
             p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            p2.pNext = &mesh_props;
+            void** p_tail = &p2.pNext;
+            if (mesh_shader_ok) {
+                mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+                *p_tail = &mesh_props;
+                p_tail = &mesh_props.pNext;
+            }
+            if (accel_struct_ok) {
+                as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+                *p_tail = &as_props;
+                p_tail = &as_props.pNext;
+            }
+            if (rt_pipeline_ok) {
+                rtp_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+                *p_tail = &rtp_props;
+                p_tail = &rtp_props.pNext;
+            }
             vk_.get_physical_device_properties2(pd, &p2);
         }
 
@@ -683,6 +742,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         if (has_mem_budget) score += 50;
         if (bindless_ok) score += 25;
         if (mesh_shader_ok) score += 25;
+        if (ray_query_ok) score += 25;
+        if (rt_pipeline_ok) score += 25;
 
         const bool queue_supports_sparse = (qfs[chosen_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
         const bool sparse_binding_ok = queue_supports_sparse && (f2.features.sparseBinding != 0);
@@ -690,7 +751,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
 
         if (score > best.score) {
             best = Candidate{
-                pd, props, mesh_props, chosen_qf, has_mem_budget, has_swapchain,
+                pd, props, mesh_props, as_props, rtp_props, chosen_qf, has_mem_budget, has_swapchain,
                 bindless_ok,
                 f2.features.shaderSampledImageArrayDynamicIndexing != 0,
                 f2.features.textureCompressionBC != 0,
@@ -700,6 +761,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                 f2.features.fragmentStoresAndAtomics != 0,
                 sparse_binding_ok,
                 sparse_residency_2d_ok,
+                accel_struct_ok,
+                ray_query_ok,
+                rt_pipeline_ok,
                 score
             };
         }
@@ -713,6 +777,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     physical_device_ = best.dev;
     device_props_ = best.props;
     mesh_shader_props_ = best.mesh_props;
+    accel_struct_props_ = best.as_props;
+    rt_pipeline_props_ = best.rtp_props;
     graphics_queue_family_ = best.queue_family;
     has_memory_budget_ = best.has_mem_budget;
     has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
@@ -722,6 +788,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_fragment_stores_and_atomics_ = best.has_fragment_stores_and_atomics;
     has_sparse_binding_ = best.has_sparse_binding;
     has_sparse_residency_image2d_ = best.has_sparse_residency_image2d;
+    has_acceleration_structure_ = best.has_acceleration_structure;
+    has_ray_query_ = best.has_ray_query;
+    has_ray_tracing_pipeline_ = best.has_ray_tracing_pipeline;
 
     if (!has_memory_budget_) {
         core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
@@ -737,6 +806,16 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     }
     if (has_mesh_shader_) {
         device_exts.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    }
+    if (has_acceleration_structure_) {
+        device_exts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        device_exts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        if (has_ray_query_) {
+            device_exts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        }
+        if (has_ray_tracing_pipeline_) {
+            device_exts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        }
     }
 
     const float queue_prio = 1.0f;
@@ -771,13 +850,39 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en13.shaderDemoteToHelperInvocation = best.has_demote_to_helper ? VK_TRUE : VK_FALSE;
     en13.maintenance4 = best.has_maintenance4 ? VK_TRUE : VK_FALSE;
     en12.pNext = &en13;
+    void** en_tail = &en13.pNext;
 
     VkPhysicalDeviceMeshShaderFeaturesEXT en_mesh{};
     en_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
     if (has_mesh_shader_) {
         en_mesh.taskShader = VK_TRUE;
         en_mesh.meshShader = VK_TRUE;
-        en13.pNext = &en_mesh;
+        *en_tail = &en_mesh;
+        en_tail = &en_mesh.pNext;
+    }
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{};
+    en_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    if (has_acceleration_structure_) {
+        en_as.accelerationStructure = VK_TRUE;
+        *en_tail = &en_as;
+        en_tail = &en_as.pNext;
+    }
+
+    VkPhysicalDeviceRayQueryFeaturesKHR en_rq{};
+    en_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    if (has_ray_query_) {
+        en_rq.rayQuery = VK_TRUE;
+        *en_tail = &en_rq;
+        en_tail = &en_rq.pNext;
+    }
+
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR en_rtp{};
+    en_rtp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+    if (has_ray_tracing_pipeline_) {
+        en_rtp.rayTracingPipeline = VK_TRUE;
+        *en_tail = &en_rtp;
+        en_tail = &en_rtp.pNext;
     }
 
     VkPhysicalDeviceFeatures2 en2{};
@@ -805,7 +910,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                                           "vkCreateDevice failed: " + vk_err_str(res)));
     }
 
-    if (auto st = vk_.load_device(device_, has_swapchain_, has_mesh_shader_); !st) {
+    if (auto st = vk_.load_device(device_, has_swapchain_, has_mesh_shader_,
+                                  has_acceleration_structure_, has_ray_tracing_pipeline_); !st) {
         return st;
     }
 
@@ -830,11 +936,14 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
                     config_.initial_slab_bytes, config_.slab_bytes);
 
-    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={}, frag_stores={}, sparse_2d={})",
+    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={}, frag_stores={}, sparse_2d={}, rt_as={}, ray_query={}, rt_pipe={})",
                    device_props_.deviceName, device_props_.limits.timestampPeriod,
                    has_mesh_shader_ ? "yes" : "no",
                    has_fragment_stores_and_atomics_ ? "yes" : "no",
-                   has_sparse_residency_image2d_ ? "yes" : "no");
+                   has_sparse_residency_image2d_ ? "yes" : "no",
+                   has_acceleration_structure_ ? "yes" : "no",
+                   has_ray_query_ ? "yes" : "no",
+                   has_ray_tracing_pipeline_ ? "yes" : "no");
     return {};
 }
 
@@ -886,13 +995,26 @@ void VkContext::shutdown() noexcept {
     has_fragment_stores_and_atomics_ = false;
     has_sparse_binding_ = false;
     has_sparse_residency_image2d_ = false;
+    has_acceleration_structure_ = false;
+    has_ray_query_ = false;
+    has_ray_tracing_pipeline_ = false;
     mesh_shader_props_ = {};
+    accel_struct_props_ = {};
+    rt_pipeline_props_ = {};
 }
 
 Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,
                                            VkBufferUsageFlags usage,
                                            VkMemoryPropertyFlags required_mem_flags,
                                            VkMemoryPropertyFlags preferred_mem_flags) {
+    return create_buffer_aligned(size, usage, required_mem_flags, preferred_mem_flags, 16ULL);
+}
+
+Result<GpuBuffer> VkContext::create_buffer_aligned(VkDeviceSize size,
+                                                   VkBufferUsageFlags usage,
+                                                   VkMemoryPropertyFlags required_mem_flags,
+                                                   VkMemoryPropertyFlags preferred_mem_flags,
+                                                   VkDeviceSize min_alignment) {
     if (!device_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "VkContext not initialized"));
     }
@@ -912,6 +1034,7 @@ Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,
 
     VkMemoryRequirements reqs{};
     vk_.get_buffer_memory_requirements(device_, buffer, &reqs);
+    reqs.alignment = std::max<VkDeviceSize>(reqs.alignment, std::max<VkDeviceSize>(min_alignment, 16ULL));
 
     auto alloc_res = allocator_.alloc(reqs, required_mem_flags, preferred_mem_flags);
     if (!alloc_res) {

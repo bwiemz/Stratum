@@ -144,7 +144,11 @@ Status VkDispatchTable::load_instance(VkInstance instance, bool load_surface_ext
     return {};
 }
 
-Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext, bool load_mesh_shader_ext) {
+Status VkDispatchTable::load_device(VkDevice device,
+                                    bool load_swapchain_ext,
+                                    bool load_mesh_shader_ext,
+                                    bool load_accel_struct_ext,
+                                    bool load_rt_pipeline_ext) {
     if (!get_device_proc_addr || !device) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "load_device requires valid vkGetDeviceProcAddr and VkDevice"));
@@ -257,6 +261,32 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext, bo
         if (!ms_ok) {
             return std::unexpected(make_error(ErrorCode::VulkanError,
                                               "Failed to resolve VK_EXT_mesh_shader symbol: " + missing));
+        }
+    }
+
+    if (load_accel_struct_ext) {
+        const bool as_ok =
+            resolve_device_fn(get_device_proc_addr, device, "vkCreateAccelerationStructureKHR", create_acceleration_structure_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkDestroyAccelerationStructureKHR", destroy_acceleration_structure_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkGetAccelerationStructureBuildSizesKHR", get_acceleration_structure_build_sizes_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkGetAccelerationStructureDeviceAddressKHR", get_acceleration_structure_device_address_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdBuildAccelerationStructuresKHR", cmd_build_acceleration_structures_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdCopyAccelerationStructureKHR", cmd_copy_acceleration_structure_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdWriteAccelerationStructuresPropertiesKHR", cmd_write_acceleration_structures_properties_khr, true, &missing);
+        if (!as_ok) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "Failed to resolve VK_KHR_acceleration_structure symbol: " + missing));
+        }
+    }
+
+    if (load_rt_pipeline_ext) {
+        const bool rtp_ok =
+            resolve_device_fn(get_device_proc_addr, device, "vkCreateRayTracingPipelinesKHR", create_ray_tracing_pipelines_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkGetRayTracingShaderGroupHandlesKHR", get_ray_tracing_shader_group_handles_khr, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdTraceRaysKHR", cmd_trace_rays_khr, true, &missing);
+        if (!rtp_ok) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "Failed to resolve VK_KHR_ray_tracing_pipeline symbol: " + missing));
         }
     }
     return {};

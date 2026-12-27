@@ -54,6 +54,10 @@ struct RuntimeConfig {
     bool enable_virtual_geometry = false;
     bool prefer_mesh_shaders = true;
     bool enable_virtual_texturing = false;
+    bool enable_ray_tracing = false;
+    bool rt_shadows = true;
+    bool rt_reflections = true;
+    bool rt_gi = true;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

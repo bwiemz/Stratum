@@ -81,9 +81,19 @@ public:
     // Assumes irradiance_atlas, visibility_atlas, and probe_data_img are in GENERAL layout.
     void record_update(VkCommandBuffer cmd, uint32_t frame_slot);
 
+    // Rank 29 Hardware RT-DDGI upgrade: runs ONLY gi_probe_update (irradiance + visibility +
+    // border copy + relocation) after RayTracingRenderer::record_rt_gi_trace has populated ray_buf_.
+    void record_probe_update_only(VkCommandBuffer cmd, uint32_t frame_slot);
+
+    // Lightweight per-frame UBO update when hardware RT-DDGI skips voxelization.
+    void prepare_frame_rt_only(uint32_t frame_slot, uint32_t frame_index, uint32_t tlas_instances) noexcept;
+
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] const DdgiVolumeConfig& config() const noexcept { return config_; }
     [[nodiscard]] const DdgiGpuStats& gpu_stats() const noexcept { return gpu_stats_; }
+    [[nodiscard]] uint32_t total_probe_count() const noexcept {
+        return probe_count_x_ * probe_count_y_ * probe_count_z_;
+    }
 
     [[nodiscard]] VkBuffer ddgi_ubo_buffer(uint32_t slot) const noexcept {
         return slots_[slot % kMaxFramesInFlight].ddgi_ubo_buf.buffer;
