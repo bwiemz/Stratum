@@ -8,3 +8,14 @@ target_link_libraries(test_network
 )
 
 add_test(NAME test_network COMMAND test_network)
+
+add_executable(test_large_scale_network
+    test_large_scale_network.cpp
+)
+
+target_link_libraries(test_large_scale_network
+    PRIVATE
+        stratum_network
+)
+
+add_test(NAME test_large_scale_network COMMAND test_large_scale_network)

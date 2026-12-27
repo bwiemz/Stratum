@@ -63,7 +63,13 @@ enum class PacketType : uint8_t {
     Input = 2,
     Snapshot = 3,
     Reliable = 4,
-    Disconnect = 5
+    Disconnect = 5,
+    HandoffPrepare = 6,
+    HandoffState = 7,
+    HandoffCommit = 8,
+    ClientRedirect = 9,
+    Heartbeat = 10,
+    MatchToken = 11
 };
 
 struct PacketHeader {
@@ -84,6 +90,7 @@ void write_u64_le(uint8_t* dst, uint64_t v) noexcept;
 void write_i16_le(uint8_t* dst, int16_t v) noexcept;
 void write_i32_le(uint8_t* dst, int32_t v) noexcept;
 void write_f32_le(uint8_t* dst, float v) noexcept;
+void write_f64_le(uint8_t* dst, double v) noexcept;
 
 [[nodiscard]] uint8_t read_u8(const uint8_t* src) noexcept;
 [[nodiscard]] uint16_t read_u16_le(const uint8_t* src) noexcept;
@@ -92,6 +99,7 @@ void write_f32_le(uint8_t* dst, float v) noexcept;
 [[nodiscard]] int16_t read_i16_le(const uint8_t* src) noexcept;
 [[nodiscard]] int32_t read_i32_le(const uint8_t* src) noexcept;
 [[nodiscard]] float read_f32_le(const uint8_t* src) noexcept;
+[[nodiscard]] double read_f64_le(const uint8_t* src) noexcept;
 
 class SpanWriter {
 public:
@@ -104,6 +112,7 @@ public:
     [[nodiscard]] bool write_i16_le(int16_t v) noexcept;
     [[nodiscard]] bool write_i32_le(int32_t v) noexcept;
     [[nodiscard]] bool write_f32_le(float v) noexcept;
+    [[nodiscard]] bool write_f64_le(double v) noexcept;
     [[nodiscard]] bool write_bytes(std::span<const uint8_t> bytes) noexcept;
 
     [[nodiscard]] size_t offset() const noexcept { return offset_; }
@@ -128,6 +137,7 @@ public:
     [[nodiscard]] bool read_i16_le(int16_t& out) noexcept;
     [[nodiscard]] bool read_i32_le(int32_t& out) noexcept;
     [[nodiscard]] bool read_f32_le(float& out) noexcept;
+    [[nodiscard]] bool read_f64_le(double& out) noexcept;
     [[nodiscard]] bool read_bytes(std::span<uint8_t> out) noexcept;
 
     [[nodiscard]] size_t offset() const noexcept { return offset_; }
@@ -208,6 +218,114 @@ struct NetEntityState {
 
 [[nodiscard]] Status write_entity_state(SpanWriter& w, const NetEntityState& s) noexcept;
 [[nodiscard]] Status read_entity_state(ByteReader& r, NetEntityState& out) noexcept;
+
+// --- Rank 33 Large-Scale Multiplayer Protocol Payloads ---
+
+struct HandoffPreparePayload {
+    static constexpr size_t kWireSize = 29u;
+
+    uint64_t handoff_id = 0;
+    uint32_t net_id = 0;
+    uint32_t source_shard_id = 0;
+    uint32_t target_shard_id = 0;
+    uint32_t transfer_tick = 0;
+    uint32_t owner_client_id = 0;
+    uint8_t accepted = 0;
+};
+
+struct HandoffStatePayload {
+    static constexpr size_t kWireSize = 104u;
+
+    uint64_t handoff_id = 0;
+    uint32_t net_id = 0;
+    uint32_t source_shard_id = 0;
+    uint32_t target_shard_id = 0;
+    uint32_t transfer_tick = 0;
+    uint32_t last_simulated_tick = 0;
+    uint32_t sim_tick_count = 0;
+    uint32_t owner_client_id = 0;
+    uint16_t last_input_seq = 0;
+    uint16_t flags = 0;
+    uint32_t dirty_mask = 0;
+    float interest_radius = 100.0f;
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{Quat::identity()};
+    Float3 velocity{0.0f, 0.0f, 0.0f};
+    Float3 angular_velocity{0.0f, 0.0f, 0.0f};
+    uint32_t custom_state = 0;
+};
+
+struct HandoffCommitPayload {
+    static constexpr size_t kWireSize = 25u;
+
+    uint64_t handoff_id = 0;
+    uint32_t net_id = 0;
+    uint32_t source_shard_id = 0;
+    uint32_t target_shard_id = 0;
+    uint32_t commit_tick = 0;
+    uint8_t committed = 1;
+};
+
+struct ClientRedirectPayload {
+    static constexpr size_t kWireSize = 55u;
+
+    uint64_t handoff_id = 0;
+    uint32_t client_id = 0;
+    uint32_t net_id = 0;
+    uint32_t from_shard_id = 0;
+    uint32_t to_shard_id = 0;
+    uint8_t address_family = 0; // 0 = IPv4, 1 = IPv6
+    std::array<uint8_t, 16> address_bytes{};
+    uint16_t address_port = 0;
+    uint32_t effective_tick = 0;
+    uint64_t session_nonce = 0;
+};
+
+struct HeartbeatPayload {
+    static constexpr size_t kWireSize = 31u;
+
+    uint32_t client_id = 0;
+    uint32_t sequence_token = 0;
+    double client_time_sec = 0.0;
+    double server_time_sec = 0.0;
+    uint32_t shard_id = 0;
+    uint16_t rtt_ms_estimate = 0;
+    uint8_t is_reply = 0;
+};
+
+struct MatchTokenPayload {
+    static constexpr size_t kMaxRegionLen = 16u;
+    static constexpr size_t kSignatureSize = 32u;
+    static constexpr size_t kWireSize = 83u; // 8+8+8+4+4+2+1+16+32
+
+    uint64_t session_id = 0;
+    uint64_t issued_at_ms = 0;
+    uint64_t expires_at_ms = 0;
+    uint32_t player_id = 0;
+    uint32_t shard_id = 0;
+    uint16_t skill_rating = 1000;
+    uint8_t region_len = 0;
+    std::array<char, kMaxRegionLen> region{};
+    std::array<uint8_t, kSignatureSize> signature{};
+};
+
+[[nodiscard]] Status write_handoff_prepare(SpanWriter& w, const HandoffPreparePayload& p) noexcept;
+[[nodiscard]] Status read_handoff_prepare(ByteReader& r, HandoffPreparePayload& out) noexcept;
+
+[[nodiscard]] Status write_handoff_state(SpanWriter& w, const HandoffStatePayload& p) noexcept;
+[[nodiscard]] Status read_handoff_state(ByteReader& r, HandoffStatePayload& out) noexcept;
+
+[[nodiscard]] Status write_handoff_commit(SpanWriter& w, const HandoffCommitPayload& p) noexcept;
+[[nodiscard]] Status read_handoff_commit(ByteReader& r, HandoffCommitPayload& out) noexcept;
+
+[[nodiscard]] Status write_client_redirect(SpanWriter& w, const ClientRedirectPayload& p) noexcept;
+[[nodiscard]] Status read_client_redirect(ByteReader& r, ClientRedirectPayload& out) noexcept;
+
+[[nodiscard]] Status write_heartbeat(SpanWriter& w, const HeartbeatPayload& p) noexcept;
+[[nodiscard]] Status read_heartbeat(ByteReader& r, HeartbeatPayload& out) noexcept;
+
+[[nodiscard]] Status write_match_token_payload(SpanWriter& w, const MatchTokenPayload& p) noexcept;
+[[nodiscard]] Status read_match_token_payload(ByteReader& r, MatchTokenPayload& out) noexcept;
 
 class AckTracker {
 public:

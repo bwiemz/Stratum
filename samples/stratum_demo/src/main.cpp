@@ -18,6 +18,7 @@
 #include "stratum/nav/nav_obstacle.hpp"
 #include "stratum/nav/navmesh.hpp"
 #include "stratum/nav/pathfinder.hpp"
+#include "stratum/network/dedicated_server.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
@@ -60,6 +61,10 @@ struct DemoOptions {
     float sun_elevation_deg = 42.0f;
     bool cloud_coverage_override = false;
     float cloud_coverage = 0.54f;
+    bool multiplayer_stress = false;
+    uint32_t mp_clients = 32u;
+    uint32_t mp_shards = 4u;
+    uint32_t mp_entities = 256u;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -114,6 +119,10 @@ void print_usage(const char* argv0) {
                  "  --no-clouds           Disable Rank 32 Sky-Atmosphere & Volumetric Clouds for A/B comparison\n"
                  "  --sun-elevation <deg> Override solar elevation in degrees (e.g. 5=sunset, 55=noon)\n"
                  "  --cloud-coverage <c>  Override volumetric cloud coverage in [0..1] (e.g. 0.52=cumulus, 0.92=overcast)\n"
+                 "  --multiplayer-stress  Enable Rank 33 live multi-shard server stress + lag-comp HUD telemetry\n"
+                 "  --mp-clients <N>      Simulated loopback clients for --multiplayer-stress (default 32)\n"
+                 "  --mp-shards <S>       Spatial shard count for --multiplayer-stress (default 4)\n"
+                 "  --mp-entities <E>     Replicated entity count for --multiplayer-stress (default 256)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -212,6 +221,14 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             } catch (...) {
                 return false;
             }
+        } else if (arg == "--multiplayer-stress") {
+            opts.multiplayer_stress = true;
+        } else if (arg == "--mp-clients" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opts.mp_clients) || opts.mp_clients == 0u || opts.mp_clients > 256u) return false;
+        } else if (arg == "--mp-shards" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opts.mp_shards) || opts.mp_shards == 0u || opts.mp_shards > 16u) return false;
+        } else if (arg == "--mp-entities" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opts.mp_entities) || opts.mp_entities == 0u || opts.mp_entities > 4096u) return false;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -432,6 +449,7 @@ int main(int argc, char** argv) {
     bool atmo_on = false;
     bool clouds_on = false;
     float clouds_atmo_ms = 0.0f;
+    network::DedicatedServerStats mp_final_stats{};
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -513,6 +531,16 @@ int main(int argc, char** argv) {
         ui::UiNodeId status_label{};
         ui::UiNodeId anim_label{};
         ui::UiNodeId progress_bar{};
+
+        // Rank 33 Large-Scale Multiplayer Stress Server & Telemetry HUD nodes
+        network::DedicatedServer mp_server;
+        float mp_tick_accum = 0.0f;
+        ui::UiNodeId mp_topo_label{};
+        ui::UiNodeId mp_handoff_label{};
+        ui::UiNodeId mp_lagcomp_label{};
+        ui::UiNodeId mp_bw_label{};
+        ui::UiNodeId mp_lod_label{};
+        ui::UiNodeId mp_bw_bar{};
 
         // Rank 14 Navigation Mesh, Dynamic Obstacle Manager & Multi-Agent Crowd
         nav::NavMesh navmesh;
@@ -1223,6 +1251,73 @@ int main(int argc, char** argv) {
                     n->layout.size = {270.0f, 12.0f};
                     n->style.fill_color = ui::UiColor::from_rgba8(60, 220, 140, 255);
                 }
+
+                // Rank 33 Live Multiplayer Telemetry HUD (top-right, non-overlapping with CitadelHud)
+                if (opts.multiplayer_stress) {
+                    network::DedicatedServerConfig mcfg{};
+                    mcfg.use_udp = false;
+                    mcfg.shard_count = opts.mp_shards;
+                    mcfg.max_clients = std::max<uint32_t>(opts.mp_clients, 64u);
+                    mcfg.tick_rate_hz = 20.0f;
+                    mcfg.client_budget_kbps = 64.0;
+                    mcfg.loopback_bot_count = opts.mp_clients;
+                    mcfg.extra_world_entities = (opts.mp_entities > opts.mp_clients)
+                                                    ? (opts.mp_entities - opts.mp_clients)
+                                                    : 0u;
+                    mcfg.worker_threads = 2u;
+                    mcfg.loopback_config.base_latency_sec = 0.025;
+                    mcfg.loopback_config.jitter_sec = 0.015;
+                    mcfg.loopback_config.drop_rate = 0.05f;
+                    mcfg.loopback_config.seed = 0x5354523333ULL;
+
+                    if (auto mst = mp_server.init(mcfg); mst.has_value()) {
+                        mp_server.run_ticks(12u);
+                    }
+
+                    const auto mp_panel = tree.create_panel("MpTelemetryHud");
+                    if (auto* n = tree.get(mp_panel)) {
+                        n->layout.anchor_min = {1.0f, 0.0f};
+                        n->layout.anchor_max = {1.0f, 0.0f};
+                        n->layout.pivot = {1.0f, 0.0f};
+                        n->layout.offset_min = {-14.0f, 14.0f};
+                        n->layout.size = {396.0f, 130.0f};
+                        n->layout.padding = ui::UiEdges::all(10.0f);
+                        n->layout.flex_direction = ui::FlexDirection::Column;
+                        n->layout.gap = 5.0f;
+                        n->style.bg_color = ui::UiColor::from_rgba8(12, 20, 32, 226);
+                        n->style.border_color = ui::UiColor::from_rgba8(75, 225, 185, 235);
+                        n->style.border_width = 1.5f;
+                    }
+                    const auto mp_title = tree.create_label("MpTitle", "MULTIPLAYER INFRA (RANK 33)", 13.0f, mp_panel);
+                    if (auto* n = tree.get(mp_title)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(245, 220, 120, 255);
+                    }
+                    mp_topo_label = tree.create_label("MpTopo", "SHARDS: 4 | CLIENTS: 32 | ENTITIES: 256", 11.0f, mp_panel);
+                    if (auto* n = tree.get(mp_topo_label)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(170, 235, 255, 255);
+                    }
+                    mp_handoff_label = tree.create_label("MpHandoff", "HANDOFFS: 0 (0 DROP) | REDIRECTS: 0", 11.0f, mp_panel);
+                    if (auto* n = tree.get(mp_handoff_label)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(150, 250, 205, 255);
+                    }
+                    mp_lagcomp_label = tree.create_label("MpLagComp", "LAG-COMP: 0/0 HITS (100ms RTT)", 11.0f, mp_panel);
+                    if (auto* n = tree.get(mp_lagcomp_label)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(215, 235, 255, 255);
+                    }
+                    mp_bw_label = tree.create_label("MpBw", "BW: 0.0/0.0 <= 64.0 kbps [OK]", 11.0f, mp_panel);
+                    if (auto* n = tree.get(mp_bw_label)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(120, 255, 165, 255);
+                    }
+                    mp_lod_label = tree.create_label("MpLod", "LOD N/M/F: 0/0/0 | LOSS: 5%", 10.5f, mp_panel);
+                    if (auto* n = tree.get(mp_lod_label)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(190, 210, 230, 255);
+                    }
+                    mp_bw_bar = tree.create_progress_bar("MpBwBar", 0.5f, mp_panel);
+                    if (auto* n = tree.get(mp_bw_bar)) {
+                        n->layout.size = {372.0f, 10.0f};
+                        n->style.fill_color = ui::UiColor::from_rgba8(65, 220, 175, 255);
+                    }
+                }
             }
 
             // Rank 24 Citadel Intro Cinematic Sequence (catmull-rom overlook -> Guardian cut -> cues -> camera handoff)
@@ -1261,6 +1356,59 @@ int main(int argc, char** argv) {
 
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
             elapsed_sim += fixed_dt;
+
+            if (opts.multiplayer_stress && mp_server.is_running()) {
+                mp_tick_accum += fixed_dt;
+                constexpr float kMpStep = 0.05f;
+                while (mp_tick_accum >= kMpStep) {
+                    mp_server.tick(static_cast<double>(kMpStep));
+                    mp_tick_accum -= kMpStep;
+                }
+                if (r.ui_context() != nullptr) {
+                    const network::DedicatedServerStats ms = mp_server.stats();
+                    char buf[128]{};
+                    if (auto* lbl = r.ui().tree().get(mp_topo_label)) {
+                        std::snprintf(buf, sizeof(buf), "SHARDS: %u | CLIENTS: %u | ENTITIES: %u",
+                                      ms.shard_count, ms.active_clients, ms.replicated_entities);
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_handoff_label)) {
+                        std::snprintf(buf, sizeof(buf), "HANDOFFS: %llu (%llu DROP) | REDIRECTS: %llu",
+                                      static_cast<unsigned long long>(ms.handoffs_completed),
+                                      static_cast<unsigned long long>(mp_server.shards().total_dropped_tick_errors()),
+                                      static_cast<unsigned long long>(ms.client_redirects_sent));
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_lagcomp_label)) {
+                        std::snprintf(buf, sizeof(buf), "LAG-COMP: %llu/%llu HITS (100ms RTT)",
+                                      static_cast<unsigned long long>(ms.lag_comp_hits),
+                                      static_cast<unsigned long long>(ms.lag_comp_queries));
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_bw_label)) {
+                        std::snprintf(buf, sizeof(buf), "BW: %.1f/%.1f <= %.1f kbps [%s]",
+                                      ms.avg_client_kbps, ms.peak_client_kbps, ms.budget_kbps_cap,
+                                      ms.budget_compliant ? "OK" : "CAP");
+                        lbl->text = buf;
+                        lbl->style.text_color = ms.budget_compliant
+                                                    ? ui::UiColor::from_rgba8(120, 255, 165, 255)
+                                                    : ui::UiColor::from_rgba8(255, 110, 110, 255);
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_lod_label)) {
+                        std::snprintf(buf, sizeof(buf), "LOD N/M/F: %llu/%llu/%llu | LOSS: 5%%",
+                                      static_cast<unsigned long long>(ms.near_updates),
+                                      static_cast<unsigned long long>(ms.mid_updates),
+                                      static_cast<unsigned long long>(ms.far_updates));
+                        lbl->text = buf;
+                    }
+                    if (auto* bar = r.ui().tree().get(mp_bw_bar)) {
+                        const float ratio = (ms.budget_kbps_cap > 0.0)
+                                                ? static_cast<float>(ms.peak_client_kbps / ms.budget_kbps_cap)
+                                                : 0.0f;
+                        bar->value = std::clamp(ratio, 0.0f, 1.0f);
+                    }
+                }
+            }
 
             // Update Rank 12 2D BlendSpace parameters (speed, strafe)
             float desired_speed = 0.0f;
@@ -1934,6 +2082,10 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (opts.multiplayer_stress && mp_server.is_running()) {
+            mp_final_stats = mp_server.stats();
+            mp_server.shutdown();
+        }
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
         rt.set_crowd_manager(nullptr);
@@ -1962,7 +2114,9 @@ int main(int argc, char** argv) {
         "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | "
         "upscale=%s | up_backend=%s | up_res=%ux%u->%ux%u | up_ngx=%s | up_ms=%.3f | "
         "cloth_hair=%s | cloth_verts=%u | hair_strands=%u | cloth_hair_ms=%.3f | "
-        "clouds_atmo=%s | clouds=%s | clouds_atmo_ms=%.3f | live_bytes=%llu\n",
+        "clouds_atmo=%s | clouds=%s | clouds_atmo_ms=%.3f | "
+        "mp_stress=%s | mp_shards=%u | mp_clients=%u | mp_entities=%u | mp_handoffs=%llu | "
+        "mp_lag_hits=%llu/%llu | mp_bw=%.1f/%.1f<=%.1fkbps | mp_ok=%s | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -2046,6 +2200,17 @@ int main(int argc, char** argv) {
         atmo_on ? "true" : "false",
         clouds_on ? "true" : "false",
         static_cast<double>(clouds_atmo_ms),
+        opts.multiplayer_stress ? "true" : "false",
+        mp_final_stats.shard_count,
+        mp_final_stats.peak_clients,
+        mp_final_stats.replicated_entities,
+        static_cast<unsigned long long>(mp_final_stats.handoffs_completed),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_hits),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_queries),
+        mp_final_stats.avg_client_kbps,
+        mp_final_stats.peak_client_kbps,
+        mp_final_stats.budget_kbps_cap,
+        mp_final_stats.budget_compliant ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

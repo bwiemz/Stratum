@@ -8,11 +8,13 @@
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/gpu_backend.hpp"
 #include "stratum/mcp/mcp_server.hpp"
+#include "stratum/network/dedicated_server.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/scene/scene.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -63,7 +65,10 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
-        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n\n"
+        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n"
+        "  server [options]                       Run headless multi-shard dedicated multiplayer server\n"
+        "      [--port P] [--shards N] [--max-clients N] [--tick-rate Hz] [--ticks N]\n"
+        "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R] [--json]\n\n"
         "Global Options:\n"
         "  --plugin <path>                        Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                             Show this help message\n",
@@ -116,6 +121,24 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  --max-mem-ratio <R>                         Max RSS/VRAM ratio (default: 1.25)\n"
         "  --max-regression-pct <P>                    Max regression percent for frame & mem\n"
         "  -h, --help                                  Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+void print_server_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s server [options]\n"
+        "  --port <P>             UDP bind port (default: 0 ephemeral in UDP mode, 7777 in loopback mode)\n"
+        "  --udp                  Force live UdpTransport socket mode\n"
+        "  --shards <N>           Number of spatial server shards (1..64, default: 2)\n"
+        "  --max-clients <N>      Maximum concurrent clients (default: 256)\n"
+        "  --tick-rate <Hz>       Simulation tick rate in Hz (default: 20)\n"
+        "  --ticks <N>            Authoritative ticks to execute before clean shutdown (default: 60)\n"
+        "  --scene <path>         Optional .stscene file to seed replicated world entities\n"
+        "  --loopback-bots <N>    Spawn N simulated loopback clients exercising handoffs & lag-comp\n"
+        "  --budget-kbps <K>      Per-client bandwidth budget cap in kbps (default: 64)\n"
+        "  --packet-loss <R>      Simulated loopback packet loss ratio in [0..0.5] (default: 0)\n"
+        "  --json                 Output structured JSON summary to stdout\n"
+        "  -h, --help             Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -1009,6 +1032,222 @@ int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     return exit_code;
 }
 
+int cmd_server(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+
+    stratum::network::DedicatedServerConfig cfg{};
+    cfg.port = 0u;
+    cfg.use_udp = false;
+    cfg.shard_count = 2u;
+    cfg.max_clients = 256u;
+    cfg.tick_rate_hz = 20.0f;
+    cfg.client_budget_kbps = 64.0;
+    cfg.loopback_bot_count = 0u;
+    cfg.worker_threads = 2u;
+
+    uint32_t ticks = 60u;
+    bool port_specified = false;
+    bool udp_forced = false;
+    bool emit_json = false;
+    std::filesystem::path scene_path;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_server_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--udp") {
+            udp_forced = true;
+        } else if (arg == "--json") {
+            emit_json = true;
+        } else if (arg == "--port") {
+            const char* v = need_val(arg);
+            uint32_t p = 0;
+            if (!v || !parse_u32(v, p) || p > 65535u) {
+                std::fprintf(stderr, "Invalid --port value\n");
+                return 2;
+            }
+            cfg.port = static_cast<uint16_t>(p);
+            port_specified = true;
+        } else if (arg == "--shards") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.shard_count) || cfg.shard_count == 0u || cfg.shard_count > 64u) {
+                std::fprintf(stderr, "Invalid --shards value (expected 1..64)\n");
+                return 2;
+            }
+        } else if (arg == "--max-clients") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.max_clients) || cfg.max_clients == 0u || cfg.max_clients > 4096u) {
+                std::fprintf(stderr, "Invalid --max-clients value (expected 1..4096)\n");
+                return 2;
+            }
+        } else if (arg == "--tick-rate") {
+            const char* v = need_val(arg);
+            double hz = 0.0;
+            if (!v || !parse_f64(v, hz) || hz < 1.0 || hz > 240.0) {
+                std::fprintf(stderr, "Invalid --tick-rate value (expected 1..240)\n");
+                return 2;
+            }
+            cfg.tick_rate_hz = static_cast<float>(hz);
+        } else if (arg == "--ticks") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, ticks)) {
+                std::fprintf(stderr, "Invalid --ticks value\n");
+                return 2;
+            }
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            scene_path = v;
+        } else if (arg == "--loopback-bots") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.loopback_bot_count) || cfg.loopback_bot_count > 1024u) {
+                std::fprintf(stderr, "Invalid --loopback-bots value\n");
+                return 2;
+            }
+        } else if (arg == "--budget-kbps") {
+            const char* v = need_val(arg);
+            double kbps = 0.0;
+            if (!v || !parse_f64(v, kbps) || kbps < 4.0 || kbps > 100000.0) {
+                std::fprintf(stderr, "Invalid --budget-kbps value\n");
+                return 2;
+            }
+            cfg.client_budget_kbps = kbps;
+        } else if (arg == "--packet-loss") {
+            const char* v = need_val(arg);
+            double loss = 0.0;
+            if (!v || !parse_f64(v, loss) || loss < 0.0 || loss > 0.5) {
+                std::fprintf(stderr, "Invalid --packet-loss value (expected 0..0.5)\n");
+                return 2;
+            }
+            cfg.loopback_config.drop_rate = static_cast<float>(loss);
+        } else {
+            std::fprintf(stderr, "Unknown option for server: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_server_usage(stderr, argv0);
+            return 2;
+        }
+    }
+
+    if (udp_forced || (cfg.loopback_bot_count == 0u && (port_specified || !udp_forced))) {
+        cfg.use_udp = (cfg.loopback_bot_count == 0u) || udp_forced;
+    }
+
+    stratum::network::DedicatedServerStats stats{};
+    uint32_t scene_entities_loaded = 0u;
+    {
+        stratum::network::DedicatedServer srv;
+        if (auto st = srv.init(cfg); !st) {
+            std::fprintf(stderr, "DedicatedServer init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+
+        if (!scene_path.empty()) {
+            auto sdoc = stratum::scene::load_stscene(scene_path);
+            if (!sdoc) {
+                std::fprintf(stderr, "Failed to load scene '%s': %s\n",
+                             scene_path.string().c_str(), sdoc.error().message.c_str());
+                srv.shutdown();
+                return 1;
+            }
+            for (const auto& ent : sdoc->entities) {
+                if (srv.spawn_world_entity(0u, ent.pos, stratum::Float3{0.0f, 0.0f, 0.0f}, 0.75f, 0u).has_value()) {
+                    ++scene_entities_loaded;
+                }
+            }
+        }
+
+        srv.run_ticks(ticks);
+        stats = srv.stats();
+        srv.shutdown();
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+
+    if (emit_json) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("status", stratum::scene::JsonValue(live_bytes == 0ULL ? "ok" : "leak"));
+        root.set("transport", stratum::scene::JsonValue(cfg.use_udp ? "udp" : "loopback"));
+        root.set("bound_port", stratum::scene::JsonValue(static_cast<uint32_t>(stats.bound_port)));
+        root.set("shards", stratum::scene::JsonValue(stats.shard_count));
+        root.set("max_clients", stratum::scene::JsonValue(cfg.max_clients));
+        root.set("active_clients", stratum::scene::JsonValue(stats.active_clients));
+        root.set("peak_clients", stratum::scene::JsonValue(stats.peak_clients));
+        root.set("ticks", stratum::scene::JsonValue(stats.ticks_executed));
+        root.set("tick_rate_hz", stratum::scene::JsonValue(static_cast<double>(cfg.tick_rate_hz)));
+        root.set("elapsed_sim_sec", stratum::scene::JsonValue(stats.elapsed_sim_sec));
+        root.set("replicated_entities", stratum::scene::JsonValue(stats.replicated_entities));
+        root.set("ghost_entities", stratum::scene::JsonValue(stats.ghost_entities));
+        root.set("scene_entities_loaded", stratum::scene::JsonValue(scene_entities_loaded));
+        root.set("packets_sent", stratum::scene::JsonValue(stats.packets_sent));
+        root.set("packets_received", stratum::scene::JsonValue(stats.packets_received));
+        root.set("bytes_sent", stratum::scene::JsonValue(stats.bytes_sent));
+        root.set("bytes_received", stratum::scene::JsonValue(stats.bytes_received));
+        root.set("handoffs_started", stratum::scene::JsonValue(stats.handoffs_started));
+        root.set("handoffs_completed", stratum::scene::JsonValue(stats.handoffs_completed));
+        root.set("client_redirects", stratum::scene::JsonValue(stats.client_redirects_sent));
+        root.set("heartbeats_received", stratum::scene::JsonValue(stats.heartbeats_received));
+        root.set("heartbeat_evictions", stratum::scene::JsonValue(stats.heartbeat_evictions));
+        root.set("reconnect_resyncs", stratum::scene::JsonValue(stats.reconnect_resyncs));
+        root.set("tokens_accepted", stratum::scene::JsonValue(stats.tokens_accepted));
+        root.set("tokens_rejected", stratum::scene::JsonValue(stats.tokens_rejected));
+        root.set("lag_comp_queries", stratum::scene::JsonValue(stats.lag_comp_queries));
+        root.set("lag_comp_hits", stratum::scene::JsonValue(stats.lag_comp_hits));
+        root.set("near_updates", stratum::scene::JsonValue(stats.near_updates));
+        root.set("mid_updates", stratum::scene::JsonValue(stats.mid_updates));
+        root.set("far_updates", stratum::scene::JsonValue(stats.far_updates));
+        root.set("snapshot_acks", stratum::scene::JsonValue(stats.snapshot_acks_received));
+        root.set("snapshot_losses", stratum::scene::JsonValue(stats.snapshot_losses_detected));
+        root.set("avg_congestion_scale", stratum::scene::JsonValue(stats.avg_congestion_scale));
+        root.set("avg_client_kbps", stratum::scene::JsonValue(stats.avg_client_kbps));
+        root.set("peak_client_kbps", stratum::scene::JsonValue(stats.peak_client_kbps));
+        root.set("budget_kbps_cap", stratum::scene::JsonValue(stats.budget_kbps_cap));
+        root.set("budget_compliant", stratum::scene::JsonValue(stats.budget_compliant));
+        root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
+
+        const std::string out = stratum::scene::dump_json(root, 2);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+    } else {
+        std::printf(
+            "StratumServer | transport=%s | port=%u | shards=%u | clients=%u/%u | entities=%u | "
+            "ticks=%u | handoffs=%llu | redirects=%llu | lag_hits=%llu/%llu | "
+            "bw=%.2f/%.2f<=%.2fkbps | compliant=%s | live_bytes=%llu\n",
+            cfg.use_udp ? "udp" : "loopback",
+            static_cast<unsigned>(stats.bound_port),
+            stats.shard_count,
+            stats.active_clients,
+            stats.peak_clients,
+            stats.replicated_entities,
+            stats.ticks_executed,
+            static_cast<unsigned long long>(stats.handoffs_completed),
+            static_cast<unsigned long long>(stats.client_redirects_sent),
+            static_cast<unsigned long long>(stats.lag_comp_hits),
+            static_cast<unsigned long long>(stats.lag_comp_queries),
+            stats.avg_client_kbps,
+            stats.peak_client_kbps,
+            stats.budget_kbps_cap,
+            stats.budget_compliant ? "true" : "false",
+            static_cast<unsigned long long>(live_bytes));
+    }
+
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after server shutdown: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1099,6 +1338,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "tool") {
         return cmd_tool(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "server") {
+        return cmd_server(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

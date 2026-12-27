@@ -8241,6 +8241,68 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(cli_dedicated_server_multi_shard_loopback_json) {
+    TempDir tmp("r33_server_cli");
+    {
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "server",
+            "--loopback-bots", "16",
+            "--shards", "2",
+            "--ticks", "60",
+            "--json"
+        }, tmp.path, &out), 0);
+
+        auto parsed = stratum::scene::parse_json(out);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed && parsed->is_object()) {
+            const auto* status = parsed->find("status");
+            const auto* shards = parsed->find("shards");
+            const auto* ticks = parsed->find("ticks");
+            const auto* peak_clients = parsed->find("peak_clients");
+            const auto* handoffs = parsed->find("handoffs_completed");
+            const auto* lag_hits = parsed->find("lag_comp_hits");
+            const auto* compliant = parsed->find("budget_compliant");
+            const auto* live_bytes = parsed->find("live_bytes");
+
+            STRATUM_EXPECT_TRUE(status && status->string_val == "ok");
+            STRATUM_EXPECT_TRUE(shards && static_cast<uint32_t>(shards->number_val) == 2u);
+            STRATUM_EXPECT_TRUE(ticks && static_cast<uint32_t>(ticks->number_val) == 60u);
+            STRATUM_EXPECT_TRUE(peak_clients && static_cast<uint32_t>(peak_clients->number_val) == 16u);
+            STRATUM_EXPECT_TRUE(handoffs && static_cast<uint64_t>(handoffs->number_val) > 0ULL);
+            STRATUM_EXPECT_TRUE(lag_hits && static_cast<uint64_t>(lag_hits->number_val) > 0ULL);
+            STRATUM_EXPECT_TRUE(compliant && compliant->bool_val);
+            STRATUM_EXPECT_TRUE(live_bytes && static_cast<uint64_t>(live_bytes->number_val) == 0ULL);
+        }
+    }
+
+    // Also verify `--scene` seeding on `stratum server`
+    {
+        const fs::path citadel_scene = fs::path(STRATUM_SOURCE_DIR) / "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        if (fs::exists(citadel_scene)) {
+            std::string out;
+            STRATUM_EXPECT_EQ(run_process({
+                STRATUM_CLI_BIN, "server",
+                "--scene", citadel_scene.string(),
+                "--loopback-bots", "4",
+                "--shards", "2",
+                "--ticks", "20",
+                "--json"
+            }, tmp.path, &out), 0);
+            auto parsed = stratum::scene::parse_json(out);
+            STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+            if (parsed && parsed->is_object()) {
+                const auto* loaded = parsed->find("scene_entities_loaded");
+                const auto* live_bytes = parsed->find("live_bytes");
+                STRATUM_EXPECT_TRUE(loaded && static_cast<uint32_t>(loaded->number_val) > 0u);
+                STRATUM_EXPECT_TRUE(live_bytes && static_cast<uint64_t>(live_bytes->number_val) == 0ULL);
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

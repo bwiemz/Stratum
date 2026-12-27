@@ -60,6 +60,10 @@ void write_f32_le(uint8_t* dst, float v) noexcept {
     write_u32_le(dst, std::bit_cast<uint32_t>(v));
 }
 
+void write_f64_le(uint8_t* dst, double v) noexcept {
+    write_u64_le(dst, std::bit_cast<uint64_t>(v));
+}
+
 uint8_t read_u8(const uint8_t* src) noexcept {
     return src[0];
 }
@@ -94,6 +98,10 @@ int32_t read_i32_le(const uint8_t* src) noexcept {
 
 float read_f32_le(const uint8_t* src) noexcept {
     return std::bit_cast<float>(read_u32_le(src));
+}
+
+double read_f64_le(const uint8_t* src) noexcept {
+    return std::bit_cast<double>(read_u64_le(src));
 }
 
 // --- SpanWriter ---
@@ -136,6 +144,10 @@ bool SpanWriter::write_i32_le(int32_t v) noexcept {
 
 bool SpanWriter::write_f32_le(float v) noexcept {
     return write_u32_le(std::bit_cast<uint32_t>(v));
+}
+
+bool SpanWriter::write_f64_le(double v) noexcept {
+    return write_u64_le(std::bit_cast<uint64_t>(v));
 }
 
 bool SpanWriter::write_bytes(std::span<const uint8_t> bytes) noexcept {
@@ -198,6 +210,13 @@ bool ByteReader::read_f32_le(float& out) noexcept {
     return true;
 }
 
+bool ByteReader::read_f64_le(double& out) noexcept {
+    uint64_t u = 0;
+    if (!read_u64_le(u)) return false;
+    out = std::bit_cast<double>(u);
+    return true;
+}
+
 bool ByteReader::read_bytes(std::span<uint8_t> out) noexcept {
     if (remaining() < out.size()) return false;
     if (!out.empty()) {
@@ -241,7 +260,7 @@ Status decode_packet_header(std::span<const uint8_t> datagram, PacketHeader& out
         return std::unexpected(make_error(ErrorCode::NetworkError, "Unsupported protocol version"));
     }
     const uint8_t type_raw = read_u8(p + 5);
-    if (type_raw > static_cast<uint8_t>(PacketType::Disconnect)) {
+    if (type_raw > static_cast<uint8_t>(PacketType::MatchToken)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Invalid PacketType"));
     }
     const uint16_t payload_len = read_u16_le(p + 14);
@@ -439,6 +458,227 @@ Status read_entity_state(ByteReader& r, NetEntityState& out) noexcept {
     }
     out.position = Float3{dequantize_coord(qx), dequantize_coord(qy), dequantize_coord(qz)};
     out.rotation = unpack_quat_smallest3(rot_packed);
+    return {};
+}
+
+// --- Rank 33 Large-Scale Multiplayer Wire Codecs ---
+
+Status write_handoff_prepare(SpanWriter& w, const HandoffPreparePayload& p) noexcept {
+    if (!w.write_u64_le(p.handoff_id) ||
+        !w.write_u32_le(p.net_id) ||
+        !w.write_u32_le(p.source_shard_id) ||
+        !w.write_u32_le(p.target_shard_id) ||
+        !w.write_u32_le(p.transfer_tick) ||
+        !w.write_u32_le(p.owner_client_id) ||
+        !w.write_u8(p.accepted)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for HandoffPreparePayload"));
+    }
+    return {};
+}
+
+Status read_handoff_prepare(ByteReader& r, HandoffPreparePayload& out) noexcept {
+    if (!r.read_u64_le(out.handoff_id) ||
+        !r.read_u32_le(out.net_id) ||
+        !r.read_u32_le(out.source_shard_id) ||
+        !r.read_u32_le(out.target_shard_id) ||
+        !r.read_u32_le(out.transfer_tick) ||
+        !r.read_u32_le(out.owner_client_id) ||
+        !r.read_u8(out.accepted)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated HandoffPreparePayload"));
+    }
+    return {};
+}
+
+Status write_handoff_state(SpanWriter& w, const HandoffStatePayload& p) noexcept {
+    if (!w.write_u64_le(p.handoff_id) ||
+        !w.write_u32_le(p.net_id) ||
+        !w.write_u32_le(p.source_shard_id) ||
+        !w.write_u32_le(p.target_shard_id) ||
+        !w.write_u32_le(p.transfer_tick) ||
+        !w.write_u32_le(p.last_simulated_tick) ||
+        !w.write_u32_le(p.sim_tick_count) ||
+        !w.write_u32_le(p.owner_client_id) ||
+        !w.write_u16_le(p.last_input_seq) ||
+        !w.write_u16_le(p.flags) ||
+        !w.write_u32_le(p.dirty_mask) ||
+        !w.write_f32_le(p.interest_radius) ||
+        !w.write_f32_le(p.position.x) ||
+        !w.write_f32_le(p.position.y) ||
+        !w.write_f32_le(p.position.z) ||
+        !w.write_f32_le(p.rotation.x) ||
+        !w.write_f32_le(p.rotation.y) ||
+        !w.write_f32_le(p.rotation.z) ||
+        !w.write_f32_le(p.rotation.w) ||
+        !w.write_f32_le(p.velocity.x) ||
+        !w.write_f32_le(p.velocity.y) ||
+        !w.write_f32_le(p.velocity.z) ||
+        !w.write_f32_le(p.angular_velocity.x) ||
+        !w.write_f32_le(p.angular_velocity.y) ||
+        !w.write_f32_le(p.angular_velocity.z) ||
+        !w.write_u32_le(p.custom_state)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for HandoffStatePayload"));
+    }
+    return {};
+}
+
+Status read_handoff_state(ByteReader& r, HandoffStatePayload& out) noexcept {
+    if (!r.read_u64_le(out.handoff_id) ||
+        !r.read_u32_le(out.net_id) ||
+        !r.read_u32_le(out.source_shard_id) ||
+        !r.read_u32_le(out.target_shard_id) ||
+        !r.read_u32_le(out.transfer_tick) ||
+        !r.read_u32_le(out.last_simulated_tick) ||
+        !r.read_u32_le(out.sim_tick_count) ||
+        !r.read_u32_le(out.owner_client_id) ||
+        !r.read_u16_le(out.last_input_seq) ||
+        !r.read_u16_le(out.flags) ||
+        !r.read_u32_le(out.dirty_mask) ||
+        !r.read_f32_le(out.interest_radius) ||
+        !r.read_f32_le(out.position.x) ||
+        !r.read_f32_le(out.position.y) ||
+        !r.read_f32_le(out.position.z) ||
+        !r.read_f32_le(out.rotation.x) ||
+        !r.read_f32_le(out.rotation.y) ||
+        !r.read_f32_le(out.rotation.z) ||
+        !r.read_f32_le(out.rotation.w) ||
+        !r.read_f32_le(out.velocity.x) ||
+        !r.read_f32_le(out.velocity.y) ||
+        !r.read_f32_le(out.velocity.z) ||
+        !r.read_f32_le(out.angular_velocity.x) ||
+        !r.read_f32_le(out.angular_velocity.y) ||
+        !r.read_f32_le(out.angular_velocity.z) ||
+        !r.read_u32_le(out.custom_state)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated HandoffStatePayload"));
+    }
+    return {};
+}
+
+Status write_handoff_commit(SpanWriter& w, const HandoffCommitPayload& p) noexcept {
+    if (!w.write_u64_le(p.handoff_id) ||
+        !w.write_u32_le(p.net_id) ||
+        !w.write_u32_le(p.source_shard_id) ||
+        !w.write_u32_le(p.target_shard_id) ||
+        !w.write_u32_le(p.commit_tick) ||
+        !w.write_u8(p.committed)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for HandoffCommitPayload"));
+    }
+    return {};
+}
+
+Status read_handoff_commit(ByteReader& r, HandoffCommitPayload& out) noexcept {
+    if (!r.read_u64_le(out.handoff_id) ||
+        !r.read_u32_le(out.net_id) ||
+        !r.read_u32_le(out.source_shard_id) ||
+        !r.read_u32_le(out.target_shard_id) ||
+        !r.read_u32_le(out.commit_tick) ||
+        !r.read_u8(out.committed)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated HandoffCommitPayload"));
+    }
+    return {};
+}
+
+Status write_client_redirect(SpanWriter& w, const ClientRedirectPayload& p) noexcept {
+    if (!w.write_u64_le(p.handoff_id) ||
+        !w.write_u32_le(p.client_id) ||
+        !w.write_u32_le(p.net_id) ||
+        !w.write_u32_le(p.from_shard_id) ||
+        !w.write_u32_le(p.to_shard_id) ||
+        !w.write_u8(p.address_family) ||
+        !w.write_bytes(p.address_bytes) ||
+        !w.write_u16_le(p.address_port) ||
+        !w.write_u32_le(p.effective_tick) ||
+        !w.write_u64_le(p.session_nonce)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for ClientRedirectPayload"));
+    }
+    return {};
+}
+
+Status read_client_redirect(ByteReader& r, ClientRedirectPayload& out) noexcept {
+    if (!r.read_u64_le(out.handoff_id) ||
+        !r.read_u32_le(out.client_id) ||
+        !r.read_u32_le(out.net_id) ||
+        !r.read_u32_le(out.from_shard_id) ||
+        !r.read_u32_le(out.to_shard_id) ||
+        !r.read_u8(out.address_family) ||
+        !r.read_bytes(out.address_bytes) ||
+        !r.read_u16_le(out.address_port) ||
+        !r.read_u32_le(out.effective_tick) ||
+        !r.read_u64_le(out.session_nonce)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated ClientRedirectPayload"));
+    }
+    if (out.address_family > 1u) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Invalid address family in ClientRedirectPayload"));
+    }
+    return {};
+}
+
+Status write_heartbeat(SpanWriter& w, const HeartbeatPayload& p) noexcept {
+    if (!w.write_u32_le(p.client_id) ||
+        !w.write_u32_le(p.sequence_token) ||
+        !w.write_f64_le(p.client_time_sec) ||
+        !w.write_f64_le(p.server_time_sec) ||
+        !w.write_u32_le(p.shard_id) ||
+        !w.write_u16_le(p.rtt_ms_estimate) ||
+        !w.write_u8(p.is_reply)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for HeartbeatPayload"));
+    }
+    return {};
+}
+
+Status read_heartbeat(ByteReader& r, HeartbeatPayload& out) noexcept {
+    if (!r.read_u32_le(out.client_id) ||
+        !r.read_u32_le(out.sequence_token) ||
+        !r.read_f64_le(out.client_time_sec) ||
+        !r.read_f64_le(out.server_time_sec) ||
+        !r.read_u32_le(out.shard_id) ||
+        !r.read_u16_le(out.rtt_ms_estimate) ||
+        !r.read_u8(out.is_reply)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated HeartbeatPayload"));
+    }
+    return {};
+}
+
+Status write_match_token_payload(SpanWriter& w, const MatchTokenPayload& p) noexcept {
+    if (p.region_len > MatchTokenPayload::kMaxRegionLen) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "MatchTokenPayload region_len exceeds max"));
+    }
+    std::array<uint8_t, MatchTokenPayload::kMaxRegionLen> reg_bytes{};
+    for (size_t i = 0; i < MatchTokenPayload::kMaxRegionLen; ++i) {
+        reg_bytes[i] = static_cast<uint8_t>(p.region[i]);
+    }
+    if (!w.write_u64_le(p.session_id) ||
+        !w.write_u64_le(p.issued_at_ms) ||
+        !w.write_u64_le(p.expires_at_ms) ||
+        !w.write_u32_le(p.player_id) ||
+        !w.write_u32_le(p.shard_id) ||
+        !w.write_u16_le(p.skill_rating) ||
+        !w.write_u8(p.region_len) ||
+        !w.write_bytes(reg_bytes) ||
+        !w.write_bytes(p.signature)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for MatchTokenPayload"));
+    }
+    return {};
+}
+
+Status read_match_token_payload(ByteReader& r, MatchTokenPayload& out) noexcept {
+    std::array<uint8_t, MatchTokenPayload::kMaxRegionLen> reg_bytes{};
+    if (!r.read_u64_le(out.session_id) ||
+        !r.read_u64_le(out.issued_at_ms) ||
+        !r.read_u64_le(out.expires_at_ms) ||
+        !r.read_u32_le(out.player_id) ||
+        !r.read_u32_le(out.shard_id) ||
+        !r.read_u16_le(out.skill_rating) ||
+        !r.read_u8(out.region_len) ||
+        !r.read_bytes(reg_bytes) ||
+        !r.read_bytes(out.signature)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated MatchTokenPayload"));
+    }
+    if (out.region_len > MatchTokenPayload::kMaxRegionLen) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Invalid MatchTokenPayload region_len"));
+    }
+    for (size_t i = 0; i < MatchTokenPayload::kMaxRegionLen; ++i) {
+        out.region[i] = static_cast<char>(reg_bytes[i]);
+    }
     return {};
 }
 

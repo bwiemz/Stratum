@@ -5,6 +5,11 @@ add_library(stratum_network STATIC
     replication.cpp
     prediction.cpp
     network_system.cpp
+    scalable_interest.cpp
+    shard.cpp
+    lag_compensation.cpp
+    matchmaking.cpp
+    dedicated_server.cpp
 )
 
 add_library(Stratum::stratum_network ALIAS stratum_network)
