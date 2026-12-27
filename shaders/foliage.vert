@@ -150,6 +150,5 @@ void main() {
     float max_h = max(layer.local_sphere.w * 2.0, 0.5);
     out_height_factor = clamp(max(in_pos.y, 0.0) / max_h, 0.0, 1.0);
 
-    mat4 vp = ((ubo.nextgen_flags & 64u) != 0u) ? ubo.jittered_view_proj : ubo.view_proj;
-    gl_Position = vp * vec4(world_pos, 1.0);
+    gl_Position = ubo.jittered_view_proj * vec4(world_pos, 1.0);
 }

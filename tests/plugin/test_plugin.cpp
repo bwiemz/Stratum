@@ -701,6 +701,61 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank30_plugin_upscaler_provider_priority_validation_and_unload) {
+    {
+        plugin::PluginManager pm;
+        STRATUM_EXPECT_TRUE(pm.upscaler_providers().empty());
+        STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerActive"));
+
+        auto loaded = pm.load_plugin(STRATUM_UPSCALER_TEST_PLUGIN_PATH);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (!loaded) return;
+
+        STRATUM_EXPECT_EQ(loaded->name, std::string("UpscalerTestPlugin"));
+        STRATUM_EXPECT_EQ(loaded->api_version, STRATUM_PLUGIN_API_VERSION);
+        STRATUM_EXPECT_EQ(loaded->upscaler_provider_count, 2u);
+        STRATUM_EXPECT_TRUE(pm.has_upscaler_provider("TestUpscalerActive"));
+        STRATUM_EXPECT_TRUE(pm.has_upscaler_provider("TestUpscalerUnsupported"));
+        STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerMissingEval"));
+
+        // Verify descending priority ordering (200 before 100) despite registering 100 first
+        const auto providers = pm.upscaler_providers();
+        STRATUM_EXPECT_EQ(providers.size(), 2u);
+        if (providers.size() == 2u) {
+            STRATUM_EXPECT_EQ(providers[0].name, std::string("TestUpscalerUnsupported"));
+            STRATUM_EXPECT_EQ(providers[0].priority, 200);
+            STRATUM_EXPECT_EQ(providers[1].name, std::string("TestUpscalerActive"));
+            STRATUM_EXPECT_EQ(providers[1].priority, 100);
+            STRATUM_EXPECT_TRUE(providers[1].is_supported != nullptr);
+            STRATUM_EXPECT_TRUE(providers[1].init != nullptr);
+            STRATUM_EXPECT_TRUE(providers[1].evaluate != nullptr);
+            STRATUM_EXPECT_TRUE(providers[1].shutdown != nullptr);
+        }
+
+        // Verify duplicate & invalid-arg registrations were cleanly rejected in on_load()
+        auto stats = pm.call_mcp_tool("upscaler_test.stats", scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(stats.has_value());
+        if (stats) {
+            STRATUM_EXPECT_EQ(static_cast<int32_t>(stats->find("dup_rc")->number_val),
+                              static_cast<int32_t>(STRATUM_PLUGIN_ERR_ALREADY_EXISTS));
+            STRATUM_EXPECT_EQ(static_cast<int32_t>(stats->find("invalid_null_name_rc")->number_val),
+                              static_cast<int32_t>(STRATUM_PLUGIN_ERR_INVALID_ARG));
+            STRATUM_EXPECT_EQ(static_cast<int32_t>(stats->find("invalid_null_eval_rc")->number_val),
+                              static_cast<int32_t>(STRATUM_PLUGIN_ERR_INVALID_ARG));
+        }
+
+        // Unload cleanly removes all upscaler providers and frees plugin memory
+        STRATUM_EXPECT_TRUE(pm.unload_plugin("UpscalerTestPlugin").has_value());
+        STRATUM_EXPECT_TRUE(pm.upscaler_providers().empty());
+        STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerActive"));
+        STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerUnsupported"));
+        STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

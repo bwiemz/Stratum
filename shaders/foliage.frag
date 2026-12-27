@@ -84,7 +84,7 @@ layout(std140, set = 0, binding = 7) uniform LightingUBO {
     uint local_shadow_count;
     uint csm_shadow_res;
     uint atlas_shadow_res;
-    uint pad;
+    float tex_lod_bias;
 } lgt;
 
 layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
@@ -406,7 +406,7 @@ void main() {
 
     vec4 tex_rgba = vec4(1.0);
     if (layer.tex_slot > 0u) {
-        tex_rgba = texture(bindless_textures[nonuniformEXT(layer.tex_slot)], in_uv);
+        tex_rgba = texture(bindless_textures[nonuniformEXT(layer.tex_slot)], in_uv, lgt.tex_lod_bias);
     }
 
     float alpha = layer.albedo.a * in_instance_tint.a * tex_rgba.a;

@@ -49,6 +49,11 @@ struct DemoOptions {
     bool enable_vt = false;
     bool enable_rt = false;
     bool rt_flag_seen = false;
+    bool enable_upscale = false;
+    bool upscale_bilinear_only = false;
+    render::UpscalerBackend upscale_backend = render::UpscalerBackend::Auto;
+    render::UpscalerQuality upscale_quality = render::UpscalerQuality::Quality;
+    float upscale_sharpness = 0.35f;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -95,6 +100,8 @@ void print_usage(const char* argv0) {
                  "  --no-vt               Disable Rank 28 Virtual Texturing for A/B comparison\n"
                  "  --rt                  Enable Rank 29 Hardware Ray Tracing (RT Soft Shadows, SBT Reflections, RT-DDGI)\n"
                  "  --no-rt               Disable Rank 29 Hardware Ray Tracing for A/B comparison (same mirror showcase)\n"
+                 "  --upscale <mode>      Enable Rank 30 Temporal Upscaling: auto|tsr|fsr|dlss|plugin|bilinear|off\n"
+                 "  --upscale-quality <q> Upscale quality: native|ultra_quality|quality|balanced|performance|ultra_performance\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -151,6 +158,26 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
         } else if (arg == "--no-rt") {
             opts.enable_rt = false;
             opts.rt_flag_seen = true;
+        } else if (arg == "--upscale" && i + 1 < argc) {
+            const std::string_view mode(argv[++i]);
+            if (mode == "off" || mode == "none") {
+                opts.enable_upscale = false;
+                opts.upscale_bilinear_only = false;
+            } else if (mode == "bilinear") {
+                opts.enable_upscale = true;
+                opts.upscale_bilinear_only = true;
+                opts.upscale_backend = render::UpscalerBackend::NativeTsr;
+            } else {
+                render::UpscalerBackend parsed{};
+                if (!render::parse_upscaler_backend(mode, parsed)) return false;
+                opts.enable_upscale = true;
+                opts.upscale_bilinear_only = false;
+                opts.upscale_backend = parsed;
+            }
+        } else if (arg == "--upscale-quality" && i + 1 < argc) {
+            render::UpscalerQuality parsed{};
+            if (!render::parse_upscaler_quality(argv[++i], parsed)) return false;
+            opts.upscale_quality = parsed;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -356,6 +383,14 @@ int main(int argc, char** argv) {
     uint32_t rt_refits = 0u;
     bool rt_gi_on = false;
     float rt_ms = 0.0f;
+    bool up_on = false;
+    std::string up_backend = "none";
+    uint32_t up_rw = 0u;
+    uint32_t up_rh = 0u;
+    uint32_t up_dw = 0u;
+    uint32_t up_dh = 0u;
+    bool up_ngx = false;
+    float up_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -397,6 +432,11 @@ int main(int argc, char** argv) {
         cfg.rt_shadows = opts.enable_rt;
         cfg.rt_reflections = opts.enable_rt;
         cfg.rt_gi = opts.enable_rt && opts.enable_gi;
+        cfg.enable_upscaling = opts.enable_upscale;
+        cfg.upscaler_backend = opts.upscale_backend;
+        cfg.upscaler_quality = opts.upscale_quality;
+        cfg.upscaler_sharpness = opts.upscale_sharpness;
+        cfg.upscaler_bilinear_only = opts.upscale_bilinear_only;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -1574,6 +1614,15 @@ int main(int argc, char** argv) {
             rt_refits = rtstats.blas_refits_last_frame;
             rt_gi_on = rtstats.rt_gi_active;
             rt_ms = final_fs.rt_ms;
+            const render::UpscalerStats& upstats = rt.renderer().upscaler_stats();
+            up_on = upstats.active;
+            up_backend = upstats.active_backend_name;
+            up_rw = upstats.render_width;
+            up_rh = upstats.render_height;
+            up_dw = upstats.display_width;
+            up_dh = upstats.display_height;
+            up_ngx = upstats.ngx_runtime_detected;
+            up_ms = final_fs.upscale_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1628,7 +1677,8 @@ int main(int argc, char** argv) {
         "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | "
         "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | "
         "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | "
-        "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | live_bytes=%llu\n",
+        "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | "
+        "upscale=%s | up_backend=%s | up_res=%ux%u->%ux%u | up_ngx=%s | up_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1697,6 +1747,14 @@ int main(int argc, char** argv) {
         rt_refits,
         rt_gi_on ? "true" : "false",
         static_cast<double>(rt_ms),
+        up_on ? "true" : "false",
+        up_backend.c_str(),
+        up_rw,
+        up_rh,
+        up_dw,
+        up_dh,
+        up_ngx ? "true" : "false",
+        static_cast<double>(up_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

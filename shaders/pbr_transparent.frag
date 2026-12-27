@@ -91,7 +91,7 @@ layout(std140, set = 0, binding = 7) uniform LightingUBO {
     uint local_shadow_count;
     uint csm_shadow_res;
     uint atlas_shadow_res;
-    uint pad;
+    float tex_lod_bias;
 } lgt;
 
 layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
@@ -287,9 +287,9 @@ void main() {
     vec3 orm_tex = vec3(1.0, 1.0, 0.0);
     vec3 emissive_tex = vec3(0.0);
     if ((ubo.nextgen_flags & 1u) != 0u) {
-        albedo_sample = texture(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], in_uv);
-        orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv).rgb;
-        emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv).rgb;
+        albedo_sample = texture(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], in_uv, lgt.tex_lod_bias);
+        orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv, lgt.tex_lod_bias).rgb;
+        emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv, lgt.tex_lod_bias).rgb;
     }
 
     float alpha = clamp(mat.base_color.a * in_instance_tint.a * albedo_sample.a, 0.0, 1.0);

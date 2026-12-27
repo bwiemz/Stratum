@@ -1,0 +1,310 @@
+#include "stratum/render/upscaler_core.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <limits>
+#include <numbers>
+
+namespace stratum::render {
+
+namespace {
+
+[[nodiscard]] float sanitize_finite(float v, float fallback) noexcept {
+    return std::isfinite(v) ? v : fallback;
+}
+
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (std::tolower(ca) != std::tolower(cb)) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] uint32_t round_render_dim(uint32_t display_dim, float scale) noexcept {
+    const uint32_t safe_disp = std::max(display_dim, 2u);
+    if (scale >= 0.999f) {
+        return safe_disp;
+    }
+    const float scaled = std::round(static_cast<float>(safe_disp) * scale);
+    uint32_t v = static_cast<uint32_t>(std::clamp(scaled, 2.0f, static_cast<float>(safe_disp)));
+    // Round to nearest even integer so half-res passes (SSAO, Bloom, 2x2 quad derivatives) align cleanly
+    v = (v + 1u) & ~1u;
+    if (v > safe_disp) {
+        v = (safe_disp >= 2u) ? (safe_disp & ~1u) : safe_disp;
+    }
+    return std::max(v, 2u);
+}
+
+} // namespace
+
+float upscaler_quality_scale(UpscalerQuality quality) noexcept {
+    switch (quality) {
+        case UpscalerQuality::NativeAA:         return 1.00f;
+        case UpscalerQuality::UltraQuality:     return 0.77f;
+        case UpscalerQuality::Quality:          return 0.67f;
+        case UpscalerQuality::Balanced:         return 0.59f;
+        case UpscalerQuality::Performance:      return 0.50f;
+        case UpscalerQuality::UltraPerformance: return 0.33f;
+    }
+    return 0.67f;
+}
+
+std::string_view upscaler_quality_name(UpscalerQuality quality) noexcept {
+    switch (quality) {
+        case UpscalerQuality::NativeAA:         return "native";
+        case UpscalerQuality::UltraQuality:     return "ultra_quality";
+        case UpscalerQuality::Quality:          return "quality";
+        case UpscalerQuality::Balanced:         return "balanced";
+        case UpscalerQuality::Performance:      return "performance";
+        case UpscalerQuality::UltraPerformance: return "ultra_performance";
+    }
+    return "quality";
+}
+
+std::string_view upscaler_backend_name(UpscalerBackend backend) noexcept {
+    switch (backend) {
+        case UpscalerBackend::Auto:      return "auto";
+        case UpscalerBackend::NativeTsr: return "tsr";
+        case UpscalerBackend::Dlss:      return "dlss";
+        case UpscalerBackend::Fsr:       return "fsr";
+        case UpscalerBackend::Plugin:    return "plugin";
+    }
+    return "tsr";
+}
+
+bool parse_upscaler_quality(std::string_view text, UpscalerQuality& out) noexcept {
+    if (iequals_ascii(text, "native") || iequals_ascii(text, "nativeaa") || iequals_ascii(text, "native_aa")) {
+        out = UpscalerQuality::NativeAA;
+        return true;
+    }
+    if (iequals_ascii(text, "ultra_quality") || iequals_ascii(text, "ultraquality") || iequals_ascii(text, "uq")) {
+        out = UpscalerQuality::UltraQuality;
+        return true;
+    }
+    if (iequals_ascii(text, "quality") || iequals_ascii(text, "q")) {
+        out = UpscalerQuality::Quality;
+        return true;
+    }
+    if (iequals_ascii(text, "balanced") || iequals_ascii(text, "b")) {
+        out = UpscalerQuality::Balanced;
+        return true;
+    }
+    if (iequals_ascii(text, "performance") || iequals_ascii(text, "perf") || iequals_ascii(text, "p")) {
+        out = UpscalerQuality::Performance;
+        return true;
+    }
+    if (iequals_ascii(text, "ultra_performance") || iequals_ascii(text, "ultraperformance") || iequals_ascii(text, "up")) {
+        out = UpscalerQuality::UltraPerformance;
+        return true;
+    }
+    return false;
+}
+
+bool parse_upscaler_backend(std::string_view text, UpscalerBackend& out) noexcept {
+    if (iequals_ascii(text, "auto")) {
+        out = UpscalerBackend::Auto;
+        return true;
+    }
+    if (iequals_ascii(text, "tsr") || iequals_ascii(text, "native_tsr") || iequals_ascii(text, "native")) {
+        out = UpscalerBackend::NativeTsr;
+        return true;
+    }
+    if (iequals_ascii(text, "dlss") || iequals_ascii(text, "ngx")) {
+        out = UpscalerBackend::Dlss;
+        return true;
+    }
+    if (iequals_ascii(text, "fsr") || iequals_ascii(text, "fsr2") || iequals_ascii(text, "fsr3")) {
+        out = UpscalerBackend::Fsr;
+        return true;
+    }
+    if (iequals_ascii(text, "plugin")) {
+        out = UpscalerBackend::Plugin;
+        return true;
+    }
+    return false;
+}
+
+float compute_upscaler_mip_lod_bias(uint32_t render_width, uint32_t display_width) noexcept {
+    if (render_width == 0u || display_width == 0u || render_width >= display_width) {
+        return 0.0f;
+    }
+    const float ratio = static_cast<float>(render_width) / static_cast<float>(display_width);
+    const float bias = std::log2(ratio) - 1.0f;
+    return std::clamp(bias, -3.5f, 0.0f);
+}
+
+uint32_t compute_jitter_phase_count(uint32_t render_width, uint32_t display_width) noexcept {
+    if (render_width == 0u || display_width == 0u || render_width >= display_width) {
+        return 8u;
+    }
+    const float inv_ratio = static_cast<float>(display_width) / static_cast<float>(render_width);
+    const float raw = std::ceil(8.0f * inv_ratio * inv_ratio);
+    return static_cast<uint32_t>(std::clamp(raw, 8.0f, 64.0f));
+}
+
+UpscalerResolution compute_upscaler_resolution(uint32_t display_width,
+                                               uint32_t display_height,
+                                               UpscalerQuality quality) noexcept {
+    UpscalerResolution out{};
+    out.display_width = std::max(display_width, 2u);
+    out.display_height = std::max(display_height, 2u);
+    const float req_scale = upscaler_quality_scale(quality);
+    out.render_width = round_render_dim(out.display_width, req_scale);
+    out.render_height = round_render_dim(out.display_height, req_scale);
+    out.scale_factor = static_cast<float>(out.render_width) / static_cast<float>(out.display_width);
+    out.mip_lod_bias = compute_upscaler_mip_lod_bias(out.render_width, out.display_width);
+    out.jitter_phase_count = compute_jitter_phase_count(out.render_width, out.display_width);
+    return out;
+}
+
+float halton_sequence(uint32_t index_1based, uint32_t base) noexcept {
+    if (base < 2u) {
+        return 0.0f;
+    }
+    float f = 1.0f;
+    float r = 0.0f;
+    uint32_t i = std::max(index_1based, 1u);
+    const float inv_base = 1.0f / static_cast<float>(base);
+    while (i > 0u) {
+        f *= inv_base;
+        r += f * static_cast<float>(i % base);
+        i /= base;
+    }
+    return r;
+}
+
+Float2 compute_halton_jitter_pixels(uint32_t frame_index, uint32_t phase_count) noexcept {
+    const uint32_t phases = std::clamp(phase_count, 1u, 64u);
+    const uint32_t sample_idx = (frame_index % phases) + 1u;
+    const float jx = halton_sequence(sample_idx, 2u) - 0.5f;
+    const float jy = halton_sequence(sample_idx, 3u) - 0.5f;
+    return Float2{jx, jy};
+}
+
+Float2 jitter_pixels_to_ndc(Float2 jitter_px,
+                            uint32_t render_width,
+                            uint32_t render_height) noexcept {
+    const float rw = static_cast<float>(std::max(render_width, 1u));
+    const float rh = static_cast<float>(std::max(render_height, 1u));
+    return Float2{
+        (sanitize_finite(jitter_px.x, 0.0f) * 2.0f) / rw,
+        (sanitize_finite(jitter_px.y, 0.0f) * 2.0f) / rh
+    };
+}
+
+Mat4 apply_projection_jitter(const Mat4& proj,
+                             Float2 jitter_px,
+                             uint32_t render_width,
+                             uint32_t render_height) noexcept {
+    Mat4 out = proj;
+    const Float2 ndc = jitter_pixels_to_ndc(jitter_px, render_width, render_height);
+    out.cols[2].x += ndc.x;
+    out.cols[2].y += ndc.y;
+    return out;
+}
+
+float compute_reactive_weight(float luma_curr,
+                              float luma_neighbor_max,
+                              float motion_px,
+                              float depth_edge) noexcept {
+    const float lc = std::max(sanitize_finite(luma_curr, 0.0f), 0.0f);
+    const float lmax = std::max(sanitize_finite(luma_neighbor_max, lc), lc);
+    const float mot = std::max(sanitize_finite(motion_px, 0.0f), 0.0f);
+    const float dedge = std::clamp(sanitize_finite(depth_edge, 0.0f), 0.0f, 1.0f);
+
+    // High-energy emissive/particle pixels react strongly to prevent glowing trails
+    const float hdr_spike = std::clamp((lmax - 1.15f) * 0.45f, 0.0f, 0.75f);
+    // Fast motion boosts temporal responsiveness
+    const float motion_w = std::clamp((mot - 0.75f) / 6.0f, 0.0f, 0.65f);
+    // Silhouette depth discontinuities shed stale occluded history
+    const float edge_w = dedge * 0.55f;
+    return std::clamp(std::max({hdr_spike, motion_w, edge_w}), 0.0f, 1.0f);
+}
+
+float lanczos2_weight(float x) noexcept {
+    const float ax = std::abs(sanitize_finite(x, 2.0f));
+    if (ax >= 2.0f) {
+        return 0.0f;
+    }
+    if (ax < 1e-4f) {
+        return 1.0f;
+    }
+    const float pix = std::numbers::pi_v<float> * ax;
+    const float half_pix = 0.5f * pix;
+    return (std::sin(pix) / pix) * (std::sin(half_pix) / half_pix);
+}
+
+void catmull_rom_weights(float frac, float out_w[4]) noexcept {
+    const float t = std::clamp(sanitize_finite(frac, 0.0f), 0.0f, 1.0f);
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    out_w[0] = -0.5f * t + t2 - 0.5f * t3;
+    out_w[1] = 1.0f - 2.5f * t2 + 1.5f * t3;
+    out_w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+    out_w[3] = -0.5f * t2 + 0.5f * t3;
+}
+
+GpuUpscaleUniforms build_upscale_uniforms(const UpscalerResolution& res,
+                                          Float2 curr_jitter_px,
+                                          Float2 prev_jitter_px,
+                                          float sharpness,
+                                          float near_z,
+                                          float far_z,
+                                          float exposure,
+                                          uint32_t frame_index,
+                                          bool reset_history,
+                                          bool bilinear_only) noexcept {
+    GpuUpscaleUniforms u{};
+    u.dims[0] = std::max(res.render_width, 1u);
+    u.dims[1] = std::max(res.render_height, 1u);
+    u.dims[2] = std::max(res.display_width, 1u);
+    u.dims[3] = std::max(res.display_height, 1u);
+
+    u.jitter_px = Float4{
+        std::clamp(sanitize_finite(curr_jitter_px.x, 0.0f), -0.5f, 0.5f),
+        std::clamp(sanitize_finite(curr_jitter_px.y, 0.0f), -0.5f, 0.5f),
+        std::clamp(sanitize_finite(prev_jitter_px.x, 0.0f), -0.5f, 0.5f),
+        std::clamp(sanitize_finite(prev_jitter_px.y, 0.0f), -0.5f, 0.5f)
+    };
+
+    const float sharp = std::clamp(sanitize_finite(sharpness, 0.35f), 0.0f, 1.0f);
+    // Tighter base blend at lower internal scale preserves sub-pixel accumulation across Halton phases
+    const float scale = std::clamp(res.scale_factor, 0.25f, 1.0f);
+    const float alpha_min = std::clamp(0.05f * scale, 0.025f, 0.08f);
+    const float alpha_max = std::clamp(0.16f + 0.14f * (1.0f - scale), 0.12f, 0.32f);
+    u.params0 = Float4{sharp, alpha_min, alpha_max, 0.04f};
+
+    const float safe_near = std::max(sanitize_finite(near_z, 0.1f), 1e-4f);
+    const float safe_far = std::max(sanitize_finite(far_z, 500.0f), safe_near + 1.0f);
+    const float safe_exp = std::max(sanitize_finite(exposure, 1.0f), 0.01f);
+    u.params1 = Float4{safe_near, safe_far, 1.0f, safe_exp};
+
+    u.frame_flags[0] = frame_index;
+    u.frame_flags[1] = (reset_history || frame_index == 0u) ? 1u : 0u;
+    u.frame_flags[2] = bilinear_only ? 1u : 0u;
+    u.frame_flags[3] = (!bilinear_only && sharp > 0.001f) ? 1u : 0u;
+    return u;
+}
+
+double compute_rgb_psnr_db(std::span<const uint8_t> img_a,
+                           std::span<const uint8_t> img_b) noexcept {
+    if (img_a.empty() || img_a.size() != img_b.size()) {
+        return 0.0;
+    }
+    double mse = 0.0;
+    for (size_t i = 0u; i < img_a.size(); ++i) {
+        const double d = static_cast<double>(img_a[i]) - static_cast<double>(img_b[i]);
+        mse += d * d;
+    }
+    mse /= static_cast<double>(img_a.size());
+    if (mse <= 1e-12) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+} // namespace stratum::render

@@ -469,6 +469,19 @@ Status VkContext::init_instance(const VkContextConfig& config) {
         }
     }
 
+    // Enable optional promoted instance extension queried by external runtimes (e.g. NGX).
+    {
+        constexpr const char* kGetPhysDevProps2Ext = "VK_KHR_get_physical_device_properties2";
+        for (const VkExtensionProperties& ep : avail_exts) {
+            if (std::string_view(ep.extensionName) == kGetPhysDevProps2Ext) {
+                if (!contains_cstr(enabled_exts, kGetPhysDevProps2Ext)) {
+                    enabled_exts.push_back(kGetPhysDevProps2Ext);
+                }
+                break;
+            }
+        }
+    }
+
     for (const char* req : enabled_exts) {
         bool found = false;
         for (const VkExtensionProperties& ep : avail_exts) {
@@ -576,6 +589,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_acceleration_structure = false;
         bool has_ray_query = false;
         bool has_ray_tracing_pipeline = false;
+        bool has_push_descriptor = false;
+        bool has_buffer_device_address_ext = false;
+        bool has_nvx_binary_import = false;
+        bool has_nvx_image_view_handle = false;
         int32_t score = -1;
     };
 
@@ -601,6 +618,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_accel_struct_ext = false;
         bool has_ray_query_ext = false;
         bool has_rt_pipeline_ext = false;
+        bool has_push_descriptor_ext = false;
+        bool has_buffer_device_address_ext = false;
+        bool has_nvx_binary_import_ext = false;
+        bool has_nvx_image_view_handle_ext = false;
         for (const VkExtensionProperties& ep : dexts) {
             const std::string_view name(ep.extensionName);
             if (name == "VK_EXT_memory_budget") has_mem_budget = true;
@@ -610,6 +631,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
             if (name == VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) has_accel_struct_ext = true;
             if (name == VK_KHR_RAY_QUERY_EXTENSION_NAME) has_ray_query_ext = true;
             if (name == VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) has_rt_pipeline_ext = true;
+            if (name == "VK_KHR_push_descriptor") has_push_descriptor_ext = true;
+            if (name == "VK_KHR_buffer_device_address") has_buffer_device_address_ext = true;
+            if (name == "VK_NVX_binary_import") has_nvx_binary_import_ext = true;
+            if (name == "VK_NVX_image_view_handle") has_nvx_image_view_handle_ext = true;
         }
         if (surface != VK_NULL_HANDLE && !has_swapchain) {
             continue;
@@ -764,6 +789,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                 accel_struct_ok,
                 ray_query_ok,
                 rt_pipeline_ok,
+                has_push_descriptor_ext,
+                has_buffer_device_address_ext,
+                has_nvx_binary_import_ext,
+                has_nvx_image_view_handle_ext,
                 score
             };
         }
@@ -816,6 +845,18 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         if (has_ray_tracing_pipeline_) {
             device_exts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
         }
+    }
+    if (best.has_push_descriptor) {
+        device_exts.push_back("VK_KHR_push_descriptor");
+    }
+    if (best.has_buffer_device_address_ext) {
+        device_exts.push_back("VK_KHR_buffer_device_address");
+    }
+    if (best.has_nvx_binary_import) {
+        device_exts.push_back("VK_NVX_binary_import");
+    }
+    if (best.has_nvx_image_view_handle) {
+        device_exts.push_back("VK_NVX_image_view_handle");
     }
 
     const float queue_prio = 1.0f;
@@ -910,6 +951,12 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                                           "vkCreateDevice failed: " + vk_err_str(res)));
     }
 
+    enabled_device_extensions_.clear();
+    enabled_device_extensions_.reserve(device_exts.size());
+    for (const char* ext : device_exts) {
+        enabled_device_extensions_.emplace_back(ext);
+    }
+
     if (auto st = vk_.load_device(device_, has_swapchain_, has_mesh_shader_,
                                   has_acceleration_structure_, has_ray_tracing_pipeline_); !st) {
         return st;
@@ -998,9 +1045,19 @@ void VkContext::shutdown() noexcept {
     has_acceleration_structure_ = false;
     has_ray_query_ = false;
     has_ray_tracing_pipeline_ = false;
+    enabled_device_extensions_.clear();
     mesh_shader_props_ = {};
     accel_struct_props_ = {};
     rt_pipeline_props_ = {};
+}
+
+bool VkContext::has_device_extension(std::string_view name) const noexcept {
+    for (const std::string& ext : enabled_device_extensions_) {
+        if (ext == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,

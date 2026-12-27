@@ -2,6 +2,7 @@ add_library(stratum_lighting_core STATIC
     lighting.cpp
     gi_core.cpp
     rt_core.cpp
+    upscaler_core.cpp
 )
 
 add_library(Stratum::stratum_lighting_core ALIAS stratum_lighting_core)
@@ -32,6 +33,9 @@ if(NOT STRATUM_NO_VULKAN)
         virtual_geometry_renderer.cpp
         virtual_texture_renderer.cpp
         ray_tracing_renderer.cpp
+        upscaler.cpp
+        upscaler_ngx.cpp
+        upscaler_fsr.cpp
         renderer.cpp
     )
 
@@ -53,6 +57,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_lighting_core
             stratum_particles_core
             stratum_terrain_core
+            stratum_plugin
     )
     if(NOT WIN32)
         target_link_libraries(stratum_render PRIVATE dl)
@@ -215,6 +220,9 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/bloom_downsample.comp"
             "${CMAKE_SOURCE_DIR}/shaders/bloom_upsample.comp"
             "${CMAKE_SOURCE_DIR}/shaders/taa.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/upscale_prepare.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/upscale_accumulate.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/upscale_rcas.comp"
             "${CMAKE_SOURCE_DIR}/shaders/tonemap.comp"
         HEADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated/stratum_shaders.hpp"
         NAMESPACE stratum::render::shaders

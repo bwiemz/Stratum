@@ -61,6 +61,5 @@ void main() {
     out_curr_clip = curr_clip;
     out_prev_clip = prev_clip;
 
-    mat4 vp = ((ubo.nextgen_flags & 64u) != 0u) ? ubo.jittered_view_proj : ubo.view_proj;
-    gl_Position = vp * vec4(world_pos, 1.0);
+    gl_Position = ubo.jittered_view_proj * vec4(world_pos, 1.0);
 }

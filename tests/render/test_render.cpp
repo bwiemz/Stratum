@@ -9,9 +9,12 @@
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/render/rt_core.hpp"
+#include "stratum/render/upscaler_core.hpp"
+#include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
@@ -4977,6 +4980,568 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
             STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
             STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+            renderer.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank30_temporal_upscaling_psnr_quality_switch_ngx_and_chained_p3) {
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "stratum_test_rank30_upscale";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    struct CleanupGuard {
+        std::filesystem::path dir;
+        ~CleanupGuard() {
+            std::error_code cec;
+            std::filesystem::remove_all(dir, cec);
+        }
+    } cleanup{tmp_dir};
+
+    auto load_ppm_rgb = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) {
+        std::vector<uint8_t> rgb;
+        std::ifstream f(p, std::ios::binary);
+        std::string magic;
+        uint32_t maxv = 0u;
+        f >> magic >> out_w >> out_h >> maxv;
+        f.get();
+        rgb.resize(static_cast<size_t>(out_w) * out_h * 3u);
+        f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        return rgb;
+    };
+    auto roi_mean_rgb = [&](const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h,
+                            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        uint64_t cnt = 0u;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 3u;
+                sr += rgb[off + 0u];
+                sg += rgb[off + 1u];
+                sb += rgb[off + 2u];
+                ++cnt;
+            }
+        }
+        const double inv = cnt > 0u ? (1.0 / static_cast<double>(cnt)) : 0.0;
+        return std::array<double, 3>{sr * inv, sg * inv, sb * inv};
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto mono_id = assets.load_mesh("proc://monolith");
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        STRATUM_EXPECT_TRUE(mono_id.has_value());
+
+        // High-frequency crisp checkerboard texture (256x256 with full mip chain) to test
+        // sub-pixel temporal detail reconstruction + automatic negative mip-LOD bias!
+        assets::TextureData checker{};
+        checker.width = 256u;
+        checker.height = 256u;
+        checker.srgb = true;
+        checker.rgba8.resize(256u * 256u * 4u);
+        for (uint32_t y = 0u; y < 256u; ++y) {
+            for (uint32_t x = 0u; x < 256u; ++x) {
+                const bool dark = (((x / 8u) + (y / 8u)) & 1u) != 0u;
+                const bool accent = ((x % 32u) < 2u) || ((y % 32u) < 2u);
+                const size_t off = (static_cast<size_t>(y) * 256u + x) * 4u;
+                checker.rgba8[off + 0u] = accent ? 235u : (dark ? 38u : 225u);
+                checker.rgba8[off + 1u] = accent ? 180u : (dark ? 44u : 228u);
+                checker.rgba8[off + 2u] = accent ? 40u : (dark ? 56u : 232u);
+                checker.rgba8[off + 3u] = 255u;
+            }
+        }
+        const uint64_t checker_tex_id = assets.register_texture("proc://rank30_checker_256", std::move(checker));
+
+        // --------------------------------------------------------------------
+        // 1. 640x360 -> 1280x720 (Performance 0.5x) Temporal Convergence PSNR
+        //    vs Bilinear Baseline + Moving-Object Zero-Ghosting Check
+        // --------------------------------------------------------------------
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 2.4f, 7.6f},
+                .rotation = make_look_at_quat({0.0f, 2.4f, 7.6f}, {0.0f, 1.5f, -2.5f})
+            });
+            world.add_component(cam, ecs::CameraComponent{52.0f, 0.1f, 200.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.40f, -0.95f, -0.35f},
+                .color = {1.0f, 0.97f, 0.92f},
+                .intensity = 2.8f,
+                .cast_shadows = true
+            });
+
+            // High-frequency textured floor & backdrop
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_ent, ecs::MaterialComponent{
+                .base_color = {0.95f, 0.95f, 0.95f, 1.0f},
+                .roughness = 0.65f,
+                .albedo_tex_id = checker_tex_id
+            });
+
+            const ecs::Entity back_wall = world.create_entity();
+            world.add_component(back_wall, ecs::TransformComponent{
+                .position = {0.0f, 2.5f, -4.5f},
+                .scale = {12.0f, 5.0f, 0.4f}
+            });
+            world.add_component(back_wall, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(back_wall, ecs::MaterialComponent{
+                .base_color = {0.92f, 0.92f, 0.94f, 1.0f},
+                .roughness = 0.7f,
+                .albedo_tex_id = checker_tex_id
+            });
+
+            // Array of thin vertical architectural bars (sharp edges expose bilinear blur vs TSR reconstruction)
+            for (int i = -4; i <= 4; ++i) {
+                const ecs::Entity bar = world.create_entity();
+                world.add_component(bar, ecs::TransformComponent{
+                    .position = {static_cast<float>(i) * 0.95f, 1.8f, -1.8f},
+                    .rotation = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), 0.14f),
+                    .scale = {0.14f, 3.6f, 0.14f}
+                });
+                world.add_component(bar, ecs::MeshRendererComponent{
+                    .mesh_asset_id = *cube_id,
+                    .bounds_min = {-0.5f, -0.5f, -0.5f},
+                    .bounds_max = { 0.5f,  0.5f,  0.5f},
+                    .visible = true,
+                    .cast_shadows = true
+                });
+                world.add_component(bar, ecs::MaterialComponent{
+                    .base_color = (i & 1) ? Float4{0.92f, 0.25f, 0.15f, 1.0f} : Float4{0.12f, 0.68f, 0.92f, 1.0f},
+                    .metallic = 0.2f,
+                    .roughness = 0.4f
+                });
+            }
+            ecs::propagate_transforms(world);
+
+            const std::filesystem::path ppm_native = tmp_dir / "native_720p.ppm";
+            const std::filesystem::path ppm_bilin = tmp_dir / "perf_bilinear.ppm";
+            const std::filesystem::path ppm_tsr = tmp_dir / "perf_tsr.ppm";
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 1280u;
+            cfg.height = 720u;
+            cfg.enable_validation = true;
+            cfg.enable_bindless_textures = true;
+            cfg.enable_advanced_lighting = true;
+            cfg.enable_taa = false;
+            cfg.enable_ssao = false;
+            cfg.enable_ssr = false;
+            cfg.enable_bloom = false;
+            cfg.enable_upscaling = false;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            // A) Native 1280x720 reference
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_FALSE(fs.upscale_active);
+            STRATUM_EXPECT_EQ(renderer.render_width(), 1280u);
+            STRATUM_EXPECT_EQ(renderer.render_height(), 720u);
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_native).has_value());
+
+            // B) Performance 0.5x (640x360 -> 1280x720) Bilinear baseline
+            cfg.enable_upscaling = true;
+            cfg.upscaler_backend = UpscalerBackend::NativeTsr;
+            cfg.upscaler_quality = UpscalerQuality::Performance;
+            cfg.upscaler_bilinear_only = true;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.render_width(), 640u);
+            STRATUM_EXPECT_EQ(renderer.render_height(), 360u);
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_bilin).has_value());
+
+            // C) Performance 0.5x (640x360 -> 1280x720) NativeTSR + RCAS converged over 24 Halton frames
+            cfg.upscaler_bilinear_only = false;
+            cfg.upscaler_sharpness = 0.35f;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 24u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_tsr).has_value());
+
+            const UpscalerStats ust = renderer.upscaler_stats();
+            STRATUM_EXPECT_TRUE(fs.upscale_active);
+            STRATUM_EXPECT_TRUE(ust.active);
+            STRATUM_EXPECT_EQ(fs.render_width, 640u);
+            STRATUM_EXPECT_EQ(fs.render_height, 360u);
+            STRATUM_EXPECT_NEAR(ust.mip_lod_bias, -2.0f, 1e-4f);
+            STRATUM_EXPECT_TRUE(fs.upscale_ms >= 0.0f);
+
+            uint32_t nw = 0u, nh = 0u, bw = 0u, bh = 0u, tw = 0u, th = 0u;
+            const auto rgb_nat = load_ppm_rgb(ppm_native, nw, nh);
+            const auto rgb_bil = load_ppm_rgb(ppm_bilin, bw, bh);
+            const auto rgb_tsr = load_ppm_rgb(ppm_tsr, tw, th);
+            STRATUM_EXPECT_EQ(nw, 1280u);
+            STRATUM_EXPECT_EQ(nh, 720u);
+            STRATUM_EXPECT_EQ(bw, 1280u);
+            STRATUM_EXPECT_EQ(tw, 1280u);
+
+            const double psnr_bilin = compute_rgb_psnr_db(rgb_nat, rgb_bil);
+            const double psnr_tsr = compute_rgb_psnr_db(rgb_nat, rgb_tsr);
+            std::printf("  [Rank30] 640x360->1280x720 PSNR vs Native 720p: Bilinear=%.2f dB vs NativeTSR+RCAS=%.2f dB "
+                        "(+%.2f dB, upscale_ms=%.3f)\n",
+                        psnr_bilin, psnr_tsr, psnr_tsr - psnr_bilin, static_cast<double>(fs.upscale_ms));
+            STRATUM_EXPECT_TRUE(psnr_tsr > psnr_bilin + 1.2);
+
+            // D) Moving-object zero-ghosting check: sweep bright emissive orb across dark backdrop
+            const ecs::Entity dark_bg = world.create_entity();
+            world.add_component(dark_bg, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, 0.5f},
+                .scale = {10.0f, 4.5f, 0.2f}
+            });
+            world.add_component(dark_bg, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(dark_bg, ecs::MaterialComponent{
+                .base_color = {0.04f, 0.04f, 0.05f, 1.0f},
+                .roughness = 0.9f
+            });
+
+            const ecs::Entity mover = world.create_entity();
+            world.add_component(mover, ecs::TransformComponent{
+                .position = {-2.2f, 2.0f, 2.2f},
+                .scale = {0.7f, 0.7f, 0.7f}
+            });
+            world.add_component(mover, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(mover, ecs::MaterialComponent{
+                .base_color = {1.0f, 0.20f, 0.05f, 1.0f},
+                .roughness = 0.3f,
+                .emissive = 4.0f
+            });
+            ecs::propagate_transforms(world);
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                if (auto* tf = world.get<ecs::TransformComponent>(mover)) {
+                    tf->position.x = -2.2f + static_cast<float>(f) * 0.45f;
+                    tf->dirty = true;
+                }
+                ecs::propagate_transforms(world);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            const std::filesystem::path ppm_ghost = tmp_dir / "moving_ghost.ppm";
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_ghost).has_value());
+            uint32_t gw = 0u, gh = 0u;
+            const auto rgb_ghost = load_ppm_rgb(ppm_ghost, gw, gh);
+            // Center wake (where bright red cube passed 4 frames earlier, now dark backdrop) must have zero red trail!
+            const auto wake_rgb = roi_mean_rgb(rgb_ghost, gw, gh, 540u, 320u, 640u, 400u);
+            std::printf("  [Rank30] Moving-Object Wake RGB (dark backdrop): (%.1f, %.1f, %.1f)\n",
+                        wake_rgb[0], wake_rgb[1], wake_rgb[2]);
+            STRATUM_EXPECT_TRUE(wake_rgb[0] < 70.0 && (wake_rgb[0] - wake_rgb[2]) < 15.0);
+
+            // E) Live runtime Quality & Backend switches + Live NGX Probe on Blackwell!
+            cfg.upscaler_backend = UpscalerBackend::Auto;
+            cfg.upscaler_quality = UpscalerQuality::Quality;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.render_width(), 858u);
+            STRATUM_EXPECT_EQ(renderer.render_height(), 482u);
+            for (uint32_t f = 0u; f < 3u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            const UpscalerStats auto_st = renderer.upscaler_stats();
+            std::printf("  [Rank30] Live Backend Probe (Auto): active=%s, ngx_rt=%s, fsr_rt=%s, detail='%s'\n",
+                        auto_st.active_backend_name.c_str(),
+                        auto_st.ngx_runtime_detected ? "yes" : "no",
+                        auto_st.fsr_runtime_detected ? "yes" : "no",
+                        auto_st.probe_detail.c_str());
+            if (renderer.context().device_properties().vendorID == 0x10DEu) {
+                STRATUM_EXPECT_TRUE(auto_st.ngx_runtime_detected);
+            }
+            STRATUM_EXPECT_FALSE(auto_st.probe_detail.empty());
+
+            // Explicit DLSS & FSR fallback + NativeAA -> Off -> Quality transitions
+            cfg.upscaler_backend = UpscalerBackend::Dlss;
+            cfg.upscaler_quality = UpscalerQuality::Performance;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.render_width(), 640u);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+            cfg.upscaler_backend = UpscalerBackend::Fsr;
+            cfg.upscaler_quality = UpscalerQuality::NativeAA;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.render_width(), 1280u);
+            STRATUM_EXPECT_EQ(renderer.render_height(), 720u);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+            cfg.enable_upscaling = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_FALSE(fs.upscale_active);
+            STRATUM_EXPECT_FALSE(renderer.upscaling_active());
+
+            cfg.enable_upscaling = true;
+            cfg.upscaler_backend = UpscalerBackend::Auto;
+            cfg.upscaler_quality = UpscalerQuality::Quality;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(fs.upscale_active);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+            // F) RCAS saturated bright HDR highlight zero-NaN regression test
+            {
+                const ecs::Entity sun_panel = world.create_entity();
+                world.add_component(sun_panel, ecs::TransformComponent{
+                    .position = {0.0f, 1.5f, 1.2f},
+                    .scale = {2.5f, 2.5f, 0.2f}
+                });
+                world.add_component(sun_panel, ecs::MeshRendererComponent{
+                    .mesh_asset_id = *cube_id,
+                    .bounds_min = {-0.5f, -0.5f, -0.5f},
+                    .bounds_max = { 0.5f,  0.5f,  0.5f},
+                    .visible = true,
+                    .cast_shadows = false
+                });
+                ecs::MaterialComponent hdr_mat{};
+                hdr_mat.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+                hdr_mat.emissive = 5000.0f;
+                hdr_mat.roughness = 0.5f;
+                world.add_component(sun_panel, hdr_mat);
+                ecs::propagate_transforms(world);
+
+                cfg.upscaler_sharpness = 1.0f;
+                STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+                for (uint32_t f = 0u; f < 3u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+                const std::filesystem::path ppm_hdr = tmp_dir / "rcas_bright_hdr.ppm";
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hdr).has_value());
+                uint32_t hw = 0u, hh = 0u;
+                const auto rgb_hdr = load_ppm_rgb(ppm_hdr, hw, hh);
+                const auto hdr_center = roi_mean_rgb(rgb_hdr, hw, hh, 560u, 300u, 720u, 420u);
+                // NaN would turn tonemapped pixels black (0,0,0); bright saturated HDR must stay bright white!
+                STRATUM_EXPECT_TRUE(hdr_center[0] > 235.0 && hdr_center[1] > 235.0 && hdr_center[2] > 235.0);
+                world.destroy_entity(sun_panel);
+                cfg.upscaler_sharpness = 0.35f;
+            }
+
+            // G) Live Rank 30 Plugin Upscaler Provider ABI (PluginUpscalerAdapter):
+            //    priority fallthrough (200 unsupported -> 100 active), GPU evaluate(), resize, shutdown & fallback
+            {
+                plugin::PluginManager pm;
+                STRATUM_EXPECT_TRUE(pm.load_plugin(STRATUM_UPSCALER_TEST_PLUGIN_PATH).has_value());
+                renderer.set_plugin_manager(&pm);
+
+                cfg.enable_upscaling = true;
+                cfg.upscaler_backend = UpscalerBackend::Plugin;
+                cfg.upscaler_quality = UpscalerQuality::Quality;
+                cfg.enable_bloom = false;
+                STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+
+                const UpscalerStats pst = renderer.upscaler_stats();
+                STRATUM_EXPECT_TRUE(pst.plugin_provider_active);
+                STRATUM_EXPECT_FALSE(pst.used_fallback);
+                STRATUM_EXPECT_EQ(pst.active_backend, UpscalerBackend::Plugin);
+                STRATUM_EXPECT_EQ(pst.active_backend_name, std::string("TestUpscalerActive"));
+
+                for (uint32_t f = 0u; f < 2u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+
+                const std::filesystem::path ppm_plug = tmp_dir / "plugin_upscaler.ppm";
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_plug).has_value());
+                uint32_t pw = 0u, ph = 0u;
+                const auto rgb_plug = load_ppm_rgb(ppm_plug, pw, ph);
+                const auto plug_mean = roi_mean_rgb(rgb_plug, pw, ph, 400u, 200u, 880u, 520u);
+                // Plugin evaluate() clears out_upscaled_hdr to emerald green (0.08, 0.90, 0.25) -> green dominates!
+                STRATUM_EXPECT_TRUE(plug_mean[1] > plug_mean[0] + 50.0 && plug_mean[1] > plug_mean[2] + 35.0);
+
+                // Exercise live quality resize on active plugin adapter
+                cfg.upscaler_quality = UpscalerQuality::Performance;
+                STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+
+                auto pstats = pm.call_mcp_tool("upscaler_test.stats", scene::JsonValue::make_object());
+                STRATUM_EXPECT_TRUE(pstats.has_value());
+                if (pstats) {
+                    STRATUM_EXPECT_TRUE(pstats->find("valid_vk_handles")->bool_val);
+                    STRATUM_EXPECT_TRUE(static_cast<uint32_t>(pstats->find("unsupported_probes")->number_val) >= 1u);
+                    STRATUM_EXPECT_TRUE(static_cast<uint32_t>(pstats->find("init_count")->number_val) >= 2u);
+                    STRATUM_EXPECT_TRUE(static_cast<uint32_t>(pstats->find("eval_count")->number_val) >= 3u);
+                    STRATUM_EXPECT_EQ(static_cast<uint32_t>(pstats->find("last_render_w")->number_val), 640u);
+                    STRATUM_EXPECT_EQ(static_cast<uint32_t>(pstats->find("last_display_w")->number_val), 1280u);
+                }
+
+                // Switch away so plugin adapter shuts down cleanly BEFORE unloading plugin DSO
+                renderer.set_plugin_manager(nullptr);
+                cfg.upscaler_backend = UpscalerBackend::Plugin;
+                cfg.upscaler_quality = UpscalerQuality::Quality;
+                STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+                const UpscalerStats fb_st = renderer.upscaler_stats();
+                STRATUM_EXPECT_FALSE(fb_st.plugin_provider_active);
+                STRATUM_EXPECT_TRUE(fb_st.used_fallback);
+                STRATUM_EXPECT_EQ(fb_st.active_backend, UpscalerBackend::NativeTsr);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+
+                auto pstats_end = pm.call_mcp_tool("upscaler_test.stats", scene::JsonValue::make_object());
+                STRATUM_EXPECT_TRUE(pstats_end.has_value());
+                if (pstats_end) {
+                    STRATUM_EXPECT_TRUE(static_cast<uint32_t>(pstats_end->find("shutdown_count")->number_val) >= 2u);
+                }
+                STRATUM_EXPECT_TRUE(pm.unload_plugin("UpscalerTestPlugin").has_value());
+                STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            }
+
+            renderer.shutdown();
+        }
+
+        // --------------------------------------------------------------------
+        // 2. Full Chained P3 Scene: Ranks 26 (RT-DDGI) + 27 (VGeo) + 28 (8K VT)
+        //    + 29 (Hardware RT) + 30 (Temporal Upscaling Quality 0.67x)
+        // --------------------------------------------------------------------
+        {
+            const uint64_t vt_id = assets::AssetRegistry::compute_asset_id("vt://rank30_chained_8k");
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 3.0f, 8.2f},
+                .rotation = make_look_at_quat({0.0f, 3.0f, 8.2f}, {0.0f, 1.4f, -2.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{54.0f, 0.1f, 200.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.45f, -0.95f, -0.30f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 2.8f,
+                .cast_shadows = true
+            });
+
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {0.94f, 0.94f, 0.96f, 1.0f};
+            fmat.roughness = 0.14f;
+            fmat.metallic = 0.12f;
+            fmat.virtual_tex_id = vt_id;
+            world.add_component(floor_ent, fmat);
+
+            const ecs::Entity mono = world.create_entity();
+            world.add_component(mono, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, -1.6f},
+                .scale = {0.8f, 0.8f, 0.8f}
+            });
+            world.add_component(mono, ecs::MeshRendererComponent{
+                .mesh_asset_id = *mono_id,
+                .bounds_min = {-1.0f, 0.0f, -1.0f},
+                .bounds_max = { 1.0f, 4.4f,  1.0f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(mono, ecs::MaterialComponent{
+                .base_color = {0.86f, 0.88f, 0.92f, 1.0f},
+                .metallic = 0.25f,
+                .roughness = 0.18f
+            });
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg = RendererConfig::p3_defaults();
+            cfg.headless = true;
+            cfg.width = 640u;
+            cfg.height = 360u;
+            cfg.enable_validation = true;
+            cfg.ddgi_config.probe_count_x = 6u;
+            cfg.ddgi_config.probe_count_y = 4u;
+            cfg.ddgi_config.probe_count_z = 6u;
+            const UpscalerResolution expected_chain_res =
+                compute_upscaler_resolution(cfg.width, cfg.height, cfg.upscaler_quality);
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.render_width(), expected_chain_res.render_width);
+            STRATUM_EXPECT_EQ(renderer.render_height(), expected_chain_res.render_height);
+
+            assets::ProceduralVirtualTextureSource stone_src{};
+            stone_src.virtual_width = 8192u;
+            stone_src.virtual_height = 8192u;
+            stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_id, stone_src, 1.0f).has_value());
+
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_chain{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+
+            std::printf("  [Rank30] Chained P3 (DDGI+VGeo+VT+RT+Upscale): %ux%u->%ux%u, backend=%s, "
+                        "vgeo=%u, vt=%llu, rt_blas=%u, rt_gi=%s, up_ms=%.3f\n",
+                        fs_chain.render_width, fs_chain.render_height, cfg.width, cfg.height,
+                        renderer.upscaler_stats().active_backend_name.c_str(),
+                        renderer.vgeo_gpu_stats().drawn_clusters,
+                        static_cast<unsigned long long>(renderer.vt_gpu_stats().total_streamed_tiles),
+                        renderer.rt_gpu_stats().blas_count,
+                        renderer.rt_gpu_stats().rt_gi_active ? "true" : "false",
+                        static_cast<double>(fs_chain.upscale_ms));
+
+            STRATUM_EXPECT_TRUE(fs_chain.upscale_active);
+            STRATUM_EXPECT_EQ(fs_chain.render_width, expected_chain_res.render_width);
+            STRATUM_EXPECT_EQ(fs_chain.render_height, expected_chain_res.render_height);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
+            STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().total_streamed_tiles >= 4u);
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
 
             renderer.shutdown();

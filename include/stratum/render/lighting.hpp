@@ -80,7 +80,7 @@ struct alignas(16) GpuLightingUniforms {
     uint32_t local_shadow_count = 0u;
     uint32_t csm_shadow_res = 1024u;
     uint32_t atlas_shadow_res = kLocalShadowAtlasSize;
-    uint32_t pad = 0u;
+    float tex_lod_bias = 0.0f;
 };
 static_assert(sizeof(GpuLightingUniforms) % 16 == 0);
 

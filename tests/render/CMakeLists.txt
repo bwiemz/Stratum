@@ -33,6 +33,17 @@ target_link_libraries(test_rt_cpu
 
 add_test(NAME test_rt_cpu COMMAND test_rt_cpu)
 
+add_executable(test_upscaler_cpu
+    test_upscaler_cpu.cpp
+)
+
+target_link_libraries(test_upscaler_cpu
+    PRIVATE
+        stratum_lighting_core
+)
+
+add_test(NAME test_upscaler_cpu COMMAND test_upscaler_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp

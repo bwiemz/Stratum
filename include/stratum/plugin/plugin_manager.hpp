@@ -45,6 +45,17 @@ struct RegisteredMcpToolInfo {
     scene::JsonValue input_schema;
 };
 
+struct RegisteredUpscalerProviderInfo {
+    std::string plugin_name;
+    std::string name;
+    int32_t priority = 0;
+    StratumPluginUpscalerIsSupportedFn is_supported = nullptr;
+    StratumPluginUpscalerInitFn init = nullptr;
+    StratumPluginUpscalerEvaluateFn evaluate = nullptr;
+    StratumPluginUpscalerShutdownFn shutdown = nullptr;
+    void* user_data = nullptr;
+};
+
 struct LoadedPluginInfo {
     std::string name;
     std::string version;
@@ -60,6 +71,7 @@ struct LoadedPluginInfo {
     size_t mcp_tool_count = 0u;
     size_t bt_node_count = 0u;
     size_t material_node_count = 0u;
+    size_t upscaler_provider_count = 0u;
 };
 
 // Pure-CPU cross-platform PluginManager (ZERO SDL3/Vulkan dependencies).
@@ -124,6 +136,10 @@ public:
     [[nodiscard]] bool has_component(std::string_view name) const noexcept;
     [[nodiscard]] std::vector<RegisteredComponentInfo> registered_components() const;
 
+    // External temporal upscaler providers (Rank 30 — sorted by descending priority).
+    [[nodiscard]] bool has_upscaler_provider(std::string_view name) const noexcept;
+    [[nodiscard]] std::vector<RegisteredUpscalerProviderInfo> upscaler_providers() const;
+
     // Query loaded plugins.
     [[nodiscard]] size_t plugin_count() const noexcept;
     [[nodiscard]] bool is_loaded(std::string_view plugin_name) const noexcept;
@@ -181,6 +197,8 @@ private:
                                                const char* type_name,
                                                StratumPluginMaterialNodeFn codegen_fn,
                                                void* user_data);
+    static int32_t host_register_upscaler_provider(StratumPluginContext* ctx,
+                                                   const StratumPluginUpscalerProviderDesc* desc);
     static void host_log(StratumPluginContext* ctx, uint32_t level, const char* tag, const char* message);
     static void* host_alloc(StratumPluginContext* ctx, size_t size, size_t align);
     static void host_free(StratumPluginContext* ctx, void* ptr, size_t size);

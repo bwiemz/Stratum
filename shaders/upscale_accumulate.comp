@@ -1,0 +1,223 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+
+layout(std140, set = 0, binding = 0) uniform UpscaleUBO {
+    uvec4 dims;        // x=render_w, y=render_h, z=display_w, w=display_h
+    vec4 jitter_px;    // xy=curr jitter (render px), zw=prev jitter (render px)
+    vec4 params0;      // x=sharpness, y=alpha_min, z=alpha_max, w=disocc_depth_thresh
+    vec4 params1;      // x=near_z, y=far_z, z=reactive_scale, w=exposure
+    uvec4 frame_flags; // x=frame_index, y=reset_history, z=bilinear_only, w=rcas_enabled
+} up;
+
+layout(set = 0, binding = 1) uniform sampler2D curr_hdr;
+layout(set = 0, binding = 2) uniform sampler2D dilated_vel_tex;
+layout(set = 0, binding = 3) uniform sampler2D reactive_tex;
+layout(set = 0, binding = 4) uniform sampler2D history_hdr;
+layout(set = 0, binding = 5) uniform sampler2D depth_map;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D out_accum;
+
+float luma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Karis reversible tonemapping keeps HDR highlights/fireflies stable during temporal filtering
+vec3 karis_tonemap(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c / (1.0 + luma(c));
+}
+
+vec3 karis_untonemap(vec3 c) {
+    c = max(c, vec3(0.0));
+    float l = min(luma(c), 0.996);
+    return c / max(1.0 - l, 0.004);
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    float co = c.r - c.b;
+    float t = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y = t + cg * 0.5;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+float lanczos2(float x) {
+    float ax = abs(x);
+    if (ax >= 2.0) return 0.0;
+    if (ax < 1e-4) return 1.0;
+    float pix = PI * ax;
+    float hp = 0.5 * pix;
+    return (sin(pix) / pix) * (sin(hp) / hp);
+}
+
+// Optimized 5-tap Catmull-Rom bicubic filter for sharp history reprojection without ringing
+vec4 sample_catmull_rom_5tap(sampler2D tex, vec2 uv, vec2 tex_size) {
+    vec2 inv_size = 1.0 / tex_size;
+    vec2 pos = uv * tex_size;
+    vec2 center_pos = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - center_pos;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 tc0  = clamp((center_pos - 1.0) * inv_size, vec2(0.0), vec2(1.0));
+    vec2 tc3  = clamp((center_pos + 2.0) * inv_size, vec2(0.0), vec2(1.0));
+    vec2 tc12 = clamp((center_pos + offset12) * inv_size, vec2(0.0), vec2(1.0));
+
+    vec4 s0 = textureLod(tex, vec2(tc12.x, tc0.y),  0.0) * (w12.x * w0.y);
+    vec4 s1 = textureLod(tex, vec2(tc0.x,  tc12.y), 0.0) * (w0.x  * w12.y);
+    vec4 s2 = textureLod(tex, vec2(tc12.x, tc12.y), 0.0) * (w12.x * w12.y);
+    vec4 s3 = textureLod(tex, vec2(tc3.x,  tc12.y), 0.0) * (w3.x  * w12.y);
+    vec4 s4 = textureLod(tex, vec2(tc12.x, tc3.y),  0.0) * (w12.x * w3.y);
+
+    float wsum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    vec4 res = (s0 + s1 + s2 + s3 + s4) / max(wsum, 1e-5);
+    return max(res, vec4(0.0));
+}
+
+// Clip history point toward current sample along ray to YCoCg AABB (avoids flat-clamp color shift)
+vec3 clip_to_aabb(vec3 aabb_min, vec3 aabb_max, vec3 curr, vec3 hist) {
+    vec3 center = 0.5 * (aabb_max + aabb_min);
+    vec3 extents = max(0.5 * (aabb_max - aabb_min), vec3(1e-5));
+    vec3 offset = hist - center;
+    vec3 ts = abs(offset / extents);
+    float max_t = max(ts.x, max(ts.y, ts.z));
+    if (max_t > 1.0) {
+        return center + offset / max_t;
+    }
+    return hist;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 disp_size = ivec2(up.dims.zw);
+    if (px.x >= disp_size.x || px.y >= disp_size.y) {
+        return;
+    }
+
+    vec2 disp_f = vec2(disp_size);
+    vec2 rend_f = vec2(up.dims.xy);
+    ivec2 rend_max = ivec2(up.dims.xy) - ivec2(1);
+    vec2 uv = (vec2(px) + 0.5) / disp_f;
+
+    // Bilinear-only A/B mode for exact PSNR & visual comparison against NativeTSR+RCAS
+    if (up.frame_flags.z != 0u) {
+        vec3 bilin = max(textureLod(curr_hdr, uv, 0.0).rgb, vec3(0.0));
+        imageStore(out_accum, px, vec4(bilin, 1.0));
+        return;
+    }
+
+    // Unjittered render-space coordinate -> jittered sample coordinate inside curr_hdr
+    // (Mat4::perspective_vk shifts rasterized NDC by -jx, so scene point at u_rend lives at u_rend - jitter_px)
+    vec2 u_rend = uv * rend_f;
+    vec2 sample_pos = u_rend - up.jitter_px.xy;
+    ivec2 base_px = ivec2(floor(sample_pos));
+
+    // 1. Lanczos-2 sub-pixel upsample of current frame + 3x3 Karis-YCoCg variance stats
+    vec3 lanczos_sum = vec3(0.0);
+    float lanczos_wsum = 0.0;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 n_min_rgb = vec3(1e9);
+    vec3 n_max_rgb = vec3(0.0);
+    float nearest_sub_dist = 10.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 q = clamp(base_px + ivec2(dx, dy), ivec2(0), rend_max);
+            vec3 c_lin = max(texelFetch(curr_hdr, q, 0).rgb, vec3(0.0));
+            vec3 c_tm = karis_tonemap(c_lin);
+            vec3 c_ycc = rgb_to_ycocg(c_tm);
+            m1 += c_ycc;
+            m2 += c_ycc * c_ycc;
+            n_min_rgb = min(n_min_rgb, c_tm);
+            n_max_rgb = max(n_max_rgb, c_tm);
+
+            vec2 q_center = vec2(q) + 0.5;
+            vec2 delta = q_center - sample_pos;
+            float dist = length(delta);
+            nearest_sub_dist = min(nearest_sub_dist, dist);
+
+            // Sharper radial Lanczos-2 kernel for sub-pixel reconstruction
+            float w = lanczos2(dist * 1.15);
+            lanczos_sum += c_tm * w;
+            lanczos_wsum += w;
+        }
+    }
+
+    vec3 curr_tm = (lanczos_wsum > 1e-4)
+        ? clamp(lanczos_sum / lanczos_wsum, n_min_rgb, n_max_rgb)
+        : karis_tonemap(max(textureLod(curr_hdr, clamp(sample_pos / rend_f, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0)));
+    vec3 curr_ycc = rgb_to_ycocg(curr_tm);
+
+    // First frame or camera-cut reset
+    if (up.frame_flags.y != 0u || up.frame_flags.x == 0u) {
+        imageStore(out_accum, px, vec4(karis_untonemap(curr_tm), 1.0));
+        return;
+    }
+
+    // 2. Dilated velocity reprojection + reactive mask lookup
+    vec2 vel = textureLod(dilated_vel_tex, uv, 0.0).rg;
+    float reactive = textureLod(reactive_tex, uv, 0.0).r;
+    vec2 prev_uv = uv - vel;
+
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        imageStore(out_accum, px, vec4(karis_untonemap(curr_tm), 1.0));
+        return;
+    }
+
+    // 3. Catmull-Rom 5-tap bicubic history fetch
+    vec4 hist_raw = sample_catmull_rom_5tap(history_hdr, prev_uv, disp_f);
+    if (hist_raw.a <= 0.001) {
+        imageStore(out_accum, px, vec4(karis_untonemap(curr_tm), 1.0));
+        return;
+    }
+
+    vec3 hist_tm = karis_tonemap(hist_raw.rgb);
+    vec3 hist_ycc = rgb_to_ycocg(hist_tm);
+
+    // 4. Adaptive YCoCg variance clipping (tighter on reactive/moving pixels -> zero ghosting;
+    //    slightly wider on static edges -> razor-sharp sub-pixel convergence across Halton phases)
+    vec3 mean = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
+    float motion_disp_px = length(vel * disp_f);
+    float static_factor = clamp(1.0 - max(reactive, clamp(motion_disp_px / 3.0, 0.0, 1.0)), 0.0, 1.0);
+    float gamma = mix(0.85, 1.45, static_factor);
+
+    vec3 box_min = mean - gamma * sigma;
+    vec3 box_max = mean + gamma * sigma;
+    vec3 clipped_hist_ycc = clip_to_aabb(box_min, box_max, curr_ycc, hist_ycc);
+
+    // 5. Sub-pixel hit-proximity weighting (key TSR detail: direct sub-pixel hits lock in detail fast!)
+    float sub_hit = exp(-nearest_sub_dist * nearest_sub_dist * 4.5);
+    float alpha = mix(up.params0.y, up.params0.z, sub_hit);
+    // Reactive mask & fast motion accelerate history convergence to eliminate trails
+    alpha = clamp(mix(alpha, 0.72, reactive), up.params0.y, 0.92);
+    // Rapid ramp-in over the first few frames after a reset
+    float prev_conf = clamp(hist_raw.a, 1.0, 32.0);
+    float new_conf = min(prev_conf + 1.0, 32.0);
+    alpha = max(alpha, 1.0 / new_conf);
+
+    vec3 resolved_ycc = mix(clipped_hist_ycc, curr_ycc, alpha);
+    vec3 resolved_tm = ycocg_to_rgb(resolved_ycc);
+    vec3 resolved_hdr = karis_untonemap(resolved_tm);
+
+    imageStore(out_accum, px, vec4(resolved_hdr, new_conf));
+}

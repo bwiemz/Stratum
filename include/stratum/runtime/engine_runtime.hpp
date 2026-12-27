@@ -58,6 +58,11 @@ struct RuntimeConfig {
     bool rt_shadows = true;
     bool rt_reflections = true;
     bool rt_gi = true;
+    bool enable_upscaling = false;
+    render::UpscalerBackend upscaler_backend = render::UpscalerBackend::Auto;
+    render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
+    float upscaler_sharpness = 0.35f;
+    bool upscaler_bilinear_only = false;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

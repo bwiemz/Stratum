@@ -866,6 +866,11 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.rt_shadows = config_.rt_shadows;
         rcfg.rt_reflections = config_.rt_reflections;
         rcfg.rt_gi = config_.rt_gi;
+        rcfg.enable_upscaling = config_.enable_upscaling;
+        rcfg.upscaler_backend = config_.upscaler_backend;
+        rcfg.upscaler_quality = config_.upscaler_quality;
+        rcfg.upscaler_sharpness = config_.upscaler_sharpness;
+        rcfg.upscaler_bilinear_only = config_.upscaler_bilinear_only;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
@@ -907,6 +912,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
             }
         }
 
+        renderer_.set_plugin_manager(&plugin_manager_);
         if (auto st = renderer_.init(rcfg); !st) {
             initial_staged.rollback();
             shutdown();

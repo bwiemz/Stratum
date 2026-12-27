@@ -10,6 +10,12 @@ add_library(same_name_fail_plugin SHARED
 target_link_libraries(same_name_fail_plugin PRIVATE Stratum::PluginAPI)
 target_compile_features(same_name_fail_plugin PRIVATE cxx_std_23)
 
+add_library(upscaler_test_plugin SHARED
+    upscaler_test_plugin.cpp
+)
+target_link_libraries(upscaler_test_plugin PRIVATE Stratum::PluginAPI)
+target_compile_features(upscaler_test_plugin PRIVATE cxx_std_23)
+
 add_executable(test_plugin
     test_plugin.cpp
 )
@@ -33,6 +39,7 @@ target_compile_definitions(test_plugin
         STRATUM_FAILING_LOAD_PLUGIN_PATH="$<TARGET_FILE:failing_load_plugin>"
         STRATUM_ADVERSARIAL_PLUGIN_PATH="$<TARGET_FILE:adversarial_plugin>"
         STRATUM_SAME_NAME_FAIL_PLUGIN_PATH="$<TARGET_FILE:same_name_fail_plugin>"
+        STRATUM_UPSCALER_TEST_PLUGIN_PATH="$<TARGET_FILE:upscaler_test_plugin>"
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
@@ -42,6 +49,15 @@ add_dependencies(test_plugin
     failing_load_plugin
     adversarial_plugin
     same_name_fail_plugin
+    upscaler_test_plugin
 )
 
 add_test(NAME test_plugin COMMAND test_plugin)
+
+if(TARGET test_render)
+    target_compile_definitions(test_render
+        PRIVATE
+            STRATUM_UPSCALER_TEST_PLUGIN_PATH="$<TARGET_FILE:upscaler_test_plugin>"
+    )
+    add_dependencies(test_render upscaler_test_plugin)
+endif()

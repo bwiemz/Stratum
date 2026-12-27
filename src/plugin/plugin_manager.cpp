@@ -253,6 +253,7 @@ struct PluginManager::LoadedPlugin {
     std::vector<RegisteredMcpTool> mcp_tools;
     std::vector<RegisteredBtNode> bt_nodes;
     std::vector<std::string> material_node_types;
+    std::vector<RegisteredUpscalerProviderInfo> upscaler_providers;
 };
 
 struct PluginManager::StagedLibrary {
@@ -276,6 +277,7 @@ PluginManager::PluginManager() {
     host_vtable_.log = &PluginManager::host_log;
     host_vtable_.alloc = &PluginManager::host_alloc;
     host_vtable_.free = &PluginManager::host_free;
+    host_vtable_.register_upscaler_provider = &PluginManager::host_register_upscaler_provider;
 }
 
 PluginManager::~PluginManager() {
@@ -298,6 +300,7 @@ LoadedPluginInfo PluginManager::summarize(const LoadedPlugin& plugin) const {
     info.mcp_tool_count = plugin.mcp_tools.size();
     info.bt_node_count = plugin.bt_nodes.size();
     info.material_node_count = plugin.material_node_types.size();
+    info.upscaler_provider_count = plugin.upscaler_providers.size();
     return info;
 }
 
@@ -365,6 +368,7 @@ void PluginManager::unregister_plugin_hooks(LoadedPlugin& plugin) noexcept {
     plugin.editor_panels.clear();
     plugin.mcp_tools.clear();
     plugin.components.clear();
+    plugin.upscaler_providers.clear();
 }
 
 void PluginManager::destroy_plugin_instance(LoadedPlugin& plugin, bool call_on_unload) noexcept {
@@ -884,6 +888,33 @@ std::vector<RegisteredComponentInfo> PluginManager::registered_components() cons
     return out;
 }
 
+bool PluginManager::has_upscaler_provider(std::string_view name) const noexcept {
+    for (const auto& plugin : plugins_) {
+        if (!plugin) continue;
+        for (const auto& u : plugin->upscaler_providers) {
+            if (u.name == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<RegisteredUpscalerProviderInfo> PluginManager::upscaler_providers() const {
+    std::vector<RegisteredUpscalerProviderInfo> out;
+    for (const auto& plugin : plugins_) {
+        if (!plugin) continue;
+        for (const auto& u : plugin->upscaler_providers) {
+            out.push_back(u);
+        }
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const RegisteredUpscalerProviderInfo& a, const RegisteredUpscalerProviderInfo& b) {
+                         return a.priority > b.priority;
+                     });
+    return out;
+}
+
 size_t PluginManager::plugin_count() const noexcept {
     return plugins_.size();
 }
@@ -1261,6 +1292,39 @@ int32_t PluginManager::host_register_material_node(StratumPluginContext* ctx,
         return STRATUM_PLUGIN_ERR_INTERNAL;
     }
     plugin->material_node_types.push_back(tname);
+    return STRATUM_PLUGIN_OK;
+}
+
+int32_t PluginManager::host_register_upscaler_provider(StratumPluginContext* ctx,
+                                                       const StratumPluginUpscalerProviderDesc* desc) {
+    if (!ctx || !ctx->manager || !ctx->plugin_ptr || !desc || !desc->name || desc->name[0] == '\0' ||
+        !desc->init || !desc->evaluate || !desc->shutdown) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    auto* mgr = ctx->manager;
+    auto* plugin = static_cast<LoadedPlugin*>(ctx->plugin_ptr);
+    if (!plugin->in_on_load) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    if (mgr->has_upscaler_provider(desc->name)) {
+        return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+    }
+    for (const auto& u : plugin->upscaler_providers) {
+        if (u.name == desc->name) {
+            return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+        }
+    }
+
+    RegisteredUpscalerProviderInfo info{};
+    info.plugin_name = plugin->name;
+    info.name = desc->name;
+    info.priority = desc->priority;
+    info.is_supported = desc->is_supported;
+    info.init = desc->init;
+    info.evaluate = desc->evaluate;
+    info.shutdown = desc->shutdown;
+    info.user_data = desc->user_data;
+    plugin->upscaler_providers.push_back(std::move(info));
     return STRATUM_PLUGIN_OK;
 }
 

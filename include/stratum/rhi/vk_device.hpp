@@ -10,6 +10,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace stratum::rhi {
@@ -229,6 +230,7 @@ public:
     [[nodiscard]] bool has_acceleration_structure() const noexcept { return has_acceleration_structure_; }
     [[nodiscard]] bool has_ray_query() const noexcept { return has_ray_query_; }
     [[nodiscard]] bool has_ray_tracing_pipeline() const noexcept { return has_ray_tracing_pipeline_; }
+    [[nodiscard]] bool has_device_extension(std::string_view name) const noexcept;
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_properties() const noexcept {
         return mesh_shader_props_;
     }
@@ -285,6 +287,7 @@ private:
     bool has_acceleration_structure_ = false;
     bool has_ray_query_ = false;
     bool has_ray_tracing_pipeline_ = false;
+    std::vector<std::string> enabled_device_extensions_;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
     std::atomic<uint64_t> validation_error_count_{0};

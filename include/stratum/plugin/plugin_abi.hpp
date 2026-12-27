@@ -176,6 +176,62 @@ typedef struct StratumPluginMaterialCodegenContext {
 
 typedef int32_t (*StratumPluginMaterialNodeFn)(StratumPluginMaterialCodegenContext* mat_ctx, void* user_data);
 
+/* 9. Custom Temporal Upscaler Provider Callback (Rank 30 — optional additive v1 extension) */
+typedef struct StratumPluginUpscalerInitDesc {
+    uint32_t struct_size;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t quality_mode;
+    float sharpness;
+    void* vk_instance;
+    void* vk_physical_device;
+    void* vk_device;
+    void* vk_get_instance_proc_addr;
+    void* vk_get_device_proc_addr;
+} StratumPluginUpscalerInitDesc;
+
+typedef struct StratumPluginUpscalerDispatchDesc {
+    uint32_t struct_size;
+    void* vk_command_buffer;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t frame_index;
+    uint32_t reset_history;
+    float jitter_x_px;
+    float jitter_y_px;
+    float sharpness;
+    float exposure;
+    float near_z;
+    float far_z;
+    void* color_image;
+    void* color_view;
+    void* depth_image;
+    void* depth_view;
+    void* velocity_image;
+    void* velocity_view;
+    void* output_image;
+    void* output_view;
+} StratumPluginUpscalerDispatchDesc;
+
+typedef int32_t (*StratumPluginUpscalerIsSupportedFn)(const StratumPluginUpscalerInitDesc* desc, void* user_data);
+typedef int32_t (*StratumPluginUpscalerInitFn)(const StratumPluginUpscalerInitDesc* desc, void* user_data);
+typedef int32_t (*StratumPluginUpscalerEvaluateFn)(const StratumPluginUpscalerDispatchDesc* desc, void* user_data);
+typedef void (*StratumPluginUpscalerShutdownFn)(void* user_data);
+
+typedef struct StratumPluginUpscalerProviderDesc {
+    const char* name;
+    int32_t priority;
+    StratumPluginUpscalerIsSupportedFn is_supported;
+    StratumPluginUpscalerInitFn init;
+    StratumPluginUpscalerEvaluateFn evaluate;
+    StratumPluginUpscalerShutdownFn shutdown;
+    void* user_data;
+} StratumPluginUpscalerProviderDesc;
+
 /* ABI-stable Host VTable passed into plugin on_load() */
 typedef struct StratumPluginHost {
     uint32_t api_version;
@@ -218,6 +274,10 @@ typedef struct StratumPluginHost {
     void (*log)(StratumPluginContext* ctx, uint32_t level, const char* tag, const char* message);
     void* (*alloc)(StratumPluginContext* ctx, size_t size, size_t align);
     void (*free)(StratumPluginContext* ctx, void* ptr, size_t size);
+
+    /* Additive v1 extension (check host->struct_size >= sizeof(StratumPluginHost)) */
+    int32_t (*register_upscaler_provider)(StratumPluginContext* ctx,
+                                          const StratumPluginUpscalerProviderDesc* desc);
 } StratumPluginHost;
 
 typedef int32_t (*StratumPluginOnLoadFn)(const StratumPluginHost* host, StratumPluginContext* ctx);

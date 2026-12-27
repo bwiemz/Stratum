@@ -28,18 +28,6 @@ void pack_mat4_3x4(const Mat4& m, float out_rows[12]) noexcept {
     out_rows[8] = m.cols[0].z; out_rows[9] = m.cols[1].z; out_rows[10] = m.cols[2].z; out_rows[11] = m.cols[3].z;
 }
 
-float halton(uint32_t index, uint32_t base) noexcept {
-    float f = 1.0f;
-    float r = 0.0f;
-    uint32_t i = index;
-    while (i > 0u) {
-        f /= static_cast<float>(base);
-        r += f * static_cast<float>(i % base);
-        i /= base;
-    }
-    return r;
-}
-
 struct BloomDownPush {
     float inv_src_w = 0.0f;
     float inv_src_h = 0.0f;
@@ -222,13 +210,14 @@ Status Renderer::init(const RendererConfig& config) {
         return st;
     }
 
-    if (auto st = create_render_targets(config_.width, config_.height); !st) {
+    update_internal_resolution();
+    if (auto st = create_render_targets(render_width_, render_height_, config_.width, config_.height); !st) {
         shutdown();
         return st;
     }
 
     if (uses_nextgen_pbr() || config_.enable_bloom) {
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             shutdown();
             return st;
         }
@@ -326,6 +315,13 @@ Status Renderer::init(const RendererConfig& config) {
 
     if (config_.enable_ray_tracing) {
         if (auto st = sync_rt_renderer_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
+    if (config_.enable_upscaling) {
+        if (auto st = sync_upscaler_state(); !st) {
             shutdown();
             return st;
         }
@@ -527,7 +523,10 @@ void Renderer::destroy_textures() noexcept {
     ctx_.destroy_image(default_white_img_);
 }
 
-Status Renderer::create_render_targets(uint32_t width, uint32_t height) {
+Status Renderer::create_render_targets(uint32_t render_w,
+                                       uint32_t render_h,
+                                       uint32_t display_w,
+                                       uint32_t display_h) {
     destroy_render_targets();
 
     auto shadow_res = ctx_.create_image(
@@ -539,7 +538,7 @@ Status Renderer::create_render_targets(uint32_t width, uint32_t height) {
     shadow_img_ = *shadow_res;
 
     auto hdr_res = ctx_.create_image(
-        width, height,
+        render_w, render_h,
         VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
@@ -547,7 +546,7 @@ Status Renderer::create_render_targets(uint32_t width, uint32_t height) {
     hdr_img_ = *hdr_res;
 
     auto depth_res = ctx_.create_image(
-        width, height,
+        render_w, render_h,
         VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -555,7 +554,7 @@ Status Renderer::create_render_targets(uint32_t width, uint32_t height) {
     depth_img_ = *depth_res;
 
     auto ldr_res = ctx_.create_image(
-        width, height,
+        display_w, display_h,
         VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
@@ -2702,6 +2701,9 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
                                    fr.rg_rt_shadow_denoised.is_valid();
     const bool rt_refl_active = rt_active && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline() &&
                                 fr.rg_rt_refl_raw.is_valid();
+    const bool upscale_active = config_.enable_upscaling && upscaler_manager_.is_initialized() &&
+                                fr.rg_upscaled_hdr.is_valid();
+    const bool legacy_taa_active = config_.enable_taa && !upscale_active;
     const bool ssr_active = (config_.enable_ssr || config_.enable_gi) && !rt_refl_active;
     const bool post_hdr_lit_active = ssr_active || rt_refl_active;
     const VkDescriptorBufferInfo ubo_info{fr.ubo_buf.buffer, 0, sizeof(GpuSceneUniforms)};
@@ -2827,7 +2829,7 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     }
 
     const VkImageView hdr_after_ssr = post_hdr_lit_active ? fr.graph.get_image_view(fr.rg_hdr_lit) : hdr_img_.view;
-    if (config_.enable_taa) {
+    if (legacy_taa_active) {
         VkImageView taa_v = fr.graph.get_image_view(fr.rg_taa_out);
         add_buf(fr.taa_set, 0);
         add_img(fr.taa_set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
@@ -2842,7 +2844,9 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
                 taa_v, VK_IMAGE_LAYOUT_GENERAL);
     }
 
-    const VkImageView hdr_final = config_.enable_taa ? fr.graph.get_image_view(fr.rg_taa_out) : hdr_after_ssr;
+    const VkImageView hdr_final = upscale_active
+        ? fr.graph.get_image_view(fr.rg_upscaled_hdr)
+        : (legacy_taa_active ? fr.graph.get_image_view(fr.rg_taa_out) : hdr_after_ssr);
     if (config_.enable_bloom) {
         for (uint32_t m = 0; m < kBloomMips; ++m) {
             VkImageView src_v = (m == 0) ? hdr_final : fr.graph.get_image_view(fr.rg_bloom_down[m - 1]);
@@ -2929,15 +2933,32 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
             fr.rg_rt_refl_raw.is_valid() ? fr.graph.get_image_view(fr.rg_rt_refl_raw) : VK_NULL_HANDLE,
             fr.rg_rt_refl_ping.is_valid() ? fr.graph.get_image_view(fr.rg_rt_refl_ping) : VK_NULL_HANDLE);
     }
+    if (upscale_active) {
+        UpscalerPassViews up_views{};
+        up_views.curr_hdr_image = post_hdr_lit_active ? fr.graph.get_image(fr.rg_hdr_lit) : hdr_img_.image;
+        up_views.curr_hdr_view = hdr_after_ssr;
+        up_views.depth_image = depth_img_.image;
+        up_views.depth_view = depth_img_.view;
+        up_views.velocity_image = velocity_img_.image;
+        up_views.velocity_view = velocity_img_.view;
+        up_views.normal_roughness_image = normal_roughness_img_.image;
+        up_views.normal_roughness_view = normal_roughness_img_.view;
+        up_views.out_upscaled_image = fr.graph.get_image(fr.rg_upscaled_hdr);
+        up_views.out_upscaled_view = fr.graph.get_image_view(fr.rg_upscaled_hdr);
+        upscaler_manager_.update_pass_views(slot, up_views);
+    }
 }
 
 uint64_t Renderer::compute_graph_signature() const noexcept {
     uint64_t h = kFnv1a64OffsetBasis;
     h = hash_combine(h, config_.width);
     h = hash_combine(h, config_.height);
+    h = hash_combine(h, render_width_);
+    h = hash_combine(h, render_height_);
     h = hash_combine(h, config_.shadow_map_size);
     h = hash_combine(h, config_.csm_shadow_map_size);
     const bool rt_ready = config_.enable_ray_tracing && rt_renderer_.is_initialized();
+    const bool up_ready = config_.enable_upscaling && upscaler_manager_.is_initialized();
     const uint64_t flags =
         (config_.enable_bindless_textures ? 1ULL : 0ULL) |
         (config_.enable_meshlets ? 2ULL : 0ULL) |
@@ -2955,7 +2976,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (rt_ready ? 8192ULL : 0ULL) |
         ((rt_ready && config_.rt_shadows && rt_renderer_.has_ray_query()) ? 16384ULL : 0ULL) |
         ((rt_ready && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline()) ? 32768ULL : 0ULL) |
-        ((rt_ready && config_.rt_gi && rt_renderer_.has_ray_query()) ? 65536ULL : 0ULL);
+        ((rt_ready && config_.rt_gi && rt_renderer_.has_ray_query()) ? 65536ULL : 0ULL) |
+        (up_ready ? 131072ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -2983,11 +3005,13 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     const bool rt_shadows_active = rt_active && config_.rt_shadows && rt_renderer_.has_ray_query();
     const bool rt_refl_active = rt_active && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline();
     const bool rt_gi_active = rt_active && ddgi_active && config_.rt_gi && rt_renderer_.has_ray_query();
+    const bool upscale_active = nextgen_pbr && config_.enable_upscaling && upscaler_manager_.is_initialized();
+    const bool legacy_taa_active = config_.enable_taa && !upscale_active;
     const bool ssr_active = (config_.enable_ssr || config_.enable_gi) && !rt_refl_active;
     const bool post_hdr_lit_active = ssr_active || rt_refl_active;
 
     if (nextgen_pbr || config_.enable_bloom) {
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
     }
@@ -3134,10 +3158,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     const RGBufferHandle rg_shadow_vis = fr.rg_shadow_vis;
     const RGBufferHandle rg_counts = fr.rg_counts;
 
-    // Transient images
+    // Transient images (internal render resolution for geometry/lighting/RT; display resolution for Upscale/Bloom)
     if (config_.enable_ssao) {
-        const uint32_t hw = std::max(1u, (config_.width + 1u) / 2u);
-        const uint32_t hh = std::max(1u, (config_.height + 1u) / 2u);
+        const uint32_t hw = std::max(1u, (render_width_ + 1u) / 2u);
+        const uint32_t hh = std::max(1u, (render_height_ + 1u) / 2u);
         RGImageDesc d{};
         d.name = "SsaoRaw";
         d.width = hw;
@@ -3156,16 +3180,16 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     if (rt_shadows_active) {
         RGImageDesc dp{};
         dp.name = "RtPrepassDepth";
-        dp.width = config_.width;
-        dp.height = config_.height;
+        dp.width = render_width_;
+        dp.height = render_height_;
         dp.format = VK_FORMAT_D32_SFLOAT;
         dp.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         dp.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         fr.rg_rt_prepass_depth = fr.graph.create_image(dp);
 
         RGImageDesc sd{};
-        sd.width = config_.width;
-        sd.height = config_.height;
+        sd.width = render_width_;
+        sd.height = render_height_;
         sd.format = VK_FORMAT_R16G16_SFLOAT;
         sd.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         sd.name = "RtShadowRaw";
@@ -3183,8 +3207,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
 
     if (rt_refl_active) {
         RGImageDesc rd{};
-        rd.width = config_.width;
-        rd.height = config_.height;
+        rd.width = render_width_;
+        rd.height = render_height_;
         rd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         rd.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         rd.name = "RtReflRaw";
@@ -3199,8 +3223,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     if (post_hdr_lit_active) {
         RGImageDesc d{};
         d.name = "HdrLit";
-        d.width = config_.width;
-        d.height = config_.height;
+        d.width = render_width_;
+        d.height = render_height_;
         d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         fr.rg_hdr_lit = fr.graph.create_image(d);
@@ -3208,16 +3232,28 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         fr.rg_hdr_lit = {};
     }
 
-    if (config_.enable_taa) {
+    if (legacy_taa_active) {
         RGImageDesc d{};
         d.name = "TaaOut";
-        d.width = config_.width;
-        d.height = config_.height;
+        d.width = render_width_;
+        d.height = render_height_;
         d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         fr.rg_taa_out = fr.graph.create_image(d);
     } else {
         fr.rg_taa_out = {};
+    }
+
+    if (upscale_active) {
+        RGImageDesc d{};
+        d.name = "UpscaledHdr";
+        d.width = config_.width;
+        d.height = config_.height;
+        d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        fr.rg_upscaled_hdr = fr.graph.create_image(d);
+    } else {
+        fr.rg_upscaled_hdr = {};
     }
 
     if (config_.enable_bloom) {
@@ -3617,16 +3653,16 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
 
                 VkRenderingInfo ri{};
                 ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                ri.renderArea = VkRect2D{{0, 0}, {config_.width, config_.height}};
+                ri.renderArea = VkRect2D{{0, 0}, {render_width_, render_height_}};
                 ri.layerCount = 1u;
                 ri.pDepthAttachment = &datt;
 
                 vk.cmd_begin_rendering(cmd, &ri);
                 if (!fr.submitted_prepass_draws.empty() && shadow_matrix_pipeline_ != VK_NULL_HANDLE) {
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_matrix_pipeline_);
-                    VkViewport vp{0.0f, 0.0f, static_cast<float>(config_.width),
-                                  static_cast<float>(config_.height), 0.0f, 1.0f};
-                    VkRect2D sc{{0, 0}, {config_.width, config_.height}};
+                    VkViewport vp{0.0f, 0.0f, static_cast<float>(render_width_),
+                                  static_cast<float>(render_height_), 0.0f, 1.0f};
+                    VkRect2D sc{{0, 0}, {render_width_, render_height_}};
                     vk.cmd_set_viewport(cmd, 0, 1, &vp);
                     vk.cmd_set_scissor(cmd, 0, 1, &sc);
                     vk.cmd_set_depth_bias(cmd, 0.0f, 0.0f, 0.0f);
@@ -3645,12 +3681,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 }
                 if (terrain_renderer_.is_initialized()) {
                     terrain_renderer_.record_shadow_draws(
-                        cmd, fr.slot_index, fr.submitted_jittered_vp, config_.width, config_.height);
+                        cmd, fr.slot_index, fr.submitted_jittered_vp, render_width_, render_height_);
                 }
                 if (foliage_renderer_.is_initialized()) {
                     foliage_renderer_.record_shadow_draws(
                         cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
-                        fr.submitted_jittered_vp, config_.width, config_.height);
+                        fr.submitted_jittered_vp, render_width_, render_height_);
                 }
                 vk.cmd_end_rendering(cmd);
             });
@@ -4137,10 +4173,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
-    // Optional Pass: SSAO + Bilateral Blur (transient R8_UNORM)
+    // Optional Pass: SSAO + Bilateral Blur (transient R8_UNORM at half internal render resolution)
     if (config_.enable_ssao) {
-        const uint32_t hw = std::max(1u, (config_.width + 1u) / 2u);
-        const uint32_t hh = std::max(1u, (config_.height + 1u) / 2u);
+        const uint32_t hw = std::max(1u, (render_width_ + 1u) / 2u);
+        const uint32_t hh = std::max(1u, (render_height_ + 1u) / 2u);
 
         fr.graph.add_compute_pass(
             "SSAO",
@@ -4245,15 +4281,32 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             ssr_pipe_layout_, 0, 1, &fr.ssr_set, 0, nullptr);
-                vk.cmd_dispatch(cmd, (config_.width + 7u) / 8u, (config_.height + 7u) / 8u, 1);
+                vk.cmd_dispatch(cmd, (render_width_ + 7u) / 8u, (render_height_ + 7u) / 8u, 1);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 29);
             });
     }
 
     const RGImageHandle rg_hdr_after_ssr = post_hdr_lit_active ? fr.rg_hdr_lit : fr.rg_hdr;
 
-    // Optional Pass: TAA + History Copy (ping-pong across frames)
-    if (config_.enable_taa) {
+    // Optional Pass: Rank 30 Temporal Upscaling (internal render_w x render_h -> display width x height)
+    // Replaces legacy 1:1 TAA when enabled.
+    if (upscale_active) {
+        fr.graph.add_compute_pass(
+            "TemporalUpscale",
+            [&](RGPassBuilder& b) {
+                b.read(rg_hdr_after_ssr, RGUsage::ShaderRead);
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+                b.read(fr.rg_velocity, RGUsage::ShaderRead);
+                b.read(fr.rg_normal_roughness, RGUsage::ShaderRead);
+                b.write(fr.rg_upscaled_hdr, RGUsage::StorageWrite);
+            },
+            [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 24);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 48u);
+                upscaler_manager_.record_upscale(cmd, slot, fr.submitted_upscale_dispatch);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 49u);
+            });
+    } else if (legacy_taa_active) {
         fr.graph.add_compute_pass(
             "TAA",
             [&](RGPassBuilder& b) {
@@ -4269,7 +4322,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, taa_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             taa_pipe_layout_, 0, 1, &fr.taa_set, 0, nullptr);
-                vk.cmd_dispatch(cmd, (config_.width + 7u) / 8u, (config_.height + 7u) / 8u, 1);
+                vk.cmd_dispatch(cmd, (render_width_ + 7u) / 8u, (render_height_ + 7u) / 8u, 1);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 15);
             });
 
@@ -4284,8 +4337,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 VkImageBlit blit{};
                 blit.srcSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 blit.srcOffsets[0] = VkOffset3D{0, 0, 0};
-                blit.srcOffsets[1] = VkOffset3D{static_cast<int32_t>(config_.width),
-                                                static_cast<int32_t>(config_.height), 1};
+                blit.srcOffsets[1] = VkOffset3D{static_cast<int32_t>(render_width_),
+                                                static_cast<int32_t>(render_height_), 1};
                 blit.dstSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 blit.dstOffsets[0] = VkOffset3D{0, 0, 0};
                 blit.dstOffsets[1] = VkOffset3D{static_cast<int32_t>(taa_history_imgs_[slot].width),
@@ -4297,7 +4350,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
-    const RGImageHandle rg_hdr_final = config_.enable_taa ? fr.rg_taa_out : rg_hdr_after_ssr;
+    const RGImageHandle rg_hdr_final = upscale_active
+        ? fr.rg_upscaled_hdr
+        : (legacy_taa_active ? fr.rg_taa_out : rg_hdr_after_ssr);
 
     // Optional Pass: 5-mip Karis Bloom
     if (config_.enable_bloom) {
@@ -5098,20 +5153,33 @@ Status Renderer::set_config(const RendererConfig& config) {
     ctx_.vk().device_wait_idle(ctx_.device());
     const uint32_t old_w = config_.width;
     const uint32_t old_h = config_.height;
+    const uint32_t old_rw = render_width_;
+    const uint32_t old_rh = render_height_;
     const uint32_t old_s = config_.shadow_map_size;
     const uint32_t old_csm = config_.csm_shadow_map_size;
     config_ = config;
     config_.shadow_map_size = std::max<uint32_t>(config_.shadow_map_size, 256u);
     config_.csm_shadow_map_size = std::max<uint32_t>(config_.csm_shadow_map_size, 256u);
+    update_internal_resolution();
 
-    if (config_.width != old_w || config_.height != old_h ||
-        config_.shadow_map_size != old_s || config_.csm_shadow_map_size != old_csm) {
-        if (auto st = create_render_targets(config_.width, config_.height); !st) return st;
+    const bool display_changed = (config_.width != old_w || config_.height != old_h);
+    const bool render_changed = (render_width_ != old_rw || render_height_ != old_rh);
+    const bool shadow_changed = (config_.shadow_map_size != old_s || config_.csm_shadow_map_size != old_csm);
+
+    if (display_changed || render_changed || shadow_changed) {
+        if (auto st = create_render_targets(render_width_, render_height_, config_.width, config_.height); !st) {
+            return st;
+        }
+        if (uses_nextgen_pbr() || config_.enable_bloom) {
+            if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
+                return st;
+            }
+        }
         if (particle_renderer_.is_initialized()) {
             particle_renderer_.update_depth_view(depth_img_.view);
         }
         if (vgeo_renderer_.is_initialized()) {
-            if (auto st = vgeo_renderer_.resize(config_.width, config_.height, depth_img_.view); !st) return st;
+            if (auto st = vgeo_renderer_.resize(render_width_, render_height_, depth_img_.view); !st) return st;
             hiz_state_ = RenderGraph::RGImageState{
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -5119,7 +5187,7 @@ Status Renderer::set_config(const RendererConfig& config) {
             };
         }
         if (vt_renderer_.is_initialized()) {
-            if (auto st = vt_renderer_.resize(config_.width, config_.height); !st) return st;
+            if (auto st = vt_renderer_.resize(render_width_, render_height_); !st) return st;
             vt_feedback_state_ = RenderGraph::RGImageState{
                 VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -5127,11 +5195,12 @@ Status Renderer::set_config(const RendererConfig& config) {
             };
         }
         if (rt_renderer_.is_initialized()) {
-            rt_renderer_.resize(config_.width, config_.height);
+            rt_renderer_.resize(render_width_, render_height_);
         }
-        if (!config_.headless) {
+        if (!config_.headless && display_changed) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
         }
+        upscale_reset_pending_ = true;
         for (FrameResources& fr : frames_) {
             write_frame_descriptors(fr);
             fr.graph_signature = 0u;
@@ -5142,6 +5211,7 @@ Status Renderer::set_config(const RendererConfig& config) {
     if (auto st = sync_vgeo_renderer_state(); !st) return st;
     if (auto st = sync_vt_renderer_state(); !st) return st;
     if (auto st = sync_rt_renderer_state(); !st) return st;
+    if (auto st = sync_upscaler_state(); !st) return st;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
@@ -5280,6 +5350,22 @@ void Renderer::reset_foliage() noexcept {
     }
 }
 
+void Renderer::update_internal_resolution() noexcept {
+    if (config_.enable_upscaling && uses_nextgen_pbr()) {
+        const UpscalerResolution res =
+            compute_upscaler_resolution(config_.width, config_.height, config_.upscaler_quality);
+        render_width_ = res.render_width;
+        render_height_ = res.render_height;
+        upscale_mip_lod_bias_ = res.mip_lod_bias;
+        upscale_jitter_phases_ = res.jitter_phase_count;
+    } else {
+        render_width_ = std::max(config_.width, 1u);
+        render_height_ = std::max(config_.height, 1u);
+        upscale_mip_lod_bias_ = 0.0f;
+        upscale_jitter_phases_ = 16u;
+    }
+}
+
 Status Renderer::sync_ddgi_renderer_state() {
     const RenderGraph::RGImageState init_ro{
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -5288,7 +5374,7 @@ Status Renderer::sync_ddgi_renderer_state() {
     };
 
     if (config_.enable_ddgi) {
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
         if (!ddgi_renderer_.is_initialized()) {
@@ -5377,7 +5463,7 @@ Status Renderer::sync_vgeo_renderer_state() {
     };
 
     if (config_.enable_virtual_geometry) {
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
         if (!vgeo_renderer_.is_initialized()) {
@@ -5388,8 +5474,8 @@ Status Renderer::sync_vgeo_renderer_state() {
             vinit.depth_sampler = depth_sampler_;
             vinit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
             vinit.scene_ubo_size = sizeof(GpuSceneUniforms);
-            vinit.width = config_.width;
-            vinit.height = config_.height;
+            vinit.width = render_width_;
+            vinit.height = render_height_;
             vinit.depth_view = depth_img_.view;
             vinit.prefer_mesh_shaders = config_.prefer_mesh_shaders;
             vinit.error_threshold_px = config_.vgeo_error_threshold_px;
@@ -5436,9 +5522,11 @@ Status Renderer::sync_vt_renderer_state() {
     };
 
     if (config_.enable_virtual_texturing) {
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
+        const float effective_vt_bias = config_.vt_mip_bias +
+            ((config_.enable_upscaling && !config_.upscaler_bilinear_only) ? upscale_mip_lod_bias_ : 0.0f);
         const uint64_t req_vram = std::max<uint64_t>(config_.vt_max_physical_vram_bytes, 1024ULL * 1024ULL);
         uint32_t req_uploads = std::clamp(config_.vt_max_uploads_per_frame, 1u, 16u);
         if (req_vram <= 4ULL * 1024ULL * 1024ULL) {
@@ -5448,11 +5536,11 @@ Status Renderer::sync_vt_renderer_state() {
         if (!vt_renderer_.is_initialized()) {
             VirtualTextureRendererInit vtinit{};
             vtinit.ctx = &ctx_;
-            vtinit.width = config_.width;
-            vtinit.height = config_.height;
+            vtinit.width = render_width_;
+            vtinit.height = render_height_;
             vtinit.max_physical_vram_bytes = config_.vt_max_physical_vram_bytes;
             vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
-            vtinit.mip_bias = config_.vt_mip_bias;
+            vtinit.mip_bias = effective_vt_bias;
             if (auto st = vt_renderer_.init(vtinit); !st) {
                 return st;
             }
@@ -5467,11 +5555,11 @@ Status Renderer::sync_vt_renderer_state() {
                    req_uploads > vt_renderer_.max_allocated_uploads()) {
             VirtualTextureRendererInit vtinit{};
             vtinit.ctx = &ctx_;
-            vtinit.width = config_.width;
-            vtinit.height = config_.height;
+            vtinit.width = render_width_;
+            vtinit.height = render_height_;
             vtinit.max_physical_vram_bytes = config_.vt_max_physical_vram_bytes;
             vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
-            vtinit.mip_bias = config_.vt_mip_bias;
+            vtinit.mip_bias = effective_vt_bias;
             if (auto st = vt_renderer_.reconfigure(vtinit); !st) {
                 vt_atlas_state_ = RenderGraph::RGImageState{};
                 vt_page_table_state_ = RenderGraph::RGImageState{};
@@ -5490,17 +5578,17 @@ Status Renderer::sync_vt_renderer_state() {
                 fr.graph_signature = 0u;
             }
         } else {
-            vt_renderer_.set_options(config_.vt_mip_bias, config_.vt_max_uploads_per_frame);
+            vt_renderer_.set_options(effective_vt_bias, config_.vt_max_uploads_per_frame);
         }
     } else if (vt_renderer_.is_initialized()) {
-        for (FrameResources& fr : frames_) {
-            write_frame_descriptors(fr);
-            fr.graph_signature = 0u;
-        }
         vt_renderer_.shutdown();
         vt_atlas_state_ = RenderGraph::RGImageState{};
         vt_page_table_state_ = RenderGraph::RGImageState{};
         vt_feedback_state_ = RenderGraph::RGImageState{};
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
     }
     return {};
 }
@@ -5563,7 +5651,7 @@ Status Renderer::sync_rt_renderer_state() {
             return {};
         }
 
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
 
@@ -5583,8 +5671,8 @@ Status Renderer::sync_rt_renderer_state() {
             rinit.default_black_view = default_black_img_.view;
             rinit.default_white_view = default_white_img_.view;
             rinit.default_black_cube_view = default_black_cube_img_.view;
-            rinit.width = config_.width;
-            rinit.height = config_.height;
+            rinit.width = render_width_;
+            rinit.height = render_height_;
             rinit.quality = config_.rt_config;
             if (auto st = rt_renderer_.init(rinit); !st) {
                 return st;
@@ -5600,7 +5688,7 @@ Status Renderer::sync_rt_renderer_state() {
             }
         } else {
             rt_renderer_.set_quality(config_.rt_config);
-            rt_renderer_.resize(config_.width, config_.height);
+            rt_renderer_.resize(render_width_, render_height_);
         }
     } else if (rt_renderer_.is_initialized()) {
         for (FrameResources& fr : frames_) {
@@ -5609,6 +5697,47 @@ Status Renderer::sync_rt_renderer_state() {
         rt_renderer_.shutdown();
         for (FrameResources& fr : frames_) {
             write_frame_descriptors(fr);
+        }
+    }
+    return {};
+}
+
+Status Renderer::sync_upscaler_state() {
+    if (config_.enable_upscaling) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
+            return st;
+        }
+        UpscalerCreateDesc udesc{};
+        udesc.render_width = render_width_;
+        udesc.render_height = render_height_;
+        udesc.display_width = config_.width;
+        udesc.display_height = config_.height;
+        udesc.quality = config_.upscaler_quality;
+        udesc.sharpness = config_.upscaler_sharpness;
+        udesc.bilinear_only = config_.upscaler_bilinear_only;
+
+        if (!upscaler_manager_.is_initialized()) {
+            if (auto st = upscaler_manager_.init(ctx_, config_.upscaler_backend, udesc, plugin_mgr_); !st) {
+                return st;
+            }
+            upscale_reset_pending_ = true;
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        } else {
+            if (auto st = upscaler_manager_.reconfigure(config_.upscaler_backend, udesc, plugin_mgr_); !st) {
+                return st;
+            }
+            upscale_reset_pending_ = true;
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        }
+    } else if (upscaler_manager_.is_initialized()) {
+        upscaler_manager_.shutdown();
+        upscale_reset_pending_ = true;
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
         }
     }
     return {};
@@ -5626,7 +5755,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    static constexpr uint32_t kNumTrackedPasses = 24u;
+    static constexpr uint32_t kNumTrackedPasses = 25u;
     bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
@@ -5659,6 +5788,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"RtAccelBuild", 21u, 42u},
         {"RtShadows", 22u, 44u},
         {"RtReflections", 23u, 46u},
+        {"TemporalUpscale", 24u, 48u},
     };
 
     for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
@@ -5695,6 +5825,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     last_stats_.vgeo_ms = pair_ms(17u) + pair_ms(18u);
     last_stats_.vt_ms = pair_ms(19u) + pair_ms(20u);
     last_stats_.rt_ms = pair_ms(21u) + pair_ms(22u) + pair_ms(23u);
+    last_stats_.upscale_ms = pair_ms(24u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
@@ -5756,12 +5887,22 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             ctx_.vk().device_wait_idle(ctx_.device());
             config_.width = nw;
             config_.height = nh;
-            if (auto st = create_render_targets(nw, nh); !st) return std::unexpected(st.error());
+            update_internal_resolution();
+            if (auto st = create_render_targets(render_width_, render_height_, nw, nh); !st) {
+                return std::unexpected(st.error());
+            }
+            if (uses_nextgen_pbr() || config_.enable_bloom) {
+                if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
+                    return std::unexpected(st.error());
+                }
+            }
             if (particle_renderer_.is_initialized()) {
                 particle_renderer_.update_depth_view(depth_img_.view);
             }
             if (vgeo_renderer_.is_initialized()) {
-                if (auto st = vgeo_renderer_.resize(nw, nh, depth_img_.view); !st) return std::unexpected(st.error());
+                if (auto st = vgeo_renderer_.resize(render_width_, render_height_, depth_img_.view); !st) {
+                    return std::unexpected(st.error());
+                }
                 hiz_state_ = RenderGraph::RGImageState{
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -5769,14 +5910,26 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 };
             }
             if (vt_renderer_.is_initialized()) {
-                if (auto st = vt_renderer_.resize(nw, nh); !st) return std::unexpected(st.error());
+                if (auto st = vt_renderer_.resize(render_width_, render_height_); !st) {
+                    return std::unexpected(st.error());
+                }
+                const float effective_vt_bias = config_.vt_mip_bias +
+                    ((config_.enable_upscaling && !config_.upscaler_bilinear_only) ? upscale_mip_lod_bias_ : 0.0f);
+                vt_renderer_.set_options(effective_vt_bias, config_.vt_max_uploads_per_frame);
                 vt_feedback_state_ = RenderGraph::RGImageState{
                     VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
                 };
             }
+            if (rt_renderer_.is_initialized()) {
+                rt_renderer_.resize(render_width_, render_height_);
+            }
+            if (upscaler_manager_.is_initialized()) {
+                if (auto st = sync_upscaler_state(); !st) return std::unexpected(st.error());
+            }
             if (auto st = create_swapchain(nw, nh); !st) return std::unexpected(st.error());
+            upscale_reset_pending_ = true;
             for (FrameResources& f : frames_) {
                 write_frame_descriptors(f);
                 f.graph_signature = 0u;
@@ -6319,19 +6472,26 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         return std::unexpected(st.error());
     }
 
-    // Build camera & directional light matrices (+ Halton jitter for TAA)
+    // Build camera & directional light matrices (+ Halton(2,3) sub-pixel jitter for TAA / Temporal Upscaling)
+    const bool upscale_active = nextgen_pbr && config_.enable_upscaling && upscaler_manager_.is_initialized();
+    const bool legacy_taa_active = config_.enable_taa && !upscale_active;
+    const bool apply_jitter = legacy_taa_active || (upscale_active && !config_.upscaler_bilinear_only);
+
     const float aspect = static_cast<float>(config_.width) / static_cast<float>(config_.height);
     const Mat4 view = Mat4::look_at(cam_pos, cam_pos + cam_fwd, cam_up);
     const Mat4 proj = Mat4::perspective_vk(radians(fov_deg), aspect, near_z, far_z);
     const Mat4 view_proj = proj * view;
 
+    Float2 curr_jitter_px{0.0f, 0.0f};
     float jx = 0.0f;
     float jy = 0.0f;
     Mat4 jittered_proj = proj;
-    if (config_.enable_taa) {
-        const uint32_t sample_idx = static_cast<uint32_t>((frame_index_ % 16u) + 1u);
-        jx = (halton(sample_idx, 2) - 0.5f) * 2.0f / static_cast<float>(config_.width);
-        jy = (halton(sample_idx, 3) - 0.5f) * 2.0f / static_cast<float>(config_.height);
+    if (apply_jitter) {
+        const uint32_t phases = upscale_active ? upscale_jitter_phases_ : 16u;
+        curr_jitter_px = compute_halton_jitter_pixels(static_cast<uint32_t>(frame_index_), phases);
+        const Float2 ndc_j = jitter_pixels_to_ndc(curr_jitter_px, render_width_, render_height_);
+        jx = ndc_j.x;
+        jy = ndc_j.y;
         jittered_proj.cols[2].x += jx;
         jittered_proj.cols[2].y += jy;
     }
@@ -6355,7 +6515,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         ((config_.enable_ssr || config_.enable_gi) ? 8u : 0u) |
         (config_.enable_ssao ? 16u : 0u) |
         (config_.enable_bloom ? 32u : 0u) |
-        (config_.enable_taa ? 64u : 0u) |
+        (legacy_taa_active ? 64u : 0u) |
         (config_.enable_advanced_lighting ? 128u : 0u) |
         (rt_shadows_active ? 256u : 0u);
 
@@ -6373,8 +6533,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.sun_color = Float4{sun_color.x, sun_color.y, sun_color.z, config_.shadow_bias};
     ubo.ambient_color = Float4{effective_ambient.x, effective_ambient.y, effective_ambient.z, shader_time_sec_};
     ubo.instance_count = opaque_count;
-    ubo.width = config_.width;
-    ubo.height = config_.height;
+    ubo.width = render_width_;
+    ubo.height = render_height_;
     ubo.shadow_res = config_.shadow_map_size;
     ubo.inv_proj = proj.inverse();
     ubo.inv_view_proj = view_proj.inverse();
@@ -6385,7 +6545,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.post_params = Float4{
         config_.enable_ssao ? 0.65f : 0.0f,
         config_.enable_bloom ? 0.12f : 0.0f,
-        config_.enable_taa ? 0.85f : 0.0f,
+        legacy_taa_active ? 0.85f : 0.0f,
         (config_.enable_ssr || config_.enable_gi) ? 0.75f : 0.0f
     };
     ubo.nextgen_flags = ng_mask;
@@ -6393,12 +6553,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.jitter_x = jx;
     ubo.jitter_y = jy;
 
-    // Populate Rank 11 Lighting UBO + Local Lights SSBO
+    // Populate Rank 11 Lighting UBO + Local Lights SSBO (+ Rank 30 automatic texture mip-LOD bias)
     GpuLightingUniforms lgt_ubo{};
     lgt_ubo.cluster_params = Float4{near_z, far_z, static_cast<float>(kClusterX), static_cast<float>(kClusterY)};
     lgt_ubo.cluster_z = kClusterZ;
     lgt_ubo.csm_shadow_res = config_.csm_shadow_map_size;
     lgt_ubo.atlas_shadow_res = kLocalShadowAtlasSize;
+    lgt_ubo.tex_lod_bias = (upscale_active && !config_.upscaler_bilinear_only) ? upscale_mip_lod_bias_ : 0.0f;
 
     if (adv_lighting) {
         const CsmCascadeData csm = compute_csm_cascades(
@@ -6619,6 +6780,42 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.vt_streamed_tiles = vts.streamed_tiles_last_frame;
         last_stats_.vt_evicted_tiles = vts.evicted_tiles_last_frame;
     }
+
+    // Prepare Rank 30 Temporal Upscaling uniforms & camera-cut reset detection
+    if (upscale_active) {
+        const bool cam_cut = !has_prev_frame_ || upscale_reset_pending_ ||
+                             length(cam_pos - prev_cam_pos_) > 4.0f ||
+                             dot(cam_fwd, prev_cam_fwd_) < 0.7f;
+        UpscalerDispatchDesc udisp{};
+        udisp.frame_index = static_cast<uint32_t>(frame_index_);
+        udisp.curr_jitter_px = curr_jitter_px;
+        udisp.prev_jitter_px = prev_jitter_px_;
+        udisp.sharpness = config_.upscaler_sharpness;
+        udisp.near_z = near_z;
+        udisp.far_z = far_z;
+        udisp.exposure = config_.exposure;
+        udisp.reset_history = cam_cut;
+        udisp.bilinear_only = config_.upscaler_bilinear_only;
+        fr.submitted_upscale_dispatch = udisp;
+        upscaler_manager_.prepare_frame(slot, fr.submitted_upscale_dispatch);
+        const UpscalerStats& ust = upscaler_manager_.stats();
+        last_stats_.upscale_active = ust.active;
+        last_stats_.render_width = render_width_;
+        last_stats_.render_height = render_height_;
+        last_stats_.active_upscaler = ust.active_backend;
+    } else {
+        if (upscaler_manager_.is_initialized()) {
+            upscaler_manager_.mark_inactive();
+        }
+        last_stats_.upscale_active = false;
+        last_stats_.render_width = render_width_;
+        last_stats_.render_height = render_height_;
+        last_stats_.active_upscaler = UpscalerBackend::NativeTsr;
+    }
+    prev_jitter_px_ = curr_jitter_px;
+    prev_cam_pos_ = cam_pos;
+    prev_cam_fwd_ = cam_fwd;
+    upscale_reset_pending_ = false;
 
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
@@ -7077,6 +7274,18 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         last_stats_.rt_blas_count = 0u;
         last_stats_.rt_tlas_instances = 0u;
     }
+    if (nextgen_pbr_ready && upscaler_manager_.is_initialized() && config_.enable_upscaling) {
+        const UpscalerStats& ust = upscaler_manager_.stats();
+        last_stats_.upscale_active = ust.active;
+        last_stats_.render_width = render_width_;
+        last_stats_.render_height = render_height_;
+        last_stats_.active_upscaler = ust.active_backend;
+    } else {
+        last_stats_.upscale_active = false;
+        last_stats_.render_width = render_width_;
+        last_stats_.render_height = render_height_;
+        last_stats_.active_upscaler = UpscalerBackend::NativeTsr;
+    }
 
     out_stats = last_stats_;
     if (ctx_.validation_required()) {
@@ -7223,7 +7432,7 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         if (vk.device_wait_idle) {
             vk.device_wait_idle(dev);
         }
-        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
         for (FrameResources& fr : frames_) {
@@ -7433,6 +7642,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    upscaler_manager_.shutdown();
     rt_renderer_.shutdown();
     vt_renderer_.shutdown();
     vgeo_renderer_.shutdown();

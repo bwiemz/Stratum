@@ -14,6 +14,8 @@
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/rt_core.hpp"
 #include "stratum/render/terrain_renderer.hpp"
+#include "stratum/render/upscaler.hpp"
+#include "stratum/render/upscaler_core.hpp"
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -148,6 +150,11 @@ struct RendererConfig {
     bool rt_reflections = true;
     bool rt_gi = true;
     RtQualityConfig rt_config{};
+    bool enable_upscaling = false;
+    UpscalerBackend upscaler_backend = UpscalerBackend::Auto;
+    UpscalerQuality upscaler_quality = UpscalerQuality::Quality;
+    float upscaler_sharpness = 0.35f;
+    bool upscaler_bilinear_only = false;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -176,6 +183,11 @@ struct RendererConfig {
         rt_shadows = true;
         rt_reflections = true;
         rt_gi = true;
+        enable_upscaling = true;
+        upscaler_backend = UpscalerBackend::Auto;
+        upscaler_quality = UpscalerQuality::Quality;
+        upscaler_sharpness = 0.35f;
+        upscaler_bilinear_only = false;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -202,6 +214,7 @@ struct FrameStats {
     float vgeo_ms = 0.0f;
     float vt_ms = 0.0f;
     float rt_ms = 0.0f;
+    float upscale_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -216,6 +229,10 @@ struct FrameStats {
     uint32_t rt_blas_count = 0u;
     uint32_t rt_tlas_instances = 0u;
     bool rt_active = false;
+    bool upscale_active = false;
+    uint32_t render_width = 0u;
+    uint32_t render_height = 0u;
+    UpscalerBackend active_upscaler = UpscalerBackend::NativeTsr;
 };
 
 // M2 Skinning Hook
@@ -336,6 +353,21 @@ public:
     [[nodiscard]] Status update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
                                                       std::span<const assets::PackedVertex> vertices);
 
+    // Rank 30 Temporal Upscaling (NativeTSR+RCAS / DLSS-NGX / FSR-Dynamic / Plugin) hooks
+    void set_plugin_manager(const plugin::PluginManager* plugin_mgr) noexcept {
+        plugin_mgr_ = plugin_mgr;
+    }
+    [[nodiscard]] const UpscalerStats& upscaler_stats() const noexcept {
+        return upscaler_manager_.stats();
+    }
+    [[nodiscard]] bool upscaling_active() const noexcept {
+        return uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE &&
+               config_.enable_upscaling && upscaler_manager_.is_initialized();
+    }
+    [[nodiscard]] uint32_t render_width() const noexcept { return render_width_; }
+    [[nodiscard]] uint32_t render_height() const noexcept { return render_height_; }
+    void reset_upscaler_history() noexcept { upscale_reset_pending_ = true; }
+
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
     void set_shader_time(float time_sec) noexcept {
         shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
@@ -443,6 +475,7 @@ private:
         std::vector<DirectDrawItem> submitted_vgeo_shadow_draws;
         std::vector<DirectDrawItem> submitted_custom_opaque_draws;
         std::vector<DirectDrawItem> submitted_transparent_draws;
+        UpscalerDispatchDesc submitted_upscale_dispatch{};
 
         rhi::GpuBuffer ubo_buf{};
         rhi::GpuBuffer lighting_ubo_buf{};
@@ -513,6 +546,7 @@ private:
         RGImageHandle rg_ssao_blur{};
         RGImageHandle rg_hdr_lit{};
         RGImageHandle rg_taa_out{};
+        RGImageHandle rg_upscaled_hdr{};
         RGBufferHandle rg_main_ind{};
         RGBufferHandle rg_main_vis{};
         RGBufferHandle rg_shadow_ind{};
@@ -528,16 +562,18 @@ private:
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi || config_.enable_ddgi ||
                config_.enable_virtual_geometry || config_.enable_virtual_texturing ||
-               config_.enable_ray_tracing ||
+               config_.enable_ray_tracing || config_.enable_upscaling ||
                config_.enable_ssr || config_.enable_ssao ||
                config_.enable_taa || config_.enable_advanced_lighting ||
                !custom_material_pipelines_.empty();
     }
 
+    void update_internal_resolution() noexcept;
     [[nodiscard]] Status sync_ddgi_renderer_state();
     [[nodiscard]] Status sync_vgeo_renderer_state();
     [[nodiscard]] Status sync_vt_renderer_state();
     [[nodiscard]] Status sync_rt_renderer_state();
+    [[nodiscard]] Status sync_upscaler_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -546,7 +582,10 @@ private:
 
     [[nodiscard]] Status rebuild_frame_graph(FrameResources& fr, uint32_t slot);
 
-    [[nodiscard]] Status create_render_targets(uint32_t width, uint32_t height);
+    [[nodiscard]] Status create_render_targets(uint32_t render_w,
+                                               uint32_t render_h,
+                                               uint32_t display_w,
+                                               uint32_t display_h);
     void destroy_render_targets() noexcept;
 
     [[nodiscard]] Status create_default_textures();
@@ -768,6 +807,16 @@ private:
     VirtualGeometryRenderer vgeo_renderer_{};
     VirtualTextureRenderer vt_renderer_{};
     RayTracingRenderer rt_renderer_{};
+    UpscalerManager upscaler_manager_{};
+    const plugin::PluginManager* plugin_mgr_ = nullptr;
+    uint32_t render_width_ = 1280u;
+    uint32_t render_height_ = 720u;
+    float upscale_mip_lod_bias_ = 0.0f;
+    uint32_t upscale_jitter_phases_ = 16u;
+    Float2 prev_jitter_px_{0.0f, 0.0f};
+    Vec3 prev_cam_pos_{0.0f, 0.0f, 0.0f};
+    Vec3 prev_cam_fwd_{0.0f, 0.0f, -1.0f};
+    bool upscale_reset_pending_ = true;
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
     rhi::GpuBuffer dummy_vt_ubo_buf_{};
     RenderGraph::RGImageState ddgi_irradiance_state_{};

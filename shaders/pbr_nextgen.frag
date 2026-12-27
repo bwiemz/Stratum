@@ -96,7 +96,7 @@ layout(std140, set = 0, binding = 7) uniform LightingUBO {
     uint local_shadow_count;
     uint csm_shadow_res;
     uint atlas_shadow_res;
-    uint pad;
+    float tex_lod_bias;
 } lgt;
 
 layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
@@ -570,15 +570,16 @@ void main() {
     vec3 emissive_tex = vec3(0.0);
 
     if ((ubo.nextgen_flags & 1u) != 0u) {
-        albedo_sample = texture(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], in_uv);
-        vec3 n_raw = texture(bindless_textures[nonuniformEXT(mat.normal_tex_idx)], in_uv).xyz;
+        float lod_b = lgt.tex_lod_bias;
+        albedo_sample = texture(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], in_uv, lod_b);
+        vec3 n_raw = texture(bindless_textures[nonuniformEXT(mat.normal_tex_idx)], in_uv, lod_b).xyz;
         vec2 n_xy = n_raw.xy * 2.0 - 1.0;
         float n_z = (n_raw.z <= 0.001)
             ? sqrt(max(0.0, 1.0 - dot(n_xy, n_xy)))
             : (n_raw.z * 2.0 - 1.0);
         normal_ts = vec3(n_xy, n_z);
-        orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv).rgb;
-        emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv).rgb;
+        orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv, lod_b).rgb;
+        emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv, lod_b).rgb;
     }
 
     if (vt.enabled_fb_dims.x != 0u) {

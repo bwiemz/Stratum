@@ -75,7 +75,7 @@ layout(std140, set = 0, binding = 7) uniform LightingUBO {
     uint local_shadow_count;
     uint csm_shadow_res;
     uint atlas_shadow_res;
-    uint pad;
+    float tex_lod_bias;
 } lgt;
 
 layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
@@ -505,7 +505,7 @@ void main() {
         vec3 la = terrain_ubo.layer_albedo[i].rgb;
         uint tex_slot = uint(max(lp.w, 0.0) + 0.5);
         if (tex_slot > 0u) {
-            la *= texture(bindless_textures[nonuniformEXT(tex_slot)], luv).rgb;
+            la *= texture(bindless_textures[nonuniformEXT(tex_slot)], luv, lgt.tex_lod_bias).rgb;
         } else {
             la *= procedural_micro_detail(luv, float(i) + 1.0);
         }
