@@ -13,6 +13,7 @@
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_migration.hpp"
 #include "stratum/scene/scene_transaction.hpp"
+#include "stratum/terrain/foliage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -918,6 +919,138 @@ Status parse_terrain_patch(scene::SceneTerrain& tr, const JsonValue& j) {
     return {};
 }
 
+Status parse_foliage_layer_patch(scene::SceneFoliageLayer& l, const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "foliage layer patch must be an object"));
+    }
+    for (const auto& [k, val] : j.object_val) {
+        const JsonValue* v = &val;
+        if (k == "name") {
+            if (!try_get_str(v, l.name)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.name"));
+        } else if (k == "mesh" || k == "mesh_uri") {
+            if (!try_get_str(v, l.mesh) || l.mesh.empty()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.mesh"));
+        } else if (k == "albedo_tex") {
+            if (!try_get_str(v, l.albedo_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.albedo_tex"));
+        } else if (k == "albedo") {
+            if (!try_get_float4(v, l.albedo)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.albedo"));
+        } else if (k == "roughness") {
+            if (!try_get_f32(v, l.roughness) || l.roughness < 0.0f || l.roughness > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.roughness"));
+        } else if (k == "metallic") {
+            if (!try_get_f32(v, l.metallic) || l.metallic < 0.0f || l.metallic > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.metallic"));
+        } else if (k == "alpha_cutoff") {
+            if (!try_get_f32(v, l.alpha_cutoff) || l.alpha_cutoff < 0.0f || l.alpha_cutoff > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.alpha_cutoff"));
+        } else if (k == "placement_mode") {
+            std::string pm;
+            if (!try_get_str(v, pm)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.placement_mode"));
+            if (pm == "poisson_disk" || pm == "poisson") l.placement_mode = 0u;
+            else if (pm == "jittered_grid" || pm == "grid") l.placement_mode = 1u;
+            else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown foliage.layer.placement_mode"));
+        } else if (k == "min_spacing" || k == "min_spacing_m") {
+            if (!try_get_f32(v, l.min_spacing) || l.min_spacing <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.min_spacing"));
+        } else if (k == "density_scale") {
+            if (!try_get_f32(v, l.density_scale) || l.density_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.density_scale"));
+        } else if (k == "min_height") {
+            if (!try_get_f32(v, l.min_height)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.min_height"));
+        } else if (k == "max_height") {
+            if (!try_get_f32(v, l.max_height)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.max_height"));
+        } else if (k == "max_slope_deg") {
+            if (!try_get_f32(v, l.max_slope_deg) || l.max_slope_deg < 0.0f || l.max_slope_deg > 90.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.max_slope_deg"));
+        } else if (k == "splat_layer" || k == "splat_layer_index") {
+            if (!v->is_number() || !std::isfinite(v->number_val) || v->number_val < -1.0 || v->number_val > 3.0) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.splat_layer"));
+            }
+            l.splat_layer = static_cast<int32_t>(std::lround(v->number_val));
+        } else if (k == "min_splat_weight") {
+            if (!try_get_f32(v, l.min_splat_weight) || l.min_splat_weight < 0.0f || l.min_splat_weight > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.min_splat_weight"));
+        } else if (k == "min_scale") {
+            if (!try_get_f32(v, l.min_scale) || l.min_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.min_scale"));
+        } else if (k == "max_scale") {
+            if (!try_get_f32(v, l.max_scale) || l.max_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.max_scale"));
+        } else if (k == "align_to_normal" || k == "align_to_normal_weight") {
+            if (!try_get_f32(v, l.align_to_normal) || l.align_to_normal < 0.0f || l.align_to_normal > 1.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.align_to_normal"));
+        } else if (k == "wind_strength") {
+            if (!try_get_f32(v, l.wind_strength) || l.wind_strength < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.wind_strength"));
+        } else if (k == "wind_frequency") {
+            if (!try_get_f32(v, l.wind_frequency) || l.wind_frequency < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.wind_frequency"));
+        } else if (k == "cull_distance" || k == "cull_distance_m") {
+            if (!try_get_f32(v, l.cull_distance) || l.cull_distance <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.cull_distance"));
+        } else if (k == "seed") {
+            if (!try_get_u32(v, l.seed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.seed"));
+        } else if (k == "max_instances") {
+            if (!try_get_u32(v, l.max_instances) || l.max_instances == 0u || l.max_instances > 262144u) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.max_instances"));
+            }
+        } else if (k == "cast_shadows") {
+            if (!try_get_bool(v, l.cast_shadows)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.cast_shadows"));
+        } else if (k == "double_sided") {
+            if (!try_get_bool(v, l.double_sided)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.double_sided"));
+        } else if (k == "visible") {
+            if (!try_get_bool(v, l.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.visible"));
+        } else if (k == "exclusion_boxes") {
+            if (!v->is_array()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.exclusion_boxes"));
+            l.exclusion_boxes.clear();
+            for (const JsonValue& bj : v->array_val) {
+                if (!bj.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage exclusion_box"));
+                scene::SceneFoliageExclusionBox box{};
+                if (const auto* mv = bj.find("min")) {
+                    if (!try_get_float3(mv, box.min)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage exclusion_box.min"));
+                }
+                if (const auto* mv = bj.find("max")) {
+                    if (!try_get_float3(mv, box.max)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage exclusion_box.max"));
+                }
+                l.exclusion_boxes.push_back(box);
+            }
+        } else if (k == "density_map_width") {
+            if (!try_get_u32(v, l.density_map_width) || l.density_map_width > 4096u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.density_map_width"));
+        } else if (k == "density_map_height") {
+            if (!try_get_u32(v, l.density_map_height) || l.density_map_height > 4096u) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.density_map_height"));
+        } else if (k == "density_map_values") {
+            if (!v->is_array()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layer.density_map_values"));
+            l.density_map_values.clear();
+            l.density_map_values.reserve(v->array_val.size());
+            for (const JsonValue& dv : v->array_val) {
+                float f = 0.0f;
+                if (!try_get_f32(&dv, f)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage density_map value"));
+                l.density_map_values.push_back(f);
+            }
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown foliage layer field: " + k));
+        }
+    }
+    return {};
+}
+
+Status parse_foliage_patch(scene::SceneFoliage& fl, const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "foliage patch must be an object"));
+    }
+    for (const auto& [k, val] : j.object_val) {
+        const JsonValue* v = &val;
+        if (k == "terrain_entity" || k == "terrain") {
+            if (!try_get_str(v, fl.terrain_entity)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.terrain_entity"));
+        } else if (k == "visible") {
+            if (!try_get_bool(v, fl.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.visible"));
+        } else if (k == "cast_shadows") {
+            if (!try_get_bool(v, fl.cast_shadows)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.cast_shadows"));
+        } else if (k == "global_wind_strength" || k == "wind_scale") {
+            if (!try_get_f32(v, fl.global_wind_strength) || fl.global_wind_strength < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.global_wind_strength"));
+        } else if (k == "global_cull_scale" || k == "cull_scale") {
+            if (!try_get_f32(v, fl.global_cull_scale) || fl.global_cull_scale <= 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.global_cull_scale"));
+        } else if (k == "layers") {
+            if (!v->is_array()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.layers"));
+            fl.layers.clear();
+            for (const JsonValue& lj : v->array_val) {
+                scene::SceneFoliageLayer l{};
+                if (auto st = parse_foliage_layer_patch(l, lj); !st) return st;
+                fl.layers.push_back(std::move(l));
+            }
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown foliage field: " + k));
+        }
+    }
+    return {};
+}
+
 bool is_valid_ui_widget_kind(std::string_view kind) noexcept {
     return kind == "panel" ||
            kind == "label" ||
@@ -1109,6 +1242,10 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         if (!e.terrain) e.terrain = scene::SceneTerrain{};
         return parse_terrain_patch(*e.terrain, val);
     }
+    if (field == "foliage") {
+        if (!e.foliage) e.foliage = scene::SceneFoliage{};
+        return parse_foliage_patch(*e.foliage, val);
+    }
     if (field.starts_with("material.")) {
         if (!e.material) e.material = scene::SceneMaterial{};
         JsonValue wrap = JsonValue::make_object();
@@ -1157,6 +1294,12 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         wrap.set(field.substr(8), val);
         return parse_terrain_patch(*e.terrain, wrap);
     }
+    if (field.starts_with("foliage.")) {
+        if (!e.foliage) e.foliage = scene::SceneFoliage{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(8), val);
+        return parse_foliage_patch(*e.foliage, wrap);
+    }
     if (field.starts_with("skeleton.")) {
         if (!e.skeleton) e.skeleton = scene::SceneSkeleton{};
         const std::string_view sub = field.substr(9);
@@ -1201,6 +1344,7 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "nav_obstacle") return e.nav_obstacle.has_value();
     if (comp == "particle_emitter") return e.particle_emitter.has_value();
     if (comp == "terrain") return e.terrain.has_value();
+    if (comp == "foliage") return e.foliage.has_value();
     if (comp == "skeleton") return e.skeleton.has_value();
     if (comp == "anim_graph") return e.skeleton.has_value() && !e.skeleton->anim_graph_uri.empty();
     if (comp == "audio") return e.audio.has_value();
@@ -1222,6 +1366,7 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.nav_obstacle) arr.push_back("nav_obstacle");
     if (e.particle_emitter) arr.push_back("particle_emitter");
     if (e.terrain) arr.push_back("terrain");
+    if (e.foliage) arr.push_back("foliage");
     if (e.skeleton) {
         arr.push_back("skeleton");
         if (!e.skeleton->anim_graph_uri.empty()) arr.push_back("anim_graph");
@@ -1609,6 +1754,7 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.nav_obstacle != e.nav_obstacle) fields.push_back("nav_obstacle");
             if (prev.particle_emitter != e.particle_emitter) fields.push_back("particle_emitter");
             if (prev.terrain != e.terrain) fields.push_back("terrain");
+            if (prev.foliage != e.foliage) fields.push_back("foliage");
             if (prev.skeleton != e.skeleton) fields.push_back("skeleton");
             if (prev.audio != e.audio) fields.push_back("audio");
             if (prev.script != e.script) fields.push_back("script");
@@ -1889,6 +2035,9 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             } else if (comp == "terrain") {
                 if (!target->terrain) target->terrain = scene::SceneTerrain{};
                 if (auto st = parse_terrain_patch(*target->terrain, data); !st) return std::unexpected(st.error());
+            } else if (comp == "foliage") {
+                if (!target->foliage) target->foliage = scene::SceneFoliage{};
+                if (auto st = parse_foliage_patch(*target->foliage, data); !st) return std::unexpected(st.error());
             } else if (comp == "mesh") {
                 std::string uri = "proc://cube";
                 if (const auto* u = data.find("uri")) {
@@ -2030,6 +2179,7 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             else if (comp == "nav_obstacle") target->nav_obstacle.reset();
             else if (comp == "particle_emitter") target->particle_emitter.reset();
             else if (comp == "terrain") target->terrain.reset();
+            else if (comp == "foliage") target->foliage.reset();
             else if (comp == "skeleton") target->skeleton.reset();
             else if (comp == "audio") target->audio.reset();
             else if (comp == "script") target->script.reset();
@@ -2568,7 +2718,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
         p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
         p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
-        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|skeleton|audio|script|network|ai_agent)"));
+        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|foliage|skeleton|audio|script|network|ai_agent)"));
         p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
         p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
         p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
@@ -3782,6 +3932,34 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             tj.set("cast_shadows", tc->cast_shadows);
             tj.set("enable_collider", tc->enable_collider);
             ej.set("terrain", std::move(tj));
+        }
+        if (const auto* fc = w.get<ecs::FoliageComponent>(e)) {
+            JsonValue fj = JsonValue::make_object();
+            fj.set("terrain_entity", fc->terrain_entity_name);
+            fj.set("visible", fc->visible);
+            fj.set("cast_shadows", fc->cast_shadows);
+            fj.set("global_wind_strength", fc->global_wind_strength);
+            fj.set("global_cull_scale", fc->global_cull_scale);
+            size_t lcnt = 0u;
+            size_t icnt = 0u;
+            JsonValue larr = JsonValue::make_array();
+            if (auto fd = terrain::foliage_data_from_component(*fc)) {
+                lcnt = fd->layer_count();
+                icnt = fd->total_instance_count();
+                for (const auto& l : fd->layers()) {
+                    JsonValue lj = JsonValue::make_object();
+                    lj.set("name", l.desc.name);
+                    lj.set("mesh", l.desc.mesh_uri);
+                    lj.set("instances", static_cast<uint64_t>(l.instances.size()));
+                    lj.set("cull_distance", l.desc.cull_distance_m);
+                    lj.set("visible", l.desc.visible);
+                    larr.push_back(std::move(lj));
+                }
+            }
+            fj.set("layer_count", static_cast<uint64_t>(lcnt));
+            fj.set("total_instances", static_cast<uint64_t>(icnt));
+            fj.set("layers", std::move(larr));
+            ej.set("foliage", std::move(fj));
         }
         if (const auto* mr = w.get<ecs::MeshRendererComponent>(e)) {
             ej.set("visible", mr->visible);

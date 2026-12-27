@@ -3040,6 +3040,134 @@ scene "Rank21AnimEditor" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank23_editor_foliage_brush_undo_redo_and_play_stop_isolation) {
+    TempDirGuard tmp("editor_rank23_foliage");
+    const fs::path scene_path = tmp.path / "foliage_editor.stscene";
+    const fs::path ppm_before = tmp.path / "foliage_before.ppm";
+    const fs::path ppm_after = tmp.path / "foliage_after.ppm";
+
+    write_text(scene_path, R"stscene(
+scene "Rank23FoliageEditor" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.16, 0.18, 0.22] }
+  camera "MainCam" { pos: [0, 6, 12], look_at: [0, 0.5, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.8 }
+  entity "Hills" {
+    pos: [0, 0, 0]
+    terrain: { width: 33, depth: 33, world_size_x: 32.0, world_size_z: 32.0, height_scale: 3.5, procedural_seed: 2300 }
+    foliage: {
+      visible: true, cast_shadows: true,
+      layers: [
+        {
+          name: "BrushGrass",
+          mesh: "proc://grass_tuft",
+          albedo: [0.22, 0.58, 0.16, 1.0],
+          min_spacing: 1.0, max_slope_deg: 70.0,
+          min_scale: 1.2, max_scale: 1.8,
+          wind_strength: 0.25, wind_frequency: 1.8, cull_distance: 80.0,
+          seed: 901,
+          exclusion_boxes: [
+            { min: [-20.0, -5.0, -20.0], max: [20.0, 20.0, 20.0] }
+          ]
+        }
+      ]
+    }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 480;
+        cfg.height = 270;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.45f;
+        app.viewport().distance = 10.0f;
+        app.viewport().target = Vec3(0.0f, 0.5f, 0.0f);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_before).has_value());
+
+        const ecs::Entity hills = app.entity_map().entities.at("Hills");
+        auto get_fd = [&]() {
+            return terrain::foliage_data_from_component(*app.world().get<ecs::FoliageComponent>(hills));
+        };
+        STRATUM_EXPECT_EQ(get_fd()->total_instance_count(), 0u);
+        const uint64_t chk_empty = get_fd()->compute_checksum();
+
+        // 1. Paint foliage with respect_layer_filters=false (paints right in front of viewport camera)
+        terrain::FoliageBrushParams p{};
+        p.mode = terrain::FoliageBrushMode::Paint;
+        p.layer_index = 0u;
+        p.radius = 4.5f;
+        p.stroke_seed = 77u;
+        p.respect_layer_filters = false;
+        app.set_foliage_brush_params(p);
+        STRATUM_EXPECT_TRUE(app.apply_foliage_brush("Hills", Vec3(0.0f, 0.0f, 0.0f), p).has_value());
+
+        const size_t painted_cnt = get_fd()->total_instance_count();
+        STRATUM_EXPECT_TRUE(painted_cnt >= 6u);
+        const uint64_t chk_painted = get_fd()->compute_checksum();
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_after).has_value());
+
+        // 2. Erase half the painted foliage
+        terrain::FoliageBrushParams pe{};
+        pe.mode = terrain::FoliageBrushMode::Erase;
+        pe.layer_index = 0u;
+        pe.radius = 2.5f;
+        STRATUM_EXPECT_TRUE(app.apply_foliage_brush("Hills", Vec3(0.0f, 0.0f, 0.0f), pe).has_value());
+        const size_t erased_cnt = get_fd()->total_instance_count();
+        STRATUM_EXPECT_TRUE(erased_cnt < painted_cnt);
+        const uint64_t chk_erased = get_fd()->compute_checksum();
+
+        // 3. Undo Erase -> Undo Paint -> Redo Paint -> Redo Erase
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(get_fd()->total_instance_count(), painted_cnt);
+        STRATUM_EXPECT_EQ(get_fd()->compute_checksum(), chk_painted);
+
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(get_fd()->total_instance_count(), 0u);
+        STRATUM_EXPECT_EQ(get_fd()->compute_checksum(), chk_empty);
+
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(get_fd()->compute_checksum(), chk_painted);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(get_fd()->compute_checksum(), chk_erased);
+
+        // 4. Play/Stop isolation: brush blocked in Play; live play mutations reverted cleanly on Stop!
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_foliage_brush("Hills", Vec3(0.0f, 0.0f, 0.0f), p).has_value());
+        // Mutate live play-mode clone directly
+        auto play_fd = get_fd();
+        play_fd->layers()[0].instances.clear();
+        play_fd->bump_revision();
+        STRATUM_EXPECT_EQ(get_fd()->total_instance_count(), 0u);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(get_fd()->total_instance_count(), erased_cnt);
+        STRATUM_EXPECT_EQ(get_fd()->compute_checksum(), chk_erased);
+
+        app.shutdown();
+    }
+
+    auto cmp = stratum::test::compare_ppm(ppm_before, ppm_after);
+    STRATUM_EXPECT_TRUE(cmp.has_value());
+    if (cmp) {
+        STRATUM_EXPECT_TRUE(cmp->ssim < 0.995);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

@@ -484,6 +484,139 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         resolved.terrain_data = std::move(td);
     }
 
+    if (se.foliage) {
+        const SceneFoliage& fl = *se.foliage;
+        resolved.foliage_layer_mesh_ids.reserve(fl.layers.size());
+        resolved.foliage_layer_tex_ids.reserve(fl.layers.size());
+        for (const SceneFoliageLayer& layer : fl.layers) {
+            uint64_t mid = 0u;
+            if (!layer.mesh.empty()) {
+                auto mesh_res = assets.load_mesh(layer.mesh, base_dir);
+                if (!mesh_res) {
+                    return std::unexpected(mesh_res.error());
+                }
+                tracker.record_mesh(*mesh_res);
+                mid = *mesh_res;
+            }
+            uint64_t tid = 0u;
+            if (!layer.albedo_tex.empty()) {
+                auto tex_res = assets.load_texture(layer.albedo_tex, base_dir, true);
+                if (!tex_res) {
+                    return std::unexpected(tex_res.error());
+                }
+                tracker.record_texture(*tex_res);
+                tid = *tex_res;
+            }
+            resolved.foliage_layer_mesh_ids.push_back(mid);
+            resolved.foliage_layer_tex_ids.push_back(tid);
+        }
+
+        // Build base FoliageData + deterministic descriptor hash; final terrain scatter runs in
+        // stage_document once all entities' terrains are staged (or immediately if own terrain exists).
+        auto fd = std::make_shared<terrain::FoliageData>();
+        uint64_t dh = 14695981039346656037ULL;
+        auto mix_u64 = [&](uint64_t v) noexcept {
+            dh ^= v;
+            dh *= 1099511628211ULL;
+        };
+        auto mix_f32 = [&](float f) noexcept {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &f, sizeof(bits));
+            mix_u64(bits);
+        };
+        auto mix_str = [&](std::string_view sv) noexcept {
+            mix_u64(fnv1a_64(sv));
+        };
+        mix_str(fl.terrain_entity);
+        mix_u64(fl.visible ? 1u : 0u);
+        mix_u64(fl.cast_shadows ? 1u : 0u);
+        mix_f32(fl.global_wind_strength);
+        mix_f32(fl.global_cull_scale);
+
+        for (size_t li = 0u; li < fl.layers.size(); ++li) {
+            const SceneFoliageLayer& sl = fl.layers[li];
+            terrain::FoliageLayerDesc desc{};
+            desc.name = sl.name;
+            desc.mesh_uri = sl.mesh;
+            desc.mesh_asset_id = resolved.foliage_layer_mesh_ids[li];
+            desc.albedo = sl.albedo;
+            desc.roughness = sl.roughness;
+            desc.metallic = sl.metallic;
+            desc.alpha_cutoff = sl.alpha_cutoff;
+            desc.albedo_tex_uri = sl.albedo_tex;
+            desc.albedo_tex_id = resolved.foliage_layer_tex_ids[li];
+            desc.placement_mode = (sl.placement_mode == 1u)
+                ? terrain::FoliagePlacementMode::JitteredGrid
+                : terrain::FoliagePlacementMode::PoissonDisk;
+            desc.min_spacing_m = sl.min_spacing;
+            desc.density_scale = sl.density_scale;
+            desc.min_height = sl.min_height;
+            desc.max_height = sl.max_height;
+            desc.max_slope_deg = sl.max_slope_deg;
+            desc.splat_layer_index = sl.splat_layer;
+            desc.min_splat_weight = sl.min_splat_weight;
+            desc.min_scale = sl.min_scale;
+            desc.max_scale = sl.max_scale;
+            desc.align_to_normal_weight = sl.align_to_normal;
+            desc.wind_strength = sl.wind_strength;
+            desc.wind_frequency = sl.wind_frequency;
+            desc.cull_distance_m = sl.cull_distance;
+            desc.seed = sl.seed;
+            desc.max_instances = sl.max_instances;
+            desc.cast_shadows = sl.cast_shadows;
+            desc.double_sided = sl.double_sided;
+            desc.visible = sl.visible;
+            desc.exclusion_boxes.reserve(sl.exclusion_boxes.size());
+            for (const auto& b : sl.exclusion_boxes) {
+                desc.exclusion_boxes.push_back(terrain::FoliageExclusionBox{b.min, b.max});
+            }
+            if (sl.density_map_width > 0u && sl.density_map_height > 0u &&
+                sl.density_map_values.size() ==
+                    static_cast<size_t>(sl.density_map_width) * static_cast<size_t>(sl.density_map_height)) {
+                desc.density_map.width = sl.density_map_width;
+                desc.density_map.height = sl.density_map_height;
+                desc.density_map.values.assign(sl.density_map_values.begin(), sl.density_map_values.end());
+            }
+
+            mix_str(desc.name);
+            mix_str(desc.mesh_uri);
+            mix_u64(desc.mesh_asset_id);
+            mix_u64(desc.albedo_tex_id);
+            mix_f32(desc.albedo.x); mix_f32(desc.albedo.y); mix_f32(desc.albedo.z); mix_f32(desc.albedo.w);
+            mix_f32(desc.roughness); mix_f32(desc.metallic); mix_f32(desc.alpha_cutoff);
+            mix_u64(static_cast<uint64_t>(desc.placement_mode));
+            mix_f32(desc.min_spacing_m); mix_f32(desc.density_scale);
+            mix_f32(desc.min_height); mix_f32(desc.max_height); mix_f32(desc.max_slope_deg);
+            mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(desc.splat_layer_index)));
+            mix_f32(desc.min_splat_weight);
+            mix_f32(desc.min_scale); mix_f32(desc.max_scale); mix_f32(desc.align_to_normal_weight);
+            mix_f32(desc.wind_strength); mix_f32(desc.wind_frequency); mix_f32(desc.cull_distance_m);
+            mix_u64(desc.seed); mix_u64(desc.max_instances);
+            mix_u64((desc.cast_shadows ? 1u : 0u) | (desc.double_sided ? 2u : 0u) | (desc.visible ? 4u : 0u));
+            mix_u64(static_cast<uint64_t>(desc.exclusion_boxes.size()));
+            for (const auto& b : desc.exclusion_boxes) {
+                mix_f32(b.min.x); mix_f32(b.min.y); mix_f32(b.min.z);
+                mix_f32(b.max.x); mix_f32(b.max.y); mix_f32(b.max.z);
+            }
+            mix_u64(desc.density_map.width);
+            mix_u64(desc.density_map.height);
+            for (float dv : desc.density_map.values) {
+                mix_f32(dv);
+            }
+            (void)fd->add_layer(std::move(desc));
+        }
+
+        if (resolved.terrain_data && resolved.terrain_data->is_valid()) {
+            mix_u64(resolved.terrain_data->compute_checksum());
+            mix_f32(se.pos.x);
+            mix_f32(se.pos.y);
+            mix_f32(se.pos.z);
+            terrain::regenerate_foliage(*fd, *resolved.terrain_data, Vec3(se.pos));
+        }
+        resolved.foliage_desc_hash = (dh == 0u) ? 1u : dh;
+        resolved.foliage_data = std::move(fd);
+    }
+
     return resolved;
 }
 
@@ -1082,6 +1215,32 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
     } else if (world.has<ecs::TerrainComponent>(target)) {
         world.remove_component<ecs::TerrainComponent>(target);
     }
+
+    if (se.foliage) {
+        const SceneFoliage& fl = *se.foliage;
+        const ecs::FoliageComponent* existing_fc = world.get<ecs::FoliageComponent>(target);
+        const bool preserve_existing =
+            existing_fc != nullptr &&
+            existing_fc->foliage_data != nullptr &&
+            existing_fc->source_desc_hash != 0u &&
+            existing_fc->source_desc_hash == resolved.foliage_desc_hash;
+
+        ecs::FoliageComponent fc{};
+        fc.terrain_entity_name = fl.terrain_entity;
+        fc.visible = fl.visible;
+        fc.cast_shadows = fl.cast_shadows;
+        fc.global_wind_strength = fl.global_wind_strength;
+        fc.global_cull_scale = fl.global_cull_scale;
+        fc.source_desc_hash = resolved.foliage_desc_hash;
+        if (preserve_existing) {
+            fc.foliage_data = existing_fc->foliage_data;
+        } else if (resolved.foliage_data) {
+            fc.foliage_data = resolved.foliage_data->clone();
+        }
+        world.add_component(target, std::move(fc));
+    } else if (world.has<ecs::FoliageComponent>(target)) {
+        world.remove_component<ecs::FoliageComponent>(target);
+    }
 }
 
 Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
@@ -1123,6 +1282,55 @@ Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
             return std::unexpected(res.error());
         }
         resolved_entities.push_back(*res);
+    }
+
+    // Second pass: scatter FoliageData for entities referencing another terrain entity (or fallback first terrain)
+    for (size_t i = 0u; i < expanded.entities.size(); ++i) {
+        const SceneEntity& se = expanded.entities[i];
+        if (!se.foliage || !resolved_entities[i].foliage_data) continue;
+        // Already scattered if foliage is attached directly to a terrain entity with no override target
+        if (resolved_entities[i].terrain_data && se.foliage->terrain_entity.empty()) {
+            continue;
+        }
+
+        const terrain::TerrainData* target_td = nullptr;
+        Vec3 target_origin = Vec3(se.pos);
+        if (!se.foliage->terrain_entity.empty()) {
+            for (size_t j = 0u; j < expanded.entities.size(); ++j) {
+                if (expanded.entities[j].name == se.foliage->terrain_entity &&
+                    resolved_entities[j].terrain_data && resolved_entities[j].terrain_data->is_valid()) {
+                    target_td = resolved_entities[j].terrain_data.get();
+                    target_origin = Vec3(expanded.entities[j].pos);
+                    break;
+                }
+            }
+        }
+        if (!target_td) {
+            for (size_t j = 0u; j < expanded.entities.size(); ++j) {
+                if (resolved_entities[j].terrain_data && resolved_entities[j].terrain_data->is_valid()) {
+                    target_td = resolved_entities[j].terrain_data.get();
+                    target_origin = Vec3(expanded.entities[j].pos);
+                    break;
+                }
+            }
+        }
+        if (target_td != nullptr) {
+            auto mix_u64_h = [&](uint64_t v) noexcept {
+                resolved_entities[i].foliage_desc_hash ^= v;
+                resolved_entities[i].foliage_desc_hash *= 1099511628211ULL;
+            };
+            auto mix_f32_h = [&](float f) noexcept {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &f, sizeof(bits));
+                mix_u64_h(bits);
+            };
+            mix_u64_h(target_td->compute_checksum());
+            mix_f32_h(target_origin.x);
+            mix_f32_h(target_origin.y);
+            mix_f32_h(target_origin.z);
+            if (resolved_entities[i].foliage_desc_hash == 0u) resolved_entities[i].foliage_desc_hash = 1u;
+            terrain::regenerate_foliage(*resolved_entities[i].foliage_data, *target_td, target_origin);
+        }
     }
 
     StagedScene staged;

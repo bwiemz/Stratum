@@ -187,6 +187,13 @@ public:
     void set_splat_weights(uint32_t x, uint32_t z, Float4 weights) noexcept;
     void set_splat_rgba8(uint32_t x, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept;
     [[nodiscard]] Float4 sample_splat_local(float lx, float lz) const noexcept;
+    [[nodiscard]] Float4 sample_splat(float wx, float wz, Vec3 entity_offset = Vec3::zero()) const noexcept {
+        if (!std::isfinite(wx) || !std::isfinite(wz) ||
+            !std::isfinite(entity_offset.x) || !std::isfinite(entity_offset.z)) {
+            return Float4{1.0f, 0.0f, 0.0f, 0.0f};
+        }
+        return sample_splat_local(wx - entity_offset.x, wz - entity_offset.z);
+    }
 
     static void normalize_splat_rgba8(uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) noexcept;
 

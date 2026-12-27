@@ -416,6 +416,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         if (renderer_.is_initialized()) {
             renderer_.reset_particles();
             renderer_.reset_terrains();
+            renderer_.reset_foliage();
             renderer_.clear_custom_materials();
         }
     }
@@ -986,6 +987,7 @@ void EngineRuntime::unload_active_scene() noexcept {
     if (renderer_.is_initialized()) {
         renderer_.reset_particles();
         renderer_.reset_terrains();
+        renderer_.reset_foliage();
         renderer_.clear_custom_materials();
     }
 

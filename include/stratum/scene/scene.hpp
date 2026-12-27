@@ -301,6 +301,59 @@ struct SceneTerrain {
     bool operator==(const SceneTerrain&) const = default;
 };
 
+struct SceneFoliageExclusionBox {
+    Float3 min{0.0f, 0.0f, 0.0f};
+    Float3 max{0.0f, 0.0f, 0.0f};
+
+    bool operator==(const SceneFoliageExclusionBox&) const = default;
+};
+
+struct SceneFoliageLayer {
+    std::string name = "Grass";
+    std::string mesh = "proc://grass_tuft";
+    Float4 albedo{0.24f, 0.50f, 0.17f, 1.0f};
+    float roughness = 0.78f;
+    float metallic = 0.0f;
+    float alpha_cutoff = 0.5f;
+    std::string albedo_tex;
+    uint8_t placement_mode = 0u; // 0=PoissonDisk, 1=JitteredGrid
+    float min_spacing = 1.5f;
+    float density_scale = 1.0f;
+    float min_height = -10000.0f;
+    float max_height = 10000.0f;
+    float max_slope_deg = 35.0f;
+    int32_t splat_layer = -1; // -1 = any, 0..3 = specific splat channel
+    float min_splat_weight = 0.35f;
+    float min_scale = 0.8f;
+    float max_scale = 1.25f;
+    float align_to_normal = 0.5f;
+    float wind_strength = 0.18f;
+    float wind_frequency = 1.6f;
+    float cull_distance = 90.0f;
+    uint32_t seed = 1337u;
+    uint32_t max_instances = 16384u;
+    bool cast_shadows = true;
+    bool double_sided = true;
+    bool visible = true;
+    std::vector<SceneFoliageExclusionBox> exclusion_boxes;
+    uint32_t density_map_width = 0u;
+    uint32_t density_map_height = 0u;
+    std::vector<float> density_map_values;
+
+    bool operator==(const SceneFoliageLayer&) const = default;
+};
+
+struct SceneFoliage {
+    std::string terrain_entity;
+    bool visible = true;
+    bool cast_shadows = true;
+    float global_wind_strength = 1.0f;
+    float global_cull_scale = 1.0f;
+    std::vector<SceneFoliageLayer> layers;
+
+    bool operator==(const SceneFoliage&) const = default;
+};
+
 struct SceneAiAgent {
     std::string behavior_tree_uri{};
     float sight_range = 16.0f;
@@ -336,6 +389,7 @@ struct SceneEntity {
     std::optional<SceneNavObstacle> nav_obstacle;
     std::optional<SceneParticleEmitter> particle_emitter;
     std::optional<SceneTerrain> terrain;
+    std::optional<SceneFoliage> foliage;
     std::optional<SceneSkeleton> skeleton;
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;

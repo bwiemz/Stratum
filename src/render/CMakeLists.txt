@@ -24,6 +24,7 @@ if(NOT STRATUM_NO_VULKAN)
         render_graph.cpp
         particles.cpp
         terrain_renderer.cpp
+        foliage_renderer.cpp
         renderer.cpp
     )
 
@@ -99,6 +100,27 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "nonuniformEXT(" "min(63u, " _terrain_base_fb "${_terrain_base_fb}")
     file(WRITE "${_terrain_base_fallback_frag}" "${_terrain_base_fb}")
 
+    set(_foliage_frag "${CMAKE_SOURCE_DIR}/shaders/foliage.frag")
+    set(_foliage_fallback_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/foliage_fallback.frag")
+    set(_foliage_base_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/foliage_base.frag")
+    set(_foliage_base_fallback_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/foliage_base_fallback.frag")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_foliage_frag}")
+    file(READ "${_foliage_frag}" _foliage_src)
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _foliage_fb "${_foliage_src}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _foliage_fb "${_foliage_fb}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _foliage_fb "${_foliage_fb}")
+    file(WRITE "${_foliage_fallback_frag}" "${_foliage_fb}")
+
+    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _foliage_base "${_foliage_src}")
+    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _foliage_base "${_foliage_base}")
+    string(REGEX REPLACE "//FOLIAGE_NEXTGEN_OUTPUTS_BEGIN.*//FOLIAGE_NEXTGEN_OUTPUTS_END" "" _foliage_base "${_foliage_base}")
+    file(WRITE "${_foliage_base_frag}" "${_foliage_base}")
+
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _foliage_base_fb "${_foliage_base}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _foliage_base_fb "${_foliage_base_fb}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _foliage_base_fb "${_foliage_base_fb}")
+    file(WRITE "${_foliage_base_fallback_frag}" "${_foliage_base_fb}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -127,6 +149,13 @@ if(NOT STRATUM_NO_VULKAN)
             "${_terrain_base_frag}"
             "${_terrain_base_fallback_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/terrain_shadow.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/foliage_cull.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/foliage.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/foliage.frag"
+            "${_foliage_fallback_frag}"
+            "${_foliage_base_frag}"
+            "${_foliage_base_fallback_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/foliage_shadow.vert"
             "${CMAKE_SOURCE_DIR}/shaders/gi_probe.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"

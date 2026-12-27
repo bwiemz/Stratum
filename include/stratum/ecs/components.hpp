@@ -394,6 +394,19 @@ struct TerrainComponent {
     uint64_t synced_physics_revision = 0u;
 };
 
+struct FoliageComponent {
+    std::string terrain_entity_name; // Optional; empty binds to same entity's terrain or first terrain in world
+    bool visible = true;
+    bool cast_shadows = true;
+    float global_wind_strength = 1.0f;
+    float global_cull_scale = 1.0f;
+
+    // Type-erased owning pointer to terrain::FoliageData (keeps stratum_ecs dependency-free).
+    // Control block invokes ~FoliageData() automatically on World::clear() / destroy().
+    std::shared_ptr<void> foliage_data{};
+    uint64_t source_desc_hash = 0u;
+};
+
 struct AiAgentComponent {
     uint64_t bt_asset_id = 0u;
     float sight_range = 16.0f;

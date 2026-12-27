@@ -1484,6 +1484,16 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
                 }
             }
         }
+        if (e.foliage) {
+            for (scene::SceneFoliageLayer& fl : e.foliage->layers) {
+                if (!fl.mesh.empty()) {
+                    if (auto st = pack_mesh_uri(fl.mesh, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+                if (!fl.albedo_tex.empty()) {
+                    if (auto st = pack_texture_slot(fl.albedo_tex, true, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+            }
+        }
         return {};
     };
 
@@ -1518,6 +1528,12 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             }
             if (ov.field_path == "ai_agent.behavior_tree") {
                 return pack_copied_dep(ov.value.string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix);
+            }
+            if (ov.field_path.starts_with("foliage.layer.") && ov.field_path.ends_with(".mesh")) {
+                return pack_mesh_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);
+            }
+            if (ov.field_path.starts_with("foliage.layer.") && ov.field_path.ends_with(".albedo_tex")) {
+                return pack_texture_slot(ov.value.string_val, true, cur_base_dir, strip_assets_prefix);
             }
         } else if (ov.value.is_object()) {
             if (ov.field_path == "material") {

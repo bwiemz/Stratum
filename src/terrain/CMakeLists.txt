@@ -2,6 +2,7 @@ add_library(stratum_terrain_core STATIC
     terrain_data.cpp
     terrain_lod.cpp
     terrain_brush.cpp
+    foliage.cpp
 )
 
 add_library(Stratum::stratum_terrain_core ALIAS stratum_terrain_core)

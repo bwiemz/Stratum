@@ -1,0 +1,151 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuFoliageInstance {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uint layer_idx;
+    uint color_rgba8;
+    float wind_phase;
+    float cull_radius;
+};
+
+struct GpuFoliageLayer {
+    vec4 albedo;       // rgb + alpha
+    vec4 pbr_wind;     // x=roughness, y=metallic, z=wind_strength, w=wind_frequency
+    vec4 cull_params;  // x=cull_dist_sq, y=alpha_cutoff, z=double_sided, w=cast_shadows
+    vec4 local_sphere; // xyz=local center, w=local radius
+    uint index_offset;
+    uint index_count;
+    int vertex_offset;
+    uint tex_slot;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(push_constant) uniform FoliageCullPC {
+    uint instance_count;
+    uint layer_count;
+    uint csm_active;
+    uint sun_cast_shadows;
+} pc;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer FoliageInstanceBuffer {
+    GpuFoliageInstance instances[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer FoliageLayerBuffer {
+    GpuFoliageLayer layers[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer MainIndirectBuffer {
+    DrawIndexedIndirectCommand main_cmds[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer MainVisibleBuffer {
+    uint main_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer ShadowIndirectBuffer {
+    DrawIndexedIndirectCommand shadow_cmds[];
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer ShadowVisibleBuffer {
+    uint shadow_visible_instances[];
+};
+
+layout(std430, set = 0, binding = 7) buffer FoliageCountBuffer {
+    uint counts[2]; // [0] = main draw count, [1] = shadow draw count
+};
+
+bool sphere_in_frustum(vec4 planes[6], vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(planes[i].xyz, center) + planes[i].w + radius < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.instance_count) {
+        return;
+    }
+
+    GpuFoliageInstance inst = instances[idx];
+    if (inst.layer_idx >= pc.layer_count) {
+        return;
+    }
+
+    GpuFoliageLayer layer = layers[inst.layer_idx];
+    if (layer.index_count == 0u) {
+        return;
+    }
+
+    vec3 local_c = layer.local_sphere.xyz;
+    vec3 world_center = vec3(
+        dot(inst.row0.xyz, local_c) + inst.row0.w,
+        dot(inst.row1.xyz, local_c) + inst.row1.w,
+        dot(inst.row2.xyz, local_c) + inst.row2.w
+    );
+
+    // Distance culling against per-layer cull_distance_m (scaled by global_cull_scale)
+    vec3 delta = world_center - ubo.camera_pos.xyz;
+    float dist_sq = dot(delta, delta);
+    if (dist_sq > layer.cull_params.x) {
+        return;
+    }
+
+    // Main camera frustum cull -> indirect draw command
+    if (sphere_in_frustum(ubo.cam_frustum, world_center, inst.cull_radius)) {
+        uint slot = atomicAdd(counts[0], 1u);
+        main_visible_instances[slot] = idx;
+        main_cmds[slot].indexCount = layer.index_count;
+        main_cmds[slot].instanceCount = 1u;
+        main_cmds[slot].firstIndex = layer.index_offset;
+        main_cmds[slot].vertexOffset = layer.vertex_offset;
+        main_cmds[slot].firstInstance = slot;
+    }
+
+    // Shadow pass cull (respects layer cast_shadows & distance)
+    if (pc.sun_cast_shadows != 0u && layer.cull_params.w > 0.5) {
+        bool shadow_vis = (pc.csm_active != 0u)
+            ? true
+            : sphere_in_frustum(ubo.light_frustum, world_center, inst.cull_radius);
+        if (shadow_vis) {
+            uint sslot = atomicAdd(counts[1], 1u);
+            shadow_visible_instances[sslot] = idx;
+            shadow_cmds[sslot].indexCount = layer.index_count;
+            shadow_cmds[sslot].instanceCount = 1u;
+            shadow_cmds[sslot].firstIndex = layer.index_offset;
+            shadow_cmds[sslot].vertexOffset = layer.vertex_offset;
+            shadow_cmds[sslot].firstInstance = sslot;
+        }
+    }
+}

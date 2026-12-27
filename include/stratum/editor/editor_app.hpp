@@ -219,6 +219,18 @@ public:
                                              const terrain::TerrainBrushParams& params,
                                              uint64_t merge_token = 0u);
 
+    // Rank 23 Foliage Paint & Erase Brushes (routed through UndoStack with Play/Stop isolation)
+    void set_foliage_brush_params(const terrain::FoliageBrushParams& params) noexcept {
+        foliage_brush_params_ = params;
+    }
+    [[nodiscard]] const terrain::FoliageBrushParams& foliage_brush_params() const noexcept {
+        return foliage_brush_params_;
+    }
+    [[nodiscard]] Status apply_foliage_brush(std::string_view entity_name,
+                                             Vec3 world_hit_pos,
+                                             const terrain::FoliageBrushParams& params,
+                                             uint64_t merge_token = 0u);
+
     // Rank 20 Visual Material Graph Editor Panel (toggleable via [Material] toolbar button or API)
     void set_material_editor_visible(bool visible) noexcept;
     [[nodiscard]] bool is_material_editor_visible() const noexcept { return material_editor_visible_; }
@@ -271,6 +283,7 @@ private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
         std::unordered_map<std::string, std::shared_ptr<terrain::TerrainData>> terrain_snapshots;
+        std::unordered_map<std::string, std::shared_ptr<terrain::FoliageData>> foliage_snapshots;
         scene::MaterialGraph material_graph{};
         std::filesystem::path material_graph_path;
         std::string material_preview_entity;
@@ -387,6 +400,7 @@ private:
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;
     terrain::TerrainBrushParams terrain_brush_params_{};
+    terrain::FoliageBrushParams foliage_brush_params_{};
 
     // Rank 20 Visual Material Graph Editor state
     bool material_editor_visible_ = false;

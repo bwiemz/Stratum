@@ -972,13 +972,234 @@ MeshData make_torus_mesh(float major_radius, float minor_radius,
     return mesh;
 }
 
+MeshData make_grass_tuft_mesh(float width, float height) {
+    width = (std::isfinite(width) && width > 0.05f) ? width : 0.75f;
+    height = (std::isfinite(height) && height > 0.05f) ? height : 0.95f;
+
+    MeshData mesh;
+    // 5 curved tapered grass blades arranged radially with roots strictly at y == 0.0f
+    // and 100% outward-CCW triangle winding matching vertex normals.
+    constexpr uint32_t kBlades = 5u;
+    constexpr uint32_t kSegs = 3u;
+    mesh.vertices.reserve(static_cast<size_t>(kBlades) * (kSegs * 2u + 1u));
+    mesh.indices.reserve(static_cast<size_t>(kBlades) * ((kSegs - 1u) * 6u + 3u));
+
+    for (uint32_t b = 0u; b < kBlades; ++b) {
+        const float angle = (static_cast<float>(b) / static_cast<float>(kBlades)) * kTwoPi +
+                            static_cast<float>(b % 2u) * 0.22f;
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+        const Float3 lean_dir{ca, 0.0f, sa};
+        const Float3 side_dir{-sa, 0.0f, ca};
+        const float blade_h = height * (0.82f + 0.18f * static_cast<float>((b * 3u) % kBlades) /
+                                                  static_cast<float>(kBlades - 1u));
+        const float base_half_w = width * (0.14f + 0.02f * static_cast<float>(b % 2u));
+        const float offset_r = width * 0.14f;
+        const float arch = width * (0.18f + 0.04f * static_cast<float>(b % 3u));
+
+        const uint32_t base_v = static_cast<uint32_t>(mesh.vertices.size());
+        for (uint32_t s = 0u; s < kSegs; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(kSegs);
+            const float y = blade_h * t;
+            const float r_out = offset_r + arch * (t * (1.25f - 0.35f * t));
+            const float hw = base_half_w * (1.0f - 0.65f * t);
+            const Float3 center{lean_dir.x * r_out, y, lean_dir.z * r_out};
+            // Outward+upward normal consistent with CCW outer face (cross(up_tangent, side_dir) points +lean)
+            const Float3 nrm = safe_normalize({lean_dir.x * 0.72f, 0.69f, lean_dir.z * 0.72f}, {0.0f, 1.0f, 0.0f});
+            const Float3 tan = side_dir;
+
+            const Float3 p_l{center.x - side_dir.x * hw, center.y, center.z - side_dir.z * hw};
+            const Float3 p_r{center.x + side_dir.x * hw, center.y, center.z + side_dir.z * hw};
+            mesh.vertices.push_back(pack_vertex(p_l, nrm, tan, {0.0f, t}));
+            mesh.vertices.push_back(pack_vertex(p_r, nrm, tan, {1.0f, t}));
+        }
+        // Tapered tip vertex at t = 1.0
+        const float tip_r = offset_r + arch * 0.90f;
+        const Float3 tip_pos{lean_dir.x * tip_r, blade_h, lean_dir.z * tip_r};
+        const Float3 tip_nrm = safe_normalize({lean_dir.x * 0.68f, 0.73f, lean_dir.z * 0.68f}, {0.0f, 1.0f, 0.0f});
+        mesh.vertices.push_back(pack_vertex(tip_pos, tip_nrm, side_dir, {0.5f, 1.0f}));
+
+        // Outward CCW winding: (i0, i3, i1), (i0, i2, i3), and (top_l, tip_v, top_r)
+        for (uint32_t s = 0u; s + 1u < kSegs; ++s) {
+            const uint32_t i0 = base_v + s * 2u;
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + 2u;
+            const uint32_t i3 = i0 + 3u;
+            mesh.indices.push_back(i0);
+            mesh.indices.push_back(i3);
+            mesh.indices.push_back(i1);
+            mesh.indices.push_back(i0);
+            mesh.indices.push_back(i2);
+            mesh.indices.push_back(i3);
+        }
+        const uint32_t top_l = base_v + (kSegs - 1u) * 2u;
+        const uint32_t top_r = top_l + 1u;
+        const uint32_t tip_v = base_v + kSegs * 2u;
+        mesh.indices.push_back(top_l);
+        mesh.indices.push_back(tip_v);
+        mesh.indices.push_back(top_r);
+    }
+
+    compute_mesh_bounds(mesh);
+    return mesh;
+}
+
+MeshData make_pine_tree_mesh(float trunk_radius, float height) {
+    trunk_radius = (std::isfinite(trunk_radius) && trunk_radius > 0.02f) ? trunk_radius : 0.22f;
+    height = (std::isfinite(height) && height > 0.5f) ? height : 4.2f;
+
+    MeshData mesh;
+    constexpr uint32_t kSlices = 10u;
+
+    auto append_frustum = [&](float y0, float y1, float r0, float r1, float v0, float v1) {
+        const uint32_t base_v = static_cast<uint32_t>(mesh.vertices.size());
+        const float dy = std::max(y1 - y0, 1e-4f);
+        const float dr = r0 - r1;
+        const float slope_len = std::sqrt(dy * dy + dr * dr);
+        const float ny = (slope_len > 1e-5f) ? (dr / slope_len) : 0.0f;
+        const float nr = (slope_len > 1e-5f) ? (dy / slope_len) : 1.0f;
+
+        for (uint32_t i = 0u; i <= kSlices; ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(kSlices);
+            const float theta = u * kTwoPi;
+            const float ct = std::cos(theta);
+            const float st = std::sin(theta);
+            const Float3 nrm = safe_normalize({ct * nr, ny, st * nr}, {0.0f, 1.0f, 0.0f});
+            const Float3 tan = safe_normalize({-st, 0.0f, ct}, {1.0f, 0.0f, 0.0f});
+            mesh.vertices.push_back(pack_vertex({r0 * ct, y0, r0 * st}, nrm, tan, {u, v0}));
+            mesh.vertices.push_back(pack_vertex({r1 * ct, y1, r1 * st}, nrm, tan, {u, v1}));
+        }
+        // Outward CCW winding: cross(b - a, c - a) = (+0, +dy, 0) x (-st, 0, ct) = (+ct, 0, +st)
+        for (uint32_t i = 0u; i < kSlices; ++i) {
+            const uint32_t a = base_v + i * 2u;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + 2u;
+            const uint32_t d = a + 3u;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(c);
+            mesh.indices.push_back(c);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(d);
+        }
+    };
+
+    // Outward -Y bottom cap disk so single-sided canopy undersides render closed from below
+    auto append_bottom_cap = [&](float y, float radius, float v_uv) {
+        const uint32_t center_v = static_cast<uint32_t>(mesh.vertices.size());
+        const Float3 down{0.0f, -1.0f, 0.0f};
+        const Float3 tan{1.0f, 0.0f, 0.0f};
+        mesh.vertices.push_back(pack_vertex({0.0f, y, 0.0f}, down, tan, {0.5f, v_uv}));
+        for (uint32_t i = 0u; i <= kSlices; ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(kSlices);
+            const float theta = u * kTwoPi;
+            const float ct = std::cos(theta);
+            const float st = std::sin(theta);
+            mesh.vertices.push_back(pack_vertex({radius * ct, y, radius * st}, down, tan, {0.5f + 0.5f * ct, v_uv}));
+        }
+        // cross(ring_i - center, ring_{i+1} - center) = (ct, 0, st) x (-st, 0, ct) = (0, -1, 0)
+        for (uint32_t i = 0u; i < kSlices; ++i) {
+            mesh.indices.push_back(center_v);
+            mesh.indices.push_back(center_v + 1u + i);
+            mesh.indices.push_back(center_v + 2u + i);
+        }
+    };
+
+    // Tapered trunk pinned at y == 0.0f
+    append_frustum(0.0f, height * 0.32f, trunk_radius, trunk_radius * 0.65f, 0.0f, 0.25f);
+    // 3 stacked conifer canopy tiers with closed outward -Y undersides
+    const float crown_r = height * 0.34f;
+    append_frustum(height * 0.24f, height * 0.60f, crown_r,         crown_r * 0.16f, 0.25f, 0.55f);
+    append_bottom_cap(height * 0.24f, crown_r, 0.25f);
+    append_frustum(height * 0.46f, height * 0.82f, crown_r * 0.78f, crown_r * 0.12f, 0.50f, 0.80f);
+    append_bottom_cap(height * 0.46f, crown_r * 0.78f, 0.50f);
+    append_frustum(height * 0.68f, height,         crown_r * 0.54f, 0.01f,           0.75f, 1.00f);
+    append_bottom_cap(height * 0.68f, crown_r * 0.54f, 0.75f);
+
+    compute_mesh_bounds(mesh);
+    return mesh;
+}
+
+MeshData make_shrub_mesh(float radius, float height) {
+    radius = (std::isfinite(radius) && radius > 0.05f) ? radius : 0.85f;
+    height = (std::isfinite(height) && height > 0.05f) ? height : 1.25f;
+
+    MeshData mesh;
+    // Multi-lobe alpine shrub cluster with each ellipsoid lobe resting cleanly at y == 0.0f
+    // (center.y == ry => 100% outward-CCW triangles, zero squashed/inverted bottom faces).
+    struct Lobe {
+        Float3 center;
+        float rx;
+        float ry;
+        float rz;
+    };
+    const Lobe lobes[4] = {
+        {{0.0f,            height * 0.50f, 0.0f},            radius * 0.72f, height * 0.50f, radius * 0.72f},
+        {{radius * 0.38f,  height * 0.36f, radius * 0.22f},  radius * 0.48f, height * 0.36f, radius * 0.48f},
+        {{-radius * 0.36f, height * 0.38f, radius * 0.26f},  radius * 0.50f, height * 0.38f, radius * 0.46f},
+        {{0.04f,           height * 0.34f, -radius * 0.38f}, radius * 0.48f, height * 0.34f, radius * 0.50f},
+    };
+    constexpr uint32_t kStacks = 6u;
+    constexpr uint32_t kSlices = 10u;
+
+    for (const Lobe& lb : lobes) {
+        const uint32_t base_v = static_cast<uint32_t>(mesh.vertices.size());
+        for (uint32_t s = 0u; s <= kStacks; ++s) {
+            const float v = static_cast<float>(s) / static_cast<float>(kStacks);
+            const float phi = v * kPi;
+            const float sp = std::sin(phi);
+            const float cp = std::cos(phi);
+            for (uint32_t i = 0u; i <= kSlices; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(kSlices);
+                const float theta = u * kTwoPi;
+                const float ct = std::cos(theta);
+                const float st = std::sin(theta);
+                const float px = lb.center.x + lb.rx * sp * ct;
+                const float py = std::max(0.0f, lb.center.y + lb.ry * cp);
+                const float pz = lb.center.z + lb.rz * sp * st;
+                const Float3 nrm = safe_normalize(
+                    {sp * ct / lb.rx, cp / lb.ry, sp * st / lb.rz},
+                    {0.0f, cp >= 0.0f ? 1.0f : -1.0f, 0.0f});
+                const Float3 tan = safe_normalize({-st, 0.0f, ct}, {1.0f, 0.0f, 0.0f});
+                mesh.vertices.push_back(pack_vertex({px, py, pz}, nrm, tan, {u, std::clamp(py / height, 0.0f, 1.0f)}));
+            }
+        }
+        // Outward CCW winding matching make_sphere_mesh: (a, c, b) and (c, d, b)
+        const uint32_t ring = kSlices + 1u;
+        for (uint32_t s = 0u; s < kStacks; ++s) {
+            for (uint32_t i = 0u; i < kSlices; ++i) {
+                const uint32_t a = base_v + s * ring + i;
+                const uint32_t b = a + ring;
+                const uint32_t c = a + 1u;
+                const uint32_t d = b + 1u;
+                if (s > 0u) {
+                    mesh.indices.push_back(a);
+                    mesh.indices.push_back(c);
+                    mesh.indices.push_back(b);
+                }
+                if (s + 1u < kStacks) {
+                    mesh.indices.push_back(c);
+                    mesh.indices.push_back(d);
+                    mesh.indices.push_back(b);
+                }
+            }
+        }
+    }
+
+    compute_mesh_bounds(mesh);
+    return mesh;
+}
+
 bool is_supported_procedural_uri(std::string_view uri) noexcept {
     return uri == "proc://cube" ||
            uri == "proc://sphere" ||
            uri == "proc://plane" ||
            uri == "proc://capsule" ||
            uri == "proc://cylinder" ||
-           uri == "proc://torus";
+           uri == "proc://torus" ||
+           uri == "proc://grass_tuft" ||
+           uri == "proc://pine_tree" ||
+           uri == "proc://shrub";
 }
 
 Result<MeshData> generate_procedural_mesh(std::string_view uri) {
@@ -988,6 +1209,9 @@ Result<MeshData> generate_procedural_mesh(std::string_view uri) {
     if (uri == "proc://capsule") return make_capsule_mesh();
     if (uri == "proc://cylinder") return make_cylinder_mesh();
     if (uri == "proc://torus") return make_torus_mesh();
+    if (uri == "proc://grass_tuft") return make_grass_tuft_mesh();
+    if (uri == "proc://pine_tree") return make_pine_tree_mesh();
+    if (uri == "proc://shrub") return make_shrub_mesh();
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unknown procedural mesh URI: " + std::string(uri)));
 }

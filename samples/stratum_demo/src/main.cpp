@@ -46,6 +46,7 @@ struct DemoOptions {
     bool no_morph = false;
     bool no_particles = false;
     bool no_terrain = false;
+    bool no_foliage = false;
     bool no_streaming = false;
     bool no_custom_mat = false;
     bool verify_save_reload = false;
@@ -80,6 +81,7 @@ void print_usage(const char* argv0) {
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
                  "  --no-terrain          Disable Rank 17 Citadel landscape terrain for A/B comparison\n"
+                 "  --no-foliage          Disable Rank 23 procedural instanced foliage for A/B comparison\n"
                  "  --no-streaming        Disable Rank 18 outer Citadel outpost world streaming for A/B comparison\n"
                  "  --no-custom-mat       Disable Rank 20 custom .stmat shader pipelines for A/B comparison\n"
                  "  --help                Show this help text\n",
@@ -117,6 +119,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_particles = true;
         } else if (arg == "--no-terrain") {
             opts.no_terrain = true;
+        } else if (arg == "--no-foliage") {
+            opts.no_foliage = true;
         } else if (arg == "--no-streaming") {
             opts.no_streaming = true;
         } else if (arg == "--no-custom-mat") {
@@ -237,6 +241,9 @@ int main(int argc, char** argv) {
     uint32_t terrain_chunks = 0u;
     uint32_t terrain_lods = 0u;
     float terrain_height = 0.0f;
+    uint32_t foliage_layers = 0u;
+    uint32_t foliage_instances = 0u;
+    uint32_t foliage_visible = 0u;
     uint32_t stream_loaded = 0u;
     uint32_t stream_hlod = 0u;
     uint64_t stream_migrations = 0u;
@@ -359,6 +366,12 @@ int main(int argc, char** argv) {
                 if (r.renderer().is_initialized()) {
                     r.renderer().clear_custom_materials();
                 }
+            }
+
+            if (opts.no_foliage) {
+                r.world().each<ecs::FoliageComponent>([](ecs::Entity, ecs::FoliageComponent& fc) {
+                    fc.visible = false;
+                });
             }
 
             if (opts.no_terrain) {
@@ -1189,9 +1202,15 @@ int main(int argc, char** argv) {
         ribbon_verts = pstats.ribbon_verts;
 
         if (rt.renderer().is_initialized()) {
+            render::FrameStats final_fs{};
+            (void)rt.flush_and_readback_stats(final_fs);
             const render::TerrainGpuStats tstats = rt.renderer().terrain_gpu_stats();
             terrain_chunks = tstats.active_chunks;
             terrain_lods = tstats.active_lod_levels;
+            const render::FoliageGpuStats fstats = rt.renderer().foliage_gpu_stats();
+            foliage_layers = fstats.layer_count;
+            foliage_instances = fstats.total_instances;
+            foliage_visible = fstats.visible_instances;
             custom_mats = rt.renderer().custom_material_count();
             custom_mat_draws = rt.last_frame_stats().custom_material_draws;
         }
@@ -1227,6 +1246,7 @@ int main(int argc, char** argv) {
         "crowd_travel=%.2f | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | "
         "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
         "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
+        "foliage_layers=%u | foliage_instances=%u | foliage_visible=%u | "
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
         "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | live_bytes=%llu\n",
@@ -1255,6 +1275,9 @@ int main(int argc, char** argv) {
         terrain_chunks,
         terrain_lods,
         terrain_height,
+        foliage_layers,
+        foliage_instances,
+        foliage_visible,
         stream_loaded,
         stream_hlod,
         static_cast<unsigned long long>(stream_migrations),

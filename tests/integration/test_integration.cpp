@@ -28,6 +28,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
@@ -7146,6 +7147,169 @@ STRATUM_TEST(chained_rank22_ai_bt_perception_citadel_demo_and_relocatable_build)
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::AI).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank23_foliage_citadel_demo_wind_ab_and_relocatable_build) {
+    TempDir tmp("rank23_foliage_e2e");
+
+    // 1. Live `stratum_demo` exercising Rank 23 foliage alongside Ranks 1-22:
+    //    - A/B visual comparison (foliage ON vs --no-foliage)
+    //    - Telemetry confirms foliage_layers=3, foliage_instances>300, foliage_visible>0
+    //    - --verify-save-reload + --profile-trace + bit-exact --replay-out/--replay-in
+    {
+        const fs::path ppm_on = tmp.path / "citadel_foliage_on.ppm";
+        const fs::path ppm_off = tmp.path / "citadel_foliage_off.ppm";
+        const fs::path ppm_rec = tmp.path / "citadel_foliage_rec.ppm";
+        const fs::path ppm_play = tmp.path / "citadel_foliage_play.ppm";
+        const fs::path rep_path = tmp.path / "citadel_r23.strep";
+        const fs::path trace_path = tmp.path / "citadel_r23_trace.json";
+
+        std::string out_on, out_off;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--verify-save-reload",
+            "--profile-trace", trace_path.string(),
+            "--dump-ppm", ppm_on.string()
+        }, tmp.path, &out_on), 0);
+
+        STRATUM_EXPECT_TRUE(out_on.find("foliage_layers=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("foliage_instances=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("foliage_visible=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("terrain_chunks=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--no-foliage",
+            "--dump-ppm", ppm_off.string()
+        }, tmp.path, &out_off), 0);
+
+        STRATUM_EXPECT_TRUE(out_off.find("foliage_layers=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("foliage_instances=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("foliage_visible=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_ab = stratum::test::compare_ppm(ppm_on, ppm_off);
+        STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+        if (cmp_ab) {
+            STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.995);
+            STRATUM_EXPECT_TRUE(cmp_ab->max_channel_diff > 15u);
+        }
+
+        // Bit-exact replay parity
+        std::string out_rec, out_play;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "40",
+            "--width", "320", "--height", "180",
+            "--replay-out", rep_path.string(),
+            "--dump-ppm", ppm_rec.string()
+        }, tmp.path, &out_rec), 0);
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "40",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm_play.string()
+        }, tmp.path, &out_play), 0);
+        STRATUM_EXPECT_TRUE(out_play.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_play.find("foliage_layers=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_play.find("live_bytes=0") != std::string::npos);
+        auto cmp_rep = stratum::test::compare_ppm(ppm_rec, ppm_play);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    // 2. Relocatable `stratum build` packages foliage meshes, runs relocated bundle cleanly,
+    //    verifies courtyard exclusion AABB and live wind sway delta between t=0 and t=1s!
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path dist_dir = tmp.path / "citadel_r23_dist";
+    const fs::path reloc_dir = tmp.path / "citadel_r23_reloc";
+    stratum::cli::BuildOptions bopts{};
+    bopts.out_dir = dist_dir;
+    bopts.cache_dir = tmp.path / "build_cache";
+    STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(demo_scene, bopts).has_value());
+
+    std::error_code ec;
+    fs::rename(dist_dir, reloc_dir, ec);
+    STRATUM_EXPECT_FALSE(ec);
+
+    bool found_grass_mesh = false;
+    bool found_pine_mesh = false;
+    bool found_shrub_mesh = false;
+    for (const auto& entry : fs::directory_iterator(reloc_dir / "assets")) {
+        const std::string fn = entry.path().filename().string();
+        if (fn.find("grass_tuft_") != std::string::npos && fn.ends_with(".stmesh")) found_grass_mesh = true;
+        if (fn.find("pine_tree_") != std::string::npos && fn.ends_with(".stmesh")) found_pine_mesh = true;
+        if (fn.find("shrub_") != std::string::npos && fn.ends_with(".stmesh")) found_shrub_mesh = true;
+    }
+    STRATUM_EXPECT_TRUE(found_grass_mesh);
+    STRATUM_EXPECT_TRUE(found_pine_mesh);
+    STRATUM_EXPECT_TRUE(found_shrub_mesh);
+
+    const fs::path ppm_wind_t0 = tmp.path / "reloc_wind_t0.ppm";
+    const fs::path ppm_wind_t1 = tmp.path / "reloc_wind_t1.ppm";
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = 480;
+        rcfg.height = 270;
+        rcfg.enable_animation = false;
+        rcfg.enable_ai = false;
+        rcfg.enable_particles = false;
+        rcfg.enable_ui = false;
+        rcfg.scene_path = reloc_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+
+        const stratum::ecs::Entity land = rt.entity_map().entities.at("CitadelLandscape");
+        const auto* fc = rt.world().get<stratum::ecs::FoliageComponent>(land);
+        STRATUM_EXPECT_TRUE(fc != nullptr);
+        auto fd = stratum::terrain::foliage_data_from_component(*fc);
+        STRATUM_EXPECT_TRUE(fd && fd->layer_count() == 3u && fd->total_instance_count() > 200u);
+
+        // Verify ZERO foliage instances inside inner Citadel courtyard exclusion box!
+        const stratum::terrain::FoliageExclusionBox courtyard{{-9.5f, -5.0f, -9.8f}, {9.5f, 12.0f, 9.5f}};
+        for (const auto& layer : fd->layers()) {
+            for (const auto& inst : layer.instances) {
+                STRATUM_EXPECT_FALSE(courtyard.contains(inst.position.x, inst.position.y, inst.position.z));
+            }
+        }
+
+        // Static scene render at t=0.0 vs t=1.0 -> wind sway produces measurable visual delta!
+        rt.renderer().set_shader_time(0.0f);
+        STRATUM_EXPECT_TRUE(rt.renderer().render_world(rt.world(), rt.assets()).has_value());
+        stratum::render::FrameStats fs_read{};
+        STRATUM_EXPECT_TRUE(rt.flush_and_readback_stats(fs_read).has_value());
+        STRATUM_EXPECT_TRUE(rt.renderer().foliage_gpu_stats().visible_instances > 20u);
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_wind_t0).has_value());
+
+        rt.renderer().set_shader_time(1.0f);
+        STRATUM_EXPECT_TRUE(rt.renderer().render_world(rt.world(), rt.assets()).has_value());
+        STRATUM_EXPECT_TRUE(rt.dump_ppm(ppm_wind_t1).has_value());
+
+        rt.shutdown();
+    }
+
+    auto cmp_wind = stratum::test::compare_ppm(ppm_wind_t0, ppm_wind_t1);
+    STRATUM_EXPECT_TRUE(cmp_wind.has_value());
+    if (cmp_wind) {
+        STRATUM_EXPECT_TRUE(cmp_wind->ssim < 0.9999);
+        STRATUM_EXPECT_TRUE(cmp_wind->max_channel_diff > 5u);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Terrain).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 

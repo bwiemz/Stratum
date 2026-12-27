@@ -68,6 +68,9 @@ void compute_mesh_bounds(MeshData& mesh) noexcept;
                                             uint32_t slices = 24);
 [[nodiscard]] MeshData make_torus_mesh(float major_radius = 0.5f, float minor_radius = 0.2f,
                                          uint32_t major_segments = 32, uint32_t minor_segments = 16);
+[[nodiscard]] MeshData make_grass_tuft_mesh(float width = 0.75f, float height = 0.95f);
+[[nodiscard]] MeshData make_pine_tree_mesh(float trunk_radius = 0.22f, float height = 4.2f);
+[[nodiscard]] MeshData make_shrub_mesh(float radius = 0.85f, float height = 1.25f);
 
 [[nodiscard]] bool is_supported_procedural_uri(std::string_view uri) noexcept;
 [[nodiscard]] Result<MeshData> generate_procedural_mesh(std::string_view uri);

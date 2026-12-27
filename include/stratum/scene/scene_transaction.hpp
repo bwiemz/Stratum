@@ -6,6 +6,7 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 
 #include <array>
@@ -31,6 +32,10 @@ struct ResolvedEntityAssets {
     std::optional<SceneMaterial> baked_material_graph{};
     std::array<uint64_t, 4> terrain_layer_tex_ids{0u, 0u, 0u, 0u};
     std::shared_ptr<terrain::TerrainData> terrain_data{};
+    std::vector<uint64_t> foliage_layer_mesh_ids;
+    std::vector<uint64_t> foliage_layer_tex_ids;
+    std::shared_ptr<terrain::FoliageData> foliage_data{};
+    uint64_t foliage_desc_hash = 0u;
 };
 
 struct ReconcileOptions {

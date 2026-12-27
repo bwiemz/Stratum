@@ -11,6 +11,7 @@
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/scene/material_graph.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 #include "stratum/ui/ui_renderer.hpp"
@@ -2889,6 +2890,370 @@ STRATUM_TEST(rank20_custom_material_pipeline_fresnel_time_and_hot_reload) {
     }
 
     std::filesystem::remove_all(dir, ec);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank23_foliage_gpu_indirect_cull_distance_and_wind_sway) {
+    TempDirGuard tmp("render_rank23_foliage");
+    const auto ppm_t0 = tmp.path / "foliage_t0.ppm";
+    const auto ppm_t0_rep = tmp.path / "foliage_t0_rep.ppm";
+    const auto ppm_t1 = tmp.path / "foliage_t1.ppm";
+    const auto ppm_off = tmp.path / "foliage_off.ppm";
+    const auto ppm_base = tmp.path / "foliage_base.ppm";
+
+    {
+        assets::AssetRegistry assets;
+        auto grass_id = assets.load_mesh("proc://grass_tuft");
+        auto pine_id = assets.load_mesh("proc://pine_tree");
+        STRATUM_EXPECT_TRUE(grass_id && pine_id);
+
+        // Alpha-mask cutout foliage texture (bottom half opaque, top half checkered cutout)
+        assets::TextureData alpha_tex{};
+        alpha_tex.width = 16u;
+        alpha_tex.height = 16u;
+        alpha_tex.srgb = true;
+        alpha_tex.rgba8.resize(16u * 16u * 4u, 255u);
+        for (uint32_t y = 0u; y < 16u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 16u + x) * 4u;
+                const bool hole = (y > 8u) && (((x + y) & 1u) == 0u);
+                alpha_tex.rgba8[off + 0u] = 220u;
+                alpha_tex.rgba8[off + 1u] = 255u;
+                alpha_tex.rgba8[off + 2u] = 180u;
+                alpha_tex.rgba8[off + 3u] = hole ? 20u : 255u;
+            }
+        }
+        const uint64_t alpha_tex_id = assets.register_texture("tex://foliage_cutout", std::move(alpha_tex));
+
+        // Procedural terrain + >1000 deterministic Poisson-disk foliage instances across 2 layers
+        auto td = std::make_shared<terrain::TerrainData>();
+        terrain::TerrainProceduralParams pp{};
+        pp.seed = 2323u;
+        pp.octaves = 4u;
+        pp.frequency = 0.04f;
+        STRATUM_EXPECT_TRUE(td->generate_procedural(65u, 65u, 64.0f, 64.0f, 6.0f, pp).has_value());
+
+        auto fd = std::make_shared<terrain::FoliageData>();
+        {
+            terrain::FoliageLayerDesc grass{};
+            grass.name = "Grass";
+            grass.mesh_uri = "proc://grass_tuft";
+            grass.mesh_asset_id = *grass_id;
+            grass.albedo = {0.22f, 0.58f, 0.16f, 1.0f};
+            grass.roughness = 0.72f;
+            grass.alpha_cutoff = 0.5f;
+            grass.albedo_tex_id = alpha_tex_id;
+            grass.min_spacing_m = 1.25f;
+            grass.max_slope_deg = 60.0f;
+            grass.min_scale = 1.0f;
+            grass.max_scale = 1.6f;
+            grass.wind_strength = 0.55f;
+            grass.wind_frequency = 2.4f;
+            grass.cull_distance_m = 45.0f;
+            grass.seed = 101u;
+            (void)fd->add_layer(grass);
+
+            terrain::FoliageLayerDesc pines{};
+            pines.name = "Pines";
+            pines.mesh_uri = "proc://pine_tree";
+            pines.mesh_asset_id = *pine_id;
+            pines.albedo = {0.14f, 0.38f, 0.15f, 1.0f};
+            pines.roughness = 0.80f;
+            pines.alpha_cutoff = 0.0f;
+            pines.min_spacing_m = 4.2f;
+            pines.max_slope_deg = 50.0f;
+            pines.min_scale = 0.9f;
+            pines.max_scale = 1.4f;
+            pines.wind_strength = 0.25f;
+            pines.wind_frequency = 1.5f;
+            pines.cull_distance_m = 45.0f;
+            pines.seed = 202u;
+            (void)fd->add_layer(pines);
+        }
+        terrain::regenerate_foliage(*fd, *td, Vec3::zero());
+        STRATUM_EXPECT_TRUE(fd->total_instance_count() > 1000u);
+
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        const Float3 near_cam_pos{0.0f, 6.0f, 14.0f};
+        world.add_component(cam, ecs::TransformComponent{
+            .position = near_cam_pos,
+            .rotation = make_look_at_quat(near_cam_pos, {0.0f, 2.5f, -4.0f})
+        });
+        world.add_component(cam, ecs::CameraComponent{56.0f, 0.1f, 400.0f, true});
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -0.95f, -0.35f},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 3.0f,
+            .cast_shadows = true
+        });
+        const ecs::Entity pt = world.create_entity();
+        world.add_component(pt, ecs::TransformComponent{.position = {0.0f, 5.0f, 6.0f}});
+        world.add_component(pt, ecs::PointLightComponent{.color = {1.0f, 0.72f, 0.35f}, .intensity = 18.0f, .range = 20.0f});
+
+        const ecs::Entity env = world.create_entity();
+        world.add_component(env, ecs::EnvironmentComponent{
+            .sky_hdr_uri = "proc://sky_day",
+            .ibl_intensity = 1.1f,
+            .fog_density = 0.015f,
+            .fog_height_falloff = 0.12f,
+            .fog_start = 4.0f,
+            .fog_color = {0.52f, 0.64f, 0.80f}
+        });
+
+        const ecs::Entity land = world.create_entity();
+        world.add_component(land, ecs::TransformComponent{.position = {0.0f, 0.0f, 0.0f}});
+        ecs::TerrainComponent tc{};
+        tc.terrain_data = td;
+        world.add_component(land, tc);
+        ecs::FoliageComponent fc{};
+        fc.foliage_data = fd;
+        fc.visible = true;
+        fc.cast_shadows = true;
+        world.add_component(land, fc);
+        ecs::propagate_transforms(world);
+
+        // 1. Advanced Lighting (CSM + Clustered Local Lights + IBL + Fog) + Validation ON
+        {
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 480;
+            cfg.height = 270;
+            cfg.enable_validation = true;
+            cfg.enable_bindless_textures = true;
+            cfg.enable_advanced_lighting = true;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            // Frame at t = 0.0s
+            renderer.set_shader_time(0.0f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            FrameStats fs{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_t0).has_value());
+
+            const FoliageGpuStats st0 = renderer.foliage_gpu_stats();
+            STRATUM_EXPECT_EQ(st0.layer_count, 2u);
+            STRATUM_EXPECT_EQ(st0.total_instances, static_cast<uint32_t>(fd->total_instance_count()));
+            STRATUM_EXPECT_TRUE(st0.visible_instances > 100u);
+            STRATUM_EXPECT_TRUE(st0.visible_instances <= st0.total_instances);
+            STRATUM_EXPECT_TRUE(st0.shadow_visible_instances > 0u);
+
+            // Repeat at t = 0.0s -> exact repeat determinism (ssim == 1.0, max_diff == 0)!
+            renderer.set_shader_time(0.0f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_t0_rep).has_value());
+
+            // Advance wind clock to t = 1.0s -> visible wind vertex sway delta!
+            renderer.set_shader_time(1.0f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_t1).has_value());
+
+            // GPU distance culling verification: move camera far beyond cull_distance_m (45m) -> 0 visible!
+            world.get<ecs::TransformComponent>(cam)->position = {0.0f, 18.0f, 160.0f};
+            world.get<ecs::TransformComponent>(cam)->rotation = make_look_at_quat({0.0f, 18.0f, 160.0f}, {0.0f, 0.0f, 0.0f});
+            world.get<ecs::TransformComponent>(cam)->dirty = true;
+            ecs::propagate_transforms(world);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            const FoliageGpuStats st_far = renderer.foliage_gpu_stats();
+            STRATUM_EXPECT_EQ(st_far.visible_instances, 0u);
+            STRATUM_EXPECT_EQ(st_far.shadow_visible_instances, 0u);
+
+            // Restore camera and toggle foliage off for A/B visual comparison
+            world.get<ecs::TransformComponent>(cam)->position = near_cam_pos;
+            world.get<ecs::TransformComponent>(cam)->rotation = make_look_at_quat(near_cam_pos, {0.0f, 2.5f, -4.0f});
+            world.get<ecs::TransformComponent>(cam)->dirty = true;
+            world.get<ecs::FoliageComponent>(land)->visible = false;
+            ecs::propagate_transforms(world);
+            renderer.set_shader_time(0.0f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_off).has_value());
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 2. Baseline 1-attachment PBR path (enable_advanced_lighting = false) + Validation ON
+        {
+            world.get<ecs::FoliageComponent>(land)->visible = true;
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320;
+            cfg.height = 180;
+            cfg.enable_validation = true;
+            cfg.enable_advanced_lighting = false;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+            renderer.set_shader_time(0.5f);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            FrameStats fs{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.foliage_gpu_stats().visible_instances > 50u);
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_base).has_value());
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 3. Regressions #1/#2/#5: double_sided=false backface discard, outward pine lighting
+        //    (front-lit luma > back-lit luma), and hostile NaN/Inf GPU sanitization (0 validation errors!)
+        {
+            const auto ppm_ds_off = tmp.path / "foliage_ds_off.ppm";
+            const auto ppm_ds_on = tmp.path / "foliage_ds_on.ppm";
+            const auto ppm_front_lit = tmp.path / "foliage_front_lit.ppm";
+            const auto ppm_back_lit = tmp.path / "foliage_back_lit.ppm";
+
+            auto mean_ppm_luma = [](const std::filesystem::path& p) -> double {
+                std::ifstream ifs(p, std::ios::binary);
+                std::string magic;
+                uint32_t w = 0u, h = 0u, mv = 0u;
+                ifs >> magic >> w >> h >> mv;
+                ifs.get();
+                std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3u);
+                ifs.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+                double sum = 0.0;
+                for (size_t i = 0u; i + 2u < rgb.size(); i += 3u) {
+                    sum += 0.2126 * rgb[i] + 0.7152 * rgb[i + 1u] + 0.0722 * rgb[i + 2u];
+                }
+                return sum / static_cast<double>(std::max<size_t>(1u, static_cast<size_t>(w) * h));
+            };
+
+            assets::AssetRegistry r_assets;
+            auto plane_id = r_assets.load_mesh("proc://plane");
+            auto pine_id_r = r_assets.load_mesh("proc://pine_tree");
+            STRATUM_EXPECT_TRUE(plane_id && pine_id_r);
+
+            ecs::World rw;
+            const ecs::Entity rcam = rw.create_entity();
+            rw.add_component(rcam, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, 5.5f},
+                .rotation = make_look_at_quat({0.0f, 2.0f, 5.5f}, {0.0f, 2.0f, 0.0f})
+            });
+            rw.add_component(rcam, ecs::CameraComponent{52.0f, 0.1f, 100.0f, true});
+            const ecs::Entity rsun = rw.create_entity();
+            rw.add_component(rsun, ecs::DirectionalLightComponent{
+                .direction = {0.0f, -0.25f, -0.97f}, // front-lighting from camera side!
+                .color = {1.0f, 1.0f, 1.0f},
+                .intensity = 3.5f,
+                .cast_shadows = false
+            });
+
+            // 3a. Back-facing vertical plane (normal pointing -Z away from camera at +Z)
+            const ecs::Entity f_ent = rw.create_entity();
+            auto rfd = std::make_shared<terrain::FoliageData>();
+            {
+                terrain::FoliageLayerDesc l{};
+                l.name = "BackfaceQuad";
+                l.mesh_asset_id = *plane_id;
+                l.albedo = {0.15f, 0.90f, 0.25f, 1.0f};
+                l.alpha_cutoff = 0.0f;
+                l.wind_strength = 0.0f;
+                l.cull_distance_m = 50.0f;
+                l.double_sided = false;
+                auto& li = rfd->add_layer(l);
+                terrain::FoliageInstance inst{};
+                inst.position = {0.0f, 2.0f, 0.0f};
+                // proc://plane normal is +Y; rotate -90 deg around X -> normal points -Z (away from +Z camera!)
+                inst.rotation = Quat::from_axis_angle(Vec3::unit_x(), -kHalfPi);
+                inst.scale = 3.5f;
+                inst.layer_index = 0u;
+                inst.instance_uid = 1u;
+                li.instances.push_back(inst);
+            }
+            ecs::FoliageComponent rfc{};
+            rfc.visible = true;
+            rfc.cast_shadows = false;
+            rfc.foliage_data = rfd;
+            rw.add_component(f_ent, std::move(rfc));
+            ecs::propagate_transforms(rw);
+
+            Renderer r;
+            RendererConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.width = 256;
+            rcfg.height = 144;
+            rcfg.enable_validation = true;
+            rcfg.enable_advanced_lighting = true;
+            STRATUM_EXPECT_TRUE(r.init(rcfg).has_value());
+
+            STRATUM_EXPECT_TRUE(r.render_world(rw, r_assets).has_value());
+            STRATUM_EXPECT_TRUE(r.dump_ppm(ppm_ds_off).has_value());
+
+            rfd->layers()[0].desc.double_sided = true;
+            rfd->bump_revision();
+            STRATUM_EXPECT_TRUE(r.render_world(rw, r_assets).has_value());
+            STRATUM_EXPECT_TRUE(r.dump_ppm(ppm_ds_on).has_value());
+
+            auto cmp_ds = stratum::test::compare_ppm(ppm_ds_off, ppm_ds_on);
+            STRATUM_EXPECT_TRUE(cmp_ds.has_value());
+            if (cmp_ds) {
+                STRATUM_EXPECT_TRUE(cmp_ds->ssim < 0.95);
+                STRATUM_EXPECT_TRUE(cmp_ds->max_channel_diff > 40u);
+            }
+
+            // 3b. Single-sided outward pine lighting: front-lit > back-lit mean luma!
+            rfd->layers()[0].desc.mesh_asset_id = *pine_id_r;
+            rfd->layers()[0].desc.double_sided = false;
+            rfd->layers()[0].instances[0].position = {0.0f, 0.0f, 0.0f};
+            rfd->layers()[0].instances[0].rotation = Quat::identity();
+            rfd->layers()[0].instances[0].scale = 1.0f;
+            rfd->bump_revision();
+            STRATUM_EXPECT_TRUE(r.render_world(rw, r_assets).has_value());
+            STRATUM_EXPECT_TRUE(r.dump_ppm(ppm_front_lit).has_value());
+
+            rw.get<ecs::DirectionalLightComponent>(rsun)->direction = {0.0f, -0.25f, 0.97f}; // back-lit!
+            STRATUM_EXPECT_TRUE(r.render_world(rw, r_assets).has_value());
+            STRATUM_EXPECT_TRUE(r.dump_ppm(ppm_back_lit).has_value());
+            STRATUM_EXPECT_TRUE(mean_ppm_luma(ppm_front_lit) > mean_ppm_luma(ppm_back_lit) + 1.0);
+
+            // 3c. Hostile NaN/Inf GPU sanitization on layer + instance fields -> 0 validation errors, clean render!
+            const float kNan = std::numeric_limits<float>::quiet_NaN();
+            const float kInf = std::numeric_limits<float>::infinity();
+            rfd->layers()[0].desc.albedo = {kNan, kInf, -kInf, kNan};
+            rfd->layers()[0].desc.roughness = kNan;
+            rfd->layers()[0].desc.metallic = kInf;
+            rfd->layers()[0].desc.wind_strength = kInf;
+            rfd->layers()[0].desc.wind_frequency = kNan;
+            rfd->layers()[0].desc.cull_distance_m = kInf;
+            terrain::FoliageInstance bad_inst{};
+            bad_inst.position = {kNan, 0.0f, kInf};
+            bad_inst.rotation = Quat{kNan, 0.0f, 0.0f, 0.0f};
+            bad_inst.scale = kInf;
+            bad_inst.wind_phase = kNan;
+            bad_inst.instance_uid = 2u;
+            rfd->layers()[0].instances.push_back(bad_inst);
+            rfd->bump_revision();
+            STRATUM_EXPECT_TRUE(r.render_world(rw, r_assets).has_value());
+            FrameStats rfs{};
+            STRATUM_EXPECT_TRUE(r.flush_and_readback_stats(rfs).has_value());
+            STRATUM_EXPECT_EQ(r.foliage_gpu_stats().total_instances, 1u); // NaN/Inf instance skipped!
+            STRATUM_EXPECT_EQ(r.context().validation_error_count(), 0ULL);
+            r.shutdown();
+        }
+    }
+
+    auto cmp_rep = stratum::test::compare_ppm(ppm_t0, ppm_t0_rep);
+    STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+    if (cmp_rep) {
+        STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+        STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+    }
+
+    auto cmp_wind = stratum::test::compare_ppm(ppm_t0, ppm_t1);
+    STRATUM_EXPECT_TRUE(cmp_wind.has_value());
+    if (cmp_wind) {
+        STRATUM_EXPECT_TRUE(cmp_wind->ssim < 0.999);
+        STRATUM_EXPECT_TRUE(cmp_wind->max_channel_diff > 5u);
+    }
+
+    auto cmp_ab = stratum::test::compare_ppm(ppm_t0, ppm_off);
+    STRATUM_EXPECT_TRUE(cmp_ab.has_value());
+    if (cmp_ab) {
+        STRATUM_EXPECT_TRUE(cmp_ab->ssim < 0.95);
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

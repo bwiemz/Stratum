@@ -286,6 +286,23 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    {
+        FoliageRendererInit finit{};
+        finit.ctx = &ctx_;
+        finit.pbr_nextgen_set_layout = pbr_nextgen_set_layout_;
+        finit.bindless_set_layout = bindless_set_layout_;
+        finit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
+        finit.scene_ubo_size = sizeof(GpuSceneUniforms);
+        finit.hdr_format = hdr_img_.format;
+        finit.velocity_format = velocity_img_.format;
+        finit.normal_roughness_format = normal_roughness_img_.format;
+        finit.depth_format = depth_img_.format;
+        if (auto st = foliage_renderer_.init(finit); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -2818,6 +2835,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 const uint32_t groups = (inst_count + 63u) / 64u;
                 vk.cmd_dispatch(cmd, groups, 1, 1);
             }
+            if (foliage_renderer_.is_initialized()) {
+                foliage_renderer_.record_cull(
+                    cmd, fr.slot_index, fr.submitted_csm_active, fr.submitted_sun_cast_shadows);
+            }
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 1);
         });
 
@@ -2896,6 +2917,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 terrain_renderer_.record_shadow_draws(
                     cmd, fr.slot_index, fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
             }
+            if (fr.submitted_sun_cast_shadows && foliage_renderer_.is_initialized()) {
+                foliage_renderer_.record_shadow_draws(
+                    cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
+                    fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
+            }
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
         });
@@ -2959,6 +2985,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     if (terrain_renderer_.is_initialized()) {
                         terrain_renderer_.record_shadow_draws(
                             cmd, fr.slot_index, fr.submitted_csm_vp[c], csm_shadow_img_.width, csm_shadow_img_.height);
+                    }
+                    if (foliage_renderer_.is_initialized()) {
+                        foliage_renderer_.record_shadow_draws(
+                            cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
+                            fr.submitted_csm_vp[c], csm_shadow_img_.width, csm_shadow_img_.height);
                     }
                     vk.cmd_end_rendering(cmd);
                 }
@@ -3159,6 +3190,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             if (terrain_renderer_.is_initialized()) {
                 terrain_renderer_.record_pbr_draws(
                     cmd, fr.slot_index, fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
+                    hdr_img_.width, hdr_img_.height);
+            }
+            if (foliage_renderer_.is_initialized()) {
+                foliage_renderer_.record_pbr_draws(
+                    cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
+                    fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
                     hdr_img_.width, hdr_img_.height);
             }
             vk.cmd_end_rendering(cmd);
@@ -4257,6 +4294,12 @@ void Renderer::reset_terrains() noexcept {
     }
 }
 
+void Renderer::reset_foliage() noexcept {
+    if (foliage_renderer_.is_initialized()) {
+        foliage_renderer_.reset_foliage();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -4432,6 +4475,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         readback_slot_timestamps(fr, false);
         if (particle_renderer_.is_initialized()) {
             particle_renderer_.readback_slot_stats(slot);
+        }
+        if (foliage_renderer_.is_initialized()) {
+            foliage_renderer_.readback_slot_stats(slot);
         }
     }
 
@@ -4998,6 +5044,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
+    // Prepare Rank 23 GPU instanced foliage layers & instances for compute frustum + distance culling
+    if (foliage_renderer_.is_initialized()) {
+        if (auto fst = foliage_renderer_.prepare_frame(
+                world, slot, shader_time_sec_, asset_to_gpu_mesh_, cpu_mesh_descs_, asset_to_bindless_slot_); !fst) {
+            return std::unexpected(fst.error());
+        }
+    }
+
     // Prepare Rank 15 GPU compute particle simulation + ribbon strip buffers for this frame
     if (particle_renderer_.is_initialized()) {
         const uint32_t p_steps = has_explicit_particle_step_ ? particle_step_ticks_ : 1u;
@@ -5327,6 +5381,10 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         vk.cmd_copy_buffer(fr.cmd, fr.count_buf.buffer, fr.count_readback_buf.buffer, 1, &cpy);
     }
 
+    if (foliage_renderer_.is_initialized()) {
+        foliage_renderer_.record_count_readback(fr.cmd, slot);
+    }
+
     vk.end_command_buffer(fr.cmd);
 
     VkSubmitInfo si{};
@@ -5423,6 +5481,9 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         // frame's sub-emit count is lost, then read back the latest submitted slot.
         particle_renderer_.readback_slot_stats(older_slot);
         particle_renderer_.readback_slot_stats(last_submitted_slot_);
+    }
+    if (foliage_renderer_.is_initialized()) {
+        foliage_renderer_.readback_slot_stats(last_submitted_slot_);
     }
 
     out_stats = last_stats_;
@@ -5780,6 +5841,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    foliage_renderer_.shutdown();
     terrain_renderer_.shutdown();
     particle_renderer_.shutdown();
     destroy_frame_resources();

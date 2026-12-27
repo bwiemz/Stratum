@@ -1117,6 +1117,69 @@ bool TerrainBrushCommand::try_merge(const IEditorCommand& next) {
     return true;
 }
 
+// --- FoliageBrushCommand ---
+
+FoliageBrushCommand::FoliageBrushCommand(std::string entity_name,
+                                         terrain::FoliageBrushDelta delta,
+                                         uint64_t merge_token,
+                                         std::string action_label)
+    : entity_name_(std::move(entity_name)),
+      delta_(std::move(delta)),
+      merge_token_(merge_token),
+      label_(std::move(action_label)) {}
+
+Status FoliageBrushCommand::apply_direction(EditorCommandContext& ctx, bool use_after) {
+    if (!ctx.world || !ctx.entity_map) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "FoliageBrushCommand requires world and entity_map"));
+    }
+    auto it = ctx.entity_map->entities.find(entity_name_);
+    if (it == ctx.entity_map->entities.end() || !ctx.world->is_alive(it->second)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Foliage entity not found: " + entity_name_));
+    }
+    ecs::Entity ent = it->second;
+    auto* fc = ctx.world->get<ecs::FoliageComponent>(ent);
+    if (!fc) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Entity has no FoliageComponent: " + entity_name_));
+    }
+    auto fd = terrain::foliage_data_from_component(*fc);
+    if (!fd || delta_.layer_index >= fd->layer_count()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "FoliageComponent has invalid FoliageData or layer index"));
+    }
+    terrain::apply_foliage_delta(*fd, delta_, use_after);
+    last_applied_data_ = fd;
+    return {};
+}
+
+Status FoliageBrushCommand::execute(EditorCommandContext& ctx) {
+    return apply_direction(ctx, true);
+}
+
+Status FoliageBrushCommand::undo(EditorCommandContext& ctx) {
+    return apply_direction(ctx, false);
+}
+
+bool FoliageBrushCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) return false;
+    auto locked_self = last_applied_data_.lock();
+    if (!locked_self) return false;
+    const auto* other = dynamic_cast<const FoliageBrushCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ ||
+        other->entity_name_ != entity_name_ ||
+        other->delta_.layer_index != delta_.layer_index) {
+        return false;
+    }
+    auto locked_other = other->last_applied_data_.lock();
+    if (!locked_other || locked_other.get() != locked_self.get()) {
+        return false;
+    }
+    terrain::merge_foliage_deltas(delta_, other->delta_);
+    return true;
+}
+
 // --- ModifyMaterialGraphCommand ---
 
 ModifyMaterialGraphCommand::ModifyMaterialGraphCommand(scene::MaterialGraph* target_graph,

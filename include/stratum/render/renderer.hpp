@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/render/foliage_renderer.hpp"
 #include "stratum/render/lighting.hpp"
 #include "stratum/render/particles.hpp"
 #include "stratum/render/render_graph.hpp"
@@ -232,6 +233,12 @@ public:
     void reset_terrains() noexcept;
     [[nodiscard]] const TerrainGpuStats& terrain_gpu_stats() const noexcept {
         return terrain_renderer_.gpu_stats();
+    }
+
+    // Rank 23 Foliage GPU hooks
+    void reset_foliage() noexcept;
+    [[nodiscard]] const FoliageGpuStats& foliage_gpu_stats() const noexcept {
+        return foliage_renderer_.gpu_stats();
     }
 
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
@@ -630,6 +637,7 @@ private:
 
     ParticleRenderer particle_renderer_{};
     TerrainRenderer terrain_renderer_{};
+    FoliageRenderer foliage_renderer_{};
     bool has_explicit_particle_step_ = false;
     uint32_t particle_step_ticks_ = 1u;
     float particle_step_dt_ = 1.0f / 60.0f;

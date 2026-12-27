@@ -99,6 +99,12 @@ void rebase_entity_uris(SceneEntity& e,
             if (!luri.empty()) luri = rebase_relative_uri(luri, from_dir, to_dir);
         }
     }
+    if (e.foliage) {
+        for (SceneFoliageLayer& fl : e.foliage->layers) {
+            if (!fl.mesh.empty()) fl.mesh = rebase_relative_uri(fl.mesh, from_dir, to_dir);
+            if (!fl.albedo_tex.empty()) fl.albedo_tex = rebase_relative_uri(fl.albedo_tex, from_dir, to_dir);
+        }
+    }
 }
 
 Result<std::filesystem::path> resolve_prefab_uri_path(std::string_view uri,
@@ -1513,6 +1519,72 @@ Status apply_prefab_override(SceneEntity& entity,
         if (sub == "cast_shadows" && ov.value.is_bool()) { entity.terrain->cast_shadows = ov.value.bool_val; return {}; }
         if (sub == "enable_collider" && ov.value.is_bool()) { entity.terrain->enable_collider = ov.value.bool_val; return {}; }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown terrain override field: " + std::string(fp)));
+    }
+    if (fp == "foliage") {
+        if (ov.remove_component) {
+            entity.foliage.reset();
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Use foliage.<field> overrides for foliage properties"));
+    }
+    if (fp.starts_with("foliage.")) {
+        if (!entity.foliage) entity.foliage = SceneFoliage{};
+        const std::string_view sub = fp.substr(8);
+        if (sub == "terrain_entity" && ov.value.is_string()) { entity.foliage->terrain_entity = ov.value.string_val; return {}; }
+        if (sub == "visible" && ov.value.is_bool()) { entity.foliage->visible = ov.value.bool_val; return {}; }
+        if (sub == "cast_shadows" && ov.value.is_bool()) { entity.foliage->cast_shadows = ov.value.bool_val; return {}; }
+        if (sub == "global_wind_strength") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.foliage->global_wind_strength = *r; return {}; }
+        if (sub == "global_cull_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.foliage->global_cull_scale = *r; return {}; }
+        if (sub.starts_with("layer.")) {
+            const std::string_view rest = sub.substr(6);
+            const size_t dot = rest.find('.');
+            if (dot == std::string_view::npos || dot == 0u || dot + 1u >= rest.size()) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage.layer.<idx>.<field>: " + std::string(fp)));
+            }
+            size_t idx = 0u;
+            for (char c : rest.substr(0, dot)) {
+                if (c < '0' || c > '9') {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage layer index in: " + std::string(fp)));
+                }
+                idx = idx * 10u + static_cast<size_t>(c - '0');
+                if (idx >= 64u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Foliage layer index out of range: " + std::string(fp)));
+                }
+            }
+            if (idx >= entity.foliage->layers.size()) {
+                entity.foliage->layers.resize(idx + 1u);
+            }
+            SceneFoliageLayer& fl = entity.foliage->layers[idx];
+            const std::string_view lfield = rest.substr(dot + 1u);
+            if (lfield == "name" && ov.value.is_string()) { fl.name = ov.value.string_val; return {}; }
+            if (lfield == "mesh" && ov.value.is_string()) { fl.mesh = maybe_rebase(ov.value.string_val); return {}; }
+            if (lfield == "albedo_tex" && ov.value.is_string()) { fl.albedo_tex = maybe_rebase(ov.value.string_val); return {}; }
+            if (lfield == "albedo") { auto r = json_val_to_f4(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.albedo = *r; return {}; }
+            if (lfield == "roughness") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.roughness = *r; return {}; }
+            if (lfield == "metallic") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.metallic = *r; return {}; }
+            if (lfield == "alpha_cutoff") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.alpha_cutoff = *r; return {}; }
+            if (lfield == "min_spacing") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.min_spacing = *r; return {}; }
+            if (lfield == "density_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.density_scale = *r; return {}; }
+            if (lfield == "min_height") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.min_height = *r; return {}; }
+            if (lfield == "max_height") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.max_height = *r; return {}; }
+            if (lfield == "max_slope_deg") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.max_slope_deg = *r; return {}; }
+            if (lfield == "min_splat_weight") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.min_splat_weight = *r; return {}; }
+            if (lfield == "min_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.min_scale = *r; return {}; }
+            if (lfield == "max_scale") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.max_scale = *r; return {}; }
+            if (lfield == "align_to_normal") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.align_to_normal = *r; return {}; }
+            if (lfield == "wind_strength") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.wind_strength = *r; return {}; }
+            if (lfield == "wind_frequency") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.wind_frequency = *r; return {}; }
+            if (lfield == "cull_distance") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); fl.cull_distance = *r; return {}; }
+            if (lfield == "seed" && ov.value.is_number() && std::isfinite(ov.value.number_val) &&
+                ov.value.number_val >= 0.0 && ov.value.number_val <= static_cast<double>(UINT32_MAX)) {
+                fl.seed = static_cast<uint32_t>(ov.value.number_val);
+                return {};
+            }
+            if (lfield == "visible" && ov.value.is_bool()) { fl.visible = ov.value.bool_val; return {}; }
+            if (lfield == "cast_shadows" && ov.value.is_bool()) { fl.cast_shadows = ov.value.bool_val; return {}; }
+            if (lfield == "double_sided" && ov.value.is_bool()) { fl.double_sided = ov.value.bool_val; return {}; }
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown foliage override field: " + std::string(fp)));
     }
 
     // Audio subfields

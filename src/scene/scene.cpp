@@ -1,6 +1,7 @@
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/core/hash.hpp"
 
 #include <algorithm>
@@ -1665,6 +1666,224 @@ private:
         });
     }
 
+    Status parse_foliage_layer(SceneFoliageLayer& l) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "name") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                l.name = std::move(*v);
+            } else if (key == "mesh" || key == "mesh_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                l.mesh = std::move(*v);
+            } else if (key == "albedo_tex" || key == "texture" || key == "texture_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                l.albedo_tex = std::move(*v);
+            } else if (key == "albedo") {
+                auto v = parse_color4();
+                if (!v) return std::unexpected(v.error());
+                l.albedo = *v;
+            } else if (key == "roughness") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.roughness = static_cast<float>(*v);
+            } else if (key == "metallic") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.metallic = static_cast<float>(*v);
+            } else if (key == "alpha_cutoff") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.alpha_cutoff = static_cast<float>(*v);
+            } else if (key == "placement_mode") {
+                auto v = parse_string_or_ident();
+                if (!v) return std::unexpected(v.error());
+                if (*v == "poisson" || *v == "poisson_disk" || *v == "PoissonDisk") {
+                    l.placement_mode = 0u;
+                } else if (*v == "grid" || *v == "jittered_grid" || *v == "JitteredGrid") {
+                    l.placement_mode = 1u;
+                } else {
+                    return fail("Invalid foliage.placement_mode: " + *v);
+                }
+            } else if (key == "min_spacing" || key == "min_spacing_m") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.min_spacing = static_cast<float>(*v);
+            } else if (key == "density_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.density_scale = static_cast<float>(*v);
+            } else if (key == "min_height") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.min_height = static_cast<float>(*v);
+            } else if (key == "max_height") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.max_height = static_cast<float>(*v);
+            } else if (key == "max_slope_deg") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.max_slope_deg = static_cast<float>(*v);
+            } else if (key == "splat_layer" || key == "splat_layer_index") {
+                auto v = parse_number();
+                if (!v || !std::isfinite(*v) || *v < -1.0 || *v > 3.0) {
+                    return fail("Invalid foliage.splat_layer");
+                }
+                l.splat_layer = static_cast<int32_t>(std::lround(*v));
+            } else if (key == "min_splat_weight") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.min_splat_weight = static_cast<float>(*v);
+            } else if (key == "min_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.min_scale = static_cast<float>(*v);
+            } else if (key == "max_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.max_scale = static_cast<float>(*v);
+            } else if (key == "align_to_normal" || key == "align_to_normal_weight") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.align_to_normal = static_cast<float>(*v);
+            } else if (key == "wind_strength") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.wind_strength = static_cast<float>(*v);
+            } else if (key == "wind_frequency") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.wind_frequency = static_cast<float>(*v);
+            } else if (key == "cull_distance" || key == "cull_distance_m") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                l.cull_distance = static_cast<float>(*v);
+            } else if (key == "seed") {
+                auto v = parse_number();
+                if (!v || !std::isfinite(*v) || *v < 0.0 || *v > static_cast<double>(UINT32_MAX)) {
+                    return fail("Invalid foliage.seed");
+                }
+                l.seed = static_cast<uint32_t>(*v);
+            } else if (key == "max_instances") {
+                auto v = parse_number();
+                if (!v || !std::isfinite(*v) || *v < 1.0 || *v > 262144.0) {
+                    return fail("Invalid foliage.max_instances");
+                }
+                l.max_instances = static_cast<uint32_t>(*v);
+            } else if (key == "cast_shadows") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                l.cast_shadows = *v;
+            } else if (key == "double_sided") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                l.double_sided = *v;
+            } else if (key == "visible") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                l.visible = *v;
+            } else if (key == "exclusion_boxes") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for foliage.exclusion_boxes");
+                l.exclusion_boxes.clear();
+                while (true) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    SceneFoliageExclusionBox box{};
+                    auto bst = parse_block([&](const std::string& bk) -> Status {
+                        if (bk == "min") {
+                            auto v = parse_float3();
+                            if (!v) return std::unexpected(v.error());
+                            box.min = *v;
+                        } else if (bk == "max") {
+                            auto v = parse_float3();
+                            if (!v) return std::unexpected(v.error());
+                            box.max = *v;
+                        } else {
+                            return fail("Unknown exclusion_box field: " + bk);
+                        }
+                        return {};
+                    });
+                    if (!bst) return bst;
+                    l.exclusion_boxes.push_back(box);
+                    skip_ws_and_comments();
+                    (void)consume(',');
+                }
+                if (!consume(']')) return fail("Expected ']' for foliage.exclusion_boxes");
+            } else if (key == "density_map_width") {
+                auto v = parse_number();
+                if (!v || !std::isfinite(*v) || *v < 0.0 || *v > 4096.0) return fail("Invalid foliage.density_map_width");
+                l.density_map_width = static_cast<uint32_t>(*v);
+            } else if (key == "density_map_height") {
+                auto v = parse_number();
+                if (!v || !std::isfinite(*v) || *v < 0.0 || *v > 4096.0) return fail("Invalid foliage.density_map_height");
+                l.density_map_height = static_cast<uint32_t>(*v);
+            } else if (key == "density_map_values") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for foliage.density_map_values");
+                l.density_map_values.clear();
+                while (true) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    auto v = parse_number();
+                    if (!v) return std::unexpected(v.error());
+                    l.density_map_values.push_back(static_cast<float>(*v));
+                    skip_ws_and_comments();
+                    (void)consume(',');
+                }
+                if (!consume(']')) return fail("Expected ']' for foliage.density_map_values");
+            } else {
+                return fail("Unknown foliage layer field: " + key);
+            }
+            return {};
+        });
+    }
+
+    Status parse_foliage(SceneFoliage& f) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "terrain_entity" || key == "terrain") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                f.terrain_entity = std::move(*v);
+            } else if (key == "visible") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                f.visible = *v;
+            } else if (key == "cast_shadows") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                f.cast_shadows = *v;
+            } else if (key == "global_wind_strength" || key == "wind_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                f.global_wind_strength = static_cast<float>(*v);
+            } else if (key == "global_cull_scale" || key == "cull_scale") {
+                auto v = parse_number();
+                if (!v) return std::unexpected(v.error());
+                f.global_cull_scale = static_cast<float>(*v);
+            } else if (key == "layers") {
+                skip_ws_and_comments();
+                if (!consume('[')) return fail("Expected '[' for foliage.layers");
+                f.layers.clear();
+                while (true) {
+                    skip_ws_and_comments();
+                    if (peek() == ']') break;
+                    SceneFoliageLayer layer{};
+                    if (auto st = parse_foliage_layer(layer); !st) return st;
+                    f.layers.push_back(std::move(layer));
+                    skip_ws_and_comments();
+                    (void)consume(',');
+                }
+                if (!consume(']')) return fail("Expected ']' for foliage.layers");
+            } else {
+                return fail("Unknown foliage field: " + key);
+            }
+            return {};
+        });
+    }
+
     Result<uint32_t> parse_schema_version() {
         auto d = parse_number();
         if (!d) return std::unexpected(d.error());
@@ -1937,6 +2156,10 @@ private:
                 SceneTerrain tr;
                 if (auto st = parse_terrain(tr); !st) return st;
                 ent.terrain = std::move(tr);
+            } else if (key == "foliage") {
+                SceneFoliage fl;
+                if (auto st = parse_foliage(fl); !st) return st;
+                ent.foliage = std::move(fl);
             } else if (key == "skeleton") {
                 SceneSkeleton sk;
                 if (auto st = parse_skeleton(sk); !st) return st;
@@ -2547,6 +2770,72 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
             << ", enable_collider: " << (tr.enable_collider ? "true" : "false")
             << " }\n";
     }
+    if (e.foliage) {
+        const SceneFoliage& fl = *e.foliage;
+        out << inner << "foliage: { ";
+        if (!fl.terrain_entity.empty()) {
+            out << "terrain_entity: " << escape_st_string(fl.terrain_entity) << ", ";
+        }
+        out << "visible: " << (fl.visible ? "true" : "false")
+            << ", cast_shadows: " << (fl.cast_shadows ? "true" : "false")
+            << ", global_wind_strength: " << format_float(fl.global_wind_strength)
+            << ", global_cull_scale: " << format_float(fl.global_cull_scale)
+            << ", layers: [";
+        for (size_t li = 0u; li < fl.layers.size(); ++li) {
+            const SceneFoliageLayer& l = fl.layers[li];
+            if (li > 0u) out << ", ";
+            out << "{ name: " << escape_st_string(l.name)
+                << ", mesh: " << escape_st_string(l.mesh)
+                << ", albedo: " << format_f4(l.albedo)
+                << ", roughness: " << format_float(l.roughness)
+                << ", metallic: " << format_float(l.metallic)
+                << ", alpha_cutoff: " << format_float(l.alpha_cutoff);
+            if (!l.albedo_tex.empty()) {
+                out << ", albedo_tex: " << escape_st_string(l.albedo_tex);
+            }
+            out << ", placement_mode: " << (l.placement_mode == 1u ? "\"jittered_grid\"" : "\"poisson_disk\"")
+                << ", min_spacing: " << format_float(l.min_spacing)
+                << ", density_scale: " << format_float(l.density_scale)
+                << ", min_height: " << format_float(l.min_height)
+                << ", max_height: " << format_float(l.max_height)
+                << ", max_slope_deg: " << format_float(l.max_slope_deg)
+                << ", splat_layer: " << l.splat_layer
+                << ", min_splat_weight: " << format_float(l.min_splat_weight)
+                << ", min_scale: " << format_float(l.min_scale)
+                << ", max_scale: " << format_float(l.max_scale)
+                << ", align_to_normal: " << format_float(l.align_to_normal)
+                << ", wind_strength: " << format_float(l.wind_strength)
+                << ", wind_frequency: " << format_float(l.wind_frequency)
+                << ", cull_distance: " << format_float(l.cull_distance)
+                << ", seed: " << l.seed
+                << ", max_instances: " << l.max_instances
+                << ", cast_shadows: " << (l.cast_shadows ? "true" : "false")
+                << ", double_sided: " << (l.double_sided ? "true" : "false")
+                << ", visible: " << (l.visible ? "true" : "false");
+            if (!l.exclusion_boxes.empty()) {
+                out << ", exclusion_boxes: [";
+                for (size_t bi = 0u; bi < l.exclusion_boxes.size(); ++bi) {
+                    if (bi > 0u) out << ", ";
+                    out << "{ min: " << format_f3(l.exclusion_boxes[bi].min)
+                        << ", max: " << format_f3(l.exclusion_boxes[bi].max) << " }";
+                }
+                out << "]";
+            }
+            if (l.density_map_width > 0u && l.density_map_height > 0u &&
+                !l.density_map_values.empty()) {
+                out << ", density_map_width: " << l.density_map_width
+                    << ", density_map_height: " << l.density_map_height
+                    << ", density_map_values: [";
+                for (size_t di = 0u; di < l.density_map_values.size(); ++di) {
+                    if (di > 0u) out << ", ";
+                    out << format_float(l.density_map_values[di]);
+                }
+                out << "]";
+            }
+            out << " }";
+        }
+        out << "] }\n";
+    }
     if (e.skeleton) {
         const SceneSkeleton& sk = *e.skeleton;
         out << inner << "skeleton: { uri: " << escape_st_string(sk.uri);
@@ -3012,6 +3301,68 @@ JsonValue entity_to_json(const SceneEntity& e) {
         tj.set("cast_shadows", tr.cast_shadows);
         tj.set("enable_collider", tr.enable_collider);
         ej.set("terrain", std::move(tj));
+    }
+    if (e.foliage) {
+        const SceneFoliage& fl = *e.foliage;
+        JsonValue fj = JsonValue::make_object();
+        if (!fl.terrain_entity.empty()) fj.set("terrain_entity", fl.terrain_entity);
+        fj.set("visible", fl.visible);
+        fj.set("cast_shadows", fl.cast_shadows);
+        fj.set("global_wind_strength", fl.global_wind_strength);
+        fj.set("global_cull_scale", fl.global_cull_scale);
+        JsonValue layers_arr = JsonValue::make_array();
+        for (const SceneFoliageLayer& l : fl.layers) {
+            JsonValue lj = JsonValue::make_object();
+            lj.set("name", l.name);
+            lj.set("mesh", l.mesh);
+            lj.set("albedo", f4_to_json(l.albedo));
+            lj.set("roughness", l.roughness);
+            lj.set("metallic", l.metallic);
+            lj.set("alpha_cutoff", l.alpha_cutoff);
+            if (!l.albedo_tex.empty()) lj.set("albedo_tex", l.albedo_tex);
+            lj.set("placement_mode", l.placement_mode == 1u ? "jittered_grid" : "poisson_disk");
+            lj.set("min_spacing", l.min_spacing);
+            lj.set("density_scale", l.density_scale);
+            lj.set("min_height", l.min_height);
+            lj.set("max_height", l.max_height);
+            lj.set("max_slope_deg", l.max_slope_deg);
+            lj.set("splat_layer", static_cast<int64_t>(l.splat_layer));
+            lj.set("min_splat_weight", l.min_splat_weight);
+            lj.set("min_scale", l.min_scale);
+            lj.set("max_scale", l.max_scale);
+            lj.set("align_to_normal", l.align_to_normal);
+            lj.set("wind_strength", l.wind_strength);
+            lj.set("wind_frequency", l.wind_frequency);
+            lj.set("cull_distance", l.cull_distance);
+            lj.set("seed", l.seed);
+            lj.set("max_instances", l.max_instances);
+            lj.set("cast_shadows", l.cast_shadows);
+            lj.set("double_sided", l.double_sided);
+            lj.set("visible", l.visible);
+            if (!l.exclusion_boxes.empty()) {
+                JsonValue ex_arr = JsonValue::make_array();
+                for (const auto& b : l.exclusion_boxes) {
+                    JsonValue bj = JsonValue::make_object();
+                    bj.set("min", f3_to_json(b.min));
+                    bj.set("max", f3_to_json(b.max));
+                    ex_arr.push_back(std::move(bj));
+                }
+                lj.set("exclusion_boxes", std::move(ex_arr));
+            }
+            if (l.density_map_width > 0u && l.density_map_height > 0u &&
+                !l.density_map_values.empty()) {
+                lj.set("density_map_width", l.density_map_width);
+                lj.set("density_map_height", l.density_map_height);
+                JsonValue dvals = JsonValue::make_array();
+                for (float dv : l.density_map_values) {
+                    dvals.push_back(dv);
+                }
+                lj.set("density_map_values", std::move(dvals));
+            }
+            layers_arr.push_back(std::move(lj));
+        }
+        fj.set("layers", std::move(layers_arr));
+        ej.set("foliage", std::move(fj));
     }
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
@@ -3612,6 +3963,85 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = tj->find("cast_shadows"); v && v->is_bool()) tr.cast_shadows = v->bool_val;
         if (const auto* v = tj->find("enable_collider"); v && v->is_bool()) tr.enable_collider = v->bool_val;
         e.terrain = std::move(tr);
+    }
+    if (const auto* fj = ej.find("foliage"); fj && fj->is_object()) {
+        SceneFoliage fl{};
+        auto safe_u32 = [](const JsonValue* v, uint32_t max_v = UINT32_MAX) -> Result<uint32_t> {
+            if (!v || !v->is_number() || !std::isfinite(v->number_val) ||
+                v->number_val < 0.0 || v->number_val > static_cast<double>(max_v)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage unsigned integer field"));
+            }
+            return static_cast<uint32_t>(v->number_val);
+        };
+        if (const auto* v = fj->find("terrain_entity"); v && v->is_string()) fl.terrain_entity = v->string_val;
+        if (const auto* v = fj->find("visible"); v && v->is_bool()) fl.visible = v->bool_val;
+        if (const auto* v = fj->find("cast_shadows"); v && v->is_bool()) fl.cast_shadows = v->bool_val;
+        if (const auto* v = fj->find("global_wind_strength"); v) { auto r = json_to_f1(v, "foliage.global_wind_strength"); if (!r) return std::unexpected(r.error()); fl.global_wind_strength = *r; }
+        if (const auto* v = fj->find("global_cull_scale"); v) { auto r = json_to_f1(v, "foliage.global_cull_scale"); if (!r) return std::unexpected(r.error()); fl.global_cull_scale = *r; }
+        if (const auto* la = fj->find("layers"); la && la->is_array()) {
+            for (const JsonValue& lj : la->array_val) {
+                if (!lj.is_object()) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "foliage.layers entry must be object"));
+                }
+                SceneFoliageLayer l{};
+                if (const auto* v = lj.find("name"); v && v->is_string()) l.name = v->string_val;
+                if (const auto* v = lj.find("mesh"); v && v->is_string()) l.mesh = v->string_val;
+                if (const auto* v = lj.find("albedo"); v) { auto r = json_to_f4(v, "foliage.albedo"); if (!r) return std::unexpected(r.error()); l.albedo = *r; }
+                if (const auto* v = lj.find("roughness"); v) { auto r = json_to_f1(v, "foliage.roughness"); if (!r) return std::unexpected(r.error()); l.roughness = *r; }
+                if (const auto* v = lj.find("metallic"); v) { auto r = json_to_f1(v, "foliage.metallic"); if (!r) return std::unexpected(r.error()); l.metallic = *r; }
+                if (const auto* v = lj.find("alpha_cutoff"); v) { auto r = json_to_f1(v, "foliage.alpha_cutoff"); if (!r) return std::unexpected(r.error()); l.alpha_cutoff = *r; }
+                if (const auto* v = lj.find("albedo_tex"); v && v->is_string()) l.albedo_tex = v->string_val;
+                if (const auto* v = lj.find("placement_mode"); v && v->is_string()) {
+                    if (v->string_val == "jittered_grid" || v->string_val == "grid") l.placement_mode = 1u;
+                    else if (v->string_val == "poisson_disk" || v->string_val == "poisson") l.placement_mode = 0u;
+                    else return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage.placement_mode"));
+                }
+                if (const auto* v = lj.find("min_spacing"); v) { auto r = json_to_f1(v, "foliage.min_spacing"); if (!r) return std::unexpected(r.error()); l.min_spacing = *r; }
+                if (const auto* v = lj.find("density_scale"); v) { auto r = json_to_f1(v, "foliage.density_scale"); if (!r) return std::unexpected(r.error()); l.density_scale = *r; }
+                if (const auto* v = lj.find("min_height"); v) { auto r = json_to_f1(v, "foliage.min_height"); if (!r) return std::unexpected(r.error()); l.min_height = *r; }
+                if (const auto* v = lj.find("max_height"); v) { auto r = json_to_f1(v, "foliage.max_height"); if (!r) return std::unexpected(r.error()); l.max_height = *r; }
+                if (const auto* v = lj.find("max_slope_deg"); v) { auto r = json_to_f1(v, "foliage.max_slope_deg"); if (!r) return std::unexpected(r.error()); l.max_slope_deg = *r; }
+                if (const auto* v = lj.find("splat_layer"); v && v->is_number()) {
+                    if (!std::isfinite(v->number_val) || v->number_val < -1.0 || v->number_val > 3.0) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage.splat_layer"));
+                    }
+                    l.splat_layer = static_cast<int32_t>(std::lround(v->number_val));
+                }
+                if (const auto* v = lj.find("min_splat_weight"); v) { auto r = json_to_f1(v, "foliage.min_splat_weight"); if (!r) return std::unexpected(r.error()); l.min_splat_weight = *r; }
+                if (const auto* v = lj.find("min_scale"); v) { auto r = json_to_f1(v, "foliage.min_scale"); if (!r) return std::unexpected(r.error()); l.min_scale = *r; }
+                if (const auto* v = lj.find("max_scale"); v) { auto r = json_to_f1(v, "foliage.max_scale"); if (!r) return std::unexpected(r.error()); l.max_scale = *r; }
+                if (const auto* v = lj.find("align_to_normal"); v) { auto r = json_to_f1(v, "foliage.align_to_normal"); if (!r) return std::unexpected(r.error()); l.align_to_normal = *r; }
+                if (const auto* v = lj.find("wind_strength"); v) { auto r = json_to_f1(v, "foliage.wind_strength"); if (!r) return std::unexpected(r.error()); l.wind_strength = *r; }
+                if (const auto* v = lj.find("wind_frequency"); v) { auto r = json_to_f1(v, "foliage.wind_frequency"); if (!r) return std::unexpected(r.error()); l.wind_frequency = *r; }
+                if (const auto* v = lj.find("cull_distance"); v) { auto r = json_to_f1(v, "foliage.cull_distance"); if (!r) return std::unexpected(r.error()); l.cull_distance = *r; }
+                if (const auto* v = lj.find("seed"); v) { auto r = safe_u32(v); if (!r) return std::unexpected(r.error()); l.seed = *r; }
+                if (const auto* v = lj.find("max_instances"); v) { auto r = safe_u32(v, 262144u); if (!r) return std::unexpected(r.error()); l.max_instances = *r; }
+                if (const auto* v = lj.find("cast_shadows"); v && v->is_bool()) l.cast_shadows = v->bool_val;
+                if (const auto* v = lj.find("double_sided"); v && v->is_bool()) l.double_sided = v->bool_val;
+                if (const auto* v = lj.find("visible"); v && v->is_bool()) l.visible = v->bool_val;
+                if (const auto* ex = lj.find("exclusion_boxes"); ex && ex->is_array()) {
+                    for (const JsonValue& bj : ex->array_val) {
+                        if (!bj.is_object()) return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid foliage exclusion_box"));
+                        SceneFoliageExclusionBox box{};
+                        if (const auto* mv = bj.find("min")) { auto r = json_to_f3(mv, "foliage.exclusion_box.min"); if (!r) return std::unexpected(r.error()); box.min = *r; }
+                        if (const auto* mv = bj.find("max")) { auto r = json_to_f3(mv, "foliage.exclusion_box.max"); if (!r) return std::unexpected(r.error()); box.max = *r; }
+                        l.exclusion_boxes.push_back(box);
+                    }
+                }
+                if (const auto* v = lj.find("density_map_width"); v) { auto r = safe_u32(v, 4096u); if (!r) return std::unexpected(r.error()); l.density_map_width = *r; }
+                if (const auto* v = lj.find("density_map_height"); v) { auto r = safe_u32(v, 4096u); if (!r) return std::unexpected(r.error()); l.density_map_height = *r; }
+                if (const auto* dv = lj.find("density_map_values"); dv && dv->is_array()) {
+                    l.density_map_values.reserve(dv->array_val.size());
+                    for (const JsonValue& entry : dv->array_val) {
+                        auto r = json_to_f1(&entry, "foliage.density_map_values");
+                        if (!r) return std::unexpected(r.error());
+                        l.density_map_values.push_back(*r);
+                    }
+                }
+                fl.layers.push_back(std::move(l));
+            }
+        }
+        e.foliage = std::move(fl);
     }
     if (const auto* skj = ej.find("skeleton")) {
         SceneSkeleton sk;
@@ -4589,6 +5019,57 @@ Status validate_scene(const SceneDocument& doc) {
                 }
             }
         }
+        if (e.foliage) {
+            const SceneFoliage& fl = *e.foliage;
+            if (!std::isfinite(fl.global_wind_strength) || fl.global_wind_strength < 0.0f ||
+                !std::isfinite(fl.global_cull_scale) || fl.global_cull_scale <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid foliage parameters on entity: " + e.name));
+            }
+            for (const SceneFoliageLayer& l : fl.layers) {
+                if (l.mesh.empty() ||
+                    !is_finite_f4(l.albedo) ||
+                    !std::isfinite(l.roughness) || l.roughness < 0.0f || l.roughness > 1.0f ||
+                    !std::isfinite(l.metallic) || l.metallic < 0.0f || l.metallic > 1.0f ||
+                    !std::isfinite(l.alpha_cutoff) || l.alpha_cutoff < 0.0f || l.alpha_cutoff > 1.0f ||
+                    l.placement_mode > 1u ||
+                    !std::isfinite(l.min_spacing) || l.min_spacing <= 0.0f ||
+                    !std::isfinite(l.density_scale) || l.density_scale <= 0.0f ||
+                    !std::isfinite(l.min_height) || !std::isfinite(l.max_height) || l.min_height > l.max_height ||
+                    !std::isfinite(l.max_slope_deg) || l.max_slope_deg < 0.0f || l.max_slope_deg > 90.0f ||
+                    l.splat_layer < -1 || l.splat_layer > 3 ||
+                    !std::isfinite(l.min_splat_weight) || l.min_splat_weight < 0.0f || l.min_splat_weight > 1.0f ||
+                    !std::isfinite(l.min_scale) || l.min_scale <= 0.0f ||
+                    !std::isfinite(l.max_scale) || l.max_scale <= 0.0f || l.min_scale > l.max_scale ||
+                    !std::isfinite(l.align_to_normal) || l.align_to_normal < 0.0f || l.align_to_normal > 1.0f ||
+                    !std::isfinite(l.wind_strength) || l.wind_strength < 0.0f ||
+                    !std::isfinite(l.wind_frequency) || l.wind_frequency < 0.0f ||
+                    !std::isfinite(l.cull_distance) || l.cull_distance <= 0.0f ||
+                    l.max_instances == 0u || l.max_instances > 262144u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                      "Invalid foliage layer parameters on entity: " + e.name));
+                }
+                for (const auto& b : l.exclusion_boxes) {
+                    if (!is_finite_f3(b.min) || !is_finite_f3(b.max)) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                          "Non-finite foliage exclusion box on entity: " + e.name));
+                    }
+                }
+                if (l.density_map_width > 0u || l.density_map_height > 0u || !l.density_map_values.empty()) {
+                    const size_t expected = static_cast<size_t>(l.density_map_width) * static_cast<size_t>(l.density_map_height);
+                    if (expected == 0u || l.density_map_values.size() != expected) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                          "Invalid foliage density map dimensions on entity: " + e.name));
+                    }
+                    for (float dv : l.density_map_values) {
+                        if (!std::isfinite(dv)) {
+                            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                              "Non-finite foliage density map value on entity: " + e.name));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Validate prefab instances and include them in the shared name/parent namespace
@@ -4711,6 +5192,14 @@ void collect_world_asset_refs(const ecs::World& world,
             if (tid != 0u) out_textures.insert(tid);
         }
     });
+    world.each<ecs::FoliageComponent>([&](ecs::Entity, const ecs::FoliageComponent& fc) {
+        if (auto fd = terrain::foliage_data_from_component(fc)) {
+            for (const auto& layer : fd->layers()) {
+                if (layer.desc.mesh_asset_id != 0u) out_meshes.insert(layer.desc.mesh_asset_id);
+                if (layer.desc.albedo_tex_id != 0u) out_textures.insert(layer.desc.albedo_tex_id);
+            }
+        }
+    });
 }
 
 std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
@@ -4757,6 +5246,12 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             add_dep(e.terrain->heightmap_uri);
             for (const std::string& luri : e.terrain->layer_albedo_uri) {
                 add_dep(luri);
+            }
+        }
+        if (e.foliage) {
+            for (const SceneFoliageLayer& fl : e.foliage->layers) {
+                add_dep(fl.mesh);
+                add_dep(fl.albedo_tex);
             }
         }
     }

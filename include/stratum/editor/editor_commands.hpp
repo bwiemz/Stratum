@@ -7,6 +7,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_brush.hpp"
 
 #include <cstddef>
@@ -378,6 +379,29 @@ private:
     uint64_t merge_token_ = 0u;
     std::string label_;
     std::weak_ptr<const terrain::TerrainData> last_applied_data_{};
+};
+
+class FoliageBrushCommand final : public IEditorCommand {
+public:
+    FoliageBrushCommand(std::string entity_name,
+                        terrain::FoliageBrushDelta delta,
+                        uint64_t merge_token = 0u,
+                        std::string action_label = "Foliage Brush");
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const terrain::FoliageBrushDelta& delta() const noexcept { return delta_; }
+
+private:
+    [[nodiscard]] Status apply_direction(EditorCommandContext& ctx, bool use_after);
+
+    std::string entity_name_;
+    terrain::FoliageBrushDelta delta_{};
+    uint64_t merge_token_ = 0u;
+    std::string label_;
+    std::weak_ptr<const terrain::FoliageData> last_applied_data_{};
 };
 
 // Rank 20 Visual Material Graph undoable command (pure-CPU testable in stratum_editor_core).

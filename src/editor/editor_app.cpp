@@ -572,6 +572,12 @@ Status EditorApp::enter_play_mode() {
                 tc->synced_physics_revision = 0u;
             }
         }
+        if (auto* fc = runtime_.world().get<ecs::FoliageComponent>(ent)) {
+            if (auto fd = terrain::foliage_data_from_component(*fc)) {
+                play_snapshot_.foliage_snapshots.emplace(ename, fd->clone());
+                fc->foliage_data = fd->clone();
+            }
+        }
     }
     play_snapshot_.selected_names = selected_names_;
     play_snapshot_.primary_selected = selected_entity_name_;
@@ -672,6 +678,17 @@ Status EditorApp::stop_play_mode() {
                 }
             }
             runtime_.physics().sync_from_ecs(runtime_.world());
+        }
+
+        if (!snap.foliage_snapshots.empty()) {
+            for (const auto& [ename, saved_fd] : snap.foliage_snapshots) {
+                auto it = runtime_.entity_map().entities.find(ename);
+                if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+                    if (auto* fc = runtime_.world().get<ecs::FoliageComponent>(it->second)) {
+                        fc->foliage_data = saved_fd->clone();
+                    }
+                }
+            }
         }
 
         viewport_.target = snap.vp_target;
@@ -2117,6 +2134,78 @@ Status EditorApp::apply_terrain_brush(std::string_view entity_name,
     }
     return execute_undoable(
         std::make_unique<TerrainBrushCommand>(
+            std::string(entity_name), std::move(delta), merge_token, mode_lbl),
+        mode_lbl);
+}
+
+Status EditorApp::apply_foliage_brush(std::string_view entity_name,
+                                      Vec3 world_hit_pos,
+                                      const terrain::FoliageBrushParams& params,
+                                      uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot paint/erase foliage during Play mode"));
+    }
+    auto it = runtime_.entity_map().entities.find(std::string(entity_name));
+    if (it == runtime_.entity_map().entities.end() || !runtime_.world().is_alive(it->second)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Foliage entity not found: " + std::string(entity_name)));
+    }
+    ecs::Entity ent = it->second;
+    auto* fc = runtime_.world().get<ecs::FoliageComponent>(ent);
+    if (!fc) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Entity has no FoliageComponent: " + std::string(entity_name)));
+    }
+    auto fd = terrain::foliage_data_from_component(*fc);
+    if (!fd || params.layer_index >= fd->layer_count()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Invalid FoliageData or layer index"));
+    }
+
+    // Resolve bound terrain entity (explicit name -> same entity -> first valid terrain in world)
+    const terrain::TerrainData* bound_td = nullptr;
+    Vec3 terrain_origin = Vec3::zero();
+    auto try_bind_terrain = [&](ecs::Entity te) {
+        if (bound_td != nullptr || !runtime_.world().is_alive(te)) return;
+        if (const auto* tc = runtime_.world().get<ecs::TerrainComponent>(te)) {
+            if (auto td = terrain::terrain_data_from_component(*tc); td && td->is_valid()) {
+                bound_td = td.get();
+                if (const auto* ttf = runtime_.world().get<ecs::TransformComponent>(te)) {
+                    terrain_origin = Vec3(ttf->position);
+                }
+            }
+        }
+    };
+    if (!fc->terrain_entity_name.empty()) {
+        if (auto tit = runtime_.entity_map().entities.find(fc->terrain_entity_name);
+            tit != runtime_.entity_map().entities.end()) {
+            try_bind_terrain(tit->second);
+        }
+    }
+    try_bind_terrain(ent);
+    if (bound_td == nullptr) {
+        runtime_.world().each<ecs::TerrainComponent>([&](ecs::Entity te, const ecs::TerrainComponent&) {
+            try_bind_terrain(te);
+        });
+    }
+
+    terrain::FoliageBrushDelta delta{};
+    if (!terrain::apply_foliage_brush(*fd, bound_td, terrain_origin, world_hit_pos, params, &delta)) {
+        return {};
+    }
+    // Revert to pre-stroke state so execute_undoable() applies forward through UndoStack uniformly
+    terrain::apply_foliage_delta(*fd, delta, false);
+
+    const char* mode_lbl = (params.mode == terrain::FoliageBrushMode::Erase)
+        ? "Foliage Erase"
+        : "Foliage Paint";
+    return execute_undoable(
+        std::make_unique<FoliageBrushCommand>(
             std::string(entity_name), std::move(delta), merge_token, mode_lbl),
         mode_lbl);
 }
