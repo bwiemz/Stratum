@@ -502,7 +502,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".gltf" || ext == ".glb")   return AssetType::Mesh; // promoted to Skeleton if rigged or referenced as skeleton
     if (ext == ".png" || ext == ".tga" || ext == ".ppm" || ext == ".sttex") return AssetType::Texture;
     if (ext == ".wav") return AssetType::Audio;
-    if (ext == ".stscript" || core::os_is_shared_library_extension(ext)) return AssetType::Script;
+    if (ext == ".stscript" || ext == ".stbp" || core::os_is_shared_library_extension(ext)) return AssetType::Script;
     if (ext == ".stscene") return AssetType::Scene;
     if (ext == ".stprefab") return AssetType::Prefab;
     if (ext == ".stmat") return AssetType::Material;

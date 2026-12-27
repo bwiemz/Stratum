@@ -3291,6 +3291,176 @@ STRATUM_TEST(rank24_editor_timeline_scrubber_undo_redo_camera_restore_and_play_i
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank34_editor_blueprint_panel_edit_undo_debug_play_isolation_and_render) {
+    TempDirGuard tmp("editor_rank34_blueprint");
+    const fs::path scene_path = tmp.path / "scenes" / "bp_editor.stscene";
+    const fs::path bp_path = tmp.path / "scripts" / "beacon.stbp";
+    const fs::path ppm_edit = tmp.path / "blueprint_edit.ppm";
+    const fs::path ppm_live = tmp.path / "blueprint_live.ppm";
+    fs::create_directories(scene_path.parent_path());
+    fs::create_directories(bp_path.parent_path());
+
+    write_text(bp_path, R"stbp(
+blueprint "EditorBeaconBP" version 1 {
+  var Float charge = 0
+  var Bool active = true
+
+  node 1 OnInit @(20, 20) { title "On Init" }
+  node 2 Log @(240, 20) { title "Log Init" str "EditorBeaconBP ready" }
+
+  node 3 OnUpdate @(20, 120) { title "On Update" }
+  node 4 GetVar @(20, 240) { title "Get charge" str "charge" }
+  node 5 FloatMath @(240, 220) { title "charge + dt" op "add" }
+  node 6 SetVar @(460, 120) { title "Set charge" str "charge" }
+
+  exec 1.exec -> 2.exec
+  exec 3.exec -> 6.exec
+  data 4.value -> 5.a
+  data 3.dt -> 5.b
+  data 5.result -> 6.value
+}
+)stbp");
+
+    write_text(scene_path, R"stscene(
+scene "Rank34BlueprintEditor" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.18, 0.22, 0.30] }
+  camera "MainCam" { pos: [0, 3.2, 7.2], look_at: [0, 1.0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.8 }
+  entity "BeaconCube" {
+    pos: [0.0, 1.0, 0.0], scale: [1.4, 1.4, 1.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.22, 0.84, 0.98, 1.0], metallic: 0.45, roughness: 0.25, emissive: 0.8 }
+    script: { uri: "../scripts/beacon.stbp", kind: "blueprint", enabled: true }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.select_entity("BeaconCube");
+        app.set_blueprint_editor_visible(true);
+        STRATUM_EXPECT_TRUE(app.is_blueprint_editor_visible());
+        STRATUM_EXPECT_TRUE(app.has_blueprint_graph());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().name, std::string("EditorBeaconBP"));
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 6u);
+        STRATUM_EXPECT_EQ(app.blueprint_graph().links.size(), 5u);
+
+        // 1. Render Edit-mode [Blueprint] panel
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_edit).has_value());
+
+        // 2. Edit Blueprint via ModifyBlueprintGraphCommand (add Log node + Exec wire) -> Undo -> Redo
+        scripting::BlueprintGraph edited = app.blueprint_graph();
+        scripting::BlueprintNode log_tick{};
+        log_tick.id = 7u;
+        log_tick.kind = scripting::BlueprintNodeKind::Log;
+        log_tick.title = "Tick Log";
+        log_tick.str_param = "Tick updated";
+        log_tick.pos = Float2{680.0f, 120.0f};
+        edited.nodes.push_back(log_tick);
+        edited.links.push_back(scripting::BlueprintLink{6u, "exec", 7u, "exec", true});
+
+        STRATUM_EXPECT_TRUE(app.apply_blueprint_edit(edited, "Add Tick Log").has_value());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 7u);
+        STRATUM_EXPECT_EQ(app.blueprint_graph().links.size(), 6u);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Invalid data cycle must be rejected cleanly without polluting UndoStack
+        scripting::BlueprintGraph bad_cycle = app.blueprint_graph();
+        bad_cycle.links.push_back(scripting::BlueprintLink{5u, "result", 5u, "a", false});
+        STRATUM_EXPECT_FALSE(app.apply_blueprint_edit(bad_cycle, "Reject Cycle").has_value());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 7u);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Undo -> Redo parity
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 6u);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 7u);
+
+        // 3. Save .stbp atomically & verify roundtrip
+        STRATUM_EXPECT_TRUE(app.save_blueprint().has_value());
+        auto disk_bp = scripting::load_stbp(bp_path);
+        STRATUM_EXPECT_TRUE(disk_bp.has_value());
+        if (disk_bp) {
+            STRATUM_EXPECT_EQ(disk_bp->nodes.size(), 7u);
+        }
+
+        // 4. Breakpoint + Play Mode + Pause + Step-Over + Resume + Live Execution Highlight + Variable Watch!
+        STRATUM_EXPECT_TRUE(app.toggle_blueprint_breakpoint(6u));
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().has_breakpoint(6u));
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_blueprint_edit(edited, "Blocked In Play").has_value());
+
+        // Advance one frame -> hits breakpoint at node 6!
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().is_paused());
+        STRATUM_EXPECT_EQ(app.blueprint_debugger().paused_node_id(), 6u);
+
+        // Step over node 6 -> pauses at node 7!
+        app.blueprint_step_over();
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().is_paused());
+        STRATUM_EXPECT_EQ(app.blueprint_debugger().paused_node_id(), 7u);
+
+        // Clear breakpoint and resume -> run 10 live frames so `charge` accumulates and nodes glow live!
+        STRATUM_EXPECT_FALSE(app.toggle_blueprint_breakpoint(6u));
+        app.blueprint_resume();
+        STRATUM_EXPECT_FALSE(app.blueprint_debugger().is_paused());
+
+        for (int f = 0; f < 10; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().was_node_executed(3u));
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().was_node_executed(6u));
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().was_node_executed(7u));
+
+        const auto watch = app.blueprint_variable_watch();
+        STRATUM_EXPECT_TRUE(!watch.empty());
+        bool saw_charge = false;
+        for (const auto& w : watch) {
+            if (w.name == "charge") {
+                saw_charge = true;
+                STRATUM_EXPECT_TRUE(w.float_val > 0.10f);
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_charge);
+
+        // Dump live Play-mode [Blueprint] panel (active green glowing nodes + illuminated exec wires + live Watch bar!)
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_live).has_value());
+        if (const char* dump_env = std::getenv("STRATUM_DUMP_BLUEPRINT_PPM"); dump_env && dump_env[0] != '\0') {
+            std::error_code ec;
+            fs::copy_file(ppm_live, fs::path(dump_env), fs::copy_options::overwrite_existing, ec);
+        }
+
+        // 5. Stop Play mode -> exact pre-Play graph & world restored, trace cleared!
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(app.blueprint_graph().nodes.size(), 7u);
+        STRATUM_EXPECT_TRUE(app.blueprint_debugger().active_nodes().empty());
+
+        // Compare Edit vs Live Blueprint panel frames (must visually differ due to live execution glow + watch readout!)
+        auto cmp_bp = stratum::test::compare_ppm(ppm_edit, ppm_live);
+        STRATUM_EXPECT_TRUE(cmp_bp.has_value());
+        if (cmp_bp) {
+            STRATUM_EXPECT_TRUE(cmp_bp->ssim < 0.999);
+        }
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

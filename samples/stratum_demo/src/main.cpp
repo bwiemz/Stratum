@@ -23,6 +23,7 @@
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/save_game.hpp"
+#include "stratum/scripting/script_system.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 
@@ -74,6 +75,7 @@ struct DemoOptions {
     bool no_custom_mat = false;
     bool no_intro = false;
     bool no_plugin = false;
+    bool no_blueprint = false;
     bool verify_save_reload = false;
     bool frames_specified = false;
     uint32_t frames = 0;
@@ -132,6 +134,7 @@ void print_usage(const char* argv0) {
                  "  --no-custom-mat       Disable Rank 20 custom .stmat shader pipelines for A/B comparison\n"
                  "  --no-intro            Disable Rank 24 Citadel intro cinematic sequence for A/B comparison\n"
                  "  --no-plugin           Disable Rank 25 dynamically loaded sample_plugin for A/B comparison\n"
+                 "  --no-blueprint        Disable Rank 34 .stbp visual Blueprint script execution for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -247,6 +250,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_intro = true;
         } else if (arg == "--no-plugin") {
             opts.no_plugin = true;
+        } else if (arg == "--no-blueprint") {
+            opts.no_blueprint = true;
         } else if (arg == "--verify-save-reload") {
             opts.verify_save_reload = true;
         } else if (arg == "--frames" && i + 1 < argc) {
@@ -450,6 +455,11 @@ int main(int argc, char** argv) {
     bool clouds_on = false;
     float clouds_atmo_ms = 0.0f;
     network::DedicatedServerStats mp_final_stats{};
+    size_t bp_scripts_loaded = 0u;
+    float bp_ticks = 0.0f;
+    float bp_charge = 0.0f;
+    bool bp_unlocked = false;
+    float bp_gate_y = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -477,6 +487,7 @@ int main(int argc, char** argv) {
         cfg.enable_animation = true;
         cfg.enable_ui = true;
         cfg.enable_audio = true;
+        cfg.enable_scripts = !opts.no_blueprint;
         cfg.enable_particles = !opts.no_particles;
         cfg.enable_job_system = true;
         cfg.width = opts.width;
@@ -514,6 +525,7 @@ int main(int argc, char** argv) {
         ecs::Entity guardian_cape_ent = ecs::Entity::null();
         ecs::Entity hero_hair_ent = ecs::Entity::null();
         ecs::Entity citadel_sky_ent = ecs::Entity::null();
+        ecs::Entity sanctum_gate_ent = ecs::Entity::null();
         physics::CharacterController cc;
         Vec3 start_pos = Vec3::zero();
         Vec3 last_pos = Vec3::zero();
@@ -530,6 +542,7 @@ int main(int argc, char** argv) {
 
         ui::UiNodeId status_label{};
         ui::UiNodeId anim_label{};
+        ui::UiNodeId bp_label{};
         ui::UiNodeId progress_bar{};
 
         // Rank 33 Large-Scale Multiplayer Stress Server & Telemetry HUD nodes
@@ -575,6 +588,9 @@ int main(int argc, char** argv) {
             }
             if (auto it = r.entity_map().entities.find("PhysicsOrb"); it != r.entity_map().entities.end()) {
                 orb_ent = it->second;
+            }
+            if (auto it = r.entity_map().entities.find("SanctumBeaconGate"); it != r.entity_map().entities.end()) {
+                sanctum_gate_ent = it->second;
             }
 
             r.world().each<ecs::PointLightComponent>([&](ecs::Entity, const ecs::PointLightComponent&) { ++local_light_count; });
@@ -1226,7 +1242,7 @@ int main(int argc, char** argv) {
                     n->layout.anchor_min = {0.0f, 0.0f};
                     n->layout.anchor_max = {0.0f, 0.0f};
                     n->layout.offset_min = {14.0f, 14.0f};
-                    n->layout.size = {295.0f, 96.0f};
+                    n->layout.size = {295.0f, 114.0f};
                     n->layout.padding = ui::UiEdges::all(10.0f);
                     n->layout.flex_direction = ui::FlexDirection::Column;
                     n->layout.gap = 5.0f;
@@ -1245,6 +1261,10 @@ int main(int argc, char** argv) {
                 anim_label = tree.create_label("HudAnim", "ANIM: BS2D + IK + ROOT MOTION", 11.0f, panel);
                 if (auto* n = tree.get(anim_label)) {
                     n->style.text_color = ui::UiColor::from_rgba8(170, 245, 205, 255);
+                }
+                bp_label = tree.create_label("HudBlueprint", "BP SANCTUM: CHARGING (0%)", 11.0f, panel);
+                if (auto* n = tree.get(bp_label)) {
+                    n->style.text_color = ui::UiColor::from_rgba8(140, 230, 255, 255);
                 }
                 progress_bar = tree.create_progress_bar("HudCharge", 0.25f, panel);
                 if (auto* n = tree.get(progress_bar)) {
@@ -1654,6 +1674,27 @@ int main(int argc, char** argv) {
                     std::snprintf(buf, sizeof(buf), "STEPS:%u | MORPH:%.2f | RM:%.1fm",
                                   anim_events_fired, w0, root_motion_dist);
                     albl->text = buf;
+                }
+            }
+            if (r.ui_context() != nullptr && r.scripts() && sanctum_gate_ent.is_valid() && r.world().is_alive(sanctum_gate_ent)) {
+                const auto watch = r.scripts()->inspect_entity_variables(r.world(), sanctum_gate_ent);
+                float cur_charge = 0.0f;
+                bool cur_unlocked = false;
+                for (const auto& w : watch) {
+                    if (w.name == "charge") cur_charge = w.float_val;
+                    if (w.name == "unlocked") cur_unlocked = w.bool_val;
+                }
+                if (auto* blbl = r.ui().tree().get(bp_label)) {
+                    char buf[96]{};
+                    if (cur_unlocked) {
+                        std::snprintf(buf, sizeof(buf), "BP SANCTUM: UNLOCKED (100%%)");
+                        blbl->style.text_color = ui::UiColor::from_rgba8(120, 255, 175, 255);
+                    } else {
+                        std::snprintf(buf, sizeof(buf), "BP SANCTUM: CHARGING (%d%%)",
+                                      static_cast<int>(std::clamp(cur_charge * 100.0f, 0.0f, 100.0f)));
+                        blbl->style.text_color = ui::UiColor::from_rgba8(140, 230, 255, 255);
+                    }
+                    blbl->text = buf;
                 }
             }
         };
@@ -2086,6 +2127,17 @@ int main(int argc, char** argv) {
             mp_final_stats = mp_server.stats();
             mp_server.shutdown();
         }
+        if (rt.scripts()) {
+            bp_scripts_loaded = rt.scripts()->vm_script_count();
+            if (sanctum_gate_ent.is_valid() && rt.world().is_alive(sanctum_gate_ent)) {
+                for (const auto& w : rt.scripts()->inspect_entity_variables(rt.world(), sanctum_gate_ent)) {
+                    if (w.name == "ticks") bp_ticks = w.float_val;
+                    if (w.name == "charge") bp_charge = w.float_val;
+                    if (w.name == "unlocked") bp_unlocked = w.bool_val;
+                    if (w.name == "gate_y") bp_gate_y = w.float_val;
+                }
+            }
+        }
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
         rt.set_crowd_manager(nullptr);
@@ -2116,7 +2168,8 @@ int main(int argc, char** argv) {
         "cloth_hair=%s | cloth_verts=%u | hair_strands=%u | cloth_hair_ms=%.3f | "
         "clouds_atmo=%s | clouds=%s | clouds_atmo_ms=%.3f | "
         "mp_stress=%s | mp_shards=%u | mp_clients=%u | mp_entities=%u | mp_handoffs=%llu | "
-        "mp_lag_hits=%llu/%llu | mp_bw=%.1f/%.1f<=%.1fkbps | mp_ok=%s | live_bytes=%llu\n",
+        "mp_lag_hits=%llu/%llu | mp_bw=%.1f/%.1f<=%.1fkbps | mp_ok=%s | "
+        "bp_scripts=%zu | bp_ticks=%.0f | bp_charge=%.2f | bp_unlocked=%s | bp_gate_y=%.2f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -2211,6 +2264,11 @@ int main(int argc, char** argv) {
         mp_final_stats.peak_client_kbps,
         mp_final_stats.budget_kbps_cap,
         mp_final_stats.budget_compliant ? "true" : "false",
+        bp_scripts_loaded,
+        static_cast<double>(bp_ticks),
+        static_cast<double>(bp_charge),
+        bp_unlocked ? "true" : "false",
+        static_cast<double>(bp_gate_y),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

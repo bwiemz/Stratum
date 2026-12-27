@@ -600,12 +600,24 @@ Status EditorApp::enter_play_mode() {
     play_snapshot_.timeline_path = timeline_path_;
     play_snapshot_.timeline_loaded = timeline_loaded_;
     play_snapshot_.timeline_scrub_time_sec = timeline_scrub_time_sec_;
+    play_snapshot_.blueprint_graph = blueprint_graph_;
+    play_snapshot_.blueprint_path = blueprint_path_;
+    play_snapshot_.blueprint_preview_entity = blueprint_preview_entity_;
+    play_snapshot_.blueprint_graph_loaded = blueprint_graph_loaded_;
     play_snapshot_.vp_target = viewport_.target;
     play_snapshot_.vp_yaw = viewport_.yaw;
     play_snapshot_.vp_pitch = viewport_.pitch;
     play_snapshot_.vp_dist = viewport_.distance;
     play_snapshot_.was_dirty = sync_.is_dirty();
     play_snapshot_.active = true;
+
+    blueprint_debugger_.reset_trace();
+    if (blueprint_graph_loaded_) {
+        (void)compile_and_bind_blueprint(blueprint_graph_);
+    }
+    if (runtime_.scripts()) {
+        runtime_.scripts()->set_debugger(&blueprint_debugger_);
+    }
 
     undo_stack_.set_locked(true);
     runtime_.physics().reset_accumulator();
@@ -658,6 +670,10 @@ Status EditorApp::stop_play_mode() {
     runtime_.clock().set_paused(true);
     runtime_.clock().reset_accumulator();
     runtime_.physics().reset_accumulator();
+    if (runtime_.scripts()) {
+        runtime_.scripts()->set_debugger(nullptr);
+    }
+    blueprint_debugger_.reset_trace();
 
     PlayModeSnapshot snap = std::move(play_snapshot_);
     play_snapshot_ = PlayModeSnapshot{};
@@ -736,6 +752,11 @@ Status EditorApp::stop_play_mode() {
         if (timeline_loaded_) {
             (void)sync_timeline_to_runtime(false);
         }
+
+        blueprint_graph_ = std::move(snap.blueprint_graph);
+        blueprint_path_ = std::move(snap.blueprint_path);
+        blueprint_preview_entity_ = std::move(snap.blueprint_preview_entity);
+        blueprint_graph_loaded_ = snap.blueprint_graph_loaded;
     }
 
     status_message_ = "Stopped Play mode";
@@ -1558,6 +1579,10 @@ void EditorApp::build_toolbar_ui() {
         set_timeline_editor_visible(!timeline_editor_visible_);
     }
     x += 78.0f;
+    if (ui_.button("tb_blueprint", "Blueprint", x, 4.0f, 76.0f, 24.0f, blueprint_editor_visible_)) {
+        set_blueprint_editor_visible(!blueprint_editor_visible_);
+    }
+    x += 82.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -2383,6 +2408,7 @@ void EditorApp::build_ui() {
     build_material_graph_ui();
     build_anim_graph_ui();
     build_timeline_ui();
+    build_blueprint_ui();
     build_plugin_panels_ui();
     build_profiler_overlay_ui();
 
@@ -2801,6 +2827,15 @@ void EditorApp::shutdown() noexcept {
     timeline_sequence_ = scene::SequenceDocument{};
     timeline_path_.clear();
     timeline_scrub_time_sec_ = 0.0f;
+    blueprint_editor_visible_ = false;
+    blueprint_graph_loaded_ = false;
+    blueprint_graph_ = scripting::BlueprintGraph{};
+    blueprint_path_.clear();
+    blueprint_preview_entity_.clear();
+    active_blueprint_script_id_ = 0u;
+    blueprint_graph_canvas_.reset_view();
+    blueprint_drag_merge_token_ = 0u;
+    blueprint_debugger_.clear();
     initialized_ = false;
 }
 
@@ -4385,6 +4420,541 @@ Result<scene::JsonValue> EditorApp::apply_scene_patch(const scene::JsonValue& ar
     out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
     out.set("diff", std::move(built->diff));
     return out;
+}
+
+// ============================================================================
+// Rank 34 Visual Gameplay Blueprint Editor Panel (`[Blueprint]`)
+// ============================================================================
+
+void EditorApp::set_blueprint_editor_visible(bool visible) noexcept {
+    blueprint_editor_visible_ = visible;
+    if (visible && !blueprint_graph_loaded_) {
+        (void)open_blueprint_from_selected();
+    }
+}
+
+ecs::Entity EditorApp::resolve_blueprint_preview_entity() const noexcept {
+    if (!blueprint_preview_entity_.empty()) {
+        if (auto it = runtime_.entity_map().entities.find(blueprint_preview_entity_);
+            it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+            return it->second;
+        }
+    }
+    if (selected_entity_.is_valid() && runtime_.world().is_alive(selected_entity_)) {
+        return selected_entity_;
+    }
+    for (const auto& [name, e] : runtime_.entity_map().entities) {
+        (void)name;
+        if (runtime_.world().is_alive(e) && runtime_.world().get<ecs::ScriptComponent>(e) != nullptr) {
+            return e;
+        }
+    }
+    if (!runtime_.entity_map().entities.empty()) {
+        const ecs::Entity first = runtime_.entity_map().entities.begin()->second;
+        if (runtime_.world().is_alive(first)) return first;
+    }
+    return ecs::Entity::null();
+}
+
+Status EditorApp::compile_and_bind_blueprint(const scripting::BlueprintGraph& graph) {
+    auto prog = scripting::compile_blueprint(graph);
+    if (!prog) {
+        status_message_ = "Blueprint compile failed: " + prog.error().message;
+        return std::unexpected(prog.error());
+    }
+    scripting::ScriptSystem& scripts = runtime_.ensure_scripts();
+    const std::string key = !blueprint_path_.empty() ? blueprint_path_.string() : ("bp://" + graph.name);
+    const uint64_t sid = scripting::ScriptSystem::compute_script_id(key);
+    const ecs::Entity target = resolve_blueprint_preview_entity();
+    if (target.is_valid()) {
+        scripts.unbind_entity(runtime_.world(), target);
+    }
+    if (scripts.get_vm_program(sid) != nullptr) {
+        scripts.unload_script(sid);
+    }
+    auto rsid = scripts.register_script(key, std::move(*prog), blueprint_path_);
+    if (!rsid) {
+        return std::unexpected(rsid.error());
+    }
+    active_blueprint_script_id_ = *rsid;
+    if (target.is_valid()) {
+        if (auto st = scripts.bind_entity(runtime_.world(), target, active_blueprint_script_id_); !st) {
+            return st;
+        }
+    }
+    scripts.set_debugger(&blueprint_debugger_);
+    return {};
+}
+
+Status EditorApp::open_blueprint(const std::filesystem::path& stbp_path, std::string_view entity_name) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    auto gres = scripting::load_stbp(stbp_path);
+    if (!gres) {
+        status_message_ = "Blueprint load failed: " + gres.error().message;
+        return std::unexpected(gres.error());
+    }
+    if (auto vst = scripting::validate_blueprint_graph(*gres); !vst) {
+        status_message_ = "Blueprint invalid: " + vst.error().message;
+        return vst;
+    }
+    blueprint_graph_ = std::move(*gres);
+    blueprint_path_ = stbp_path;
+    blueprint_preview_entity_ = entity_name.empty() ? selected_entity_name_ : std::string(entity_name);
+    blueprint_graph_loaded_ = true;
+    blueprint_graph_canvas_.reset_view();
+    if (is_in_play_mode()) {
+        (void)compile_and_bind_blueprint(blueprint_graph_);
+    }
+    status_message_ = "Opened Blueprint: " + blueprint_graph_.name;
+    return {};
+}
+
+Status EditorApp::open_blueprint_from_selected() {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    // Try selected entity's attached .stbp script first
+    const std::string target_name = selected_entity_name_;
+    if (!target_name.empty()) {
+        if (const scene::SceneEntity* se = find_doc_entity(target_name);
+            se && se->script && !se->script->uri.empty()) {
+            std::filesystem::path p(se->script->uri);
+            if (!p.is_absolute()) {
+                p = scene_base_dir() / p;
+            }
+            if (std::filesystem::exists(p) && p.extension() == ".stbp") {
+                return open_blueprint(p, target_name);
+            }
+        }
+    }
+    // Fall back to any entity in the scene with a .stbp script
+    for (const scene::SceneEntity& se : scene_doc().entities) {
+        if (se.script && !se.script->uri.empty()) {
+            std::filesystem::path p(se.script->uri);
+            if (!p.is_absolute()) p = scene_base_dir() / p;
+            if (std::filesystem::exists(p) && p.extension() == ".stbp") {
+                return open_blueprint(p, se.name);
+            }
+        }
+    }
+    // Otherwise create an in-memory default Blueprint graph ready for visual editing
+    blueprint_graph_ = scripting::make_default_blueprint_graph(
+        target_name.empty() ? "SceneBlueprint" : (target_name + "_BP"));
+    blueprint_path_.clear();
+    blueprint_preview_entity_ = target_name;
+    blueprint_graph_loaded_ = true;
+    blueprint_graph_canvas_.reset_view();
+    status_message_ = "Created Blueprint: " + blueprint_graph_.name;
+    return {};
+}
+
+Status EditorApp::apply_blueprint_edit(const scripting::BlueprintGraph& next_graph,
+                                       std::string_view label,
+                                       uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot edit Blueprint during Play mode"));
+    }
+    if (auto vst = scripting::validate_blueprint_graph(next_graph); !vst) {
+        status_message_ = "Blueprint rejected: " + vst.error().message;
+        return vst;
+    }
+
+    const bool prev_loaded = blueprint_graph_loaded_;
+    const scripting::BlueprintGraph prev_graph = prev_loaded ? blueprint_graph_ : scripting::make_default_blueprint_graph();
+    blueprint_graph_loaded_ = true;
+
+    auto cmd = std::make_unique<ModifyBlueprintGraphCommand>(
+        &blueprint_graph_,
+        prev_graph,
+        next_graph,
+        std::string(label),
+        merge_token,
+        [](const scripting::BlueprintGraph& applied) -> Status {
+            auto prog = scripting::compile_blueprint(applied);
+            if (!prog) return std::unexpected(prog.error());
+            return {};
+        });
+
+    auto ctx = make_command_context();
+    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+        if (!prev_loaded) {
+            blueprint_graph_loaded_ = false;
+            blueprint_graph_ = scripting::BlueprintGraph{};
+        }
+        status_message_ = "Blueprint edit failed: " + st.error().message;
+        return st;
+    }
+    status_message_ = std::string(label);
+    return {};
+}
+
+Status EditorApp::save_blueprint(const std::filesystem::path& out_path) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot save Blueprint during Play mode"));
+    }
+    if (!blueprint_graph_loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No Blueprint loaded"));
+    }
+    const std::filesystem::path target = out_path.empty() ? blueprint_path_ : out_path;
+    if (target.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No Blueprint save path specified"));
+    }
+    if (auto st = scripting::save_stbp(target, blueprint_graph_); !st) {
+        status_message_ = "Blueprint save failed: " + st.error().message;
+        return st;
+    }
+    blueprint_path_ = target;
+    status_message_ = "Saved Blueprint: " + target.filename().string();
+    return {};
+}
+
+bool EditorApp::toggle_blueprint_breakpoint(uint32_t node_id) {
+    const bool set = blueprint_debugger_.toggle_breakpoint(node_id);
+    status_message_ = set ? ("Breakpoint set on N" + std::to_string(node_id))
+                          : ("Breakpoint cleared on N" + std::to_string(node_id));
+    return set;
+}
+
+void EditorApp::blueprint_resume() {
+    blueprint_debugger_.resume();
+    if (is_in_play_mode() && runtime_.scripts()) {
+        runtime_.scripts()->continue_paused_instances(
+            runtime_.world(), runtime_.physics(), runtime_.input(), runtime_.audio(), 1.0f / 60.0f);
+    }
+    status_message_ = "Blueprint resumed";
+}
+
+void EditorApp::blueprint_step_over() {
+    blueprint_debugger_.step_over();
+    if (is_in_play_mode() && runtime_.scripts()) {
+        runtime_.scripts()->continue_paused_instances(
+            runtime_.world(), runtime_.physics(), runtime_.input(), runtime_.audio(), 1.0f / 60.0f);
+    }
+    status_message_ = blueprint_debugger_.is_paused()
+                          ? ("Blueprint paused @ N" + std::to_string(blueprint_debugger_.paused_node_id()))
+                          : "Blueprint step completed";
+}
+
+std::vector<scripting::BlueprintWatchEntry> EditorApp::blueprint_variable_watch() const {
+    if (!runtime_.scripts()) {
+        return {};
+    }
+    const ecs::Entity ent = resolve_blueprint_preview_entity();
+    if (!ent.is_valid()) {
+        return {};
+    }
+    return runtime_.scripts()->inspect_entity_variables(runtime_.world(), ent);
+}
+
+void EditorApp::build_blueprint_ui() {
+    if (!blueprint_editor_visible_) {
+        return;
+    }
+    if (!blueprint_graph_loaded_) {
+        (void)open_blueprint_from_selected();
+    }
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::max(380.0f, vp.w - 16.0f);
+    const float ph = std::max(240.0f, vp.h * 0.62f);
+    const float px = vp.x + 8.0f;
+    const float py = vp.y + vp.h - ph - 8.0f;
+
+    const char* mode_tag = blueprint_debugger_.is_paused()
+                               ? "PAUSED"
+                               : (is_in_play_mode() ? "LIVE" : "EDIT");
+    const std::string title = std::format(
+        "Blueprint: {} [{}] ({}N / {}L | Active: {} | BPs: {})",
+        blueprint_graph_.name, mode_tag,
+        blueprint_graph_.nodes.size(), blueprint_graph_.links.size(),
+        blueprint_debugger_.active_nodes().size(),
+        blueprint_debugger_.breakpoints().size());
+    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(16, 20, 28, 246));
+
+    const float bar_y = py + 26.0f;
+    float bx = px + 8.0f;
+    const bool locked = is_in_play_mode();
+
+    auto next_node_id = [&]() -> uint32_t {
+        uint32_t mx = 0u;
+        for (const scripting::BlueprintNode& n : blueprint_graph_.nodes) {
+            mx = std::max(mx, n.id);
+        }
+        return mx + 1u;
+    };
+
+    auto add_quick_bp = [&](const char* id, const char* lbl, scripting::BlueprintNodeKind kind) {
+        if (ui_.button(id, lbl, bx, bar_y, 64.0f, 20.0f) && !locked) {
+            scripting::BlueprintGraph next = blueprint_graph_;
+            scripting::BlueprintNode nn{};
+            nn.id = next_node_id();
+            nn.kind = kind;
+            nn.title = std::string(scripting::blueprint_node_kind_name(kind));
+            nn.pos = Float2{90.0f + static_cast<float>((nn.id % 5u) * 55u),
+                            50.0f + static_cast<float>((nn.id % 4u) * 40u)};
+            if (kind == scripting::BlueprintNodeKind::FloatMath) nn.op = "add";
+            if (kind == scripting::BlueprintNodeKind::Compare) nn.op = "gt";
+            if ((kind == scripting::BlueprintNodeKind::GetVar || kind == scripting::BlueprintNodeKind::SetVar) &&
+                !next.variables.empty()) {
+                nn.str_param = next.variables.front().name;
+            }
+            if (kind == scripting::BlueprintNodeKind::Log) nn.str_param = "Blueprint tick";
+            next.nodes.push_back(std::move(nn));
+            (void)apply_blueprint_edit(next, std::string("Add ") + lbl);
+        }
+        bx += 68.0f;
+    };
+
+    add_quick_bp("bp_add_br", "+Branch", scripting::BlueprintNodeKind::Branch);
+    add_quick_bp("bp_add_ma", "+Math", scripting::BlueprintNodeKind::FloatMath);
+    add_quick_bp("bp_add_gv", "+GetVar", scripting::BlueprintNodeKind::GetVar);
+    add_quick_bp("bp_add_sv", "+SetVar", scripting::BlueprintNodeKind::SetVar);
+    add_quick_bp("bp_add_lg", "+Log", scripting::BlueprintNodeKind::Log);
+
+    if (ui_.button("bp_del", "-Del", bx, bar_y, 42.0f, 20.0f) && !locked &&
+        !blueprint_graph_canvas_.selected_nodes().empty()) {
+        scripting::BlueprintGraph next = blueprint_graph_;
+        const auto removed = blueprint_graph_canvas_.selected_nodes();
+        std::erase_if(next.nodes, [&](const scripting::BlueprintNode& n) { return removed.contains(n.id); });
+        std::erase_if(next.links, [&](const scripting::BlueprintLink& l) {
+            return removed.contains(l.from_node) || removed.contains(l.to_node);
+        });
+        blueprint_graph_canvas_.clear_selection();
+        (void)apply_blueprint_edit(next, "Delete Blueprint Node");
+    }
+    bx += 48.0f;
+
+    if (ui_.button("bp_toggle_bp", "BP", bx, bar_y, 34.0f, 20.0f, !blueprint_debugger_.breakpoints().empty())) {
+        if (!blueprint_graph_canvas_.selected_nodes().empty()) {
+            (void)toggle_blueprint_breakpoint(*blueprint_graph_canvas_.selected_nodes().begin());
+        }
+    }
+    bx += 38.0f;
+
+    if (ui_.button("bp_resume", "Resume", bx, bar_y, 56.0f, 20.0f, blueprint_debugger_.is_paused())) {
+        blueprint_resume();
+    }
+    bx += 60.0f;
+
+    if (ui_.button("bp_step", "Step", bx, bar_y, 44.0f, 20.0f, blueprint_debugger_.is_paused())) {
+        blueprint_step_over();
+    }
+
+    if (!blueprint_path_.empty() && ui_.button("bp_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
+        (void)save_blueprint();
+    }
+    if (ui_.button("bp_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
+        blueprint_editor_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+
+    // Live Variable Watch strip
+    const float watch_h = 22.0f;
+    const float watch_y = bar_y + 24.0f;
+    ui_.add_rect_filled(px + 6.0f, watch_y, pw - 12.0f, watch_h - 2.0f, pack_rgba(22, 28, 38, 240));
+    std::string watch_line = "WATCH: ";
+    const auto watch_entries = blueprint_variable_watch();
+    if (watch_entries.empty()) {
+        for (size_t i = 0; i < blueprint_graph_.variables.size() && i < 6u; ++i) {
+            const auto& v = blueprint_graph_.variables[i];
+            if (i > 0u) watch_line += " | ";
+            if (v.type == scripting::BlueprintPinType::Bool) {
+                watch_line += v.name + "=" + (v.default_value.bool_val ? "true" : "false");
+            } else if (v.type == scripting::BlueprintPinType::Int) {
+                watch_line += v.name + "=" + std::to_string(v.default_value.int_val);
+            } else if (v.type == scripting::BlueprintPinType::Float) {
+                watch_line += std::format("{}={:.2f}", v.name, v.default_value.float_val);
+            } else {
+                watch_line += v.name;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < watch_entries.size() && i < 6u; ++i) {
+            const auto& w = watch_entries[i];
+            if (i > 0u) watch_line += " | ";
+            if (w.type == scripting::BlueprintPinType::Bool) {
+                watch_line += w.name + "=" + (w.bool_val ? "true" : "false");
+            } else if (w.type == scripting::BlueprintPinType::Int) {
+                watch_line += w.name + "=" + std::to_string(w.int_val);
+            } else if (w.type == scripting::BlueprintPinType::Float) {
+                watch_line += std::format("{}={:.2f}", w.name, w.float_val);
+            } else if (w.type == scripting::BlueprintPinType::Vec3) {
+                watch_line += std::format("{}=({:.1f},{:.1f},{:.1f})", w.name, w.vec3_val.x, w.vec3_val.y, w.vec3_val.z);
+            } else {
+                watch_line += w.name + "=" + w.string_val;
+            }
+        }
+    }
+    ui_.add_text(px + 12.0f, watch_y + 5.0f, watch_line, pack_rgba(165, 235, 210, 255), 0.95f);
+
+    auto pin_color = [](scripting::BlueprintPinType pt) noexcept -> uint32_t {
+        switch (pt) {
+            case scripting::BlueprintPinType::Exec:   return pack_rgba(248, 250, 255, 255); // White Exec flow
+            case scripting::BlueprintPinType::Bool:   return pack_rgba(235, 78, 88, 255);
+            case scripting::BlueprintPinType::Int:    return pack_rgba(68, 215, 210, 255);
+            case scripting::BlueprintPinType::Float:  return pack_rgba(95, 225, 118, 255);
+            case scripting::BlueprintPinType::Vec3:   return pack_rgba(248, 196, 68, 255);
+            case scripting::BlueprintPinType::String: return pack_rgba(232, 118, 215, 255);
+            case scripting::BlueprintPinType::Entity: return pack_rgba(95, 162, 255, 255);
+        }
+        return pack_rgba(200, 210, 225, 255);
+    };
+
+    std::vector<NodeGraphNodeView> node_views;
+    node_views.reserve(blueprint_graph_.nodes.size());
+    for (const scripting::BlueprintNode& n : blueprint_graph_.nodes) {
+        const bool is_active = blueprint_debugger_.was_node_executed(n.id);
+        const bool is_paused_here = blueprint_debugger_.is_paused() && (blueprint_debugger_.paused_node_id() == n.id);
+        const bool has_bp = blueprint_debugger_.has_breakpoint(n.id);
+
+        NodeGraphNodeView nv{};
+        nv.id = n.id;
+        std::string disp_title = n.title.empty() ? std::string(scripting::blueprint_node_kind_name(n.kind)) : n.title;
+        if (has_bp) disp_title = "[BP] " + disp_title;
+        nv.title = std::move(disp_title);
+        nv.subtitle = std::string(scripting::blueprint_node_kind_name(n.kind));
+        nv.pos = n.pos;
+
+        if (is_paused_here) {
+            nv.header_color = pack_rgba(225, 145, 28, 255);
+            nv.border_color = pack_rgba(255, 200, 55, 255);
+            nv.border_width = 3.5f;
+        } else if (is_active) {
+            nv.header_color = pack_rgba(40, 172, 98, 255);
+            nv.border_color = pack_rgba(78, 255, 152, 255);
+            nv.border_width = 3.0f;
+        } else if (scripting::is_blueprint_event_node(n.kind)) {
+            nv.header_color = pack_rgba(166, 52, 64, 255);
+        } else if (n.kind == scripting::BlueprintNodeKind::GetVar || n.kind == scripting::BlueprintNodeKind::SetVar) {
+            nv.header_color = pack_rgba(122, 74, 164, 255);
+        } else if (scripting::is_blueprint_pure_node(n.kind)) {
+            nv.header_color = pack_rgba(44, 124, 128, 255);
+        } else {
+            nv.header_color = pack_rgba(52, 102, 172, 255);
+        }
+
+        const auto pins = scripting::describe_blueprint_node_pins(blueprint_graph_, n);
+        for (const scripting::BlueprintPinDesc& p : pins) {
+            NodeGraphPinView pv{};
+            pv.name = p.name;
+            pv.label = p.name;
+            pv.type_id = static_cast<uint32_t>(p.type);
+            pv.color = pin_color(p.type);
+            pv.is_output = p.is_output;
+            if (p.is_output) nv.outputs.push_back(std::move(pv));
+            else nv.inputs.push_back(std::move(pv));
+        }
+        const size_t max_rows = std::max(nv.inputs.size(), nv.outputs.size());
+        nv.size = Float2{184.0f, std::max(68.0f, NodeGraphCanvas::kHeaderHeight + 10.0f + static_cast<float>(max_rows) * NodeGraphCanvas::kPinRowHeight)};
+        node_views.push_back(std::move(nv));
+    }
+
+    std::vector<NodeGraphLinkView> link_views;
+    link_views.reserve(blueprint_graph_.links.size());
+    for (size_t i = 0; i < blueprint_graph_.links.size(); ++i) {
+        const scripting::BlueprintLink& lk = blueprint_graph_.links[i];
+        const bool live_wire = blueprint_debugger_.was_node_executed(lk.from_node) &&
+                               blueprint_debugger_.was_node_executed(lk.to_node);
+        uint32_t col = pack_rgba(248, 250, 255, 240);
+        if (!lk.is_exec) {
+            scripting::BlueprintPinDesc fp{};
+            if (scripting::find_blueprint_pin(blueprint_graph_, lk.from_node, lk.from_pin, true, fp)) {
+                col = pin_color(fp.type);
+            }
+        } else if (live_wire) {
+            col = pack_rgba(95, 255, 175, 255); // Live illuminated Exec wire!
+        }
+        link_views.push_back(NodeGraphLinkView{
+            static_cast<uint32_t>(i + 1u),
+            lk.from_node, lk.from_pin,
+            lk.to_node, lk.to_pin,
+            col
+        });
+    }
+
+    NodeGraphCallbacks cbs{};
+    cbs.can_connect = [this](uint32_t from_n, std::string_view from_p,
+                             uint32_t to_n, std::string_view to_p) -> bool {
+        scripting::BlueprintPinDesc fp{};
+        scripting::BlueprintPinDesc tp{};
+        if (!scripting::find_blueprint_pin(blueprint_graph_, from_n, from_p, true, fp) ||
+            !scripting::find_blueprint_pin(blueprint_graph_, to_n, to_p, false, tp)) {
+            return false;
+        }
+        if (fp.type != tp.type) {
+            return false;
+        }
+        const bool is_exec = (fp.type == scripting::BlueprintPinType::Exec);
+        if (!is_exec && scripting::would_create_blueprint_data_cycle(blueprint_graph_, from_n, to_n)) {
+            return false;
+        }
+        scripting::BlueprintGraph cand = blueprint_graph_;
+        if (!is_exec) {
+            std::erase_if(cand.links, [&](const scripting::BlueprintLink& l) {
+                return !l.is_exec && l.to_node == to_n && l.to_pin == to_p;
+            });
+        }
+        cand.links.push_back(scripting::BlueprintLink{from_n, std::string(from_p), to_n, std::string(to_p), is_exec});
+        return static_cast<bool>(scripting::validate_blueprint_graph(cand));
+    };
+
+    const UiRect canvas_rect{px + 6.0f, watch_y + watch_h + 2.0f, pw - 12.0f, std::max(90.0f, ph - 58.0f - watch_h)};
+    const NodeGraphInteraction inter = blueprint_graph_canvas_.draw_and_update(
+        ui_, runtime_.input(), canvas_rect, node_views, link_views, cbs, locked);
+
+    if (!locked) {
+        if (inter.nodes_moved && !inter.moved_nodes.empty()) {
+            if (blueprint_drag_merge_token_ == 0u) {
+                blueprint_drag_merge_token_ = undo_stack_.begin_merge_group();
+            }
+            scripting::BlueprintGraph next = blueprint_graph_;
+            for (const auto& [nid, new_pos] : inter.moved_nodes) {
+                if (scripting::BlueprintNode* n = next.find_node(nid)) {
+                    n->pos = new_pos;
+                }
+            }
+            (void)apply_blueprint_edit(next, "Move Blueprint Node", blueprint_drag_merge_token_);
+        }
+        if (inter.drag_finished) {
+            blueprint_drag_merge_token_ = 0u;
+            undo_stack_.end_merge_group();
+        }
+        if (inter.link_created) {
+            scripting::BlueprintPinDesc fp{};
+            const bool found = scripting::find_blueprint_pin(
+                blueprint_graph_, inter.new_link_from_node, inter.new_link_from_pin, true, fp);
+            const bool is_exec = found && (fp.type == scripting::BlueprintPinType::Exec);
+            scripting::BlueprintGraph next = blueprint_graph_;
+            if (!is_exec) {
+                std::erase_if(next.links, [&](const scripting::BlueprintLink& l) {
+                    return !l.is_exec && l.to_node == inter.new_link_to_node && l.to_pin == inter.new_link_to_pin;
+                });
+            }
+            next.links.push_back(scripting::BlueprintLink{
+                inter.new_link_from_node, inter.new_link_from_pin,
+                inter.new_link_to_node, inter.new_link_to_pin,
+                is_exec
+            });
+            (void)apply_blueprint_edit(next, is_exec ? "Connect Exec Wire" : "Connect Data Wire");
+        } else if (inter.link_rejected) {
+            status_message_ = "Blueprint wire rejected (type mismatch or data cycle)";
+        } else if (inter.link_deleted && inter.deleted_link_id >= 1u &&
+                   inter.deleted_link_id <= blueprint_graph_.links.size()) {
+            scripting::BlueprintGraph next = blueprint_graph_;
+            next.links.erase(next.links.begin() + static_cast<ptrdiff_t>(inter.deleted_link_id - 1u));
+            (void)apply_blueprint_edit(next, "Disconnect Blueprint Wire");
+        }
+    }
+
+    ui_.end_panel();
 }
 
 } // namespace stratum::editor

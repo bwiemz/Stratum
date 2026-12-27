@@ -70,7 +70,10 @@ std::filesystem::path resolve_runtime_asset_root(const std::filesystem::path& di
 }
 
 bool is_native_script_module(std::string_view kind, const std::filesystem::path& path) noexcept {
-    if (kind == "vm" || kind == "script" || kind == "stscript") {
+    if (kind == "vm" || kind == "script" || kind == "stscript" || kind == "blueprint" || kind == "stbp") {
+        return false;
+    }
+    if (path.extension() == ".stbp" || path.extension() == ".stscript") {
         return false;
     }
     return kind == "module" || kind == "native" ||
@@ -537,9 +540,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
 
     // 3. Scripting subsystem (preserves VM variables via `preserve_from` on ReconcileInPlace)
     if (config_.enable_scripts && !staged.scripts.empty()) {
-        if (!scripts_) {
-            scripts_ = std::make_unique<scripting::ScriptSystem>();
-        }
+        (void)ensure_scripts();
 
         if (mode == SceneTransitionMode::ReconcileInPlace) {
             // Unload opposite script kind before load/register when a URI switches vm <-> module
@@ -1346,9 +1347,7 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
 
         // 3. Bind streamed VM & native module scripts
         if (config_.enable_scripts && !script_list.empty()) {
-            if (!scripts_) {
-                scripts_ = std::make_unique<scripting::ScriptSystem>();
-            }
+            (void)ensure_scripts();
             for (const auto& b : script_list) {
                 const uint64_t sid = scripting::ScriptSystem::compute_script_id(b.uri);
                 const std::filesystem::path p = resolve_uri_path(
@@ -2723,6 +2722,27 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
         physics_.sync_to_ecs(world_);
 
+        if (scripts_) {
+            for (const physics::ContactEvent& ev : physics_.last_step_events()) {
+                if (ev.type != physics::ContactEventType::Enter) continue;
+                if (ev.is_trigger) {
+                    if (ev.entity_a.is_valid()) {
+                        scripts_->dispatch_trigger_enter(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_a, ev.entity_b, fixed_dt);
+                    }
+                    if (ev.entity_b.is_valid()) {
+                        scripts_->dispatch_trigger_enter(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_b, ev.entity_a, fixed_dt);
+                    }
+                } else {
+                    if (ev.entity_a.is_valid()) {
+                        scripts_->dispatch_collision(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_a, ev.entity_b, ev.impulse, fixed_dt);
+                    }
+                    if (ev.entity_b.is_valid()) {
+                        scripts_->dispatch_collision(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_b, ev.entity_a, ev.impulse, fixed_dt);
+                    }
+                }
+            }
+        }
+
         if (hooks_.on_post_physics) {
             hooks_.on_post_physics(*this, fixed_dt);
         }
@@ -2940,6 +2960,99 @@ Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
                                           "Renderer is not initialized for dump_ppm"));
     }
     return renderer_.dump_ppm(out_path);
+}
+
+scripting::ScriptSystem& EngineRuntime::ensure_scripts() {
+    if (!scripts_) {
+        scripts_ = std::make_unique<scripting::ScriptSystem>();
+        scripting::ScriptSystem::BlueprintRuntimeHooks bph{};
+        bph.on_particle_burst = [this](ecs::Entity target, std::string_view target_name, uint32_t count) -> bool {
+            ecs::Entity e = target;
+            if ((!e.is_valid() || !world_.is_alive(e)) && !target_name.empty()) {
+                if (auto it = entity_map_.entities.find(std::string(target_name)); it != entity_map_.entities.end()) {
+                    e = it->second;
+                }
+            }
+            if (!e.is_valid() || !world_.is_alive(e)) return false;
+            trigger_particle_burst(e, count);
+            return true;
+        };
+        bph.on_set_anim_param = [this](ecs::Entity target, std::string_view param_name, uint8_t param_type, float value) -> bool {
+            if (!anim_ || !target.is_valid() || !world_.is_alive(target)) return false;
+            auto* ag = anim_->get_anim_graph(target);
+            if (!ag) return false;
+            if (param_type == 1u) return ag->set_bool(param_name, value != 0.0f);
+            if (param_type == 2u) return ag->set_int(param_name, static_cast<int32_t>(std::llround(value)));
+            if (param_type == 3u) return ag->set_trigger(param_name);
+            return ag->set_float(param_name, value);
+        };
+        bph.on_spawn_prefab = [this](std::string_view uri, Float3 pos) -> ecs::Entity {
+            if (uri.empty()) return ecs::Entity::null();
+            const std::filesystem::path resolved_path = resolve_uri_path(
+                std::string(uri), scene_base_dir_, assets_.asset_database());
+            std::error_code ec;
+            if (std::filesystem::exists(resolved_path, ec) &&
+                std::filesystem::is_regular_file(resolved_path, ec) &&
+                resolved_path.extension() == ".stprefab") {
+                scene::SceneDocument tmp_doc{};
+                tmp_doc.name = "BlueprintPrefabSpawn";
+                scene::ScenePrefabInstance pinst{};
+                pinst.name = resolved_path.stem().string() + "_bp" + std::to_string(++prefab_spawn_seq_);
+                pinst.prefab_uri = resolved_path.string();
+                pinst.pos = pos;
+                tmp_doc.prefab_instances.push_back(std::move(pinst));
+
+                if (auto staged = scene::StagedScene::stage_document(
+                        tmp_doc, assets_, resolved_path.parent_path(), false); staged) {
+                    const auto& edoc = staged->expanded_document();
+                    const auto& res = staged->resolved_entities();
+                    std::unordered_map<std::string, ecs::Entity> spawned_map;
+                    spawned_map.reserve(edoc.entities.size());
+                    ecs::Entity root = ecs::Entity::null();
+
+                    for (size_t i = 0; i < edoc.entities.size(); ++i) {
+                        const scene::SceneEntity& se = edoc.entities[i];
+                        const ecs::Entity e = world_.create_entity();
+                        scene::StagedScene::apply_entity_components(se, res[i], world_, e, &entity_map_);
+                        spawned_map.emplace(se.name, e);
+                        if (!se.name.empty()) {
+                            entity_map_.entities[se.name] = e;
+                        }
+                        if (!root.is_valid() && se.parent.empty()) {
+                            root = e;
+                        }
+                    }
+                    if (!root.is_valid() && !edoc.entities.empty()) {
+                        root = spawned_map.at(edoc.entities.front().name);
+                    }
+                    for (const scene::SceneEntity& se : edoc.entities) {
+                        if (se.parent.empty()) continue;
+                        auto cit = spawned_map.find(se.name);
+                        auto pit = spawned_map.find(se.parent);
+                        if (cit != spawned_map.end() && pit != spawned_map.end()) {
+                            ecs::attach_child(world_, cit->second, pit->second);
+                        }
+                    }
+                    staged->mark_committed();
+                    ecs::propagate_transforms(world_);
+                    physics_.sync_from_ecs(world_);
+                    return root;
+                }
+            }
+            ecs::Entity e = world_.create_entity();
+            ecs::TransformComponent tf{};
+            tf.position = pos;
+            tf.world_matrix = Mat4::trs(Vec3(pos), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+            tf.dirty = false;
+            world_.add_component<ecs::TransformComponent>(e, tf);
+            ecs::NameComponent nc{};
+            nc.set_name(uri);
+            world_.add_component<ecs::NameComponent>(e, nc);
+            return e;
+        };
+        scripts_->set_blueprint_hooks(std::move(bph));
+    }
+    return *scripts_;
 }
 
 void EngineRuntime::trigger_particle_burst(ecs::Entity entity, uint32_t count) {

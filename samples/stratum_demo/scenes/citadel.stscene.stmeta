@@ -3,7 +3,7 @@
   "uuid": "f3d40aac-8b3e-4ac0-80bf-f659e4a5bdb7",
   "source_path": "scenes/citadel.stscene",
   "asset_type": "scene",
-  "content_hash": "6e378a7da0f1e9b0",
+  "content_hash": "d40002747dbad331",
   "settings_hash": "af63bb4c8601b479",
   "import_settings": {
     "raw": true
@@ -15,6 +15,7 @@
     "assets/guardian.glb",
     "materials/arcane_crystal.stmat",
     "prefabs/relic_pedestal.stprefab",
+    "scripts/beacon_puzzle.stbp",
     "sequences/citadel_intro.stseq"
   ]
 }

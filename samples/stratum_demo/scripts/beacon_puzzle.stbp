@@ -1,0 +1,81 @@
+blueprint "CitadelBeaconPuzzle" version 1 {
+  var Float charge = 0
+  var Bool unlocked = false
+  var Float gate_y = 0.9
+  var Float ticks = 0
+
+  # 1. OnInit: log initialization of the Citadel Sanctum Beacon puzzle
+  node 1 OnInit @(20, 20) { title "On Init" }
+  node 2 Log @(240, 20) { title "Log Ready" str "Citadel Sanctum Beacon Blueprint Active" }
+
+  # 2. OnUpdate: advance charge & tick count, elevate SanctumBeaconGate, unlock once at full charge
+  node 3 OnUpdate @(20, 140) { title "On Update" }
+  node 4 Sequence @(240, 140) { title "Puzzle Sequence" }
+
+  # Branch 0: ticks = ticks + 1, charge = clamp(charge + dt * 1.25, 0, 1)
+  node 5 GetVar @(20, 290) { title "Get ticks" str "ticks" }
+  node 6 FloatMath @(240, 290) { title "ticks + 1" op "add" in b = Float(1) }
+  node 7 SetVar @(460, 120) { title "Set ticks" str "ticks" }
+
+  node 8 GetVar @(20, 390) { title "Get charge" str "charge" }
+  node 9 FloatMath @(240, 390) { title "dt * 1.25" op "mul" in b = Float(1.25) }
+  node 10 FloatMath @(460, 390) { title "charge + delta" op "add" }
+  node 11 Clamp @(680, 390) { title "Clamp 0..1" in min = Float(0) in max = Float(1) }
+  node 12 SetVar @(680, 120) { title "Set charge" str "charge" }
+
+  # Branch 1: gate_y = lerp(0.9, 2.75, charge), move SanctumBeaconGate vertically
+  node 13 GetVar @(20, 500) { title "Read charge" str "charge" }
+  node 14 Lerp @(240, 500) { title "Gate Y Lerp" in a = Float(0.9) in b = Float(2.75) }
+  node 15 SetVar @(460, 240) { title "Set gate_y" str "gate_y" }
+  node 16 MakeVec3 @(460, 500) { title "Gate Pos" in x = Float(3.6) in z = Float(2.2) }
+  node 17 SetPosition @(680, 240) { title "Elevate Gate" }
+
+  # Branch 2: if charge >= 1.0 -> DoOnce -> unlocked = true + CrystalBeaconVfx burst + EmitEvent
+  node 18 Compare @(240, 610) { title "charge >= 1?" op "ge" in b = Float(1) }
+  node 19 Branch @(460, 610) { title "Is Charged?" }
+  node 20 DoOnce @(680, 610) { title "Unlock Once" }
+  node 21 SetVar @(900, 540) { title "Set unlocked" str "unlocked" in value = Bool(true) }
+  node 22 TriggerParticleBurst @(900, 660) { title "Beacon Burst" str "CrystalBeaconVfx" int 48 }
+  node 23 EmitEvent @(1120, 660) { title "Emit Unlock" str "sanctum_unlocked" }
+
+  # 3. OnCustomEvent: handle sanctum_unlocked event
+  node 24 OnCustomEvent @(20, 740) { title "On Sanctum Unlocked" str "sanctum_unlocked" }
+  node 25 Log @(260, 740) { title "Log Unlock" str "Citadel Sanctum Beacon Unlocked!" }
+
+  # Execution Wires (white)
+  exec 1.exec -> 2.exec
+  exec 3.exec -> 4.exec
+
+  exec 4.then_0 -> 7.exec
+  exec 7.exec -> 12.exec
+
+  exec 4.then_1 -> 15.exec
+  exec 15.exec -> 17.exec
+
+  exec 4.then_2 -> 19.exec
+  exec 19.true -> 20.exec
+  exec 20.completed -> 21.exec
+  exec 21.exec -> 22.exec
+  exec 22.exec -> 23.exec
+
+  exec 24.exec -> 25.exec
+
+  # Data Wires (typed)
+  data 5.value -> 6.a
+  data 6.result -> 7.value
+
+  data 3.dt -> 9.a
+  data 8.value -> 10.a
+  data 9.result -> 10.b
+  data 10.result -> 11.value
+  data 11.result -> 12.value
+
+  data 13.value -> 14.alpha
+  data 14.result -> 15.value
+  data 15.value -> 16.y
+  data 16.vec -> 17.pos
+
+  data 13.value -> 18.a
+  data 18.result -> 19.cond
+  data 13.value -> 23.value
+}

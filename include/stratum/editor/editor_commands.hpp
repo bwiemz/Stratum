@@ -8,6 +8,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/sequence.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_brush.hpp"
 
@@ -493,6 +494,37 @@ private:
     scene::SequenceDocument* target_seq_ = nullptr;
     scene::SequenceDocument before_{};
     scene::SequenceDocument after_{};
+    std::string label_;
+    uint64_t merge_token_ = 0u;
+    ApplyCallback on_apply_;
+};
+
+// Rank 34 Visual Gameplay Blueprint undoable command (pure-CPU testable in stratum_editor_core).
+// Validates the target BlueprintGraph (pin types, data-DAG acyclicity, variables) before mutating.
+class ModifyBlueprintGraphCommand final : public IEditorCommand {
+public:
+    using ApplyCallback = std::function<Status(const scripting::BlueprintGraph&)>;
+
+    ModifyBlueprintGraphCommand(scripting::BlueprintGraph* target_graph,
+                                scripting::BlueprintGraph before,
+                                scripting::BlueprintGraph after,
+                                std::string action_label = "Edit Blueprint",
+                                uint64_t merge_token = 0u,
+                                ApplyCallback on_apply = {});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const scripting::BlueprintGraph& before() const noexcept { return before_; }
+    [[nodiscard]] const scripting::BlueprintGraph& after() const noexcept { return after_; }
+
+private:
+    [[nodiscard]] Status apply_graph(const scripting::BlueprintGraph& candidate) const;
+
+    scripting::BlueprintGraph* target_graph_ = nullptr;
+    scripting::BlueprintGraph before_{};
+    scripting::BlueprintGraph after_{};
     std::string label_;
     uint64_t merge_token_ = 0u;
     ApplyCallback on_apply_;

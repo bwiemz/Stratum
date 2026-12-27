@@ -41,3 +41,15 @@ target_compile_definitions(test_scripting
 )
 
 add_test(NAME test_scripting COMMAND test_scripting)
+
+add_executable(test_blueprint
+    test_blueprint.cpp
+)
+
+target_link_libraries(test_blueprint
+    PRIVATE
+        stratum_scripting
+        stratum_scene
+)
+
+add_test(NAME test_blueprint COMMAND test_blueprint)

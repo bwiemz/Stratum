@@ -28,6 +28,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/animations"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/ai"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/sequences"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/scripts"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/plugins"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/scenes/citadel.stscene"
@@ -60,7 +61,10 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/sequences/citadel_intro.stseq"
         "$<TARGET_FILE_DIR:stratum_demo>/sequences/citadel_intro.stseq"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/beacon_puzzle.stbp"
+        "$<TARGET_FILE_DIR:stratum_demo>/scripts/beacon_puzzle.stbp"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "$<TARGET_FILE:sample_plugin>"
         "$<TARGET_FILE_DIR:stratum_demo>/plugins/$<TARGET_FILE_NAME:sample_plugin>"
-    COMMENT "Copying Stratum Demo scene, outposts partition, prefabs, materials, animations, AI trees, sequences, plugins, and assets to executable directory"
+    COMMENT "Copying Stratum Demo scene, outposts partition, prefabs, materials, animations, AI trees, sequences, blueprints, plugins, and assets to executable directory"
 )

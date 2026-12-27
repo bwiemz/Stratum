@@ -31,6 +31,8 @@ struct NodeGraphNodeView {
     Float2 pos{0.0f, 0.0f};
     Float2 size{172.0f, 84.0f};
     uint32_t header_color = pack_rgba(52, 92, 148, 255);
+    uint32_t border_color = 0u; // Optional override glow border (e.g., live Blueprint execution highlight)
+    float border_width = 0.0f;
     std::vector<NodeGraphPinView> inputs;
     std::vector<NodeGraphPinView> outputs;
 };

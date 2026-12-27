@@ -24,6 +24,7 @@ target_link_libraries(stratum_mcp_core
         stratum_ui_core
         stratum_runtime_cpu
         stratum_editor_core
+        stratum_scripting
         stratum_plugin
 )
 

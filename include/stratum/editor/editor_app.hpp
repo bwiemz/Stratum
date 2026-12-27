@@ -19,6 +19,9 @@
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scripting/blueprint_compiler.hpp"
+#include "stratum/scripting/blueprint_debugger.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -319,6 +322,29 @@ public:
         return plugin_panels_drawn_count_;
     }
 
+    // Rank 34 Visual Gameplay Blueprint Editor Panel (reuses NodeGraphCanvas; toggleable via [Blueprint] or API)
+    void set_blueprint_editor_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_blueprint_editor_visible() const noexcept { return blueprint_editor_visible_; }
+    [[nodiscard]] Status open_blueprint(const std::filesystem::path& stbp_path,
+                                        std::string_view entity_name = {});
+    [[nodiscard]] Status open_blueprint_from_selected();
+    [[nodiscard]] Status apply_blueprint_edit(const scripting::BlueprintGraph& next_graph,
+                                              std::string_view label = "Edit Blueprint",
+                                              uint64_t merge_token = 0u);
+    [[nodiscard]] Status save_blueprint(const std::filesystem::path& out_path = {});
+    bool toggle_blueprint_breakpoint(uint32_t node_id);
+    void blueprint_resume();
+    void blueprint_step_over();
+    [[nodiscard]] std::vector<scripting::BlueprintWatchEntry> blueprint_variable_watch() const;
+    [[nodiscard]] const scripting::BlueprintGraph& blueprint_graph() const noexcept { return blueprint_graph_; }
+    [[nodiscard]] bool has_blueprint_graph() const noexcept { return blueprint_graph_loaded_; }
+    [[nodiscard]] const std::filesystem::path& blueprint_path() const noexcept { return blueprint_path_; }
+    [[nodiscard]] const std::string& blueprint_preview_entity_name() const noexcept { return blueprint_preview_entity_; }
+    [[nodiscard]] NodeGraphCanvas& blueprint_graph_canvas() noexcept { return blueprint_graph_canvas_; }
+    [[nodiscard]] const NodeGraphCanvas& blueprint_graph_canvas() const noexcept { return blueprint_graph_canvas_; }
+    [[nodiscard]] scripting::BlueprintDebugger& blueprint_debugger() noexcept { return blueprint_debugger_; }
+    [[nodiscard]] const scripting::BlueprintDebugger& blueprint_debugger() const noexcept { return blueprint_debugger_; }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -337,6 +363,10 @@ private:
         std::filesystem::path timeline_path;
         bool timeline_loaded = false;
         float timeline_scrub_time_sec = 0.0f;
+        scripting::BlueprintGraph blueprint_graph{};
+        std::filesystem::path blueprint_path;
+        std::string blueprint_preview_entity;
+        bool blueprint_graph_loaded = false;
         std::vector<std::string> selected_names;
         std::string primary_selected;
         Vec3 vp_target{0.0f, 0.0f, 0.0f};
@@ -380,6 +410,9 @@ private:
     [[nodiscard]] Status compile_and_preview_anim_graph(const animation::AnimGraph& graph);
     [[nodiscard]] ecs::Entity resolve_anim_preview_entity() const noexcept;
     void build_timeline_ui();
+    void build_blueprint_ui();
+    [[nodiscard]] Status compile_and_bind_blueprint(const scripting::BlueprintGraph& graph);
+    [[nodiscard]] ecs::Entity resolve_blueprint_preview_entity() const noexcept;
     void build_plugin_panels_ui();
     [[nodiscard]] Status sync_timeline_to_runtime(bool preserve_scrub_pose);
     void handle_shortcuts();
@@ -477,6 +510,17 @@ private:
     scene::SequenceDocument timeline_sequence_{};
     std::filesystem::path timeline_path_;
     float timeline_scrub_time_sec_ = 0.0f;
+
+    // Rank 34 Visual Gameplay Blueprint Editor Panel state (reuses NodeGraphCanvas)
+    bool blueprint_editor_visible_ = false;
+    bool blueprint_graph_loaded_ = false;
+    scripting::BlueprintGraph blueprint_graph_{};
+    std::filesystem::path blueprint_path_;
+    std::string blueprint_preview_entity_;
+    uint64_t active_blueprint_script_id_ = 0u;
+    NodeGraphCanvas blueprint_graph_canvas_{};
+    uint64_t blueprint_drag_merge_token_ = 0u;
+    scripting::BlueprintDebugger blueprint_debugger_{};
 
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;

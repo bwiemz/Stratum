@@ -321,6 +321,9 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_profiler_capture(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_editor_undo(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_project_package(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_blueprint_inspect(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_blueprint_edit(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_blueprint_compile(const scene::JsonValue& args);
 
     bool initialized_ = false;
     bool auto_save_ = false;

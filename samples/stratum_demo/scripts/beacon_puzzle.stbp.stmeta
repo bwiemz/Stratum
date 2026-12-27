@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "67e3964e-824d-4d5a-9604-c4328a37d5e0",
+  "source_path": "scripts/beacon_puzzle.stbp",
+  "asset_type": "script",
+  "content_hash": "4548dfb2b67ea5d1",
+  "settings_hash": "af63b84c8601af60",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

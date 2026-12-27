@@ -75,6 +75,7 @@ namespace {
 // --- ScriptSystem ---
 
 ScriptSystem::ScriptSystem() {
+    host_ctx_.self = this;
     host_api_.abi_version = STRATUM_SCRIPT_ABI_VERSION;
     host_api_.reserved = 0;
 
@@ -325,6 +326,76 @@ ScriptSystem::ScriptSystem() {
             rb->linear_velocity.z += dv.z;
         }
         return true;
+    };
+
+    vm_ext_api_.raycast = [](void* ctx, StratumVec3 origin, StratumVec3 dir, float max_dist,
+                             StratumVec3* out_point, StratumVec3* out_normal, float* out_dist,
+                             uint64_t* out_entity) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->physics) {
+            return false;
+        }
+        const physics::RaycastHit hit = c->physics->raycast(
+            Vec3(origin.x, origin.y, origin.z),
+            Vec3(dir.x, dir.y, dir.z),
+            max_dist);
+        if (!hit.hit) {
+            return false;
+        }
+        if (out_point) *out_point = StratumVec3{hit.point.x, hit.point.y, hit.point.z};
+        if (out_normal) *out_normal = StratumVec3{hit.normal.x, hit.normal.y, hit.normal.z};
+        if (out_dist) *out_dist = hit.distance;
+        if (out_entity) *out_entity = hit.entity.is_valid() ? hit.entity.packed() : STRATUM_SCRIPT_NULL_ENTITY;
+        return true;
+    };
+
+    vm_ext_api_.trigger_particle_burst = [](void* ctx, uint64_t target_entity,
+                                            const char* target_name, uint32_t count) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->self || !c->self->bp_hooks_.on_particle_burst) {
+            return false;
+        }
+        return c->self->bp_hooks_.on_particle_burst(
+            unpack_entity(target_entity), target_name ? std::string_view(target_name) : std::string_view{}, count);
+    };
+
+    vm_ext_api_.set_anim_param = [](void* ctx, uint64_t target_entity,
+                                    const char* param_name, uint8_t param_type, float value) -> bool {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->self || !c->self->bp_hooks_.on_set_anim_param) {
+            return false;
+        }
+        return c->self->bp_hooks_.on_set_anim_param(
+            unpack_entity(target_entity), param_name ? std::string_view(param_name) : std::string_view{},
+            param_type, value);
+    };
+
+    vm_ext_api_.emit_event = [](void* ctx, uint64_t source_entity,
+                                const char* event_name, float value, const char* payload) {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->self || !event_name || event_name[0] == '\0') {
+            return;
+        }
+        c->self->pending_custom_events_.push_back(QueuedCustomEvent{
+            source_entity,
+            std::string(event_name),
+            value,
+            payload ? std::string(payload) : std::string{}
+        });
+        if (c->self->bp_hooks_.on_custom_event) {
+            c->self->bp_hooks_.on_custom_event(
+                unpack_entity(source_entity), event_name, value,
+                payload ? std::string_view(payload) : std::string_view{});
+        }
+    };
+
+    vm_ext_api_.spawn_prefab = [](void* ctx, const char* prefab_uri, StratumVec3 pos) -> uint64_t {
+        auto* c = static_cast<HostContext*>(ctx);
+        if (!c || !c->self || !c->self->bp_hooks_.on_spawn_prefab || !prefab_uri || prefab_uri[0] == '\0') {
+            return STRATUM_SCRIPT_NULL_ENTITY;
+        }
+        const ecs::Entity e = c->self->bp_hooks_.on_spawn_prefab(prefab_uri, Float3{pos.x, pos.y, pos.z});
+        return e.is_valid() ? e.packed() : STRATUM_SCRIPT_NULL_ENTITY;
     };
 }
 
@@ -793,10 +864,15 @@ void ScriptSystem::update(ecs::World& world,
                           const platform::InputSystem& input,
                           audio::AudioSystem* audio,
                           float dt) {
+    host_ctx_.self = this;
     host_ctx_.world = &world;
     host_ctx_.physics = &physics;
     host_ctx_.input = &input;
     host_ctx_.audio = audio;
+
+    if (debugger_) {
+        debugger_->begin_frame();
+    }
 
     cleanup_orphaned_instances(world);
 
@@ -835,6 +911,9 @@ void ScriptSystem::update(ecs::World& world,
             const int32_t idx = resolve_vm_index(item.instance_handle);
             if (idx >= 0) {
                 VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+                ScriptVmExtApi ext = vm_ext_api_;
+                ext.debugger = debugger_;
+                ext.active_script_id = item.script_id;
                 ScriptVm::execute_frame(
                     vm_it->second.program,
                     slot.vm_inst,
@@ -842,7 +921,36 @@ void ScriptSystem::update(ecs::World& world,
                     &host_ctx_,
                     item.entity.packed(),
                     dt,
-                    &vm_ext_api_);
+                    &ext);
+            }
+        }
+    }
+
+    // 3. Deliver any queued custom events emitted during this tick (bounded depth)
+    for (int round = 0; round < 4 && !pending_custom_events_.empty(); ++round) {
+        auto batch = std::move(pending_custom_events_);
+        pending_custom_events_.clear();
+        for (const QueuedCustomEvent& ev : batch) {
+            for (const PendingUpdateItem& item : update_scratch_) {
+                if (!world.is_alive(item.entity)) continue;
+                auto vm_it = vm_scripts_.find(item.script_id);
+                if (vm_it == vm_scripts_.end()) continue;
+                const ScriptProgram& prog = vm_it->second.program;
+                const int32_t idx = resolve_vm_index(item.instance_handle);
+                if (idx < 0) continue;
+                VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+                for (const VmCustomEventHook& hook : prog.custom_event_hooks) {
+                    if (std::string_view(prog.get_string(hook.event_str_idx)) == ev.event_name) {
+                        slot.vm_inst.last_event_entity = ev.source_entity;
+                        slot.vm_inst.last_event_float = ev.value;
+                        slot.vm_inst.set_event_payload(ev.payload);
+                        ScriptVmExtApi ext = vm_ext_api_;
+                        ext.debugger = debugger_;
+                        ext.active_script_id = item.script_id;
+                        ScriptVm::execute_entry(prog, slot.vm_inst, host_api_, &host_ctx_,
+                                                item.entity.packed(), dt, hook.entry_pc, &ext);
+                    }
+                }
             }
         }
     }
@@ -931,7 +1039,9 @@ void ScriptSystem::clear() noexcept {
     vm_instances_.clear();
     free_vm_indices_.clear();
     update_scratch_.clear();
+    pending_custom_events_.clear();
     host_ctx_ = HostContext{};
+    host_ctx_.self = this;
 }
 
 size_t ScriptSystem::active_instance_count() const noexcept {
@@ -976,6 +1086,234 @@ const ScriptProgram* ScriptSystem::get_vm_program(uint64_t script_id) const noex
         return &it->second.program;
     }
     return nullptr;
+}
+
+const ScriptVmInstance* ScriptSystem::get_entity_vm_instance(const ecs::World& world,
+                                                             ecs::Entity entity) const noexcept {
+    if (!world.is_alive(entity)) {
+        return nullptr;
+    }
+    const auto* sc = world.get<ecs::ScriptComponent>(entity);
+    if (!sc || sc->instance_handle == UINT32_MAX) {
+        return nullptr;
+    }
+    const int32_t idx = resolve_vm_index(sc->instance_handle);
+    if (idx < 0) {
+        return nullptr;
+    }
+    return &vm_instances_[static_cast<uint32_t>(idx)].vm_inst;
+}
+
+void ScriptSystem::dispatch_trigger_enter(ecs::World& world,
+                                          physics::PhysicsWorld& physics,
+                                          const platform::InputSystem& input,
+                                          audio::AudioSystem* audio,
+                                          ecs::Entity self,
+                                          ecs::Entity other,
+                                          float dt) {
+    if (!world.is_alive(self)) return;
+    auto* sc = world.get<ecs::ScriptComponent>(self);
+    if (!sc || !sc->enabled || sc->script_id == 0u) return;
+    auto vm_it = vm_scripts_.find(sc->script_id);
+    if (vm_it == vm_scripts_.end() || vm_it->second.program.on_trigger_enter_pc == UINT32_MAX) return;
+
+    const ScriptProgram& prog = vm_it->second.program;
+    if (prog.on_trigger_filter_str_idx != UINT32_MAX) {
+        const std::string_view filter = prog.get_string(prog.on_trigger_filter_str_idx);
+        if (!filter.empty() && world.is_alive(other)) {
+            const auto* nc = world.get<ecs::NameComponent>(other);
+            if (!nc || nc->view() != filter) {
+                return;
+            }
+        }
+    }
+
+    if (sc->instance_handle == UINT32_MAX) {
+        if (auto h = create_vm_instance(sc->script_id, self.packed())) {
+            sc->instance_handle = *h;
+        }
+    }
+    const int32_t idx = resolve_vm_index(sc->instance_handle);
+    if (idx < 0) return;
+
+    host_ctx_.self = this;
+    host_ctx_.world = &world;
+    host_ctx_.physics = &physics;
+    host_ctx_.input = &input;
+    host_ctx_.audio = audio;
+
+    VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+    slot.vm_inst.last_event_entity = other.is_valid() ? other.packed() : STRATUM_SCRIPT_NULL_ENTITY;
+    ScriptVmExtApi ext = vm_ext_api_;
+    ext.debugger = debugger_;
+    ext.active_script_id = sc->script_id;
+    ScriptVm::execute_entry(prog, slot.vm_inst, host_api_, &host_ctx_,
+                            self.packed(), dt, prog.on_trigger_enter_pc, &ext);
+
+    host_ctx_.world = nullptr;
+    host_ctx_.physics = nullptr;
+    host_ctx_.input = nullptr;
+    host_ctx_.audio = nullptr;
+}
+
+void ScriptSystem::dispatch_collision(ecs::World& world,
+                                      physics::PhysicsWorld& physics,
+                                      const platform::InputSystem& input,
+                                      audio::AudioSystem* audio,
+                                      ecs::Entity self,
+                                      ecs::Entity other,
+                                      float impulse,
+                                      float dt) {
+    if (!world.is_alive(self)) return;
+    auto* sc = world.get<ecs::ScriptComponent>(self);
+    if (!sc || !sc->enabled || sc->script_id == 0u) return;
+    auto vm_it = vm_scripts_.find(sc->script_id);
+    if (vm_it == vm_scripts_.end() || vm_it->second.program.on_collision_pc == UINT32_MAX) return;
+
+    const ScriptProgram& prog = vm_it->second.program;
+    if (prog.on_collision_filter_str_idx != UINT32_MAX) {
+        const std::string_view filter = prog.get_string(prog.on_collision_filter_str_idx);
+        if (!filter.empty() && world.is_alive(other)) {
+            const auto* nc = world.get<ecs::NameComponent>(other);
+            if (!nc || nc->view() != filter) {
+                return;
+            }
+        }
+    }
+
+    if (sc->instance_handle == UINT32_MAX) {
+        if (auto h = create_vm_instance(sc->script_id, self.packed())) {
+            sc->instance_handle = *h;
+        }
+    }
+    const int32_t idx = resolve_vm_index(sc->instance_handle);
+    if (idx < 0) return;
+
+    host_ctx_.self = this;
+    host_ctx_.world = &world;
+    host_ctx_.physics = &physics;
+    host_ctx_.input = &input;
+    host_ctx_.audio = audio;
+
+    VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+    slot.vm_inst.last_event_entity = other.is_valid() ? other.packed() : STRATUM_SCRIPT_NULL_ENTITY;
+    slot.vm_inst.last_event_float = impulse;
+    ScriptVmExtApi ext = vm_ext_api_;
+    ext.debugger = debugger_;
+    ext.active_script_id = sc->script_id;
+    ScriptVm::execute_entry(prog, slot.vm_inst, host_api_, &host_ctx_,
+                            self.packed(), dt, prog.on_collision_pc, &ext);
+
+    host_ctx_.world = nullptr;
+    host_ctx_.physics = nullptr;
+    host_ctx_.input = nullptr;
+    host_ctx_.audio = nullptr;
+}
+
+void ScriptSystem::dispatch_custom_event(ecs::World& world,
+                                         physics::PhysicsWorld& physics,
+                                         const platform::InputSystem& input,
+                                         audio::AudioSystem* audio,
+                                         std::string_view event_name,
+                                         float value,
+                                         std::string_view payload,
+                                         float dt) {
+    if (event_name.empty()) return;
+    host_ctx_.self = this;
+    host_ctx_.world = &world;
+    host_ctx_.physics = &physics;
+    host_ctx_.input = &input;
+    host_ctx_.audio = audio;
+
+    update_scratch_.clear();
+    world.each<ecs::ScriptComponent>([&](ecs::Entity e, ecs::ScriptComponent& sc) {
+        if (!sc.enabled || sc.script_id == 0u) return;
+        if (!vm_scripts_.contains(sc.script_id)) return;
+        if (sc.instance_handle == UINT32_MAX) {
+            if (auto h = create_vm_instance(sc.script_id, e.packed())) {
+                sc.instance_handle = *h;
+            }
+        }
+        if (sc.instance_handle != UINT32_MAX) {
+            update_scratch_.push_back(PendingUpdateItem{e, sc.script_id, sc.instance_handle});
+        }
+    });
+
+    for (const PendingUpdateItem& item : update_scratch_) {
+        if (!world.is_alive(item.entity)) continue;
+        auto vm_it = vm_scripts_.find(item.script_id);
+        if (vm_it == vm_scripts_.end()) continue;
+        const ScriptProgram& prog = vm_it->second.program;
+        const int32_t idx = resolve_vm_index(item.instance_handle);
+        if (idx < 0) continue;
+        VmInstanceSlot& slot = vm_instances_[static_cast<uint32_t>(idx)];
+        for (const VmCustomEventHook& hook : prog.custom_event_hooks) {
+            if (std::string_view(prog.get_string(hook.event_str_idx)) == event_name) {
+                slot.vm_inst.last_event_float = value;
+                slot.vm_inst.set_event_payload(payload);
+                ScriptVmExtApi ext = vm_ext_api_;
+                ext.debugger = debugger_;
+                ext.active_script_id = item.script_id;
+                ScriptVm::execute_entry(prog, slot.vm_inst, host_api_, &host_ctx_,
+                                        item.entity.packed(), dt, hook.entry_pc, &ext);
+            }
+        }
+    }
+
+    host_ctx_.world = nullptr;
+    host_ctx_.physics = nullptr;
+    host_ctx_.input = nullptr;
+    host_ctx_.audio = nullptr;
+}
+
+void ScriptSystem::continue_paused_instances(ecs::World& world,
+                                             physics::PhysicsWorld& physics,
+                                             const platform::InputSystem& input,
+                                             audio::AudioSystem* audio,
+                                             float dt) {
+    host_ctx_.self = this;
+    host_ctx_.world = &world;
+    host_ctx_.physics = &physics;
+    host_ctx_.input = &input;
+    host_ctx_.audio = audio;
+
+    for (VmInstanceSlot& slot : vm_instances_) {
+        if (!slot.alive || !slot.vm_inst.is_paused) continue;
+        auto vm_it = vm_scripts_.find(slot.script_id);
+        if (vm_it == vm_scripts_.end()) continue;
+        ScriptVmExtApi ext = vm_ext_api_;
+        ext.debugger = debugger_;
+        ext.active_script_id = slot.script_id;
+        ScriptVm::resume_paused(vm_it->second.program, slot.vm_inst, host_api_, &host_ctx_,
+                                slot.entity_packed, dt, &ext);
+    }
+
+    host_ctx_.world = nullptr;
+    host_ctx_.physics = nullptr;
+    host_ctx_.input = nullptr;
+    host_ctx_.audio = nullptr;
+}
+
+std::vector<BlueprintWatchEntry> ScriptSystem::inspect_entity_variables(
+    const ecs::World& world,
+    ecs::Entity entity) const {
+    if (!world.is_alive(entity)) {
+        return {};
+    }
+    const auto* sc = world.get<ecs::ScriptComponent>(entity);
+    if (!sc || sc->script_id == 0u || sc->instance_handle == UINT32_MAX) {
+        return {};
+    }
+    auto vm_it = vm_scripts_.find(sc->script_id);
+    if (vm_it == vm_scripts_.end()) {
+        return {};
+    }
+    const int32_t idx = resolve_vm_index(sc->instance_handle);
+    if (idx < 0) {
+        return {};
+    }
+    return BlueprintDebugger::inspect_variables(
+        vm_it->second.program, vm_instances_[static_cast<uint32_t>(idx)].vm_inst);
 }
 
 Result<bool> ScriptSystem::capture_entity_script_state(const ecs::World& world,

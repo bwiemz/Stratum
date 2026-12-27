@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 14 tools exist!
+        // 2. tools/list -> assert all 17 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 14u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 17u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -798,7 +798,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 14u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 17u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({
@@ -954,6 +954,104 @@ scene "Rank16ProfScene" {
             const auto* evs = parsed_trace->find("traceEvents");
             STRATUM_EXPECT_TRUE(evs != nullptr && evs->is_array() && evs->array_val.size() >= 10u);
         }
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank34_mcp_blueprint_inspect_edit_compile_roundtrip) {
+    TempDir tmp("mcp_rank34_blueprint");
+    const fs::path proj_dir = tmp.path / "proj";
+    const fs::path scene_path = proj_dir / "scenes" / "bp_scene.stscene";
+    const fs::path bp_path = proj_dir / "scripts" / "gate.stbp";
+    fs::create_directories(scene_path.parent_path());
+    fs::create_directories(bp_path.parent_path());
+
+    write_text_file(scene_path, R"stscene(
+scene "BpMcpScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Gate" {
+    pos: [0, 0.5, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", proj_dir.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        auto init_r = client.rpc_ndjson(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        STRATUM_EXPECT_TRUE(init_r.find("result") != nullptr);
+        client.notify_ndjson("notifications/initialized");
+
+        // 1. blueprint.edit: create a new .stbp graph with vars, nodes, and exec/data wires
+        JsonValue edit_args = parse_ok(R"({
+            "create": true,
+            "name": "McpGatePuzzle",
+            "save": true,
+            "ops": [
+                {"op": "add_var", "name": "score", "type": "Float", "default": 0.0},
+                {"op": "add_var", "name": "opened", "type": "Bool", "default": false},
+                {"op": "add_node", "id": 10, "kind": "OnUpdate", "title": "Tick", "pos": [20, 40]},
+                {"op": "add_node", "id": 11, "kind": "GetVar", "str": "score", "pos": [20, 140]},
+                {"op": "add_node", "id": 12, "kind": "FloatMath", "op_name": "add", "pos": [220, 140]},
+                {"op": "add_node", "id": 13, "kind": "SetVar", "str": "score", "pos": [440, 40]},
+                {"op": "add_link", "from_node": 10, "from_pin": "exec", "to_node": 13, "to_pin": "exec", "is_exec": true},
+                {"op": "add_link", "from_node": 11, "from_pin": "value", "to_node": 12, "to_pin": "a", "is_exec": false},
+                {"op": "add_link", "from_node": 10, "from_pin": "dt", "to_node": 12, "to_pin": "b", "is_exec": false},
+                {"op": "add_link", "from_node": 12, "from_pin": "result", "to_node": 13, "to_pin": "value", "is_exec": false}
+            ]
+        })");
+        edit_args.set("path", bp_path.string());
+        auto edit_res = client.call_tool(id++, "blueprint.edit", std::move(edit_args));
+        STRATUM_EXPECT_TRUE(edit_res.find("applied") && edit_res.find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(edit_res.find("saved") && edit_res.find("saved")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(bp_path));
+        STRATUM_EXPECT_TRUE(edit_res.find("node_count") && edit_res.find("node_count")->number_val == 4.0);
+        STRATUM_EXPECT_TRUE(edit_res.find("link_count") && edit_res.find("link_count")->number_val == 4.0);
+
+        // 2. blueprint.edit: reject cyclic / type-mismatched link atomically without corrupting file
+        JsonValue bad_edit = parse_ok(R"({
+            "save": true,
+            "ops": [
+                {"op": "add_link", "from_node": 12, "from_pin": "result", "to_node": 12, "to_pin": "a", "is_exec": false}
+            ]
+        })");
+        bad_edit.set("path", bp_path.string());
+        auto bad_res = client.call_tool(id++, "blueprint.edit", std::move(bad_edit), false);
+        STRATUM_EXPECT_TRUE(bad_res.find("ok") && !bad_res.find("ok")->bool_val);
+
+        // 3. blueprint.inspect: verify persisted graph matches exactly
+        JsonValue insp_args = JsonValue::make_object();
+        insp_args.set("path", bp_path.string());
+        auto insp_res = client.call_tool(id++, "blueprint.inspect", std::move(insp_args));
+        STRATUM_EXPECT_TRUE(insp_res.find("name") && insp_res.find("name")->string_val == "McpGatePuzzle");
+        STRATUM_EXPECT_TRUE(insp_res.find("node_count") && insp_res.find("node_count")->number_val == 4.0);
+        STRATUM_EXPECT_TRUE(insp_res.find("link_count") && insp_res.find("link_count")->number_val == 4.0);
+        STRATUM_EXPECT_TRUE(insp_res.find("var_count") && insp_res.find("var_count")->number_val == 2.0);
+        STRATUM_EXPECT_TRUE(insp_res.find("source_stbp") && !insp_res.find("source_stbp")->string_val.empty());
+
+        // 4. blueprint.compile: verify zero-error compilation into ScriptVm bytecode + source map
+        JsonValue cmp_args = JsonValue::make_object();
+        cmp_args.set("path", bp_path.string());
+        auto cmp_res = client.call_tool(id++, "blueprint.compile", std::move(cmp_args));
+        STRATUM_EXPECT_TRUE(cmp_res.find("compiled") && cmp_res.find("compiled")->bool_val);
+        STRATUM_EXPECT_TRUE(cmp_res.find("has_on_update") && cmp_res.find("has_on_update")->bool_val);
+        STRATUM_EXPECT_TRUE(cmp_res.find("instruction_count") && cmp_res.find("instruction_count")->number_val > 0.0);
+        STRATUM_EXPECT_TRUE(cmp_res.find("source_map_entries") && cmp_res.find("source_map_entries")->number_val > 0.0);
 
         const int rc = client.close_and_wait(&server_stderr);
         STRATUM_EXPECT_EQ(rc, 0);

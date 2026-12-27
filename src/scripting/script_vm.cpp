@@ -1,10 +1,15 @@
 #include "stratum/scripting/script_vm.hpp"
 
 #include "stratum/core/hash.hpp"
+#include "stratum/scripting/blueprint_compiler.hpp"
+#include "stratum/scripting/blueprint_debugger.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -1443,16 +1448,43 @@ void run_bytecode(const ScriptProgram& prog,
 
     uint32_t pc = entry_pc;
     uint32_t steps = 0;
+    BlueprintDebugger* dbg = ext ? ext->debugger : nullptr;
+    const uint64_t sid = ext ? ext->active_script_id : 0ULL;
 
     while (pc < code_size && steps < ScriptVm::kMaxExecSteps) {
+        if (dbg && prog.is_blueprint) {
+            const uint32_t nid = prog.node_id_for_pc(pc);
+            if (nid != 0u && dbg->on_vm_instruction(sid, entity, pc, nid) == BlueprintDebugAction::Pause) {
+                inst.paused_pc = pc;
+                inst.paused_node_id = nid;
+                inst.is_paused = true;
+                return;
+            }
+        }
         ++steps;
         const VmInstruction ins = prog.code[pc++];
         auto& r = inst.regs;
+        auto& er = inst.entity_regs;
+        auto& sr = inst.string_regs;
+        constexpr uint32_t kMaxEnt = ScriptVmInstance::kMaxEntityRegs;
+        constexpr uint32_t kMaxStr = ScriptVmInstance::kMaxStringRegs;
+        auto resolve_ent = [&](uint32_t reg_or_self) noexcept -> uint64_t {
+            if (reg_or_self < kMaxEnt && er[reg_or_self] != STRATUM_SCRIPT_NULL_ENTITY) {
+                return er[reg_or_self];
+            }
+            return entity;
+        };
 
         switch (ins.op) {
             case VmOp::Nop:
                 break;
             case VmOp::Return:
+                inst.is_paused = false;
+                inst.paused_pc = UINT32_MAX;
+                inst.paused_node_id = 0u;
+                if (dbg && prog.is_blueprint) {
+                    dbg->on_vm_return(sid, entity);
+                }
                 return;
 
             case VmOp::LoadConst:
@@ -1641,6 +1673,290 @@ void run_bytecode(const ScriptProgram& prog,
                     api.log_info(host_ctx, prog.get_string(ins.imm));
                 }
                 break;
+
+            case VmOp::Min:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    r[ins.dst] = std::min(r[ins.src_a], r[ins.src_b]);
+                }
+                break;
+            case VmOp::Max:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    r[ins.dst] = std::max(r[ins.src_a], r[ins.src_b]);
+                }
+                break;
+            case VmOp::Abs:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs) {
+                    r[ins.dst] = std::abs(r[ins.src_a]);
+                }
+                break;
+            case VmOp::Sin:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs) {
+                    r[ins.dst] = std::sin(r[ins.src_a]);
+                }
+                break;
+            case VmOp::Cos:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs) {
+                    r[ins.dst] = std::cos(r[ins.src_a]);
+                }
+                break;
+            case VmOp::Floor:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs) {
+                    r[ins.dst] = std::floor(r[ins.src_a]);
+                }
+                break;
+            case VmOp::Clamp:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs &&
+                    ins.src_b < kMaxTotalRegs && ins.imm < kMaxTotalRegs) {
+                    const float lo = r[ins.src_b];
+                    const float hi = std::max(lo, r[ins.imm]);
+                    r[ins.dst] = std::clamp(r[ins.src_a], lo, hi);
+                }
+                break;
+            case VmOp::Lerp:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs &&
+                    ins.src_b < kMaxTotalRegs && ins.imm < kMaxTotalRegs) {
+                    r[ins.dst] = r[ins.src_a] + (r[ins.src_b] - r[ins.src_a]) * r[ins.imm];
+                }
+                break;
+            case VmOp::LogicalAnd:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    r[ins.dst] = (r[ins.src_a] != 0.0f && r[ins.src_b] != 0.0f) ? 1.0f : 0.0f;
+                }
+                break;
+            case VmOp::LogicalOr:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    r[ins.dst] = (r[ins.src_a] != 0.0f || r[ins.src_b] != 0.0f) ? 1.0f : 0.0f;
+                }
+                break;
+            case VmOp::LogicalXor:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    r[ins.dst] = ((r[ins.src_a] != 0.0f) != (r[ins.src_b] != 0.0f)) ? 1.0f : 0.0f;
+                }
+                break;
+            case VmOp::Vec3Length:
+                if (ins.dst < kMaxTotalRegs && static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs) {
+                    const float x = r[ins.src_a], y = r[ins.src_a + 1u], z = r[ins.src_a + 2u];
+                    r[ins.dst] = std::sqrt(x * x + y * y + z * z);
+                }
+                break;
+            case VmOp::Vec3Normalize:
+                if (static_cast<uint32_t>(ins.dst) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs) {
+                    const float x = r[ins.src_a], y = r[ins.src_a + 1u], z = r[ins.src_a + 2u];
+                    const float len = std::sqrt(x * x + y * y + z * z);
+                    const float inv = (len > 1e-8f) ? (1.0f / len) : 0.0f;
+                    r[ins.dst] = x * inv;
+                    r[ins.dst + 1u] = y * inv;
+                    r[ins.dst + 2u] = z * inv;
+                }
+                break;
+            case VmOp::Vec3Dot:
+                if (ins.dst < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_b) + 2u < kMaxTotalRegs) {
+                    r[ins.dst] = r[ins.src_a] * r[ins.src_b] +
+                                 r[ins.src_a + 1u] * r[ins.src_b + 1u] +
+                                 r[ins.src_a + 2u] * r[ins.src_b + 2u];
+                }
+                break;
+            case VmOp::Vec3Cross:
+                if (static_cast<uint32_t>(ins.dst) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_b) + 2u < kMaxTotalRegs) {
+                    const float ax = r[ins.src_a], ay = r[ins.src_a + 1u], az = r[ins.src_a + 2u];
+                    const float bx = r[ins.src_b], by = r[ins.src_b + 1u], bz = r[ins.src_b + 2u];
+                    r[ins.dst]      = ay * bz - az * by;
+                    r[ins.dst + 1u] = az * bx - ax * bz;
+                    r[ins.dst + 2u] = ax * by - ay * bx;
+                }
+                break;
+            case VmOp::Vec3Distance:
+                if (ins.dst < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_b) + 2u < kMaxTotalRegs) {
+                    const float dx = r[ins.src_a] - r[ins.src_b];
+                    const float dy = r[ins.src_a + 1u] - r[ins.src_b + 1u];
+                    const float dz = r[ins.src_a + 2u] - r[ins.src_b + 2u];
+                    r[ins.dst] = std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                break;
+            case VmOp::LoadEntitySelf:
+                if (ins.dst < kMaxEnt) er[ins.dst] = entity;
+                break;
+            case VmOp::LoadEventEntity:
+                if (ins.dst < kMaxEnt) er[ins.dst] = inst.last_event_entity;
+                break;
+            case VmOp::LoadEventFloat:
+                if (ins.dst < kMaxTotalRegs) r[ins.dst] = inst.last_event_float;
+                break;
+            case VmOp::LoadEventString:
+                if (ins.dst < kMaxStr) sr[ins.dst] = inst.last_event_str_idx;
+                break;
+            case VmOp::MoveEntity:
+                if (ins.dst < kMaxEnt && ins.src_a < kMaxEnt) er[ins.dst] = er[ins.src_a];
+                break;
+            case VmOp::MoveString:
+                if (ins.dst < kMaxStr && ins.src_a < kMaxStr) {
+                    const uint32_t src_val = sr[ins.src_a];
+                    if (src_val != UINT32_MAX && (src_val & ScriptVmInstance::kDynamicStringBase) != 0u) {
+                        if (ins.dst != ins.src_a) {
+                            inst.set_dynamic_string_reg(ins.dst, inst.resolve_string(prog, src_val));
+                        }
+                    } else {
+                        sr[ins.dst] = src_val;
+                    }
+                }
+                break;
+            case VmOp::LoadStringConst:
+                if (ins.dst < kMaxStr) sr[ins.dst] = ins.imm;
+                break;
+            case VmOp::FindEntityByName:
+                if (ins.dst < kMaxEnt) {
+                    er[ins.dst] = api.entity_find ? api.entity_find(host_ctx, prog.get_string(ins.imm))
+                                                  : STRATUM_SCRIPT_NULL_ENTITY;
+                }
+                break;
+            case VmOp::LoadPosEnt:
+                if (static_cast<uint32_t>(ins.dst) + 2u < kMaxTotalRegs) {
+                    StratumVec3 p{0.0f, 0.0f, 0.0f};
+                    if (api.get_position) {
+                        api.get_position(host_ctx, resolve_ent(ins.src_a), &p);
+                    }
+                    r[ins.dst] = p.x;
+                    r[ins.dst + 1u] = p.y;
+                    r[ins.dst + 2u] = p.z;
+                }
+                break;
+            case VmOp::SetPosEnt:
+                if (api.set_position && ins.dst < kMaxTotalRegs &&
+                    ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    api.set_position(host_ctx, resolve_ent(ins.imm),
+                                     StratumVec3{r[ins.dst], r[ins.src_a], r[ins.src_b]});
+                }
+                break;
+            case VmOp::AddPosEnt:
+                if (api.get_position && api.set_position && ins.dst < kMaxTotalRegs &&
+                    ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    const uint64_t tgt = resolve_ent(ins.imm);
+                    StratumVec3 p{0.0f, 0.0f, 0.0f};
+                    if (api.get_position(host_ctx, tgt, &p)) {
+                        p.x += r[ins.dst];
+                        p.y += r[ins.src_a];
+                        p.z += r[ins.src_b];
+                        api.set_position(host_ctx, tgt, p);
+                    }
+                }
+                break;
+            case VmOp::LoadVelEnt:
+                if (static_cast<uint32_t>(ins.dst) + 2u < kMaxTotalRegs) {
+                    StratumVec3 v{0.0f, 0.0f, 0.0f};
+                    if (api.get_velocity) {
+                        api.get_velocity(host_ctx, resolve_ent(ins.src_a), &v);
+                    }
+                    r[ins.dst] = v.x;
+                    r[ins.dst + 1u] = v.y;
+                    r[ins.dst + 2u] = v.z;
+                }
+                break;
+            case VmOp::SetVelEnt:
+                if (ins.dst < kMaxTotalRegs && ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    const uint64_t tgt = resolve_ent(ins.imm);
+                    const StratumVec3 target{r[ins.dst], r[ins.src_a], r[ins.src_b]};
+                    if (ext && ext->set_velocity) {
+                        ext->set_velocity(host_ctx, tgt, target);
+                    } else if (api.get_velocity && api.apply_impulse) {
+                        StratumVec3 cur{0.0f, 0.0f, 0.0f};
+                        api.get_velocity(host_ctx, tgt, &cur);
+                        api.apply_impulse(host_ctx, tgt, StratumVec3{
+                            target.x - cur.x, target.y - cur.y, target.z - cur.z
+                        });
+                    }
+                }
+                break;
+            case VmOp::ApplyImpulseEnt:
+                if (api.apply_impulse && ins.dst < kMaxTotalRegs &&
+                    ins.src_a < kMaxTotalRegs && ins.src_b < kMaxTotalRegs) {
+                    api.apply_impulse(host_ctx, resolve_ent(ins.imm),
+                                      StratumVec3{r[ins.dst], r[ins.src_a], r[ins.src_b]});
+                }
+                break;
+            case VmOp::Raycast:
+                if (static_cast<uint32_t>(ins.dst) + 7u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs &&
+                    static_cast<uint32_t>(ins.src_b) + 2u < kMaxTotalRegs) {
+                    const uint32_t md_reg = ins.imm & 0xFFu;
+                    const uint32_t ent_out_reg = (ins.imm >> 8u) & 0xFFu;
+                    const float max_dist = (md_reg < kMaxTotalRegs) ? r[md_reg] : 100.0f;
+                    StratumVec3 pt{0.0f, 0.0f, 0.0f};
+                    StratumVec3 nm{0.0f, 1.0f, 0.0f};
+                    float dist = 0.0f;
+                    uint64_t hit_ent = STRATUM_SCRIPT_NULL_ENTITY;
+                    bool hit = false;
+                    if (ext && ext->raycast) {
+                        hit = ext->raycast(
+                            host_ctx,
+                            StratumVec3{r[ins.src_a], r[ins.src_a + 1u], r[ins.src_a + 2u]},
+                            StratumVec3{r[ins.src_b], r[ins.src_b + 1u], r[ins.src_b + 2u]},
+                            max_dist, &pt, &nm, &dist, &hit_ent);
+                    }
+                    r[ins.dst] = hit ? 1.0f : 0.0f;
+                    r[ins.dst + 1u] = pt.x; r[ins.dst + 2u] = pt.y; r[ins.dst + 3u] = pt.z;
+                    r[ins.dst + 4u] = nm.x; r[ins.dst + 5u] = nm.y; r[ins.dst + 6u] = nm.z;
+                    r[ins.dst + 7u] = dist;
+                    if (ent_out_reg < kMaxEnt) er[ent_out_reg] = hit_ent;
+                }
+                break;
+            case VmOp::TriggerParticleBurst:
+                if (ext && ext->trigger_particle_burst && ins.src_b < kMaxTotalRegs) {
+                    const uint64_t tgt = (ins.src_a < kMaxEnt) ? er[ins.src_a] : STRATUM_SCRIPT_NULL_ENTITY;
+                    const uint32_t count = static_cast<uint32_t>(std::max(0.0f, std::floor(r[ins.src_b])));
+                    ext->trigger_particle_burst(host_ctx, tgt, prog.get_string(ins.imm), count);
+                }
+                break;
+            case VmOp::SetAnimParam:
+                if (ext && ext->set_anim_param && ins.src_b < kMaxTotalRegs) {
+                    ext->set_anim_param(host_ctx, resolve_ent(ins.src_a),
+                                        prog.get_string(ins.imm), ins.dst, r[ins.src_b]);
+                }
+                break;
+            case VmOp::EmitEvent:
+                if (ext && ext->emit_event) {
+                    const float ev_val = (ins.src_a < kMaxTotalRegs) ? r[ins.src_a] : 0.0f;
+                    const char* ev_pl = (ins.src_b < kMaxStr && sr[ins.src_b] != UINT32_MAX)
+                                            ? inst.resolve_string(prog, sr[ins.src_b])
+                                            : "";
+                    ext->emit_event(host_ctx, entity, prog.get_string(ins.imm), ev_val, ev_pl);
+                }
+                break;
+            case VmOp::SpawnPrefab:
+                if (ext && ext->spawn_prefab && static_cast<uint32_t>(ins.src_a) + 2u < kMaxTotalRegs) {
+                    const uint64_t spawned = ext->spawn_prefab(
+                        host_ctx, prog.get_string(ins.imm),
+                        StratumVec3{r[ins.src_a], r[ins.src_a + 1u], r[ins.src_a + 2u]});
+                    if (ins.dst < kMaxEnt) er[ins.dst] = spawned;
+                }
+                break;
+            case VmOp::LogFormatted:
+                if (api.log_info) {
+                    const char* base_msg = prog.get_string(ins.imm);
+                    if (ins.src_a < kMaxTotalRegs || (ins.src_b < kMaxStr && sr[ins.src_b] != UINT32_MAX)) {
+                        char buf[256]{};
+                        const char* extra = (ins.src_b < kMaxStr && sr[ins.src_b] != UINT32_MAX)
+                                                ? inst.resolve_string(prog, sr[ins.src_b])
+                                                : "";
+                        if (ins.src_a < kMaxTotalRegs) {
+                            std::snprintf(buf, sizeof(buf), "%s [val=%.3f%s%s]",
+                                          base_msg, static_cast<double>(r[ins.src_a]),
+                                          extra[0] ? " " : "", extra);
+                        } else {
+                            std::snprintf(buf, sizeof(buf), "%s [%s]", base_msg, extra);
+                        }
+                        api.log_info(host_ctx, buf);
+                    } else {
+                        api.log_info(host_ctx, base_msg);
+                    }
+                }
+                break;
         }
     }
 }
@@ -1651,6 +1967,10 @@ Result<ScriptProgram> ScriptVm::compile(std::string_view source) {
     if (source.size() > kMaxSourceBytes) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
             "Script source exceeds 1 MiB limit"));
+    }
+
+    if (is_blueprint_source(source)) {
+        return compile_blueprint_source(source);
     }
 
     // Trim leading whitespace to detect JSON action graphs
@@ -1728,15 +2048,25 @@ void ScriptVm::execute_frame(const ScriptProgram& prog,
                              uint64_t entity,
                              float dt,
                              const ScriptVmExtApi* ext) noexcept {
+    if (inst.is_paused) {
+        return;
+    }
+
     if (!inst.initialized) {
         if (prog.on_init_pc != UINT32_MAX) {
             run_bytecode(prog, inst, api, host_ctx, entity, dt, prog.on_init_pc, ext);
         }
         inst.initialized = true;
+        if (inst.is_paused) {
+            return;
+        }
     }
 
     if (prog.on_update_pc != UINT32_MAX) {
         run_bytecode(prog, inst, api, host_ctx, entity, dt, prog.on_update_pc, ext);
+        if (inst.is_paused) {
+            return;
+        }
     }
 
     for (const VmActionHook& hook : prog.action_hooks) {
@@ -1746,8 +2076,42 @@ void ScriptVm::execute_frame(const ScriptProgram& prog,
                                    : (api.just_action_pressed && api.just_action_pressed(host_ctx, action_name));
         if (triggered) {
             run_bytecode(prog, inst, api, host_ctx, entity, dt, hook.entry_pc, ext);
+            if (inst.is_paused) {
+                return;
+            }
         }
     }
+}
+
+void ScriptVm::resume_paused(const ScriptProgram& prog,
+                             ScriptVmInstance& inst,
+                             const StratumScriptHostApi& api,
+                             void* host_ctx,
+                             uint64_t entity,
+                             float dt,
+                             const ScriptVmExtApi* ext) noexcept {
+    if (!inst.is_paused || inst.paused_pc >= prog.code.size()) {
+        return;
+    }
+    const uint32_t pc = inst.paused_pc;
+    inst.is_paused = false;
+    inst.paused_pc = UINT32_MAX;
+    inst.paused_node_id = 0u;
+    run_bytecode(prog, inst, api, host_ctx, entity, dt, pc, ext);
+}
+
+void ScriptVm::execute_entry(const ScriptProgram& prog,
+                             ScriptVmInstance& inst,
+                             const StratumScriptHostApi& api,
+                             void* host_ctx,
+                             uint64_t entity,
+                             float dt,
+                             uint32_t entry_pc,
+                             const ScriptVmExtApi* ext) noexcept {
+    if (inst.is_paused || entry_pc >= prog.code.size()) {
+        return;
+    }
+    run_bytecode(prog, inst, api, host_ctx, entity, dt, entry_pc, ext);
 }
 
 } // namespace stratum::scripting

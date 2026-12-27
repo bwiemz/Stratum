@@ -15,6 +15,7 @@ target_link_libraries(stratum_editor_core
     PUBLIC
         stratum_scene
         stratum_animation_core
+        stratum_scripting
 )
 
 if(NOT STRATUM_NO_VULKAN)

@@ -1657,6 +1657,112 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank34_blueprint_spawn_prefab_instantiates_stprefab_in_runtime) {
+    TempDir tmp("runtime_rank34_spawn_prefab");
+    const fs::path prefab_dir = tmp.path / "prefabs";
+    const fs::path script_dir = tmp.path / "scripts";
+    const fs::path scene_dir = tmp.path / "scenes";
+    fs::create_directories(prefab_dir);
+    fs::create_directories(script_dir);
+    fs::create_directories(scene_dir);
+
+    const fs::path prefab_path = prefab_dir / "relic_pillar.stprefab";
+    write_text(prefab_path, R"stprefab(
+prefab "RelicPillar" {
+  version: 2
+  entity "PillarBase" {
+    pos: [0, 0.5, 0], scale: [1.0, 1.0, 1.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.2, 0.85, 0.95, 1.0], metallic: 0.5, roughness: 0.25 }
+  }
+  entity "PillarOrb" {
+    parent: "PillarBase"
+    pos: [0, 1.2, 0], scale: [0.5, 0.5, 0.5]
+    mesh: "proc://sphere"
+    material: { albedo: [1.0, 0.75, 0.2, 1.0], metallic: 0.8, roughness: 0.15 }
+  }
+}
+)stprefab");
+
+    const fs::path bp_path = script_dir / "spawner.stbp";
+    write_text(bp_path, R"stbp(
+blueprint "PrefabSpawnerBP" version 1 {
+  var Entity spawned_root = 0
+  node 1 OnInit @(20, 20) { title "On Init" }
+  node 2 ConstVec3 @(20, 120) { vec3 (4, 0, -2) }
+  node 3 SpawnPrefab @(240, 20) { str "../prefabs/relic_pillar.stprefab" }
+  node 4 SetVar @(460, 20) { str "spawned_root" }
+  exec 1.exec -> 3.exec
+  exec 3.exec -> 4.exec
+  data 2.value -> 3.pos
+  data 3.spawned -> 4.value
+}
+)stbp");
+
+    const fs::path scene_path = scene_dir / "spawn_test.stscene";
+    write_text(scene_path, R"stscene(
+scene "BlueprintSpawnPrefabTest" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  entity "Spawner" {
+    pos: [0, 0, 0]
+    script: { uri: "../scripts/spawner.stbp", kind: "blueprint", enabled: true }
+  }
+}
+)stscene");
+
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_scripts = true;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+
+        const ecs::Entity spawner = rt.entity_map().entities.at("Spawner");
+        STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
+        const auto watch = rt.scripts()->inspect_entity_variables(rt.world(), spawner);
+        uint64_t root_packed = 0ULL;
+        for (const auto& w : watch) {
+            if (w.name == "spawned_root") root_packed = w.entity_val;
+        }
+        STRATUM_EXPECT_NE(root_packed, 0ULL);
+
+        // Verify BOTH prefab entities (single root `relic_pillar_bp1` + child `relic_pillar_bp1/PillarOrb`)
+        // were instantiated with meshes, materials, parent hierarchy, and exact composed world transforms!
+        ecs::Entity found_base = ecs::Entity::null();
+        ecs::Entity found_orb = ecs::Entity::null();
+        for (const auto& [name, ent] : rt.entity_map().entities) {
+            if (name == "relic_pillar_bp1") found_base = ent;
+            if (name.find("PillarOrb") != std::string::npos) found_orb = ent;
+        }
+        STRATUM_EXPECT_TRUE(found_base.is_valid() && rt.world().is_alive(found_base));
+        STRATUM_EXPECT_TRUE(found_orb.is_valid() && rt.world().is_alive(found_orb));
+        STRATUM_EXPECT_EQ(found_base.packed(), root_packed);
+        STRATUM_EXPECT_TRUE(rt.world().has<ecs::MeshRendererComponent>(found_base));
+        STRATUM_EXPECT_TRUE(rt.world().has<ecs::MaterialComponent>(found_base));
+        STRATUM_EXPECT_TRUE(rt.world().has<ecs::MeshRendererComponent>(found_orb));
+
+        const auto* base_tf = rt.world().get<ecs::TransformComponent>(found_base);
+        const auto* orb_tf = rt.world().get<ecs::TransformComponent>(found_orb);
+        STRATUM_EXPECT_TRUE(base_tf != nullptr && orb_tf != nullptr);
+        if (base_tf && orb_tf) {
+            STRATUM_EXPECT_NEAR(base_tf->world_matrix.cols[3].x, 4.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(base_tf->world_matrix.cols[3].y, 0.5f, 1e-4f);
+            STRATUM_EXPECT_NEAR(base_tf->world_matrix.cols[3].z, -2.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].x, 4.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].y, 1.7f, 1e-4f);
+            STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].z, -2.0f, 1e-4f);
+        }
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

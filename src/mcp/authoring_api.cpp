@@ -1,6 +1,8 @@
 #include "stratum/mcp/authoring_api.hpp"
 
 #include "stratum/assets/asset_cooker.hpp"
+#include "stratum/scripting/blueprint_compiler.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/cli/scene_cli.hpp"
@@ -2744,7 +2746,7 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path) {
 
 std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     std::vector<ToolDefinition> defs;
-    defs.reserve(14u);
+    defs.reserve(17u);
 
     {
         JsonValue p = JsonValue::make_object();
@@ -2873,16 +2875,39 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("force_recook", make_schema_prop("boolean", "Force recooking all assets"));
         defs.push_back({"project.package", "Build a relocatable standalone bundle via cmd_build and return manifest summary", make_tool_schema(std::move(p), {"out_dir"})});
     }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .stbp Blueprint file (or resolve from entity)"));
+        p.set("entity", make_schema_prop("string", "Optional scene entity name whose attached .stbp script is inspected"));
+        defs.push_back({"blueprint.inspect", "Inspect a .stbp visual Blueprint graph (variables, nodes, links, validation status, DSL)", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .stbp Blueprint file (created if missing when create=true)"));
+        p.set("entity", make_schema_prop("string", "Optional scene entity name whose attached .stbp script is edited"));
+        p.set("ops", make_schema_prop("array", "Atomic batch of Blueprint edit ops (add_var, remove_var, add_node, remove_node, move_node, set_node_prop, add_link, remove_link)"));
+        p.set("save", make_schema_prop("boolean", "Save validated .stbp file back to disk (default true)"));
+        p.set("create", make_schema_prop("boolean", "Create a new default Blueprint if file does not yet exist (default false)"));
+        defs.push_back({"blueprint.edit", "Apply atomic validated edits to a .stbp Blueprint graph (rejecting type mismatches and data cycles)", make_tool_schema(std::move(p), {"ops"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .stbp Blueprint file"));
+        p.set("entity", make_schema_prop("string", "Optional scene entity name whose attached .stbp script is compiled"));
+        p.set("source", make_schema_prop("string", "Optional inline .stbp DSL or Blueprint JSON source text"));
+        defs.push_back({"blueprint.compile", "Validate and compile a .stbp Blueprint into ScriptVm register bytecode and report stats/source-map", make_tool_schema(std::move(p))});
+    }
 
     return defs;
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 14> kTools = {
+    static constexpr std::array<std::string_view, 17> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
-        "editor.undo", "project.package"
+        "editor.undo", "project.package",
+        "blueprint.inspect", "blueprint.edit", "blueprint.compile"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
 }
@@ -2925,6 +2950,9 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "profiler.capture") return tool_profiler_capture(a);
     if (tool_name == "editor.undo") return tool_editor_undo(a);
     if (tool_name == "project.package") return tool_project_package(a);
+    if (tool_name == "blueprint.inspect") return tool_blueprint_inspect(a);
+    if (tool_name == "blueprint.edit") return tool_blueprint_edit(a);
+    if (tool_name == "blueprint.compile") return tool_blueprint_compile(a);
 
     if (plugin_manager_ && plugin_manager_->has_mcp_tool(tool_name)) {
         return plugin_manager_->call_mcp_tool(tool_name, a);
@@ -4975,6 +5003,315 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
     out.set("manifest_path", manifest_path.string());
     out.set("relocatable", relocatable);
     out.set("manifest", std::move(*manifest_json));
+    return out;
+}
+
+// ============================================================================
+// Tools 15-17: blueprint.inspect, blueprint.edit, blueprint.compile (Rank 34)
+// ============================================================================
+
+namespace {
+
+Result<std::filesystem::path> resolve_blueprint_path_arg(const JsonValue& args,
+                                                         const scene::SceneDocument& doc,
+                                                         const std::filesystem::path& base_dir) {
+    std::string path_str;
+    if (const auto* pj = args.find("path"); pj && pj->is_string() && !pj->string_val.empty()) {
+        path_str = pj->string_val;
+    } else if (const auto* ej = args.find("entity"); ej && ej->is_string() && !ej->string_val.empty()) {
+        for (const auto& ent : doc.entities) {
+            if (ent.name == ej->string_val && ent.script && !ent.script->uri.empty()) {
+                path_str = ent.script->uri;
+                break;
+            }
+        }
+        if (path_str.empty()) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                "Entity has no script attached: " + ej->string_val));
+        }
+    } else {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+            "Expected 'path' or 'entity' argument"));
+    }
+
+    std::filesystem::path p(path_str);
+    if (!p.is_absolute() && !base_dir.empty()) {
+        const std::filesystem::path rel = base_dir / p;
+        if (std::filesystem::exists(rel) || !std::filesystem::exists(p)) {
+            p = rel;
+        }
+    }
+    return p;
+}
+
+} // namespace
+
+Result<JsonValue> AuthoringSession::tool_blueprint_inspect(const JsonValue& args) {
+    auto pres = resolve_blueprint_path_arg(args, doc_, resolve_base_dir());
+    if (!pres) return std::unexpected(pres.error());
+
+    auto gres = scripting::load_stbp(*pres);
+    if (!gres) return std::unexpected(gres.error());
+
+    const Status vst = scripting::validate_blueprint_graph(*gres);
+    JsonValue out = JsonValue::make_object();
+    out.set("path", pres->string());
+    out.set("name", gres->name);
+    out.set("version", gres->version);
+    out.set("valid", vst.has_value());
+    out.set("validation_error", vst.has_value() ? std::string{} : vst.error().message);
+    out.set("node_count", static_cast<uint64_t>(gres->nodes.size()));
+    out.set("link_count", static_cast<uint64_t>(gres->links.size()));
+    out.set("var_count", static_cast<uint64_t>(gres->variables.size()));
+    out.set("graph", scripting::blueprint_to_json(*gres));
+    out.set("source_stbp", scripting::format_stbp(*gres));
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_blueprint_edit(const JsonValue& args) {
+    auto pres = resolve_blueprint_path_arg(args, doc_, resolve_base_dir());
+    if (!pres) return std::unexpected(pres.error());
+
+    const auto* ops_j = args.find("ops");
+    if (!ops_j || !ops_j->is_array()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "blueprint.edit requires 'ops' array"));
+    }
+
+    bool do_save = true;
+    if (const auto* sj = args.find("save"); sj && sj->is_bool()) do_save = sj->bool_val;
+    bool allow_create = false;
+    if (const auto* cj = args.find("create"); cj && cj->is_bool()) allow_create = cj->bool_val;
+
+    scripting::BlueprintGraph graph{};
+    if (std::filesystem::exists(*pres)) {
+        auto gres = scripting::load_stbp(*pres);
+        if (!gres) return std::unexpected(gres.error());
+        graph = std::move(*gres);
+    } else if (allow_create) {
+        std::string bp_name = pres->stem().string();
+        if (const auto* nj = args.find("name"); nj && nj->is_string() && !nj->string_val.empty()) {
+            bp_name = nj->string_val;
+        }
+        if (ops_j->array_val.empty()) {
+            graph = scripting::make_default_blueprint_graph(bp_name);
+        } else {
+            graph.name = std::move(bp_name);
+            graph.version = 1u;
+        }
+    } else {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Blueprint file not found: " + pres->string()));
+    }
+
+    uint32_t ops_applied = 0;
+    for (const JsonValue& opj : ops_j->array_val) {
+        if (!opj.is_object()) continue;
+        const auto* op_name = opj.find("op");
+        if (!op_name || !op_name->is_string()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Each blueprint.edit op requires 'op' string"));
+        }
+        const std::string_view kind = op_name->string_val;
+
+        if (kind == "add_var") {
+            const auto* nj = opj.find("name");
+            const auto* tj = opj.find("type");
+            if (!nj || !nj->is_string() || !tj || !tj->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "add_var requires name and type"));
+            }
+            scripting::BlueprintVariable v{};
+            v.name = nj->string_val;
+            if (!scripting::parse_blueprint_pin_type(tj->string_val, v.type)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown BlueprintPinType: " + tj->string_val));
+            }
+            v.default_value.type = v.type;
+            if (const auto* dj = opj.find("default")) {
+                if (v.type == scripting::BlueprintPinType::Bool && dj->is_bool()) v.default_value.bool_val = dj->bool_val;
+                else if (v.type == scripting::BlueprintPinType::Int && dj->is_number()) v.default_value.int_val = static_cast<int32_t>(std::llround(dj->number_val));
+                else if (v.type == scripting::BlueprintPinType::Float && dj->is_number()) v.default_value.float_val = static_cast<float>(dj->number_val);
+                else if (v.type == scripting::BlueprintPinType::String && dj->is_string()) v.default_value.string_val = dj->string_val;
+                else if (v.type == scripting::BlueprintPinType::Vec3 && dj->is_array() && dj->array_val.size() == 3u) {
+                    v.default_value.vec3_val = Float3{
+                        static_cast<float>(dj->array_val[0].number_val),
+                        static_cast<float>(dj->array_val[1].number_val),
+                        static_cast<float>(dj->array_val[2].number_val)
+                    };
+                }
+            }
+            std::erase_if(graph.variables, [&](const scripting::BlueprintVariable& x) { return x.name == v.name; });
+            graph.variables.push_back(std::move(v));
+            ++ops_applied;
+        } else if (kind == "remove_var") {
+            const auto* nj = opj.find("name");
+            if (!nj || !nj->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "remove_var requires name"));
+            }
+            std::erase_if(graph.variables, [&](const scripting::BlueprintVariable& x) { return x.name == nj->string_val; });
+            ++ops_applied;
+        } else if (kind == "add_node") {
+            const auto* kj = opj.find("kind");
+            if (!kj || !kj->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "add_node requires kind"));
+            }
+            scripting::BlueprintNode n{};
+            if (!scripting::parse_blueprint_node_kind(kj->string_val, n.kind)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown BlueprintNodeKind: " + kj->string_val));
+            }
+            uint32_t next_id = 1u;
+            for (const auto& existing : graph.nodes) next_id = std::max(next_id, existing.id + 1u);
+            if (const auto* idj = opj.find("id"); idj && idj->is_number() && idj->number_val > 0.0) {
+                n.id = static_cast<uint32_t>(idj->number_val);
+            } else {
+                n.id = next_id;
+            }
+            if (const auto* tj = opj.find("title"); tj && tj->is_string()) n.title = tj->string_val;
+            if (const auto* pj = opj.find("pos"); pj && pj->is_array() && pj->array_val.size() >= 2u) {
+                n.pos = Float2{static_cast<float>(pj->array_val[0].number_val), static_cast<float>(pj->array_val[1].number_val)};
+            }
+            if (const auto* oj = opj.find("math_op"); oj && oj->is_string()) n.op = oj->string_val;
+            else if (const auto* onj = opj.find("op_name"); onj && onj->is_string()) n.op = onj->string_val;
+            if (const auto* sj = opj.find("str"); sj && sj->is_string()) n.str_param = sj->string_val;
+            if (const auto* s2j = opj.find("str2"); s2j && s2j->is_string()) n.str_param2 = s2j->string_val;
+            if (const auto* bj = opj.find("bool"); bj && bj->is_bool()) n.bool_param = bj->bool_val;
+            if (const auto* ij = opj.find("int"); ij && ij->is_number()) n.int_param = static_cast<int32_t>(std::llround(ij->number_val));
+            if (const auto* fj = opj.find("float"); fj && fj->is_number()) n.float_param = static_cast<float>(fj->number_val);
+            graph.nodes.push_back(std::move(n));
+            ++ops_applied;
+        } else if (kind == "remove_node") {
+            const auto* idj = opj.find("id");
+            if (!idj || !idj->is_number()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "remove_node requires id"));
+            }
+            const uint32_t nid = static_cast<uint32_t>(idj->number_val);
+            std::erase_if(graph.nodes, [&](const scripting::BlueprintNode& n) { return n.id == nid; });
+            std::erase_if(graph.links, [&](const scripting::BlueprintLink& l) { return l.from_node == nid || l.to_node == nid; });
+            ++ops_applied;
+        } else if (kind == "move_node") {
+            const auto* idj = opj.find("id");
+            const auto* pj = opj.find("pos");
+            if (!idj || !idj->is_number() || !pj || !pj->is_array() || pj->array_val.size() < 2u) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "move_node requires id and pos [x,y]"));
+            }
+            scripting::BlueprintNode* n = graph.find_node(static_cast<uint32_t>(idj->number_val));
+            if (!n) return std::unexpected(make_error(ErrorCode::NotFound, "Blueprint node not found"));
+            n->pos = Float2{static_cast<float>(pj->array_val[0].number_val), static_cast<float>(pj->array_val[1].number_val)};
+            ++ops_applied;
+        } else if (kind == "set_node_prop") {
+            const auto* idj = opj.find("id");
+            if (!idj || !idj->is_number()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "set_node_prop requires id"));
+            }
+            scripting::BlueprintNode* n = graph.find_node(static_cast<uint32_t>(idj->number_val));
+            if (!n) return std::unexpected(make_error(ErrorCode::NotFound, "Blueprint node not found"));
+            if (const auto* tj = opj.find("title"); tj && tj->is_string()) n->title = tj->string_val;
+            if (const auto* oj = opj.find("math_op"); oj && oj->is_string()) n->op = oj->string_val;
+            else if (const auto* onj = opj.find("op_name"); onj && onj->is_string()) n->op = onj->string_val;
+            if (const auto* sj = opj.find("str"); sj && sj->is_string()) n->str_param = sj->string_val;
+            if (const auto* s2j = opj.find("str2"); s2j && s2j->is_string()) n->str_param2 = s2j->string_val;
+            if (const auto* bj = opj.find("bool"); bj && bj->is_bool()) n->bool_param = bj->bool_val;
+            if (const auto* ij = opj.find("int"); ij && ij->is_number()) n->int_param = static_cast<int32_t>(std::llround(ij->number_val));
+            if (const auto* fj = opj.find("float"); fj && fj->is_number()) n->float_param = static_cast<float>(fj->number_val);
+            ++ops_applied;
+        } else if (kind == "add_link") {
+            const auto* fn = opj.find("from_node");
+            const auto* fp = opj.find("from_pin");
+            const auto* tn = opj.find("to_node");
+            const auto* tp = opj.find("to_pin");
+            if (!fn || !fn->is_number() || !fp || !fp->is_string() ||
+                !tn || !tn->is_number() || !tp || !tp->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "add_link requires from_node, from_pin, to_node, to_pin"));
+            }
+            const uint32_t from_id = static_cast<uint32_t>(fn->number_val);
+            const uint32_t to_id = static_cast<uint32_t>(tn->number_val);
+            scripting::BlueprintPinDesc fpin{};
+            const bool found_f = scripting::find_blueprint_pin(graph, from_id, fp->string_val, true, fpin);
+            const bool is_exec = opj.find("is_exec") && opj.find("is_exec")->is_bool()
+                                     ? opj.find("is_exec")->bool_val
+                                     : (found_f && fpin.type == scripting::BlueprintPinType::Exec);
+            if (!is_exec) {
+                std::erase_if(graph.links, [&](const scripting::BlueprintLink& l) {
+                    return !l.is_exec && l.to_node == to_id && l.to_pin == tp->string_val;
+                });
+            }
+            graph.links.push_back(scripting::BlueprintLink{from_id, fp->string_val, to_id, tp->string_val, is_exec});
+            ++ops_applied;
+        } else if (kind == "remove_link") {
+            const auto* fn = opj.find("from_node");
+            const auto* fp = opj.find("from_pin");
+            const auto* tn = opj.find("to_node");
+            const auto* tp = opj.find("to_pin");
+            if (!fn || !fn->is_number() || !fp || !fp->is_string() ||
+                !tn || !tn->is_number() || !tp || !tp->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "remove_link requires from_node, from_pin, to_node, to_pin"));
+            }
+            const uint32_t from_id = static_cast<uint32_t>(fn->number_val);
+            const uint32_t to_id = static_cast<uint32_t>(tn->number_val);
+            std::erase_if(graph.links, [&](const scripting::BlueprintLink& l) {
+                return l.from_node == from_id && l.from_pin == fp->string_val &&
+                       l.to_node == to_id && l.to_pin == tp->string_val;
+            });
+            ++ops_applied;
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown blueprint.edit op: " + std::string(kind)));
+        }
+    }
+
+    if (auto vst = scripting::validate_blueprint_graph(graph); !vst) {
+        return std::unexpected(vst.error());
+    }
+    if (do_save) {
+        if (auto sst = scripting::save_stbp(*pres, graph); !sst) {
+            return std::unexpected(sst.error());
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("applied", true);
+    out.set("path", pres->string());
+    out.set("saved", do_save);
+    out.set("ops_applied", ops_applied);
+    out.set("node_count", static_cast<uint64_t>(graph.nodes.size()));
+    out.set("link_count", static_cast<uint64_t>(graph.links.size()));
+    out.set("var_count", static_cast<uint64_t>(graph.variables.size()));
+    out.set("graph", scripting::blueprint_to_json(graph));
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_blueprint_compile(const JsonValue& args) {
+    Result<scripting::ScriptProgram> cres = std::unexpected(make_error(ErrorCode::InvalidArgument,
+        "blueprint.compile requires 'source', 'path', or 'entity'"));
+    std::string origin_label;
+
+    if (const auto* sj = args.find("source"); sj && sj->is_string() && !sj->string_val.empty()) {
+        origin_label = "<inline>";
+        cres = scripting::compile_blueprint_source(sj->string_val);
+    } else {
+        auto pres = resolve_blueprint_path_arg(args, doc_, resolve_base_dir());
+        if (!pres) return std::unexpected(pres.error());
+        origin_label = pres->string();
+        cres = scripting::compile_blueprint_file(*pres);
+    }
+
+    if (!cres) {
+        return std::unexpected(cres.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("compiled", true);
+    out.set("source", origin_label);
+    out.set("is_blueprint", cres->is_blueprint);
+    out.set("instruction_count", static_cast<uint64_t>(cres->code.size()));
+    out.set("register_count", cres->register_count);
+    out.set("string_count", static_cast<uint64_t>(cres->string_offsets.size()));
+    out.set("var_count", static_cast<uint64_t>(cres->var_meta.size()));
+    out.set("source_map_entries", static_cast<uint64_t>(cres->source_map.size()));
+    out.set("has_on_init", cres->on_init_pc != UINT32_MAX);
+    out.set("has_on_update", cres->on_update_pc != UINT32_MAX);
+    out.set("has_on_trigger_enter", cres->on_trigger_enter_pc != UINT32_MAX);
+    out.set("has_on_collision", cres->on_collision_pc != UINT32_MAX);
+    out.set("action_hook_count", static_cast<uint64_t>(cres->action_hooks.size()));
+    out.set("custom_event_count", static_cast<uint64_t>(cres->custom_event_hooks.size()));
+    out.set("source_hash", cres->source_hash);
     return out;
 }
 

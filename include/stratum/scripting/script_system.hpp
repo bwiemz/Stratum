@@ -8,12 +8,14 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/scripting/blueprint_debugger.hpp"
 #include "stratum/scripting/script_abi.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/scripting/script_vm.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -103,7 +105,59 @@ public:
     [[nodiscard]] uint32_t script_reload_count(uint64_t script_id) const noexcept;
     [[nodiscard]] const ScriptModuleHost* get_module_host(uint64_t script_id) const noexcept;
     [[nodiscard]] const ScriptProgram* get_vm_program(uint64_t script_id) const noexcept;
+    [[nodiscard]] const ScriptVmInstance* get_entity_vm_instance(const ecs::World& world,
+                                                                 ecs::Entity entity) const noexcept;
     [[nodiscard]] uint64_t log_count() const noexcept { return host_ctx_.log_count; }
+
+    // Rank 34 Visual Blueprint Debugger & Gameplay Event Hooks
+    void set_debugger(BlueprintDebugger* debugger) noexcept { debugger_ = debugger; }
+    [[nodiscard]] BlueprintDebugger* debugger() noexcept { return debugger_; }
+
+    struct BlueprintRuntimeHooks {
+        std::function<bool(ecs::Entity target, std::string_view target_name, uint32_t count)> on_particle_burst;
+        std::function<bool(ecs::Entity target, std::string_view param_name, uint8_t param_type, float value)> on_set_anim_param;
+        std::function<ecs::Entity(std::string_view prefab_uri, Float3 pos)> on_spawn_prefab;
+        std::function<void(ecs::Entity source, std::string_view event_name, float value, std::string_view payload)> on_custom_event;
+    };
+
+    void set_blueprint_hooks(BlueprintRuntimeHooks hooks) noexcept { bp_hooks_ = std::move(hooks); }
+
+    void dispatch_trigger_enter(ecs::World& world,
+                                physics::PhysicsWorld& physics,
+                                const platform::InputSystem& input,
+                                audio::AudioSystem* audio,
+                                ecs::Entity self,
+                                ecs::Entity other,
+                                float dt = 1.0f / 60.0f);
+
+    void dispatch_collision(ecs::World& world,
+                            physics::PhysicsWorld& physics,
+                            const platform::InputSystem& input,
+                            audio::AudioSystem* audio,
+                            ecs::Entity self,
+                            ecs::Entity other,
+                            float impulse,
+                            float dt = 1.0f / 60.0f);
+
+    void dispatch_custom_event(ecs::World& world,
+                               physics::PhysicsWorld& physics,
+                               const platform::InputSystem& input,
+                               audio::AudioSystem* audio,
+                               std::string_view event_name,
+                               float value = 0.0f,
+                               std::string_view payload = {},
+                               float dt = 1.0f / 60.0f);
+
+    // Continues or steps a paused VM instance under BlueprintDebugger.
+    void continue_paused_instances(ecs::World& world,
+                                   physics::PhysicsWorld& physics,
+                                   const platform::InputSystem& input,
+                                   audio::AudioSystem* audio,
+                                   float dt);
+
+    [[nodiscard]] std::vector<BlueprintWatchEntry> inspect_entity_variables(
+        const ecs::World& world,
+        ecs::Entity entity) const;
 
     // Rank 19 Save-Game state snapshot & restoration (VM variables/registers + native .so buffers).
     struct VmVarSnapshot {
@@ -131,7 +185,15 @@ public:
                                                      const ScriptInstanceSnapshot& snap);
 
 private:
+    struct QueuedCustomEvent {
+        uint64_t source_entity = STRATUM_SCRIPT_NULL_ENTITY;
+        std::string event_name;
+        float value = 0.0f;
+        std::string payload;
+    };
+
     struct HostContext {
+        ScriptSystem* self = nullptr;
         ecs::World* world = nullptr;
         physics::PhysicsWorld* physics = nullptr;
         const platform::InputSystem* input = nullptr;
@@ -174,6 +236,9 @@ private:
     HostContext host_ctx_{};
     StratumScriptHostApi host_api_{};
     ScriptVmExtApi vm_ext_api_{};
+    BlueprintDebugger* debugger_ = nullptr;
+    BlueprintRuntimeHooks bp_hooks_{};
+    std::vector<QueuedCustomEvent> pending_custom_events_;
 
     std::unordered_map<uint64_t, std::unique_ptr<ScriptModuleHost>> modules_;
     std::unordered_map<uint64_t, VmScriptEntry> vm_scripts_;

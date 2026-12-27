@@ -297,6 +297,10 @@ NodeGraphInteraction NodeGraphCanvas::draw_and_update(
         const bool sel = selected_nodes_.contains(n.id);
         ui.add_rect_filled(nr.x, nr.y, nr.w, nr.h, pack_rgba(32, 36, 46, 238));
         ui.add_rect_filled(nr.x, nr.y, nr.w, kHeaderHeight * zoom_, n.header_color);
+        if (n.border_color != 0u) {
+            const float bw = (n.border_width > 0.0f) ? n.border_width : 2.5f;
+            ui.add_rect_border(nr.x - 2.0f, nr.y - 2.0f, nr.w + 4.0f, nr.h + 4.0f, bw, n.border_color);
+        }
         ui.add_rect_border(
             nr.x, nr.y, nr.w, nr.h, sel ? 2.0f : 1.0f,
             sel ? pack_rgba(110, 195, 255, 255) : pack_rgba(74, 82, 98, 255));

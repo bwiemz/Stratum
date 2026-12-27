@@ -289,6 +289,7 @@ public:
     [[nodiscard]] const audio::AudioSystem* audio() const noexcept { return audio_.get(); }
     [[nodiscard]] scripting::ScriptSystem* scripts() noexcept { return scripts_.get(); }
     [[nodiscard]] const scripting::ScriptSystem* scripts() const noexcept { return scripts_.get(); }
+    [[nodiscard]] scripting::ScriptSystem& ensure_scripts();
     [[nodiscard]] ui::UiContext* ui_context() noexcept { return ui_.get(); }
     [[nodiscard]] const ui::UiContext* ui_context() const noexcept { return ui_.get(); }
     [[nodiscard]] ui::UiContext& ui() noexcept { return *ui_; }
@@ -378,6 +379,7 @@ private:
     std::filesystem::path sequence_base_dir_;
     PendingSceneTransition pending_transition_{};
     uint64_t rng_seed_ = 0;
+    uint64_t prefab_spawn_seq_ = 0;
 
     render::FrameStats last_stats_{};
     uint32_t active_fixed_substep_index_ = 0u;

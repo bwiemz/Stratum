@@ -5581,7 +5581,8 @@ Status validate_scene(const SceneDocument& doc) {
                 }
             }
             if (!sc.kind.empty() && sc.kind != "vm" && sc.kind != "module" &&
-                sc.kind != "native" && sc.kind != "stscript") {
+                sc.kind != "native" && sc.kind != "stscript" &&
+                sc.kind != "blueprint" && sc.kind != "stbp") {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                     "Invalid script kind '" + sc.kind + "' on entity " + e.name));
             }
