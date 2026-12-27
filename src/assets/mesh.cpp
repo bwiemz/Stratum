@@ -1190,6 +1190,114 @@ MeshData make_shrub_mesh(float radius, float height) {
     return mesh;
 }
 
+MeshData make_sculpted_monolith_mesh(uint32_t height_segments,
+                                     uint32_t radial_segments,
+                                     float base_radius,
+                                     float height) {
+    height_segments = std::clamp(height_segments, 8u, 512u);
+    radial_segments = std::clamp(radial_segments, 12u, 512u);
+    base_radius = (std::isfinite(base_radius) && base_radius > 0.05f) ? base_radius : 0.85f;
+    height = (std::isfinite(height) && height > 0.2f) ? height : 4.4f;
+
+    // Single-index closed 2-manifold sculpted architectural obelisk/monolith:
+    // fluted vertical columns, stepped citadel plinths, carved horizontal bands, and spiral relief.
+    const uint32_t ring_count = height_segments + 1u;
+    const uint32_t side_vcount = ring_count * radial_segments;
+    const uint32_t bot_center_idx = side_vcount;
+    const uint32_t top_center_idx = side_vcount + 1u;
+    const uint32_t total_verts = side_vcount + 2u;
+
+    std::vector<Float3> positions(total_verts);
+    std::vector<Float2> uvs(total_verts);
+
+    for (uint32_t r = 0u; r < ring_count; ++r) {
+        const float v = static_cast<float>(r) / static_cast<float>(height_segments);
+        const float y = v * height;
+        // Architectural stepped taper + sculpted fluting + carved relief bands
+        const float taper = 1.0f - 0.34f * v - 0.14f * (v * v);
+        const float plinth = (v < 0.12f) ? (0.14f * std::cos(v / 0.12f * (kPi * 0.5f))) : 0.0f;
+        const float crown = (v > 0.86f) ? (0.09f * std::sin((v - 0.86f) / 0.14f * kPi)) : 0.0f;
+        const float bands = 0.045f * std::sin(v * kTwoPi * 7.0f) +
+                            0.018f * std::cos(v * kTwoPi * 21.0f);
+        // Smoothly attenuate lateral relief near the exact bottom/top cap rims for clean caps
+        const float rim_fade = std::sin(std::clamp(v, 0.0f, 1.0f) * kPi);
+        const float cap_atten = std::clamp(rim_fade * 5.0f, 0.0f, 1.0f);
+
+        for (uint32_t j = 0u; j < radial_segments; ++j) {
+            const float s = static_cast<float>(j) / static_cast<float>(radial_segments);
+            const float theta = s * kTwoPi;
+            // Octagonal chamfered base + 12 vertical flutes + fine spiral chiseled ridge
+            const float octagon = 0.06f * std::cos(theta * 8.0f);
+            const float flutes = 0.055f * std::cos(theta * 12.0f + 0.35f * std::sin(v * kTwoPi * 2.0f));
+            const float chisel = 0.020f * std::sin(theta * 24.0f + v * kTwoPi * 6.0f);
+            const float rad = base_radius * std::max(0.22f, taper + plinth + crown +
+                                                     cap_atten * (bands + octagon + flutes + chisel));
+
+            const uint32_t idx = r * radial_segments + j;
+            positions[idx] = Float3{rad * std::cos(theta), y, rad * std::sin(theta)};
+            // Continuous mirrored U avoids any UV seam jump across theta = 0 / 2*pi
+            const float u_cont = 1.0f - std::abs(2.0f * s - 1.0f);
+            uvs[idx] = Float2{u_cont * 2.0f, v * 3.0f};
+        }
+    }
+
+    positions[bot_center_idx] = Float3{0.0f, 0.0f, 0.0f};
+    uvs[bot_center_idx] = Float2{0.5f, 0.0f};
+    positions[top_center_idx] = Float3{0.0f, height, 0.0f};
+    uvs[top_center_idx] = Float2{0.5f, 3.0f};
+
+    MeshData mesh;
+    mesh.indices.reserve(static_cast<size_t>(height_segments) * radial_segments * 6u +
+                         static_cast<size_t>(radial_segments) * 6u);
+
+    // Side quads with outward CCW winding: (a, b, c) and (b, d, c)
+    for (uint32_t r = 0u; r < height_segments; ++r) {
+        const uint32_t r0 = r * radial_segments;
+        const uint32_t r1 = (r + 1u) * radial_segments;
+        for (uint32_t j = 0u; j < radial_segments; ++j) {
+            const uint32_t j1 = (j + 1u) % radial_segments;
+            const uint32_t a = r0 + j;
+            const uint32_t b = r1 + j;
+            const uint32_t c = r0 + j1;
+            const uint32_t d = r1 + j1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(c);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(d);
+            mesh.indices.push_back(c);
+        }
+    }
+
+    // Bottom cap (-Y outward CCW) sharing opposite directed edge with bottom side row
+    for (uint32_t j = 0u; j < radial_segments; ++j) {
+        const uint32_t j1 = (j + 1u) % radial_segments;
+        mesh.indices.push_back(bot_center_idx);
+        mesh.indices.push_back(j);
+        mesh.indices.push_back(j1);
+    }
+
+    // Top cap (+Y outward CCW) sharing opposite directed edge with top side row
+    const uint32_t top_row = height_segments * radial_segments;
+    for (uint32_t j = 0u; j < radial_segments; ++j) {
+        const uint32_t j1 = (j + 1u) % radial_segments;
+        mesh.indices.push_back(top_center_idx);
+        mesh.indices.push_back(top_row + j1);
+        mesh.indices.push_back(top_row + j);
+    }
+
+    std::vector<Float3> normals;
+    std::vector<Float3> tangents;
+    compute_missing_normals_and_tangents(positions, normals, false, tangents, false, uvs, mesh.indices);
+
+    mesh.vertices.resize(total_verts);
+    for (uint32_t i = 0u; i < total_verts; ++i) {
+        mesh.vertices[i] = pack_vertex(positions[i], normals[i], tangents[i], uvs[i]);
+    }
+    compute_mesh_bounds(mesh);
+    return mesh;
+}
+
 bool is_supported_procedural_uri(std::string_view uri) noexcept {
     return uri == "proc://cube" ||
            uri == "proc://sphere" ||
@@ -1199,7 +1307,9 @@ bool is_supported_procedural_uri(std::string_view uri) noexcept {
            uri == "proc://torus" ||
            uri == "proc://grass_tuft" ||
            uri == "proc://pine_tree" ||
-           uri == "proc://shrub";
+           uri == "proc://shrub" ||
+           uri == "proc://monolith" ||
+           uri == "proc://monolith_hd";
 }
 
 Result<MeshData> generate_procedural_mesh(std::string_view uri) {
@@ -1212,6 +1322,8 @@ Result<MeshData> generate_procedural_mesh(std::string_view uri) {
     if (uri == "proc://grass_tuft") return make_grass_tuft_mesh();
     if (uri == "proc://pine_tree") return make_pine_tree_mesh();
     if (uri == "proc://shrub") return make_shrub_mesh();
+    if (uri == "proc://monolith") return make_sculpted_monolith_mesh(160u, 160u);
+    if (uri == "proc://monolith_hd") return make_sculpted_monolith_mesh(240u, 240u);
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unknown procedural mesh URI: " + std::string(uri)));
 }

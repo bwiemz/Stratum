@@ -51,6 +51,8 @@ struct RuntimeConfig {
     bool enable_validation = false;
     bool nextgen = false;
     bool enable_ddgi = false;
+    bool enable_virtual_geometry = false;
+    bool prefer_mesh_shaders = true;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

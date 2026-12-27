@@ -1,0 +1,46 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_depth;
+layout(set = 0, binding = 1, r32f) uniform readonly image2D src_hiz;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_hiz;
+
+layout(push_constant) uniform HizBuildPush {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+    uint is_mip0;
+} pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_width) || px.y >= int(pc.dst_height)) {
+        return;
+    }
+
+    // Mip 0: direct 1:1 copy from hardware depth buffer into R32F pyramid level 0.
+    if (pc.is_mip0 != 0u) {
+        float d = texelFetch(src_depth, px, 0).r;
+        imageStore(dst_hiz, px, vec4(d, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Conservative MAX-depth downsample for standard Vulkan depth (0 = near, 1 = far).
+    // On odd source dimensions, the last destination texel covers 3 source texels so no
+    // silhouette texel is ever skipped (zero false occlusion).
+    ivec2 base = px * 2;
+    ivec2 max_src = ivec2(int(pc.src_width) - 1, int(pc.src_height) - 1);
+    int span_x = (((pc.src_width & 1u) != 0u) && (px.x == int(pc.dst_width) - 1)) ? 3 : 2;
+    int span_y = (((pc.src_height & 1u) != 0u) && (px.y == int(pc.dst_height) - 1)) ? 3 : 2;
+
+    float dmax = 0.0;
+    for (int dy = 0; dy < span_y; ++dy) {
+        for (int dx = 0; dx < span_x; ++dx) {
+            ivec2 sp = min(base + ivec2(dx, dy), max_src);
+            dmax = max(dmax, imageLoad(src_hiz, sp).r);
+        }
+    }
+    imageStore(dst_hiz, px, vec4(dmax, 0.0, 0.0, 0.0));
+}

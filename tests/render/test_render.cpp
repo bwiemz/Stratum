@@ -3585,6 +3585,310 @@ STRATUM_TEST(rank26_voxel_card_ddgi_bounce_occlusion_and_moving_blocker) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank27_virtualized_geometry_mesh_shader_parity_hiz_and_ddgi) {
+    TempDirGuard tmp("stratum_test_rank27_vgeo");
+    const std::filesystem::path ppm_mesh_shader = tmp.path / "vgeo_mesh_shader.ppm";
+    const std::filesystem::path ppm_indirect = tmp.path / "vgeo_indirect.ppm";
+    const std::filesystem::path ppm_no_ddgi = tmp.path / "vgeo_no_ddgi.ppm";
+    const std::filesystem::path ppm_with_ddgi = tmp.path / "vgeo_with_ddgi.ppm";
+    const std::filesystem::path ppm_occluded = tmp.path / "vgeo_occluded.ppm";
+    const std::filesystem::path ppm_disoccluded = tmp.path / "vgeo_disoccluded.ppm";
+
+    auto read_ppm_bytes = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) -> std::vector<uint8_t> {
+        std::ifstream ifs(p, std::ios::binary);
+        std::string magic;
+        uint32_t maxv = 0u;
+        ifs >> magic >> out_w >> out_h >> maxv;
+        ifs.get();
+        std::vector<uint8_t> data(static_cast<size_t>(out_w) * out_h * 3u);
+        ifs.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        return data;
+    };
+
+    auto compute_psnr_db = [&](const std::filesystem::path& a_path, const std::filesystem::path& b_path) -> double {
+        uint32_t wa = 0u, ha = 0u, wb = 0u, hb = 0u;
+        const std::vector<uint8_t> a = read_ppm_bytes(a_path, wa, ha);
+        const std::vector<uint8_t> b = read_ppm_bytes(b_path, wb, hb);
+        if (wa == 0u || wa != wb || ha != hb || a.size() != b.size()) return 0.0;
+        double mse = 0.0;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            mse += d * d;
+        }
+        mse /= static_cast<double>(a.size());
+        if (mse <= 1e-12) return 100.0;
+        return 10.0 * std::log10((255.0 * 255.0) / mse);
+    };
+
+    auto read_roi_rgb = [&](const std::filesystem::path& p,
+                            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> std::array<double, 3> {
+        uint32_t w = 0u, h = 0u;
+        const std::vector<uint8_t> data = read_ppm_bytes(p, w, h);
+        if (w == 0u || h == 0u) return {0.0, 0.0, 0.0};
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        uint64_t n = 0u;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                sr += data[idx + 0u];
+                sg += data[idx + 1u];
+                sb += data[idx + 2u];
+                ++n;
+            }
+        }
+        if (n == 0u) return {0.0, 0.0, 0.0};
+        return {sr / static_cast<double>(n), sg / static_cast<double>(n), sb / static_cast<double>(n)};
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto mono_id = assets.load_mesh("proc://monolith");
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        STRATUM_EXPECT_TRUE(mono_id.has_value());
+
+        ecs::World world;
+
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 2.2f, 6.2f},
+            .rotation = Quat::identity()
+        });
+        world.add_component(cam, ecs::CameraComponent{
+            .fov_y_deg = 55.0f,
+            .near_z = 0.1f,
+            .far_z = 220.0f,
+            .primary = true
+        });
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -0.82f, -0.36f},
+            .color = {1.0f, 0.97f, 0.92f},
+            .intensity = 2.6f,
+            .cast_shadows = true
+        });
+
+        auto add_box = [&](Float3 pos, Float3 scale, Float3 albedo, float emissive = 0.0f) {
+            const ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = pos, .scale = scale});
+            world.add_component(e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {albedo.x, albedo.y, albedo.z, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.80f,
+                .emissive = emissive
+            });
+            return e;
+        };
+
+        // Ground floor + vivid red emissive side wall for Rank 26 DDGI chaining
+        (void)add_box({0.0f, -0.25f, -10.0f}, {32.0f, 0.5f, 60.0f}, {0.42f, 0.44f, 0.48f});
+        const ecs::Entity red_bounce_wall = add_box({-3.6f, 2.2f, 0.0f}, {0.5f, 4.4f, 4.0f}, {0.98f, 0.06f, 0.05f}, 6.0f);
+        // Opaque occluder wall (initially parked out of view above camera)
+        const ecs::Entity occluder_wall = add_box({0.0f, 30.0f, 2.8f}, {10.0f, 6.0f, 0.4f}, {0.15f, 0.18f, 0.22f});
+
+        // High-poly 51,520-tri sculpted monolith in foreground
+        const ecs::Entity near_mono = world.create_entity();
+        world.add_component(near_mono, ecs::TransformComponent{
+            .position = {0.0f, 0.0f, 0.0f},
+            .scale = {1.0f, 1.0f, 1.0f}
+        });
+        world.add_component(near_mono, ecs::MeshRendererComponent{
+            .mesh_asset_id = *mono_id,
+            .bounds_min = {-1.0f, 0.0f, -1.0f},
+            .bounds_max = { 1.0f, 4.4f,  1.0f},
+            .visible = true,
+            .cast_shadows = true
+        });
+        world.add_component(near_mono, ecs::MaterialComponent{
+            .base_color = {0.86f, 0.86f, 0.86f, 1.0f},
+            .metallic = 0.05f,
+            .roughness = 0.72f,
+            .emissive = 0.0f
+        });
+        ecs::propagate_transforms(world);
+
+        DdgiVolumeConfig dcfg{};
+        dcfg.volume_min = {-6.0f, -0.5f, -5.0f};
+        dcfg.volume_max = { 6.0f,  5.5f,  4.0f};
+        dcfg.probe_count_x = 10u;
+        dcfg.probe_count_y = 6u;
+        dcfg.probe_count_z = 8u;
+        dcfg.hysteresis = 0.70f;
+        dcfg.irradiance_intensity = 1.35f;
+        dcfg.sky_intensity = 0.0f;
+
+        RendererConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.width = 320u;
+        rcfg.height = 180u;
+        rcfg.enable_validation = true;
+        rcfg.ambient_color = {0.02f, 0.02f, 0.03f};
+        rcfg.enable_advanced_lighting = true;
+        rcfg.enable_ddgi = true;
+        rcfg.ddgi_config = dcfg;
+        rcfg.enable_virtual_geometry = true;
+        rcfg.prefer_mesh_shaders = true;
+        rcfg.vgeo_error_threshold_px = 1.5f;
+        rcfg.vgeo_min_mesh_triangles = 256u;
+
+        // 1. Native VK_EXT_mesh_shader vs Indirect Fallback parity with deterministic lighting (CSM + lights)
+        rcfg.enable_ddgi = false;
+        Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs_ms{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_ms).has_value());
+        const VGeoGpuStats ms_stats = renderer.vgeo_gpu_stats();
+        STRATUM_EXPECT_TRUE(ms_stats.active);
+        STRATUM_EXPECT_TRUE(ms_stats.registered_meshes >= 1u);
+        STRATUM_EXPECT_TRUE(ms_stats.drawn_clusters > 0u);
+        STRATUM_EXPECT_TRUE(ms_stats.drawn_triangles > 0u);
+        STRATUM_EXPECT_TRUE(ms_stats.hiz_mip_count >= 8u);
+        STRATUM_EXPECT_TRUE(fs_ms.vgeo_ms >= 0.0f);
+        if (renderer.context().has_mesh_shader()) {
+            STRATUM_EXPECT_TRUE(ms_stats.using_mesh_shaders);
+            STRATUM_EXPECT_TRUE(fs_ms.vgeo_mesh_shader_active);
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_mesh_shader).has_value());
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_no_ddgi).has_value());
+        const uint32_t near_drawn_tris = ms_stats.drawn_triangles;
+
+        // 2. Switch to universal Indirect Fallback (`prefer_mesh_shaders = false`) & verify PSNR >= 40 dB!
+        rcfg.prefer_mesh_shaders = false;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs_ind{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_ind).has_value());
+        STRATUM_EXPECT_TRUE(!renderer.vgeo_gpu_stats().using_mesh_shaders);
+        STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_indirect).has_value());
+
+        const double parity_psnr = compute_psnr_db(ppm_mesh_shader, ppm_indirect);
+        std::printf("  [Rank27] MeshShader vs IndirectFallback PSNR = %.2f dB (ms_tris=%u, ind_tris=%u)\n",
+                    parity_psnr, near_drawn_tris, renderer.vgeo_gpu_stats().drawn_triangles);
+        STRATUM_EXPECT_TRUE(parity_psnr >= 40.0);
+
+        // 3. Restore native mesh-shader path & chain with Rank 26 DDGI -> verify colored indirect bounce onto VGeo monolith!
+        rcfg.prefer_mesh_shaders = true;
+        rcfg.enable_ddgi = true;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_with_ddgi).has_value());
+        const auto mono_on = read_roi_rgb(ppm_with_ddgi, 136u, 58u, 176u, 118u);
+        const auto mono_off = read_roi_rgb(ppm_no_ddgi, 136u, 58u, 176u, 118u);
+        // Red emissive wall bounces measurable red indirect light onto the neutral sculpted monolith
+        STRATUM_EXPECT_TRUE((mono_on[0] - mono_on[2]) > (mono_off[0] - mono_off[2]) + 10.0);
+
+        // Hide red wall cleanly for Hi-Z & LOD tests
+        if (auto* rtf = world.get<ecs::TransformComponent>(red_bounce_wall)) {
+            rtf->position = {-30.0f, 20.0f, 0.0f};
+            rtf->dirty = true;
+        }
+
+        // 4. Verify dynamic LOD scaling with distance (move monolith far -> far fewer triangles drawn)
+        if (auto* mtf = world.get<ecs::TransformComponent>(near_mono)) {
+            mtf->position = {0.0f, 0.0f, -75.0f};
+            mtf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs_far{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_far).has_value());
+        const uint32_t far_drawn_tris = renderer.vgeo_gpu_stats().drawn_triangles;
+        STRATUM_EXPECT_TRUE(far_drawn_tris > 0u);
+        STRATUM_EXPECT_TRUE(near_drawn_tris > far_drawn_tris * 2u);
+
+        // 5. Hi-Z Two-Pass Occlusion: return monolith to foreground & slide opaque wall in front!
+        if (auto* mtf = world.get<ecs::TransformComponent>(near_mono)) {
+            mtf->position = {0.0f, 0.0f, 0.0f};
+            mtf->dirty = true;
+        }
+        if (auto* otf = world.get<ecs::TransformComponent>(occluder_wall)) {
+            otf->position = {0.0f, 2.2f, 2.8f};
+            otf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+
+        for (uint32_t f = 0u; f < 4u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs_occ{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_occ).has_value());
+        const VGeoGpuStats occ_stats = renderer.vgeo_gpu_stats();
+        STRATUM_EXPECT_TRUE(occ_stats.cut_selected_clusters > 0u);
+        // Must cull >= 70% of front-facing/cut clusters behind the opaque occluder wall
+        const uint32_t post_frustum_cone =
+            (occ_stats.cut_selected_clusters > occ_stats.frustum_culled_clusters + occ_stats.cone_culled_clusters)
+                ? (occ_stats.cut_selected_clusters - occ_stats.frustum_culled_clusters - occ_stats.cone_culled_clusters)
+                : 1u;
+        STRATUM_EXPECT_TRUE(occ_stats.hiz_occluded_clusters * 100u >= post_frustum_cone * 70u);
+        STRATUM_EXPECT_TRUE(occ_stats.drawn_clusters * 100u <= post_frustum_cone * 30u);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_occluded).has_value());
+
+        // 6. Phase 2 Disocclusion Retry: suddenly remove wall -> monolith recovers on the EXACT SAME frame!
+        if (auto* otf = world.get<ecs::TransformComponent>(occluder_wall)) {
+            otf->position = {0.0f, 30.0f, 2.8f};
+            otf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        FrameStats fs_dis{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_dis).has_value());
+        const VGeoGpuStats dis_stats = renderer.vgeo_gpu_stats();
+        STRATUM_EXPECT_TRUE(dis_stats.phase2_visible_clusters > 0u);
+        STRATUM_EXPECT_TRUE(dis_stats.drawn_clusters > 0u);
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_disoccluded).has_value());
+        // Verify monolith pixels immediately reappeared on that single frame (not dark occluder wall)
+        const double dis_vs_occ_psnr = compute_psnr_db(ppm_occluded, ppm_disoccluded);
+        STRATUM_EXPECT_TRUE(dis_vs_occ_psnr < 25.0);
+
+        // 7. Regression: toggling DDGI OFF while VGeo stays ON must NOT tear down VGeo DAG pool
+        const uint32_t vgeo_meshes_before = renderer.vgeo_gpu_stats().registered_meshes;
+        const uint32_t vgeo_clusters_before = renderer.vgeo_gpu_stats().total_dag_clusters;
+        STRATUM_EXPECT_TRUE(vgeo_meshes_before >= 1u);
+        STRATUM_EXPECT_TRUE(vgeo_clusters_before > 0u);
+
+        rcfg.enable_ddgi = false;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        STRATUM_EXPECT_EQ(renderer.vgeo_gpu_stats().registered_meshes, vgeo_meshes_before);
+        STRATUM_EXPECT_EQ(renderer.vgeo_gpu_stats().total_dag_clusters, vgeo_clusters_before);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        // 8. Runtime VGeo toggle OFF/ON + zero Vulkan validation errors
+        rcfg.enable_virtual_geometry = false;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        rcfg.enable_virtual_geometry = true;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_dis).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

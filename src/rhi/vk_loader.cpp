@@ -108,6 +108,7 @@ Status VkDispatchTable::load_instance(VkInstance instance, bool load_surface_ext
         resolve_instance_fn(get_instance_proc_addr, instance, "vkDestroyInstance", destroy_instance, true, &missing) &&
         resolve_instance_fn(get_instance_proc_addr, instance, "vkEnumeratePhysicalDevices", enumerate_physical_devices, true, &missing) &&
         resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceProperties", get_physical_device_properties, true, &missing) &&
+        resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceProperties2", get_physical_device_properties2, true, &missing) &&
         resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceFeatures2", get_physical_device_features2, true, &missing) &&
         resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceQueueFamilyProperties", get_physical_device_queue_family_properties, true, &missing) &&
         resolve_instance_fn(get_instance_proc_addr, instance, "vkGetPhysicalDeviceMemoryProperties", get_physical_device_memory_properties, true, &missing) &&
@@ -143,7 +144,7 @@ Status VkDispatchTable::load_instance(VkInstance instance, bool load_surface_ext
     return {};
 }
 
-Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext) {
+Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext, bool load_mesh_shader_ext) {
     if (!get_device_proc_addr || !device) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "load_device requires valid vkGetDeviceProcAddr and VkDevice"));
@@ -215,6 +216,7 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext) {
         resolve_device_fn(get_device_proc_addr, device, "vkCmdSetScissor", cmd_set_scissor, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdSetDepthBias", cmd_set_depth_bias, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdDispatch", cmd_dispatch, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdDispatchIndirect", cmd_dispatch_indirect, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawIndexedIndirectCount", cmd_draw_indexed_indirect_count, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdDraw", cmd_draw, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawIndexed", cmd_draw_indexed, true, &missing) &&
@@ -242,6 +244,17 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext) {
         if (!sw_ok) {
             return std::unexpected(make_error(ErrorCode::VulkanError,
                                               "Failed to resolve VK_KHR_swapchain symbol: " + missing));
+        }
+    }
+
+    if (load_mesh_shader_ext) {
+        const bool ms_ok =
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawMeshTasksEXT", cmd_draw_mesh_tasks_ext, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawMeshTasksIndirectEXT", cmd_draw_mesh_tasks_indirect_ext, true, &missing) &&
+            resolve_device_fn(get_device_proc_addr, device, "vkCmdDrawMeshTasksIndirectCountEXT", cmd_draw_mesh_tasks_indirect_count_ext, true, &missing);
+        if (!ms_ok) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "Failed to resolve VK_EXT_mesh_shader symbol: " + missing));
         }
     }
     return {};

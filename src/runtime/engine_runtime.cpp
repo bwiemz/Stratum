@@ -418,6 +418,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             renderer_.reset_terrains();
             renderer_.reset_foliage();
             renderer_.reset_ddgi();
+            renderer_.reset_virtual_geometry();
             renderer_.clear_custom_materials();
         }
     }
@@ -858,6 +859,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.exposure = config_.exposure;
         rcfg.enable_particles = config_.enable_particles;
         rcfg.enable_ddgi = config_.enable_ddgi;
+        rcfg.enable_virtual_geometry = config_.enable_virtual_geometry;
+        rcfg.prefer_mesh_shaders = config_.prefer_mesh_shaders;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }

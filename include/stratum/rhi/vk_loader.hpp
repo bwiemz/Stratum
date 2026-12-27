@@ -22,6 +22,7 @@ struct VkDispatchTable {
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger_ext = nullptr;
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 get_physical_device_properties2 = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2 get_physical_device_features2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_physical_device_queue_family_properties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties = nullptr;
@@ -119,7 +120,11 @@ struct VkDispatchTable {
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdSetDepthBias cmd_set_depth_bias = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
+    PFN_vkCmdDispatchIndirect cmd_dispatch_indirect = nullptr;
     PFN_vkCmdDrawIndexedIndirectCount cmd_draw_indexed_indirect_count = nullptr;
+    PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh_tasks_ext = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT cmd_draw_mesh_tasks_indirect_ext = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT cmd_draw_mesh_tasks_indirect_count_ext = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
     PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
     PFN_vkCmdCopyBuffer cmd_copy_buffer = nullptr;
@@ -133,7 +138,7 @@ struct VkDispatchTable {
 
     [[nodiscard]] Status load_global();
     [[nodiscard]] Status load_instance(VkInstance instance, bool load_surface_ext);
-    [[nodiscard]] Status load_device(VkDevice device, bool load_swapchain_ext);
+    [[nodiscard]] Status load_device(VkDevice device, bool load_swapchain_ext, bool load_mesh_shader_ext = false);
     void unload() noexcept;
 };
 

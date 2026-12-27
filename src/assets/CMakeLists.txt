@@ -5,6 +5,7 @@ add_library(stratum_assets STATIC
     gltf_scene.cpp
     mesh.cpp
     meshlet.cpp
+    virtual_geometry.cpp
     texture.cpp
     texture_compress.cpp
     asset_registry.cpp

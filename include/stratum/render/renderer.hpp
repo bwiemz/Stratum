@@ -12,6 +12,7 @@
 #include "stratum/render/particles.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/terrain_renderer.hpp"
+#include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -131,6 +132,10 @@ struct RendererConfig {
     // Phase 3 opt-in feature toggles (default false for zero regression on P1/P2 baselines)
     bool enable_ddgi = false;
     DdgiVolumeConfig ddgi_config{};
+    bool enable_virtual_geometry = false;
+    bool prefer_mesh_shaders = true;
+    float vgeo_error_threshold_px = 1.5f;
+    uint32_t vgeo_min_mesh_triangles = 256u;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -153,6 +158,7 @@ struct RendererConfig {
     void enable_p3_defaults() noexcept {
         enable_nextgen_defaults();
         enable_ddgi = true;
+        enable_virtual_geometry = true;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -176,11 +182,15 @@ struct FrameStats {
     float ssao_ms = 0.0f;
     float gi_ms = 0.0f;
     float ddgi_ms = 0.0f;
+    float vgeo_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
     float total_gpu_ms = 0.0f;
     float cpu_record_ms = 0.0f;
+    uint32_t vgeo_visible_clusters = 0u;
+    uint32_t vgeo_culled_clusters = 0u;
+    bool vgeo_mesh_shader_active = false;
 };
 
 // M2 Skinning Hook
@@ -264,6 +274,12 @@ public:
     void reset_ddgi() noexcept;
     [[nodiscard]] const DdgiGpuStats& ddgi_gpu_stats() const noexcept {
         return ddgi_renderer_.gpu_stats();
+    }
+
+    // Rank 27 Virtualized Geometry (Hierarchical Cluster DAG + VK_EXT_mesh_shader + Hi-Z) hooks
+    void reset_virtual_geometry() noexcept;
+    [[nodiscard]] const VGeoGpuStats& vgeo_gpu_stats() const noexcept {
+        return vgeo_renderer_.gpu_stats();
     }
 
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
@@ -368,6 +384,7 @@ private:
         std::array<Frustum, kMaxCascades> submitted_csm_frustums{};
         std::vector<LocalShadowSlotDesc> submitted_local_shadows;
         std::vector<DirectDrawItem> submitted_shadow_draws;
+        std::vector<DirectDrawItem> submitted_vgeo_shadow_draws;
         std::vector<DirectDrawItem> submitted_custom_opaque_draws;
         std::vector<DirectDrawItem> submitted_transparent_draws;
 
@@ -422,6 +439,8 @@ private:
         RGImageHandle rg_ddgi_irradiance{};
         RGImageHandle rg_ddgi_visibility{};
         RGImageHandle rg_ddgi_probe_data{};
+        RGImageHandle rg_hiz{};
+        RGBufferHandle rg_vgeo_counters{};
         RGImageHandle rg_taa_history_read{};
         RGImageHandle rg_taa_history_write{};
         RGImageHandle rg_ssao_raw{};
@@ -442,11 +461,13 @@ private:
 
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi || config_.enable_ddgi ||
-               config_.enable_ssr || config_.enable_ssao || config_.enable_taa ||
-               config_.enable_advanced_lighting || !custom_material_pipelines_.empty();
+               config_.enable_virtual_geometry || config_.enable_ssr || config_.enable_ssao ||
+               config_.enable_taa || config_.enable_advanced_lighting ||
+               !custom_material_pipelines_.empty();
     }
 
     [[nodiscard]] Status sync_ddgi_renderer_state();
+    [[nodiscard]] Status sync_vgeo_renderer_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -672,10 +693,13 @@ private:
     TerrainRenderer terrain_renderer_{};
     FoliageRenderer foliage_renderer_{};
     DdgiRenderer ddgi_renderer_{};
+    VirtualGeometryRenderer vgeo_renderer_{};
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
     RenderGraph::RGImageState ddgi_irradiance_state_{};
     RenderGraph::RGImageState ddgi_visibility_state_{};
     RenderGraph::RGImageState ddgi_probe_data_state_{};
+    RenderGraph::RGImageState hiz_state_{};
+    std::vector<VGeoSubmittedInstance> cpu_vgeo_submitted_;
     bool has_explicit_particle_step_ = false;
     uint32_t particle_step_ticks_ = 1u;
     float particle_step_dt_ = 1.0f / 60.0f;

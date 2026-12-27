@@ -85,12 +85,30 @@ function(stratum_compile_shaders)
     foreach(_shader IN LISTS ARG_SHADERS)
         get_filename_component(_abs_shader "${_shader}" ABSOLUTE)
         get_filename_component(_shader_name "${_shader}" NAME)
+        get_filename_component(_shader_ext "${_shader}" LAST_EXT)
         string(REGEX REPLACE "[^a-zA-Z0-9_]" "_" _ident "${_shader_name}")
+
+        set(_stage_flag "")
+        if(_shader_ext STREQUAL ".task")
+            set(_stage_flag "-fshader-stage=task")
+        elseif(_shader_ext STREQUAL ".mesh")
+            set(_stage_flag "-fshader-stage=mesh")
+        elseif(_shader_ext STREQUAL ".rgen")
+            set(_stage_flag "-fshader-stage=rgen")
+        elseif(_shader_ext STREQUAL ".rmiss")
+            set(_stage_flag "-fshader-stage=rmiss")
+        elseif(_shader_ext STREQUAL ".rchit")
+            set(_stage_flag "-fshader-stage=rchit")
+        elseif(_shader_ext STREQUAL ".rahit")
+            set(_stage_flag "-fshader-stage=rahit")
+        elseif(_shader_ext STREQUAL ".rint")
+            set(_stage_flag "-fshader-stage=rint")
+        endif()
 
         set(_spv_out "${_spv_dir}/${_shader_name}.spv")
         add_custom_command(
             OUTPUT "${_spv_out}"
-            COMMAND "${STRATUM_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${_abs_shader}" -o "${_spv_out}"
+            COMMAND "${STRATUM_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${_stage_flag} "${_abs_shader}" -o "${_spv_out}"
             DEPENDS "${_abs_shader}"
             COMMENT "Compiling GLSL shader ${_shader_name} -> SPIR-V"
             VERBATIM

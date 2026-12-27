@@ -1,0 +1,417 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuInstanceData {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uint mesh_id;
+    uint material_id;
+    uint color_rgba8;
+    uint flags;
+};
+
+struct GpuPrevTransform {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    vec4 pad;
+};
+
+struct GpuVGeoInstance {
+    uint scene_inst_idx;
+    uint cluster_offset;
+    uint cluster_count;
+    uint candidate_prefix_end;
+};
+
+struct DagCluster {
+    vec4 bounds_sphere;
+    vec4 lod_sphere;
+    vec4 parent_sphere;
+    float lod_error;
+    float parent_error;
+    uint vertex_offset;
+    uint triangle_offset;
+    uint index_offset;
+    uint vertex_count;
+    uint triangle_count;
+    uint lod_level;
+    uint source_group_id;
+    uint parent_group_id;
+    int cone_packed;
+    uint pad0;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuffer {
+    GpuInstanceData instances[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer PrevInstanceBuffer {
+    GpuPrevTransform prev_instances[];
+};
+
+layout(std140, set = 0, binding = 3) uniform VGeoUBO {
+    uint vgeo_instance_count;
+    uint total_candidate_clusters;
+    uint hiz_width;
+    uint hiz_height;
+    uint hiz_mip_count;
+    uint prev_hiz_valid;
+    uint max_visible_clusters;
+    uint flags;
+    float error_threshold_px;
+    float proj_scale_px;
+    float near_z;
+    float pad0;
+} vgeo;
+
+layout(std430, set = 0, binding = 4) readonly buffer VGeoInstanceBuffer {
+    GpuVGeoInstance vgeo_instances[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer DagClusterBuffer {
+    DagCluster dag_clusters[];
+};
+
+layout(set = 0, binding = 6) uniform sampler2D hiz_pyramid;
+
+layout(std430, set = 0, binding = 7) buffer VGeoCountersBuffer {
+    uint phase1_task_x;
+    uint phase1_task_y;
+    uint phase1_task_z;
+    uint phase1_visible;
+    uint phase2_task_x;
+    uint phase2_task_y;
+    uint phase2_task_z;
+    uint phase2_visible;
+    uint phase2_cull_x;
+    uint phase2_cull_y;
+    uint phase2_cull_z;
+    uint phase1_occluded;
+    uint cut_selected;
+    uint frustum_culled;
+    uint cone_culled;
+    uint hiz_occluded_final;
+    uint phase1_drawn_tris;
+    uint phase2_drawn_tris;
+    uint pad0;
+    uint pad1;
+} counters;
+
+layout(std430, set = 0, binding = 8) writeonly buffer Phase1VisibleBuffer {
+    uvec2 phase1_visible_clusters[];
+};
+
+layout(std430, set = 0, binding = 9) writeonly buffer Phase1IndirectBuffer {
+    DrawIndexedIndirectCommand phase1_indirect_cmds[];
+};
+
+layout(std430, set = 0, binding = 10) buffer OccludedCandidatesBuffer {
+    uvec2 occluded_candidates[];
+};
+
+layout(std430, set = 0, binding = 11) writeonly buffer Phase2VisibleBuffer {
+    uvec2 phase2_visible_clusters[];
+};
+
+layout(std430, set = 0, binding = 12) writeonly buffer Phase2IndirectBuffer {
+    DrawIndexedIndirectCommand phase2_indirect_cmds[];
+};
+
+layout(push_constant) uniform VGeoCullPush {
+    uint phase; // 0 = Phase 1 (cut + frustum + cone + prev Hi-Z), 1 = Phase 2 (curr Hi-Z retry)
+} pc;
+
+vec3 transform_rows(vec4 r0, vec4 r1, vec4 r2, vec3 p) {
+    return vec3(
+        dot(r0.xyz, p) + r0.w,
+        dot(r1.xyz, p) + r1.w,
+        dot(r2.xyz, p) + r2.w
+    );
+}
+
+bool sphere_in_frustum(vec4 planes[6], vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(planes[i].xyz, center) + planes[i].w + radius < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+float project_cluster_error_px(vec4 local_sphere, float err, GpuInstanceData inst, float max_scale) {
+    if (err <= 0.0) {
+        return 0.0;
+    }
+    if (err >= 1.0e19) {
+        return 1.0e20;
+    }
+    vec3 wc = transform_rows(inst.row0, inst.row1, inst.row2, local_sphere.xyz);
+    float wr = max(0.0, local_sphere.w * max_scale);
+    float we = err * max_scale;
+    float d = max(length(ubo.camera_pos.xyz - wc) - wr, max(vgeo.near_z, 1e-4));
+    return (we * vgeo.proj_scale_px) / d;
+}
+
+// Conservative screen-space Hi-Z occlusion query over the projected 8-corner world AABB
+// enclosing the cluster bounding sphere. Returns true ONLY when guaranteed fully occluded.
+bool is_sphere_hiz_occluded(vec3 world_center, float world_radius, mat4 vp_mat) {
+    vec2 uv_min = vec2(1.0);
+    vec2 uv_max = vec2(0.0);
+    float z_min = 1.0;
+
+    for (int i = 0; i < 8; ++i) {
+        vec3 s = vec3(
+            ((i & 1) != 0) ? 1.0 : -1.0,
+            ((i & 2) != 0) ? 1.0 : -1.0,
+            ((i & 4) != 0) ? 1.0 : -1.0
+        );
+        vec3 corner = world_center + s * world_radius;
+        vec4 clip = vp_mat * vec4(corner, 1.0);
+        // Any corner near or behind camera plane => conservatively visible.
+        if (clip.w <= 0.05) {
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        uv_min = min(uv_min, uv);
+        uv_max = max(uv_max, uv);
+        z_min = min(z_min, ndc.z);
+    }
+
+    if (z_min <= 0.0) {
+        return false;
+    }
+    if (uv_max.x < 0.0 || uv_min.x > 1.0 || uv_max.y < 0.0 || uv_min.y > 1.0) {
+        return false;
+    }
+
+    uv_min = clamp(uv_min, vec2(0.0), vec2(1.0));
+    uv_max = clamp(uv_max, vec2(0.0), vec2(1.0));
+
+    vec2 px_span = (uv_max - uv_min) * vec2(float(vgeo.hiz_width), float(vgeo.hiz_height));
+    float max_dim = max(px_span.x, px_span.y);
+    int max_mip = max(int(vgeo.hiz_mip_count) - 1, 0);
+    int mip = clamp(int(ceil(log2(max(max_dim, 1.0)))), 0, max_mip);
+
+    ivec2 mip_sz = max(ivec2(vgeo.hiz_width >> mip, vgeo.hiz_height >> mip), ivec2(1));
+    ivec2 p0 = clamp(ivec2(floor(uv_min * vec2(mip_sz))), ivec2(0), mip_sz - ivec2(1));
+    ivec2 p1 = clamp(ivec2(floor(uv_max * vec2(mip_sz))), ivec2(0), mip_sz - ivec2(1));
+
+    // If rect straddles >2 texels at chosen mip, bump one level so 2x2 taps cover 100% of rect.
+    if ((p1.x - p0.x > 1 || p1.y - p0.y > 1) && mip < max_mip) {
+        mip += 1;
+        mip_sz = max(ivec2(vgeo.hiz_width >> mip, vgeo.hiz_height >> mip), ivec2(1));
+        p0 = clamp(ivec2(floor(uv_min * vec2(mip_sz))), ivec2(0), mip_sz - ivec2(1));
+        p1 = clamp(ivec2(floor(uv_max * vec2(mip_sz))), ivec2(0), mip_sz - ivec2(1));
+    }
+
+    float d00 = texelFetch(hiz_pyramid, ivec2(p0.x, p0.y), mip).r;
+    float d10 = texelFetch(hiz_pyramid, ivec2(p1.x, p0.y), mip).r;
+    float d01 = texelFetch(hiz_pyramid, ivec2(p0.x, p1.y), mip).r;
+    float d11 = texelFetch(hiz_pyramid, ivec2(p1.x, p1.y), mip).r;
+    float hiz_max = max(max(d00, d10), max(d01, d11));
+
+    return z_min > (hiz_max + 1.0e-4);
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+
+    if (pc.phase == 0u) {
+        if (tid >= vgeo.total_candidate_clusters || vgeo.vgeo_instance_count == 0u) {
+            return;
+        }
+
+        // Binary search prefix sums to locate (vgeo_instance, local_cluster)
+        uint lo = 0u;
+        uint hi = vgeo.vgeo_instance_count - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1u;
+            if (tid < vgeo_instances[mid].candidate_prefix_end) {
+                hi = mid;
+            } else {
+                lo = mid + 1u;
+            }
+        }
+        GpuVGeoInstance vi = vgeo_instances[lo];
+        uint base_prefix = vi.candidate_prefix_end - vi.cluster_count;
+        uint local_c = tid - base_prefix;
+        uint cluster_id = vi.cluster_offset + local_c;
+
+        GpuInstanceData inst = instances[vi.scene_inst_idx];
+        if ((inst.flags & 1u) == 0u) {
+            return;
+        }
+        DagCluster c = dag_clusters[cluster_id];
+        if (c.triangle_count == 0u || c.vertex_count == 0u) {
+            return;
+        }
+
+        float sx = length(vec3(inst.row0.x, inst.row1.x, inst.row2.x));
+        float sy = length(vec3(inst.row0.y, inst.row1.y, inst.row2.y));
+        float sz = length(vec3(inst.row0.z, inst.row1.z, inst.row2.z));
+        float max_scale = max(sx, max(sy, sz));
+        float min_scale = max(min(sx, min(sy, sz)), 1.0e-4);
+
+        // 1. Hierarchical DAG cut test: project_error(node) <= thresh && project_error(parent) > thresh
+        float thresh = max(0.0, vgeo.error_threshold_px);
+        float self_err = project_cluster_error_px(c.lod_sphere, c.lod_error, inst, max_scale);
+        if (self_err > thresh) {
+            return;
+        }
+        float par_err = project_cluster_error_px(c.parent_sphere, c.parent_error, inst, max_scale);
+        if (par_err <= thresh) {
+            return;
+        }
+        atomicAdd(counters.cut_selected, 1u);
+
+        // 2. Frustum cull
+        vec3 wc = transform_rows(inst.row0, inst.row1, inst.row2, c.bounds_sphere.xyz);
+        float wr = c.bounds_sphere.w * max_scale;
+        if (!sphere_in_frustum(ubo.cam_frustum, wc, wr)) {
+            atomicAdd(counters.frustum_culled, 1u);
+            return;
+        }
+
+        // 3. Backface normal cone cull
+        bool allow_cone_cull = ((vgeo.flags & 2u) != 0u) && ((max_scale / min_scale) < 1.5);
+        if (allow_cone_cull) {
+            int cutoff_i = bitfieldExtract(c.cone_packed, 24, 8);
+            if (cutoff_i < 127) {
+                mat3 model3 = mat3(
+                    vec3(inst.row0.x, inst.row1.x, inst.row2.x),
+                    vec3(inst.row0.y, inst.row1.y, inst.row2.y),
+                    vec3(inst.row0.z, inst.row1.z, inst.row2.z)
+                );
+                mat3 normal_mat = transpose(inverse(model3));
+                vec3 local_axis = vec3(
+                    float(bitfieldExtract(c.cone_packed, 0, 8)),
+                    float(bitfieldExtract(c.cone_packed, 8, 8)),
+                    float(bitfieldExtract(c.cone_packed, 16, 8))
+                ) / 127.0;
+                vec3 world_axis = normalize(normal_mat * local_axis);
+                vec3 view_vec = wc - ubo.camera_pos.xyz;
+                float mdist = length(view_vec);
+                float cutoff = float(cutoff_i) / 127.0;
+                if (mdist > wr && dot(view_vec, world_axis) >= mdist * cutoff + wr) {
+                    atomicAdd(counters.cone_culled, 1u);
+                    return;
+                }
+            }
+        }
+
+        // 4. Phase 1 Temporal Hi-Z Occlusion test against previous frame's depth pyramid
+        if (((vgeo.flags & 1u) != 0u) && (vgeo.prev_hiz_valid != 0u)) {
+            GpuPrevTransform prev_t = prev_instances[vi.scene_inst_idx];
+            float psx = length(vec3(prev_t.row0.x, prev_t.row1.x, prev_t.row2.x));
+            float psy = length(vec3(prev_t.row0.y, prev_t.row1.y, prev_t.row2.y));
+            float psz = length(vec3(prev_t.row0.z, prev_t.row1.z, prev_t.row2.z));
+            float prev_max_scale = max(psx, max(psy, psz));
+            vec3 prev_wc = transform_rows(prev_t.row0, prev_t.row1, prev_t.row2, c.bounds_sphere.xyz);
+            float prev_wr = c.bounds_sphere.w * prev_max_scale;
+            if (is_sphere_hiz_occluded(prev_wc, prev_wr, ubo.prev_view_proj)) {
+                uint oslot = atomicAdd(counters.phase1_occluded, 1u);
+                if (oslot < vgeo.max_visible_clusters) {
+                    occluded_candidates[oslot] = uvec2(vi.scene_inst_idx, cluster_id);
+                    atomicMax(counters.phase2_cull_x, (oslot + 64u) >> 6u);
+                    atomicMax(counters.phase2_cull_y, 1u);
+                    atomicMax(counters.phase2_cull_z, 1u);
+                }
+                return;
+            }
+        }
+
+        // Emit visible cluster for Phase 1 draw (mesh shader + indirect fallback)
+        uint slot = atomicAdd(counters.phase1_visible, 1u);
+        if (slot < vgeo.max_visible_clusters) {
+            phase1_visible_clusters[slot] = uvec2(vi.scene_inst_idx, cluster_id);
+            phase1_indirect_cmds[slot].indexCount = c.triangle_count * 3u;
+            phase1_indirect_cmds[slot].instanceCount = 1u;
+            phase1_indirect_cmds[slot].firstIndex = c.index_offset;
+            phase1_indirect_cmds[slot].vertexOffset = 0;
+            phase1_indirect_cmds[slot].firstInstance = slot;
+            atomicMax(counters.phase1_task_x, (slot + 32u) >> 5u);
+            atomicMax(counters.phase1_task_y, 1u);
+            atomicMax(counters.phase1_task_z, 1u);
+            atomicAdd(counters.phase1_drawn_tris, c.triangle_count);
+        }
+    } else {
+        // Phase 2: Re-test Phase 1 occluded candidates against current-frame mid-frame Hi-Z
+        uint total_occ = min(counters.phase1_occluded, vgeo.max_visible_clusters);
+        if (tid >= total_occ) {
+            return;
+        }
+        uvec2 item = occluded_candidates[tid];
+        uint scene_inst_idx = item.x;
+        uint cluster_id = item.y;
+
+        GpuInstanceData inst = instances[scene_inst_idx];
+        DagCluster c = dag_clusters[cluster_id];
+
+        float sx = length(vec3(inst.row0.x, inst.row1.x, inst.row2.x));
+        float sy = length(vec3(inst.row0.y, inst.row1.y, inst.row2.y));
+        float sz = length(vec3(inst.row0.z, inst.row1.z, inst.row2.z));
+        float max_scale = max(sx, max(sy, sz));
+        vec3 wc = transform_rows(inst.row0, inst.row1, inst.row2, c.bounds_sphere.xyz);
+        float wr = c.bounds_sphere.w * max_scale;
+
+        if (((vgeo.flags & 1u) != 0u) && is_sphere_hiz_occluded(wc, wr, ubo.jittered_view_proj)) {
+            atomicAdd(counters.hiz_occluded_final, 1u);
+            return;
+        }
+
+        // Disoccluded this frame: emit to Phase 2 draw so there is zero 1-frame pop-in!
+        uint slot = atomicAdd(counters.phase2_visible, 1u);
+        if (slot < vgeo.max_visible_clusters) {
+            phase2_visible_clusters[slot] = uvec2(scene_inst_idx, cluster_id);
+            phase2_indirect_cmds[slot].indexCount = c.triangle_count * 3u;
+            phase2_indirect_cmds[slot].instanceCount = 1u;
+            phase2_indirect_cmds[slot].firstIndex = c.index_offset;
+            phase2_indirect_cmds[slot].vertexOffset = 0;
+            phase2_indirect_cmds[slot].firstInstance = slot;
+            atomicMax(counters.phase2_task_x, (slot + 32u) >> 5u);
+            atomicMax(counters.phase2_task_y, 1u);
+            atomicMax(counters.phase2_task_z, 1u);
+            atomicAdd(counters.phase2_drawn_tris, c.triangle_count);
+        }
+    }
+}

@@ -93,3 +93,14 @@ target_link_libraries(test_sequence
 )
 
 add_test(NAME test_sequence COMMAND test_sequence)
+
+add_executable(test_virtual_geometry_cpu
+    test_virtual_geometry_cpu.cpp
+)
+
+target_link_libraries(test_virtual_geometry_cpu
+    PRIVATE
+        stratum_assets
+)
+
+add_test(NAME test_virtual_geometry_cpu COMMAND test_virtual_geometry_cpu)

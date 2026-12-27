@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+struct DagCluster {
+    vec4 bounds_sphere;
+    vec4 lod_sphere;
+    vec4 parent_sphere;
+    float lod_error;
+    float parent_error;
+    uint vertex_offset;
+    uint triangle_offset;
+    uint index_offset;
+    uint vertex_count;
+    uint triangle_count;
+    uint lod_level;
+    uint source_group_id;
+    uint parent_group_id;
+    int cone_packed;
+    uint pad0;
+};
+
+layout(std140, set = 2, binding = 0) uniform VGeoUBO {
+    uint vgeo_instance_count;
+    uint total_candidate_clusters;
+    uint hiz_width;
+    uint hiz_height;
+    uint hiz_mip_count;
+    uint prev_hiz_valid;
+    uint max_visible_clusters;
+    uint flags;
+    float error_threshold_px;
+    float proj_scale_px;
+    float near_z;
+    float pad0;
+} vgeo;
+
+layout(std430, set = 2, binding = 2) readonly buffer DagClusterBuffer {
+    DagCluster dag_clusters[];
+};
+
+layout(std430, set = 2, binding = 5) readonly buffer VisibleClusterBuffer {
+    uvec2 visible_clusters[];
+};
+
+layout(std430, set = 2, binding = 6) readonly buffer VGeoCountersBuffer {
+    uint phase1_task_x;
+    uint phase1_task_y;
+    uint phase1_task_z;
+    uint phase1_visible;
+    uint phase2_task_x;
+    uint phase2_task_y;
+    uint phase2_task_z;
+    uint phase2_visible;
+    uint phase2_cull_x;
+    uint phase2_cull_y;
+    uint phase2_cull_z;
+    uint phase1_occluded;
+    uint cut_selected;
+    uint frustum_culled;
+    uint cone_culled;
+    uint hiz_occluded_final;
+    uint phase1_drawn_tris;
+    uint phase2_drawn_tris;
+    uint pad0;
+    uint pad1;
+} counters;
+
+layout(push_constant) uniform VGeoDrawPush {
+    uint phase;
+} pc;
+
+struct TaskPayload {
+    uint count;
+    uint inst_ids[32];
+    uint cluster_ids[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+shared uint s_emit_count;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_emit_count = 0u;
+    }
+    barrier();
+
+    uint raw_vis = (pc.phase == 0u) ? counters.phase1_visible : counters.phase2_visible;
+    uint total_vis = min(raw_vis, vgeo.max_visible_clusters);
+    uint vis_idx = gl_WorkGroupID.x * 32u + lid;
+
+    if (vis_idx < total_vis) {
+        uvec2 item = visible_clusters[vis_idx];
+        DagCluster c = dag_clusters[item.y];
+        if (c.triangle_count > 0u && c.vertex_count > 0u) {
+            uint slot = atomicAdd(s_emit_count, 1u);
+            payload.inst_ids[slot] = item.x;
+            payload.cluster_ids[slot] = item.y;
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    uint emit_count = s_emit_count;
+    if (lid == 0u) {
+        payload.count = emit_count;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    EmitMeshTasksEXT(emit_count, 1u, 1u);
+}

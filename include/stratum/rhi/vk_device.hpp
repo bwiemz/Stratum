@@ -217,6 +217,10 @@ public:
     [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
+    [[nodiscard]] bool has_mesh_shader() const noexcept { return has_mesh_shader_; }
+    [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_properties() const noexcept {
+        return mesh_shader_props_;
+    }
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
     [[nodiscard]] bool validation_required() const noexcept { return validation_required_; }
     [[nodiscard]] uint64_t validation_error_count() const noexcept {
@@ -247,6 +251,7 @@ private:
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     uint32_t graphics_queue_family_ = UINT32_MAX;
     VkPhysicalDeviceProperties device_props_{};
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_props_{};
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
     VkFence immediate_fence_ = VK_NULL_HANDLE;
     GpuAllocator allocator_{};
@@ -254,6 +259,7 @@ private:
     bool has_swapchain_ = false;
     bool has_bindless_textures_ = false;
     bool has_texture_compression_bc_ = false;
+    bool has_mesh_shader_ = false;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
     std::atomic<uint64_t> validation_error_count_{0};

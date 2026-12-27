@@ -310,6 +310,13 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    if (config_.enable_virtual_geometry) {
+        if (auto st = sync_vgeo_renderer_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -1292,14 +1299,19 @@ Status Renderer::create_pipelines() {
 
     // 5. Next-Gen PBR Set 0 Layout (bindings 0..19) & Bindless Set 1 Layout (binding 0)
     {
+        const VkShaderStageFlags vgeo_geom_stages =
+            VK_SHADER_STAGE_VERTEX_BIT |
+            (ctx_.has_mesh_shader()
+                ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
+                : 0u);
         const VkDescriptorSetLayoutBinding b[] = {
-            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, vgeo_geom_stages | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vgeo_geom_stages, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vgeo_geom_stages, nullptr},
             {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -2570,6 +2582,9 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
             local_shadow_atlas_img_.is_valid() ? local_shadow_atlas_img_.view : VK_NULL_HANDLE,
             ibl_irradiance_img_.is_valid() ? ibl_irradiance_img_.view : VK_NULL_HANDLE);
     }
+    if (vgeo_renderer_.is_initialized()) {
+        vgeo_renderer_.update_scene_buffers(slot, fr.instance_buf.buffer, fr.prev_instance_buf.buffer);
+    }
 }
 
 void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
@@ -2791,7 +2806,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_advanced_lighting ? 128ULL : 0ULL) |
         (config_.enable_particles ? 256ULL : 0ULL) |
         (!custom_material_pipelines_.empty() ? 512ULL : 0ULL) |
-        (config_.enable_ddgi ? 1024ULL : 0ULL);
+        (config_.enable_ddgi ? 1024ULL : 0ULL) |
+        (config_.enable_virtual_geometry ? 2048ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -2810,6 +2826,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                               shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
                               pbr_transparent_pipeline_ != VK_NULL_HANDLE;
     const bool ddgi_active = nextgen_pbr && config_.enable_ddgi && ddgi_renderer_.is_initialized();
+    const bool vgeo_active = nextgen_pbr && config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
     const bool ssr_active = config_.enable_ssr || config_.enable_gi;
 
     if (nextgen_pbr || config_.enable_bloom) {
@@ -2889,6 +2906,19 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             fr.rg_ddgi_irradiance = {};
             fr.rg_ddgi_visibility = {};
             fr.rg_ddgi_probe_data = {};
+        }
+        if (vgeo_active) {
+            const rhi::GpuImage& hiz = vgeo_renderer_.hiz_image();
+            fr.rg_hiz = fr.graph.import_image(
+                "VGeoHiZ", hiz.image, hiz.view,
+                hiz.width, hiz.height, hiz.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, hiz_state_.layout,
+                hiz.mip_levels);
+            fr.rg_vgeo_counters = fr.graph.import_buffer(
+                "VGeoCounters", vgeo_renderer_.counters_buffer(slot), sizeof(GpuVGeoCounters));
+        } else {
+            fr.rg_hiz = {};
+            fr.rg_vgeo_counters = {};
         }
     }
 
@@ -3114,7 +3144,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     sizeof(VkDrawIndexedIndirectCommand));
             }
             if (fr.submitted_sun_cast_shadows && shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
-                !fr.submitted_custom_opaque_draws.empty()) {
+                (!fr.submitted_custom_opaque_draws.empty() || !fr.submitted_vgeo_shadow_draws.empty())) {
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_matrix_pipeline_);
                 VkViewport vp{0.0f, 0.0f, static_cast<float>(shadow_img_.width),
                               static_cast<float>(shadow_img_.height), 0.0f, 1.0f};
@@ -3131,6 +3161,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vk.cmd_push_constants(cmd, shadow_matrix_pipe_layout_,
                                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
                 for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
+                    if (item.cast_shadows) {
+                        vk.cmd_draw_indexed(cmd, item.index_count, 1u,
+                                            item.first_index, item.vertex_offset, item.inst_idx);
+                    }
+                }
+                for (const DirectDrawItem& item : fr.submitted_vgeo_shadow_draws) {
                     if (item.cast_shadows) {
                         vk.cmd_draw_indexed(cmd, item.index_count, 1u,
                                             item.first_index, item.vertex_offset, item.inst_idx);
@@ -3452,6 +3488,115 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
         });
+
+    // Optional Passes: Rank 27 Virtualized Geometry (Two-Phase Hi-Z Occlusion + DAG Cut + VK_EXT_mesh_shader / Indirect Fallback)
+    if (vgeo_active) {
+        const RGBufferHandle rg_vgeo_cnt = fr.rg_vgeo_counters;
+        fr.graph.add_compute_pass(
+            "VGeoCullPhase1",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_hiz, RGUsage::ShaderRead);
+                b.write(rg_vgeo_cnt, RGUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 17);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 34u);
+                vgeo_renderer_.record_cull_phase1(cmd, fr.slot_index);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 35u);
+            });
+
+        fr.graph.add_graphics_pass(
+            "VGeoDrawPhase1",
+            [&](RGPassBuilder& b) {
+                b.read(rg_vgeo_cnt, RGUsage::IndirectRead);
+                b.read(fr.rg_shadow, RGUsage::ShaderRead);
+                if (ddgi_active) {
+                    b.read(fr.rg_ddgi_irradiance, RGUsage::ShaderRead);
+                    b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
+                    b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
+                }
+                if (adv_lighting) {
+                    b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
+                    b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
+                    b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                    b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+                }
+                b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+                b.write(fr.rg_velocity, RGUsage::ColorAttachment);
+                b.write(fr.rg_normal_roughness, RGUsage::ColorAttachment);
+                b.write(fr.rg_depth, RGUsage::DepthAttachment);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 18);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 36u);
+                vgeo_renderer_.record_draw_phase(
+                    cmd, fr.slot_index, 0u,
+                    fr.pbr_nextgen_set, bindless_tex_set_,
+                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, depth_img_.view,
+                    hdr_img_.width, hdr_img_.height);
+            });
+
+        fr.graph.add_compute_pass(
+            "HiZBuild",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+                b.write(fr.rg_hiz, RGUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                vgeo_renderer_.record_hiz_build(cmd, false);
+            });
+
+        fr.graph.add_compute_pass(
+            "VGeoCullPhase2",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_hiz, RGUsage::ShaderRead);
+                b.write(rg_vgeo_cnt, RGUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                vgeo_renderer_.record_cull_phase2(cmd, fr.slot_index);
+            });
+
+        fr.graph.add_graphics_pass(
+            "VGeoDrawPhase2",
+            [&](RGPassBuilder& b) {
+                b.read(rg_vgeo_cnt, RGUsage::IndirectRead);
+                b.read(fr.rg_shadow, RGUsage::ShaderRead);
+                if (ddgi_active) {
+                    b.read(fr.rg_ddgi_irradiance, RGUsage::ShaderRead);
+                    b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
+                    b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
+                }
+                if (adv_lighting) {
+                    b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
+                    b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
+                    b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                    b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+                }
+                b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+                b.write(fr.rg_velocity, RGUsage::ColorAttachment);
+                b.write(fr.rg_normal_roughness, RGUsage::ColorAttachment);
+                b.write(fr.rg_depth, RGUsage::DepthAttachment);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                vgeo_renderer_.record_draw_phase(
+                    cmd, fr.slot_index, 1u,
+                    fr.pbr_nextgen_set, bindless_tex_set_,
+                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, depth_img_.view,
+                    hdr_img_.width, hdr_img_.height);
+            });
+
+        fr.graph.add_compute_pass(
+            "HiZBuildFinal",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+                b.write(fr.rg_hiz, RGUsage::StorageWrite);
+                b.set_side_effect(true);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                vgeo_renderer_.record_hiz_build(cmd, true);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 37u);
+            });
+    }
 
     // Optional Pass: Rank 11 Sorted Back-to-Front Alpha-Blended Transparent Pass (+ Rank 20 custom transparent materials)
     if (adv_lighting || (nextgen_pbr && !custom_material_pipelines_.empty())) {
@@ -3949,6 +4094,18 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
         }
     }
 
+    // Build Hierarchical Cluster DAGs for Rank 27 Virtualized Geometry whenever active
+    if (config_.enable_virtual_geometry && vgeo_renderer_.is_initialized()) {
+        for (uint64_t id : ids) {
+            if (vgeo_renderer_.has_mesh(id)) continue;
+            const assets::MeshData* md = assets.get_mesh(id);
+            if (!md || md->vertices.empty() || md->indices.empty()) continue;
+            if (auto vst = vgeo_renderer_.sync_mesh_dag(id, *md); !vst) {
+                return vst;
+            }
+        }
+    }
+
     // Reserve dynamic skinning tail if skinning callback is registered
     uint32_t req_skin_slot_cap = 0;
     uint32_t req_skin_desc_cap = 0;
@@ -4324,6 +4481,9 @@ bool Renderer::invalidate_mesh(uint64_t mesh_asset_id) {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
     asset_to_gpu_mesh_.erase(it);
+    if (vgeo_renderer_.is_initialized()) {
+        vgeo_renderer_.invalidate_mesh(mesh_asset_id);
+    }
     return true;
 }
 
@@ -4406,15 +4566,25 @@ Status Renderer::set_config(const RendererConfig& config) {
         if (particle_renderer_.is_initialized()) {
             particle_renderer_.update_depth_view(depth_img_.view);
         }
+        if (vgeo_renderer_.is_initialized()) {
+            if (auto st = vgeo_renderer_.resize(config_.width, config_.height, depth_img_.view); !st) return st;
+            hiz_state_ = RenderGraph::RGImageState{
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            };
+        }
         if (!config_.headless) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
         }
         for (FrameResources& fr : frames_) {
             write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
         }
     }
 
     if (auto st = sync_ddgi_renderer_state(); !st) return st;
+    if (auto st = sync_vgeo_renderer_state(); !st) return st;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
@@ -4642,6 +4812,60 @@ void Renderer::reset_ddgi() noexcept {
     }
 }
 
+Status Renderer::sync_vgeo_renderer_state() {
+    const RenderGraph::RGImageState init_ro{
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    };
+
+    if (config_.enable_virtual_geometry) {
+        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+            return st;
+        }
+        if (!vgeo_renderer_.is_initialized()) {
+            VirtualGeometryRendererInit vinit{};
+            vinit.ctx = &ctx_;
+            vinit.pbr_nextgen_set_layout = pbr_nextgen_set_layout_;
+            vinit.bindless_set_layout = bindless_set_layout_;
+            vinit.depth_sampler = depth_sampler_;
+            vinit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
+            vinit.scene_ubo_size = sizeof(GpuSceneUniforms);
+            vinit.width = config_.width;
+            vinit.height = config_.height;
+            vinit.depth_view = depth_img_.view;
+            vinit.prefer_mesh_shaders = config_.prefer_mesh_shaders;
+            vinit.error_threshold_px = config_.vgeo_error_threshold_px;
+            vinit.min_mesh_triangles = config_.vgeo_min_mesh_triangles;
+            if (auto st = vgeo_renderer_.init(vinit); !st) {
+                return st;
+            }
+            hiz_state_ = init_ro;
+            for (FrameResources& fr : frames_) {
+                vgeo_renderer_.update_scene_buffers(fr.slot_index, fr.instance_buf.buffer, fr.prev_instance_buf.buffer);
+                fr.graph_signature = 0u;
+            }
+        } else {
+            vgeo_renderer_.set_options(config_.prefer_mesh_shaders,
+                                       config_.vgeo_error_threshold_px,
+                                       config_.vgeo_min_mesh_triangles);
+        }
+    } else if (vgeo_renderer_.is_initialized()) {
+        vgeo_renderer_.shutdown();
+        hiz_state_ = RenderGraph::RGImageState{};
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+    return {};
+}
+
+void Renderer::reset_virtual_geometry() noexcept {
+    if (vgeo_renderer_.is_initialized()) {
+        vgeo_renderer_.reset_history();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -4654,7 +4878,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    static constexpr uint32_t kNumTrackedPasses = 17u;
+    static constexpr uint32_t kNumTrackedPasses = 19u;
     bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
@@ -4680,6 +4904,8 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"SSR", 14u, 28u},
         {"UI", 15u, 30u},
         {"DDGI", 16u, 32u},
+        {"VGeoCull1", 17u, 34u},
+        {"VGeoMain", 18u, 36u},
     };
 
     for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
@@ -4713,6 +4939,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     }
     last_stats_.gi_ms = pair_ms(4u);
     last_stats_.ddgi_ms = pair_ms(16u);
+    last_stats_.vgeo_ms = pair_ms(17u) + pair_ms(18u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
@@ -4778,9 +5005,18 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             if (particle_renderer_.is_initialized()) {
                 particle_renderer_.update_depth_view(depth_img_.view);
             }
+            if (vgeo_renderer_.is_initialized()) {
+                if (auto st = vgeo_renderer_.resize(nw, nh, depth_img_.view); !st) return std::unexpected(st.error());
+                hiz_state_ = RenderGraph::RGImageState{
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                };
+            }
             if (auto st = create_swapchain(nw, nh); !st) return std::unexpected(st.error());
             for (FrameResources& f : frames_) {
                 write_frame_descriptors(f);
+                f.graph_signature = 0u;
             }
             config_.window->clear_resized();
         }
@@ -4823,6 +5059,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
         if (foliage_renderer_.is_initialized()) {
             foliage_renderer_.readback_slot_stats(slot);
+        }
+        if (vgeo_renderer_.is_initialized()) {
+            vgeo_renderer_.readback_slot_stats(slot);
+            const VGeoGpuStats& vs = vgeo_renderer_.gpu_stats();
+            last_stats_.vgeo_visible_clusters = vs.drawn_clusters;
+            last_stats_.vgeo_culled_clusters = vs.hiz_occluded_clusters;
+            last_stats_.vgeo_mesh_shader_active = vs.using_mesh_shaders;
         }
     }
 
@@ -5018,17 +5261,23 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cpu_materials_.clear();
     cpu_materials_.push_back(GpuMaterialData{});
     fr.submitted_shadow_draws.clear();
+    fr.submitted_vgeo_shadow_draws.clear();
     fr.submitted_custom_opaque_draws.clear();
     fr.submitted_transparent_draws.clear();
+    cpu_vgeo_submitted_.clear();
+
+    const bool vgeo_active = nextgen_pbr && config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
 
     struct PendingDirectDraw {
         GpuInstanceData inst{};
         GpuPrevTransform prev_t{};
         DirectDrawItem draw{};
+        uint64_t mesh_asset_id = 0u;
         float dist_sq = 0.0f;
         bool cast_shadows = true;
     };
     std::vector<PendingDirectDraw> pending_custom_opaque;
+    std::vector<PendingDirectDraw> pending_vgeo;
     std::vector<PendingDirectDraw> pending_transparent;
 
     uint32_t max_draw_cmds = 0;
@@ -5161,6 +5410,23 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 return;
             }
 
+            if (vgeo_active && !is_skinned_override && vgeo_renderer_.has_mesh(mr.mesh_asset_id)) {
+                PendingDirectDraw pv{};
+                pv.inst = inst;
+                pv.prev_t = prev_t;
+                pv.mesh_asset_id = mr.mesh_asset_id;
+                pv.cast_shadows = mr.cast_shadows;
+                if (mdesc && mdesc->index_count > 0) {
+                    pv.draw.index_count = mdesc->index_count;
+                    pv.draw.first_index = mdesc->index_offset;
+                    pv.draw.vertex_offset = mdesc->vertex_offset;
+                    pv.draw.cast_shadows = mr.cast_shadows;
+                    pv.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                }
+                pending_vgeo.push_back(pv);
+                return;
+            }
+
             const uint32_t inst_idx = static_cast<uint32_t>(cpu_instances_.size());
             cpu_instances_.push_back(inst);
             cpu_prev_instances_.push_back(prev_t);
@@ -5207,6 +5473,24 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 DirectDrawItem sitem = pd.draw;
                 sitem.custom_material_id = 0u;
                 fr.submitted_shadow_draws.push_back(sitem);
+            }
+        }
+    }
+
+    if (!pending_vgeo.empty()) {
+        cpu_vgeo_submitted_.reserve(pending_vgeo.size());
+        fr.submitted_vgeo_shadow_draws.reserve(pending_vgeo.size());
+        for (PendingDirectDraw& pv : pending_vgeo) {
+            const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
+            cpu_instances_.push_back(pv.inst);
+            cpu_prev_instances_.push_back(pv.prev_t);
+            cpu_vgeo_submitted_.push_back(VGeoSubmittedInstance{idx, pv.mesh_asset_id});
+            if (pv.cast_shadows && pv.draw.index_count > 0u) {
+                pv.draw.inst_idx = idx;
+                fr.submitted_vgeo_shadow_draws.push_back(pv.draw);
+                if (adv_lighting) {
+                    fr.submitted_shadow_draws.push_back(pv.draw);
+                }
             }
         }
     }
@@ -5443,8 +5727,16 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 skinned_descs,
                 skinned_base,
                 opaque_count,
-                static_cast<uint32_t>(fr.submitted_custom_opaque_draws.size())); !dst) {
+                static_cast<uint32_t>(fr.submitted_custom_opaque_draws.size() + cpu_vgeo_submitted_.size())); !dst) {
             return std::unexpected(dst.error());
+        }
+    }
+
+    // Prepare Rank 27 Virtualized Geometry instances & projected-error uniforms
+    if (vgeo_active) {
+        const float proj_scale_px = std::abs(proj.cols[1].y) * static_cast<float>(config_.height) * 0.5f;
+        if (auto vst = vgeo_renderer_.prepare_frame(slot, cpu_vgeo_submitted_, proj_scale_px, near_z); !vst) {
+            return std::unexpected(vst.error());
         }
     }
 
@@ -5466,6 +5758,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             fr.graph.set_image_state(fr.rg_ddgi_irradiance, ddgi_irradiance_state_);
             fr.graph.set_image_state(fr.rg_ddgi_visibility, ddgi_visibility_state_);
             fr.graph.set_image_state(fr.rg_ddgi_probe_data, ddgi_probe_data_state_);
+        }
+        if (vgeo_active) {
+            fr.graph.set_image_state(fr.rg_hiz, hiz_state_);
         }
     }
 
@@ -5502,6 +5797,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             ddgi_irradiance_state_ = fr.graph.get_image_state(fr.rg_ddgi_irradiance);
             ddgi_visibility_state_ = fr.graph.get_image_state(fr.rg_ddgi_visibility);
             ddgi_probe_data_state_ = fr.graph.get_image_state(fr.rg_ddgi_probe_data);
+        }
+        if (vgeo_active) {
+            hiz_state_ = fr.graph.get_image_state(fr.rg_hiz);
         }
     }
 
@@ -5864,6 +6162,13 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
     if (foliage_renderer_.is_initialized()) {
         foliage_renderer_.readback_slot_stats(last_submitted_slot_);
     }
+    if (vgeo_renderer_.is_initialized()) {
+        vgeo_renderer_.readback_slot_stats(last_submitted_slot_);
+        const VGeoGpuStats& vs = vgeo_renderer_.gpu_stats();
+        last_stats_.vgeo_visible_clusters = vs.drawn_clusters;
+        last_stats_.vgeo_culled_clusters = vs.hiz_occluded_clusters;
+        last_stats_.vgeo_mesh_shader_active = vs.using_mesh_shaders;
+    }
 
     out_stats = last_stats_;
     if (ctx_.validation_required()) {
@@ -6220,6 +6525,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    vgeo_renderer_.shutdown();
     ddgi_renderer_.shutdown();
     foliage_renderer_.shutdown();
     terrain_renderer_.shutdown();

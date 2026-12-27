@@ -43,6 +43,8 @@ struct DemoOptions {
     bool headless = false;
     bool nextgen = false;
     bool enable_gi = false;
+    bool enable_vgeo = false;
+    bool no_mesh_shader = false;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -82,6 +84,9 @@ void print_usage(const char* argv0) {
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
                  "  --gi                  Enable Rank 26 Geometry-Aware Dynamic Diffuse GI (Voxel-Card DDGI)\n"
                  "  --no-gi               Disable Rank 26 Dynamic Diffuse GI for A/B comparison\n"
+                 "  --vgeo                Enable Rank 27 Virtualized Geometry (Cluster DAG + Mesh Shaders + Hi-Z)\n"
+                 "  --no-vgeo             Disable Rank 27 Virtualized Geometry\n"
+                 "  --no-mesh-shader      Force universal indirect fallback path when --vgeo is active\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -122,6 +127,12 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.enable_gi = true;
         } else if (arg == "--no-gi") {
             opts.enable_gi = false;
+        } else if (arg == "--vgeo") {
+            opts.enable_vgeo = true;
+        } else if (arg == "--no-vgeo") {
+            opts.enable_vgeo = false;
+        } else if (arg == "--no-mesh-shader") {
+            opts.no_mesh_shader = true;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -308,6 +319,12 @@ int main(int argc, char** argv) {
     bool ddgi_on = false;
     uint32_t ddgi_probes = 0u;
     float ddgi_ms = 0.0f;
+    bool vgeo_on = false;
+    bool vgeo_ms_active = false;
+    uint32_t vgeo_clusters = 0u;
+    uint32_t vgeo_culled = 0u;
+    uint32_t vgeo_tris = 0u;
+    float vgeo_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -342,6 +359,8 @@ int main(int argc, char** argv) {
         cfg.title = "Stratum Citadel Demo";
         cfg.nextgen = opts.nextgen;
         cfg.enable_ddgi = opts.enable_gi;
+        cfg.enable_virtual_geometry = opts.enable_vgeo;
+        cfg.prefer_mesh_shaders = !opts.no_mesh_shader;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -415,6 +434,47 @@ int main(int argc, char** argv) {
                 render::RendererConfig rcfg = r.renderer().config();
                 rcfg.enable_advanced_lighting = false;
                 (void)r.renderer().set_config(rcfg);
+            }
+
+            // Rank 27 Virtualized Geometry showcase: 3 high-poly (51.5k-tri each) sculpted monoliths
+            // positioned at near, mid, and far distances to demonstrate continuous LOD DAG cuts & zero cracks.
+            if (opts.enable_vgeo) {
+                if (auto mono_id = r.assets().load_mesh("proc://monolith"); mono_id.has_value()) {
+                    struct MonolithSpec {
+                        Float3 pos;
+                        Float3 scale;
+                        Float4 albedo;
+                        float metallic;
+                        float roughness;
+                    };
+                    const MonolithSpec specs[3] = {
+                        {{-4.6f, 0.0f, 5.2f},   {0.82f, 0.85f, 0.82f}, {0.82f, 0.80f, 0.78f, 1.0f}, 0.12f, 0.48f}, // Near
+                        {{ 5.4f, 0.0f, 1.0f},   {0.95f, 1.00f, 0.95f}, {0.78f, 0.82f, 0.85f, 1.0f}, 0.18f, 0.42f}, // Mid
+                        {{ 7.6f, 4.8f, -18.0f}, {1.50f, 1.80f, 1.50f}, {0.74f, 0.77f, 0.82f, 1.0f}, 0.10f, 0.55f}, // Far
+                    };
+                    for (const MonolithSpec& ms : specs) {
+                        const ecs::Entity me = r.world().create_entity();
+                        r.world().add_component(me, ecs::TransformComponent{
+                            .position = ms.pos,
+                            .scale = ms.scale,
+                            .dirty = true
+                        });
+                        r.world().add_component(me, ecs::MeshRendererComponent{
+                            .mesh_asset_id = *mono_id,
+                            .bounds_min = {-1.0f, 0.0f, -1.0f},
+                            .bounds_max = { 1.0f, 4.4f,  1.0f},
+                            .visible = true,
+                            .cast_shadows = true
+                        });
+                        r.world().add_component(me, ecs::MaterialComponent{
+                            .base_color = ms.albedo,
+                            .metallic = ms.metallic,
+                            .roughness = ms.roughness,
+                            .emissive = 0.0f
+                        });
+                    }
+                    ecs::propagate_transforms(r.world());
+                }
             }
 
             if (opts.no_custom_mat) {
@@ -1312,6 +1372,13 @@ int main(int argc, char** argv) {
             ddgi_on = rt.renderer().config().enable_ddgi;
             ddgi_probes = rt.renderer().ddgi_gpu_stats().probe_count;
             ddgi_ms = final_fs.ddgi_ms;
+            vgeo_on = rt.renderer().config().enable_virtual_geometry;
+            const render::VGeoGpuStats& vstats = rt.renderer().vgeo_gpu_stats();
+            vgeo_ms_active = vstats.using_mesh_shaders;
+            vgeo_clusters = vstats.drawn_clusters;
+            vgeo_culled = vstats.hiz_occluded_clusters;
+            vgeo_tris = vstats.drawn_triangles;
+            vgeo_ms = final_fs.vgeo_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1363,7 +1430,8 @@ int main(int argc, char** argv) {
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
         "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
         "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
-        "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | live_bytes=%llu\n",
+        "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | "
+        "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1413,6 +1481,12 @@ int main(int argc, char** argv) {
         ddgi_on ? "true" : "false",
         ddgi_probes,
         static_cast<double>(ddgi_ms),
+        vgeo_on ? "true" : "false",
+        vgeo_ms_active ? "mesh_shader" : "indirect",
+        vgeo_clusters,
+        vgeo_culled,
+        vgeo_tris,
+        static_cast<double>(vgeo_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

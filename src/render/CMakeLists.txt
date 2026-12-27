@@ -27,6 +27,7 @@ if(NOT STRATUM_NO_VULKAN)
         terrain_renderer.cpp
         foliage_renderer.cpp
         ddgi_renderer.cpp
+        virtual_geometry_renderer.cpp
         renderer.cpp
     )
 
@@ -172,6 +173,11 @@ if(NOT STRATUM_NO_VULKAN)
             "${_gi_vox_fallback_comp}"
             "${CMAKE_SOURCE_DIR}/shaders/gi_trace_probes.comp"
             "${CMAKE_SOURCE_DIR}/shaders/gi_probe_update.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/hiz_build.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/vgeo_cull.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/vgeo.task"
+            "${CMAKE_SOURCE_DIR}/shaders/vgeo.mesh"
+            "${CMAKE_SOURCE_DIR}/shaders/vgeo_indirect.vert"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao_blur.comp"

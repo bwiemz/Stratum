@@ -558,6 +558,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     struct Candidate {
         VkPhysicalDevice dev = VK_NULL_HANDLE;
         VkPhysicalDeviceProperties props{};
+        VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
         uint32_t queue_family = UINT32_MAX;
         bool has_mem_budget = false;
         bool has_swapchain = false;
@@ -565,6 +566,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_dyn_sampled_array = false;
         bool has_texture_compression_bc = false;
         bool has_demote_to_helper = false;
+        bool has_maintenance4 = false;
+        bool has_mesh_shader = false;
         int32_t score = -1;
     };
 
@@ -576,6 +579,26 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
             continue;
         }
 
+        uint32_t dext_count = 0;
+        vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, nullptr);
+        std::vector<VkExtensionProperties> dexts(dext_count);
+        if (dext_count > 0) {
+            vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, dexts.data());
+        }
+
+        bool has_mem_budget = false;
+        bool has_swapchain = false;
+        bool has_mesh_shader_ext = false;
+        for (const VkExtensionProperties& ep : dexts) {
+            const std::string_view name(ep.extensionName);
+            if (name == "VK_EXT_memory_budget") has_mem_budget = true;
+            if (name == "VK_KHR_swapchain") has_swapchain = true;
+            if (name == VK_EXT_MESH_SHADER_EXTENSION_NAME) has_mesh_shader_ext = true;
+        }
+        if (surface != VK_NULL_HANDLE && !has_swapchain) {
+            continue;
+        }
+
         VkPhysicalDeviceVulkan11Features f11{};
         f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         VkPhysicalDeviceVulkan12Features f12{};
@@ -584,6 +607,11 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         VkPhysicalDeviceVulkan13Features f13{};
         f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         f12.pNext = &f13;
+        VkPhysicalDeviceMeshShaderFeaturesEXT fmesh{};
+        fmesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        if (has_mesh_shader_ext) {
+            f13.pNext = &fmesh;
+        }
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f11;
@@ -597,6 +625,16 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
             !f13.synchronization2 ||
             !f13.dynamicRendering) {
             continue;
+        }
+
+        const bool mesh_shader_ok = has_mesh_shader_ext && fmesh.taskShader && fmesh.meshShader;
+        VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
+        if (mesh_shader_ok && vk_.get_physical_device_properties2) {
+            mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &mesh_props;
+            vk_.get_physical_device_properties2(pd, &p2);
         }
 
         uint32_t qf_count = 0;
@@ -624,24 +662,6 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
             continue;
         }
 
-        uint32_t dext_count = 0;
-        vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, nullptr);
-        std::vector<VkExtensionProperties> dexts(dext_count);
-        if (dext_count > 0) {
-            vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, dexts.data());
-        }
-
-        bool has_mem_budget = false;
-        bool has_swapchain = false;
-        for (const VkExtensionProperties& ep : dexts) {
-            const std::string_view name(ep.extensionName);
-            if (name == "VK_EXT_memory_budget") has_mem_budget = true;
-            if (name == "VK_KHR_swapchain") has_swapchain = true;
-        }
-        if (surface != VK_NULL_HANDLE && !has_swapchain) {
-            continue;
-        }
-
         const bool bindless_ok =
             f12.shaderSampledImageArrayNonUniformIndexing &&
             f12.descriptorBindingSampledImageUpdateAfterBind &&
@@ -659,14 +679,17 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         }
         if (has_mem_budget) score += 50;
         if (bindless_ok) score += 25;
+        if (mesh_shader_ok) score += 25;
 
         if (score > best.score) {
             best = Candidate{
-                pd, props, chosen_qf, has_mem_budget, has_swapchain,
+                pd, props, mesh_props, chosen_qf, has_mem_budget, has_swapchain,
                 bindless_ok,
                 f2.features.shaderSampledImageArrayDynamicIndexing != 0,
                 f2.features.textureCompressionBC != 0,
                 f13.shaderDemoteToHelperInvocation != 0,
+                f13.maintenance4 != 0,
+                mesh_shader_ok,
                 score
             };
         }
@@ -679,11 +702,13 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
 
     physical_device_ = best.dev;
     device_props_ = best.props;
+    mesh_shader_props_ = best.mesh_props;
     graphics_queue_family_ = best.queue_family;
     has_memory_budget_ = best.has_mem_budget;
     has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
     has_bindless_textures_ = best.has_bindless_textures;
     has_texture_compression_bc_ = best.has_texture_compression_bc;
+    has_mesh_shader_ = best.has_mesh_shader;
 
     if (!has_memory_budget_) {
         core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
@@ -696,6 +721,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     }
     if (has_memory_budget_) {
         device_exts.push_back("VK_EXT_memory_budget");
+    }
+    if (has_mesh_shader_) {
+        device_exts.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     }
 
     const float queue_prio = 1.0f;
@@ -728,7 +756,16 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en13.synchronization2 = VK_TRUE;
     en13.dynamicRendering = VK_TRUE;
     en13.shaderDemoteToHelperInvocation = best.has_demote_to_helper ? VK_TRUE : VK_FALSE;
+    en13.maintenance4 = best.has_maintenance4 ? VK_TRUE : VK_FALSE;
     en12.pNext = &en13;
+
+    VkPhysicalDeviceMeshShaderFeaturesEXT en_mesh{};
+    en_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    if (has_mesh_shader_) {
+        en_mesh.taskShader = VK_TRUE;
+        en_mesh.meshShader = VK_TRUE;
+        en13.pNext = &en_mesh;
+    }
 
     VkPhysicalDeviceFeatures2 en2{};
     en2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -752,7 +789,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                                           "vkCreateDevice failed: " + vk_err_str(res)));
     }
 
-    if (auto st = vk_.load_device(device_, has_swapchain_); !st) {
+    if (auto st = vk_.load_device(device_, has_swapchain_, has_mesh_shader_); !st) {
         return st;
     }
 
@@ -777,8 +814,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
                     config_.initial_slab_bytes, config_.slab_bytes);
 
-    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns)",
-                   device_props_.deviceName, device_props_.limits.timestampPeriod);
+    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={})",
+                   device_props_.deviceName, device_props_.limits.timestampPeriod,
+                   has_mesh_shader_ ? "yes" : "no");
     return {};
 }
 
@@ -826,6 +864,8 @@ void VkContext::shutdown() noexcept {
     has_swapchain_ = false;
     has_bindless_textures_ = false;
     has_texture_compression_bc_ = false;
+    has_mesh_shader_ = false;
+    mesh_shader_props_ = {};
 }
 
 Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,

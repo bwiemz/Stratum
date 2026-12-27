@@ -71,6 +71,11 @@ void compute_mesh_bounds(MeshData& mesh) noexcept;
 [[nodiscard]] MeshData make_grass_tuft_mesh(float width = 0.75f, float height = 0.95f);
 [[nodiscard]] MeshData make_pine_tree_mesh(float trunk_radius = 0.22f, float height = 4.2f);
 [[nodiscard]] MeshData make_shrub_mesh(float radius = 0.85f, float height = 1.25f);
+// High-poly watertight sculpted monolith (~51,520 tris at default 160x160) for Rank 27 Virtualized Geometry
+[[nodiscard]] MeshData make_sculpted_monolith_mesh(uint32_t height_segments = 160u,
+                                                   uint32_t radial_segments = 160u,
+                                                   float base_radius = 0.85f,
+                                                   float height = 4.4f);
 
 [[nodiscard]] bool is_supported_procedural_uri(std::string_view uri) noexcept;
 [[nodiscard]] Result<MeshData> generate_procedural_mesh(std::string_view uri);
