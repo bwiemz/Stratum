@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "6f0ee2eb-48ee-4023-8a04-417378a41a52",
+  "source_path": "assets/relic_artifact.glb",
+  "asset_type": "mesh",
+  "content_hash": "5a8a9325da275d10",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

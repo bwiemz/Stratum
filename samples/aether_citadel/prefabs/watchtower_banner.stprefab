@@ -1,0 +1,25 @@
+prefab "WatchtowerBanner" {
+  version: 2
+
+  entity "BannerRoot" {
+    pos: [0, 0, 0], scale: [1, 1, 1]
+  }
+
+  entity "BannerPole" {
+    parent: "BannerRoot"
+    pos: [0, 0.8, 0], scale: [0.14, 1.6, 0.14]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.35, 0.38, 0.44, 1.0], metallic: 0.7, roughness: 0.32 }
+  }
+
+  entity "BannerPennant" {
+    parent: "BannerRoot"
+    pos: [0.54, 1.28, 0], scale: [0.95, 0.55, 0.08]
+    mesh: "proc://cube"
+    material: {
+      albedo: [0.18, 0.24, 0.68, 1.0],
+      metallic: 0.0, roughness: 0.82,
+      sheen: 1.0, sheen_color: [0.65, 0.90, 1.0]
+    }
+  }
+}

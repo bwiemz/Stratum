@@ -1,0 +1,161 @@
+anim_graph "HeroGuardianLocomotion" {
+  version: 1
+
+  param "speed" Float = 0.0
+  param "strafe" Float = 0.0
+  param "alert" Float = 0.25
+  param "victory" Float = 0.0
+  param "salute" Trigger
+
+  node 1 "IdleClip" {
+    kind: ClipSample
+    pos: [40, 60]
+    clip: "Idle"
+    speed: 1.0
+    looping: true
+  }
+
+  node 2 "Idle" {
+    kind: State
+    pos: [240, 60]
+    entry: true
+  }
+
+  node 3 "Locomotion2D" {
+    kind: BlendSpace2D
+    pos: [40, 210]
+    param_x: "speed"
+    param_y: "strafe"
+    looping: true
+    event_weight_threshold: 0.35
+    sample2d: [0.0, 0.0, "Idle", 1.0]
+    sample2d: [0.45, 0.0, "WalkForward", 1.0]
+    sample2d: [1.0, 0.0, "RunForward", 1.0]
+    sample2d: [0.25, -1.0, "StrafeLeft", 1.0]
+    sample2d: [0.25, 1.0, "StrafeLeft", 1.0]
+  }
+
+  node 4 "Run" {
+    kind: State
+    pos: [240, 210]
+  }
+
+  node 12 "VictoryClip" {
+    kind: ClipSample
+    pos: [40, 360]
+    clip: "SaluteAdditive"
+    speed: 1.0
+    looping: true
+  }
+
+  node 13 "Victory" {
+    kind: State
+    pos: [240, 360]
+  }
+
+  node 5 "SaluteClip" {
+    kind: ClipSample
+    pos: [240, 480]
+    clip: "SaluteAdditive"
+    speed: 1.0
+    looping: true
+  }
+
+  node 6 "UpperBodySalute" {
+    kind: AdditiveBlend
+    pos: [460, 140]
+    mask_root: "Spine"
+    weight: 0.25
+    weight_param: "alert"
+  }
+
+  node 7 "FootstepEvents" {
+    kind: EventEmit
+    pos: [670, 140]
+    event: ["WalkForward", 0.25, true, "footstep_l", 1.0]
+    event: ["WalkForward", 0.75, true, "footstep_r", 1.0]
+    event: ["RunForward", 0.25, true, "footstep_l", 1.0]
+    event: ["RunForward", 0.75, true, "footstep_r", 1.0]
+    event: ["StrafeLeft", 0.25, true, "footstep_l", 1.0]
+    event: ["StrafeLeft", 0.75, true, "footstep_r", 1.0]
+  }
+
+  node 8 "RootMotion" {
+    kind: RootMotion
+    pos: [880, 140]
+    root_bone: "Root"
+    extract_xz: true
+    extract_y: false
+    extract_yaw: true
+    zero_extracted: true
+  }
+
+  node 9 "RightArmIK" {
+    kind: TwoBoneIK
+    pos: [1090, 140]
+    root_bone: "ShoulderR"
+    mid_bone: "ElbowR"
+    end_bone: "HandR"
+    target: [0.95, 0.72, 0.20]
+    pole: [0.60, 0.55, -0.80]
+    use_pole: true
+    weight: 1.0
+    max_extension: 0.999
+  }
+
+  node 10 "LeftArmIK" {
+    kind: FabrikIK
+    pos: [1300, 140]
+    chain: ["Spine", "ShoulderL", "ElbowL", "HandL"]
+    cone_angles: [45.0, 75.0, 95.0]
+    default_cone_angle: 180.0
+    target: [-0.92, 0.65, 0.25]
+    tolerance: 0.0001
+    max_iterations: 24
+    weight: 0.85
+  }
+
+  node 11 "Output" {
+    kind: OutputPose
+    pos: [1510, 140]
+  }
+
+  link 1.pose -> 2.pose
+  link 3.pose -> 4.pose
+  link 12.pose -> 13.pose
+  link 2.pose -> 6.base
+  link 5.pose -> 6.additive
+  link 6.pose -> 7.pose
+  link 7.pose -> 8.pose
+  link 8.pose -> 9.pose
+  link 9.pose -> 10.pose
+  link 10.pose -> 11.pose
+
+  transition 2 -> 4 {
+    crossfade: 0.05
+    has_exit_time: false
+    exit_time: 1.0
+    when "speed" > 0.05
+  }
+
+  transition 4 -> 2 {
+    crossfade: 0.12
+    has_exit_time: false
+    exit_time: 1.0
+    when "speed" <= 0.05
+  }
+
+  transition 2 -> 13 {
+    crossfade: 0.08
+    has_exit_time: false
+    exit_time: 1.0
+    when "victory" > 0.5
+  }
+
+  transition 4 -> 13 {
+    crossfade: 0.08
+    has_exit_time: false
+    exit_time: 1.0
+    when "victory" > 0.5
+  }
+}

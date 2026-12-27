@@ -1,0 +1,8 @@
+scene "CitadelOutpost_FarEast" {
+  version: 2
+  entity "FarEastFrontier" {
+    pos: [26.0, 5.2, -8.5], scale: [2.4, 6.2, 2.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.90, 1.0, 0.90, 1.0], metallic: 0.18, roughness: 0.54, albedo_tex: "../textures/fareast_banner.ppm" }
+  }
+}

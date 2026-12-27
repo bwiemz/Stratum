@@ -2479,8 +2479,10 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     // 3. Deterministic fixed-step simulation substeps
     bool anim_stepped_in_fixed = false;
     uint32_t particle_ticks_this_frame = 0u;
+    active_fixed_substep_index_ = 0u;
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         STRATUM_PROFILE_CAT("EngineRuntime::FixedStep", "runtime");
+        active_fixed_substep_index_ = particle_ticks_this_frame;
         input_buffer_.begin_fixed_step(fixed_dt);
         const uint64_t tick = clock_.fixed_tick();
 
@@ -2540,6 +2542,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
         input_buffer_.end_fixed_step();
     });
+    active_fixed_substep_index_ = 0u;
     physics_.clear_pending_frame_forces();
 
     // 4. Variable render update (once per rendered frame)
@@ -2726,7 +2729,7 @@ void EngineRuntime::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
     }
     (void)particles_.trigger_burst(entity, count);
     if (renderer_.is_initialized()) {
-        renderer_.trigger_particle_burst(entity, count);
+        renderer_.trigger_particle_burst(entity, count, active_fixed_substep_index_);
     }
 }
 

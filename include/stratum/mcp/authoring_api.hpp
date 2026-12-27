@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
@@ -291,6 +292,7 @@ private:
     };
 
     [[nodiscard]] std::filesystem::path resolve_base_dir() const;
+    void ensure_asset_database();
     void reset_session_state() noexcept;
     [[nodiscard]] editor::EditorCommandContext make_command_context();
     [[nodiscard]] Status rebuild_edit_world_from_doc(const scene::SceneDocument& next_doc,
@@ -329,6 +331,7 @@ private:
 
     scene::SceneDocument doc_{};
     ecs::World edit_world_{};
+    assets::AssetDatabase asset_db_{};
     assets::AssetRegistry edit_assets_{};
     scene::EntityMap edit_entity_map_{};
     physics::PhysicsWorld edit_physics_{};

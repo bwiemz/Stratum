@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "2e540b72-f622-4777-9704-24d0857b2e55",
+  "source_path": "sequences/citadel_opening.stseq",
+  "asset_type": "sequence",
+  "content_hash": "f140ee4d5162428b",
+  "settings_hash": "af63c14c8601beab",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

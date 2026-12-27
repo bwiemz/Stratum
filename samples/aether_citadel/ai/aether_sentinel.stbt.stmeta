@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "3178d211-dc73-4b13-b8b0-dd87eaf84976",
+  "source_path": "ai/aether_sentinel.stbt",
+  "asset_type": "behavior_tree",
+  "content_hash": "dd15b001d9bc3c63",
+  "settings_hash": "af63c64c8601c72a",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

@@ -1,0 +1,48 @@
+sequence "AetherCitadelOpening" {
+  version: 1
+  duration: 0.45
+  loop: false
+
+  camera_rail {
+    key { time: 0, pos: [-11.5, 8.0, 14.5], look_at: [0, 1.8, -1.5], fov: 58 }
+    key { time: 0.10, pos: [-3.5, 6.2, 12.2], look_at: [0, 1.6, -0.5], fov: 55 }
+    key { time: 0.20, pos: [6.0, 5.0, 10.2], look_at: [-1.0, 1.5, 0.8], fov: 52 }
+    key { time: 0.30, pos: [3.6, 3.8, 7.6], look_at: [-2.8, 1.4, 1.6], fov: 49 }
+  }
+
+  camera_cuts {
+    cut { time: 0.30, camera: "HeroCam" }
+  }
+
+  transform_track "SanctumBanner" {
+    key { time: 0, pos: [-1.4, 1.5, -3.4], rot: [0, 0, 0], scale: [1.4, 1.4, 1.4], visible: true, easing: "ease_in_out_cubic" }
+    key { time: 0.30, pos: [-1.4, 2.2, -3.4], rot: [0, 90, 0], scale: [1.65, 1.65, 1.65], visible: true, easing: "smoothstep" }
+    key { time: 0.45, pos: [-1.4, 1.5, -3.4], rot: [0, 0, 0], scale: [1.4, 1.4, 1.4], visible: true, easing: "linear" }
+  }
+
+  material_track "SanctumBanner" {
+    key { time: 0, albedo: [0.24, 0.12, 0.48, 1], emissive: 0, roughness: 0.85, metallic: 0, easing: "ease_out_quad" }
+    key { time: 0.30, albedo: [0.88, 0.36, 1.0, 1], emissive: 3.8, roughness: 0.28, metallic: 0.25, easing: "ease_in_out_cubic" }
+    key { time: 0.45, albedo: [0.24, 0.12, 0.48, 1], emissive: 0, roughness: 0.85, metallic: 0, easing: "linear" }
+  }
+
+  anim_cues {
+    cue { time: 0.30, target: "Player", param: "alert", value: 0.92 }
+    cue { time: 0.32, target: "Player", trigger: "salute" }
+  }
+
+  audio_cues {
+    cue { time: 0.06, clip: "proc://citadel_horn", pos: [0, 3.0, -1], volume: 0.85, pitch: 1, min_distance: 1, max_distance: 50, spatial: true }
+    cue { time: 0.32, clip: "proc://relic_chime", target: "Player", pos: [0, 1.5, 1.5], volume: 0.75, pitch: 1.15, min_distance: 1, max_distance: 40, spatial: true }
+  }
+
+  particle_cues {
+    cue { time: 0.32, target: "AetherBrazierVfx", burst: 36 }
+  }
+
+  event_cues {
+    cue { time: 0, name: "opening_start", payload: "courtyard_overlook" }
+    cue { time: 0.30, name: "opening_hero_cut", payload: "hero_salute" }
+    cue { time: 0.43, name: "opening_complete", payload: "gameplay_handoff" }
+  }
+}

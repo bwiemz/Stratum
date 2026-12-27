@@ -1,0 +1,13 @@
+scene "CitadelOutpost_East" {
+  version: 2
+  entity "EastCitadelSpire" {
+    pos: [13.0, 3.4, -7.2], scale: [2.0, 5.2, 2.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.88, 0.96, 1.0, 1.0], metallic: 0.26, roughness: 0.44, albedo_tex: "../textures/east_banner.ppm" }
+  }
+  entity "EastBeaconOrb" {
+    pos: [13.0, 6.6, -7.2], scale: [1.3, 1.3, 1.3]
+    mesh: "proc://sphere"
+    material: { albedo: [0.24, 0.88, 1.0, 1.0], metallic: 0.20, roughness: 0.18, emissive: 2.6 }
+  }
+}

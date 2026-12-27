@@ -1,0 +1,5 @@
+quest_id=aether_citadel_relic_run
+title=Aether Citadel: Relic Run
+relic_target=3
+level_1=scenes/level1_courtyard.stscene
+level_2=scenes/level2_sanctum.stscene

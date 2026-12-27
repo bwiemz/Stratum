@@ -1,0 +1,36 @@
+prefab "EnemyWatchtower" {
+  version: 2
+
+  entity "TowerRoot" {
+    pos: [0, 0, 0], scale: [1, 1, 1]
+  }
+
+  entity "TowerLower" {
+    parent: "TowerRoot"
+    pos: [0, 1.4, 0], scale: [1.6, 2.8, 1.6]
+    mesh: "proc://cube"
+    material: {
+      albedo: [1.0, 1.0, 1.0, 1.0],
+      metallic: 0.12, roughness: 0.58,
+      albedo_tex: "../assets/north/stone.png",
+      normal_tex: "../assets/stone_normal.png"
+    }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.8, 1.4, 0.8] }
+  }
+
+  entity "TowerUpper" {
+    parent: "TowerRoot"
+    pos: [0, 3.2, 0], scale: [1.9, 0.8, 1.9]
+    mesh: "proc://cube"
+    material: {
+      albedo: [1.0, 1.0, 1.0, 1.0],
+      metallic: 0.18, roughness: 0.52,
+      albedo_tex: "../assets/south/stone.png"
+    }
+  }
+
+  prefab_instance "TowerTopBanner" {
+    prefab: "watchtower_banner.stprefab"
+    pos: [0, 3.6, 0]
+  }
+}

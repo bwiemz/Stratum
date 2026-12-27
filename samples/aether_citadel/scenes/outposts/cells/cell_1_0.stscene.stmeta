@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "072cd60a-f7e3-43ae-b99d-f188f0d0b0b3",
+  "source_path": "scenes/outposts/cells/cell_1_0.stscene",
+  "asset_type": "scene",
+  "content_hash": "6c9144a6cb63a4f8",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "scenes/outposts/textures/east_banner.ppm"
+  ]
+}

@@ -401,10 +401,15 @@ void ParticleRenderer::reset_emitters() noexcept {
     gpu_stats_ = ParticleGpuStats{};
 }
 
-void ParticleRenderer::trigger_burst(ecs::Entity entity, uint32_t count) {
+void ParticleRenderer::trigger_burst(ecs::Entity entity, uint32_t count, uint32_t substep_index) {
     if (count == 0u || !entity.is_valid()) return;
-    uint32_t& dst = queued_bursts_[entity.packed()];
-    dst = particles::ParticleSystemCpu::sat_add_u32(dst, count);
+    for (QueuedBurst& qb : queued_bursts_) {
+        if (qb.entity == entity && qb.substep_index == substep_index) {
+            qb.count = particles::ParticleSystemCpu::sat_add_u32(qb.count, count);
+            return;
+        }
+    }
+    queued_bursts_.push_back(QueuedBurst{entity, count, substep_index});
 }
 
 void ParticleRenderer::update_depth_view(VkImageView depth_view) {
@@ -710,17 +715,10 @@ Status ParticleRenderer::prepare_frame(
     }
 
     // Prune queued bursts targeting destroyed entities
-    for (auto it = queued_bursts_.begin(); it != queued_bursts_.end(); ) {
-        const ecs::Entity ent{
-            static_cast<uint32_t>(it->first & 0xFFFFFFFFULL),
-            static_cast<uint32_t>(it->first >> 32u)
-        };
-        if (!world.is_alive(ent)) {
-            it = queued_bursts_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    queued_bursts_.erase(
+        std::remove_if(queued_bursts_.begin(), queued_bursts_.end(),
+                       [&](const QueuedBurst& qb) { return !world.is_alive(qb.entity); }),
+        queued_bursts_.end());
 
     // Sync existing & add new emitters
     for (const EcsEmitterItem& fe : found) {
@@ -786,20 +784,20 @@ Status ParticleRenderer::prepare_frame(
         }
     }
 
-    // Drain any queued manual bursts onto matching emitters (forwarding CPU-driven bursts to standalone CPU sim)
-    for (GpuEmitterState& em : emitters_) {
-        if (auto bit = queued_bursts_.find(em.entity.packed()); bit != queued_bursts_.end()) {
-            const uint32_t burst_n = bit->second;
-            queued_bursts_.erase(bit);
-            if (cpu_driven_entities.contains(em.entity.packed())) {
-                if (external_cpu_particles == nullptr) {
-                    (void)standalone_cpu_sim_.trigger_burst(em.entity, burst_n);
-                }
-            } else {
-                em.pending_burst_count =
-                    particles::ParticleSystemCpu::sat_add_u32(em.pending_burst_count, burst_n);
-            }
-        }
+    // Forward CPU-driven queued bursts to standalone CPU simulator (GPU-driven bursts drain per-substep below)
+    if (fixed_steps > 0u) {
+        queued_bursts_.erase(
+            std::remove_if(queued_bursts_.begin(), queued_bursts_.end(),
+                           [&](const QueuedBurst& qb) {
+                               if (cpu_driven_entities.contains(qb.entity.packed())) {
+                                   if (external_cpu_particles == nullptr) {
+                                       (void)standalone_cpu_sim_.trigger_burst(qb.entity, qb.count);
+                                   }
+                                   return true;
+                               }
+                               return false;
+                           }),
+            queued_bursts_.end());
     }
 
     // Step standalone CPU simulator if needed for CPU-driven / cross-emitter target entities
@@ -914,6 +912,19 @@ Status ParticleRenderer::prepare_frame(
                         }
                     }
                 }
+                // Drain queued manual bursts scheduled for this exact fixed substep `s`
+                for (auto bit = queued_bursts_.begin(); bit != queued_bursts_.end(); ) {
+                    if (bit->entity == em.entity) {
+                        const uint32_t target_s = std::min(bit->substep_index, fixed_steps - 1u);
+                        if (target_s == s) {
+                            em.pending_burst_count =
+                                particles::ParticleSystemCpu::sat_add_u32(em.pending_burst_count, bit->count);
+                            bit = queued_bursts_.erase(bit);
+                            continue;
+                        }
+                    }
+                    ++bit;
+                }
                 if (em.pending_burst_count > 0u) {
                     spawns = std::min(em.parent_cap,
                                       particles::ParticleSystemCpu::sat_add_u32(spawns, std::min(em.pending_burst_count, em.parent_cap)));
@@ -986,6 +997,10 @@ Status ParticleRenderer::prepare_frame(
             em.total_spawned += capped_spawns;
             ++em.tick_index;
         }
+    }
+    if (fixed_steps > 0u) {
+        // Discard any remaining bursts targeting disabled emitters or alive non-emitter entities
+        queued_bursts_.clear();
     }
 
     // Build billboard draw list (alpha first, additive second)

@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "1079202a-327d-4b29-ac4e-e19ff918c97c",
+  "source_path": "assets/stone_normal.png",
+  "asset_type": "texture",
+  "content_hash": "f9a16629b07dd8c3",
+  "settings_hash": "b4be364e4ccfc22a",
+  "import_settings": {
+    "srgb": false,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": true,
+    "compression": "bc5",
+    "max_size": 0
+  },
+  "dependencies": []
+}

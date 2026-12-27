@@ -1,0 +1,13 @@
+scene "CitadelOutpost_North" {
+  version: 2
+  entity "NorthRidgeBastion" {
+    pos: [0.0, 7.4, -15.5], scale: [3.8, 4.4, 2.2]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.96, 0.88, 1.0], metallic: 0.30, roughness: 0.46, albedo_tex: "../textures/north_banner.ppm" }
+  }
+  entity "NorthSummitCrown" {
+    pos: [0.0, 10.2, -15.5], scale: [1.7, 1.1, 1.7]
+    mesh: "proc://torus"
+    material: { albedo: [1.0, 0.86, 0.36, 1.0], metallic: 0.78, roughness: 0.18, emissive: 1.8 }
+  }
+}

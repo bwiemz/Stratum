@@ -223,7 +223,7 @@ public:
                                   float fixed_dt,
                                   Vec3 world_gravity,
                                   const particles::ParticleSystemCpu* cpu_particles = nullptr) noexcept;
-    void trigger_particle_burst(ecs::Entity entity, uint32_t count);
+    void trigger_particle_burst(ecs::Entity entity, uint32_t count, uint32_t substep_index = 0u);
     void reset_particles() noexcept;
     [[nodiscard]] const ParticleGpuStats& particle_gpu_stats() const noexcept {
         return particle_renderer_.gpu_stats();

@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "2ab2246d-6129-49fc-ad6d-5882668f8d00",
+  "source_path": "prefabs/aether_relic_variant.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "5f31a725c71dbb33",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "materials/aether_relic.stmat",
+    "prefabs/base_relic.stprefab"
+  ]
+}

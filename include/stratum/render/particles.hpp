@@ -55,8 +55,8 @@ public:
     // Resets all GPU emitter slot allocations & ribbons (e.g. on scene unload/reload).
     void reset_emitters() noexcept;
 
-    // Queues a deterministic immediate burst on a specific GPU emitter entity.
-    void trigger_burst(ecs::Entity entity, uint32_t count);
+    // Queues a deterministic immediate burst on a specific GPU emitter entity at `substep_index`.
+    void trigger_burst(ecs::Entity entity, uint32_t count, uint32_t substep_index = 0u);
 
     // Prepares per-frame GPU compute dispatches, ribbon vertices, and draw batches.
     // `resolve_tex_slot` maps a texture asset ID to a bindless texture slot (or 0 for procedural soft glow).
@@ -205,9 +205,15 @@ private:
     uint32_t particle_pool_capacity_ = 0u;
     rhi::GpuBuffer stats_buf_{};
 
+    struct QueuedBurst {
+        ecs::Entity entity = ecs::Entity::null();
+        uint32_t count = 0u;
+        uint32_t substep_index = 0u;
+    };
+
     std::array<FrameData, kMaxFramesInFlight> frames_{};
     std::vector<GpuEmitterState> emitters_;
-    std::unordered_map<uint64_t, uint32_t> queued_bursts_;
+    std::vector<QueuedBurst> queued_bursts_;
     particles::ParticleSystemCpu standalone_cpu_sim_;
 
     // Reusable ribbon staging vectors (tracked under MemoryTag::Particles)

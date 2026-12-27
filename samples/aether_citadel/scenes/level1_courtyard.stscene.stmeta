@@ -1,0 +1,23 @@
+{
+  "meta_version": 1,
+  "uuid": "335d1ab2-39e5-449c-8252-db0b3c57d9ae",
+  "source_path": "scenes/level1_courtyard.stscene",
+  "asset_type": "scene",
+  "content_hash": "0d5ad76e446480f7",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "ai/aether_sentinel.stbt",
+    "animations/hero_guardian.stanim",
+    "assets/grate_cutout.png",
+    "assets/guardian.glb",
+    "assets/north/stone.png",
+    "assets/south/stone.png",
+    "assets/stone_normal.png",
+    "prefabs/aether_relic_variant.stprefab",
+    "prefabs/enemy_watchtower.stprefab",
+    "sequences/citadel_opening.stseq"
+  ]
+}

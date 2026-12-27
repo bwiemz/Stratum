@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "d7f500cf-568b-44c4-861b-daa44fb8e8fa",
+  "source_path": "prefabs/watchtower_banner.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "a0565af6e7c5050f",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "b088ef59-3600-4e7d-8889-2df70ac11405",
+  "source_path": "assets/north/stone.png",
+  "asset_type": "texture",
+  "content_hash": "86ded90d21fb0f74",
+  "settings_hash": "d99d956e1ad3fe95",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc3",
+    "max_size": 0
+  },
+  "dependencies": []
+}

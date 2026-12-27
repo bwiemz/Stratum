@@ -1,0 +1,96 @@
+material "AetherRelicShader" {
+  version: 1
+  alpha_mode: "opaque"
+  alpha_cutoff: 0.5
+
+  node 1 "Time" {
+    kind: Time
+    pos: [40, 60]
+  }
+
+  node 2 "RunePan" {
+    kind: UVPan
+    pos: [220, 60]
+    speed: [0.65, 0.35]
+    tiling: [2.0, 2.0]
+  }
+
+  node 3 "RuneSample" {
+    kind: TextureSample
+    pos: [420, 60]
+    texture: "../assets/arcane_runes.png"
+    srgb: true
+  }
+
+  node 4 "DeepAether" {
+    kind: ConstantColor
+    pos: [220, 210]
+    color: [0.06, 0.20, 0.72, 1.0]
+  }
+
+  node 5 "BrightAether" {
+    kind: ConstantColor
+    pos: [220, 330]
+    color: [0.22, 0.98, 1.0, 1.0]
+  }
+
+  node 6 "RimFresnel" {
+    kind: Fresnel
+    pos: [220, 450]
+    power: 2.4
+    bias: 0.12
+  }
+
+  # Rank 25 Plugin SDK custom material node registered by AetherGamePlugin!
+  node 7 "PluginAetherGlow" {
+    kind: Custom
+    pos: [460, 260]
+    custom_type: "AetherRelicGlow"
+    a: 3.2
+    t: 0.25
+  }
+
+  node 8 "RuneGlowMul" {
+    kind: Math
+    pos: [670, 180]
+    op: Mul
+    a: 0.0
+    b: 1.0
+  }
+
+  node 9 "EmissiveScale" {
+    kind: Math
+    pos: [670, 340]
+    op: Mul
+    a: 0.0
+    b: 2.6
+  }
+
+  node 10 "Master" {
+    kind: MasterPBR
+    pos: [890, 240]
+    base_color: [0.16, 0.62, 0.96]
+    metallic: 0.22
+    roughness: 0.14
+    ao: 1.0
+    emissive: [0.0, 0.0, 0.0]
+    clearcoat: 1.0
+    clearcoat_roughness: 0.05
+    sheen: 0.28
+    sheen_color: [0.45, 0.94, 1.0]
+    subsurface: 0.68
+    subsurface_color: [0.18, 0.88, 1.0]
+    opacity: 1.0
+  }
+
+  link 1.time -> 2.time
+  link 2.uv -> 3.uv
+  link 4.rgb -> 7.a
+  link 5.rgb -> 7.b
+  link 6.value -> 7.t
+  link 7.out -> 10.BaseColor
+  link 3.rgb -> 8.a
+  link 7.out -> 8.b
+  link 8.out -> 9.a
+  link 9.out -> 10.Emissive
+}

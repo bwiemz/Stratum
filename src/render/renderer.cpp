@@ -4274,9 +4274,9 @@ void Renderer::set_particle_step_params(uint32_t fixed_steps,
     external_cpu_particles_ = cpu_particles;
 }
 
-void Renderer::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
+void Renderer::trigger_particle_burst(ecs::Entity entity, uint32_t count, uint32_t substep_index) {
     if (particle_renderer_.is_initialized()) {
-        particle_renderer_.trigger_burst(entity, count);
+        particle_renderer_.trigger_burst(entity, count, substep_index);
     }
 }
 

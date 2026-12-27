@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "53a34315-447e-4ab1-b88d-be3579444c08",
+  "source_path": "animations/hero_guardian.stanim",
+  "asset_type": "anim_graph",
+  "content_hash": "f9ff5c856e64cfe9",
+  "settings_hash": "af63c74c8601c8dd",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

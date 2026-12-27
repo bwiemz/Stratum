@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "e86bb1c3-92ff-415f-b10c-4eef440c2884",
+  "source_path": "materials/aether_relic.stmat",
+  "asset_type": "material",
+  "content_hash": "f1202adfd014c8e1",
+  "settings_hash": "af63c44c8601c3c4",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/arcane_runes.png"
+  ]
+}

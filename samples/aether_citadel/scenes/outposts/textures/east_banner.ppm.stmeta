@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "772510c3-b8e0-4de2-8ff6-71180bc3a2de",
+  "source_path": "scenes/outposts/textures/east_banner.ppm",
+  "asset_type": "texture",
+  "content_hash": "21811220dfd1b235",
+  "settings_hash": "d3df8048e158bac5",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "none",
+    "max_size": 0
+  },
+  "dependencies": []
+}

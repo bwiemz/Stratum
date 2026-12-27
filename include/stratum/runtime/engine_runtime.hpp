@@ -363,6 +363,7 @@ private:
     uint64_t rng_seed_ = 0;
 
     render::FrameStats last_stats_{};
+    uint32_t active_fixed_substep_index_ = 0u;
     bool has_scene_ = false;
     bool quit_requested_ = false;
     bool initialized_ = false;

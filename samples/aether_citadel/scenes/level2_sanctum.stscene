@@ -1,0 +1,76 @@
+scene "AetherCitadel_Level2_Sanctum" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.14, 0.14, 0.24],
+    sky_hdr: "proc://sky_citadel",
+    ibl_intensity: 1.3,
+    fog_density: 0.022,
+    fog_height_falloff: 0.16,
+    fog_start: 3.0,
+    fog_color: [0.38, 0.50, 0.78]
+  }
+
+  camera "MainCamera" { pos: [0.0, 4.4, 10.5], look_at: [0.0, 1.4, 0.5], fov: 54, near: 0.1, far: 240, primary: true }
+
+  light "Sun" { type: directional, dir: [-0.35, -1.0, -0.35], color: [0.94, 0.96, 1.0], intensity: 2.6, cast_shadows: true }
+  light "SanctumBrazierL" { type: point, pos: [-3.5, 2.6, 0.5], color: [0.22, 0.85, 1.0], intensity: 24.0, range: 18.0, cast_shadows: true }
+  light "SanctumBrazierR" { type: point, pos: [3.5, 2.6, 0.5], color: [1.0, 0.62, 0.20], intensity: 24.0, range: 18.0, cast_shadows: true }
+  light "ShrineSpot" { type: spot, pos: [1.8, 6.2, 1.2], dir: [0.0, -1.0, 0.0], color: [0.42, 0.98, 1.0], intensity: 32.0, range: 20.0, inner_cone: 15.0, outer_cone: 32.0, cast_shadows: true }
+
+  entity "SanctumFloor" {
+    pos: [0, 0, 0], scale: [14, 1, 14]
+    mesh: "proc://plane"
+    material: { albedo: [0.24, 0.28, 0.36, 1.0], metallic: 0.14, roughness: 0.52 }
+    physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.1, friction: 0.85, collision_layer: 1, collision_mask: 7 }
+  }
+  entity "SanctumBackWall" {
+    pos: [0, 3.0, -6.5], scale: [16, 6, 0.8]
+    mesh: "proc://cube"
+    material: {
+      albedo: [1.0, 1.0, 1.0, 1.0], metallic: 0.15, roughness: 0.50,
+      albedo_tex: "../assets/north/stone.png",
+      normal_tex: "../assets/stone_normal.png"
+    }
+    physics: { body: static, mass: 0, shape: box, half_extents: [8.0, 3.0, 0.4] }
+  }
+
+  entity "Player" {
+    pos: [-2.8, 0.92, 1.2]
+    material: { albedo: [0.22, 0.76, 0.98, 1.0], metallic: 0.38, roughness: 0.24, clearcoat: 0.85, clearcoat_roughness: 0.08 }
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 5 }
+    skeleton: { uri: "../assets/guardian.glb", anim_graph: "../animations/hero_guardian.stanim", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+
+  entity "SanctumBarricade" {
+    pos: [-0.4, 0.75, -1.8], scale: [1.2, 1.5, 2.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.48, 0.36, 0.76, 1.0], metallic: 0.45, roughness: 0.36 }
+    nav_obstacle: { shape: box, half_extents: [0.6, 0.75, 1.2], carve: true }
+  }
+  entity "SanctumSentinel" {
+    pos: [2.2, 0.45, -1.8], scale: [0.75, 0.95, 0.75]
+    mesh: "proc://sphere"
+    material: { albedo: [0.96, 0.45, 0.88, 1.0], metallic: 0.45, roughness: 0.24 }
+    nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.2, max_acceleration: 14.0, target: [-2.2, 0.0, -1.8] }
+    ai_agent: { behavior_tree: "../ai/aether_sentinel.stbt", sight_range: 14.0, fov_deg: 150.0, eye_height: 0.8, hearing_range: 14.0, hearing_threshold: 0.18, memory_duration: 6.0, patrol_a: [2.2, 0.0, -1.8], patrol_b: [-2.2, 0.0, -1.8] }
+  }
+
+  entity "VictoryShrineVfx" {
+    pos: [1.4, 1.4, 1.2]
+    particle_emitter: {
+      seed: 2599, max_particles: 180, spawn_rate: 28, burst_count: 42, burst_interval: 0.75,
+      lifetime_min: 0.45, lifetime_max: 0.90,
+      shape: sphere, shape_radius: 0.38, emit_direction: [0, 1, 0],
+      speed_min: 1.4, speed_max: 3.2, gravity_scale: -0.08, drag: 0.65,
+      space: world, blend_mode: additive, soft_fade_dist: 0.50,
+      color_curve: [[1.0, 0.98, 0.75, 1.0], [0.24, 0.94, 1.0, 0.92], [0.62, 0.38, 1.0, 0.45], [0.12, 0.10, 0.45, 0.0]],
+      size_curve: [0.24, 0.48, 0.28, 0.04]
+    }
+  }
+
+  prefab_instance "Relic_3" {
+    prefab: "../prefabs/aether_relic_variant.stprefab"
+    pos: [1.4, 0.0, 1.2]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "8385aa2a-5c01-435e-8b7c-4418e10e6728",
+  "source_path": "prefabs/base_relic.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "ce93227461678ecb",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/relic_artifact.glb"
+  ]
+}

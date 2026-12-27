@@ -2461,12 +2461,15 @@ void AuthoringSession::PlaySession::reset() noexcept {
 }
 
 void AuthoringSession::reset_session_state() noexcept {
+    play_.assets.set_asset_database(nullptr);
     play_.reset();
     edit_ui_.shutdown();
     ui_specs_.clear();
     edit_physics_.clear();
     edit_world_.clear();
+    edit_assets_.set_asset_database(nullptr);
     edit_assets_.clear();
+    asset_db_.clear();
     edit_entity_map_ = scene::EntityMap{};
     undo_stack_.clear();
     checkpoints_.clear();
@@ -2522,6 +2525,34 @@ std::filesystem::path AuthoringSession::resolve_base_dir() const {
     return std::filesystem::current_path();
 }
 
+void AuthoringSession::ensure_asset_database() {
+    std::filesystem::path root = !project_dir_.empty() ? project_dir_ : resolve_base_dir();
+    std::error_code ec;
+    if (!root.empty() && root.has_parent_path()) {
+        const std::filesystem::path parent = root.parent_path();
+        if (root.filename() == "scenes" &&
+            (std::filesystem::exists(parent / "assets", ec) ||
+             std::filesystem::exists(parent / "prefabs", ec))) {
+            root = parent;
+        }
+    }
+    if (root.empty() || !std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return;
+    }
+    asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
+        return scene::extract_scene_dependencies(sp);
+    });
+    asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
+        return scene::extract_prefab_dependencies(pp);
+    });
+    asset_db_.set_material_dependency_extractor([](const std::filesystem::path& mp) {
+        return scene::extract_material_dependencies(mp);
+    });
+    if (asset_db_.scan(root, false)) {
+        edit_assets_.set_asset_database(&asset_db_);
+    }
+}
+
 editor::EditorCommandContext AuthoringSession::make_command_context() {
     editor::EditorCommandContext ctx{};
     ctx.doc = &doc_;
@@ -2546,6 +2577,7 @@ void AuthoringSession::sync_edit_physics_from_world() {
 
 Status AuthoringSession::rebuild_edit_world_from_doc(const scene::SceneDocument& next_doc,
                                                      bool verify_external_deps) {
+    ensure_asset_database();
     auto staged = scene::StagedScene::stage_document(next_doc, edit_assets_, resolve_base_dir(), verify_external_deps);
     if (!staged) {
         return std::unexpected(staged.error());
@@ -3444,8 +3476,13 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     }
 
     // Start fresh isolated Play session from authoring SceneDocument
+    play_.assets.set_asset_database(nullptr);
     play_.reset();
     play_.authoring_snapshot = doc_;
+    ensure_asset_database();
+    if (edit_assets_.asset_database() != nullptr) {
+        play_.assets.set_asset_database(edit_assets_.asset_database());
+    }
 
     auto staged = scene::StagedScene::stage_document(doc_, play_.assets, resolve_base_dir(), edit_verify_external_deps_);
     if (!staged) {

@@ -1,0 +1,6 @@
+prefab "AetherRelicVariant" {
+  version: 2
+  base: "base_relic.stprefab"
+  override { target: "RelicArtifact", field: "material_graph", value: "../materials/aether_relic.stmat" }
+  override { target: "RelicArtifact", field: "material.clearcoat", value: 1.0 }
+}

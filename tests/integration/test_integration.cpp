@@ -7890,6 +7890,357 @@ STRATUM_TEST(chained_rank25_plugin_sdk_demo_mcp_cli_editor_and_full_engine) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
+    TempDir tmp("final_aether_citadel_e2e");
+
+    const fs::path game_src = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+    const fs::path game_build = tmp.path / "aether_external_build";
+    const fs::path exe_ext = fs::path(stratum::core::os_executable_extension());
+    const fs::path game_exe = game_build / (std::string("aether_citadel") + exe_ext.string());
+    const fs::path plugin_lib = game_build / "plugins" /
+        (std::string("libaether_game_plugin") + std::string(stratum::core::os_shared_library_extension()));
+    const fs::path plugin_lib_alt = game_build / "plugins" /
+        (std::string("aether_game_plugin") + std::string(stratum::core::os_shared_library_extension()));
+
+    // 1. Real out-of-tree external CMake project build via `find_package(Stratum CONFIG REQUIRED)`
+    {
+        std::string cfg_out;
+        STRATUM_EXPECT_EQ(run_process({
+            "cmake",
+            "-S", game_src.string(),
+            "-B", game_build.string(),
+            "-DCMAKE_BUILD_TYPE=Release",
+            std::string("-DCMAKE_PREFIX_PATH=") + STRATUM_BINARY_DIR
+        }, tmp.path, &cfg_out), 0);
+
+        std::string bld_out;
+        STRATUM_EXPECT_EQ(run_process({
+            "cmake", "--build", game_build.string(), "-j"
+        }, tmp.path, &bld_out), 0);
+
+        STRATUM_EXPECT_TRUE(fs::exists(game_exe));
+        STRATUM_EXPECT_TRUE(fs::exists(game_build / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(game_build / "run.bat"));
+        // Verify CRLF line endings in run.bat for Windows portability (Rank 13)
+        const std::string bat_txt = read_file_text(game_build / "run.bat");
+        STRATUM_EXPECT_TRUE(bat_txt.find("\r\n") != std::string::npos);
+    }
+
+    const fs::path active_plugin = fs::exists(plugin_lib) ? plugin_lib : plugin_lib_alt;
+    STRATUM_EXPECT_TRUE(fs::exists(active_plugin));
+
+    // 2. Portable CWD-independent full playthrough from `/tmp` (os_temp_dir):
+    //    Intro sequence -> 3 relics -> stairs -> moving platform -> CCD orb vs hinge gate ->
+    //    mid-game save/reload + corrupt rejection + .bak fallback -> interactive pause menu +
+    //    unscaled tween -> Level 1 -> Level 2 transition + failed-load preservation -> VICTORY!
+    {
+        const fs::path trace_path = tmp.path / "aether_trace.json";
+        const fs::path victory_ppm = tmp.path / "aether_victory.ppm";
+        std::string out;
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless",
+            "--sim-ticks", "180",
+            "--width", "640", "--height", "360",
+            "--verify-save-reload",
+            "--verify-pause-menu",
+            "--profile-trace", trace_path.string(),
+            "--dump-ppm", victory_ppm.string()
+        }, stratum::core::os_temp_dir(), &out), 0);
+
+        STRATUM_EXPECT_TRUE(out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("relics=3/3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("level=2") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("level_transitions=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("stairs_climbed=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("platform_carried=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ccd_hit=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("hinge_moved=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("bak_fallback_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("pause_menu_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("bad_reload_preserved=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("local_lights=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("anim_state=Victory") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("anim_events=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("audio_voices=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("crowd_agents=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("crowd_min_clear=-") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("particles_alive=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("sub_emits=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ribbon_verts=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("prof_frames=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("prof_cpu_zones=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("prof_gpu_spans=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("terrain_chunks=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("foliage_layers=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("foliage_instances=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("stream_loaded=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("stream_hlod=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("stream_migrations=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("custom_mats=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("custom_mat_draws=2") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ai_agents=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ai_alerts=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ai_stimuli=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("plugins_loaded=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("plugin_ticks=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("plugin_bt_calls=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("plugin_score=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_TRUE(fs::exists(victory_ppm) && fs::file_size(victory_ppm) > 640u * 360u * 3u);
+        STRATUM_EXPECT_TRUE(fs::exists(trace_path));
+        const std::string trace_txt = read_file_text(trace_path);
+        STRATUM_EXPECT_TRUE(trace_txt.find("AetherMain") != std::string::npos);
+        STRATUM_EXPECT_TRUE(trace_txt.find("Aether::WorkerTelemetry") != std::string::npos);
+
+        // Verify `--no-plugin` A/B fallback plays cleanly to Victory with 0 plugins & 0 leaks!
+        std::string out_noplug;
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless",
+            "--sim-ticks", "180",
+            "--width", "320", "--height", "180",
+            "--no-plugin"
+        }, stratum::core::os_temp_dir(), &out_noplug), 0);
+        STRATUM_EXPECT_TRUE(out_noplug.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_noplug.find("relics=3/3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_noplug.find("plugins_loaded=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_noplug.find("plugin_ticks=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_noplug.find("plugin_bt_calls=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_noplug.find("live_bytes=0") != std::string::npos);
+    }
+
+    // 3. Bit-exact deterministic `.streplay` recorded at 60 FPS and verified at 30 FPS & 120 FPS (0-byte PPM diff + SSIM == 1.0)
+    {
+        const fs::path rep_path = tmp.path / "aether_60fps.streplay";
+        const fs::path ppm60 = tmp.path / "aether_f60.ppm";
+        const fs::path ppm30 = tmp.path / "aether_f30.ppm";
+        const fs::path ppm120 = tmp.path / "aether_f120.ppm";
+
+        std::string out60, out30, out120;
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless", "--sim-ticks", "100", "--fps", "60", "--no-level2",
+            "--width", "320", "--height", "180",
+            "--replay-out", rep_path.string(),
+            "--dump-ppm", ppm60.string()
+        }, stratum::core::os_temp_dir(), &out60), 0);
+        STRATUM_EXPECT_TRUE(out60.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless", "--fps", "30", "--no-level2",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm30.string()
+        }, stratum::core::os_temp_dir(), &out30), 0);
+        STRATUM_EXPECT_TRUE(out30.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out30.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless", "--fps", "120", "--no-level2",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm120.string()
+        }, stratum::core::os_temp_dir(), &out120), 0);
+        STRATUM_EXPECT_TRUE(out120.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out120.find("live_bytes=0") != std::string::npos);
+
+        auto cmp30 = stratum::test::compare_ppm(ppm30, ppm60);
+        auto cmp120 = stratum::test::compare_ppm(ppm120, ppm60);
+        STRATUM_EXPECT_TRUE(cmp30.has_value() && cmp30->dimensions_match);
+        STRATUM_EXPECT_TRUE(cmp120.has_value() && cmp120->dimensions_match);
+        if (cmp30) {
+            STRATUM_EXPECT_EQ(cmp30->max_channel_diff, 0u);
+            STRATUM_EXPECT_NEAR(cmp30->ssim, 1.0, 1e-9);
+        }
+        if (cmp120) {
+            STRATUM_EXPECT_EQ(cmp120->max_channel_diff, 0u);
+            STRATUM_EXPECT_NEAR(cmp120->ssim, 1.0, 1e-9);
+        }
+        STRATUM_EXPECT_EQ(read_file_text(ppm60), read_file_text(ppm30));
+        STRATUM_EXPECT_EQ(read_file_text(ppm60), read_file_text(ppm120));
+    }
+
+    // 4. Relocatable `stratum --plugin <aether_game_plugin> build --deploy --target all`:
+    //    Build from a temp source copy, relocate bundle, DELETE temp source copy, and run standalone from `/tmp`!
+    {
+        const fs::path src_copy = tmp.path / "aether_src_copy";
+        const fs::path built_bundle = tmp.path / "aether_bundle_orig";
+        const fs::path moved_bundle = tmp.path / "aether_bundle_relocated";
+        std::error_code ec;
+        fs::copy(game_src, src_copy, fs::copy_options::recursive, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+
+        std::string b_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "--plugin", active_plugin.string(),
+            "build", (src_copy / "scenes" / "level1_courtyard.stscene").string(),
+            "--out", built_bundle.string(),
+            "--compress", "bc3",
+            "--deploy", "--target", "all"
+        }, tmp.path, &b_out), 0);
+
+        STRATUM_EXPECT_TRUE(fs::exists(built_bundle / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(built_bundle / "manifest.json"));
+        STRATUM_EXPECT_TRUE(fs::exists(built_bundle / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(built_bundle / "run.bat"));
+        STRATUM_EXPECT_TRUE(read_file_text(built_bundle / "run.bat").find("\r\n") != std::string::npos);
+
+        // Relocate bundle and completely delete the source copy!
+        fs::rename(built_bundle, moved_bundle, ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(ec));
+        fs::remove_all(src_copy, ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_copy));
+
+        std::string run_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "--plugin", active_plugin.string(),
+            "run", (moved_bundle / "main.stscene").string(),
+            "--headless", "--frames", "12",
+            "--width", "320", "--height", "180"
+        }, stratum::core::os_temp_dir(), &run_out), 0);
+        STRATUM_EXPECT_TRUE(run_out.find("live_bytes=0") != std::string::npos);
+    }
+
+    // 5. Headless `EditorApp` with `aether_game_plugin` against a TEMP copy (never polluting source tree!):
+    //    Multi-select, Undo/Redo, Play/Stop isolation (zero mutation of authoring SceneDocument), custom Editor panel!
+    const fs::path editor_src_copy = tmp.path / "aether_editor_src";
+    {
+        std::error_code copy_ec;
+        fs::copy(game_src, editor_src_copy, fs::copy_options::recursive, copy_ec);
+        STRATUM_EXPECT_FALSE(static_cast<bool>(copy_ec));
+
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 480;
+        ecfg.height = 320;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        ecfg.scene_path = editor_src_copy / "scenes" / "level1_courtyard.stscene";
+        ecfg.plugin_paths = {active_plugin};
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+        STRATUM_EXPECT_EQ(app.plugin_panel_count(), 1u);
+
+        // Multi-select
+        app.set_selection({"NorthArchWall", "SouthArchWall"}, "NorthArchWall");
+        STRATUM_EXPECT_EQ(app.selected_count(), 2u);
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("NorthArchWall"));
+        STRATUM_EXPECT_TRUE(app.is_entity_selected("SouthArchWall"));
+
+        // Undo / Redo authoring mutation
+        const std::string doc_before = stratum::scene::format_stscene(app.scene_doc());
+        stratum::scene::SceneEntity temp_prop{};
+        temp_prop.name = "EditorAuditMarker";
+        temp_prop.mesh = "proc://cube";
+        temp_prop.pos = stratum::Float3{0.0f, 3.0f, 0.0f};
+        STRATUM_EXPECT_TRUE(app.add_entity(temp_prop).has_value());
+        STRATUM_EXPECT_TRUE(app.can_undo());
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(stratum::scene::format_stscene(app.scene_doc()), doc_before);
+        STRATUM_EXPECT_TRUE(app.can_redo());
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(stratum::scene::format_stscene(app.scene_doc()), doc_before);
+
+        // Play / Stop isolation + custom plugin panel rendering
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.plugin_panels_drawn_count() >= 1ULL);
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        for (int i = 0; i < 4; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_play_tick().has_value());
+        }
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(stratum::scene::format_stscene(app.scene_doc()), doc_before);
+
+        app.shutdown();
+    }
+
+    // 6. Live `stratum mcp --plugin <aether_game_plugin>` stdio subprocess + plugin CLI subcommand + `stratum_bench` gate
+    {
+        std::string cli_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "--plugin", active_plugin.string(),
+            "aether-status", "final_milestone"
+        }, tmp.path, &cli_out), 0);
+        STRATUM_EXPECT_TRUE(cli_out.find("AetherGamePlugin OK [final_milestone]") != std::string::npos);
+
+        const fs::path mcp_ppm = tmp.path / "aether_mcp_capture.ppm";
+        const fs::path mcp_trace = tmp.path / "aether_mcp_trace.json";
+        const std::string rpc_in =
+            std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene.query","arguments":{"name":"Player"}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"runtime.play","arguments":{}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"runtime.step","arguments":{"ticks":6}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"runtime.inspect","arguments":{}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"runtime.assert","arguments":{"assertions":[{"type":"entity_exists","entity":"Player"},{"type":"entity_exists","entity":"MovingPlatform"}]}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"render.capture","arguments":{"out_path":")") +
+                mcp_ppm.generic_string() + R"(","width":320,"height":180}}})" + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"profiler.capture","arguments":{"frames":3,"width":320,"height":180,"export_chrome_trace_path":")") +
+                mcp_trace.generic_string() + R"("}}})" + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"aether.game_state","arguments":{"echo":"mcp_aether_ok"}}})") + "\n";
+
+        std::string mcp_out;
+        STRATUM_EXPECT_EQ(run_process_with_stdin({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", editor_src_copy.string(),
+            "--scene", (editor_src_copy / "scenes" / "level1_courtyard.stscene").string(),
+            "--headless",
+            "--plugin", active_plugin.string()
+        }, rpc_in, &mcp_out), 0);
+
+        std::istringstream iss(mcp_out);
+        std::string line;
+        std::vector<stratum::scene::JsonValue> resps;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            auto j = stratum::scene::parse_json(line);
+            STRATUM_EXPECT_TRUE(j.has_value());
+            if (j) resps.push_back(std::move(*j));
+        }
+        STRATUM_EXPECT_EQ(resps.size(), 10u);
+        if (resps.size() == 10u) {
+            const auto* tools = resps[1].find("result") ? resps[1].find("result")->find("tools") : nullptr;
+            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 15u);
+
+            const auto* insp_sc = resps[5].find("result") ? resps[5].find("result")->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(insp_sc != nullptr && insp_sc->find("plugins") != nullptr);
+
+            const auto* assert_sc = resps[6].find("result") ? resps[6].find("result")->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(assert_sc != nullptr && assert_sc->find("passed") && assert_sc->find("passed")->bool_val);
+
+            STRATUM_EXPECT_TRUE(fs::exists(mcp_ppm) && fs::file_size(mcp_ppm) > 320u * 180u * 3u);
+            STRATUM_EXPECT_TRUE(fs::exists(mcp_trace));
+
+            const auto* plug_sc = resps[9].find("result") ? resps[9].find("result")->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(plug_sc != nullptr && plug_sc->is_object());
+            if (plug_sc) {
+                STRATUM_EXPECT_EQ(plug_sc->find("plugin")->string_val, std::string("AetherGamePlugin"));
+                STRATUM_EXPECT_EQ(plug_sc->find("echo")->string_val, std::string("mcp_aether_ok"));
+                STRATUM_EXPECT_TRUE(static_cast<uint64_t>(plug_sc->find("material_codegen_calls")->number_val) >= 1ULL);
+            }
+        }
+
+        // Quick `stratum_bench` performance/leak gate
+        std::string bench_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_BENCH_BIN, "--scene", "nextgen", "--frames", "5", "--warmup", "2", "--width", "320", "--height", "180"
+        }, tmp.path, &bench_out), 0);
+        STRATUM_EXPECT_TRUE(bench_out.find("PASS") != std::string::npos);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

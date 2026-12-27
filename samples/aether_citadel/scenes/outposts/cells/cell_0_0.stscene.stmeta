@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "35dca26e-1c0e-4871-9534-3734eb3d6210",
+  "source_path": "scenes/outposts/cells/cell_0_0.stscene",
+  "asset_type": "scene",
+  "content_hash": "e31d94fb0c2a28e5",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

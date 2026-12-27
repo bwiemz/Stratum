@@ -1,0 +1,14 @@
+{
+  "meta_version": 1,
+  "uuid": "e326feb3-a2dc-4248-871c-f4d2a8bcdf54",
+  "source_path": "scenes/outposts/cells/cell_2_0.stscene",
+  "asset_type": "scene",
+  "content_hash": "eff3dc52a6ee7f6f",
+  "settings_hash": "af63bb4c8601b479",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "scenes/outposts/textures/fareast_banner.ppm"
+  ]
+}

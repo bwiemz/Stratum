@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "15363ce1-03c1-406f-8017-ffc2192d2218",
+  "source_path": "prefabs/enemy_watchtower.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "816e6c58b4fe869d",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/north/stone.png",
+    "assets/south/stone.png",
+    "assets/stone_normal.png",
+    "prefabs/watchtower_banner.stprefab"
+  ]
+}
