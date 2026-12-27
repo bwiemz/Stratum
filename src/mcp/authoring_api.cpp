@@ -1597,6 +1597,7 @@ Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
     JsonValue out = JsonValue::make_object();
     out.set("scene_name", doc.name);
     out.set("schema_version", doc.schema_version);
+    out.set("revision", scene::compute_scene_revision(doc).token);
 
     JsonValue settings = JsonValue::make_object();
     settings.set("gravity", float3_to_json(doc.settings.gravity));
@@ -2477,6 +2478,9 @@ void AuthoringSession::reset_session_state() noexcept {
     undo_stack_.clear();
     checkpoints_.clear();
     doc_ = scene::SceneDocument{};
+    base_doc_ = scene::SceneDocument{};
+    base_revision_ = scene::SceneRevision{};
+    has_base_doc_ = false;
     edit_verify_external_deps_ = true;
     initialized_ = false;
 }
@@ -2708,6 +2712,9 @@ Status AuthoringSession::load_scene(const std::filesystem::path& path) {
         scene_path_ = prev_path;
         return st;
     }
+    base_doc_ = doc_;
+    base_revision_ = scene::compute_scene_revision(doc_);
+    has_base_doc_ = true;
     undo_stack_.clear();
     initialized_ = true;
     return {};
@@ -2724,20 +2731,33 @@ Status AuthoringSession::load_scene_document(const scene::SceneDocument& doc,
     if (auto st = rebuild_edit_world_from_doc(doc, true); !st) {
         return st;
     }
+    base_doc_ = doc_;
+    base_revision_ = scene::compute_scene_revision(doc_);
+    has_base_doc_ = true;
     undo_stack_.clear();
     initialized_ = true;
     return {};
 }
 
-Status AuthoringSession::save_scene(const std::filesystem::path& path) {
+Status AuthoringSession::save_scene(const std::filesystem::path& path,
+                                    std::string_view expected_disk_rev,
+                                    bool force) {
     const std::filesystem::path target = path.empty() ? scene_path_ : path;
     if (target.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene path configured for save"));
     }
-    if (auto st = scene::save_stscene(target, doc_); !st) {
+    std::string_view eff_expected = expected_disk_rev;
+    if (!force && eff_expected.empty() && target == scene_path_ && base_revision_.valid()) {
+        eff_expected = base_revision_.token;
+    }
+    scene::SceneRevision new_rev{};
+    if (auto st = scene::save_stscene_atomic(target, doc_, eff_expected, &new_rev); !st) {
         return st;
     }
     scene_path_ = target;
+    base_doc_ = doc_;
+    base_revision_ = new_rev;
+    has_base_doc_ = true;
     return {};
 }
 
@@ -2769,6 +2789,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("label", make_schema_prop("string", "UndoStack command label"));
         p.set("dry_run", make_schema_prop("boolean", "Validate and stage patch without mutating live scene or UndoStack"));
         p.set("save", make_schema_prop("boolean", "Save scene to disk after successful commit"));
+        p.set("expected_revision", make_schema_prop("string", "Optional optimistic concurrency revision token (rev:<16-hex>)"));
+        p.set("conflict_policy", make_schema_prop("string", "Conflict handling policy: fail (default) | merge | force"));
         p.set("verify_external_deps", make_schema_prop("boolean", "Verify external asset URIs exist during staging (default true)"));
         defs.push_back({"scene.patch", "Apply multiple scene edits atomically via StagedScene and push a single UndoStack command", make_tool_schema(std::move(p), {"ops"})});
     }
@@ -2973,6 +2995,28 @@ Result<JsonValue> AuthoringSession::tool_scene_query(const JsonValue& args) {
     if (!res) return res;
     res->set("scene_path", scene_path_.string());
 
+    const std::string mem_rev = scene::compute_scene_revision(doc_).token;
+    res->set("revision", mem_rev);
+    if (base_revision_.valid()) {
+        res->set("base_revision", base_revision_.token);
+    }
+    std::string disk_rev;
+    bool disk_diverged = false;
+    if (!scene_path_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(scene_path_, ec) && !ec) {
+            if (auto drev = scene::read_scene_revision(scene_path_)) {
+                disk_rev = drev->token;
+                disk_diverged = (disk_rev != mem_rev);
+            } else {
+                disk_rev = "<unparseable>";
+                disk_diverged = true;
+            }
+        }
+    }
+    res->set("disk_revision", disk_rev);
+    res->set("disk_diverged", disk_diverged);
+
     JsonValue ui_arr = JsonValue::make_array();
     for (const auto& sp : ui_specs_) {
         JsonValue u = JsonValue::make_object();
@@ -3000,6 +3044,9 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     bool dry_run = false;
     bool save = auto_save_;
     bool verify_external_deps = true;
+    std::string expected_rev_arg;
+    std::string conflict_policy = "fail";
+
     if (const auto* v = args.find("dry_run")) {
         if (!try_get_bool(v, dry_run)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'dry_run' (expected boolean)"));
     }
@@ -3009,34 +3056,235 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     if (const auto* v = args.find("verify_external_deps")) {
         if (!try_get_bool(v, verify_external_deps)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'verify_external_deps' (expected boolean)"));
     }
+    if (const auto* v = args.find("expected_revision")) {
+        if (!try_get_str(v, expected_rev_arg)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'expected_revision' (expected string)"));
+        }
+    }
+    if (const auto* v = args.find("conflict_policy")) {
+        if (!try_get_str(v, conflict_policy)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'conflict_policy' (expected string)"));
+        }
+    }
+    if (conflict_policy != "fail" && conflict_policy != "merge" && conflict_policy != "force") {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Invalid 'conflict_policy' (expected 'fail', 'merge', or 'force'): " + conflict_policy));
+    }
+
+    std::string expected_norm;
+    if (!expected_rev_arg.empty()) {
+        auto parsed_rev = scene::parse_scene_revision(expected_rev_arg);
+        if (!parsed_rev) {
+            return std::unexpected(parsed_rev.error());
+        }
+        expected_norm = std::move(parsed_rev->token);
+    }
+
+    auto make_conflict_response = [](std::string_view expected_rev,
+                                     std::string_view current_rev,
+                                     std::string_view disk_rev,
+                                     const std::vector<scene::SceneMergeConflict>& conflicts,
+                                     JsonValue diff_val,
+                                     std::string msg) -> JsonValue {
+        JsonValue out = JsonValue::make_object();
+        out.set("ok", false);
+        out.set("applied", false);
+        out.set("conflict", true);
+        out.set("code", "conflict");
+        out.set("expected_revision", expected_rev);
+        out.set("current_revision", current_rev);
+        if (!disk_rev.empty()) {
+            out.set("disk_revision", disk_rev);
+        }
+        JsonValue carr = JsonValue::make_array();
+        for (const auto& c : conflicts) {
+            JsonValue co = JsonValue::make_object();
+            co.set("entity_name", c.entity_name);
+            co.set("field", c.field);
+            co.set("base_value", c.base_value);
+            co.set("local_value", c.local_value);
+            co.set("remote_value", c.remote_value);
+            carr.push_back(std::move(co));
+        }
+        out.set("conflicts", std::move(carr));
+        out.set("diff", std::move(diff_val));
+        out.set("message", std::move(msg));
+        return out;
+    };
+
+    const std::string mem_rev = scene::compute_scene_revision(doc_).token;
+    std::optional<scene::SceneDocument> disk_doc;
+    std::string disk_rev;
+    if (!scene_path_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(scene_path_, ec) && !ec) {
+            auto ddoc = scene::load_stscene(scene_path_);
+            if (ddoc) {
+                disk_rev = scene::compute_scene_revision(*ddoc).token;
+                disk_doc = std::move(*ddoc);
+            } else {
+                disk_rev = "<unparseable>";
+            }
+        }
+    }
+
+    const bool mem_mismatch = (!expected_norm.empty() && expected_norm != mem_rev);
+    const bool external_disk_changed =
+        !disk_rev.empty() &&
+        (base_revision_.valid()
+             ? (disk_rev != base_revision_.token)
+             : (!expected_norm.empty() && disk_rev != expected_norm));
+    const std::string effective_expected_disk =
+        base_revision_.valid() ? base_revision_.token : expected_norm;
+    const bool disk_diverged =
+        external_disk_changed && (save || !expected_norm.empty());
+
+    // Early conflict rejection under "fail" before touching session or disk
+    if (conflict_policy == "fail") {
+        if (mem_mismatch) {
+            JsonValue diff_val = disk_doc ? diff_scene_documents(doc_, *disk_doc) : JsonValue::make_object();
+            return make_conflict_response(
+                expected_norm,
+                mem_rev,
+                disk_rev,
+                {},
+                std::move(diff_val),
+                "Scene revision conflict: expected " + expected_norm + ", current " + mem_rev);
+        }
+        if (disk_diverged) {
+            std::vector<scene::SceneMergeConflict> probe_conflicts;
+            JsonValue diff_val = JsonValue::make_object();
+            if (disk_doc) {
+                diff_val = diff_scene_documents(doc_, *disk_doc);
+                auto probe_built = build_scene_patch(doc_, args, nullptr, &ui_specs_);
+                const scene::SceneDocument& probe_local = probe_built ? probe_built->candidate_doc : doc_;
+                const scene::SceneDocument& merge_base = has_base_doc_ ? base_doc_ : doc_;
+                auto probe_merge = scene::merge_scene_documents(merge_base, probe_local, *disk_doc);
+                probe_conflicts = std::move(probe_merge.conflicts);
+            }
+            return make_conflict_response(
+                effective_expected_disk,
+                disk_rev,
+                disk_rev,
+                probe_conflicts,
+                std::move(diff_val),
+                "Scene disk revision conflict: expected " + effective_expected_disk + ", current " + disk_rev);
+        }
+    }
 
     auto built = build_scene_patch(doc_, args, nullptr, &ui_specs_);
     if (!built) {
         return std::unexpected(built.error());
     }
 
-    // Phase 1: Stage candidate document atomically BEFORE touching live state or UndoStack!
+    scene::SceneDocument target_doc = built->candidate_doc;
+    JsonValue effective_diff = std::move(built->diff);
+    bool merged_with_disk = false;
+
+    if (conflict_policy == "merge") {
+        if (mem_mismatch && !disk_diverged) {
+            JsonValue diff_val = disk_doc ? diff_scene_documents(doc_, *disk_doc) : JsonValue::make_object();
+            return make_conflict_response(
+                expected_norm,
+                mem_rev,
+                disk_rev,
+                {},
+                std::move(diff_val),
+                "Scene in-memory revision conflict (cannot merge without matching base): expected " +
+                    expected_norm + ", current " + mem_rev);
+        }
+        if (disk_diverged) {
+            if (!disk_doc) {
+                return make_conflict_response(
+                    effective_expected_disk,
+                    disk_rev,
+                    disk_rev,
+                    {scene::SceneMergeConflict{"<scene>", "disk", effective_expected_disk, mem_rev, disk_rev}},
+                    JsonValue::make_object(),
+                    "Cannot 3-way merge against unparseable scene on disk");
+            }
+            const scene::SceneDocument& merge_base = has_base_doc_ ? base_doc_ : doc_;
+            scene::SceneMergeResult merge_res = scene::merge_scene_documents(merge_base, built->candidate_doc, *disk_doc);
+            if (!merge_res.has_conflicts()) {
+                if (auto vst = scene::validate_scene(merge_res.merged_doc); !vst) {
+                    merge_res.conflicts.push_back(scene::SceneMergeConflict{
+                        "<scene>", "validation", "", vst.error().message, disk_rev});
+                }
+            }
+            if (merge_res.has_conflicts()) {
+                return make_conflict_response(
+                    effective_expected_disk,
+                    disk_rev,
+                    disk_rev,
+                    merge_res.conflicts,
+                    diff_scene_documents(built->candidate_doc, *disk_doc),
+                    "3-way scene merge encountered overlapping conflicts");
+            }
+            target_doc = std::move(merge_res.merged_doc);
+            effective_diff = diff_scene_documents(doc_, target_doc);
+            merged_with_disk = true;
+        }
+    }
+
+    // Phase 1: Stage candidate document atomically BEFORE touching live state, UndoStack, or disk!
     auto staged = scene::StagedScene::stage_document(
-        built->candidate_doc, edit_assets_, resolve_base_dir(), verify_external_deps);
+        target_doc, edit_assets_, resolve_base_dir(), verify_external_deps);
     if (!staged) {
         return std::unexpected(staged.error());
     }
 
     if (dry_run) {
         staged->rollback();
+        const scene::SceneRevision cand_rev = scene::compute_scene_revision(target_doc);
         JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
         out.set("applied", false);
         out.set("dry_run", true);
         out.set("valid", true);
+        out.set("merged", merged_with_disk);
+        out.set("revision", cand_rev.token);
+        out.set("disk_revision", disk_rev);
         out.set("ops_applied", built->ops_applied);
         out.set("label", built->label);
         out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
-        out.set("diff", std::move(built->diff));
+        out.set("diff", std::move(effective_diff));
         return out;
     }
 
-    // Roll back pre-stage probe before UndoStack executes the commit cleanly (no leaked assets)
+    // Roll back pre-stage probe before atomic disk CAS + UndoStack commit cleanly (no leaked assets)
     staged->rollback();
+
+    // Perform atomic CAS disk write BEFORE mutating live session/UndoStack so any conflict or I/O
+    // failure leaves in-memory state and UndoStack completely untouched.
+    scene::SceneRevision saved_rev{};
+    bool did_save = false;
+    if (save && !scene_path_.empty()) {
+        std::string_view cas_expected{};
+        if (conflict_policy != "force") {
+            if (!disk_rev.empty()) {
+                cas_expected = disk_rev;
+            } else if (!expected_norm.empty()) {
+                cas_expected = expected_norm;
+            } else if (base_revision_.valid()) {
+                cas_expected = base_revision_.token;
+            }
+        }
+        scene::SaveConflictInfo cinfo{};
+        if (auto st = scene::save_stscene_atomic(scene_path_, target_doc, cas_expected, &saved_rev, &cinfo); !st) {
+            if (st.error().code == ErrorCode::Conflict) {
+                return make_conflict_response(
+                    cinfo.expected_revision,
+                    cinfo.actual_revision,
+                    cinfo.actual_revision,
+                    {},
+                    std::move(effective_diff),
+                    st.error().message);
+            }
+            return std::unexpected(st.error());
+        }
+        did_save = true;
+    }
 
     const std::vector<UiWidgetSpec> before_ui = ui_specs_;
     const std::vector<UiWidgetSpec> after_ui = built->candidate_ui;
@@ -3052,7 +3300,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
 
     auto cmd = std::make_unique<SessionPatchCommand>(
         doc_,
-        built->candidate_doc,
+        target_doc,
         before_ui,
         after_ui,
         before_verify,
@@ -3067,21 +3315,32 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         return std::unexpected(st.error());
     }
 
-    if (save && !scene_path_.empty()) {
-        if (auto st = save_scene(scene_path_); !st) {
-            return std::unexpected(st.error());
-        }
+    const scene::SceneRevision final_rev = did_save ? saved_rev : scene::compute_scene_revision(doc_);
+    if (did_save) {
+        base_doc_ = doc_;
+        base_revision_ = saved_rev;
+        has_base_doc_ = true;
+        disk_rev = saved_rev.token;
+    } else if (merged_with_disk && disk_doc) {
+        base_doc_ = *disk_doc;
+        base_revision_ = scene::compute_scene_revision(*disk_doc);
+        has_base_doc_ = true;
     }
 
     JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
     out.set("applied", true);
     out.set("dry_run", false);
     out.set("valid", true);
+    out.set("merged", merged_with_disk);
+    out.set("forced", conflict_policy == "force");
+    out.set("revision", final_rev.token);
+    out.set("disk_revision", disk_rev);
     out.set("ops_applied", built->ops_applied);
     out.set("label", built->label);
     out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
     out.set("ui_widget_count", static_cast<uint64_t>(ui_specs_.size()));
-    out.set("diff", std::move(built->diff));
+    out.set("diff", std::move(effective_diff));
     return out;
 }
 
@@ -3233,11 +3492,15 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
         ui_specs_.clear();
         edit_ui_.shutdown();
         undo_stack_.clear();
+        base_doc_ = doc_;
+        base_revision_ = scene::compute_scene_revision(doc_);
+        has_base_doc_ = true;
 
         JsonValue out = JsonValue::make_object();
         out.set("action", "disk");
         out.set("path", scene_path_.string());
         out.set("restored", true);
+        out.set("revision", base_revision_.token);
         out.set("entity_count", static_cast<uint64_t>(doc_.entities.size()));
         out.set("diff", diff);
         return out;

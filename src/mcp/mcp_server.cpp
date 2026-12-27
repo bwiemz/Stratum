@@ -273,11 +273,17 @@ std::optional<scene::JsonValue> McpServer::handle_message(const scene::JsonValue
 
             scene::JsonValue out = scene::JsonValue::make_object();
             if (call_res) {
+                bool is_structured_error = false;
+                if (call_res->is_object()) {
+                    if (const auto* ok_val = call_res->find("ok"); ok_val && ok_val->is_bool() && !ok_val->bool_val) {
+                        is_structured_error = true;
+                    }
+                }
                 text_item.set("text", scene::dump_json(*call_res, 0));
                 content_arr.push_back(std::move(text_item));
                 out.set("content", std::move(content_arr));
                 out.set("structuredContent", std::move(*call_res));
-                out.set("isError", false);
+                out.set("isError", is_structured_error);
             } else {
                 scene::JsonValue err_payload = scene::JsonValue::make_object();
                 err_payload.set("ok", false);

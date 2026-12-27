@@ -1,4 +1,9 @@
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
+#if defined(_WIN32)
+#include <chrono>
+#include <thread>
+#endif
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/terrain/foliage.hpp"
@@ -3278,6 +3283,17 @@ Result<PrefabDocument> parse_stprefab(std::string_view src) {
 
 Result<SceneDocument> load_stscene(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
+#if defined(_WIN32)
+    for (int attempt = 0; !ifs.is_open() && attempt < 15; ++attempt) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ifs.clear();
+        ifs.open(path, std::ios::binary);
+    }
+#endif
     if (!ifs.is_open()) {
         return std::unexpected(make_error(ErrorCode::NotFound,
                                           "Failed to open scene file: " + path.string()));
@@ -3407,26 +3423,7 @@ std::string format_stscene(const SceneDocument& doc) {
 }
 
 Status save_stscene(const std::filesystem::path& path, const SceneDocument& doc) {
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to create directory: " + ec.message()));
-        }
-    }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed to open scene for writing: " + path.string()));
-    }
-    const std::string text = format_stscene(doc);
-    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!ofs.good()) {
-        return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed writing scene: " + path.string()));
-    }
-    return {};
+    return save_stscene_atomic(path, doc, {}, nullptr, nullptr);
 }
 
 JsonValue entity_to_json(const SceneEntity& e) {

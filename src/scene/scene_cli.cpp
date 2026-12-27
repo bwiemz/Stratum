@@ -13,6 +13,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/scene/sequence.hpp"
 
 #include <algorithm>
@@ -605,8 +606,11 @@ Result<std::string> cmd_inspect(const std::filesystem::path& scene_path, bool js
 
     if (json_output) {
         scene::JsonValue root = scene::scene_to_json(doc);
+        const scene::SceneRevision rev = scene::compute_scene_revision(doc);
+        root.set("revision", rev.token);
         scene::JsonValue summary = scene::JsonValue::make_object();
         summary.set("schema_version", doc.schema_version);
+        summary.set("revision", rev.token);
         summary.set("camera_count", static_cast<uint64_t>(doc.cameras.size()));
         summary.set("light_count", static_cast<uint64_t>(doc.lights.size()));
         summary.set("entity_count", static_cast<uint64_t>(doc.entities.size()));
@@ -623,6 +627,7 @@ Result<std::string> cmd_inspect(const std::filesystem::path& scene_path, bool js
 
     std::ostringstream out;
     out << "Scene: " << doc.name << "\n";
+    out << "Revision: " << scene::compute_scene_revision(doc).token << "\n";
     out << "Validation: " << (val_status ? "OK" : ("ERROR: " + val_status.error().message)) << "\n";
     out << "Summary: " << doc.cameras.size() << " cameras, "
         << doc.lights.size() << " lights, "
@@ -658,6 +663,16 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    if (!options.expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(options.expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
+        if (cur_rev.token != parsed_exp->token) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+        }
+    }
     for (const scene::SceneEntity& existing : doc.entities) {
         if (existing.name == options.name) {
             return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -680,18 +695,37 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
     if (auto st = scene::validate_scene(doc); !st) {
         return st;
     }
-    return scene::save_stscene(scene_path, doc);
+    scene::SceneRevision new_rev{};
+    if (auto st = scene::save_stscene_atomic(scene_path, doc, options.expected_revision, &new_rev); !st) {
+        return st;
+    }
+    if (options.out_new_revision) {
+        *options.out_new_revision = std::move(new_rev.token);
+    }
+    return {};
 }
 
 Status cmd_set(const std::filesystem::path& scene_path,
                std::string_view entity_name,
                std::string_view key,
-               std::string_view value) {
+               std::string_view value,
+               std::string_view expected_revision,
+               std::string* out_new_revision) {
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    if (!expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
+        if (cur_rev.token != parsed_exp->token) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+        }
+    }
 
     scene::SceneEntity* target = nullptr;
     for (scene::SceneEntity& e : doc.entities) {
@@ -791,15 +825,35 @@ Status cmd_set(const std::filesystem::path& scene_path,
     if (auto st = scene::validate_scene(doc); !st) {
         return st;
     }
-    return scene::save_stscene(scene_path, doc);
+    scene::SceneRevision new_rev{};
+    if (auto st = scene::save_stscene_atomic(scene_path, doc, expected_revision, &new_rev); !st) {
+        return st;
+    }
+    if (out_new_revision) {
+        *out_new_revision = std::move(new_rev.token);
+    }
+    return {};
 }
 
-Status cmd_remove(const std::filesystem::path& scene_path, std::string_view entity_name) {
+Status cmd_remove(const std::filesystem::path& scene_path,
+                  std::string_view entity_name,
+                  std::string_view expected_revision,
+                  std::string* out_new_revision) {
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    if (!expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
+        if (cur_rev.token != parsed_exp->token) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+        }
+    }
 
     const size_t before = doc.entities.size();
     std::erase_if(doc.entities, [&](const scene::SceneEntity& e) {
@@ -820,7 +874,14 @@ Status cmd_remove(const std::filesystem::path& scene_path, std::string_view enti
     if (auto st = scene::validate_scene(doc); !st) {
         return st;
     }
-    return scene::save_stscene(scene_path, doc);
+    scene::SceneRevision new_rev{};
+    if (auto st = scene::save_stscene_atomic(scene_path, doc, expected_revision, &new_rev); !st) {
+        return st;
+    }
+    if (out_new_revision) {
+        *out_new_revision = std::move(new_rev.token);
+    }
+    return {};
 }
 
 Status cmd_validate(const std::filesystem::path& scene_path) {
@@ -2520,42 +2581,83 @@ int run_authoring_cli(int argc, char** argv) {
                 if (!r) { std::fprintf(stderr, "%s\n", r.error().message.c_str()); return 1; }
                 opts.has_physics = true;
                 opts.physics.half_height = *r;
+            } else if (flag == "--expected-revision") {
+                const char* v = need_val(flag); if (!v) return 1;
+                opts.expected_revision = v;
             } else {
                 std::fprintf(stderr, "Unknown flag for add: %.*s\n", static_cast<int>(flag.size()), flag.data());
                 return 1;
             }
         }
+        std::string new_rev;
+        opts.out_new_revision = &new_rev;
         if (auto st = cmd_add(argv[2], opts); !st) {
             std::fprintf(stderr, "add failed: %s\n", st.error().message.c_str());
             return 1;
         }
-        std::printf("Added entity '%s' to %s\n", opts.name.c_str(), argv[2]);
+        std::printf("Added entity '%s' to %s (revision %s)\n", opts.name.c_str(), argv[2], new_rev.c_str());
         return 0;
     }
 
     if (cmd == "set") {
-        if (argc < 6) {
-            std::fprintf(stderr, "set requires <scene.stscene> <entity> <key> <value>\n");
+        std::vector<std::string> pos;
+        std::string expected_rev;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--expected-revision") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing value for --expected-revision\n");
+                    return 1;
+                }
+                expected_rev = argv[++i];
+            } else if (arg.starts_with("--")) {
+                std::fprintf(stderr, "Unknown flag for set: %.*s\n", static_cast<int>(arg.size()), arg.data());
+                return 1;
+            } else {
+                pos.emplace_back(arg);
+            }
+        }
+        if (pos.size() < 4u) {
+            std::fprintf(stderr, "set requires <scene.stscene> <entity> <key> <value> [--expected-revision <rev>]\n");
             return 1;
         }
-        if (auto st = cmd_set(argv[2], argv[3], argv[4], argv[5]); !st) {
+        std::string new_rev;
+        if (auto st = cmd_set(pos[0], pos[1], pos[2], pos[3], expected_rev, &new_rev); !st) {
             std::fprintf(stderr, "set failed: %s\n", st.error().message.c_str());
             return 1;
         }
-        std::printf("Updated '%s.%s' in %s\n", argv[3], argv[4], argv[2]);
+        std::printf("Updated '%s.%s' in %s (revision %s)\n", pos[1].c_str(), pos[2].c_str(), pos[0].c_str(), new_rev.c_str());
         return 0;
     }
 
     if (cmd == "remove") {
-        if (argc < 4) {
-            std::fprintf(stderr, "remove requires <scene.stscene> <entity>\n");
+        std::vector<std::string> pos;
+        std::string expected_rev;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--expected-revision") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing value for --expected-revision\n");
+                    return 1;
+                }
+                expected_rev = argv[++i];
+            } else if (arg.starts_with("--")) {
+                std::fprintf(stderr, "Unknown flag for remove: %.*s\n", static_cast<int>(arg.size()), arg.data());
+                return 1;
+            } else {
+                pos.emplace_back(arg);
+            }
+        }
+        if (pos.size() < 2u) {
+            std::fprintf(stderr, "remove requires <scene.stscene> <entity> [--expected-revision <rev>]\n");
             return 1;
         }
-        if (auto st = cmd_remove(argv[2], argv[3]); !st) {
+        std::string new_rev;
+        if (auto st = cmd_remove(pos[0], pos[1], expected_rev, &new_rev); !st) {
             std::fprintf(stderr, "remove failed: %s\n", st.error().message.c_str());
             return 1;
         }
-        std::printf("Removed entity '%s' from %s\n", argv[3], argv[2]);
+        std::printf("Removed entity '%s' from %s (revision %s)\n", pos[1].c_str(), pos[0].c_str(), new_rev.c_str());
         return 0;
     }
 

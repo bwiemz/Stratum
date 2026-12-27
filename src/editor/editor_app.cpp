@@ -191,6 +191,9 @@ Status EditorApp::init(const EditorConfig& config) {
             pending_recovery_doc_ = std::move(**rec);
         }
     }
+    if (!sync_.has_base_document()) {
+        sync_.sync_base_snapshot(runtime_.scene_doc());
+    }
 
     clear_selection();
     undo_stack_.clear();
@@ -763,7 +766,7 @@ Status EditorApp::stop_play_mode() {
     return {};
 }
 
-Status EditorApp::save_scene() {
+Status EditorApp::save_scene(bool force) {
     if (is_in_play_mode()) {
         status_message_ = "Stop Play mode before saving";
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
@@ -776,9 +779,86 @@ Status EditorApp::save_scene() {
         status_message_ = "Invalid scene: " + st.error().message;
         return st;
     }
-    Status st = sync_.save_atomic(config_.scene_path, runtime_.scene_doc());
-    status_message_ = st ? "Saved scene" : ("Save failed: " + st.error().message);
+    Status st = sync_.save_cas(config_.scene_path, runtime_.scene_doc(), force);
+    if (!st) {
+        status_message_ = (st.error().code == ErrorCode::Conflict)
+            ? "Save conflict: resolve banner or force save"
+            : ("Save failed: " + st.error().message);
+        return st;
+    }
+    status_message_ = force ? "Force-saved scene" : "Saved scene";
     return st;
+}
+
+Status EditorApp::resolve_conflict(ConflictResolution resolution) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot resolve sync conflict during Play mode"));
+    }
+    if (!sync_.has_conflict()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No active sync conflict to resolve"));
+    }
+
+    const SyncConflictState cs = sync_.conflict_state();
+    switch (resolution) {
+        case ConflictResolution::KeepLocal: {
+            sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, false);
+            status_message_ = "Resolved conflict: keeping local edits (unsaved)";
+            if (config_.auto_save && !config_.scene_path.empty()) {
+                return save_scene(false);
+            }
+            return {};
+        }
+        case ConflictResolution::AcceptDisk: {
+            auto st = runtime_.load_scene_document_transactional(
+                cs.disk_doc,
+                scene_base_dir(),
+                runtime::SceneTransitionMode::ReconcileInPlace,
+                scene::ReconcileOptions{true, true});
+            if (!st) {
+                status_message_ = "Accept disk failed: " + st.error().message;
+                return st;
+            }
+            sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, true);
+            if (!config_.scene_path.empty()) {
+                LiveSceneSync::remove_autosave(config_.scene_path);
+            }
+            undo_stack_.clear();
+            resolve_selection_after_reconcile();
+            ensure_editor_camera();
+            status_message_ = "Resolved conflict: accepted disk scene";
+            return {};
+        }
+        case ConflictResolution::ApplyMerged: {
+            if (auto vst = scene::validate_scene(cs.merged_doc); !vst) {
+                status_message_ = "Merged scene invalid: " + vst.error().message;
+                return vst;
+            }
+            auto st = runtime_.load_scene_document_transactional(
+                cs.merged_doc,
+                scene_base_dir(),
+                runtime::SceneTransitionMode::ReconcileInPlace,
+                scene::ReconcileOptions{true, true});
+            if (!st) {
+                status_message_ = "Apply merged failed: " + st.error().message;
+                return st;
+            }
+            const bool clean_vs_disk =
+                (scene::compute_scene_revision(runtime_.scene_doc()).token == cs.disk_revision);
+            sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, clean_vs_disk);
+            resolve_selection_after_reconcile();
+            ensure_editor_camera();
+            status_message_ = "Resolved conflict: applied merged scene";
+            if (config_.auto_save && sync_.is_dirty() && !config_.scene_path.empty()) {
+                return save_scene(false);
+            }
+            return {};
+        }
+    }
+    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown ConflictResolution"));
 }
 
 Status EditorApp::write_autosave_now() {
@@ -840,16 +920,30 @@ Result<bool> EditorApp::poll_disk_changes() {
     }
     auto res = sync_.poll_disk_changes(runtime_, scene::ReconcileOptions{true, true});
     if (!res) {
-        status_message_ = "Reload failed: " + res.error().message;
+        if (res.error().code == ErrorCode::Conflict) {
+            const size_t n = sync_.conflict_state().conflicts.size();
+            status_message_ = (n == 0u)
+                ? std::string("Disk changed (clean merge available)")
+                : std::format("Sync conflict ({} conflict{})", n, n == 1u ? "" : "s");
+        } else {
+            status_message_ = "Reload failed: " + res.error().message;
+        }
         log_warn("Editor", "{}", status_message_);
         return res;
     }
     if (*res) {
-        undo_stack_.clear();
+        if (!sync_.last_poll_merged()) {
+            undo_stack_.clear();
+            status_message_ = "Reloaded from disk";
+        } else {
+            status_message_ = "Merged external disk changes";
+        }
         resolve_selection_after_reconcile();
         ensure_editor_camera();
-        status_message_ = "Reloaded from disk";
-    } else if (sync_.last_failed_hash() == 0 && status_message_.starts_with("Reload failed:")) {
+    } else if (!sync_.has_conflict() && sync_.last_failed_hash() == 0 &&
+               (status_message_.starts_with("Reload failed:") ||
+                status_message_.starts_with("Sync conflict") ||
+                status_message_.starts_with("Disk changed"))) {
         status_message_ = "Ready";
     }
     return res;
@@ -2398,6 +2492,50 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.end_panel();
 }
 
+void EditorApp::build_conflict_banner_ui() {
+    if (!has_sync_conflict() || is_in_play_mode()) {
+        return;
+    }
+    const SyncConflictState& cs = sync_.conflict_state();
+    const UiRect vp = viewport_rect();
+    const float bx = vp.x + 8.0f;
+    const float by = vp.y + 8.0f;
+    const float bw = std::max(340.0f, vp.w - 16.0f);
+    const float bh = 52.0f;
+
+    ui_.register_blocker_rect(bx, by, bw, bh);
+    ui_.add_rect_filled(bx, by, bw, bh, pack_rgba(148, 38, 22, 242));
+    ui_.add_rect_border(bx, by, bw, bh, 2.0f, pack_rgba(255, 196, 64, 255));
+
+    const size_t n = cs.conflicts.size();
+    std::string title;
+    if (n == 0u) {
+        title = "DISK CHANGED (clean merge available) - Local edits preserved";
+    } else {
+        const std::string detail = std::format(" [{}.{}]", cs.conflicts[0].entity_name, cs.conflicts[0].field);
+        title = std::format(
+            "SYNC CONFLICT ({} field{}){} - Local edits preserved",
+            n,
+            n == 1u ? "" : "s",
+            detail);
+    }
+    ui_.add_text(bx + 10.0f, by + 7.0f, title, pack_rgba(255, 240, 210, 255), 1.0f);
+
+    float btn_x = bx + 10.0f;
+    const float btn_y = by + 24.0f;
+    if (ui_.button("cb_keep_local", "Keep Local", btn_x, btn_y, 92.0f, 22.0f, true)) {
+        (void)resolve_conflict(ConflictResolution::KeepLocal);
+    }
+    btn_x += 98.0f;
+    if (ui_.button("cb_accept_disk", "Accept Disk", btn_x, btn_y, 98.0f, 22.0f, false)) {
+        (void)resolve_conflict(ConflictResolution::AcceptDisk);
+    }
+    btn_x += 104.0f;
+    if (ui_.button("cb_apply_merged", "Apply Merged", btn_x, btn_y, 108.0f, 22.0f, false)) {
+        (void)resolve_conflict(ConflictResolution::ApplyMerged);
+    }
+}
+
 void EditorApp::build_ui() {
     STRATUM_PROFILE_CAT("EditorApp::build_ui", "editor");
     ui_.begin_frame(config_.width, config_.height, runtime_.input(), &runtime_.window());
@@ -2411,6 +2549,7 @@ void EditorApp::build_ui() {
     build_blueprint_ui();
     build_plugin_panels_ui();
     build_profiler_overlay_ui();
+    build_conflict_banner_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
     if (marquee_active_) {

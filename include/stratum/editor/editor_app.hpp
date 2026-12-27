@@ -79,8 +79,13 @@ public:
     [[nodiscard]] Status run();
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
 
-    [[nodiscard]] Status save_scene();
+    [[nodiscard]] Status save_scene(bool force = false);
     [[nodiscard]] Result<bool> poll_disk_changes();
+
+    // Revision-aware concurrent sync conflict state & resolution (Rank 2)
+    [[nodiscard]] bool has_sync_conflict() const noexcept { return sync_.has_conflict(); }
+    [[nodiscard]] const SyncConflictState& sync_conflict() const noexcept { return sync_.conflict_state(); }
+    [[nodiscard]] Status resolve_conflict(ConflictResolution resolution);
 
     // Crash-safe autosave recovery (`<scene_path>.autosave`)
     [[nodiscard]] bool has_pending_recovery() const noexcept { return pending_recovery_doc_.has_value(); }
@@ -400,6 +405,7 @@ private:
 
     void build_ui();
     void build_toolbar_ui();
+    void build_conflict_banner_ui();
     void build_hierarchy_ui();
     void build_inspector_ui();
     void build_asset_browser_ui();

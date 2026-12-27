@@ -14,6 +14,7 @@
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
@@ -3453,6 +3454,219 @@ scene "Rank34BlueprintEditor" {
         STRATUM_EXPECT_TRUE(cmp_bp.has_value());
         if (cmp_bp) {
             STRATUM_EXPECT_TRUE(cmp_bp->ssim < 0.999);
+        }
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_editor_concurrent_sync_merge_and_conflict_banner) {
+    TempDirGuard tmp("r2_editor_sync");
+    const fs::path scene_path = tmp.path / "concurrent_editor.stscene";
+    const fs::path ppm_clean = tmp.path / "editor_clean.ppm";
+    const fs::path ppm_conflict = tmp.path / "editor_conflict_banner.ppm";
+
+    {
+        auto base_res = scene::SceneBuilder("ConcurrentEditorScene")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 1.0f, 0.0f}, 60.0f)
+            .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.90f}, 3.2f)
+            .entity("Floor")
+                .scale(20.0f, 1.0f, 20.0f)
+                .mesh("proc://plane")
+                .pbr({0.32f, 0.36f, 0.42f}, 0.65f, 0.05f)
+            .entity("EntityA")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.90f, 0.28f, 0.22f}, 0.40f, 0.10f)
+            .entity("EntityB")
+                .pos(3.5f, 1.0f, 0.0f)
+                .mesh("proc://sphere")
+                .pbr({0.22f, 0.60f, 0.92f}, 0.35f, 0.15f)
+            .build();
+        STRATUM_EXPECT_TRUE(base_res.has_value());
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *base_res).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960u;
+        cfg.height = 540u;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_clean).has_value());
+
+        auto find_ent = [](const scene::SceneDocument& d, std::string_view name) -> const scene::SceneEntity* {
+            for (const auto& e : d.entities) {
+                if (e.name == name) return &e;
+            }
+            return nullptr;
+        };
+
+        // 1. Disjoint local Editor edit (EntityA) + external disk edit (EntityB + add EntityC) -> clean 3-way auto-merge!
+        scene::SceneEntity added_local{};
+        added_local.name = "EditorLocalCrate";
+        added_local.pos = Float3{-3.0f, 1.5f, 1.0f};
+        added_local.mesh = "proc://cube";
+        added_local.material = scene::SceneMaterial{};
+        STRATUM_EXPECT_TRUE(app.add_entity(added_local).has_value());
+        STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+        STRATUM_EXPECT_TRUE(app.can_undo());
+
+        auto ext_doc = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(ext_doc.has_value());
+        for (auto& e : ext_doc->entities) {
+            if (e.name == "EntityB") e.pos = Float3{7.0f, 2.5f, -1.0f};
+        }
+        scene::SceneEntity ext_prop{};
+        ext_prop.name = "McpRemotePillar";
+        ext_prop.pos = Float3{5.0f, 1.0f, 2.0f};
+        ext_prop.mesh = "proc://cylinder";
+        ext_prop.material = scene::SceneMaterial{};
+        ext_doc->entities.push_back(ext_prop);
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_doc).has_value());
+
+        auto poll_merge = app.poll_disk_changes();
+        STRATUM_EXPECT_TRUE(poll_merge.has_value() && *poll_merge);
+        STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+        STRATUM_EXPECT_TRUE(app.sync().last_poll_merged());
+        STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+        STRATUM_EXPECT_TRUE(app.can_undo()); // UndoStack preserved across conflict-free 3-way merge!
+
+        STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "EditorLocalCrate") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "McpRemotePillar") != nullptr);
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityB")->pos.x, 7.0f, 1e-4f);
+
+        // Undo reverts ONLY local EditorLocalCrate while preserving merged McpRemotePillar & EntityB!
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "EditorLocalCrate") == nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "McpRemotePillar") != nullptr);
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityB")->pos.x, 7.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "EditorLocalCrate") != nullptr);
+
+        // CAS save_scene() succeeds cleanly after merge updated base_revision_!
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+        STRATUM_EXPECT_FALSE(app.sync().is_dirty());
+
+        // 2. Overlapping conflict on EntityA.pos -> save_scene() rejects with Conflict, poll enters SyncConflictState,
+        //    local dirty edits NEVER discarded, conflict banner visibly renders!
+        auto patch_entity_pos = [&](std::string_view name, double x, double y, double z) {
+            scene::JsonValue args = scene::JsonValue::make_object();
+            scene::JsonValue ops = scene::JsonValue::make_array();
+            scene::JsonValue op = scene::JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", name);
+            op.set("field", "pos");
+            scene::JsonValue arr = scene::JsonValue::make_array();
+            arr.push_back(x);
+            arr.push_back(y);
+            arr.push_back(z);
+            op.set("value", std::move(arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            return app.apply_scene_patch(args);
+        };
+
+        STRATUM_EXPECT_TRUE(patch_entity_pos("EntityA", 10.0, 2.0, 0.0).has_value());
+        STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+
+        // External writer modifies BOTH EntityA.pos (conflicting) and EntityB.pos (disjoint)
+        auto ext_c1 = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(ext_c1.has_value());
+        for (auto& e : ext_c1->entities) {
+            if (e.name == "EntityA") e.pos = Float3{-10.0f, 4.0f, 0.0f};
+            if (e.name == "EntityB") e.pos = Float3{0.0f, 7.0f, 0.0f};
+        }
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_c1).has_value());
+
+        // Non-force save_scene() returns Conflict without clobbering disk or losing local edits
+        Status cas_fail = app.save_scene(false);
+        STRATUM_EXPECT_FALSE(cas_fail.has_value());
+        STRATUM_EXPECT_EQ(cas_fail.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(app.has_sync_conflict());
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityA")->pos.x, 10.0f, 1e-4f);
+
+        // Render frame with Sync Conflict banner visible and verify visual diff vs clean frame!
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_conflict).has_value());
+        auto cmp_banner = stratum::test::compare_ppm(ppm_clean, ppm_conflict);
+        STRATUM_EXPECT_TRUE(cmp_banner.has_value());
+        if (cmp_banner) {
+            STRATUM_EXPECT_TRUE(cmp_banner->ssim < 0.999);
+        }
+
+        // Resolution A: KeepLocal preserves local EntityA=[10,2,0] and allows CAS save_scene()
+        STRATUM_EXPECT_TRUE(app.resolve_conflict(ConflictResolution::KeepLocal).has_value());
+        STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityA")->pos.x, 10.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+        auto after_keep = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_NEAR(find_ent(*after_keep, "EntityA")->pos.x, 10.0f, 1e-4f);
+
+        // Resolution B: Trigger fresh conflict via poll_disk_changes() -> ApplyMerged keeps local EntityA & merges remote EntityB!
+        STRATUM_EXPECT_TRUE(patch_entity_pos("EntityA", 20.0, 2.0, 0.0).has_value());
+        auto ext_c2 = scene::load_stscene(scene_path);
+        for (auto& e : ext_c2->entities) {
+            if (e.name == "EntityA") e.pos = Float3{-20.0f, 4.0f, 0.0f};
+            if (e.name == "EntityB") e.pos = Float3{1.0f, 9.0f, 2.0f};
+        }
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_c2).has_value());
+
+        auto poll_c2 = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(poll_c2.has_value());
+        STRATUM_EXPECT_EQ(poll_c2.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(app.has_sync_conflict());
+        STRATUM_EXPECT_EQ(app.sync_conflict().conflicts.size(), 1u);
+        STRATUM_EXPECT_EQ(app.sync_conflict().conflicts[0].entity_name, std::string("EntityA"));
+        STRATUM_EXPECT_EQ(app.sync_conflict().conflicts[0].field, std::string("pos"));
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityA")->pos.x, 20.0f, 1e-4f); // Local untouched!
+
+        STRATUM_EXPECT_TRUE(app.resolve_conflict(ConflictResolution::ApplyMerged).has_value());
+        STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityA")->pos.x, 20.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityB")->pos.y, 9.0f, 1e-4f);
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+
+        // Resolution C: Trigger fresh conflict -> AcceptDisk replaces local with disk version cleanly
+        STRATUM_EXPECT_TRUE(patch_entity_pos("EntityA", 30.0, 2.0, 0.0).has_value());
+        auto ext_c3 = scene::load_stscene(scene_path);
+        for (auto& e : ext_c3->entities) {
+            if (e.name == "EntityA") e.pos = Float3{-30.0f, 5.0f, 0.0f};
+        }
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_c3).has_value());
+
+        auto poll_c3 = app.poll_disk_changes();
+        STRATUM_EXPECT_FALSE(poll_c3.has_value());
+        STRATUM_EXPECT_TRUE(app.has_sync_conflict());
+        STRATUM_EXPECT_TRUE(app.resolve_conflict(ConflictResolution::AcceptDisk).has_value());
+        STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+        STRATUM_EXPECT_FALSE(app.sync().is_dirty());
+        STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "EntityA")->pos.x, -30.0f, 1e-4f);
+
+        // Verify force save_scene(true) overrides even during an active conflict
+        STRATUM_EXPECT_TRUE(patch_entity_pos("EntityA", 42.0, 2.0, 0.0).has_value());
+        auto ext_c4 = scene::load_stscene(scene_path);
+        for (auto& e : ext_c4->entities) {
+            if (e.name == "EntityA") e.pos = Float3{-42.0f, 5.0f, 0.0f};
+        }
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_c4).has_value());
+        STRATUM_EXPECT_FALSE(app.poll_disk_changes().has_value());
+        STRATUM_EXPECT_TRUE(app.has_sync_conflict());
+        STRATUM_EXPECT_TRUE(app.save_scene(true).has_value());
+        STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+        auto after_force = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_NEAR(find_ent(*after_force, "EntityA")->pos.x, 42.0f, 1e-4f);
+
+        // Zero leaked lock/temp files
+        for (const auto& entry : fs::directory_iterator(tmp.path)) {
+            const std::string fn = entry.path().filename().string();
+            STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+            STRATUM_EXPECT_TRUE(fn.find(".tmp") == std::string::npos);
         }
 
         app.shutdown();

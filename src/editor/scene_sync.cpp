@@ -159,8 +159,14 @@ void LiveSceneSync::reset() noexcept {
     last_written_hash_ = 0;
     last_loaded_hash_ = 0;
     last_failed_hash_ = 0;
+    conflict_disk_hash_ = 0;
     last_error_.clear();
     dirty_ = false;
+    has_base_doc_ = false;
+    last_poll_merged_ = false;
+    base_doc_ = {};
+    base_revision_ = {};
+    conflict_.clear();
 }
 
 // Computes a composite content hash across a .stscene file, every transitively
@@ -288,65 +294,124 @@ Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
             const uint64_t h = compute_scene_tree_hash(path, *bytes, asset_db_);
             last_loaded_hash_ = h;
             last_written_hash_ = h;
+            if (auto parsed = scene::parse_stscene(*bytes)) {
+                if (auto mst = scene::migrate_scene_document(*parsed); mst) {
+                    base_revision_ = scene::compute_scene_revision(*parsed);
+                    base_doc_ = std::move(*parsed);
+                    has_base_doc_ = true;
+                }
+            }
         }
     }
     return {};
 }
 
+void LiveSceneSync::sync_base_snapshot(const scene::SceneDocument& doc) {
+    base_doc_ = doc;
+    base_revision_ = scene::compute_scene_revision(doc);
+    has_base_doc_ = true;
+}
+
+void LiveSceneSync::accept_disk_as_base(const scene::SceneDocument& disk_doc,
+                                        const std::filesystem::path& path,
+                                        bool mark_clean) {
+    base_doc_ = disk_doc;
+    base_revision_ = scene::compute_scene_revision(disk_doc);
+    has_base_doc_ = true;
+    conflict_.clear();
+    conflict_disk_hash_ = 0;
+    last_failed_hash_ = 0;
+    last_error_.clear();
+    last_poll_merged_ = false;
+    dirty_ = !mark_clean;
+
+    const std::filesystem::path eff_path = path.empty() ? bound_path_ : path;
+    if (!eff_path.empty()) {
+        bound_path_ = eff_path;
+        if (auto bytes = read_file_bytes(eff_path)) {
+            const uint64_t h = compute_scene_tree_hash(eff_path, *bytes, asset_db_);
+            last_loaded_hash_ = h;
+            if (mark_clean) {
+                last_written_hash_ = h;
+            }
+        }
+        std::error_code mtime_ec;
+        last_mtime_ = std::filesystem::last_write_time(eff_path, mtime_ec);
+        has_mtime_ = !mtime_ec;
+    }
+}
+
 Status LiveSceneSync::save_atomic(const std::filesystem::path& path,
                                   const scene::SceneDocument& doc) {
+    return save_cas(path, doc, true);
+}
+
+Status LiveSceneSync::save_cas(const std::filesystem::path& path,
+                               const scene::SceneDocument& doc,
+                               bool force) {
     if (path.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty path for save_atomic"));
     }
 
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to create directory: " + ec.message()));
-        }
+    if (!force && conflict_.active) {
+        return std::unexpected(make_error(
+            ErrorCode::Conflict,
+            "Unresolved external scene conflict on '" + path.filename().string() +
+            "'; resolve conflict or save with force=true"));
     }
 
-    const std::string text = scene::format_stscene(doc);
-
-    static std::atomic<uint64_t> s_tmp_counter{0};
-    const uint64_t seq = s_tmp_counter.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t pid = core::os_pid();
-
-    std::filesystem::path tmp_path = path;
-    tmp_path += std::format(".{}.{}.tmp", pid, seq);
-    TempFileGuard tmp_guard(tmp_path);
-
-    {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to open temp scene file: " + tmp_path.string()));
-        }
-        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed writing temp scene file: " + tmp_path.string()));
-        }
+    std::string_view expected_rev{};
+    if (!force && bound_path_ == path && base_revision_.valid()) {
+        expected_rev = base_revision_.token;
     }
 
-    if (auto st = core::os_atomic_replace_file(tmp_path, path); !st) {
-        return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic rename failed: " + st.error().message));
+    scene::SceneRevision new_rev{};
+    scene::SaveConflictInfo conflict_info{};
+    if (auto st = scene::save_stscene_atomic(path, doc, expected_rev, &new_rev, &conflict_info); !st) {
+        if (st.error().code == ErrorCode::Conflict) {
+            if (auto disk_doc = scene::load_stscene(path)) {
+                const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
+                const scene::SceneRevision disk_rev = scene::compute_scene_revision(*disk_doc);
+                scene::SceneMergeResult merge{};
+                if (has_base_doc_) {
+                    merge = scene::merge_scene_documents(base_doc_, doc, *disk_doc);
+                } else {
+                    merge.merged_doc = doc;
+                    merge.conflicts.push_back(scene::SceneMergeConflict{
+                        "<scene>", "revision", conflict_info.expected_revision, local_rev.token, disk_rev.token});
+                }
+                conflict_.active = true;
+                conflict_.base_revision = base_revision_.token;
+                conflict_.local_revision = local_rev.token;
+                conflict_.disk_revision = disk_rev.token;
+                conflict_.disk_doc = *disk_doc;
+                conflict_.merged_doc = std::move(merge.merged_doc);
+                conflict_.conflicts = std::move(merge.conflicts);
+                if (auto bytes = read_file_bytes(path)) {
+                    conflict_disk_hash_ = compute_scene_tree_hash(path, *bytes, asset_db_);
+                }
+            }
+            last_error_ = st.error().message;
+        }
+        return st;
     }
-    tmp_guard.release();
 
     // Clean explicit save supersedes any crash-recovery autosave sidecar
     remove_autosave(path);
 
+    const std::string text = scene::format_stscene(doc);
     const uint64_t hash = compute_scene_tree_hash(path, text, asset_db_);
     bound_path_ = path;
+    base_doc_ = doc;
+    base_revision_ = new_rev;
+    has_base_doc_ = true;
     last_written_hash_ = hash;
     last_loaded_hash_ = hash;
     last_failed_hash_ = 0;
+    conflict_disk_hash_ = 0;
+    conflict_.clear();
     last_error_.clear();
+    last_poll_merged_ = false;
     dirty_ = false;
     std::error_code mtime_ec;
     last_mtime_ = std::filesystem::last_write_time(path, mtime_ec);
@@ -690,6 +755,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
                                               assets::AssetRegistry& assets,
                                               scene::EntityMap& entity_map,
                                               const std::filesystem::path& base_dir) {
+    last_poll_merged_ = false;
     if (bound_path_.empty()) {
         return false;
     }
@@ -723,6 +789,11 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         has_mtime_ = true;
         return false;
     }
+    if (conflict_.active && conflict_disk_hash_ == file_hash) {
+        last_mtime_ = mtime;
+        has_mtime_ = true;
+        return false;
+    }
 
     // Tolerate transient partial writes by ignoring parse/validation errors on disk poll
     auto parsed = scene::parse_stscene(*bytes_res);
@@ -736,9 +807,69 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return false;
     }
 
+    const scene::SceneRevision disk_rev = scene::compute_scene_revision(*parsed);
+    scene::SceneDocument target_doc = *parsed;
+    bool was_merged = false;
+
+    if (dirty_) {
+        const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
+        if (local_rev == disk_rev) {
+            base_doc_ = *parsed;
+            base_revision_ = disk_rev;
+            has_base_doc_ = true;
+            last_loaded_hash_ = file_hash;
+            last_failed_hash_ = 0;
+            conflict_disk_hash_ = 0;
+            conflict_.clear();
+            last_error_.clear();
+            last_mtime_ = mtime;
+            has_mtime_ = true;
+            dirty_ = false;
+            return false;
+        }
+
+        scene::SceneMergeResult merge{};
+        if (has_base_doc_) {
+            merge = scene::merge_scene_documents(base_doc_, doc, *parsed);
+            if (!merge.has_conflicts()) {
+                if (auto mv = scene::validate_scene(merge.merged_doc); !mv) {
+                    merge.conflicts.push_back(scene::SceneMergeConflict{
+                        "<scene>", "validation", "", mv.error().message, disk_rev.token});
+                }
+            }
+        } else {
+            merge.merged_doc = doc;
+            merge.conflicts.push_back(scene::SceneMergeConflict{
+                "<scene>", "document", "", local_rev.token, disk_rev.token});
+        }
+
+        if (merge.has_conflicts()) {
+            conflict_.active = true;
+            conflict_.base_revision = base_revision_.token;
+            conflict_.local_revision = local_rev.token;
+            conflict_.disk_revision = disk_rev.token;
+            conflict_.disk_doc = *parsed;
+            conflict_.merged_doc = std::move(merge.merged_doc);
+            conflict_.conflicts = std::move(merge.conflicts);
+            conflict_disk_hash_ = file_hash;
+            last_mtime_ = mtime;
+            has_mtime_ = true;
+            last_error_ = std::format(
+                "Scene sync conflict ({} conflict{}) between local {} and disk {}",
+                conflict_.conflicts.size(),
+                conflict_.conflicts.size() == 1u ? "" : "s",
+                local_rev.token,
+                disk_rev.token);
+            return std::unexpected(make_error(ErrorCode::Conflict, last_error_));
+        }
+
+        target_doc = std::move(merge.merged_doc);
+        was_merged = true;
+    }
+
     // Phase 1: Stage & validate all prefabs, meshes, 4 PBR texture slots, and subsystem payloads
     // before mutating active doc/world/entity_map.
-    auto staged = scene::StagedScene::stage_document(*parsed, assets, base_dir, true);
+    auto staged = scene::StagedScene::stage_document(target_doc, assets, base_dir, true);
     if (!staged) {
         last_failed_hash_ = file_hash;
         last_error_ = staged.error().message;
@@ -765,17 +896,24 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
         return std::unexpected(st.error());
     }
 
+    base_doc_ = *parsed;
+    base_revision_ = disk_rev;
+    has_base_doc_ = true;
     last_loaded_hash_ = file_hash;
     last_failed_hash_ = 0;
+    conflict_disk_hash_ = 0;
+    conflict_.clear();
     last_error_.clear();
     last_mtime_ = mtime;
     has_mtime_ = true;
-    dirty_ = false;
+    last_poll_merged_ = was_merged;
+    dirty_ = was_merged ? (scene::compute_scene_revision(doc) != disk_rev) : false;
     return true;
 }
 
 Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
                                               const scene::ReconcileOptions& opts) {
+    last_poll_merged_ = false;
     if (bound_path_.empty()) {
         return false;
     }
@@ -810,6 +948,11 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
         has_mtime_ = true;
         return false;
     }
+    if (conflict_.active && conflict_disk_hash_ == file_hash) {
+        last_mtime_ = mtime;
+        has_mtime_ = true;
+        return false;
+    }
 
     // Tolerate transient partial writes by ignoring parse/validation errors on disk poll
     auto parsed = scene::parse_stscene(*bytes_res);
@@ -821,6 +964,67 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     }
     if (auto valid = scene::validate_scene(*parsed); !valid) {
         return false;
+    }
+
+    const scene::SceneRevision disk_rev = scene::compute_scene_revision(*parsed);
+    scene::SceneDocument target_doc = *parsed;
+    bool was_merged = false;
+
+    if (dirty_) {
+        const scene::SceneDocument& local_doc = runtime.scene_doc();
+        const scene::SceneRevision local_rev = scene::compute_scene_revision(local_doc);
+        if (local_rev == disk_rev) {
+            base_doc_ = *parsed;
+            base_revision_ = disk_rev;
+            has_base_doc_ = true;
+            last_loaded_hash_ = file_hash;
+            last_failed_hash_ = 0;
+            conflict_disk_hash_ = 0;
+            conflict_.clear();
+            last_error_.clear();
+            last_mtime_ = mtime;
+            has_mtime_ = true;
+            dirty_ = false;
+            return false;
+        }
+
+        scene::SceneMergeResult merge{};
+        if (has_base_doc_) {
+            merge = scene::merge_scene_documents(base_doc_, local_doc, *parsed);
+            if (!merge.has_conflicts()) {
+                if (auto mv = scene::validate_scene(merge.merged_doc); !mv) {
+                    merge.conflicts.push_back(scene::SceneMergeConflict{
+                        "<scene>", "validation", "", mv.error().message, disk_rev.token});
+                }
+            }
+        } else {
+            merge.merged_doc = local_doc;
+            merge.conflicts.push_back(scene::SceneMergeConflict{
+                "<scene>", "document", "", local_rev.token, disk_rev.token});
+        }
+
+        if (merge.has_conflicts()) {
+            conflict_.active = true;
+            conflict_.base_revision = base_revision_.token;
+            conflict_.local_revision = local_rev.token;
+            conflict_.disk_revision = disk_rev.token;
+            conflict_.disk_doc = *parsed;
+            conflict_.merged_doc = std::move(merge.merged_doc);
+            conflict_.conflicts = std::move(merge.conflicts);
+            conflict_disk_hash_ = file_hash;
+            last_mtime_ = mtime;
+            has_mtime_ = true;
+            last_error_ = std::format(
+                "Scene sync conflict ({} conflict{}) between local {} and disk {}",
+                conflict_.conflicts.size(),
+                conflict_.conflicts.size() == 1u ? "" : "s",
+                local_rev.token,
+                disk_rev.token);
+            return std::unexpected(make_error(ErrorCode::Conflict, last_error_));
+        }
+
+        target_doc = std::move(merge.merged_doc);
+        was_merged = true;
     }
 
     // Refresh any already-cached disk-backed meshes/textures modified on disk (e.g. Blender Live Sync
@@ -848,7 +1052,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     };
 
     const std::filesystem::path base_dir = bound_path_.parent_path();
-    if (auto resolved = scene::resolve_scene_prefabs(*parsed, base_dir, eff_db)) {
+    if (auto resolved = scene::resolve_scene_prefabs(target_doc, base_dir, eff_db)) {
         std::unordered_set<uint64_t> seen_meshes;
         std::unordered_set<uint64_t> seen_tex;
 
@@ -934,7 +1138,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     // all 4 texture slots, skeletons, audio, scripts, and commits preserving surviving
     // entity handles, hierarchies, camera, and VM script state).
     auto st = runtime.load_scene_document_transactional(
-        *parsed, base_dir, runtime::SceneTransitionMode::ReconcileInPlace, opts);
+        target_doc, base_dir, runtime::SceneTransitionMode::ReconcileInPlace, opts);
     if (!st) {
         rollback_reloaded_assets();
         last_failed_hash_ = file_hash;
@@ -953,12 +1157,18 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
         }
     }
 
+    base_doc_ = *parsed;
+    base_revision_ = disk_rev;
+    has_base_doc_ = true;
     last_loaded_hash_ = file_hash;
     last_failed_hash_ = 0;
+    conflict_disk_hash_ = 0;
+    conflict_.clear();
     last_error_.clear();
     last_mtime_ = mtime;
     has_mtime_ = true;
-    dirty_ = false;
+    last_poll_merged_ = was_merged;
+    dirty_ = was_merged ? (scene::compute_scene_revision(runtime.scene_doc()) != disk_rev) : false;
     return true;
 }
 

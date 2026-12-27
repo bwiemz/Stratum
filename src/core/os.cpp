@@ -93,13 +93,20 @@ Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
                               const std::filesystem::path& dst_path) {
     const std::wstring wtmp = tmp_path.wstring();
     const std::wstring wdst = dst_path.wstring();
-    if (!::MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD err = ::GetLastError();
-        return std::unexpected(make_error(
-            ErrorCode::IoError,
-            "MoveFileExW failed replacing '" + dst_path.string() + "': " + format_win32_error(err)));
+    DWORD last_err = 0;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        if (::MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return {};
+        }
+        last_err = ::GetLastError();
+        if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        ::Sleep(static_cast<DWORD>(attempt < 5 ? 1 : 4));
     }
-    return {};
+    return std::unexpected(make_error(
+        ErrorCode::IoError,
+        "MoveFileExW failed replacing '" + dst_path.string() + "': " + format_win32_error(last_err)));
 }
 
 uint64_t os_pid() noexcept {

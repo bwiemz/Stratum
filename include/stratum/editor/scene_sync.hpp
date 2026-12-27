@@ -6,6 +6,7 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 
 #include <cstdint>
@@ -13,12 +14,39 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace stratum::runtime {
 class EngineRuntime;
 }
 
 namespace stratum::editor {
+
+enum class ConflictResolution : uint8_t {
+    KeepLocal = 0,
+    AcceptDisk = 1,
+    ApplyMerged = 2
+};
+
+struct SyncConflictState {
+    bool active = false;
+    std::string base_revision;
+    std::string local_revision;
+    std::string disk_revision;
+    scene::SceneDocument disk_doc{};
+    scene::SceneDocument merged_doc{};
+    std::vector<scene::SceneMergeConflict> conflicts;
+
+    void clear() noexcept {
+        active = false;
+        base_revision.clear();
+        local_revision.clear();
+        disk_revision.clear();
+        disk_doc = {};
+        merged_doc = {};
+        conflicts.clear();
+    }
+};
 
 class LiveSceneSync {
 public:
@@ -27,9 +55,22 @@ public:
     [[nodiscard]] const assets::AssetDatabase* asset_database() const noexcept { return asset_db_; }
 
     [[nodiscard]] Status bind_file(const std::filesystem::path& path);
+    void sync_base_snapshot(const scene::SceneDocument& doc);
 
+    // Unconditional locked atomic save (updates base snapshot & clears dirty/conflict).
     [[nodiscard]] Status save_atomic(const std::filesystem::path& path,
                                      const scene::SceneDocument& doc);
+
+    // Compare-and-swap atomic save against `base_revision_` unless `force == true`.
+    // Returns ErrorCode::Conflict without modifying disk when disk has diverged.
+    [[nodiscard]] Status save_cas(const std::filesystem::path& path,
+                                  const scene::SceneDocument& doc,
+                                  bool force = false);
+
+    // Updates tracked base snapshot to `disk_doc` after conflict resolution and clears conflict state.
+    void accept_disk_as_base(const scene::SceneDocument& disk_doc,
+                             const std::filesystem::path& path,
+                             bool mark_clean);
 
     // Crash-safe autosave recovery helpers (`<scene_path>.autosave`).
     [[nodiscard]] static std::filesystem::path autosave_path_for(const std::filesystem::path& scene_path);
@@ -98,6 +139,12 @@ public:
     void mark_dirty() noexcept { dirty_ = true; }
     void set_dirty(bool dirty) noexcept { dirty_ = dirty; }
     [[nodiscard]] const std::filesystem::path& bound_path() const noexcept { return bound_path_; }
+    [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
+    [[nodiscard]] const scene::SceneDocument& base_document() const noexcept { return base_doc_; }
+    [[nodiscard]] bool has_base_document() const noexcept { return has_base_doc_; }
+    [[nodiscard]] bool has_conflict() const noexcept { return conflict_.active; }
+    [[nodiscard]] const SyncConflictState& conflict_state() const noexcept { return conflict_; }
+    [[nodiscard]] bool last_poll_merged() const noexcept { return last_poll_merged_; }
 
 private:
     const assets::AssetDatabase* asset_db_ = nullptr;
@@ -107,8 +154,14 @@ private:
     uint64_t last_written_hash_ = 0;
     uint64_t last_loaded_hash_ = 0;
     uint64_t last_failed_hash_ = 0;
+    uint64_t conflict_disk_hash_ = 0;
     std::string last_error_;
     bool dirty_ = false;
+    bool has_base_doc_ = false;
+    bool last_poll_merged_ = false;
+    scene::SceneDocument base_doc_{};
+    scene::SceneRevision base_revision_{};
+    SyncConflictState conflict_{};
 };
 
 } // namespace stratum::editor

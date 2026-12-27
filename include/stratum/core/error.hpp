@@ -23,7 +23,8 @@ enum class ErrorCode : uint32_t {
     ScriptError,
     NetworkError,
     EditorError,
-    PluginError
+    PluginError,
+    Conflict
 };
 
 struct Error {
@@ -57,6 +58,7 @@ using Status = std::expected<void, Error>;
         case ErrorCode::NetworkError: return "NetworkError";
         case ErrorCode::EditorError: return "EditorError";
         case ErrorCode::PluginError: return "PluginError";
+        case ErrorCode::Conflict: return "Conflict";
     }
     return "Unknown";
 }

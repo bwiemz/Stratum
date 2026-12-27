@@ -29,6 +29,9 @@ struct AddEntityOptions {
 
     bool has_physics = false;
     scene::ScenePhysics physics{};
+
+    std::string expected_revision;
+    std::string* out_new_revision = nullptr;
 };
 
 struct BuildOptions {
@@ -52,10 +55,14 @@ struct BuildOptions {
 [[nodiscard]] Status cmd_set(const std::filesystem::path& scene_path,
                              std::string_view entity_name,
                              std::string_view key,
-                             std::string_view value);
+                             std::string_view value,
+                             std::string_view expected_revision = {},
+                             std::string* out_new_revision = nullptr);
 
 [[nodiscard]] Status cmd_remove(const std::filesystem::path& scene_path,
-                                std::string_view entity_name);
+                                std::string_view entity_name,
+                                std::string_view expected_revision = {},
+                                std::string* out_new_revision = nullptr);
 
 [[nodiscard]] Status cmd_validate(const std::filesystem::path& scene_path);
 

@@ -17,6 +17,7 @@
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/ui/ui_context.hpp"
 
 #include <cstdint>
@@ -232,7 +233,9 @@ public:
     [[nodiscard]] Status load_scene(const std::filesystem::path& path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
-    [[nodiscard]] Status save_scene(const std::filesystem::path& path = {});
+    [[nodiscard]] Status save_scene(const std::filesystem::path& path = {},
+                                    std::string_view expected_disk_rev = {},
+                                    bool force = true);
 
     // Dispatches any of the 14 structured authoring & debugging tools.
     [[nodiscard]] Result<scene::JsonValue> call_tool(std::string_view tool_name,
@@ -246,6 +249,10 @@ public:
     [[nodiscard]] const std::filesystem::path& project_dir() const noexcept { return project_dir_; }
     [[nodiscard]] const std::filesystem::path& scene_path() const noexcept { return scene_path_; }
     [[nodiscard]] const scene::SceneDocument& scene_doc() const noexcept { return doc_; }
+    [[nodiscard]] scene::SceneRevision current_revision() const {
+        return scene::compute_scene_revision(doc_);
+    }
+    [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
     [[nodiscard]] const editor::UndoStack& undo_stack() const noexcept { return undo_stack_; }
     [[nodiscard]] const ui::UiContext& ui() const noexcept { return play_.active ? play_.ui : edit_ui_; }
 
@@ -333,6 +340,9 @@ private:
     std::filesystem::path scene_path_;
 
     scene::SceneDocument doc_{};
+    scene::SceneDocument base_doc_{};
+    scene::SceneRevision base_revision_{};
+    bool has_base_doc_ = false;
     ecs::World edit_world_{};
     assets::AssetDatabase asset_db_{};
     assets::AssetRegistry edit_assets_{};

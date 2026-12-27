@@ -7,6 +7,7 @@ add_library(stratum_scene STATIC
     scene.cpp
     scene_builder.cpp
     scene_migration.cpp
+    scene_revision.cpp
     scene_transaction.cpp
     sequence.cpp
     world_partition.cpp

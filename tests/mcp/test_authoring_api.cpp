@@ -4,6 +4,7 @@
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
@@ -1017,6 +1018,224 @@ STRATUM_TEST(mcp_ai_agent_query_patch_diff_and_runtime_inspect) {
             const std::string dumped = scene::dump_json(*ires);
             STRATUM_EXPECT_TRUE(dumped.find("\"ai_agent\"") != std::string::npos);
             STRATUM_EXPECT_TRUE(dumped.find("\"hearing_range\": 24") != std::string::npos);
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_mcp_revision_and_conflict_policies) {
+    TempDir tmp("r2_mcp_rev");
+    const fs::path scene_path = tmp.path / "concurrent_mcp.stscene";
+
+    {
+        const std::string initial_scene = R"(
+scene "McpRevisionScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.14] }
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 200, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 1, 1], intensity: 3.0 }
+  entity "EntityA" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.9, 0.2, 0.2, 1.0], roughness: 0.4, metallic: 0.1 }
+  }
+  entity "EntityB" {
+    pos: [4, 1, 0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.5, 0.9, 1.0], roughness: 0.3, metallic: 0.2 }
+  }
+}
+)";
+        {
+            std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+            ofs << initial_scene;
+        }
+
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. Initial scene.query returns matching revision & disk_revision with disk_diverged == false
+        auto q0 = sess.call_tool("scene.query", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q0.has_value());
+        const std::string rev0 = q0->find("revision")->string_val;
+        STRATUM_EXPECT_TRUE(rev0.starts_with("rev:"));
+        STRATUM_EXPECT_EQ(q0->find("disk_revision")->string_val, rev0);
+        STRATUM_EXPECT_FALSE(q0->find("disk_diverged")->bool_val);
+
+        // 2. External disk edit on EntityB -> scene.query detects disk_diverged == true
+        auto ext_doc = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(ext_doc.has_value());
+        for (auto& e : ext_doc->entities) {
+            if (e.name == "EntityB") {
+                e.pos = Float3{9.0f, 2.0f, -1.0f};
+            }
+        }
+        scene::SceneRevision rev_ext{};
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_doc, rev0, &rev_ext).has_value());
+        STRATUM_EXPECT_NE(rev_ext.token, rev0);
+
+        auto q1 = sess.call_tool("scene.query", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q1.has_value());
+        STRATUM_EXPECT_EQ(q1->find("revision")->string_val, rev0);
+        STRATUM_EXPECT_EQ(q1->find("disk_revision")->string_val, rev_ext.token);
+        STRATUM_EXPECT_TRUE(q1->find("disk_diverged")->bool_val);
+
+        // 3. scene.patch with default conflict_policy="fail" + stale expected_revision returns structured conflict
+        //    without mutating session, undo_stack, or disk!
+        auto make_move_patch = [](std::string_view entity, double x, double y, double z,
+                                  std::string_view expected_rev, std::string_view policy, bool save_disk) {
+            JsonValue args = JsonValue::make_object();
+            JsonValue ops = JsonValue::make_array();
+            JsonValue op = JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", entity);
+            op.set("field", "pos");
+            JsonValue pos_arr = JsonValue::make_array();
+            pos_arr.push_back(x);
+            pos_arr.push_back(y);
+            pos_arr.push_back(z);
+            op.set("value", std::move(pos_arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            if (!expected_rev.empty()) args.set("expected_revision", expected_rev);
+            if (!policy.empty()) args.set("conflict_policy", policy);
+            args.set("save", save_disk);
+            return args;
+        };
+
+        auto fail_res = sess.call_tool("scene.patch", make_move_patch("EntityA", -3.0, 2.0, 1.0, rev0, "fail", true));
+        STRATUM_EXPECT_TRUE(fail_res.has_value());
+        STRATUM_EXPECT_FALSE(fail_res->find("ok")->bool_val);
+        STRATUM_EXPECT_FALSE(fail_res->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(fail_res->find("conflict")->bool_val);
+        STRATUM_EXPECT_EQ(fail_res->find("code")->string_val, std::string("conflict"));
+        STRATUM_EXPECT_EQ(fail_res->find("expected_revision")->string_val, rev0);
+        STRATUM_EXPECT_EQ(fail_res->find("current_revision")->string_val, rev_ext.token);
+        STRATUM_EXPECT_TRUE(fail_res->find("conflicts") != nullptr && fail_res->find("conflicts")->is_array());
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 0u);
+        STRATUM_EXPECT_EQ(sess.current_revision().token, rev0);
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_ext.token);
+
+        // Also verify McpServer marks structured conflict as isError=true while preserving structuredContent
+        {
+            McpServer server(sess);
+            JsonValue rpc = JsonValue::make_object();
+            rpc.set("jsonrpc", "2.0");
+            rpc.set("id", static_cast<int64_t>(77));
+            rpc.set("method", "tools/call");
+            JsonValue params = JsonValue::make_object();
+            params.set("name", "scene.patch");
+            params.set("arguments", make_move_patch("EntityA", -3.0, 2.0, 1.0, rev0, "fail", true));
+            rpc.set("params", std::move(params));
+            auto resp = server.handle_message(rpc);
+            STRATUM_EXPECT_TRUE(resp.has_value());
+            const auto* r = resp->find("result");
+            STRATUM_EXPECT_TRUE(r && r->find("isError") && r->find("isError")->bool_val);
+            const auto* sc = r ? r->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(sc && sc->find("code") && sc->find("code")->string_val == "conflict");
+        }
+
+        // 4. conflict_policy="merge" on disjoint EntityA auto-merges with disk's EntityB edit and commits atomically!
+        auto merge_res = sess.call_tool("scene.patch", make_move_patch("EntityA", -3.0, 2.0, 1.0, rev0, "merge", true));
+        STRATUM_EXPECT_TRUE(merge_res.has_value());
+        STRATUM_EXPECT_TRUE(merge_res->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(merge_res->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(merge_res->find("merged")->bool_val);
+        const std::string rev_merged = merge_res->find("revision")->string_val;
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_merged);
+
+        auto merged_disk = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(merged_disk.has_value());
+        for (const auto& e : merged_disk->entities) {
+            if (e.name == "EntityA") STRATUM_EXPECT_NEAR(e.pos.x, -3.0f, 1e-4f);
+            if (e.name == "EntityB") STRATUM_EXPECT_NEAR(e.pos.x, 9.0f, 1e-4f);
+        }
+
+        // 5. Overlapping conflict under conflict_policy="merge" rejects with structured field conflict, no mutation!
+        auto ext2 = scene::load_stscene(scene_path);
+        for (auto& e : ext2->entities) {
+            if (e.name == "EntityA") e.pos = Float3{12.0f, 4.0f, 0.0f};
+        }
+        scene::SceneRevision rev_ext2{};
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext2, rev_merged, &rev_ext2).has_value());
+
+        const size_t undo_before = sess.undo_stack().undo_count();
+        auto overlap_res = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", -12.0, 4.0, 0.0, rev_merged, "merge", true));
+        STRATUM_EXPECT_TRUE(overlap_res.has_value());
+        STRATUM_EXPECT_FALSE(overlap_res->find("ok")->bool_val);
+        STRATUM_EXPECT_EQ(overlap_res->find("code")->string_val, std::string("conflict"));
+        const auto* conflicts = overlap_res->find("conflicts");
+        STRATUM_EXPECT_TRUE(conflicts && conflicts->is_array() && conflicts->array_val.size() >= 1u);
+        if (conflicts && !conflicts->array_val.empty()) {
+            STRATUM_EXPECT_EQ(conflicts->array_val[0].find("entity_name")->string_val, std::string("EntityA"));
+            STRATUM_EXPECT_EQ(conflicts->array_val[0].find("field")->string_val, std::string("pos"));
+        }
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), undo_before);
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_ext2.token);
+
+        // 6. conflict_policy="force" overrides disk intentionally
+        auto force_res = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", -12.0, 4.0, 0.0, rev_merged, "force", true));
+        STRATUM_EXPECT_TRUE(force_res.has_value());
+        STRATUM_EXPECT_TRUE(force_res->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(force_res->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(force_res->find("forced")->bool_val);
+
+        auto forced_disk = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(forced_disk.has_value());
+        for (const auto& e : forced_disk->entities) {
+            if (e.name == "EntityA") STRATUM_EXPECT_NEAR(e.pos.x, -12.0f, 1e-4f);
+        }
+
+        // 7. Chained expected_revision across unsaved local edits (disk unchanged -> must succeed; stale rev -> Conflict!)
+        const std::string base_chain_rev = force_res->find("revision")->string_val;
+        auto unsaved1 = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", 1.0, 2.0, 3.0, base_chain_rev, "fail", false));
+        STRATUM_EXPECT_TRUE(unsaved1.has_value());
+        STRATUM_EXPECT_TRUE(unsaved1->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(unsaved1->find("applied")->bool_val);
+        const std::string chain_rev1 = unsaved1->find("revision")->string_val;
+        STRATUM_EXPECT_NE(chain_rev1, base_chain_rev);
+
+        // Stale base_chain_rev rejected even when save=false
+        auto stale_chain = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", 2.0, 2.0, 3.0, base_chain_rev, "fail", false));
+        STRATUM_EXPECT_TRUE(stale_chain.has_value());
+        STRATUM_EXPECT_FALSE(stale_chain->find("ok")->bool_val);
+        STRATUM_EXPECT_EQ(stale_chain->find("code")->string_val, std::string("conflict"));
+        STRATUM_EXPECT_EQ(stale_chain->find("current_revision")->string_val, chain_rev1);
+
+        // Current in-memory chain_rev1 succeeds with save=false (disk still at base_chain_rev, untouched externally)
+        auto unsaved2 = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", 2.0, 3.0, 4.0, chain_rev1, "fail", false));
+        STRATUM_EXPECT_TRUE(unsaved2.has_value());
+        STRATUM_EXPECT_TRUE(unsaved2->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(unsaved2->find("applied")->bool_val);
+        const std::string chain_rev2 = unsaved2->find("revision")->string_val;
+        STRATUM_EXPECT_NE(chain_rev2, chain_rev1);
+
+        // Current in-memory chain_rev2 succeeds with save=true and commits to disk cleanly!
+        auto saved_chain = sess.call_tool(
+            "scene.patch", make_move_patch("EntityA", 3.0, 4.0, 5.0, chain_rev2, "fail", true));
+        STRATUM_EXPECT_TRUE(saved_chain.has_value());
+        STRATUM_EXPECT_TRUE(saved_chain->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(saved_chain->find("applied")->bool_val);
+        const std::string chain_rev3 = saved_chain->find("revision")->string_val;
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, chain_rev3);
+
+        // Verify zero leaked .lock/.tmp files
+        for (const auto& entry : fs::directory_iterator(tmp.path)) {
+            const std::string fn = entry.path().filename().string();
+            STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+            STRATUM_EXPECT_TRUE(fn.find(".tmp") == std::string::npos);
         }
 
         sess.shutdown();

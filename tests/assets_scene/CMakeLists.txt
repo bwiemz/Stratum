@@ -69,6 +69,17 @@ target_link_libraries(test_save_game
 
 add_test(NAME test_save_game COMMAND test_save_game)
 
+add_executable(test_scene_revision
+    test_scene_revision.cpp
+)
+
+target_link_libraries(test_scene_revision
+    PRIVATE
+        stratum_scene_cli
+)
+
+add_test(NAME test_scene_revision COMMAND test_scene_revision)
+
 add_executable(test_material_graph
     test_material_graph.cpp
 )

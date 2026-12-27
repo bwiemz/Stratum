@@ -28,6 +28,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -8477,6 +8478,257 @@ STRATUM_TEST(cli_dedicated_server_multi_shard_loopback_json) {
                 STRATUM_EXPECT_TRUE(live_bytes && static_cast<uint64_t>(live_bytes->number_val) == 0ULL);
             }
         }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(chained_rank2_concurrent_editor_mcp_cli_aether_citadel) {
+    TempDir tmp("r2_aether_concurrent");
+    const fs::path src_citadel = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+    const fs::path work_citadel = tmp.path / "aether_citadel";
+    std::error_code copy_ec;
+    fs::copy(src_citadel, work_citadel, fs::copy_options::recursive, copy_ec);
+    STRATUM_EXPECT_FALSE(static_cast<bool>(copy_ec));
+
+    const fs::path scene_path = work_citadel / "scenes" / "level1_courtyard.stscene";
+    STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+
+    {
+        // Register the Aether Citadel custom material node ("AetherRelicGlow") cleanly for the test scope
+        // so both EditorApp and AuthoringSession load the real unmodified level1_courtyard.stscene!
+        struct ScopedAetherRelicGlowNode {
+            bool owned = false;
+            ScopedAetherRelicGlowNode() {
+                auto& reg = stratum::scene::global_custom_material_node_registry();
+                if (!reg.has_node("AetherRelicGlow")) {
+                    owned = reg.register_node(
+                        "AetherRelicGlow",
+                        [](const stratum::scene::CustomMaterialNodeEvalInput& in)
+                            -> stratum::Result<stratum::scene::CustomMaterialNodeEvalOutput> {
+                            stratum::scene::CustomMaterialNodeEvalOutput out{};
+                            out.output_type = stratum::scene::MaterialPinType::Vec3;
+                            out.glsl_expr = in.input_b_glsl.empty() ? "vec3(0.32, 0.98, 1.00)" : in.input_b_glsl;
+                            out.cpu_rgb = in.cpu_b;
+                            return out;
+                        });
+                }
+            }
+            ~ScopedAetherRelicGlowNode() {
+                if (owned) {
+                    (void)stratum::scene::global_custom_material_node_registry().unregister_node("AetherRelicGlow");
+                }
+            }
+        } relic_glow_guard;
+
+        // 1. Open the SAME temp Aether Citadel scene simultaneously in Editor, MCP, and CLI
+        auto cli_rev0 = stratum::scene::read_scene_revision(scene_path);
+        STRATUM_EXPECT_TRUE(cli_rev0.has_value());
+
+        stratum::editor::EditorApp editor;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 640u;
+        ecfg.height = 360u;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        auto ed_init = editor.init(ecfg);
+        if (!ed_init) {
+            std::fprintf(stderr, "r2_aether editor.init failed: %s\n", ed_init.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(ed_init.has_value());
+        if (ed_init) {
+            STRATUM_EXPECT_EQ(editor.sync().base_revision().token, cli_rev0->token);
+        }
+
+        stratum::mcp::AuthoringSession mcp_sess;
+        stratum::mcp::AuthoringSessionConfig mcfg{};
+        mcfg.project_dir = work_citadel;
+        mcfg.scene_path = scene_path;
+        mcfg.auto_save = false;
+        auto mcp_init = mcp_sess.init(mcfg);
+        if (!mcp_init) {
+            std::fprintf(stderr, "r2_aether mcp_sess.init failed: %s\n", mcp_init.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(mcp_init.has_value());
+
+        auto q0 = mcp_sess.call_tool("scene.query", stratum::scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q0.has_value());
+        if (q0) {
+            STRATUM_EXPECT_EQ(q0->find("revision")->string_val, cli_rev0->token);
+            STRATUM_EXPECT_EQ(q0->find("disk_revision")->string_val, cli_rev0->token);
+            STRATUM_EXPECT_FALSE(q0->find("disk_diverged")->bool_val);
+        }
+
+        auto find_ent = [](const stratum::scene::SceneDocument& d, std::string_view name)
+            -> const stratum::scene::SceneEntity* {
+            for (const auto& e : d.entities) {
+                if (e.name == name) return &e;
+            }
+            return nullptr;
+        };
+
+        // 2. Editor makes a dirty local edit on JadeCrystal (unsaved)
+        {
+            stratum::scene::JsonValue args = stratum::scene::JsonValue::make_object();
+            stratum::scene::JsonValue ops = stratum::scene::JsonValue::make_array();
+            stratum::scene::JsonValue op = stratum::scene::JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", "JadeCrystal");
+            op.set("field", "pos");
+            stratum::scene::JsonValue pos_arr = stratum::scene::JsonValue::make_array();
+            pos_arr.push_back(2.5);
+            pos_arr.push_back(3.0);
+            pos_arr.push_back(-1.5);
+            op.set("value", std::move(pos_arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            STRATUM_EXPECT_TRUE(editor.apply_scene_patch(args).has_value());
+            STRATUM_EXPECT_TRUE(editor.sync().is_dirty());
+        }
+
+        // 3. CLI adds CourtyardLantern via real subprocess with --expected-revision <rev0> -> succeeds!
+        std::string cli_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "add", scene_path.string(),
+            "--name", "CourtyardLantern",
+            "--mesh", "proc://cylinder",
+            "--pos", "3,1.5,2",
+            "--expected-revision", cli_rev0->token
+        }, work_citadel, &cli_out), 0);
+        auto rev1 = stratum::scene::read_scene_revision(scene_path);
+        STRATUM_EXPECT_TRUE(rev1.has_value());
+        STRATUM_EXPECT_NE(rev1->token, cli_rev0->token);
+
+        // Stale CLI CAS with rev0 is rejected cleanly (non-zero exit)
+        std::string stale_cli_out;
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_CLI_BIN, "set", scene_path.string(),
+            "CourtyardBarricade", "pos", "0,5,0",
+            "--expected-revision", cli_rev0->token
+        }, work_citadel, &stale_cli_out), 0);
+
+        // 4. MCP observes disk_diverged == true, fails under policy="fail", then 3-way merges on CourtyardBarricade!
+        auto q1 = mcp_sess.call_tool("scene.query", stratum::scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q1.has_value());
+        STRATUM_EXPECT_TRUE(q1->find("disk_diverged")->bool_val);
+        STRATUM_EXPECT_EQ(q1->find("disk_revision")->string_val, rev1->token);
+
+        auto make_mcp_patch = [](std::string_view ent, double x, double y, double z,
+                                 std::string_view expected_rev, std::string_view policy) {
+            stratum::scene::JsonValue args = stratum::scene::JsonValue::make_object();
+            stratum::scene::JsonValue ops = stratum::scene::JsonValue::make_array();
+            stratum::scene::JsonValue op = stratum::scene::JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", ent);
+            op.set("field", "pos");
+            stratum::scene::JsonValue pos_arr = stratum::scene::JsonValue::make_array();
+            pos_arr.push_back(x);
+            pos_arr.push_back(y);
+            pos_arr.push_back(z);
+            op.set("value", std::move(pos_arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            args.set("expected_revision", expected_rev);
+            args.set("conflict_policy", policy);
+            args.set("save", true);
+            return args;
+        };
+
+        auto mcp_fail = mcp_sess.call_tool(
+            "scene.patch", make_mcp_patch("CourtyardBarricade", -4.0, 1.0, 3.0, cli_rev0->token, "fail"));
+        if (!mcp_fail) {
+            std::fprintf(stderr, "r2_aether mcp_fail error: %s\n", mcp_fail.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(mcp_fail.has_value());
+        if (mcp_fail) {
+            STRATUM_EXPECT_FALSE(mcp_fail->find("ok")->bool_val);
+            STRATUM_EXPECT_EQ(mcp_fail->find("code")->string_val, std::string("conflict"));
+        }
+
+        auto mcp_merge = mcp_sess.call_tool(
+            "scene.patch", make_mcp_patch("CourtyardBarricade", -4.0, 1.0, 3.0, cli_rev0->token, "merge"));
+        if (!mcp_merge) {
+            std::fprintf(stderr, "r2_aether mcp_merge error: %s\n", mcp_merge.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(mcp_merge.has_value());
+        if (mcp_merge) {
+            STRATUM_EXPECT_TRUE(mcp_merge->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(mcp_merge->find("merged")->bool_val);
+        }
+
+        // 5. Editor polls disk -> 3-way merges CLI's CourtyardLantern + MCP's CourtyardBarricade + Editor's JadeCrystal!
+        auto epoll = editor.poll_disk_changes();
+        if (!epoll) {
+            std::fprintf(stderr, "r2_aether editor.poll_disk_changes error: %s\n", epoll.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(epoll.has_value() && *epoll);
+        STRATUM_EXPECT_FALSE(editor.has_sync_conflict());
+        STRATUM_EXPECT_TRUE(editor.sync().last_poll_merged());
+        STRATUM_EXPECT_TRUE(editor.save_scene().has_value());
+
+        auto after_all = stratum::scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(after_all.has_value());
+        if (after_all) {
+            STRATUM_EXPECT_TRUE(find_ent(*after_all, "CourtyardLantern") != nullptr);
+            STRATUM_EXPECT_NEAR(find_ent(*after_all, "JadeCrystal")->pos.x, 2.5f, 1e-4f);
+            STRATUM_EXPECT_NEAR(find_ent(*after_all, "CourtyardBarricade")->pos.x, -4.0f, 1e-4f);
+        }
+
+        // 6. Overlapping conflict between Editor & MCP on JadeCrystal.pos -> Conflict -> ApplyMerged resolution!
+        {
+            stratum::scene::JsonValue args = stratum::scene::JsonValue::make_object();
+            stratum::scene::JsonValue ops = stratum::scene::JsonValue::make_array();
+            stratum::scene::JsonValue op = stratum::scene::JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", "JadeCrystal");
+            op.set("field", "pos");
+            stratum::scene::JsonValue pos_arr = stratum::scene::JsonValue::make_array();
+            pos_arr.push_back(8.0);
+            pos_arr.push_back(3.0);
+            pos_arr.push_back(-1.5);
+            op.set("value", std::move(pos_arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            STRATUM_EXPECT_TRUE(editor.apply_scene_patch(args).has_value());
+        }
+
+        const std::string cur_disk_rev = stratum::scene::read_scene_revision(scene_path)->token;
+        auto mcp_force = mcp_sess.call_tool(
+            "scene.patch", make_mcp_patch("JadeCrystal", -8.0, 3.0, -1.5, cur_disk_rev, "force"));
+        if (!mcp_force) {
+            std::fprintf(stderr, "r2_aether mcp_force error: %s\n", mcp_force.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(mcp_force.has_value());
+        if (mcp_force) {
+            STRATUM_EXPECT_TRUE(mcp_force->find("applied")->bool_val);
+        }
+
+        stratum::Status ed_save_conflict = editor.save_scene(false);
+        STRATUM_EXPECT_FALSE(ed_save_conflict.has_value());
+        STRATUM_EXPECT_EQ(ed_save_conflict.error().code, stratum::ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(editor.has_sync_conflict());
+        STRATUM_EXPECT_NEAR(find_ent(editor.scene_doc(), "JadeCrystal")->pos.x, 8.0f, 1e-4f);
+
+        STRATUM_EXPECT_TRUE(editor.resolve_conflict(stratum::editor::ConflictResolution::ApplyMerged).has_value());
+        STRATUM_EXPECT_FALSE(editor.has_sync_conflict());
+        STRATUM_EXPECT_TRUE(editor.save_scene().has_value());
+
+        auto final_doc = stratum::scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(final_doc.has_value());
+        STRATUM_EXPECT_TRUE(stratum::scene::validate_scene(*final_doc).has_value());
+        STRATUM_EXPECT_NEAR(find_ent(*final_doc, "JadeCrystal")->pos.x, 8.0f, 1e-4f);
+
+        // Verify zero leftover lock/temp files in scenes/
+        for (const auto& entry : fs::directory_iterator(work_citadel / "scenes")) {
+            const std::string fn = entry.path().filename().string();
+            STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+            STRATUM_EXPECT_TRUE(fn.find(".tmp") == std::string::npos);
+        }
+
+        mcp_sess.shutdown();
+        editor.shutdown();
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
