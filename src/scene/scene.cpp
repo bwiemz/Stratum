@@ -1292,6 +1292,60 @@ private:
         });
     }
 
+    Status parse_atmosphere(SceneAtmosphere& at) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "planet_radius_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.planet_radius_km = *v; }
+            else if (key == "atmosphere_height_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.atmosphere_height_km = *v; }
+            else if (key == "rayleigh_scattering_km") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); at.rayleigh_scattering_km = *v; }
+            else if (key == "rayleigh_scale_height_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.rayleigh_scale_height_km = *v; }
+            else if (key == "mie_scattering_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.mie_scattering_km = *v; }
+            else if (key == "mie_absorption_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.mie_absorption_km = *v; }
+            else if (key == "mie_scale_height_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.mie_scale_height_km = *v; }
+            else if (key == "mie_anisotropy") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.mie_anisotropy = *v; }
+            else if (key == "ozone_absorption_km") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); at.ozone_absorption_km = *v; }
+            else if (key == "ozone_center_altitude_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.ozone_center_altitude_km = *v; }
+            else if (key == "ozone_half_width_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.ozone_half_width_km = *v; }
+            else if (key == "ground_albedo") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); at.ground_albedo = *v; }
+            else if (key == "sun_angular_radius_deg") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.sun_angular_radius_deg = *v; }
+            else if (key == "sun_illuminance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.sun_illuminance = *v; }
+            else if (key == "aerial_perspective_strength") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.aerial_perspective_strength = *v; }
+            else if (key == "multi_scattering_factor") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.multi_scattering_factor = *v; }
+            else if (key == "aerial_max_distance_km") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.aerial_max_distance_km = *v; }
+            else if (key == "sun_elevation_deg") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.sun_elevation_deg = *v; }
+            else if (key == "sun_azimuth_deg") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); at.sun_azimuth_deg = *v; }
+            else if (key == "drive_directional_sun") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); at.drive_directional_sun = *v; }
+            else if (key == "enabled") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); at.enabled = *v; }
+            else { return fail("Unknown atmosphere field: " + key); }
+            return {};
+        });
+    }
+
+    Status parse_volumetric_clouds(SceneVolumetricClouds& vc) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "altitude_bottom_m") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.altitude_bottom_m = *v; }
+            else if (key == "altitude_top_m") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.altitude_top_m = *v; }
+            else if (key == "coverage") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.coverage = *v; }
+            else if (key == "density") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.density = *v; }
+            else if (key == "silver_lining_g0") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.silver_lining_g0 = *v; }
+            else if (key == "silver_lining_g1") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.silver_lining_g1 = *v; }
+            else if (key == "phase_blend") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.phase_blend = *v; }
+            else if (key == "powder_strength") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.powder_strength = *v; }
+            else if (key == "multi_scatter_atten") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.multi_scatter_atten = *v; }
+            else if (key == "multi_scatter_contrib") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.multi_scatter_contrib = *v; }
+            else if (key == "multi_scatter_eccen") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.multi_scatter_eccen = *v; }
+            else if (key == "wind_velocity") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); vc.wind_velocity = *v; }
+            else if (key == "shadow_strength") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.shadow_strength = *v; }
+            else if (key == "shape_scale") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.shape_scale = *v; }
+            else if (key == "detail_scale") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.detail_scale = *v; }
+            else if (key == "weather_scale") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.weather_scale = *v; }
+            else if (key == "temporal_blend") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); vc.temporal_blend = *v; }
+            else if (key == "noise_seed") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); vc.noise_seed = *v; }
+            else if (key == "enabled") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); vc.enabled = *v; }
+            else { return fail("Unknown volumetric_clouds field: " + key); }
+            return {};
+        });
+    }
+
     Status parse_nav_obstacle(SceneNavObstacle& no) {
         return parse_block([&](const std::string& key) -> Status {
             if (key == "shape") {
@@ -2291,6 +2345,14 @@ private:
                 SceneHair hr;
                 if (auto st = parse_hair(hr); !st) return st;
                 ent.hair = std::move(hr);
+            } else if (key == "atmosphere") {
+                SceneAtmosphere at;
+                if (auto st = parse_atmosphere(at); !st) return st;
+                ent.atmosphere = at;
+            } else if (key == "volumetric_clouds") {
+                SceneVolumetricClouds vc;
+                if (auto st = parse_volumetric_clouds(vc); !st) return st;
+                ent.volumetric_clouds = vc;
             } else if (key == "nav_obstacle") {
                 SceneNavObstacle no;
                 if (auto st = parse_nav_obstacle(no); !st) return st;
@@ -2839,6 +2901,56 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
             << ", visible: " << (hr.visible ? "true" : "false")
             << ", cast_shadows: " << (hr.cast_shadows ? "true" : "false")
             << ", enabled: " << (hr.enabled ? "true" : "false") << " }\n";
+    }
+    if (e.atmosphere) {
+        const SceneAtmosphere& at = *e.atmosphere;
+        out << inner << "atmosphere: { planet_radius_km: " << format_float(at.planet_radius_km)
+            << ", atmosphere_height_km: " << format_float(at.atmosphere_height_km)
+            << ", rayleigh_scattering_km: [" << format_float(at.rayleigh_scattering_km.x) << ", "
+            << format_float(at.rayleigh_scattering_km.y) << ", " << format_float(at.rayleigh_scattering_km.z) << "]"
+            << ", rayleigh_scale_height_km: " << format_float(at.rayleigh_scale_height_km)
+            << ", mie_scattering_km: " << format_float(at.mie_scattering_km)
+            << ", mie_absorption_km: " << format_float(at.mie_absorption_km)
+            << ", mie_scale_height_km: " << format_float(at.mie_scale_height_km)
+            << ", mie_anisotropy: " << format_float(at.mie_anisotropy)
+            << ", ozone_absorption_km: [" << format_float(at.ozone_absorption_km.x) << ", "
+            << format_float(at.ozone_absorption_km.y) << ", " << format_float(at.ozone_absorption_km.z) << "]"
+            << ", ozone_center_altitude_km: " << format_float(at.ozone_center_altitude_km)
+            << ", ozone_half_width_km: " << format_float(at.ozone_half_width_km)
+            << ", ground_albedo: [" << format_float(at.ground_albedo.x) << ", "
+            << format_float(at.ground_albedo.y) << ", " << format_float(at.ground_albedo.z) << "]"
+            << ", sun_angular_radius_deg: " << format_float(at.sun_angular_radius_deg)
+            << ", sun_illuminance: " << format_float(at.sun_illuminance)
+            << ", aerial_perspective_strength: " << format_float(at.aerial_perspective_strength)
+            << ", multi_scattering_factor: " << format_float(at.multi_scattering_factor)
+            << ", aerial_max_distance_km: " << format_float(at.aerial_max_distance_km)
+            << ", sun_elevation_deg: " << format_float(at.sun_elevation_deg)
+            << ", sun_azimuth_deg: " << format_float(at.sun_azimuth_deg)
+            << ", drive_directional_sun: " << (at.drive_directional_sun ? "true" : "false")
+            << ", enabled: " << (at.enabled ? "true" : "false") << " }\n";
+    }
+    if (e.volumetric_clouds) {
+        const SceneVolumetricClouds& vc = *e.volumetric_clouds;
+        out << inner << "volumetric_clouds: { altitude_bottom_m: " << format_float(vc.altitude_bottom_m)
+            << ", altitude_top_m: " << format_float(vc.altitude_top_m)
+            << ", coverage: " << format_float(vc.coverage)
+            << ", density: " << format_float(vc.density)
+            << ", silver_lining_g0: " << format_float(vc.silver_lining_g0)
+            << ", silver_lining_g1: " << format_float(vc.silver_lining_g1)
+            << ", phase_blend: " << format_float(vc.phase_blend)
+            << ", powder_strength: " << format_float(vc.powder_strength)
+            << ", multi_scatter_atten: " << format_float(vc.multi_scatter_atten)
+            << ", multi_scatter_contrib: " << format_float(vc.multi_scatter_contrib)
+            << ", multi_scatter_eccen: " << format_float(vc.multi_scatter_eccen)
+            << ", wind_velocity: [" << format_float(vc.wind_velocity.x) << ", "
+            << format_float(vc.wind_velocity.y) << ", " << format_float(vc.wind_velocity.z) << "]"
+            << ", shadow_strength: " << format_float(vc.shadow_strength)
+            << ", shape_scale: " << format_float(vc.shape_scale)
+            << ", detail_scale: " << format_float(vc.detail_scale)
+            << ", weather_scale: " << format_float(vc.weather_scale)
+            << ", temporal_blend: " << format_float(vc.temporal_blend)
+            << ", noise_seed: " << vc.noise_seed
+            << ", enabled: " << (vc.enabled ? "true" : "false") << " }\n";
     }
     if (e.nav_obstacle) {
         const SceneNavObstacle& no = *e.nav_obstacle;
@@ -3513,6 +3625,56 @@ JsonValue entity_to_json(const SceneEntity& e) {
         hrj.set("cast_shadows", hr.cast_shadows);
         hrj.set("enabled", hr.enabled);
         ej.set("hair", std::move(hrj));
+    }
+    if (e.atmosphere) {
+        const SceneAtmosphere& at = *e.atmosphere;
+        JsonValue atj = JsonValue::make_object();
+        atj.set("planet_radius_km", at.planet_radius_km);
+        atj.set("atmosphere_height_km", at.atmosphere_height_km);
+        atj.set("rayleigh_scattering_km", f3_to_json(at.rayleigh_scattering_km));
+        atj.set("rayleigh_scale_height_km", at.rayleigh_scale_height_km);
+        atj.set("mie_scattering_km", at.mie_scattering_km);
+        atj.set("mie_absorption_km", at.mie_absorption_km);
+        atj.set("mie_scale_height_km", at.mie_scale_height_km);
+        atj.set("mie_anisotropy", at.mie_anisotropy);
+        atj.set("ozone_absorption_km", f3_to_json(at.ozone_absorption_km));
+        atj.set("ozone_center_altitude_km", at.ozone_center_altitude_km);
+        atj.set("ozone_half_width_km", at.ozone_half_width_km);
+        atj.set("ground_albedo", f3_to_json(at.ground_albedo));
+        atj.set("sun_angular_radius_deg", at.sun_angular_radius_deg);
+        atj.set("sun_illuminance", at.sun_illuminance);
+        atj.set("aerial_perspective_strength", at.aerial_perspective_strength);
+        atj.set("multi_scattering_factor", at.multi_scattering_factor);
+        atj.set("aerial_max_distance_km", at.aerial_max_distance_km);
+        atj.set("sun_elevation_deg", at.sun_elevation_deg);
+        atj.set("sun_azimuth_deg", at.sun_azimuth_deg);
+        atj.set("drive_directional_sun", at.drive_directional_sun);
+        atj.set("enabled", at.enabled);
+        ej.set("atmosphere", std::move(atj));
+    }
+    if (e.volumetric_clouds) {
+        const SceneVolumetricClouds& vc = *e.volumetric_clouds;
+        JsonValue vcj = JsonValue::make_object();
+        vcj.set("altitude_bottom_m", vc.altitude_bottom_m);
+        vcj.set("altitude_top_m", vc.altitude_top_m);
+        vcj.set("coverage", vc.coverage);
+        vcj.set("density", vc.density);
+        vcj.set("silver_lining_g0", vc.silver_lining_g0);
+        vcj.set("silver_lining_g1", vc.silver_lining_g1);
+        vcj.set("phase_blend", vc.phase_blend);
+        vcj.set("powder_strength", vc.powder_strength);
+        vcj.set("multi_scatter_atten", vc.multi_scatter_atten);
+        vcj.set("multi_scatter_contrib", vc.multi_scatter_contrib);
+        vcj.set("multi_scatter_eccen", vc.multi_scatter_eccen);
+        vcj.set("wind_velocity", f3_to_json(vc.wind_velocity));
+        vcj.set("shadow_strength", vc.shadow_strength);
+        vcj.set("shape_scale", vc.shape_scale);
+        vcj.set("detail_scale", vc.detail_scale);
+        vcj.set("weather_scale", vc.weather_scale);
+        vcj.set("temporal_blend", vc.temporal_blend);
+        vcj.set("noise_seed", vc.noise_seed);
+        vcj.set("enabled", vc.enabled);
+        ej.set("volumetric_clouds", std::move(vcj));
     }
     if (e.nav_obstacle) {
         JsonValue noj = JsonValue::make_object();
@@ -4223,6 +4385,88 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = hrj->find("cast_shadows"); v && v->is_bool()) hr.cast_shadows = v->bool_val;
         if (const auto* v = hrj->find("enabled"); v && v->is_bool()) hr.enabled = v->bool_val;
         e.hair = std::move(hr);
+    }
+    if (const auto* atj = ej.find("atmosphere"); atj && atj->is_object()) {
+        SceneAtmosphere at{};
+        auto read_f = [&](const char* k, float& dst) -> Status {
+            if (const auto* v = atj->find(k)) {
+                auto r = json_to_f1(v, std::string("atmosphere.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        auto read_f3 = [&](const char* k, Float3& dst) -> Status {
+            if (const auto* v = atj->find(k)) {
+                auto r = json_to_f3(v, std::string("atmosphere.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        if (auto st = read_f("planet_radius_km", at.planet_radius_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("atmosphere_height_km", at.atmosphere_height_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("rayleigh_scattering_km", at.rayleigh_scattering_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("rayleigh_scale_height_km", at.rayleigh_scale_height_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("mie_scattering_km", at.mie_scattering_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("mie_absorption_km", at.mie_absorption_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("mie_scale_height_km", at.mie_scale_height_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("mie_anisotropy", at.mie_anisotropy); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("ozone_absorption_km", at.ozone_absorption_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("ozone_center_altitude_km", at.ozone_center_altitude_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("ozone_half_width_km", at.ozone_half_width_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("ground_albedo", at.ground_albedo); !st) return std::unexpected(st.error());
+        if (auto st = read_f("sun_angular_radius_deg", at.sun_angular_radius_deg); !st) return std::unexpected(st.error());
+        if (auto st = read_f("sun_illuminance", at.sun_illuminance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("aerial_perspective_strength", at.aerial_perspective_strength); !st) return std::unexpected(st.error());
+        if (auto st = read_f("multi_scattering_factor", at.multi_scattering_factor); !st) return std::unexpected(st.error());
+        if (auto st = read_f("aerial_max_distance_km", at.aerial_max_distance_km); !st) return std::unexpected(st.error());
+        if (auto st = read_f("sun_elevation_deg", at.sun_elevation_deg); !st) return std::unexpected(st.error());
+        if (auto st = read_f("sun_azimuth_deg", at.sun_azimuth_deg); !st) return std::unexpected(st.error());
+        if (const auto* v = atj->find("drive_directional_sun"); v && v->is_bool()) at.drive_directional_sun = v->bool_val;
+        if (const auto* v = atj->find("enabled"); v && v->is_bool()) at.enabled = v->bool_val;
+        e.atmosphere = at;
+    }
+    if (const auto* vcj = ej.find("volumetric_clouds"); vcj && vcj->is_object()) {
+        SceneVolumetricClouds vc{};
+        auto read_f = [&](const char* k, float& dst) -> Status {
+            if (const auto* v = vcj->find(k)) {
+                auto r = json_to_f1(v, std::string("volumetric_clouds.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        auto read_f3 = [&](const char* k, Float3& dst) -> Status {
+            if (const auto* v = vcj->find(k)) {
+                auto r = json_to_f3(v, std::string("volumetric_clouds.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        if (auto st = read_f("altitude_bottom_m", vc.altitude_bottom_m); !st) return std::unexpected(st.error());
+        if (auto st = read_f("altitude_top_m", vc.altitude_top_m); !st) return std::unexpected(st.error());
+        if (auto st = read_f("coverage", vc.coverage); !st) return std::unexpected(st.error());
+        if (auto st = read_f("density", vc.density); !st) return std::unexpected(st.error());
+        if (auto st = read_f("silver_lining_g0", vc.silver_lining_g0); !st) return std::unexpected(st.error());
+        if (auto st = read_f("silver_lining_g1", vc.silver_lining_g1); !st) return std::unexpected(st.error());
+        if (auto st = read_f("phase_blend", vc.phase_blend); !st) return std::unexpected(st.error());
+        if (auto st = read_f("powder_strength", vc.powder_strength); !st) return std::unexpected(st.error());
+        if (auto st = read_f("multi_scatter_atten", vc.multi_scatter_atten); !st) return std::unexpected(st.error());
+        if (auto st = read_f("multi_scatter_contrib", vc.multi_scatter_contrib); !st) return std::unexpected(st.error());
+        if (auto st = read_f("multi_scatter_eccen", vc.multi_scatter_eccen); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("wind_velocity", vc.wind_velocity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("shadow_strength", vc.shadow_strength); !st) return std::unexpected(st.error());
+        if (auto st = read_f("shape_scale", vc.shape_scale); !st) return std::unexpected(st.error());
+        if (auto st = read_f("detail_scale", vc.detail_scale); !st) return std::unexpected(st.error());
+        if (auto st = read_f("weather_scale", vc.weather_scale); !st) return std::unexpected(st.error());
+        if (auto st = read_f("temporal_blend", vc.temporal_blend); !st) return std::unexpected(st.error());
+        if (const auto* v = vcj->find("noise_seed"); v && v->is_number() && v->number_val >= 0.0) {
+            vc.noise_seed = static_cast<uint32_t>(v->number_val);
+        }
+        if (const auto* v = vcj->find("enabled"); v && v->is_bool()) vc.enabled = v->bool_val;
+        e.volumetric_clouds = vc;
     }
     if (const auto* noj = ej.find("nav_obstacle"); noj && noj->is_object()) {
         SceneNavObstacle no;
@@ -5470,6 +5714,32 @@ Status validate_scene(const SceneDocument& doc) {
                 hr.solver_iterations == 0u || hr.solver_iterations > 16u) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                                                   "Invalid hair parameters on entity: " + e.name));
+            }
+        }
+        if (e.atmosphere) {
+            const SceneAtmosphere& at = *e.atmosphere;
+            if (!std::isfinite(at.planet_radius_km) || at.planet_radius_km < 100.0f ||
+                !std::isfinite(at.atmosphere_height_km) || at.atmosphere_height_km < 10.0f ||
+                !is_finite_f3(at.rayleigh_scattering_km) || !is_finite_f3(at.ozone_absorption_km) ||
+                !is_finite_f3(at.ground_albedo) ||
+                !std::isfinite(at.rayleigh_scale_height_km) || at.rayleigh_scale_height_km <= 0.0f ||
+                !std::isfinite(at.mie_scale_height_km) || at.mie_scale_height_km <= 0.0f ||
+                !std::isfinite(at.mie_anisotropy) || at.mie_anisotropy < -0.99f || at.mie_anisotropy > 0.99f ||
+                !std::isfinite(at.sun_elevation_deg) || !std::isfinite(at.sun_azimuth_deg)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid atmosphere parameters on entity: " + e.name));
+            }
+        }
+        if (e.volumetric_clouds) {
+            const SceneVolumetricClouds& vc = *e.volumetric_clouds;
+            if (!std::isfinite(vc.altitude_bottom_m) || vc.altitude_bottom_m <= 0.0f ||
+                !std::isfinite(vc.altitude_top_m) || vc.altitude_top_m <= vc.altitude_bottom_m ||
+                !std::isfinite(vc.coverage) || vc.coverage < 0.0f || vc.coverage > 1.0f ||
+                !std::isfinite(vc.density) || vc.density < 0.0f ||
+                !is_finite_f3(vc.wind_velocity) ||
+                !std::isfinite(vc.shadow_strength) || vc.shadow_strength < 0.0f || vc.shadow_strength > 1.0f) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid volumetric_clouds parameters on entity: " + e.name));
             }
         }
         if (e.nav_obstacle) {

@@ -44,6 +44,18 @@ target_link_libraries(test_upscaler_cpu
 
 add_test(NAME test_upscaler_cpu COMMAND test_upscaler_cpu)
 
+add_executable(test_atmosphere_cpu
+    test_atmosphere_cpu.cpp
+)
+
+target_link_libraries(test_atmosphere_cpu
+    PRIVATE
+        stratum_lighting_core
+        stratum_scene
+)
+
+add_test(NAME test_atmosphere_cpu COMMAND test_atmosphere_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp

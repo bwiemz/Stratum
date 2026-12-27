@@ -319,6 +319,40 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
         }
     }
 
+    for (const scene::AtmosphereTrack& tr : doc_.atmosphere_tracks) {
+        auto ev = scene::evaluate_atmosphere_track(tr, time_sec);
+        if (!ev) continue;
+        const ecs::Entity ent = resolve_entity(world, entity_map, tr.target_entity);
+        if (!ent.is_valid() || !world.is_alive(ent)) continue;
+        if (auto* at = world.get<ecs::AtmosphereComponent>(ent)) {
+            at->sun_elevation_deg = ev->sun_elevation_deg;
+            at->sun_azimuth_deg = ev->sun_azimuth_deg;
+            at->aerial_perspective_strength = ev->aerial_perspective_strength;
+            at->drive_directional_sun = true;
+        }
+        if (auto* vc = world.get<ecs::VolumetricCloudComponent>(ent)) {
+            vc->coverage = ev->cloud_coverage;
+            vc->wind_velocity = ev->cloud_wind;
+        }
+        // Also drive DirectionalLightComponent on target entity (or first directional light in world)
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float el = std::clamp(ev->sun_elevation_deg, -89.9f, 89.9f) * kDegToRad;
+        const float az = ev->sun_azimuth_deg * kDegToRad;
+        const float cos_el = std::cos(el);
+        const Vec3 light_dir = normalize(Vec3(-cos_el * std::sin(az), -std::sin(el), -cos_el * std::cos(az)));
+        if (auto* dl = world.get<ecs::DirectionalLightComponent>(ent)) {
+            dl->direction = light_dir.to_float3();
+        } else {
+            bool updated_sun = false;
+            world.each<ecs::DirectionalLightComponent>([&](ecs::Entity, ecs::DirectionalLightComponent& dl) {
+                if (!updated_sun) {
+                    dl.direction = light_dir.to_float3();
+                    updated_sun = true;
+                }
+            });
+        }
+    }
+
     if (apply_camera && doc_.has_camera_control()) {
         apply_camera_at(world, entity_map, time_sec);
     }

@@ -547,6 +547,54 @@ struct HairComponent {
     uint64_t gpu_state_revision = 0u;
 };
 
+// Rank 32 Hillaire (2020) Physical Sky-Atmosphere LUT parameters (trivially copyable POD).
+struct AtmosphereComponent {
+    float planet_radius_km = 6360.0f;
+    float atmosphere_height_km = 100.0f;
+    Float3 rayleigh_scattering_km{5.802e-3f, 13.558e-3f, 33.100e-3f};
+    float rayleigh_scale_height_km = 8.0f;
+    float mie_scattering_km = 3.996e-3f;
+    float mie_absorption_km = 0.440e-3f;
+    float mie_scale_height_km = 1.2f;
+    float mie_anisotropy = 0.80f;
+    Float3 ozone_absorption_km{0.650e-3f, 1.881e-3f, 0.085e-3f};
+    float ozone_center_altitude_km = 25.0f;
+    float ozone_half_width_km = 15.0f;
+    Float3 ground_albedo{0.30f, 0.30f, 0.30f};
+    float sun_angular_radius_deg = 0.545f;
+    float sun_illuminance = 16.0f;
+    float aerial_perspective_strength = 1.0f;
+    float multi_scattering_factor = 1.0f;
+    float aerial_max_distance_km = 32.0f;
+    float sun_elevation_deg = 42.0f;
+    float sun_azimuth_deg = 215.0f;
+    bool drive_directional_sun = false; // If true, sun_elevation/azimuth drive scene DirectionalLightComponent
+    bool enabled = true;
+};
+
+// Rank 32 Temporal Multi-Scattering Volumetric Cloud Layer parameters (trivially copyable POD).
+struct VolumetricCloudComponent {
+    float altitude_bottom_m = 1400.0f;
+    float altitude_top_m = 4000.0f;
+    float coverage = 0.52f;
+    float density = 0.042f;
+    float silver_lining_g0 = 0.78f;
+    float silver_lining_g1 = -0.32f;
+    float phase_blend = 0.68f;
+    float powder_strength = 0.82f;
+    float multi_scatter_atten = 0.50f;
+    float multi_scatter_contrib = 0.55f;
+    float multi_scatter_eccen = 0.50f;
+    Float3 wind_velocity{18.0f, 0.0f, 9.0f};
+    float shadow_strength = 0.65f;
+    float shape_scale = 1.0f;
+    float detail_scale = 4.0f;
+    float weather_scale = 1.0f;
+    float temporal_blend = 0.90f;
+    uint32_t noise_seed = 1337u;
+    bool enabled = true;
+};
+
 // Cleanly attaches `child` under `parent` (creating HierarchyComponent if needed),
 // unlinking from any previous parent first and preventing self-parenting.
 void attach_child(World& world, Entity child, Entity parent);

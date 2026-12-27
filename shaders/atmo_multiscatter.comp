@@ -1,0 +1,200 @@
+#version 460
+
+// Hillaire (EGSR 2020) Production Sky-Atmosphere: Multi-Scattering LUT (32x32)
+// Integrates 64 Fibonacci-sphere directions per texel via shared-memory reduction
+// to evaluate infinite-order isotropic multi-scattering transfer Psi_ms = L_2nd / (1 - f_ms).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 64) in;
+
+layout(std140, set = 0, binding = 0) uniform AtmosphereUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 inv_unjittered_vp;
+    mat4 prev_view_proj;
+    mat4 cloud_shadow_vp;
+
+    vec4 camera_pos_near;
+    vec4 camera_fwd_far;
+    vec4 sun_to_sky_dir_rad;
+    vec4 sun_color_illuminance;
+
+    vec4 planet_atmo_params;
+    vec4 rayleigh_scat_h;
+    vec4 mie_params;
+    vec4 ozone_abs_center;
+    vec4 ground_albedo_ozone_hw;
+    vec4 aerial_params;
+
+    vec4 cloud_layer_params;
+    vec4 cloud_phase_params;
+    vec4 cloud_ms_params;
+    vec4 cloud_wind_scale;
+    vec4 cloud_detail_params;
+    vec4 ambient_sky_tint;
+
+    uvec4 dims_flags;
+    uvec4 frame_flags;
+} atmo;
+
+layout(set = 0, binding = 1) uniform sampler2D transmittance_lut;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D multiscatter_lut;
+
+shared vec3 sh_l2nd[64];
+shared vec3 sh_fms[64];
+
+const float PI = 3.14159265359;
+
+float safe_sqrt(float x) {
+    return sqrt(max(x, 0.0));
+}
+
+float ray_sphere_intersect_nearest(vec3 ro, vec3 rd, float radius) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    float sd = sqrt(disc);
+    float t0 = -b - sd;
+    float t1 = -b + sd;
+    if (t1 < 0.0) {
+        return -1.0;
+    }
+    return (t0 >= 0.0) ? t0 : t1;
+}
+
+vec2 transmittance_uv_from_rmu(float r_km, float mu) {
+    float rb = atmo.planet_atmo_params.x;
+    float rt = atmo.planet_atmo_params.y;
+    float r = clamp(r_km, rb, rt);
+    float m = clamp(mu, -1.0, 1.0);
+
+    float H = safe_sqrt(rt * rt - rb * rb);
+    float rho = safe_sqrt(r * r - rb * rb);
+    float disc = r * r * (m * m - 1.0) + rt * rt;
+    float d = max(0.0, -r * m + safe_sqrt(disc));
+
+    float d_min = rt - r;
+    float d_max = rho + H;
+    float x_mu = (d_max > d_min + 1e-6) ? ((d - d_min) / (d_max - d_min)) : 0.0;
+    float x_r = (H > 1e-6) ? (rho / H) : 0.0;
+    return clamp(vec2(x_mu, x_r), vec2(0.0), vec2(1.0));
+}
+
+vec3 sample_transmittance(float r_km, float mu) {
+    vec2 uv = transmittance_uv_from_rmu(r_km, mu);
+    return texture(transmittance_lut, uv).rgb;
+}
+
+void medium_at_altitude(float h_km, out vec3 sigma_s, out vec3 sigma_t) {
+    float h = max(h_km, 0.0);
+    float d_r = exp(-h / max(atmo.rayleigh_scat_h.w, 1e-3));
+    float d_m = exp(-h / max(atmo.mie_params.z, 1e-3));
+    float d_o = max(0.0, 1.0 - abs(h - atmo.ozone_abs_center.w) / max(atmo.ground_albedo_ozone_hw.w, 1e-3));
+
+    vec3 sr = atmo.rayleigh_scat_h.rgb * d_r;
+    float sm = atmo.mie_params.x * d_m;
+    float am = atmo.mie_params.y * d_m;
+    vec3 ao = atmo.ozone_abs_center.rgb * d_o;
+
+    sigma_s = sr + vec3(sm);
+    sigma_t = sr + vec3(sm + am) + ao;
+}
+
+void main() {
+    ivec2 sz = imageSize(multiscatter_lut);
+    ivec2 px = ivec2(gl_WorkGroupID.xy);
+    uint idx = gl_LocalInvocationID.z;
+
+    float rb = atmo.planet_atmo_params.x;
+    float rt = atmo.planet_atmo_params.y;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float sun_cos = clamp(uv.x * 2.0 - 1.0, -1.0, 1.0);
+    float r_km = mix(rb + 0.02, rt - 0.02, uv.y);
+
+    vec3 ro = vec3(0.0, r_km, 0.0);
+    vec3 sun_dir = vec3(safe_sqrt(1.0 - sun_cos * sun_cos), sun_cos, 0.0);
+
+    // Uniform Fibonacci sphere direction for this invocation
+    float fi = float(idx) + 0.5;
+    float cos_theta = 1.0 - 2.0 * (fi / 64.0);
+    float sin_theta = safe_sqrt(1.0 - cos_theta * cos_theta);
+    float phi = fi * 2.39996322972865332;
+    vec3 rd = vec3(cos(phi) * sin_theta, cos_theta, sin(phi) * sin_theta);
+
+    float t_ground = ray_sphere_intersect_nearest(ro, rd, rb);
+    float t_top = ray_sphere_intersect_nearest(ro, rd, rt);
+    bool hit_ground = (t_ground >= 0.0 && (t_top < 0.0 || t_ground < t_top));
+    float t_max = hit_ground ? t_ground : max(t_top, 0.0);
+
+    vec3 l2nd = vec3(0.0);
+    vec3 fms = vec3(0.0);
+
+    if (t_max > 1e-4) {
+        const int kSteps = 20;
+        float dt = t_max / float(kSteps);
+        const float iso_phase = 1.0 / (4.0 * PI);
+        vec3 throughput = vec3(1.0);
+
+        for (int i = 0; i < kSteps; ++i) {
+            float t = (float(i) + 0.5) * dt;
+            vec3 p = ro + rd * t;
+            float rp = length(p);
+            float h_km = max(rp - rb, 0.0);
+            vec3 up = p / max(rp, 1e-4);
+
+            vec3 sigma_s;
+            vec3 sigma_t;
+            medium_at_altitude(h_km, sigma_s, sigma_t);
+
+            vec3 step_t = exp(-sigma_t * dt);
+            vec3 safe_ext = max(sigma_t, vec3(1e-6));
+
+            // Check planetary shadow toward sun
+            float t_sun_g = ray_sphere_intersect_nearest(p, sun_dir, rb);
+            vec3 T_sun = (t_sun_g >= 0.0) ? vec3(0.0) : sample_transmittance(rp, dot(up, sun_dir));
+
+            vec3 s_in = sigma_s * iso_phase * T_sun;
+            vec3 s_int = (s_in - s_in * step_t) / safe_ext;
+            l2nd += throughput * s_int;
+
+            vec3 f_in = sigma_s * iso_phase;
+            vec3 f_int = (f_in - f_in * step_t) / safe_ext;
+            fms += throughput * f_int;
+
+            throughput *= step_t;
+        }
+
+        if (hit_ground) {
+            vec3 gp = ro + rd * t_ground;
+            vec3 gn = normalize(gp);
+            float ndl = max(dot(gn, sun_dir), 0.0);
+            vec3 T_sun_g = sample_transmittance(rb + 0.01, dot(gn, sun_dir));
+            l2nd += throughput * (atmo.ground_albedo_ozone_hw.rgb / PI) * ndl * T_sun_g;
+        }
+    }
+
+    float d_omega = (4.0 * PI) / 64.0;
+    sh_l2nd[idx] = l2nd * d_omega;
+    sh_fms[idx] = fms * d_omega;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (idx < stride) {
+            sh_l2nd[idx] += sh_l2nd[idx + stride];
+            sh_fms[idx] += sh_fms[idx + stride];
+        }
+        barrier();
+    }
+
+    if (idx == 0u && px.x < sz.x && px.y < sz.y) {
+        vec3 f_clamped = clamp(sh_fms[0], vec3(0.0), vec3(0.95));
+        vec3 psi = sh_l2nd[0] / max(vec3(1.0) - f_clamped, vec3(0.05));
+        psi = clamp(psi, vec3(0.0), vec3(20.0));
+        imageStore(multiscatter_lut, px, vec4(psi, 1.0));
+    }
+}

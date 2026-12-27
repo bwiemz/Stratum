@@ -49,13 +49,14 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(float(ubo.width), float(ubo.height));
-    vec3 base_hdr = texture(hdr_input, uv).rgb;
+    vec4 base_hdr_rgba = texture(hdr_input, uv);
+    vec3 base_hdr = base_hdr_rgba.rgb;
     float depth = texture(depth_map, uv).r;
     vec4 nr = texture(normal_roughness_map, uv);
     float roughness = nr.a;
 
     if (depth >= 0.99999 || roughness >= 0.45 || ubo.post_params.w <= 0.0) {
-        imageStore(hdr_lit_output, px, vec4(base_hdr, 1.0));
+        imageStore(hdr_lit_output, px, base_hdr_rgba);
         return;
     }
 

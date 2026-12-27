@@ -55,6 +55,11 @@ struct DemoOptions {
     render::UpscalerQuality upscale_quality = render::UpscalerQuality::Quality;
     float upscale_sharpness = 0.35f;
     bool enable_cloth_hair = false;
+    bool enable_clouds = false;
+    bool sun_elevation_override = false;
+    float sun_elevation_deg = 42.0f;
+    bool cloud_coverage_override = false;
+    float cloud_coverage = 0.54f;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -105,6 +110,10 @@ void print_usage(const char* argv0) {
                  "  --upscale-quality <q> Upscale quality: native|ultra_quality|quality|balanced|performance|ultra_performance\n"
                  "  --cloth-hair          Enable Rank 31 XPBD Cloth & Hair (banners, Guardian cape, Hero hair)\n"
                  "  --no-cloth-hair       Disable Rank 31 XPBD Cloth & Hair for A/B comparison\n"
+                 "  --clouds              Enable Rank 32 Hillaire Sky-Atmosphere LUTs & Volumetric Clouds\n"
+                 "  --no-clouds           Disable Rank 32 Sky-Atmosphere & Volumetric Clouds for A/B comparison\n"
+                 "  --sun-elevation <deg> Override solar elevation in degrees (e.g. 5=sunset, 55=noon)\n"
+                 "  --cloud-coverage <c>  Override volumetric cloud coverage in [0..1] (e.g. 0.52=cumulus, 0.92=overcast)\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -185,6 +194,24 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.enable_cloth_hair = true;
         } else if (arg == "--no-cloth-hair") {
             opts.enable_cloth_hair = false;
+        } else if (arg == "--clouds") {
+            opts.enable_clouds = true;
+        } else if (arg == "--no-clouds") {
+            opts.enable_clouds = false;
+        } else if (arg == "--sun-elevation" && i + 1 < argc) {
+            try {
+                opts.sun_elevation_deg = std::clamp(std::stof(argv[++i]), -20.0f, 89.0f);
+                opts.sun_elevation_override = true;
+            } catch (...) {
+                return false;
+            }
+        } else if (arg == "--cloud-coverage" && i + 1 < argc) {
+            try {
+                opts.cloud_coverage = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+                opts.cloud_coverage_override = true;
+            } catch (...) {
+                return false;
+            }
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -402,6 +429,9 @@ int main(int argc, char** argv) {
     uint32_t ch_cloth_verts = 0u;
     uint32_t ch_hair_strands = 0u;
     float ch_ms = 0.0f;
+    bool atmo_on = false;
+    bool clouds_on = false;
+    float clouds_atmo_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -449,6 +479,8 @@ int main(int argc, char** argv) {
         cfg.upscaler_sharpness = opts.upscale_sharpness;
         cfg.upscaler_bilinear_only = opts.upscale_bilinear_only;
         cfg.enable_cloth_hair = opts.enable_cloth_hair;
+        cfg.enable_atmosphere = opts.enable_clouds;
+        cfg.enable_volumetric_clouds = opts.enable_clouds;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -463,6 +495,7 @@ int main(int argc, char** argv) {
         ecs::Entity orb_ent = ecs::Entity::null();
         ecs::Entity guardian_cape_ent = ecs::Entity::null();
         ecs::Entity hero_hair_ent = ecs::Entity::null();
+        ecs::Entity citadel_sky_ent = ecs::Entity::null();
         physics::CharacterController cc;
         Vec3 start_pos = Vec3::zero();
         Vec3 last_pos = Vec3::zero();
@@ -860,6 +893,44 @@ int main(int argc, char** argv) {
                     r.world().add_component(hero_hair_ent, hair);
                 }
                 ecs::propagate_transforms(r.world());
+            }
+
+            // Rank 32 Physical Sky-Atmosphere (Hillaire 2020 LUTs) & Temporal Multi-Scattering Volumetric Clouds
+            if (opts.enable_clouds) {
+                citadel_sky_ent = r.world().create_entity();
+                ecs::NameComponent snc{};
+                snc.set_name("CitadelSky");
+                r.world().add_component(citadel_sky_ent, snc);
+                r.world().add_component(citadel_sky_ent, ecs::TransformComponent{});
+
+                ecs::AtmosphereComponent ac{};
+                ac.sun_elevation_deg = opts.sun_elevation_override ? opts.sun_elevation_deg : 38.0f;
+                ac.sun_azimuth_deg = 172.0f; // Forward-facing behind Citadel peaks for dramatic golden-hour & silver lining
+                ac.sun_illuminance = 18.0f;
+                ac.aerial_perspective_strength = 1.15f;
+                ac.multi_scattering_factor = 1.0f;
+                ac.drive_directional_sun = true;
+                ac.enabled = true;
+                r.world().add_component(citadel_sky_ent, ac);
+
+                ecs::VolumetricCloudComponent vc{};
+                vc.altitude_bottom_m = 1350.0f;
+                vc.altitude_top_m = 3900.0f;
+                vc.coverage = opts.cloud_coverage_override ? opts.cloud_coverage : 0.54f;
+                vc.density = 0.044f;
+                vc.silver_lining_g0 = 0.78f;
+                vc.silver_lining_g1 = -0.32f;
+                vc.powder_strength = 0.85f;
+                vc.wind_velocity = {26.0f, 0.0f, 12.0f};
+                vc.shadow_strength = 0.68f;
+                vc.noise_seed = 1337u;
+                vc.enabled = true;
+                r.world().add_component(citadel_sky_ent, vc);
+
+                // Reduce legacy static exponential fog so physical Hillaire 3D Aerial Perspective leads
+                r.world().each<ecs::EnvironmentComponent>([](ecs::Entity, ecs::EnvironmentComponent& env) {
+                    env.fog_density = std::min(env.fog_density, 0.004f);
+                });
             }
 
             if (opts.no_custom_mat) {
@@ -1396,6 +1467,16 @@ int main(int argc, char** argv) {
             }
 
             // Subtle warm forge brazier flicker (real-time dynamic Rank 11 shadow-casting point light)
+            if (opts.enable_clouds && !opts.sun_elevation_override &&
+                citadel_sky_ent.is_valid() && r.world().is_alive(citadel_sky_ent)) {
+                if (auto* ac = r.world().get<ecs::AtmosphereComponent>(citadel_sky_ent)) {
+                    // Smooth Sunrise (6 deg) -> Noon (54 deg) -> Golden-Hour Sunset (5 deg) arc
+                    const float phase = std::min(elapsed_sim / 3.0f, 1.0f);
+                    const float arc = std::sin(phase * std::numbers::pi_v<float>);
+                    ac->sun_elevation_deg = 5.0f + 49.0f * arc;
+                    ac->sun_azimuth_deg = 135.0f + 75.0f * phase;
+                }
+            }
             if (brazier_ent.is_valid() && r.world().is_alive(brazier_ent)) {
                 if (auto* pl = r.world().get<ecs::PointLightComponent>(brazier_ent)) {
                     pl->intensity = (checkpoint_reached ? 26.0f : 22.0f) + 2.5f * std::sin(elapsed_sim * 9.0f);
@@ -1821,6 +1902,9 @@ int main(int argc, char** argv) {
             ch_cloth_verts = final_fs.active_cloth_vertices;
             ch_hair_strands = final_fs.active_hair_strands;
             ch_ms = final_fs.cloth_hair_ms;
+            atmo_on = final_fs.atmosphere_active;
+            clouds_on = final_fs.volumetric_clouds_active;
+            clouds_atmo_ms = final_fs.clouds_atmo_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1877,7 +1961,8 @@ int main(int argc, char** argv) {
         "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | "
         "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | "
         "upscale=%s | up_backend=%s | up_res=%ux%u->%ux%u | up_ngx=%s | up_ms=%.3f | "
-        "cloth_hair=%s | cloth_verts=%u | hair_strands=%u | cloth_hair_ms=%.3f | live_bytes=%llu\n",
+        "cloth_hair=%s | cloth_verts=%u | hair_strands=%u | cloth_hair_ms=%.3f | "
+        "clouds_atmo=%s | clouds=%s | clouds_atmo_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1958,6 +2043,9 @@ int main(int argc, char** argv) {
         ch_cloth_verts,
         ch_hair_strands,
         static_cast<double>(ch_ms),
+        atmo_on ? "true" : "false",
+        clouds_on ? "true" : "false",
+        static_cast<double>(clouds_atmo_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

@@ -422,6 +422,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             renderer_.reset_ddgi();
             renderer_.reset_virtual_geometry();
             renderer_.reset_cloth_hair();
+            renderer_.reset_atmosphere_history();
             renderer_.clear_custom_materials();
         }
     }
@@ -935,6 +936,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.upscaler_sharpness = config_.upscaler_sharpness;
         rcfg.upscaler_bilinear_only = config_.upscaler_bilinear_only;
         rcfg.enable_cloth_hair = config_.enable_cloth_hair;
+        rcfg.enable_atmosphere = config_.enable_atmosphere;
+        rcfg.enable_volumetric_clouds = config_.enable_volumetric_clouds;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
@@ -1083,6 +1086,7 @@ void EngineRuntime::unload_active_scene() noexcept {
         renderer_.reset_terrains();
         renderer_.reset_foliage();
         renderer_.reset_cloth_hair();
+        renderer_.reset_atmosphere_history();
         renderer_.clear_custom_materials();
     }
 
@@ -2283,6 +2287,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     }
     if (renderer_.is_initialized()) {
         renderer_.reset_cloth_hair();
+        renderer_.reset_atmosphere_history();
     }
     if (config_.enable_cloth_hair) {
         sync_world_cloth_meshes();

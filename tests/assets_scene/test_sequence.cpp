@@ -827,6 +827,60 @@ STRATUM_TEST(rank24_save_game_assets_packaging_undo_and_mcp_inspect) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank32_sequence_player_drives_atmosphere_and_clouds_live) {
+    ecs::World world;
+    scene::EntityMap emap;
+
+    const ecs::Entity sky = world.create_entity();
+    {
+        ecs::NameComponent nc{}; nc.set_name("CitadelSky"); world.add_component(sky, nc);
+        world.add_component(sky, ecs::TransformComponent{});
+        world.add_component(sky, ecs::AtmosphereComponent{});
+        world.add_component(sky, ecs::VolumetricCloudComponent{});
+        emap.entities["CitadelSky"] = sky;
+    }
+    const ecs::Entity sun = world.create_entity();
+    {
+        ecs::NameComponent nc{}; nc.set_name("Sun"); world.add_component(sun, nc);
+        world.add_component(sun, ecs::DirectionalLightComponent{});
+        emap.lights["Sun"] = sun;
+    }
+
+    const char* seq_src = R"(
+sequence "DayNightArc" {
+  version: 1
+  duration: 10.0
+  atmosphere_track "CitadelSky" {
+    key { time: 0.0, sun_elevation: 6.0, sun_azimuth: 20.0, cloud_coverage: 0.30, cloud_wind: [10, 0, 5], aerial_perspective: 1.0, easing: linear }
+    key { time: 10.0, sun_elevation: 56.0, sun_azimuth: 80.0, cloud_coverage: 0.90, cloud_wind: [30, 0, 15], aerial_perspective: 1.6, easing: linear }
+  }
+}
+)";
+    auto parsed = scene::parse_stseq(seq_src);
+    STRATUM_EXPECT_TRUE(parsed.has_value());
+
+    runtime::SequencePlayer player;
+    STRATUM_EXPECT_TRUE(player.load(*parsed).has_value());
+    STRATUM_EXPECT_TRUE(player.play(world, emap).has_value());
+    STRATUM_EXPECT_TRUE(player.seek(5.0f, world, emap).has_value());
+
+    const auto* ac = world.get<ecs::AtmosphereComponent>(sky);
+    const auto* vc = world.get<ecs::VolumetricCloudComponent>(sky);
+    const auto* dl = world.get<ecs::DirectionalLightComponent>(sun);
+    STRATUM_EXPECT_TRUE(ac != nullptr && vc != nullptr && dl != nullptr);
+    STRATUM_EXPECT_NEAR(ac->sun_elevation_deg, 31.0f, 1e-2f);
+    STRATUM_EXPECT_NEAR(ac->sun_azimuth_deg, 50.0f, 1e-2f);
+    STRATUM_EXPECT_NEAR(vc->coverage, 0.60f, 1e-2f);
+    STRATUM_EXPECT_NEAR(vc->wind_velocity.x, 20.0f, 1e-2f);
+    STRATUM_EXPECT_NEAR(ac->aerial_perspective_strength, 1.30f, 1e-2f);
+    // Directional light Y component matches -sin(31 deg)
+    STRATUM_EXPECT_NEAR(dl->direction.y, -std::sin(31.0f * 3.14159265f / 180.0f), 1e-2f);
+
+    player.stop(world);
+    world.clear();
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

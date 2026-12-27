@@ -3,6 +3,7 @@ add_library(stratum_lighting_core STATIC
     gi_core.cpp
     rt_core.cpp
     upscaler_core.cpp
+    atmosphere_core.cpp
 )
 
 add_library(Stratum::stratum_lighting_core ALIAS stratum_lighting_core)
@@ -37,6 +38,7 @@ if(NOT STRATUM_NO_VULKAN)
         upscaler_ngx.cpp
         upscaler_fsr.cpp
         cloth_hair_renderer.cpp
+        atmosphere_renderer.cpp
         renderer.cpp
     )
 
@@ -240,6 +242,13 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/hair_strand.frag"
             "${_hair_base_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/hair_shadow.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/atmo_transmittance.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/atmo_multiscatter.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/atmo_skyview.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/atmo_aerial.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/cloud_noise.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/volumetric_clouds.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/sky_composite.comp"
             "${CMAKE_SOURCE_DIR}/shaders/tonemap.comp"
         HEADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated/stratum_shaders.hpp"
         NAMESPACE stratum::render::shaders

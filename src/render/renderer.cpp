@@ -334,6 +334,13 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    if (config_.enable_atmosphere || config_.enable_volumetric_clouds) {
+        if (auto st = sync_atmosphere_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -2713,6 +2720,8 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     const bool legacy_taa_active = config_.enable_taa && !upscale_active;
     const bool ssr_active = (config_.enable_ssr || config_.enable_gi) && !rt_refl_active;
     const bool post_hdr_lit_active = ssr_active || rt_refl_active;
+    const bool atmo_active = (config_.enable_atmosphere || config_.enable_volumetric_clouds) &&
+                             atmosphere_renderer_.is_initialized() && fr.rg_atmo_hdr.is_valid();
     const VkDescriptorBufferInfo ubo_info{fr.ubo_buf.buffer, 0, sizeof(GpuSceneUniforms)};
 
     std::vector<VkDescriptorImageInfo> img_infos;
@@ -2836,11 +2845,19 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     }
 
     const VkImageView hdr_after_ssr = post_hdr_lit_active ? fr.graph.get_image_view(fr.rg_hdr_lit) : hdr_img_.view;
+    if (atmo_active) {
+        atmosphere_renderer_.update_pass_views(
+            slot,
+            hdr_after_ssr,
+            depth_img_.view,
+            fr.graph.get_image_view(fr.rg_atmo_hdr));
+    }
+    const VkImageView hdr_after_atmo = atmo_active ? fr.graph.get_image_view(fr.rg_atmo_hdr) : hdr_after_ssr;
     if (legacy_taa_active) {
         VkImageView taa_v = fr.graph.get_image_view(fr.rg_taa_out);
         add_buf(fr.taa_set, 0);
         add_img(fr.taa_set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
-                hdr_after_ssr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                hdr_after_atmo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         add_img(fr.taa_set, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
                 velocity_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         add_img(fr.taa_set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
@@ -2853,7 +2870,7 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
 
     const VkImageView hdr_final = upscale_active
         ? fr.graph.get_image_view(fr.rg_upscaled_hdr)
-        : (legacy_taa_active ? fr.graph.get_image_view(fr.rg_taa_out) : hdr_after_ssr);
+        : (legacy_taa_active ? fr.graph.get_image_view(fr.rg_taa_out) : hdr_after_atmo);
     if (config_.enable_bloom) {
         for (uint32_t m = 0; m < kBloomMips; ++m) {
             VkImageView src_v = (m == 0) ? hdr_final : fr.graph.get_image_view(fr.rg_bloom_down[m - 1]);
@@ -2942,8 +2959,10 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     }
     if (upscale_active) {
         UpscalerPassViews up_views{};
-        up_views.curr_hdr_image = post_hdr_lit_active ? fr.graph.get_image(fr.rg_hdr_lit) : hdr_img_.image;
-        up_views.curr_hdr_view = hdr_after_ssr;
+        up_views.curr_hdr_image = atmo_active
+            ? fr.graph.get_image(fr.rg_atmo_hdr)
+            : (post_hdr_lit_active ? fr.graph.get_image(fr.rg_hdr_lit) : hdr_img_.image);
+        up_views.curr_hdr_view = hdr_after_atmo;
         up_views.depth_image = depth_img_.image;
         up_views.depth_view = depth_img_.view;
         up_views.velocity_image = velocity_img_.image;
@@ -2967,6 +2986,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
     const bool rt_ready = config_.enable_ray_tracing && rt_renderer_.is_initialized();
     const bool up_ready = config_.enable_upscaling && upscaler_manager_.is_initialized();
     const bool ch_ready = config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized();
+    const bool atmo_ready = (config_.enable_atmosphere || config_.enable_volumetric_clouds) &&
+                            atmosphere_renderer_.is_initialized();
     const uint64_t flags =
         (config_.enable_bindless_textures ? 1ULL : 0ULL) |
         (config_.enable_meshlets ? 2ULL : 0ULL) |
@@ -2986,7 +3007,10 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         ((rt_ready && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline()) ? 32768ULL : 0ULL) |
         ((rt_ready && config_.rt_gi && rt_renderer_.has_ray_query()) ? 65536ULL : 0ULL) |
         (up_ready ? 131072ULL : 0ULL) |
-        (ch_ready ? 262144ULL : 0ULL);
+        (ch_ready ? 262144ULL : 0ULL) |
+        (atmo_ready ? 524288ULL : 0ULL) |
+        ((atmo_ready && config_.enable_atmosphere) ? 1048576ULL : 0ULL) |
+        ((atmo_ready && config_.enable_volumetric_clouds) ? 2097152ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -3018,6 +3042,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
     const bool legacy_taa_active = config_.enable_taa && !upscale_active;
     const bool ssr_active = (config_.enable_ssr || config_.enable_gi) && !rt_refl_active;
     const bool post_hdr_lit_active = ssr_active || rt_refl_active;
+    const bool atmo_active = (config_.enable_atmosphere || config_.enable_volumetric_clouds) &&
+                             atmosphere_renderer_.is_initialized();
 
     if (nextgen_pbr || config_.enable_bloom) {
         if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
@@ -3239,6 +3265,18 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         fr.rg_hdr_lit = fr.graph.create_image(d);
     } else {
         fr.rg_hdr_lit = {};
+    }
+
+    if (atmo_active) {
+        RGImageDesc d{};
+        d.name = "AtmoCompositeHdr";
+        d.width = render_width_;
+        d.height = render_height_;
+        d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        fr.rg_atmo_hdr = fr.graph.create_image(d);
+    } else {
+        fr.rg_atmo_hdr = {};
     }
 
     if (legacy_taa_active) {
@@ -3841,7 +3879,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             }
             b.write(fr.rg_depth, RGUsage::DepthAttachment);
         },
-        [&, nextgen_pbr](VkCommandBuffer cmd, const RenderGraph&) {
+        [&, nextgen_pbr, atmo_active](VkCommandBuffer cmd, const RenderGraph&) {
             fr.submitted_pass_ts_mask |= (1u << 2);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 4);
 
@@ -3851,10 +3889,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            color_atts[0].clearValue.color.float32[0] = 0.04f;
-            color_atts[0].clearValue.color.float32[1] = 0.06f;
-            color_atts[0].clearValue.color.float32[2] = 0.10f;
-            color_atts[0].clearValue.color.float32[3] = 1.0f;
+            color_atts[0].clearValue.color.float32[0] = atmo_active ? 0.0f : 0.04f;
+            color_atts[0].clearValue.color.float32[1] = atmo_active ? 0.0f : 0.06f;
+            color_atts[0].clearValue.color.float32[2] = atmo_active ? 0.0f : 0.10f;
+            color_atts[0].clearValue.color.float32[3] = atmo_active ? 0.0f : 1.0f;
 
             if (nextgen_pbr) {
                 color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -3879,7 +3917,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             depth_att.imageView = depth_img_.view;
             depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            depth_att.storeOp = (nextgen_pbr || config_.enable_particles)
+            depth_att.storeOp = (nextgen_pbr || config_.enable_particles || atmo_active)
                 ? VK_ATTACHMENT_STORE_OP_STORE
                 : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             depth_att.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
@@ -4323,13 +4361,32 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
 
     const RGImageHandle rg_hdr_after_ssr = post_hdr_lit_active ? fr.rg_hdr_lit : fr.rg_hdr;
 
+    // Optional Pass: Rank 32 Hillaire 2020 Sky-Atmosphere LUTs + Temporal Volumetric Clouds + Composite
+    if (atmo_active) {
+        fr.graph.add_compute_pass(
+            "AtmoClouds",
+            [&](RGPassBuilder& b) {
+                b.read(rg_hdr_after_ssr, RGUsage::ShaderRead);
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+                b.write(fr.rg_atmo_hdr, RGUsage::StorageWrite);
+            },
+            [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 26);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 52u);
+                atmosphere_renderer_.record_all(cmd, slot);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 53u);
+            });
+    }
+
+    const RGImageHandle rg_hdr_after_atmo = atmo_active ? fr.rg_atmo_hdr : rg_hdr_after_ssr;
+
     // Optional Pass: Rank 30 Temporal Upscaling (internal render_w x render_h -> display width x height)
     // Replaces legacy 1:1 TAA when enabled.
     if (upscale_active) {
         fr.graph.add_compute_pass(
             "TemporalUpscale",
             [&](RGPassBuilder& b) {
-                b.read(rg_hdr_after_ssr, RGUsage::ShaderRead);
+                b.read(rg_hdr_after_atmo, RGUsage::ShaderRead);
                 b.read(fr.rg_depth, RGUsage::ShaderRead);
                 b.read(fr.rg_velocity, RGUsage::ShaderRead);
                 b.read(fr.rg_normal_roughness, RGUsage::ShaderRead);
@@ -4345,7 +4402,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         fr.graph.add_compute_pass(
             "TAA",
             [&](RGPassBuilder& b) {
-                b.read(rg_hdr_after_ssr, RGUsage::ShaderRead);
+                b.read(rg_hdr_after_atmo, RGUsage::ShaderRead);
                 b.read(fr.rg_velocity, RGUsage::ShaderRead);
                 b.read(fr.rg_taa_history_read, RGUsage::ShaderRead);
                 b.read(fr.rg_depth, RGUsage::ShaderRead);
@@ -4387,7 +4444,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
 
     const RGImageHandle rg_hdr_final = upscale_active
         ? fr.rg_upscaled_hdr
-        : (legacy_taa_active ? fr.rg_taa_out : rg_hdr_after_ssr);
+        : (legacy_taa_active ? fr.rg_taa_out : rg_hdr_after_atmo);
 
     // Optional Pass: 5-mip Karis Bloom
     if (config_.enable_bloom) {
@@ -5232,6 +5289,9 @@ Status Renderer::set_config(const RendererConfig& config) {
         if (rt_renderer_.is_initialized()) {
             rt_renderer_.resize(render_width_, render_height_);
         }
+        if (atmosphere_renderer_.is_initialized()) {
+            if (auto st = atmosphere_renderer_.resize(render_width_, render_height_); !st) return st;
+        }
         if (!config_.headless && display_changed) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
         }
@@ -5248,6 +5308,7 @@ Status Renderer::set_config(const RendererConfig& config) {
     if (auto st = sync_rt_renderer_state(); !st) return st;
     if (auto st = sync_upscaler_state(); !st) return st;
     if (auto st = sync_cloth_hair_state(); !st) return st;
+    if (auto st = sync_atmosphere_state(); !st) return st;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
@@ -5813,6 +5874,30 @@ Status Renderer::sync_cloth_hair_state() {
     return {};
 }
 
+Status Renderer::sync_atmosphere_state() {
+    const bool want = config_.enable_atmosphere || config_.enable_volumetric_clouds;
+    if (want) {
+        if (!atmosphere_renderer_.is_initialized()) {
+            if (auto st = atmosphere_renderer_.init(&ctx_, render_width_, render_height_); !st) {
+                return st;
+            }
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        } else {
+            if (auto st = atmosphere_renderer_.resize(render_width_, render_height_); !st) {
+                return st;
+            }
+        }
+    } else if (atmosphere_renderer_.is_initialized()) {
+        atmosphere_renderer_.shutdown();
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+    return {};
+}
+
 void Renderer::reset_cloth_hair() noexcept {
     if (cloth_hair_renderer_.is_initialized()) {
         cloth_hair_renderer_.reset_simulations();
@@ -5831,7 +5916,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    static constexpr uint32_t kNumTrackedPasses = 26u;
+    static constexpr uint32_t kNumTrackedPasses = 27u;
     bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
@@ -5866,6 +5951,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"RtReflections", 23u, 46u},
         {"TemporalUpscale", 24u, 48u},
         {"ClothHairSim", 25u, 50u},
+        {"AtmoClouds", 26u, 52u},
     };
 
     for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
@@ -5904,6 +5990,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     last_stats_.rt_ms = pair_ms(21u) + pair_ms(22u) + pair_ms(23u);
     last_stats_.upscale_ms = pair_ms(24u);
     last_stats_.cloth_hair_ms = pair_ms(25u);
+    last_stats_.clouds_atmo_ms = pair_ms(26u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
@@ -6002,6 +6089,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             }
             if (rt_renderer_.is_initialized()) {
                 rt_renderer_.resize(render_width_, render_height_);
+            }
+            if (atmosphere_renderer_.is_initialized()) {
+                if (auto st = atmosphere_renderer_.resize(render_width_, render_height_); !st) {
+                    return std::unexpected(st.error());
+                }
             }
             if (upscaler_manager_.is_initialized()) {
                 if (auto st = sync_upscaler_state(); !st) return std::unexpected(st.error());
@@ -6252,7 +6344,50 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     // Extract Rank 11 local lights (point/spot/area), local shadow atlas slots, and environment settings
     extract_world_lighting(world, lighting_extract_);
-    const Float3 effective_ambient = config_.ambient_color;
+    Float3 effective_ambient = config_.ambient_color;
+    const Float3 base_sun_color = sun_color;
+
+    // Extract Rank 32 Physical Sky-Atmosphere & Volumetric Clouds state and derive sun/sky/ambient sync
+    const bool atmo_active = (config_.enable_atmosphere || config_.enable_volumetric_clouds) &&
+                             atmosphere_renderer_.is_initialized();
+    AtmosphereParams atmo_params{};
+    VolumetricCloudParams cloud_params{};
+    bool atmo_enabled_in_scene = config_.enable_atmosphere;
+    bool clouds_enabled_in_scene = config_.enable_volumetric_clouds;
+    PhysicalSkyLighting phys_sky{};
+    if (atmo_active) {
+        bool found_atmo = false;
+        world.each<ecs::AtmosphereComponent>(
+            [&](ecs::Entity, const ecs::AtmosphereComponent& ac) {
+                if (!found_atmo) {
+                    found_atmo = true;
+                    atmo_params = atmosphere_params_from_component(ac);
+                    atmo_enabled_in_scene = config_.enable_atmosphere && ac.enabled;
+                    if (ac.drive_directional_sun && ac.enabled) {
+                        sun_dir = sun_direction_from_angles(ac.sun_elevation_deg, ac.sun_azimuth_deg);
+                    }
+                }
+            });
+        bool found_clouds = false;
+        world.each<ecs::VolumetricCloudComponent>(
+            [&](ecs::Entity, const ecs::VolumetricCloudComponent& vc) {
+                if (!found_clouds) {
+                    found_clouds = true;
+                    cloud_params = cloud_params_from_component(vc);
+                    clouds_enabled_in_scene = config_.enable_volumetric_clouds && vc.enabled;
+                }
+            });
+        if (atmo_enabled_in_scene || clouds_enabled_in_scene) {
+            phys_sky = compute_physical_sun_and_sky_lighting(
+                sun_dir, sun_intensity, atmo_params,
+                clouds_enabled_in_scene ? &cloud_params : nullptr);
+            if (atmo_enabled_in_scene) {
+                sun_color = phys_sky.sun_color;
+                sun_intensity = phys_sky.sun_intensity;
+                effective_ambient = phys_sky.ambient_color;
+            }
+        }
+    }
 
     const bool nextgen_pbr = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE;
     const bool adv_lighting = nextgen_pbr && config_.enable_advanced_lighting &&
@@ -6262,15 +6397,16 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     // One-shot / lazy procedural sky + split-sum IBL generation (never per-frame in steady state)
     if (adv_lighting && nextgen_targets_ready_) {
+        const float ibl_eps = atmo_active ? 0.06f : 1e-3f;
         const bool ibl_dirty =
             !ibl_generated_ ||
-            std::abs(ibl_last_sun_dir_int_.x - sun_dir.x) > 1e-3f ||
-            std::abs(ibl_last_sun_dir_int_.y - sun_dir.y) > 1e-3f ||
-            std::abs(ibl_last_sun_dir_int_.z - sun_dir.z) > 1e-3f ||
-            std::abs(ibl_last_sun_dir_int_.w - std::max(0.0f, sun_intensity)) > 1e-3f ||
-            std::abs(ibl_last_ambient_.x - effective_ambient.x) > 1e-3f ||
-            std::abs(ibl_last_ambient_.y - effective_ambient.y) > 1e-3f ||
-            std::abs(ibl_last_ambient_.z - effective_ambient.z) > 1e-3f;
+            std::abs(ibl_last_sun_dir_int_.x - sun_dir.x) > ibl_eps ||
+            std::abs(ibl_last_sun_dir_int_.y - sun_dir.y) > ibl_eps ||
+            std::abs(ibl_last_sun_dir_int_.z - sun_dir.z) > ibl_eps ||
+            std::abs(ibl_last_sun_dir_int_.w - std::max(0.0f, sun_intensity)) > (atmo_active ? 0.25f : 1e-3f) ||
+            std::abs(ibl_last_ambient_.x - effective_ambient.x) > ibl_eps ||
+            std::abs(ibl_last_ambient_.y - effective_ambient.y) > ibl_eps ||
+            std::abs(ibl_last_ambient_.z - effective_ambient.z) > ibl_eps;
         if (ibl_dirty) {
             if (frame_index_ > 0) {
                 vk.device_wait_idle(dev);
@@ -6749,6 +6885,41 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.submitted_sun_cast_shadows = sun_cast_shadows;
     fr.submitted_light_vp = ubo.light_view_proj;
     fr.submitted_jittered_vp = ubo.jittered_view_proj;
+
+    // Prepare Rank 32 Physical Sky-Atmosphere & Volumetric Clouds UBO
+    if (atmo_active) {
+        const bool cam_cut = !has_prev_frame_ ||
+                             length_sq(cam_pos - prev_cam_pos_) > 64.0f ||
+                             dot(cam_fwd, prev_cam_fwd_) < 0.75f;
+        AtmosphereFrameInput atmo_in{};
+        atmo_in.view = view;
+        atmo_in.proj = proj;
+        atmo_in.view_proj = view_proj;
+        atmo_in.jittered_view_proj = jittered_view_proj;
+        atmo_in.prev_view_proj = has_prev_frame_ ? prev_view_proj_ : view_proj;
+        atmo_in.camera_pos = cam_pos;
+        atmo_in.camera_fwd = cam_fwd;
+        atmo_in.near_z = near_z;
+        atmo_in.far_z = far_z;
+        atmo_in.sun_light_dir = sun_dir;
+        atmo_in.sun_color = base_sun_color;
+        atmo_in.exposure = config_.exposure;
+        atmo_in.time_sec = shader_time_sec_;
+        atmo_in.frame_index = static_cast<uint32_t>(frame_index_);
+        atmo_in.enable_atmosphere = atmo_enabled_in_scene;
+        atmo_in.enable_clouds = clouds_enabled_in_scene;
+        atmo_in.reset_history = cam_cut;
+        atmo_in.atmo_params = atmo_params;
+        atmo_in.cloud_params = cloud_params;
+        atmo_in.sky_lighting = phys_sky;
+        atmosphere_renderer_.prepare_frame(slot, atmo_in);
+        const AtmosphereGpuStats& ast = atmosphere_renderer_.gpu_stats();
+        last_stats_.atmosphere_active = ast.atmosphere_active;
+        last_stats_.volumetric_clouds_active = ast.clouds_active;
+    } else {
+        last_stats_.atmosphere_active = false;
+        last_stats_.volumetric_clouds_active = false;
+    }
 
     // Prepare Rank 17 CDLOD Terrain quadtree selection & GPU chunk buffers for this frame
     if (terrain_renderer_.is_initialized()) {
@@ -7411,6 +7582,16 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         last_stats_.active_upscaler = UpscalerBackend::NativeTsr;
     }
 
+    if (atmosphere_renderer_.is_initialized() &&
+        (config_.enable_atmosphere || config_.enable_volumetric_clouds)) {
+        const AtmosphereGpuStats& ast = atmosphere_renderer_.gpu_stats();
+        last_stats_.atmosphere_active = ast.atmosphere_active;
+        last_stats_.volumetric_clouds_active = ast.clouds_active;
+    } else {
+        last_stats_.atmosphere_active = false;
+        last_stats_.volumetric_clouds_active = false;
+    }
+
     out_stats = last_stats_;
     if (ctx_.validation_required()) {
         if (auto vst = ctx_.check_validation_errors(); !vst) {
@@ -7766,6 +7947,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    atmosphere_renderer_.shutdown();
     cloth_hair_renderer_.shutdown();
     upscaler_manager_.shutdown();
     rt_renderer_.shutdown();

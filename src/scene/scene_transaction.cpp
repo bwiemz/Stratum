@@ -1192,6 +1192,62 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.remove_component<ecs::HairComponent>(target);
     }
 
+    if (se.atmosphere) {
+        const SceneAtmosphere& sa = *se.atmosphere;
+        ecs::AtmosphereComponent at{};
+        at.planet_radius_km = sa.planet_radius_km;
+        at.atmosphere_height_km = sa.atmosphere_height_km;
+        at.rayleigh_scattering_km = sa.rayleigh_scattering_km;
+        at.rayleigh_scale_height_km = sa.rayleigh_scale_height_km;
+        at.mie_scattering_km = sa.mie_scattering_km;
+        at.mie_absorption_km = sa.mie_absorption_km;
+        at.mie_scale_height_km = sa.mie_scale_height_km;
+        at.mie_anisotropy = sa.mie_anisotropy;
+        at.ozone_absorption_km = sa.ozone_absorption_km;
+        at.ozone_center_altitude_km = sa.ozone_center_altitude_km;
+        at.ozone_half_width_km = sa.ozone_half_width_km;
+        at.ground_albedo = sa.ground_albedo;
+        at.sun_angular_radius_deg = sa.sun_angular_radius_deg;
+        at.sun_illuminance = sa.sun_illuminance;
+        at.aerial_perspective_strength = sa.aerial_perspective_strength;
+        at.multi_scattering_factor = sa.multi_scattering_factor;
+        at.aerial_max_distance_km = sa.aerial_max_distance_km;
+        at.sun_elevation_deg = sa.sun_elevation_deg;
+        at.sun_azimuth_deg = sa.sun_azimuth_deg;
+        at.drive_directional_sun = sa.drive_directional_sun;
+        at.enabled = sa.enabled;
+        world.add_component(target, at);
+    } else if (world.has<ecs::AtmosphereComponent>(target)) {
+        world.remove_component<ecs::AtmosphereComponent>(target);
+    }
+
+    if (se.volumetric_clouds) {
+        const SceneVolumetricClouds& sv = *se.volumetric_clouds;
+        ecs::VolumetricCloudComponent vc{};
+        vc.altitude_bottom_m = sv.altitude_bottom_m;
+        vc.altitude_top_m = sv.altitude_top_m;
+        vc.coverage = sv.coverage;
+        vc.density = sv.density;
+        vc.silver_lining_g0 = sv.silver_lining_g0;
+        vc.silver_lining_g1 = sv.silver_lining_g1;
+        vc.phase_blend = sv.phase_blend;
+        vc.powder_strength = sv.powder_strength;
+        vc.multi_scatter_atten = sv.multi_scatter_atten;
+        vc.multi_scatter_contrib = sv.multi_scatter_contrib;
+        vc.multi_scatter_eccen = sv.multi_scatter_eccen;
+        vc.wind_velocity = sv.wind_velocity;
+        vc.shadow_strength = sv.shadow_strength;
+        vc.shape_scale = sv.shape_scale;
+        vc.detail_scale = sv.detail_scale;
+        vc.weather_scale = sv.weather_scale;
+        vc.temporal_blend = sv.temporal_blend;
+        vc.noise_seed = sv.noise_seed;
+        vc.enabled = sv.enabled;
+        world.add_component(target, vc);
+    } else if (world.has<ecs::VolumetricCloudComponent>(target)) {
+        world.remove_component<ecs::VolumetricCloudComponent>(target);
+    }
+
     if (se.nav_obstacle) {
         ecs::NavObstacleComponent no{};
         if (const auto* old_no = world.get<ecs::NavObstacleComponent>(target)) {

@@ -1,0 +1,222 @@
+#version 460
+
+// Procedural Tileable 3D Cloud Noise & 2D Weather Map Generator (Lazy One-Shot / Seed-Change)
+// Mode 0: 128^3 Perlin-Worley base shape volume (R=Perlin-Worley, GBA=Worley FBM octaves)
+// Mode 1: 32^3  Worley FBM high-frequency detail erosion volume
+// Mode 2: 256^2 Weather map (R=coverage, G=cloud type/anvil height, B=density/wetness, A=1)
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std140, set = 0, binding = 0) uniform AtmosphereUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 inv_unjittered_vp;
+    mat4 prev_view_proj;
+    mat4 cloud_shadow_vp;
+
+    vec4 camera_pos_near;
+    vec4 camera_fwd_far;
+    vec4 sun_to_sky_dir_rad;
+    vec4 sun_color_illuminance;
+
+    vec4 planet_atmo_params;
+    vec4 rayleigh_scat_h;
+    vec4 mie_params;
+    vec4 ozone_abs_center;
+    vec4 ground_albedo_ozone_hw;
+    vec4 aerial_params;
+
+    vec4 cloud_layer_params;
+    vec4 cloud_phase_params;
+    vec4 cloud_ms_params;
+    vec4 cloud_wind_scale;
+    vec4 cloud_detail_params;
+    vec4 ambient_sky_tint;
+
+    uvec4 dims_flags;
+    uvec4 frame_flags; // z = noise_seed
+} atmo;
+
+layout(set = 0, binding = 1, rgba8) uniform writeonly image3D base_noise_img;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image3D detail_noise_img;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D weather_map_img;
+
+layout(push_constant) uniform CloudNoisePush {
+    uint mode;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+vec3 hash33(ivec3 p, uint seed) {
+    uint h0 = hash_u32(uint(p.x) * 374761393u + uint(p.y) * 668265263u + uint(p.z) * 2147483647u + seed * 1597334677u);
+    uint h1 = hash_u32(h0 ^ 0x9e3779b9u);
+    uint h2 = hash_u32(h1 ^ 0x85ebca6bu);
+    return vec3(
+        float(h0 & 0x00FFFFFFu) / float(0x01000000u),
+        float(h1 & 0x00FFFFFFu) / float(0x01000000u),
+        float(h2 & 0x00FFFFFFu) / float(0x01000000u)
+    );
+}
+
+ivec3 wrap_cell(ivec3 c, int period) {
+    return ((c % period) + period) % period;
+}
+
+float remap(float val, float lo0, float hi0, float lo1, float hi1) {
+    return lo1 + (val - lo0) * (hi1 - lo1) / max(hi0 - lo0, 1e-5);
+}
+
+// Tileable 3D gradient Perlin noise in [0, 1]
+float tileable_perlin3d(vec3 uvw, int period, uint seed) {
+    vec3 p = uvw * float(period);
+    ivec3 i0 = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    float n000 = dot(normalize(hash33(wrap_cell(i0 + ivec3(0, 0, 0), period), seed) * 2.0 - 1.0), f - vec3(0, 0, 0));
+    float n100 = dot(normalize(hash33(wrap_cell(i0 + ivec3(1, 0, 0), period), seed) * 2.0 - 1.0), f - vec3(1, 0, 0));
+    float n010 = dot(normalize(hash33(wrap_cell(i0 + ivec3(0, 1, 0), period), seed) * 2.0 - 1.0), f - vec3(0, 1, 0));
+    float n110 = dot(normalize(hash33(wrap_cell(i0 + ivec3(1, 1, 0), period), seed) * 2.0 - 1.0), f - vec3(1, 1, 0));
+    float n001 = dot(normalize(hash33(wrap_cell(i0 + ivec3(0, 0, 1), period), seed) * 2.0 - 1.0), f - vec3(0, 0, 1));
+    float n101 = dot(normalize(hash33(wrap_cell(i0 + ivec3(1, 0, 1), period), seed) * 2.0 - 1.0), f - vec3(1, 0, 1));
+    float n011 = dot(normalize(hash33(wrap_cell(i0 + ivec3(0, 1, 1), period), seed) * 2.0 - 1.0), f - vec3(0, 1, 1));
+    float n111 = dot(normalize(hash33(wrap_cell(i0 + ivec3(1, 1, 1), period), seed) * 2.0 - 1.0), f - vec3(1, 1, 1));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+    return clamp(mix(nxy0, nxy1, u.z) * 0.5 + 0.5, 0.0, 1.0);
+}
+
+// Tileable 3D inverted Worley cellular noise in [0, 1] (1 at cell centers -> billowy puffs)
+float tileable_worley3d(vec3 uvw, int period, uint seed) {
+    vec3 p = uvw * float(period);
+    ivec3 cell = ivec3(floor(p));
+    vec3 f = fract(p);
+
+    float min_d2 = 4.0;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec3 nb = wrap_cell(cell + ivec3(dx, dy, dz), period);
+                vec3 jitter = hash33(nb, seed);
+                vec3 diff = vec3(float(dx), float(dy), float(dz)) + jitter - f;
+                min_d2 = min(min_d2, dot(diff, diff));
+            }
+        }
+    }
+    return clamp(1.0 - sqrt(min_d2), 0.0, 1.0);
+}
+
+float perlin_fbm3d(vec3 uvw, int base_period, uint seed) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    int per = base_period;
+    for (int o = 0; o < 4; ++o) {
+        sum += amp * tileable_perlin3d(uvw, per, seed + uint(o) * 19u);
+        norm += amp;
+        amp *= 0.5;
+        per *= 2;
+    }
+    return sum / max(norm, 1e-5);
+}
+
+float worley_fbm3d(vec3 uvw, int base_period, uint seed) {
+    float w0 = tileable_worley3d(uvw, base_period, seed);
+    float w1 = tileable_worley3d(uvw, base_period * 2, seed + 31u);
+    float w2 = tileable_worley3d(uvw, base_period * 4, seed + 67u);
+    return clamp(w0 * 0.625 + w1 * 0.25 + w2 * 0.125, 0.0, 1.0);
+}
+
+// Tileable 2D value/gradient FBM for weather map
+float tileable_perlin2d(vec2 uv, int period, uint seed) {
+    return tileable_perlin3d(vec3(uv, 0.25), period, seed);
+}
+
+void main() {
+    uint seed = atmo.frame_flags.z;
+
+    if (pc.mode == 0u) {
+        ivec3 sz = imageSize(base_noise_img);
+        ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
+        if (p.x >= sz.x || p.y >= sz.y || p.z >= sz.z) {
+            return;
+        }
+        vec3 uvw = (vec3(p) + 0.5) / vec3(sz);
+        float p_fbm = perlin_fbm3d(uvw, 4, seed + 7u);
+        float w0 = worley_fbm3d(uvw, 4, seed + 101u);
+        float w1 = worley_fbm3d(uvw, 8, seed + 211u);
+        float w2 = worley_fbm3d(uvw, 16, seed + 307u);
+        float pw = clamp(remap(p_fbm, 0.0, 1.0, w0 * 0.65, 1.0), 0.0, 1.0);
+        // Sculpt billowy Perlin-Worley cumulus structure
+        float base_shape = clamp(remap(pw, 1.0 - w0, 1.0, 0.0, 1.0), 0.0, 1.0);
+        base_shape = mix(pw, base_shape, 0.45);
+        imageStore(base_noise_img, p, vec4(base_shape, w0, w1, w2));
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        ivec3 sz = imageSize(detail_noise_img);
+        ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
+        if (p.x >= sz.x || p.y >= sz.y || p.z >= sz.z) {
+            return;
+        }
+        vec3 uvw = (vec3(p) + 0.5) / vec3(sz);
+        float w0 = worley_fbm3d(uvw, 4, seed + 409u);
+        float w1 = worley_fbm3d(uvw, 8, seed + 521u);
+        float w2 = worley_fbm3d(uvw, 16, seed + 617u);
+        float wisp = tileable_perlin3d(uvw, 6, seed + 733u);
+        imageStore(detail_noise_img, p, vec4(w0, w1, w2, wisp));
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        if (gl_GlobalInvocationID.z > 0u) {
+            return;
+        }
+        ivec2 sz = imageSize(weather_map_img);
+        ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+        if (p.x >= sz.x || p.y >= sz.y) {
+            return;
+        }
+        vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+
+        // Multi-scale cumulus bank coverage (macro clouds + dramatic clear sky openings)
+        float n0 = tileable_perlin2d(uv, 3, seed + 811u);
+        float n1 = tileable_perlin2d(uv, 6, seed + 919u);
+        float n2 = tileable_perlin2d(uv, 12, seed + 1013u);
+        float cell = tileable_worley3d(vec3(uv, 0.5), 4, seed + 1117u);
+        float cov = clamp(n0 * 0.48 + n1 * 0.27 + n2 * 0.13 + cell * 0.22 - 0.05, 0.0, 1.0);
+        // Enhance contrast so cumulus patches have crisp sunlit breaks & dense cores
+        cov = smoothstep(0.18, 0.84, cov);
+
+        // Cloud type / vertical anvil development
+        float ctype = clamp(
+            tileable_perlin2d(uv + vec2(0.37, 0.19), 4, seed + 1231u) * 0.65 +
+            tileable_perlin2d(uv + vec2(0.11, 0.71), 8, seed + 1327u) * 0.35,
+            0.15, 1.0);
+
+        // Optical wetness / dark storm-base absorption
+        float wet = clamp(
+            tileable_perlin2d(uv + vec2(0.61, 0.43), 3, seed + 1433u) * 0.6 + cov * 0.4,
+            0.0, 1.0);
+
+        imageStore(weather_map_img, p, vec4(cov, ctype, wet, 1.0));
+    }
+}

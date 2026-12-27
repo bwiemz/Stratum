@@ -85,6 +85,25 @@ struct MaterialTrack {
     bool operator==(const MaterialTrack&) const = default;
 };
 
+struct AtmosphereKey {
+    float time_sec = 0.0f;
+    float sun_elevation_deg = 42.0f;
+    float sun_azimuth_deg = 215.0f;
+    float cloud_coverage = 0.52f;
+    Float3 cloud_wind{18.0f, 0.0f, 9.0f};
+    float aerial_perspective_strength = 1.0f;
+    SequenceEasing easing = SequenceEasing::Linear;
+
+    bool operator==(const AtmosphereKey&) const = default;
+};
+
+struct AtmosphereTrack {
+    std::string target_entity;
+    std::vector<AtmosphereKey> keys;
+
+    bool operator==(const AtmosphereTrack&) const = default;
+};
+
 struct AnimCueKey {
     float time_sec = 0.0f;
     std::string target_entity;
@@ -141,6 +160,7 @@ struct SequenceDocument {
     std::vector<CameraRailKey> camera_rail;
     std::vector<TransformTrack> transform_tracks;
     std::vector<MaterialTrack> material_tracks;
+    std::vector<AtmosphereTrack> atmosphere_tracks;
     std::vector<AnimCueKey> anim_cues;
     std::vector<AudioCueKey> audio_cues;
     std::vector<ParticleCueKey> particle_cues;
@@ -183,6 +203,14 @@ struct EvaluatedMaterial {
     float metallic = 0.0f;
 };
 
+struct EvaluatedAtmosphere {
+    float sun_elevation_deg = 42.0f;
+    float sun_azimuth_deg = 215.0f;
+    float cloud_coverage = 0.52f;
+    Float3 cloud_wind{18.0f, 0.0f, 9.0f};
+    float aerial_perspective_strength = 1.0f;
+};
+
 struct CollectedCues {
     std::vector<size_t> anim_indices;
     std::vector<size_t> audio_indices;
@@ -214,6 +242,10 @@ struct CollectedCues {
 // Evaluate material track (albedo, emissive, roughness, metallic with easing).
 [[nodiscard]] std::optional<EvaluatedMaterial> evaluate_material_track(
     const MaterialTrack& track, float time_sec) noexcept;
+
+// Evaluate Rank 32 atmosphere/time-of-day & volumetric cloud track with easing.
+[[nodiscard]] std::optional<EvaluatedAtmosphere> evaluate_atmosphere_track(
+    const AtmosphereTrack& track, float time_sec) noexcept;
 
 // Deterministic cue collection for interval (prev_t, curr_t] (plus t == 0 when include_start_zero is true).
 [[nodiscard]] CollectedCues collect_sequence_cues_in_interval(

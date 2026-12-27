@@ -6363,6 +6363,514 @@ STRATUM_TEST(rank31_cloth_hair_xpbd_marschner_blas_refit_and_chained_p3) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank32_atmosphere_luts_volumetric_clouds_occlusion_shadows_and_chained_p3) {
+    struct TmpCleanup {
+        std::vector<std::filesystem::path> files;
+        ~TmpCleanup() {
+            std::error_code ec;
+            for (const auto& f : files) std::filesystem::remove(f, ec);
+        }
+    } cleanup;
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto ppm_noon = tmp / "stratum_r32_noon.ppm";
+    const auto ppm_sunset = tmp / "stratum_r32_sunset.ppm";
+    const auto ppm_overcast = tmp / "stratum_r32_overcast.ppm";
+    const auto ppm_sh_off = tmp / "stratum_r32_shadow_off.ppm";
+    const auto ppm_sh_on = tmp / "stratum_r32_shadow_on.ppm";
+    const auto ppm_clouds_only = tmp / "stratum_r32_clouds_only.ppm";
+    const auto ppm_chain = tmp / "stratum_r32_chained_p3.ppm";
+    cleanup.files = {ppm_noon, ppm_sunset, ppm_overcast, ppm_sh_off, ppm_sh_on, ppm_clouds_only, ppm_chain};
+
+    auto read_ppm_rgb = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) -> std::vector<uint8_t> {
+        std::ifstream ifs(p, std::ios::binary);
+        std::string magic;
+        uint32_t w = 0u, h = 0u, maxv = 0u;
+        ifs >> magic >> w >> h >> maxv;
+        ifs.get();
+        if (magic != "P6" || w == 0u || h == 0u || maxv != 255u) return {};
+        std::vector<uint8_t> data(static_cast<size_t>(w) * h * 3u);
+        ifs.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out_w = w;
+        out_h = h;
+        return data;
+    };
+
+    auto roi_mean_rgb = [&](const std::filesystem::path& p,
+                            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> Vec3 {
+        uint32_t w = 0u, h = 0u;
+        const auto rgb = read_ppm_rgb(p, w, h);
+        if (rgb.empty() || w == 0u || h == 0u) return Vec3(0.0f);
+        x1 = std::min(x1, w);
+        y1 = std::min(y1, h);
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        uint64_t cnt = 0u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 3u;
+                sr += rgb[off + 0u];
+                sg += rgb[off + 1u];
+                sb += rgb[off + 2u];
+                ++cnt;
+            }
+        }
+        if (cnt == 0u) return Vec3(0.0f);
+        const float inv = static_cast<float>(1.0 / static_cast<double>(cnt));
+        return Vec3(static_cast<float>(sr) * inv, static_cast<float>(sg) * inv, static_cast<float>(sb) * inv);
+    };
+
+    auto roi_luma = [&](const std::filesystem::path& p,
+                        uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> double {
+        const Vec3 c = roi_mean_rgb(p, x0, y0, x1, y1);
+        return 0.2126 * static_cast<double>(c.x) + 0.7152 * static_cast<double>(c.y) + 0.0722 * static_cast<double>(c.z);
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(plane_id.has_value() && cube_id.has_value() && sphere_id.has_value());
+
+        // 1. Noon vs Golden-Hour Sunset vs Overcast + Foreground Citadel Tower Depth Occlusion + Cloud Shadows
+        {
+            ecs::World world;
+            // Camera looking slightly upward across sunlit floor + central dark Citadel tower + open sky
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 3.0f, 12.0f},
+                .rotation = make_look_at_quat({0.0f, 3.0f, 12.0f}, {0.0f, 5.2f, -15.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{58.0f, 0.1f, 400.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {0.0f, -0.8f, -0.6f},
+                .color = {1.0f, 0.98f, 0.95f},
+                .intensity = 3.2f,
+                .cast_shadows = true
+            });
+
+            const ecs::Entity sky_e = world.create_entity();
+            world.add_component(sky_e, ecs::TransformComponent{});
+            ecs::AtmosphereComponent ac{};
+            ac.sun_elevation_deg = 55.0f;
+            ac.sun_azimuth_deg = 180.0f; // Sun in front of camera (-Z) for golden-hour & silver-lining showcase
+            ac.sun_illuminance = 18.0f;
+            ac.drive_directional_sun = true;
+            world.add_component(sky_e, ac);
+
+            ecs::VolumetricCloudComponent vc{};
+            vc.coverage = 0.28f; // Scattered Noon cumulus so clear blue sky dominates upper sky ROI
+            vc.density = 0.045f;
+            vc.shadow_strength = 0.85f;
+            vc.wind_velocity = {24.0f, 0.0f, 12.0f};
+            world.add_component(sky_e, vc);
+
+            // Sunlit ground courtyard floor (bottom of frame)
+            const ecs::Entity floor_e = world.create_entity();
+            world.add_component(floor_e, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, -2.0f},
+                .scale = {60.0f, 1.0f, 60.0f}
+            });
+            world.add_component(floor_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_e, ecs::MaterialComponent{
+                .base_color = {0.72f, 0.72f, 0.72f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.85f
+            });
+
+            // Foreground dark Citadel tower right in center-left blocking sky & clouds behind it
+            const ecs::Entity tower_e = world.create_entity();
+            world.add_component(tower_e, ecs::TransformComponent{
+                .position = {-3.2f, 4.5f, 1.0f},
+                .scale = {2.2f, 9.0f, 2.2f}
+            });
+            world.add_component(tower_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(tower_e, ecs::MaterialComponent{
+                .base_color = {0.05f, 0.05f, 0.06f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.92f
+            });
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_nextgen_defaults();
+            cfg.enable_taa = false;
+            cfg.enable_bloom = false;
+            cfg.enable_atmosphere = true;
+            cfg.enable_volumetric_clouds = true;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            // 1a. Noon (55 deg) with cumulus clouds
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                renderer.set_shader_time(static_cast<float>(f) * 0.5f);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_noon{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_noon).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_noon).has_value());
+            STRATUM_EXPECT_TRUE(fs_noon.atmosphere_active);
+            STRATUM_EXPECT_TRUE(fs_noon.volumetric_clouds_active);
+            STRATUM_EXPECT_TRUE(renderer.atmosphere_gpu_stats().noise_generated);
+
+            // Open right-side sky ROI (avoids foreground tower on left)
+            const Vec3 noon_sky = roi_mean_rgb(ppm_noon, 180u, 8u, 310u, 70u);
+            // Foreground dark tower silhouette ROI (left-center where tower overlaps sky)
+            const Vec3 tower_rgb = roi_mean_rgb(ppm_noon, 86u, 36u, 114u, 96u);
+            const double noon_sky_luma = 0.2126 * noon_sky.x + 0.7152 * noon_sky.y + 0.0722 * noon_sky.z;
+            const double tower_luma = 0.2126 * tower_rgb.x + 0.7152 * tower_rgb.y + 0.0722 * tower_rgb.z;
+
+            // 1b. Golden-Hour Sunset (4.0 deg, sun in front of camera at horizontal center x=160, horizon y~104)
+            if (auto* a = world.get<ecs::AtmosphereComponent>(sky_e)) {
+                a->sun_elevation_deg = 4.0f;
+            }
+            if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                v->coverage = 0.45f;
+            }
+            renderer.reset_atmosphere_history();
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                renderer.set_shader_time(10.0f + static_cast<float>(f) * 0.5f);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_sunset).has_value());
+            // Golden-hour sunset horizon band around the sun (clear of foreground tower at x=80..120)
+            const Vec3 sunset_sky = roi_mean_rgb(ppm_sunset, 132u, 72u, 250u, 102u);
+
+            // 1c. Overcast (coverage = 0.94 at Noon)
+            if (auto* a = world.get<ecs::AtmosphereComponent>(sky_e)) {
+                a->sun_elevation_deg = 55.0f;
+            }
+            if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                v->coverage = 0.94f;
+                v->density = 0.065f;
+                v->shadow_strength = 0.90f;
+            }
+            renderer.reset_atmosphere_history();
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                renderer.set_shader_time(20.0f + static_cast<float>(f) * 0.5f);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_overcast).has_value());
+            const Vec3 overcast_sky = roi_mean_rgb(ppm_overcast, 180u, 8u, 310u, 70u);
+
+            // 1d. Cloud Shadow Attenuation A/B on sunlit ground (look down at sunlit floor under thick cloud deck)
+            if (auto* ctf = world.get<ecs::TransformComponent>(cam)) {
+                ctf->position = {0.0f, 8.0f, 10.0f};
+                ctf->rotation = make_look_at_quat({0.0f, 8.0f, 10.0f}, {0.0f, 0.0f, 0.0f});
+                ctf->dirty = true;
+            }
+            ecs::propagate_transforms(world);
+            if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                v->coverage = 0.95f;
+                v->density = 0.08f;
+                v->shadow_strength = 0.0f;
+            }
+            renderer.reset_atmosphere_history();
+            for (uint32_t f = 0u; f < 4u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_sh_off).has_value());
+
+            if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                v->shadow_strength = 0.92f;
+            }
+            renderer.reset_atmosphere_history();
+            for (uint32_t f = 0u; f < 4u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_sh_on).has_value());
+
+            const double floor_sh_off = roi_luma(ppm_sh_off, 140u, 70u, 280u, 165u);
+            const double floor_sh_on = roi_luma(ppm_sh_on, 140u, 70u, 280u, 165u);
+
+            const double noon_rb = static_cast<double>(noon_sky.x) / std::max<double>(noon_sky.z, 1.0);
+            const double sunset_rb = static_cast<double>(sunset_sky.x) / std::max<double>(sunset_sky.z, 1.0);
+            const double overcast_rb = static_cast<double>(overcast_sky.x) / std::max<double>(overcast_sky.z, 1.0);
+            std::printf("  [Rank32] NoonSky=(%.1f,%.1f,%.1f R/B=%.2f) SunsetSky=(%.1f,%.1f,%.1f R/B=%.2f) "
+                        "Overcast=(%.1f,%.1f,%.1f R/B=%.2f) TowerLuma=%.1f vs SkyLuma=%.1f "
+                        "CloudShadowFloor: off=%.1f -> on=%.1f | atmo_ms=%.3f\n",
+                        noon_sky.x, noon_sky.y, noon_sky.z, noon_rb,
+                        sunset_sky.x, sunset_sky.y, sunset_sky.z, sunset_rb,
+                        overcast_sky.x, overcast_sky.y, overcast_sky.z, overcast_rb,
+                        tower_luma, noon_sky_luma, floor_sh_off, floor_sh_on,
+                        static_cast<double>(fs_noon.clouds_atmo_ms));
+
+            // Physical Noon vs Golden-Hour Sunset chromaticity & luminance assertions
+            STRATUM_EXPECT_TRUE(noon_sky.z > noon_sky.x);          // Noon sky is predominantly blue
+            STRATUM_EXPECT_TRUE(sunset_rb > noon_rb * 1.45);       // Sunset sky strongly red-shifted vs Noon
+            STRATUM_EXPECT_TRUE(sunset_sky.x > sunset_sky.z);      // Sunset sky R > B
+            // Overcast clouds brighten/desaturate blue sky toward neutral grey-white (higher R/B than clear blue)
+            STRATUM_EXPECT_TRUE(overcast_rb > noon_rb * 1.08);
+            // Depth-buffer occlusion: dark foreground tower cleanly occludes bright sky/clouds behind it
+            STRATUM_EXPECT_TRUE(tower_luma < noon_sky_luma * 0.45);
+            // Cloud shadow map measurably attenuates sunlit ground luminance
+            STRATUM_EXPECT_TRUE(floor_sh_on < floor_sh_off * 0.88);
+
+            // 1e. Runtime Toggle (on -> off -> on) + Upscaler Quality Preset Resize with 0 Sync Hazards
+            cfg.enable_atmosphere = false;
+            cfg.enable_volumetric_clouds = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_FALSE(renderer.atmosphere_active());
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+
+            cfg.enable_atmosphere = true;
+            cfg.enable_volumetric_clouds = true;
+            cfg.enable_upscaling = true;
+            cfg.upscaler_quality = UpscalerQuality::Quality;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.atmosphere_active());
+            for (uint32_t f = 0u; f < 3u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+
+            cfg.upscaler_quality = UpscalerQuality::Performance;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            for (uint32_t f = 0u; f < 3u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+
+            // 1f. Regression: clouds-only (enable_atmosphere=false, enable_volumetric_clouds=true)
+            //     must use fallback sky (0.04,0.06,0.10) instead of pitch-black and preserve
+            //     semi-transparent foreground glass in front of the volumetric clouds, plus cleanly
+            //     reset cloud history across clouds_on false -> true transitions.
+            {
+                if (auto* ctf = world.get<ecs::TransformComponent>(cam)) {
+                    ctf->position = {0.0f, 3.0f, 12.0f};
+                    ctf->rotation = make_look_at_quat({0.0f, 3.0f, 12.0f}, {0.0f, 5.2f, -15.0f});
+                    ctf->dirty = true;
+                }
+                const ecs::Entity glass_e = world.create_entity();
+                world.add_component(glass_e, ecs::TransformComponent{
+                    .position = {2.0f, 4.6f, 4.5f},
+                    .scale = {2.4f, 2.4f, 0.12f}
+                });
+                world.add_component(glass_e, ecs::MeshRendererComponent{
+                    .mesh_asset_id = *cube_id,
+                    .bounds_min = {-0.5f, -0.5f, -0.5f},
+                    .bounds_max = { 0.5f,  0.5f,  0.5f},
+                    .visible = true,
+                    .cast_shadows = false
+                });
+                ecs::MaterialComponent gmat{};
+                gmat.base_color = {0.95f, 0.08f, 0.08f, 0.72f};
+                gmat.roughness = 0.25f;
+                gmat.emissive = 1.4f;
+                gmat.alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Blend);
+                world.add_component(glass_e, gmat);
+                ecs::propagate_transforms(world);
+
+                cfg.enable_upscaling = false;
+                cfg.enable_atmosphere = false;
+                cfg.enable_volumetric_clouds = true;
+                STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+
+                // First disable clouds for 2 frames (clouds_on=false), then re-enable to test false->true reset
+                if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                    v->enabled = false;
+                }
+                for (uint32_t f = 0u; f < 2u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                if (auto* v = world.get<ecs::VolumetricCloudComponent>(sky_e)) {
+                    v->enabled = true;
+                    v->coverage = 0.50f;
+                    v->density = 0.045f;
+                }
+                for (uint32_t f = 0u; f < 4u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_clouds_only).has_value());
+
+                // Clear sky/cloud ROI on upper-left away from tower & glass must be non-black (>= fallback sky)
+                const Vec3 co_sky = roi_mean_rgb(ppm_clouds_only, 10u, 8u, 75u, 55u);
+                const double co_sky_luma = 0.2126 * co_sky.x + 0.7152 * co_sky.y + 0.0722 * co_sky.z;
+                // Red semi-transparent foreground glass pane on right-center (x~200..240, y~50..85)
+                const Vec3 glass_rgb = roi_mean_rgb(ppm_clouds_only, 200u, 52u, 240u, 85u);
+                std::printf("  [Rank32] CloudsOnlySky=(%.1f,%.1f,%.1f luma=%.1f) FgGlass=(%.1f,%.1f,%.1f)\n",
+                            co_sky.x, co_sky.y, co_sky.z, co_sky_luma,
+                            glass_rgb.x, glass_rgb.y, glass_rgb.z);
+                STRATUM_EXPECT_TRUE(co_sky_luma > 35.0);
+                STRATUM_EXPECT_TRUE(glass_rgb.x > glass_rgb.z * 1.35f && glass_rgb.x > 130.0f);
+            }
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 2. Full Chained P3 Pipeline: Terrain (R17) + DDGI (R26) + VGeo (R27) + VT (R28) +
+        //    RT (R29) + Upscaler (R30) + Cloth/Hair (R31) + Atmosphere & Volumetric Clouds (R32)
+        {
+            auto td = std::make_shared<terrain::TerrainData>();
+            terrain::TerrainProceduralParams tparams{};
+            tparams.flat_center_radius = 6.0f;
+            tparams.flat_center_blend = 4.0f;
+            tparams.flat_center_height = -0.15f;
+            STRATUM_EXPECT_TRUE(td->generate_procedural(33u, 33u, 48.0f, 48.0f, 5.0f, tparams).has_value());
+
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 3.2f, 9.5f},
+                .rotation = make_look_at_quat({0.0f, 3.2f, 9.5f}, {0.0f, 2.8f, -6.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{56.0f, 0.1f, 300.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.35f, -0.70f, -0.60f},
+                .color = {1.0f, 0.97f, 0.92f},
+                .intensity = 3.2f,
+                .cast_shadows = true
+            });
+
+            const ecs::Entity sky_e = world.create_entity();
+            world.add_component(sky_e, ecs::TransformComponent{});
+            ecs::AtmosphereComponent ac{};
+            ac.sun_elevation_deg = 24.0f;
+            ac.sun_azimuth_deg = 165.0f;
+            ac.drive_directional_sun = true;
+            world.add_component(sky_e, ac);
+            ecs::VolumetricCloudComponent vc{};
+            vc.coverage = 0.56f;
+            vc.wind_velocity = {22.0f, 0.0f, 10.0f};
+            world.add_component(sky_e, vc);
+
+            const ecs::Entity land = world.create_entity();
+            world.add_component(land, ecs::TransformComponent{.position = {0.0f, 0.0f, -4.0f}});
+            ecs::TerrainComponent tc{};
+            tc.terrain_data = td;
+            world.add_component(land, tc);
+
+            const ecs::Entity floor_e = world.create_entity();
+            world.add_component(floor_e, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            const uint64_t vt_id = assets::AssetRegistry::compute_asset_id("vt://r32_chained_stone");
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {0.92f, 0.92f, 0.92f, 1.0f};
+            fmat.roughness = 0.25f;
+            fmat.metallic = 0.15f;
+            fmat.virtual_tex_id = vt_id;
+            world.add_component(floor_e, fmat);
+
+            const ecs::Entity banner = world.create_entity();
+            world.add_component(banner, ecs::TransformComponent{.position = {-2.2f, 3.6f, -1.5f}});
+            ecs::ClothComponent cl{};
+            cl.cols = 10u; cl.rows = 14u; cl.width = 1.2f; cl.height = 2.0f;
+            cl.pin_mode = 0u; cl.wind_velocity = {5.5f, 0.4f, 1.2f}; cl.use_gpu_compute = true;
+            (void)physics::ensure_cloth_sim(cl, Mat4::translate(Vec3(-2.2f, 3.6f, -1.5f)));
+            const physics::ClothSim* csim = physics::get_cloth_sim(cl);
+            STRATUM_EXPECT_TRUE(csim != nullptr);
+            const assets::MeshData cmesh = csim->build_render_mesh_data(Mat4::translate(Vec3(2.2f, -3.6f, 1.5f)));
+            const uint64_t cmid = assets.register_mesh("proc://r32_banner", cmesh);
+            world.add_component(banner, cl);
+            world.add_component(banner, ecs::MeshRendererComponent{
+                .mesh_asset_id = cmid,
+                .bounds_min = cmesh.aabb_min,
+                .bounds_max = cmesh.aabb_max,
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(banner, ecs::MaterialComponent{
+                .base_color = {0.82f, 0.14f, 0.18f, 1.0f},
+                .roughness = 0.72f
+            });
+
+            const ecs::Entity hair_e = world.create_entity();
+            world.add_component(hair_e, ecs::TransformComponent{.position = {2.0f, 2.2f, -1.0f}});
+            ecs::HairComponent hc{};
+            hc.guide_strand_count = 24u; hc.points_per_strand = 8u; hc.child_strands_per_guide = 4u;
+            hc.use_gpu_compute = true;
+            (void)physics::ensure_hair_sim(hc, Mat4::translate(Vec3(2.0f, 2.2f, -1.0f)));
+            world.add_component(hair_e, hc);
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg = RendererConfig::p3_defaults();
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.ddgi_config.probe_count_x = 6u;
+            cfg.ddgi_config.probe_count_y = 4u;
+            cfg.ddgi_config.probe_count_z = 6u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            assets::ProceduralVirtualTextureSource stone_src{};
+            stone_src.virtual_width = 4096u;
+            stone_src.virtual_height = 4096u;
+            stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_id, stone_src, 1.0f).has_value());
+
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                // Smoothly animate sun elevation & cloud wind drift across chained P3 frames
+                if (auto* a = world.get<ecs::AtmosphereComponent>(sky_e)) {
+                    a->sun_elevation_deg = 22.0f + static_cast<float>(f) * 3.0f;
+                }
+                renderer.set_shader_time(static_cast<float>(f) * 0.4f);
+                ClothHairStepParams sp{};
+                sp.fixed_steps = 1u;
+                sp.fixed_dt = 1.0f / 60.0f;
+                renderer.set_cloth_hair_step_params(sp);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+
+            FrameStats fs_chain{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_chain).has_value());
+
+            std::printf("  [Rank32] Chained P3 (R17..R32): atmo=%s clouds=%s up=%ux%u->%ux%u "
+                        "ddgi=%u rt=%s cloth_v=%u hair_s=%u clouds_atmo_ms=%.3f\n",
+                        fs_chain.atmosphere_active ? "true" : "false",
+                        fs_chain.volumetric_clouds_active ? "true" : "false",
+                        fs_chain.render_width, fs_chain.render_height, cfg.width, cfg.height,
+                        renderer.ddgi_gpu_stats().probe_count,
+                        fs_chain.rt_active ? "true" : "false",
+                        fs_chain.active_cloth_vertices, fs_chain.active_hair_strands,
+                        static_cast<double>(fs_chain.clouds_atmo_ms));
+
+            STRATUM_EXPECT_TRUE(fs_chain.atmosphere_active);
+            STRATUM_EXPECT_TRUE(fs_chain.volumetric_clouds_active);
+            STRATUM_EXPECT_TRUE(fs_chain.upscale_active);
+            STRATUM_EXPECT_TRUE(fs_chain.cloth_hair_active);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_TRUE(roi_luma(ppm_chain, 0u, 0u, 320u, 180u) > 20.0);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

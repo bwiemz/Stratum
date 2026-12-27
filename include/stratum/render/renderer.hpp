@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/render/atmosphere_renderer.hpp"
 #include "stratum/render/cloth_hair_renderer.hpp"
 #include "stratum/render/ddgi_renderer.hpp"
 #include "stratum/render/foliage_renderer.hpp"
@@ -157,6 +158,8 @@ struct RendererConfig {
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
     bool enable_cloth_hair = false;
+    bool enable_atmosphere = false;
+    bool enable_volumetric_clouds = false;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -191,6 +194,8 @@ struct RendererConfig {
         upscaler_sharpness = 0.35f;
         upscaler_bilinear_only = false;
         enable_cloth_hair = true;
+        enable_atmosphere = true;
+        enable_volumetric_clouds = true;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -219,6 +224,7 @@ struct FrameStats {
     float rt_ms = 0.0f;
     float upscale_ms = 0.0f;
     float cloth_hair_ms = 0.0f;
+    float clouds_atmo_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -240,6 +246,8 @@ struct FrameStats {
     bool cloth_hair_active = false;
     uint32_t active_cloth_vertices = 0u;
     uint32_t active_hair_strands = 0u;
+    bool atmosphere_active = false;
+    bool volumetric_clouds_active = false;
 };
 
 // M2 Skinning Hook
@@ -394,6 +402,20 @@ public:
     [[nodiscard]] Status readback_hair_guide_positions(ecs::Entity entity,
                                                        std::vector<Float3>& out_world_positions) {
         return cloth_hair_renderer_.readback_hair_guide_positions(entity, out_world_positions);
+    }
+
+    // Rank 32 Physical Sky-Atmosphere (Hillaire 2020 LUTs) & Volumetric Clouds hooks
+    void reset_atmosphere_history() noexcept {
+        if (atmosphere_renderer_.is_initialized()) {
+            atmosphere_renderer_.reset_history();
+        }
+    }
+    [[nodiscard]] const AtmosphereGpuStats& atmosphere_gpu_stats() const noexcept {
+        return atmosphere_renderer_.gpu_stats();
+    }
+    [[nodiscard]] bool atmosphere_active() const noexcept {
+        return (config_.enable_atmosphere || config_.enable_volumetric_clouds) &&
+               atmosphere_renderer_.is_initialized();
     }
 
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
@@ -575,6 +597,7 @@ private:
         RGImageHandle rg_ssao_raw{};
         RGImageHandle rg_ssao_blur{};
         RGImageHandle rg_hdr_lit{};
+        RGImageHandle rg_atmo_hdr{};
         RGImageHandle rg_taa_out{};
         RGImageHandle rg_upscaled_hdr{};
         RGBufferHandle rg_main_ind{};
@@ -605,6 +628,7 @@ private:
     [[nodiscard]] Status sync_rt_renderer_state();
     [[nodiscard]] Status sync_upscaler_state();
     [[nodiscard]] Status sync_cloth_hair_state();
+    [[nodiscard]] Status sync_atmosphere_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -840,6 +864,7 @@ private:
     RayTracingRenderer rt_renderer_{};
     UpscalerManager upscaler_manager_{};
     ClothHairRenderer cloth_hair_renderer_{};
+    AtmosphereRenderer atmosphere_renderer_{};
     ClothHairStepParams cloth_hair_step_params_{};
     bool has_explicit_cloth_hair_step_ = false;
     const plugin::PluginManager* plugin_mgr_ = nullptr;

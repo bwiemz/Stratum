@@ -620,6 +620,43 @@ struct Parser {
         return out;
     }
 
+    [[nodiscard]] Result<AtmosphereKey> parse_atmosphere_key() {
+        if (auto st = expect(TokKind::LBrace, "'{'"); !st) return std::unexpected(st.error());
+        AtmosphereKey out{};
+        while (peek().kind != TokKind::RBrace && peek().kind != TokKind::Eof) {
+            auto k = expect_string_or_ident(); if (!k) return std::unexpected(k.error());
+            if (auto st = expect(TokKind::Colon, "':'"); !st) return std::unexpected(st.error());
+            if (*k == "time" || *k == "time_sec") {
+                auto v = expect_float(); if (!v) return std::unexpected(v.error());
+                out.time_sec = *v;
+            } else if (*k == "sun_elevation_deg" || *k == "sun_elevation") {
+                auto v = expect_float(); if (!v) return std::unexpected(v.error());
+                out.sun_elevation_deg = *v;
+            } else if (*k == "sun_azimuth_deg" || *k == "sun_azimuth") {
+                auto v = expect_float(); if (!v) return std::unexpected(v.error());
+                out.sun_azimuth_deg = *v;
+            } else if (*k == "cloud_coverage" || *k == "coverage") {
+                auto v = expect_float(); if (!v) return std::unexpected(v.error());
+                out.cloud_coverage = *v;
+            } else if (*k == "cloud_wind" || *k == "wind") {
+                auto v = expect_f3(); if (!v) return std::unexpected(v.error());
+                out.cloud_wind = *v;
+            } else if (*k == "aerial_perspective_strength" || *k == "aerial_perspective") {
+                auto v = expect_float(); if (!v) return std::unexpected(v.error());
+                out.aerial_perspective_strength = *v;
+            } else if (*k == "easing") {
+                auto v = expect_easing(); if (!v) return std::unexpected(v.error());
+                out.easing = *v;
+            } else {
+                return std::unexpected(make_error(
+                    ErrorCode::ParseError, "Unknown atmosphere key field '" + *k + "'"));
+            }
+            skip_optional_comma();
+        }
+        if (auto st = expect(TokKind::RBrace, "'}'"); !st) return std::unexpected(st.error());
+        return out;
+    }
+
     [[nodiscard]] Result<AnimCueKey> parse_anim_cue() {
         if (auto st = expect(TokKind::LBrace, "'{'"); !st) return std::unexpected(st.error());
         AnimCueKey out{};
@@ -1123,6 +1160,55 @@ std::optional<EvaluatedMaterial> evaluate_material_track(
     return out;
 }
 
+std::optional<EvaluatedAtmosphere> evaluate_atmosphere_track(
+    const AtmosphereTrack& track, float time_sec) noexcept {
+    if (track.keys.empty()) {
+        return std::nullopt;
+    }
+    const float t = std::isfinite(time_sec) ? std::max(0.0f, time_sec) : 0.0f;
+    auto from_key = [](const AtmosphereKey& k) noexcept {
+        return EvaluatedAtmosphere{
+            k.sun_elevation_deg, k.sun_azimuth_deg, k.cloud_coverage,
+            k.cloud_wind, k.aerial_perspective_strength
+        };
+    };
+    if (track.keys.size() == 1u || t <= track.keys.front().time_sec) {
+        return from_key(track.keys.front());
+    }
+    if (t >= track.keys.back().time_sec) {
+        return from_key(track.keys.back());
+    }
+    size_t seg = 0u;
+    for (size_t i = 0u; i + 1u < track.keys.size(); ++i) {
+        if (track.keys[i].time_sec <= t) {
+            seg = i;
+        } else {
+            break;
+        }
+    }
+    const AtmosphereKey& k0 = track.keys[seg];
+    const AtmosphereKey& k1 = track.keys[seg + 1u];
+    const float span = k1.time_sec - k0.time_sec;
+    if (!std::isfinite(span) || span <= 1e-7f) {
+        return from_key(k1);
+    }
+    const float raw_u = clamp_unit((t - k0.time_sec) / span);
+    const float u = evaluate_sequence_easing(k0.easing, raw_u);
+    EvaluatedAtmosphere out{};
+    out.sun_elevation_deg = k0.sun_elevation_deg + (k1.sun_elevation_deg - k0.sun_elevation_deg) * u;
+    out.sun_azimuth_deg = k0.sun_azimuth_deg + (k1.sun_azimuth_deg - k0.sun_azimuth_deg) * u;
+    out.cloud_coverage = std::clamp(k0.cloud_coverage + (k1.cloud_coverage - k0.cloud_coverage) * u, 0.0f, 1.0f);
+    out.cloud_wind = Float3{
+        k0.cloud_wind.x + (k1.cloud_wind.x - k0.cloud_wind.x) * u,
+        k0.cloud_wind.y + (k1.cloud_wind.y - k0.cloud_wind.y) * u,
+        k0.cloud_wind.z + (k1.cloud_wind.z - k0.cloud_wind.z) * u
+    };
+    out.aerial_perspective_strength = std::clamp(
+        k0.aerial_perspective_strength + (k1.aerial_perspective_strength - k0.aerial_perspective_strength) * u,
+        0.0f, 4.0f);
+    return out;
+}
+
 CollectedCues collect_sequence_cues_in_interval(
     const SequenceDocument& doc,
     float prev_t,
@@ -1159,6 +1245,7 @@ Status validate_sequence(const SequenceDocument& doc) {
         doc.camera_rail.size() > kMaxSequenceKeysPerTrack ||
         doc.transform_tracks.size() > kMaxSequenceTracks ||
         doc.material_tracks.size() > kMaxSequenceTracks ||
+        doc.atmosphere_tracks.size() > kMaxSequenceTracks ||
         doc.anim_cues.size() > kMaxSequenceCues ||
         doc.audio_cues.size() > kMaxSequenceCues ||
         doc.particle_cues.size() > kMaxSequenceCues ||
@@ -1255,6 +1342,33 @@ Status validate_sequence(const SequenceDocument& doc) {
             }
             if (static_cast<uint8_t>(k.easing) > static_cast<uint8_t>(SequenceEasing::Smoothstep)) {
                 return fail(std::format("material_track '{}' key {} has invalid easing enum",
+                                        tr.target_entity, ki));
+            }
+        }
+    }
+
+    for (size_t ti = 0; ti < doc.atmosphere_tracks.size(); ++ti) {
+        const AtmosphereTrack& tr = doc.atmosphere_tracks[ti];
+        if (tr.target_entity.empty()) {
+            return fail(std::format("atmosphere_track {} has empty target_entity", ti));
+        }
+        if (tr.keys.size() > kMaxSequenceKeysPerTrack) {
+            return fail(std::format("atmosphere_track '{}' exceeds keyframe limit", tr.target_entity));
+        }
+        prev = 0.0f;
+        for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
+            const AtmosphereKey& k = tr.keys[ki];
+            if (auto st = check_key_time(k.time_sec, prev, "atmosphere_track", ki); !st) return st;
+            if (!is_finite_f(k.sun_elevation_deg) || k.sun_elevation_deg < -90.0f || k.sun_elevation_deg > 90.0f ||
+                !is_finite_f(k.sun_azimuth_deg) ||
+                !is_finite_f(k.cloud_coverage) || k.cloud_coverage < 0.0f || k.cloud_coverage > 1.0f ||
+                !is_finite_f3(k.cloud_wind) ||
+                !is_finite_f(k.aerial_perspective_strength) || k.aerial_perspective_strength < 0.0f || k.aerial_perspective_strength > 4.0f) {
+                return fail(std::format("atmosphere_track '{}' key {} has invalid values",
+                                        tr.target_entity, ki));
+            }
+            if (static_cast<uint8_t>(k.easing) > static_cast<uint8_t>(SequenceEasing::Smoothstep)) {
+                return fail(std::format("atmosphere_track '{}' key {} has invalid easing enum",
                                         tr.target_entity, ki));
             }
         }
@@ -1424,6 +1538,23 @@ Result<SequenceDocument> parse_stseq(std::string_view text) {
             }
             if (auto st = p.expect(TokKind::RBrace, "'}'"); !st) return std::unexpected(st.error());
             doc.material_tracks.push_back(std::move(tr));
+        } else if (*field == "atmosphere_track") {
+            auto target = p.expect_string_or_ident(); if (!target) return std::unexpected(target.error());
+            if (auto st = p.expect(TokKind::LBrace, "'{'"); !st) return std::unexpected(st.error());
+            AtmosphereTrack tr{};
+            tr.target_entity = std::move(*target);
+            while (p.peek().kind != TokKind::RBrace && p.peek().kind != TokKind::Eof) {
+                auto kw2 = p.expect_string_or_ident(); if (!kw2) return std::unexpected(kw2.error());
+                if (*kw2 != "key") {
+                    return std::unexpected(make_error(
+                        ErrorCode::ParseError, "Expected 'key' inside atmosphere_track"));
+                }
+                auto ak = p.parse_atmosphere_key(); if (!ak) return std::unexpected(ak.error());
+                tr.keys.push_back(std::move(*ak));
+                p.skip_optional_comma();
+            }
+            if (auto st = p.expect(TokKind::RBrace, "'}'"); !st) return std::unexpected(st.error());
+            doc.atmosphere_tracks.push_back(std::move(tr));
         } else if (*field == "anim_cues") {
             if (auto st = p.expect(TokKind::LBrace, "'{'"); !st) return std::unexpected(st.error());
             while (p.peek().kind != TokKind::RBrace && p.peek().kind != TokKind::Eof) {
@@ -1541,6 +1672,20 @@ std::string format_stseq(const SequenceDocument& doc) {
                 << ", emissive: " << fmt_f(k.emissive)
                 << ", roughness: " << fmt_f(k.roughness)
                 << ", metallic: " << fmt_f(k.metallic)
+                << ", easing: " << escape_st_string(sequence_easing_name(k.easing)) << " }\n";
+        }
+        out << "  }\n";
+    }
+
+    for (const AtmosphereTrack& tr : doc.atmosphere_tracks) {
+        out << "\n  atmosphere_track " << escape_st_string(tr.target_entity) << " {\n";
+        for (const AtmosphereKey& k : tr.keys) {
+            out << "    key { time: " << fmt_f(k.time_sec)
+                << ", sun_elevation_deg: " << fmt_f(k.sun_elevation_deg)
+                << ", sun_azimuth_deg: " << fmt_f(k.sun_azimuth_deg)
+                << ", cloud_coverage: " << fmt_f(k.cloud_coverage)
+                << ", cloud_wind: " << fmt_f3(k.cloud_wind)
+                << ", aerial_perspective_strength: " << fmt_f(k.aerial_perspective_strength)
                 << ", easing: " << escape_st_string(sequence_easing_name(k.easing)) << " }\n";
         }
         out << "  }\n";
@@ -1679,6 +1824,29 @@ JsonValue sequence_to_json(const SequenceDocument& doc) {
         jmtracks.push_back(std::move(jt));
     }
     root.set("material_tracks", std::move(jmtracks));
+
+    if (!doc.atmosphere_tracks.empty()) {
+        JsonValue jatracks = JsonValue::make_array();
+        for (const AtmosphereTrack& tr : doc.atmosphere_tracks) {
+            JsonValue jt = JsonValue::make_object();
+            jt.set("target_entity", tr.target_entity);
+            JsonValue jkeys = JsonValue::make_array();
+            for (const AtmosphereKey& k : tr.keys) {
+                JsonValue jk = JsonValue::make_object();
+                jk.set("time_sec", static_cast<double>(canonical_zero(k.time_sec)));
+                jk.set("sun_elevation_deg", static_cast<double>(canonical_zero(k.sun_elevation_deg)));
+                jk.set("sun_azimuth_deg", static_cast<double>(canonical_zero(k.sun_azimuth_deg)));
+                jk.set("cloud_coverage", static_cast<double>(canonical_zero(k.cloud_coverage)));
+                jk.set("cloud_wind", f3_to_json(k.cloud_wind));
+                jk.set("aerial_perspective_strength", static_cast<double>(canonical_zero(k.aerial_perspective_strength)));
+                jk.set("easing", std::string(sequence_easing_name(k.easing)));
+                jkeys.push_back(std::move(jk));
+            }
+            jt.set("keys", std::move(jkeys));
+            jatracks.push_back(std::move(jt));
+        }
+        root.set("atmosphere_tracks", std::move(jatracks));
+    }
 
     JsonValue janim = JsonValue::make_array();
     for (const AnimCueKey& c : doc.anim_cues) {
@@ -1873,6 +2041,45 @@ Result<SequenceDocument> sequence_from_json(const JsonValue& root) {
                 tr.keys.push_back(mk);
             }
             doc.material_tracks.push_back(std::move(tr));
+        }
+    }
+
+    if (const JsonValue* jat = root.find("atmosphere_tracks")) {
+        if (!jat->is_array() || jat->array_val.size() > kMaxSequenceTracks) {
+            return fail("Invalid 'atmosphere_tracks' array in sequence JSON");
+        }
+        doc.atmosphere_tracks.reserve(jat->array_val.size());
+        for (const JsonValue& jt : jat->array_val) {
+            if (!jt.is_object()) return fail("atmosphere_track must be an object");
+            const JsonValue* target = jt.find("target_entity");
+            const JsonValue* jkeys = jt.find("keys");
+            if (!target || !target->is_string() || !jkeys || !jkeys->is_array() ||
+                jkeys->array_val.size() > kMaxSequenceKeysPerTrack) {
+                return fail("Invalid atmosphere_track entry in sequence JSON");
+            }
+            AtmosphereTrack tr{};
+            tr.target_entity = target->string_val;
+            tr.keys.reserve(jkeys->array_val.size());
+            for (const JsonValue& jk : jkeys->array_val) {
+                if (!jk.is_object()) return fail("atmosphere_track key must be an object");
+                AtmosphereKey ak{};
+                if (!json_get_f32(jk.find("time_sec"), ak.time_sec) ||
+                    !json_get_f32(jk.find("sun_elevation_deg"), ak.sun_elevation_deg) ||
+                    !json_get_f32(jk.find("sun_azimuth_deg"), ak.sun_azimuth_deg) ||
+                    !json_get_f32(jk.find("cloud_coverage"), ak.cloud_coverage) ||
+                    !json_get_f3(jk.find("cloud_wind"), ak.cloud_wind) ||
+                    !json_get_f32(jk.find("aerial_perspective_strength"), ak.aerial_perspective_strength)) {
+                    return fail("Invalid atmosphere_track key values in sequence JSON");
+                }
+                if (const JsonValue* je = jk.find("easing")) {
+                    if (!je->is_string()) return fail("Invalid atmosphere_track key easing");
+                    auto ep = parse_sequence_easing(je->string_val);
+                    if (!ep) return fail("Unknown atmosphere_track easing: " + je->string_val);
+                    ak.easing = *ep;
+                }
+                tr.keys.push_back(ak);
+            }
+            doc.atmosphere_tracks.push_back(std::move(tr));
         }
     }
 

@@ -64,6 +64,8 @@ struct RuntimeConfig {
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
     bool enable_cloth_hair = false;
+    bool enable_atmosphere = false;
+    bool enable_volumetric_clouds = false;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

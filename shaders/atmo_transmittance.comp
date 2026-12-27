@@ -1,0 +1,128 @@
+#version 460
+
+// Hillaire (EGSR 2020) Production Sky-Atmosphere: Transmittance LUT (256x64)
+// Precomputes optical depth & spectral transmittance exp(-tau) to top of atmosphere.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform AtmosphereUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 inv_unjittered_vp;
+    mat4 prev_view_proj;
+    mat4 cloud_shadow_vp;
+
+    vec4 camera_pos_near;
+    vec4 camera_fwd_far;
+    vec4 sun_to_sky_dir_rad;
+    vec4 sun_color_illuminance;
+
+    vec4 planet_atmo_params;     // x=planet_r_km, y=top_r_km, z=cam_alt_km, w=multi_scatter_factor
+    vec4 rayleigh_scat_h;        // rgb=rayleigh_scat_km, w=rayleigh_scale_h_km
+    vec4 mie_params;             // x=mie_scat_km, y=mie_abs_km, z=mie_scale_h_km, w=mie_g
+    vec4 ozone_abs_center;       // rgb=ozone_abs_km, w=ozone_center_km
+    vec4 ground_albedo_ozone_hw; // rgb=ground_albedo, w=ozone_half_width_km
+    vec4 aerial_params;          // x=aerial_strength, y=aerial_max_dist_km, z=exposure, w=time_sec
+
+    vec4 cloud_layer_params;
+    vec4 cloud_phase_params;
+    vec4 cloud_ms_params;
+    vec4 cloud_wind_scale;
+    vec4 cloud_detail_params;
+    vec4 ambient_sky_tint;
+
+    uvec4 dims_flags;
+    uvec4 frame_flags;
+} atmo;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D transmittance_lut;
+
+float safe_sqrt(float x) {
+    return sqrt(max(x, 0.0));
+}
+
+float ray_sphere_intersect_nearest(vec3 ro, vec3 rd, float radius) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    float sd = sqrt(disc);
+    float t0 = -b - sd;
+    float t1 = -b + sd;
+    if (t1 < 0.0) {
+        return -1.0;
+    }
+    return (t0 >= 0.0) ? t0 : t1;
+}
+
+void rmu_from_transmittance_uv(vec2 uv, out float r_km, out float mu) {
+    float rb = atmo.planet_atmo_params.x;
+    float rt = atmo.planet_atmo_params.y;
+    float u = clamp(uv.x, 0.0, 1.0);
+    float v = clamp(uv.y, 0.0, 1.0);
+
+    float H = safe_sqrt(rt * rt - rb * rb);
+    float rho = H * v;
+    float r = safe_sqrt(rho * rho + rb * rb);
+
+    float d_min = rt - r;
+    float d_max = rho + H;
+    float d = d_min + u * (d_max - d_min);
+    float m = (d <= 1e-6) ? 1.0 : ((H * H - rho * rho - d * d) / (2.0 * r * d));
+
+    r_km = clamp(r, rb + 1e-4, rt - 1e-4);
+    mu = clamp(m, -1.0, 1.0);
+}
+
+vec3 extinction_at_altitude(float h_km) {
+    float h = max(h_km, 0.0);
+    float d_r = exp(-h / max(atmo.rayleigh_scat_h.w, 1e-3));
+    float d_m = exp(-h / max(atmo.mie_params.z, 1e-3));
+    float d_o = max(0.0, 1.0 - abs(h - atmo.ozone_abs_center.w) / max(atmo.ground_albedo_ozone_hw.w, 1e-3));
+
+    vec3 sigma_r = atmo.rayleigh_scat_h.rgb * d_r;
+    float sigma_m = (atmo.mie_params.x + atmo.mie_params.y) * d_m;
+    vec3 sigma_o = atmo.ozone_abs_center.rgb * d_o;
+    return sigma_r + vec3(sigma_m) + sigma_o;
+}
+
+void main() {
+    ivec2 sz = imageSize(transmittance_lut);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float r_km = 0.0;
+    float mu = 0.0;
+    rmu_from_transmittance_uv(uv, r_km, mu);
+
+    float rb = atmo.planet_atmo_params.x;
+    float rt = atmo.planet_atmo_params.y;
+    vec3 ro = vec3(0.0, r_km, 0.0);
+    vec3 rd = vec3(safe_sqrt(1.0 - mu * mu), mu, 0.0);
+
+    float t_top = ray_sphere_intersect_nearest(ro, rd, rt);
+    if (t_top <= 0.0) {
+        imageStore(transmittance_lut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    const int kSteps = 40;
+    float dt = t_top / float(kSteps);
+    vec3 optical_depth = vec3(0.0);
+    for (int i = 0; i < kSteps; ++i) {
+        float t = (float(i) + 0.5) * dt;
+        vec3 p = ro + rd * t;
+        float h_km = max(length(p) - rb, 0.0);
+        optical_depth += extinction_at_altitude(h_km) * dt;
+    }
+
+    vec3 trans = exp(-max(optical_depth, vec3(0.0)));
+    imageStore(transmittance_lut, px, vec4(clamp(trans, vec3(0.0), vec3(1.0)), 1.0));
+}

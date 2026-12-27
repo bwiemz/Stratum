@@ -1,0 +1,579 @@
+#version 460
+
+// Temporal Multi-Scattering Volumetric Clouds Raymarcher + Cloud Shadow Map Generator
+// Mode 0: Half-res blue-noise-jittered spherical cloud raymarcher with Beer-Powder 4-octave
+//         multi-scattering, dual-lobe HG silver lining, scene depth occlusion, and temporal reprojection.
+// Mode 1: 256x256 orthographic cloud transmittance shadow map projected along sun direction.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform AtmosphereUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 inv_unjittered_vp;
+    mat4 prev_view_proj;
+    mat4 cloud_shadow_vp;
+
+    vec4 camera_pos_near;
+    vec4 camera_fwd_far;
+    vec4 sun_to_sky_dir_rad;
+    vec4 sun_color_illuminance;
+
+    vec4 planet_atmo_params;     // x=planet_r_km, y=top_r_km, z=cam_alt_km, w=multi_scatter_factor
+    vec4 rayleigh_scat_h;
+    vec4 mie_params;
+    vec4 ozone_abs_center;
+    vec4 ground_albedo_ozone_hw;
+    vec4 aerial_params;          // x=aerial_strength, y=aerial_max_dist_km, z=exposure, w=time_sec
+
+    vec4 cloud_layer_params;     // x=alt_bot_m, y=alt_top_m, z=coverage, w=density
+    vec4 cloud_phase_params;     // x=g0, y=g1, z=phase_blend, w=powder_strength
+    vec4 cloud_ms_params;        // x=ms_atten(a), y=ms_contrib(b), z=ms_eccen(c), w=shadow_strength
+    vec4 cloud_wind_scale;       // xyz=wind_offset_m, w=shape_scale
+    vec4 cloud_detail_params;    // x=detail_scale, y=weather_scale, z=temporal_blend, w=shadow_extent_m
+    vec4 ambient_sky_tint;       // rgb=sky ambient radiance, w=cloud_shadow_enabled
+
+    uvec4 dims_flags;            // x=render_w, y=render_h, z=half_w, w=half_h
+    uvec4 frame_flags;           // x=frame_index, y=flags(bit0=atmo,bit1=clouds,bit2=reset_hist), z=seed
+} atmo;
+
+layout(set = 0, binding = 1) uniform sampler2D depth_map;
+layout(set = 0, binding = 2) uniform sampler2D transmittance_lut;
+layout(set = 0, binding = 3) uniform sampler2D skyview_lut;
+layout(set = 0, binding = 4) uniform sampler3D base_noise_tex;
+layout(set = 0, binding = 5) uniform sampler3D detail_noise_tex;
+layout(set = 0, binding = 6) uniform sampler2D weather_map_tex;
+layout(set = 0, binding = 7) uniform sampler2D prev_cloud_history;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D out_cloud_history;
+layout(set = 0, binding = 9, r16f) uniform writeonly image2D out_cloud_shadow;
+
+layout(push_constant) uniform CloudMarchPush {
+    uint mode;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+const float PI = 3.14159265359;
+
+float safe_sqrt(float x) {
+    return sqrt(max(x, 0.0));
+}
+
+float remap(float val, float lo0, float hi0, float lo1, float hi1) {
+    return lo1 + (val - lo0) * (hi1 - lo1) / max(hi0 - lo0, 1e-5);
+}
+
+bool ray_sphere_pair(vec3 ro, vec3 rd, float radius, out float t0, out float t1) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) {
+        t0 = -1.0;
+        t1 = -1.0;
+        return false;
+    }
+    float sd = sqrt(disc);
+    t0 = -b - sd;
+    t1 = -b + sd;
+    return true;
+}
+
+// Spatio-temporal Interleaved Gradient Noise (Jimenez) for low-discrepancy blue-noise-like jitter
+float ign_jitter(ivec2 px, uint frame_idx) {
+    vec2 p = vec2(px) + 5.588238 * float(frame_idx & 63u);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec2 transmittance_uv_from_rmu(float r_km, float mu) {
+    float rb = atmo.planet_atmo_params.x;
+    float rt = atmo.planet_atmo_params.y;
+    float r = clamp(r_km, rb, rt);
+    float m = clamp(mu, -1.0, 1.0);
+
+    float H = safe_sqrt(rt * rt - rb * rb);
+    float rho = safe_sqrt(r * r - rb * rb);
+    float disc = r * r * (m * m - 1.0) + rt * rt;
+    float d = max(0.0, -r * m + safe_sqrt(disc));
+
+    float d_min = rt - r;
+    float d_max = rho + H;
+    float x_mu = (d_max > d_min + 1e-6) ? ((d - d_min) / (d_max - d_min)) : 0.0;
+    float x_r = (H > 1e-6) ? (rho / H) : 0.0;
+    return clamp(vec2(x_mu, x_r), vec2(0.0), vec2(1.0));
+}
+
+vec3 sample_transmittance(float r_km, float mu) {
+    return texture(transmittance_lut, transmittance_uv_from_rmu(r_km, mu)).rgb;
+}
+
+vec2 skyview_uv(vec3 rd, float r_cam) {
+    float rb = atmo.planet_atmo_params.x;
+    float horizon_nadir = acos(clamp(safe_sqrt(r_cam * r_cam - rb * rb) / r_cam, -1.0, 1.0));
+    float horizon_zenith = PI - horizon_nadir;
+    float view_zenith = acos(clamp(rd.y, -1.0, 1.0));
+
+    float v = 0.0;
+    if (view_zenith < horizon_zenith) {
+        float coord = clamp(1.0 - view_zenith / max(horizon_zenith, 1e-5), 0.0, 1.0);
+        v = 0.5 - 0.5 * safe_sqrt(coord);
+    } else {
+        float coord = clamp((view_zenith - horizon_zenith) / max(PI - horizon_zenith, 1e-5), 0.0, 1.0);
+        v = 0.5 + 0.5 * safe_sqrt(coord);
+    }
+
+    vec3 sun_dir = normalize(atmo.sun_to_sky_dir_rad.xyz);
+    vec3 sun_h = vec3(sun_dir.x, 0.0, sun_dir.z);
+    float sh_len = length(sun_h);
+    sun_h = (sh_len > 1e-4) ? (sun_h / sh_len) : vec3(0.0, 0.0, 1.0);
+    vec3 sun_right = normalize(cross(vec3(0.0, 1.0, 0.0), sun_h));
+    float az = atan(dot(rd, sun_right), dot(rd, sun_h));
+    if (az < 0.0) {
+        az += 2.0 * PI;
+    }
+    return clamp(vec2(az / (2.0 * PI), v), vec2(0.0), vec2(1.0));
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+float dual_lobe_hg(float cos_theta, float g0, float g1, float blend) {
+    return mix(hg_phase(cos_theta, g1), hg_phase(cos_theta, g0), blend);
+}
+
+// Evaluates volumetric cloud extinction density (1/m) at world position `world_pos_m`
+// and normalized layer height `h_norm` in [0, 1].
+float sample_cloud_density(vec3 world_pos_m, float h_norm, bool high_detail, out float wetness) {
+    wetness = 0.25;
+    if (h_norm <= 0.0 || h_norm >= 1.0) {
+        return 0.0;
+    }
+
+    float coverage_cfg = clamp(atmo.cloud_layer_params.z, 0.0, 1.0);
+    if (coverage_cfg <= 0.001) {
+        return 0.0;
+    }
+
+    vec3 wind_off = atmo.cloud_wind_scale.xyz;
+    float shape_scale = max(atmo.cloud_wind_scale.w, 0.1);
+    float detail_scale = max(atmo.cloud_detail_params.x, 0.5);
+    float weather_scale = max(atmo.cloud_detail_params.y, 0.1);
+
+    // Subtle wind shear tilts cloud tops realistically downwind
+    vec3 sheared_pos = world_pos_m + wind_off + vec3(wind_off.x, 0.0, wind_off.z) * (0.04 * h_norm);
+
+    // Macro weather map (tiles over ~14 km at weather_scale = 1.0)
+    vec2 weather_uv = sheared_pos.xz * (weather_scale / 14000.0) + vec2(0.5);
+    vec4 weather = texture(weather_map_tex, weather_uv);
+    float w_cov = weather.r;
+    float w_type = weather.g;
+    wetness = weather.b;
+
+    // Blend user coverage control smoothly from clear (0) -> scattered cumulus (0.5) -> billowing overcast (1.0)
+    // Preserve macro weather contrast even at high coverage so overcast decks show moody storm-cloud undulations
+    float scattered = w_cov * coverage_cfg * 1.65;
+    float overcast_deck = mix(0.58, 0.94, w_cov);
+    float local_cov = clamp(mix(scattered, overcast_deck, smoothstep(0.62, 0.98, coverage_cfg)), 0.0, 0.95);
+    local_cov = clamp(local_cov + (coverage_cfg - 0.5) * 0.32, 0.0, 0.95);
+    if (local_cov <= 0.01) {
+        return 0.0;
+    }
+
+    // Height density gradient: flat cumulus base, rounded billowing top scaled by cloud type
+    float top_h = mix(0.45, 0.98, w_type);
+    float h_bot = smoothstep(0.0, 0.14, h_norm);
+    float h_top = 1.0 - smoothstep(top_h * 0.52, top_h, h_norm);
+    float height_grad = h_bot * h_top;
+    if (height_grad <= 0.001) {
+        return 0.0;
+    }
+
+    // Sample 128^3 Perlin-Worley base shape volume (~3.8 km tile period at shape_scale=1)
+    vec3 base_uvw = sheared_pos * (shape_scale / 3800.0);
+    vec4 base_n = texture(base_noise_tex, base_uvw);
+    float low_fbm = base_n.g * 0.625 + base_n.b * 0.25 + base_n.a * 0.125;
+    float base_cloud = remap(base_n.r, -(1.0 - low_fbm), 1.0, 0.0, 1.0);
+    base_cloud *= height_grad;
+
+    // Apply coverage carve-out
+    float shaped = remap(base_cloud, 1.0 - local_cov, 1.0, 0.0, 1.0);
+    shaped = max(shaped, 0.0) * local_cov;
+    if (shaped <= 0.002) {
+        return 0.0;
+    }
+
+    // High-frequency Worley wispy erosion along cloud edges
+    if (high_detail) {
+        vec3 det_uvw = (sheared_pos + vec3(0.0, 220.0 * h_norm, 0.0)) * (shape_scale * detail_scale / 3800.0);
+        vec4 det_n = texture(detail_noise_tex, det_uvw);
+        float det_fbm = det_n.r * 0.625 + det_n.g * 0.25 + det_n.b * 0.125;
+        float det_mod = mix(det_fbm, 1.0 - det_fbm, clamp(h_norm * 4.0, 0.0, 1.0));
+        float erode = 0.26 * (1.0 - shaped);
+        shaped = clamp(remap(shaped, det_mod * erode, 1.0, 0.0, 1.0), 0.0, 1.0);
+    }
+
+    // Soften base density while keeping dense billowing cores
+    float dens_mult = max(atmo.cloud_layer_params.w, 0.0);
+    float alt_dens = mix(0.65, 1.25, smoothstep(0.05, 0.45, h_norm));
+    return shaped * dens_mult * alt_dens;
+}
+
+// Multi-scattering Beer-Powder illumination along sun direction (4 octaves)
+vec3 evaluate_cloud_sun_energy(vec3 pos_m,
+                               vec3 sun_dir,
+                               float cos_theta,
+                               float base_h_norm,
+                               float alt_bot_m,
+                               float alt_top_m,
+                               float wetness) {
+    float layer_thick = max(alt_top_m - alt_bot_m, 100.0);
+    const float kStepScales[6] = float[6](0.045, 0.095, 0.16, 0.26, 0.42, 0.72);
+    float light_od = 0.0;
+    float dummy_w = 0.0;
+
+    for (int i = 0; i < 6; ++i) {
+        float dist = layer_thick * kStepScales[i];
+        vec3 sp = pos_m + sun_dir * dist;
+        float sh = (sp.y - alt_bot_m) / layer_thick;
+        if (sh <= 0.0 || sh >= 1.0) {
+            break;
+        }
+        float d = sample_cloud_density(sp, sh, i < 3, dummy_w);
+        float ds = (i == 0) ? dist : (layer_thick * (kStepScales[i] - kStepScales[i - 1]));
+        light_od += d * ds;
+    }
+
+    // Long-range cone tap for distant cloud self-shadowing
+    vec3 far_p = pos_m + sun_dir * (layer_thick * 1.35);
+    float far_h = (far_p.y - alt_bot_m) / layer_thick;
+    if (far_h > 0.0 && far_h < 1.0) {
+        light_od += sample_cloud_density(far_p, far_h, false, dummy_w) * (layer_thick * 0.45);
+    }
+
+    // Modulate absorption slightly by cloud wetness (darker storm bellies)
+    light_od *= mix(0.88, 1.32, wetness);
+
+    float g0 = clamp(atmo.cloud_phase_params.x, -0.95, 0.95);
+    float g1 = clamp(atmo.cloud_phase_params.y, -0.95, 0.95);
+    float p_blend = clamp(atmo.cloud_phase_params.z, 0.0, 1.0);
+    float powder_str = clamp(atmo.cloud_phase_params.w, 0.0, 2.0);
+
+    float ms_a = clamp(atmo.cloud_ms_params.x, 0.1, 0.95);
+    float ms_b = clamp(atmo.cloud_ms_params.y, 0.1, 0.95);
+    float ms_c = clamp(atmo.cloud_ms_params.z, 0.1, 0.95);
+
+    // Beer-Powder dark-edge sugar effect (strongest looking toward sun)
+    float powder = 1.0 - exp(-light_od * 2.0);
+    float powder_term = mix(1.0, mix(0.35 + 0.65 * powder, 1.0, smoothstep(-0.3, 0.7, cos_theta)), clamp(powder_str, 0.0, 1.0));
+
+    float total_energy = 0.0;
+    float atten_k = 1.0;
+    float contrib_k = 1.0;
+    float eccen_k = 1.0;
+
+    for (int oct = 0; oct < 4; ++oct) {
+        float beer = exp(-light_od * atten_k);
+        float ph = dual_lobe_hg(cos_theta, g0 * eccen_k, g1 * eccen_k, p_blend);
+        // Normalized multi-scattering phase gain with bounded silver-lining peak
+        float ph_gain = min(ph * (4.0 * PI), 4.2);
+        total_energy += contrib_k * beer * ph_gain;
+        atten_k *= ms_a;
+        contrib_k *= ms_b;
+        eccen_k *= ms_c;
+    }
+
+    // Boost subtle forward silver-lining crest near cloud tops
+    float height_boost = mix(0.68, 1.15, clamp(base_h_norm, 0.0, 1.0));
+    return vec3(total_energy * powder_term * height_boost);
+}
+
+vec3 reconstruct_world_pos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 wp = atmo.inv_view_proj * clip;
+    return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+void main() {
+    if (pc.mode == 1u) {
+        // Mode 1: 256x256 Orthographic Cloud Shadow Transmittance Map
+        ivec2 sz = imageSize(out_cloud_shadow);
+        ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+        if (px.x >= sz.x || px.y >= sz.y) {
+            return;
+        }
+
+        vec3 sun_dir = normalize(atmo.sun_to_sky_dir_rad.xyz);
+        if ((atmo.frame_flags.y & 2u) == 0u || sun_dir.y <= 0.02 || atmo.cloud_layer_params.z <= 0.001) {
+            imageStore(out_cloud_shadow, px, vec4(1.0, 0.0, 0.0, 1.0));
+            return;
+        }
+
+        vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+        float extent_m = max(atmo.cloud_detail_params.w, 60.0);
+        vec3 ground_p = vec3(
+            atmo.camera_pos_near.x + (uv.x * 2.0 - 1.0) * extent_m,
+            0.0,
+            atmo.camera_pos_near.z + (uv.y * 2.0 - 1.0) * extent_m
+        );
+
+        float alt_bot = atmo.cloud_layer_params.x;
+        float alt_top = max(atmo.cloud_layer_params.y, alt_bot + 100.0);
+        float layer_thick = alt_top - alt_bot;
+        float inv_sy = 1.0 / max(sun_dir.y, 0.08);
+        float t0 = alt_bot * inv_sy;
+        float t1 = alt_top * inv_sy;
+        float march_len = min(t1 - t0, layer_thick * 3.5);
+
+        const int kShadowSteps = 8;
+        float ds = march_len / float(kShadowSteps);
+        float od = 0.0;
+        float dummy_w = 0.0;
+
+        for (int i = 0; i < kShadowSteps; ++i) {
+            float t = t0 + (float(i) + 0.5) * ds;
+            vec3 sp = ground_p + sun_dir * t;
+            float h_norm = clamp((sp.y - alt_bot) / layer_thick, 0.0, 1.0);
+            float d = sample_cloud_density(sp, h_norm, false, dummy_w);
+            od += d * ds;
+        }
+
+        float sun_fade = smoothstep(0.02, 0.14, sun_dir.y);
+        float shadow_t = mix(1.0, exp(-od * 1.45), sun_fade);
+        imageStore(out_cloud_shadow, px, vec4(clamp(shadow_t, 0.05, 1.0), 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Mode 0: Half-resolution temporal volumetric clouds raymarching
+    ivec2 half_sz = imageSize(out_cloud_history);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= half_sz.x || px.y >= half_sz.y) {
+        return;
+    }
+
+    if ((atmo.frame_flags.y & 2u) == 0u || atmo.cloud_layer_params.z <= 0.001) {
+        imageStore(out_cloud_history, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(half_sz);
+    vec4 clip_far = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 world_far = atmo.inv_unjittered_vp * clip_far;
+    vec3 world_far_p = world_far.xyz / max(abs(world_far.w), 1e-6);
+    vec3 rd = normalize(world_far_p - atmo.camera_pos_near.xyz);
+
+    // Inspect the 2x2 full-res depth block conservatively (use max depth so sky pixels
+    // bordering foreground silhouettes always get valid cloud radiance).
+    ivec2 full_sz = ivec2(atmo.dims_flags.xy);
+    ivec2 base_fpx = min(px * 2, full_sz - ivec2(1));
+    ivec2 fpx1 = min(base_fpx + ivec2(1, 0), full_sz - ivec2(1));
+    ivec2 fpx2 = min(base_fpx + ivec2(0, 1), full_sz - ivec2(1));
+    ivec2 fpx3 = min(base_fpx + ivec2(1, 1), full_sz - ivec2(1));
+
+    float d0 = texelFetch(depth_map, base_fpx, 0).r;
+    float d1 = texelFetch(depth_map, fpx1, 0).r;
+    float d2 = texelFetch(depth_map, fpx2, 0).r;
+    float d3 = texelFetch(depth_map, fpx3, 0).r;
+    float max_d = max(max(d0, d1), max(d2, d3));
+
+    float scene_dist_km = 1e6;
+    if (max_d < 0.99999) {
+        vec3 scene_wp = reconstruct_world_pos(uv, max_d);
+        scene_dist_km = length(scene_wp - atmo.camera_pos_near.xyz) * 0.001;
+    }
+
+    // Ray-sphere intersection against spherical planet cloud shell (in km for float32 precision)
+    float rb = atmo.planet_atmo_params.x;
+    float cam_alt_km = max(atmo.camera_pos_near.y, 0.0) * 0.001;
+    float r_cam = rb + max(cam_alt_km, 0.002);
+    float alt_bot_m = atmo.cloud_layer_params.x;
+    float alt_top_m = max(atmo.cloud_layer_params.y, alt_bot_m + 100.0);
+    float r_bot = rb + alt_bot_m * 0.001;
+    float r_top = rb + alt_top_m * 0.001;
+
+    vec3 ro_km = vec3(0.0, r_cam, 0.0);
+    float t_bot0, t_bot1, t_top0, t_top1, t_gnd0, t_gnd1;
+    bool hit_bot = ray_sphere_pair(ro_km, rd, r_bot, t_bot0, t_bot1);
+    bool hit_top = ray_sphere_pair(ro_km, rd, r_top, t_top0, t_top1);
+    bool hit_gnd = ray_sphere_pair(ro_km, rd, rb, t_gnd0, t_gnd1);
+
+    float t_start = 0.0;
+    float t_end = 0.0;
+    bool valid_ray = false;
+
+    if (r_cam < r_bot) {
+        // Below cloud layer: must hit bottom shell before hitting planet ground
+        if (hit_bot && hit_top && t_bot1 > 0.0 && t_top1 > t_bot1) {
+            bool blocked_by_earth = hit_gnd && t_gnd0 > 0.0 && t_gnd0 < t_bot1;
+            if (!blocked_by_earth) {
+                t_start = t_bot1;
+                t_end = t_top1;
+                valid_ray = true;
+            }
+        }
+    } else if (r_cam <= r_top) {
+        // Inside cloud layer
+        t_start = 0.0;
+        if (hit_bot && t_bot0 > 0.0) {
+            t_end = t_bot0;
+        } else if (hit_top && t_top1 > 0.0) {
+            t_end = t_top1;
+        }
+        valid_ray = (t_end > 1e-4);
+    } else {
+        // Above cloud layer
+        if (hit_top && t_top1 > 0.0) {
+            t_start = max(t_top0, 0.0);
+            t_end = (hit_bot && t_bot0 > 0.0) ? t_bot0 : t_top1;
+            valid_ray = (t_end > t_start);
+        }
+    }
+
+    // Cap maximum march range to 65 km near horizon and clamp against scene depth buffer!
+    t_end = min(t_end, min(t_start + 55.0, min(65.0, scene_dist_km)));
+    if (!valid_ray || t_end <= t_start + 1e-4) {
+        imageStore(out_cloud_history, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 sun_dir = normalize(atmo.sun_to_sky_dir_rad.xyz);
+    float cos_theta = dot(rd, sun_dir);
+    vec3 sun_rad = atmo.sun_color_illuminance.rgb * max(atmo.sun_color_illuminance.w, 0.0) * 0.19;
+
+    // Physical sky ambient lighting at zenith and horizon (for 3D cumulus top/bottom color contrast).
+    // Under heavy overcast, thick water-droplet decks isotropically diffuse sunlight toward neutral silver-grey.
+    vec3 zenith_sky = texture(skyview_lut, skyview_uv(vec3(0.0, 0.99, 0.01), r_cam)).rgb;
+    vec3 horiz_sky = texture(skyview_lut, skyview_uv(normalize(vec3(rd.x, 0.06, rd.z)), r_cam)).rgb;
+    float overcast_t = smoothstep(0.62, 0.96, clamp(atmo.cloud_layer_params.z, 0.0, 1.0));
+    vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    float z_luma = dot(zenith_sky, luma_w);
+    float h_luma = dot(horiz_sky, luma_w);
+    vec3 z_col = mix(zenith_sky, vec3(z_luma * 1.15), overcast_t * 0.85);
+    vec3 h_col = mix(horiz_sky, vec3(h_luma * 0.82), overcast_t * 0.85);
+
+    // Direct sun transmittance at cloud mid-altitude
+    float r_mid_cloud = 0.5 * (r_bot + r_top);
+    float sun_above = smoothstep(-0.06, 0.04, sun_dir.y);
+    vec3 sun_trans_cloud = sample_transmittance(r_mid_cloud, max(sun_dir.y, -0.05)) * sun_above;
+    vec3 direct_sun_col = sun_rad * sun_trans_cloud * 0.25;
+
+    // Overcast isotropic multiple-scattered sun diffusion through the deck gives authentic silver-grey storm clouds
+    vec3 overcast_diff = vec3(dot(sun_rad * sun_trans_cloud, luma_w)) * (0.14 * overcast_t);
+    vec3 ambient_top = max(z_col * 0.62 + atmo.ambient_sky_tint.rgb * 0.45 + overcast_diff * 1.15, vec3(0.012));
+    vec3 ambient_bot = max(h_col * 0.46 + atmo.ambient_sky_tint.rgb * 0.25 + overcast_diff * 0.55, vec3(0.008));
+
+    const int kSteps = 56;
+    float march_km = t_end - t_start;
+    float base_dt_km = march_km / float(kSteps);
+    float jitter = ign_jitter(px, atmo.frame_flags.x);
+
+    vec3 accum_radiance = vec3(0.0);
+    float transmittance = 1.0;
+    float weighted_dist_km = 0.0;
+    float weight_sum = 0.0;
+
+    float t_km = t_start + base_dt_km * jitter;
+    int zero_streak = 0;
+
+    for (int i = 0; i < kSteps; ++i) {
+        if (t_km >= t_end || transmittance < 0.01) {
+            break;
+        }
+        float step_km = base_dt_km * ((zero_streak > 3) ? 1.5 : 1.0);
+        step_km = min(step_km, t_end - t_km);
+        float mid_km = t_km + 0.5 * step_km;
+        t_km += step_km;
+
+        vec3 p_km = ro_km + rd * mid_km;
+        float alt_m = (length(p_km) - rb) * 1000.0;
+        float h_norm = (alt_m - alt_bot_m) / max(alt_top_m - alt_bot_m, 100.0);
+        if (h_norm <= 0.0 || h_norm >= 1.0) {
+            ++zero_streak;
+            continue;
+        }
+
+        // World position in meters relative to camera XZ (preserves precision while moving)
+        vec3 wp_m = vec3(
+            atmo.camera_pos_near.x + rd.x * (mid_km * 1000.0),
+            alt_m,
+            atmo.camera_pos_near.z + rd.z * (mid_km * 1000.0)
+        );
+
+        float wetness = 0.25;
+        float dens = sample_cloud_density(wp_m, h_norm, true, wetness);
+        if (dens <= 1e-5) {
+            ++zero_streak;
+            continue;
+        }
+
+        zero_streak = 0;
+        float ds_m = step_km * 1000.0;
+        float step_od = dens * ds_m;
+        float step_t = exp(-step_od);
+
+        vec3 sun_energy = evaluate_cloud_sun_energy(
+            wp_m, sun_dir, cos_theta, h_norm, alt_bot_m, alt_top_m, wetness);
+
+        // Ambient sky gradient + subtle vertical self-occlusion
+        vec3 amb_col = mix(ambient_bot, ambient_top, smoothstep(0.05, 0.85, h_norm));
+        float amb_ao = mix(0.45, 1.0, smoothstep(0.0, 0.55, h_norm));
+        vec3 scatter_col = direct_sun_col * sun_energy + amb_col * amb_ao;
+
+        // Energy-conserving analytical step integral: (S - S * exp(-sigma*ds)) / sigma = scatter_col * (1 - step_t)
+        vec3 step_in = scatter_col * (1.0 - step_t);
+        accum_radiance += transmittance * step_in;
+
+        float w = transmittance * (1.0 - step_t);
+        weighted_dist_km += mid_km * w;
+        weight_sum += w;
+
+        transmittance *= step_t;
+    }
+
+    transmittance = clamp(transmittance, 0.0, 1.0);
+    if (transmittance < 0.015) {
+        transmittance = 0.0;
+    }
+
+    // Aerial perspective distance fade so horizon clouds blend seamlessly into atmospheric haze
+    float avg_dist_km = (weight_sum > 1e-4) ? (weighted_dist_km / weight_sum) : (0.5 * (t_start + t_end));
+    float horizon_fade = exp(-max(avg_dist_km - 10.0, 0.0) * 0.035);
+    vec3 sky_haze = texture(skyview_lut, skyview_uv(rd, r_cam)).rgb;
+    float opacity = 1.0 - transmittance;
+    accum_radiance = mix(sky_haze * opacity, accum_radiance, clamp(horizon_fade, 0.15, 1.0));
+
+    vec4 curr_val = vec4(max(accum_radiance, vec3(0.0)), transmittance);
+
+    // Temporal reprojection with history validation
+    bool reset_hist = ((atmo.frame_flags.y & 4u) != 0u) || (atmo.frame_flags.x == 0u);
+    float blend_w = clamp(atmo.cloud_detail_params.z, 0.0, 0.94);
+
+    if (!reset_hist && blend_w > 0.001) {
+        vec3 repr_pos = atmo.camera_pos_near.xyz + rd * (min(avg_dist_km, 45.0) * 1000.0);
+        vec4 prev_clip = atmo.prev_view_proj * vec4(repr_pos, 1.0);
+        if (prev_clip.w > 1e-4) {
+            vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+            if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+                vec4 hist = texture(prev_cloud_history, prev_uv);
+                // Guard against NaN/Inf and sudden transmittance/lighting cuts (e.g. time-of-day jump)
+                bool finite_hist = !any(isnan(hist)) && !any(isinf(hist));
+                if (finite_hist) {
+                    float alpha_diff = abs(hist.a - curr_val.a);
+                    float lum_c = dot(curr_val.rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float lum_h = dot(hist.rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float lum_ratio = abs(lum_c - lum_h) / max(max(lum_c, lum_h), 0.15);
+                    // Relax blend quickly on rapid lighting/coverage shifts while staying silky smooth in steady state
+                    float eff_blend = blend_w * (1.0 - smoothstep(0.18, 0.65, alpha_diff))
+                                              * (1.0 - smoothstep(0.35, 1.2, lum_ratio));
+                    curr_val = mix(curr_val, hist, eff_blend);
+                }
+            }
+        }
+    }
+
+    imageStore(out_cloud_history, px, vec4(max(curr_val.rgb, vec3(0.0)), clamp(curr_val.a, 0.0, 1.0)));
+}

@@ -1624,7 +1624,9 @@ bool is_non_saveable_auxiliary_entity(const ecs::World& world, ecs::Entity e) no
         world.has<ecs::PointLightComponent>(e) ||
         world.has<ecs::SpotLightComponent>(e) ||
         world.has<ecs::AreaLightComponent>(e) ||
-        world.has<ecs::EnvironmentComponent>(e)) {
+        world.has<ecs::EnvironmentComponent>(e) ||
+        world.has<ecs::AtmosphereComponent>(e) ||
+        world.has<ecs::VolumetricCloudComponent>(e)) {
         return true;
     }
     if (const auto* nc = world.get<ecs::NameComponent>(e)) {
