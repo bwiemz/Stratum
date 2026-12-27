@@ -50,6 +50,7 @@ struct DemoOptions {
     bool no_streaming = false;
     bool no_custom_mat = false;
     bool no_intro = false;
+    bool no_plugin = false;
     bool verify_save_reload = false;
     bool frames_specified = false;
     uint32_t frames = 0;
@@ -86,6 +87,7 @@ void print_usage(const char* argv0) {
                  "  --no-streaming        Disable Rank 18 outer Citadel outpost world streaming for A/B comparison\n"
                  "  --no-custom-mat       Disable Rank 20 custom .stmat shader pipelines for A/B comparison\n"
                  "  --no-intro            Disable Rank 24 Citadel intro cinematic sequence for A/B comparison\n"
+                 "  --no-plugin           Disable Rank 25 dynamically loaded sample_plugin for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -129,6 +131,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_custom_mat = true;
         } else if (arg == "--no-intro") {
             opts.no_intro = true;
+        } else if (arg == "--no-plugin") {
+            opts.no_plugin = true;
         } else if (arg == "--verify-save-reload") {
             opts.verify_save_reload = true;
         } else if (arg == "--frames" && i + 1 < argc) {
@@ -186,6 +190,34 @@ std::filesystem::path resolve_demo_scene(const std::filesystem::path& explicit_p
         }
     }
     return candidates.front();
+}
+
+std::filesystem::path resolve_demo_sample_plugin(const char* argv0) {
+#ifdef STRATUM_DEMO_SAMPLE_PLUGIN_NAME
+    const std::string fname(STRATUM_DEMO_SAMPLE_PLUGIN_NAME);
+#else
+    const std::string fname = std::string("libsample_plugin") + std::string(core::os_shared_library_extension());
+#endif
+    std::error_code ec;
+    std::vector<std::filesystem::path> candidates;
+    const auto self_exe = core::os_executable_path();
+    if (!self_exe.empty() && self_exe.has_parent_path()) {
+        candidates.push_back(self_exe.parent_path() / "plugins" / fname);
+        candidates.push_back(self_exe.parent_path().parent_path() / "sample_plugin" / fname);
+    }
+    if (argv0 && argv0[0] != '\0') {
+        const std::filesystem::path p(argv0);
+        if (p.has_parent_path()) {
+            candidates.push_back(p.parent_path() / "plugins" / fname);
+        }
+    }
+    candidates.push_back(std::filesystem::path("plugins") / fname);
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
+            return c;
+        }
+    }
+    return {};
 }
 
 audio::AudioClip make_synth_tone(float freq_hz, float duration_sec, float decay) {
@@ -263,6 +295,9 @@ int main(int argc, char** argv) {
     uint64_t ai_stimuli = 0u;
     uint32_t seq_cues = 0u;
     bool seq_cam_restored = false;
+    size_t plugins_loaded = 0u;
+    uint64_t plugin_ticks = 0ULL;
+    uint64_t plugin_bt_calls = 0ULL;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -297,6 +332,12 @@ int main(int argc, char** argv) {
         cfg.title = "Stratum Citadel Demo";
         cfg.nextgen = opts.nextgen;
         cfg.scene_path = scene_path;
+        if (!opts.no_plugin) {
+            const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
+            if (!plugin_path.empty()) {
+                cfg.plugin_paths.push_back(plugin_path);
+            }
+        }
 
         ecs::Entity player_ent = ecs::Entity::null();
         ecs::Entity brazier_ent = ecs::Entity::null();
@@ -1274,6 +1315,17 @@ int main(int argc, char** argv) {
         }
         seq_cues = rt.sequence_player().cues_fired_total();
         seq_cam_restored = rt.sequence_player().camera_restored();
+        plugins_loaded = rt.plugin_manager().plugin_count();
+        if (rt.plugin_manager().has_mcp_tool("plugin.status")) {
+            if (auto pst = rt.plugin_manager().call_mcp_tool("plugin.status", scene::JsonValue::make_object())) {
+                if (const auto* ft = pst->find("fixed_ticks"); ft && ft->is_number()) {
+                    plugin_ticks = static_cast<uint64_t>(ft->number_val);
+                }
+                if (const auto* bt = pst->find("bt_calls"); bt && bt->is_number()) {
+                    plugin_bt_calls = static_cast<uint64_t>(bt->number_val);
+                }
+            }
+        }
 
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
@@ -1296,7 +1348,7 @@ int main(int argc, char** argv) {
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
         "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
-        "seq_cues=%u | seq_cam_restored=%s | live_bytes=%llu\n",
+        "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1340,6 +1392,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(ai_stimuli),
         seq_cues,
         seq_cam_restored ? "true" : "false",
+        plugins_loaded,
+        static_cast<unsigned long long>(plugin_ticks),
+        static_cast<unsigned long long>(plugin_bt_calls),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

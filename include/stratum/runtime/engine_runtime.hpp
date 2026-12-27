@@ -14,6 +14,7 @@
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
@@ -69,6 +70,7 @@ struct RuntimeConfig {
     float input_buffer_window_sec = 0.0f;
 
     std::filesystem::path scene_path;
+    std::vector<std::filesystem::path> plugin_paths;
 };
 
 struct RuntimeHooks {
@@ -252,6 +254,15 @@ public:
     [[nodiscard]] SequencePlayer& sequence_player() noexcept { return sequence_player_; }
     [[nodiscard]] const SequencePlayer& sequence_player() const noexcept { return sequence_player_; }
 
+    // Rank 25 Plugin & Extension SDK
+    [[nodiscard]] Result<plugin::LoadedPluginInfo> load_plugin(const std::filesystem::path& library_path);
+    [[nodiscard]] Status unload_plugin(std::string_view plugin_name);
+    [[nodiscard]] Result<plugin::LoadedPluginInfo> reload_plugin(
+        std::string_view plugin_name,
+        const std::filesystem::path& new_library_path = {});
+    [[nodiscard]] plugin::PluginManager& plugin_manager() noexcept { return plugin_manager_; }
+    [[nodiscard]] const plugin::PluginManager& plugin_manager() const noexcept { return plugin_manager_; }
+
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }
     [[nodiscard]] ai::AiSystem* ai() noexcept { return ai_.get(); }
@@ -338,6 +349,7 @@ private:
     std::unique_ptr<ui::UiRenderer> ui_renderer_;
     std::unique_ptr<WorldStreamer> streamer_;
     SequencePlayer sequence_player_{};
+    plugin::PluginManager plugin_manager_{};
     std::function<void(const scene::EventCueKey&)> sequence_event_callback_;
     uint32_t ui_overlay_handle_ = 0u;
 

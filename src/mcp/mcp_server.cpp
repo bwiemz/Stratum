@@ -229,7 +229,7 @@ std::optional<scene::JsonValue> McpServer::handle_message(const scene::JsonValue
 
     if (method == "tools/list") {
         scene::JsonValue arr = scene::JsonValue::make_array();
-        for (const ToolDefinition& def : AuthoringSession::tool_definitions()) {
+        for (const ToolDefinition& def : session_.all_tool_definitions()) {
             scene::JsonValue t = scene::JsonValue::make_object();
             t.set("name", def.name);
             t.set("description", def.description);
@@ -251,7 +251,7 @@ std::optional<scene::JsonValue> McpServer::handle_message(const scene::JsonValue
             return make_error(id, kJsonRpcInvalidParams, "Invalid params: tools/call requires string 'params.name'");
         }
         const std::string& tool_name = name_ptr->string_val;
-        if (!AuthoringSession::is_known_tool(tool_name)) {
+        if (!session_.is_known_tool_in_session(tool_name)) {
             return make_error(id, kJsonRpcInvalidParams, "Unknown tool: " + tool_name);
         }
 

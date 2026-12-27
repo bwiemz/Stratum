@@ -198,6 +198,90 @@ bool should_skip_directory(const std::filesystem::path& dir_path) noexcept {
 
 } // namespace
 
+std::string CustomAssetImporterRegistry::normalize_ext(std::string_view extension) {
+    if (extension.empty()) {
+        return {};
+    }
+    std::string out;
+    out.reserve(extension.size() + 1u);
+    if (extension.front() != '.') {
+        out.push_back('.');
+    }
+    for (char c : extension) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+bool CustomAssetImporterRegistry::register_importer(std::string_view extension,
+                                                    CustomAssetImportCallback fn) {
+    const std::string key = normalize_ext(extension);
+    if (key.size() <= 1u || !fn) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    importers_.insert_or_assign(key, std::move(fn));
+    return true;
+}
+
+bool CustomAssetImporterRegistry::unregister_importer(std::string_view extension) {
+    const std::string key = normalize_ext(extension);
+    if (key.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return importers_.erase(key) > 0u;
+}
+
+bool CustomAssetImporterRegistry::has_importer(std::string_view extension) const {
+    const std::string key = normalize_ext(extension);
+    if (key.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return importers_.find(key) != importers_.end();
+}
+
+std::optional<CustomAssetImportCallback> CustomAssetImporterRegistry::find(
+    std::string_view extension) const {
+    const std::string key = normalize_ext(extension);
+    if (key.empty()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = importers_.find(key);
+    if (it == importers_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<std::string> CustomAssetImporterRegistry::registered_extensions() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.reserve(importers_.size());
+    for (const auto& [ext, fn] : importers_) {
+        (void)fn;
+        out.push_back(ext);
+    }
+    return out;
+}
+
+void CustomAssetImporterRegistry::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    importers_.clear();
+}
+
+size_t CustomAssetImporterRegistry::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return importers_.size();
+}
+
+CustomAssetImporterRegistry& global_custom_asset_importers() {
+    static CustomAssetImporterRegistry instance;
+    return instance;
+}
+
 void AssetDatabase::set_scene_dependency_extractor(SceneDepExtractor fn) {
     scene_extractor_ = std::move(fn);
 }
@@ -289,7 +373,8 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
             continue;
         }
 
-        if (infer_asset_type_from_path(abs_p) != AssetType::Unknown) {
+        if (infer_asset_type_from_path(abs_p) != AssetType::Unknown ||
+            global_custom_asset_importers().has_importer(ext)) {
             asset_files.push_back(abs_p);
         }
     }
@@ -311,6 +396,9 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
         AssetType inferred = infer_asset_type_from_path(abs_p);
         std::vector<std::string> discovered_deps;
         const std::string ext = to_lower_ascii(abs_p.extension().string());
+        if (inferred == AssetType::Unknown && global_custom_asset_importers().has_importer(ext)) {
+            inferred = AssetType::Custom;
+        }
         if (ext == ".gltf" || ext == ".glb") {
             bool has_skins = false;
             inspect_gltf_file(abs_p, has_skins, discovered_deps);

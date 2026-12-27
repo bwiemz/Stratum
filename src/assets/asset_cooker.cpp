@@ -265,6 +265,44 @@ Result<CookedAssetEntry> cook_single_record(const AssetRecord& rec,
         return out;
     }
 
+    if (rec.type == AssetType::Custom) {
+        const std::string ext = to_lower_ascii(rec.abs_path.extension().string());
+        auto importer = global_custom_asset_importers().find(ext);
+        if (!importer) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "No registered plugin asset importer for extension '" + ext + "' (" + rec.rel_path + ")"));
+        }
+        const std::string cooked_stem = std::format("{}_{}_{:016x}", stem, uid_short, cook_key);
+        auto imp_res = (*importer)(rec.abs_path, cooked_dir, cooked_stem);
+        if (!imp_res) {
+            return std::unexpected(imp_res.error());
+        }
+        out.cooked_path = *imp_res;
+        std::error_code ec;
+        if (out.cooked_path.empty() ||
+            !std::filesystem::exists(out.cooked_path, ec) || ec ||
+            !std::filesystem::is_regular_file(out.cooked_path, ec) || ec) {
+            return std::unexpected(make_error(
+                ErrorCode::PluginError,
+                "Plugin asset importer for '" + ext +
+                    "' returned non-existent or non-regular cooked file: '" +
+                    out.cooked_path.string() + "'"));
+        }
+        const uint64_t fsz = std::filesystem::file_size(out.cooked_path, ec);
+        if (ec) {
+            return std::unexpected(make_error(
+                ErrorCode::PluginError,
+                "Failed reading cooked file size for '" + out.cooked_path.string() + "': " + ec.message()));
+        }
+        const std::filesystem::path rel = std::filesystem::relative(out.cooked_path, cooked_dir, ec);
+        out.cooked_rel_name = (!ec && !rel.empty())
+            ? rel.generic_string()
+            : out.cooked_path.filename().generic_string();
+        out.cooked_byte_size = fsz;
+        return out;
+    }
+
     // Skeleton (.gltf/.glb), Audio (.wav), Script (.stscript/.so), Buffer (.bin), Scene (.stscene)
     const std::string ext = rec.abs_path.extension().string();
     out.cooked_rel_name = std::format("{}_{}_{:016x}{}", stem, uid_short, cook_key, ext);

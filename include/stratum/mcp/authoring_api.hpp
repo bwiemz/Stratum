@@ -8,6 +8,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
@@ -213,6 +214,20 @@ public:
         return sequence_player_;
     }
 
+    void set_plugin_manager(plugin::PluginManager* mgr) noexcept {
+        plugin_manager_ = mgr;
+    }
+    [[nodiscard]] plugin::PluginManager* plugin_manager() noexcept {
+        return plugin_manager_;
+    }
+    [[nodiscard]] const plugin::PluginManager* plugin_manager() const noexcept {
+        return plugin_manager_;
+    }
+
+    // Dispatches built-in 14 tools plus any dynamically registered plugin MCP tools.
+    [[nodiscard]] std::vector<ToolDefinition> all_tool_definitions() const;
+    [[nodiscard]] bool is_known_tool_in_session(std::string_view tool_name) const noexcept;
+
     [[nodiscard]] Status load_scene(const std::filesystem::path& path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
@@ -326,6 +341,7 @@ private:
     std::unique_ptr<IMcpGpuBackend> gpu_backend_;
     const runtime::WorldStreamer* world_streamer_ = nullptr;
     const runtime::SequencePlayer* sequence_player_ = nullptr;
+    plugin::PluginManager* plugin_manager_ = nullptr;
 };
 
 } // namespace stratum::mcp

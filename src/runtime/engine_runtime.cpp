@@ -622,6 +622,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         if (!ai_) {
             ai_ = std::make_unique<ai::AiSystem>();
         }
+        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
         for (auto& sbt : staged.behavior_trees) {
             if (auto r = ai_->register_behavior_tree(sbt.uri, std::move(sbt.asset)); !r) {
                 return std::unexpected(r.error());
@@ -671,6 +672,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             });
         }
     } else if (ai_) {
+        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
         if (audio_) {
             audio_->set_sound_stimulus_callback(nullptr);
         }
@@ -791,6 +793,15 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 
     if (config_.enable_job_system) {
         job_system_ = std::make_unique<core::JobSystem>();
+    }
+
+    // Load configured Rank 25 plugins BEFORE scene staging/subsystems so plugin asset importers,
+    // custom material nodes, and BT leaves are immediately available on initial load.
+    for (const std::filesystem::path& ppath : config_.plugin_paths) {
+        if (auto pres = plugin_manager_.load_plugin(ppath); !pres) {
+            shutdown();
+            return std::unexpected(pres.error());
+        }
     }
 
     // Phase 1: Stage initial scene & all external subsystem payloads before creating
@@ -978,6 +989,7 @@ void EngineRuntime::unload_active_scene() noexcept {
         audio_.reset();
     }
     if (ai_) {
+        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
         ai_->shutdown();
         ai_.reset();
     }
@@ -1309,6 +1321,7 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
                 if (!ai_) {
                     ai_ = std::make_unique<ai::AiSystem>();
                 }
+                plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
                 for (const auto& b : ai_list) {
                     if (b.uri.empty()) continue;
                     const uint64_t btid = assets::AssetRegistry::compute_asset_id(b.uri);
@@ -1753,6 +1766,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                 if (!ai_) {
                     ai_ = std::make_unique<ai::AiSystem>();
                 }
+                plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
                 if (!se.ai_agent->behavior_tree_uri.empty()) {
                     const uint64_t btid = assets::AssetRegistry::compute_asset_id(se.ai_agent->behavior_tree_uri);
                     if (!ai_->has_behavior_tree(btid)) {
@@ -2069,6 +2083,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         if (!ai_) {
             ai_ = std::make_unique<ai::AiSystem>();
         }
+        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
         auto from_pid = [this](scene::EntityId pid) -> ecs::Entity {
             if (!pid.is_valid()) return ecs::Entity::null();
             auto it = entity_map_.by_id.find(pid);
@@ -2489,6 +2504,15 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             if (ai_) {
                 ai_->update(world_, &physics_, crowd_, step_dt);
             }
+            if (plugin_manager_.plugin_count() > 0u) {
+                plugin_manager_.tick_systems(
+                    STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
+                    step_dt,
+                    clock_.sim_time(),
+                    tick,
+                    static_cast<uint32_t>(world_.alive_count()),
+                    this);
+            }
             if (hooks_.on_fixed_update) {
                 hooks_.on_fixed_update(*this, step_dt);
             }
@@ -2520,6 +2544,15 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
     // 4. Variable render update (once per rendered frame)
     const float vis_dt = clock_.last_scaled_dt();
+    if (plugin_manager_.plugin_count() > 0u) {
+        plugin_manager_.tick_systems(
+            STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE,
+            raw_dt,
+            clock_.sim_time(),
+            clock_.fixed_tick(),
+            static_cast<uint32_t>(world_.alive_count()),
+            this);
+    }
     if (hooks_.on_variable_update) {
         hooks_.on_variable_update(*this, raw_dt, clock_.interpolation_alpha());
     }
@@ -2792,9 +2825,11 @@ void EngineRuntime::shutdown() noexcept {
         audio_.reset();
     }
     if (ai_) {
+        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
         ai_->shutdown();
         ai_.reset();
     }
+    plugin_manager_.unload_all();
     if (anim_) {
         anim_->detach_renderer();
         anim_->shutdown();
@@ -2994,6 +3029,28 @@ Status EngineRuntime::seek_sequence(float time_sec, bool fire_cues) {
         ecs::propagate_transforms(world_);
     }
     return st;
+}
+
+Result<plugin::LoadedPluginInfo> EngineRuntime::load_plugin(const std::filesystem::path& library_path) {
+    auto res = plugin_manager_.load_plugin(library_path);
+    if (res && ai_) {
+        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
+    }
+    return res;
+}
+
+Status EngineRuntime::unload_plugin(std::string_view plugin_name) {
+    return plugin_manager_.unload_plugin(plugin_name);
+}
+
+Result<plugin::LoadedPluginInfo> EngineRuntime::reload_plugin(
+    std::string_view plugin_name,
+    const std::filesystem::path& new_library_path) {
+    auto res = plugin_manager_.reload_plugin(plugin_name, new_library_path);
+    if (res && ai_) {
+        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
+    }
+    return res;
 }
 
 } // namespace stratum::runtime

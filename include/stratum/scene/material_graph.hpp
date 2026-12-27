@@ -8,6 +8,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +43,7 @@ enum class MaterialNodeKind : uint8_t {
     Fresnel = 8,
     NormalMap = 9,
     MasterPBR = 10,
+    Custom = 11,
 };
 
 enum class MaterialMathOp : uint8_t {
@@ -80,6 +85,9 @@ struct MaterialNode {
     // TextureSample params
     std::string texture_uri;
     bool texture_srgb = true;
+
+    // Custom plugin material node type name (used when kind == Custom)
+    std::string custom_type;
 
     // MasterPBR authored defaults (used when the corresponding input pin is unconnected)
     Float3 master_base_color{1.0f, 1.0f, 1.0f};
@@ -133,10 +141,57 @@ struct CompiledMaterialGraph {
     uint32_t link_count = 0;
 };
 
+class CustomMaterialNodeRegistry;
+
 struct MaterialCompileOptions {
     bool bindless_textures = true;
     bool nextgen_outputs = true; // 3 MRT outputs for opaque PBR pass; forced false when alpha_mode == Blend
+    const CustomMaterialNodeRegistry* custom_nodes = nullptr; // defaults to global_custom_material_node_registry()
 };
+
+// Extensible custom material node registry (Rank 25 Plugin SDK).
+struct CustomMaterialNodeEvalInput {
+    uint32_t node_id = 0u;
+    std::string_view node_name;
+    std::string_view custom_type;
+    std::string_view input_a_glsl;
+    std::string_view input_b_glsl;
+    std::string_view input_t_glsl;
+    float param_a = 0.0f;
+    float param_b = 0.0f;
+    float param_t = 0.5f;
+    Float3 cpu_a{0.0f, 0.0f, 0.0f};
+    Float3 cpu_b{1.0f, 1.0f, 1.0f};
+    float cpu_t = 0.5f;
+};
+
+struct CustomMaterialNodeEvalOutput {
+    std::string glsl_statements; // optional helper GLSL statements emitted before output assignment
+    std::string glsl_expr;       // GLSL expression evaluating to output_type (Vec3 or Float)
+    MaterialPinType output_type = MaterialPinType::Vec3;
+    Float3 cpu_rgb{1.0f, 1.0f, 1.0f};
+    float cpu_scalar = 1.0f;
+};
+
+using CustomMaterialNodeFn = std::function<Result<CustomMaterialNodeEvalOutput>(
+    const CustomMaterialNodeEvalInput&)>;
+
+class CustomMaterialNodeRegistry {
+public:
+    bool register_node(std::string_view type_name, CustomMaterialNodeFn fn);
+    bool unregister_node(std::string_view type_name);
+    [[nodiscard]] bool has_node(std::string_view type_name) const;
+    [[nodiscard]] std::optional<CustomMaterialNodeFn> find(std::string_view type_name) const;
+    [[nodiscard]] std::vector<std::string> registered_types() const;
+    void clear();
+    [[nodiscard]] size_t size() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::string, CustomMaterialNodeFn, std::less<>> nodes_;
+};
+
+[[nodiscard]] CustomMaterialNodeRegistry& global_custom_material_node_registry();
 
 // Enum string conversions
 [[nodiscard]] std::string_view material_pin_type_name(MaterialPinType type) noexcept;

@@ -2104,6 +2104,198 @@ Status cmd_assets_reimport(const std::filesystem::path& dir,
     return {};
 }
 
+Result<std::filesystem::path> cmd_plugin_new(std::string_view plugin_name,
+                                             const std::filesystem::path& parent_dir) {
+    if (plugin_name.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "Plugin name cannot be empty"));
+    }
+    const std::string safe_id = sanitize_identifier(plugin_name);
+    const std::filesystem::path root = parent_dir.empty()
+        ? std::filesystem::path(safe_id)
+        : (parent_dir / safe_id);
+
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError, "Failed creating plugin directory '" + root.string() + "': " + ec.message()));
+    }
+
+    auto write_text = [&](const std::filesystem::path& p, std::string_view content) -> Status {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected(make_error(ErrorCode::IoError, "Failed opening file: " + p.string()));
+        }
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!ofs.good()) {
+            return std::unexpected(make_error(ErrorCode::IoError, "Failed writing file: " + p.string()));
+        }
+        return {};
+    };
+
+    const std::string cmake_src = std::format(
+R"cmake(cmake_minimum_required(VERSION 3.25)
+project({0} VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(STRATUM_INCLUDE_DIR "" CACHE PATH "Path to Stratum include/ directory (optional if Stratum_DIR is provided)")
+
+add_library({0} SHARED
+    {0}_plugin.cpp
+)
+
+if(STRATUM_INCLUDE_DIR)
+    target_include_directories({0} PRIVATE "${{STRATUM_INCLUDE_DIR}}")
+else()
+    find_package(Stratum CONFIG REQUIRED)
+    target_link_libraries({0} PRIVATE Stratum::PluginAPI)
+endif()
+
+if(MSVC)
+    target_compile_options({0} PRIVATE /W4 /permissive- /utf-8 /EHsc)
+else()
+    target_compile_options({0} PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+)cmake",
+        safe_id);
+
+    const std::string cpp_src = std::format(
+R"cpp(#include "stratum/plugin/plugin_abi.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace {{
+
+struct PluginState {{
+    const StratumPluginHost* host = nullptr;
+    uint64_t fixed_ticks = 0ULL;
+}};
+
+PluginState* g_state = nullptr;
+
+void on_fixed_tick(const StratumPluginSystemContext* sys_ctx, void* user_data) {{
+    (void)sys_ctx;
+    auto* st = static_cast<PluginState*>(user_data);
+    if (st) {{
+        ++st->fixed_ticks;
+    }}
+}}
+
+int32_t on_cli_info(const StratumPluginCliContext* cli_ctx, void* user_data) {{
+    auto* st = static_cast<PluginState*>(user_data);
+    const std::string msg =
+        "{0} plugin OK (ticks=" + std::to_string(st ? st->fixed_ticks : 0ULL) + ")\n";
+    if (cli_ctx && cli_ctx->write_stdout && !msg.empty()) {{
+        cli_ctx->write_stdout(msg.data(), msg.size(), cli_ctx->stream_ctx);
+    }}
+    return STRATUM_PLUGIN_OK;
+}}
+
+int32_t on_mcp_info(StratumPluginMcpCallContext* call_ctx, void* user_data) {{
+    if (!call_ctx || !call_ctx->out_json || call_ctx->out_json_cap == 0u) {{
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }}
+    auto* st = static_cast<PluginState*>(user_data);
+    const int n = std::snprintf(
+        call_ctx->out_json, call_ctx->out_json_cap,
+        "{{\"plugin\":\"{0}\",\"version\":\"0.1.0\",\"fixed_ticks\":%llu}}",
+        static_cast<unsigned long long>(st ? st->fixed_ticks : 0ULL));
+    if (n < 0 || static_cast<size_t>(n) >= call_ctx->out_json_cap) {{
+        return STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL;
+    }}
+    if (call_ctx->out_json_len) {{
+        *call_ctx->out_json_len = static_cast<size_t>(n);
+    }}
+    return STRATUM_PLUGIN_OK;
+}}
+
+int32_t plugin_on_load(const StratumPluginHost* host, StratumPluginContext* ctx) {{
+    if (!host || host->api_version != STRATUM_PLUGIN_API_VERSION) {{
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }}
+    auto* mem = static_cast<PluginState*>(host->alloc(ctx, sizeof(PluginState), alignof(PluginState)));
+    if (!mem) {{
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }}
+    *mem = PluginState{{host, 0ULL}};
+    g_state = mem;
+
+    StratumPluginComponentDesc comp{{}};
+    comp.name = "{0}Tag";
+    comp.data_size = 8u;
+    comp.data_align = 4u;
+    comp.schema_json = "{{\"type\":\"object\"}}";
+    if (host->register_component(ctx, &comp) != STRATUM_PLUGIN_OK) {{
+        host->free(ctx, g_state, sizeof(PluginState));
+        g_state = nullptr;
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }}
+    if (host->register_system(ctx, "{0}_fixed", STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
+                              &on_fixed_tick, g_state) != STRATUM_PLUGIN_OK) {{
+        host->free(ctx, g_state, sizeof(PluginState));
+        g_state = nullptr;
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }}
+    if (host->register_cli_command(ctx, "{0}-info", "Print {0} plugin status",
+                                   &on_cli_info, g_state) != STRATUM_PLUGIN_OK) {{
+        host->free(ctx, g_state, sizeof(PluginState));
+        g_state = nullptr;
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }}
+    if (host->register_mcp_tool(ctx, "{0}.info", "Inspect {0} plugin runtime status",
+                                "{{\"type\":\"object\",\"properties\":{{}}}}",
+                                &on_mcp_info, g_state) != STRATUM_PLUGIN_OK) {{
+        host->free(ctx, g_state, sizeof(PluginState));
+        g_state = nullptr;
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }}
+    host->log(ctx, STRATUM_PLUGIN_LOG_INFO, "{0}", "Loaded {0} plugin");
+    return STRATUM_PLUGIN_OK;
+}}
+
+void plugin_on_unload(StratumPluginContext* ctx) {{
+    if (g_state) {{
+        const StratumPluginHost* host = g_state->host;
+        PluginState* doomed = g_state;
+        g_state = nullptr;
+        if (host && host->free) {{
+            host->free(ctx, doomed, sizeof(PluginState));
+        }}
+    }}
+}}
+
+const StratumPluginDesc kDescriptor{{
+    STRATUM_PLUGIN_API_VERSION,
+    "{0}",
+    "0.1.0",
+    &plugin_on_load,
+    &plugin_on_unload
+}};
+
+}} // namespace
+
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void) {{
+    return &kDescriptor;
+}}
+)cpp",
+        safe_id);
+
+    if (auto st = write_text(root / "CMakeLists.txt", cmake_src); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = write_text(root / (safe_id + "_plugin.cpp"), cpp_src); !st) {
+        return std::unexpected(st.error());
+    }
+    return root;
+}
+
 int run_authoring_cli(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -2977,6 +3169,39 @@ int run_authoring_cli(int argc, char** argv) {
                         res->total_entities_partitioned,
                         res->base_entities_count);
         }
+        return 0;
+    }
+
+    if (cmd == "plugin") {
+        if (argc < 4 || std::string_view(argv[2]) != "new") {
+            std::fprintf(stderr, "Usage: stratum plugin new <name> [--dir <path>]\n");
+            return 1;
+        }
+        std::string plugin_name;
+        std::filesystem::path dir = ".";
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view a(argv[i]);
+            if ((a == "--dir" || a == "-d" || a == "--out" || a == "-o") && i + 1 < argc) {
+                dir = argv[++i];
+            } else if (!a.starts_with("-") && plugin_name.empty()) {
+                plugin_name = std::string(a);
+            } else {
+                std::fprintf(stderr, "Unknown argument for plugin new: %.*s\n",
+                             static_cast<int>(a.size()), a.data());
+                return 1;
+            }
+        }
+        if (plugin_name.empty()) {
+            std::fprintf(stderr, "Usage: stratum plugin new <name> [--dir <path>]\n");
+            return 1;
+        }
+        auto res = cmd_plugin_new(plugin_name, dir);
+        if (!res) {
+            std::fprintf(stderr, "plugin new failed: %s\n", res.error().message.c_str());
+            return 1;
+        }
+        std::printf("Scaffolded Stratum plugin '%s' in %s\n",
+                    plugin_name.c_str(), res->string().c_str());
         return 0;
     }
 

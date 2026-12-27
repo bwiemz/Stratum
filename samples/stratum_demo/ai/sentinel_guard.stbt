@@ -1,6 +1,11 @@
 behavior_tree "SentinelGuard" {
   version: 1
-  root: 1
+  root: 18
+
+  node 18 "SentinelMain" {
+    kind: Sequence
+    children: [15, 1]
+  }
 
   node 1 "SentinelRoot" {
     kind: Selector
@@ -88,5 +93,23 @@ behavior_tree "SentinelGuard" {
   node 14 "HoldAtB" {
     kind: Wait
     duration: 0.15
+  }
+
+  # Rank 25 Plugin SDK custom BT leaf with seamless fallback when --no-plugin is active
+  node 15 "PluginPatrolHook" {
+    kind: Selector
+    children: [16, 17]
+  }
+
+  node 16 "SamplePluginPatrolPulse" {
+    kind: CustomLeaf
+    custom_type: "PluginPatrolPulse"
+    arg: "pulse_tag" = "citadel_patrol"
+  }
+
+  node 17 "PluginPatrolFallback" {
+    kind: SetBlackboard
+    key: "plugin_bt_fallback"
+    value: Bool true
   }
 }

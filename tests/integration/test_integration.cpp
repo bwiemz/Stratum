@@ -7589,6 +7589,307 @@ STRATUM_TEST(chained_rank24_stratum_demo_cinematic_timeline_and_packaging) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+namespace {
+
+int run_process_with_stdin(const std::vector<std::string>& args,
+                           std::string_view stdin_payload,
+                           std::string* captured_stdout) {
+    if (args.empty()) return -1;
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE in_r = nullptr, in_w = nullptr;
+    HANDLE out_r = nullptr, out_w = nullptr;
+    if (!::CreatePipe(&in_r, &in_w, &sa, 0) || !::CreatePipe(&out_r, &out_w, &sa, 0)) {
+        if (in_r) ::CloseHandle(in_r);
+        if (in_w) ::CloseHandle(in_w);
+        if (out_r) ::CloseHandle(out_r);
+        if (out_w) ::CloseHandle(out_w);
+        return -1;
+    }
+    ::SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    ::SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        cmdline.push_back('"');
+        cmdline += args[i];
+        cmdline.push_back('"');
+    }
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
+                                     nullptr, nullptr, &si, &pi);
+    ::CloseHandle(in_r);
+    ::CloseHandle(out_w);
+    if (!ok) {
+        ::CloseHandle(in_w);
+        ::CloseHandle(out_r);
+        return -1;
+    }
+
+    DWORD written = 0;
+    if (!stdin_payload.empty()) {
+        ::WriteFile(in_w, stdin_payload.data(), static_cast<DWORD>(stdin_payload.size()), &written, nullptr);
+    }
+    ::CloseHandle(in_w);
+
+    char buf[4096];
+    DWORD got = 0;
+    while (::ReadFile(out_r, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        if (captured_stdout) captured_stdout->append(buf, static_cast<size_t>(got));
+    }
+    ::CloseHandle(out_r);
+
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+#else
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    if (::pipe(in_pipe) != 0) return -1;
+    if (::pipe(out_pipe) != 0) {
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        return -1;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1u);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    size_t sent = 0u;
+    while (sent < stdin_payload.size()) {
+        const ssize_t w = ::write(in_pipe[1], stdin_payload.data() + sent, stdin_payload.size() - sent);
+        if (w <= 0) break;
+        sent += static_cast<size_t>(w);
+    }
+    ::close(in_pipe[1]);
+
+    char buf[4096];
+    for (;;) {
+        const ssize_t r = ::read(out_pipe[0], buf, sizeof(buf));
+        if (r <= 0) break;
+        if (captured_stdout) captured_stdout->append(buf, static_cast<size_t>(r));
+    }
+    ::close(out_pipe[0]);
+
+    int status = 0;
+    if (::waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+} // namespace
+
+STRATUM_TEST(chained_rank25_plugin_sdk_demo_mcp_cli_editor_and_full_engine) {
+    TempDir tmp("rank25_plugin_e2e");
+
+    // 1. Live `stratum_demo` dynamically loads `sample_plugin`, runs fixed-step system + BT leaf
+    //    alongside Ranks 1-24 (intro cinematic, foliage, terrain, AI, AnimGraph, MaterialGraph, save/reload, trace)!
+    {
+        const fs::path trace_path = tmp.path / "citadel_r25_trace.json";
+        const fs::path rep_path = tmp.path / "citadel_r25.strep";
+        const fs::path ppm_rec = tmp.path / "citadel_r25_rec.ppm";
+        const fs::path ppm_play = tmp.path / "citadel_r25_play.ppm";
+
+        std::string out_on, out_off;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--verify-save-reload",
+            "--profile-trace", trace_path.string()
+        }, tmp.path, &out_on), 0);
+
+        STRATUM_EXPECT_TRUE(out_on.find("plugins_loaded=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("plugin_ticks=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("plugin_bt_calls=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("foliage_layers=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("custom_mats=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("anim_graphs=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_on.find("live_bytes=0") != std::string::npos);
+
+        // --no-plugin A/B comparison cleanly disables plugin hooks while preserving Citadel simulation
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--no-plugin", "--frames", "60",
+            "--width", "480", "--height", "270"
+        }, tmp.path, &out_off), 0);
+        STRATUM_EXPECT_TRUE(out_off.find("plugins_loaded=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("plugin_ticks=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("plugin_bt_calls=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_off.find("live_bytes=0") != std::string::npos);
+
+        // Bit-exact --replay-out / --replay-in PPM parity with plugin active!
+        std::string out_rec, out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "180",
+            "--replay-out", rep_path.string(),
+            "--dump-ppm", ppm_rec.string()
+        }, tmp.path, &out_rec), 0);
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm_play.string()
+        }, tmp.path, &out_rep), 0);
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("plugins_loaded=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+        auto cmp_rep = stratum::test::compare_ppm(ppm_rec, ppm_play);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    // 2. CLI `--plugin` subcommand (`sample-ping`), `stratum tool`, `stratum plugin new`, and live `stratum mcp --plugin` subprocess!
+    {
+        std::string ping_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "--plugin", STRATUM_SAMPLE_PLUGIN_PATH,
+            "sample-ping", "citadel_e2e"
+        }, tmp.path, &ping_out), 0);
+        STRATUM_EXPECT_TRUE(ping_out.find("sample-pong: citadel_e2e") != std::string::npos);
+
+        std::string tool_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "tool", "plugin.status",
+            "--plugin", STRATUM_SAMPLE_PLUGIN_PATH,
+            "--args", R"({"echo":"cli_tool_ok"})"
+        }, tmp.path, &tool_out), 0);
+        auto parsed_tool = stratum::scene::parse_json(tool_out);
+        STRATUM_EXPECT_TRUE(parsed_tool.has_value());
+        if (parsed_tool) {
+            STRATUM_EXPECT_EQ(parsed_tool->find("plugin")->string_val, std::string("SamplePlugin"));
+            STRATUM_EXPECT_EQ(parsed_tool->find("echo")->string_val, std::string("cli_tool_ok"));
+        }
+
+        // `stratum plugin new` CLI scaffold
+        std::string scaff_out;
+        const fs::path scaff_parent = tmp.path / "scaffold_cli";
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "plugin", "new", "e2e_plugin", "--dir", scaff_parent.string()
+        }, tmp.path, &scaff_out), 0);
+        STRATUM_EXPECT_TRUE(fs::exists(scaff_parent / "e2e_plugin" / "CMakeLists.txt"));
+        STRATUM_EXPECT_TRUE(fs::exists(scaff_parent / "e2e_plugin" / "e2e_plugin_plugin.cpp"));
+
+        // Live `stratum mcp --plugin <sample_plugin>` JSON-RPC 2.0 stdio subprocess:
+        // verifies `tools/list` exposes `plugin.status` (15 tools total) and `tools/call` invokes it cleanly!
+        const std::string rpc_in =
+            std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"plugin.status","arguments":{"echo":"mcp_subproc_ok"}}})") + "\n";
+
+        std::string mcp_out;
+        STRATUM_EXPECT_EQ(run_process_with_stdin({
+            STRATUM_CLI_BIN, "mcp", "--plugin", STRATUM_SAMPLE_PLUGIN_PATH
+        }, rpc_in, &mcp_out), 0);
+
+        std::istringstream iss(mcp_out);
+        std::string line;
+        std::vector<stratum::scene::JsonValue> responses;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            auto j = stratum::scene::parse_json(line);
+            STRATUM_EXPECT_TRUE(j.has_value());
+            if (j) responses.push_back(std::move(*j));
+        }
+        STRATUM_EXPECT_EQ(responses.size(), 3u);
+        if (responses.size() == 3u) {
+            const auto* tools = responses[1].find("result") ? responses[1].find("result")->find("tools") : nullptr;
+            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
+            if (tools) {
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 15u);
+                bool has_plugin_status = false;
+                for (const auto& t : tools->array_val) {
+                    if (t.find("name") && t.find("name")->string_val == "plugin.status") {
+                        has_plugin_status = true;
+                    }
+                }
+                STRATUM_EXPECT_TRUE(has_plugin_status);
+            }
+            const auto* call_res = responses[2].find("result");
+            STRATUM_EXPECT_TRUE(call_res != nullptr && call_res->find("isError") && !call_res->find("isError")->bool_val);
+            const auto* sc = call_res ? call_res->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(sc != nullptr && sc->is_object());
+            if (sc) {
+                STRATUM_EXPECT_EQ(sc->find("plugin")->string_val, std::string("SamplePlugin"));
+                STRATUM_EXPECT_EQ(sc->find("echo")->string_val, std::string("mcp_subproc_ok"));
+            }
+        }
+    }
+
+    // 3. EditorApp headless with `sample_plugin` draws custom Editor panel onto UiCanvas & unloads cleanly!
+    {
+        stratum::editor::EditorApp app;
+        stratum::editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 480;
+        ecfg.height = 320;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        ecfg.plugin_paths = {STRATUM_SAMPLE_PLUGIN_PATH};
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+        STRATUM_EXPECT_EQ(app.plugin_panel_count(), 1u);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.plugin_panels_drawn_count() >= 1ULL);
+
+        auto pstat = app.plugin_manager().call_mcp_tool("plugin.status", stratum::scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(pstat.has_value());
+        if (pstat) {
+            STRATUM_EXPECT_TRUE(static_cast<uint64_t>(pstat->find("panel_draws")->number_val) >= 1ULL);
+        }
+
+        STRATUM_EXPECT_TRUE(app.unload_plugin("SamplePlugin").has_value());
+        STRATUM_EXPECT_EQ(app.plugin_panel_count(), 0u);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

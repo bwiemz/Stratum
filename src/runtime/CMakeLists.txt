@@ -45,6 +45,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_scene
             stratum_nav
             stratum_ai
+            stratum_plugin
             stratum_particles_core
             stratum_render
             stratum_animation

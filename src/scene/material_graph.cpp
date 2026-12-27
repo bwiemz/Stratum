@@ -442,6 +442,11 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
                 ErrorCode::ValidationError,
                 std::format("MaterialNode '{}' contains non-finite numeric parameter", n.name)));
         }
+        if (n.kind == MaterialNodeKind::Custom && n.custom_type.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::format("Custom MaterialNode '{}' requires non-empty custom_type", n.name)));
+        }
         if (n.kind == MaterialNodeKind::MasterPBR) {
             ++master_count;
             out.master_node_id = n.id;
@@ -1225,6 +1230,7 @@ std::string_view material_node_kind_name(MaterialNodeKind kind) noexcept {
         case MaterialNodeKind::Fresnel:       return "Fresnel";
         case MaterialNodeKind::NormalMap:     return "NormalMap";
         case MaterialNodeKind::MasterPBR:     return "MasterPBR";
+        case MaterialNodeKind::Custom:        return "Custom";
     }
     return "ConstantFloat";
 }
@@ -1241,6 +1247,7 @@ bool parse_material_node_kind(std::string_view sv, MaterialNodeKind& out) noexce
     if (sv == "Fresnel")       { out = MaterialNodeKind::Fresnel;       return true; }
     if (sv == "NormalMap")     { out = MaterialNodeKind::NormalMap;     return true; }
     if (sv == "MasterPBR")     { out = MaterialNodeKind::MasterPBR;     return true; }
+    if (sv == "Custom")        { out = MaterialNodeKind::Custom;        return true; }
     return false;
 }
 
@@ -1376,6 +1383,14 @@ std::vector<MaterialPinDesc> describe_material_node_pins(MaterialNodeKind kind, 
                 {"Sheen",      MaterialPinType::Float, false},
                 {"Subsurface", MaterialPinType::Float, false},
                 {"Opacity",    MaterialPinType::Float, false},
+            };
+        case MaterialNodeKind::Custom:
+            return {
+                {"a",     MaterialPinType::Vec3, false},
+                {"b",     MaterialPinType::Vec3, false},
+                {"t",     MaterialPinType::Float, false},
+                {"out",   MaterialPinType::Vec3, true},
+                {"value", MaterialPinType::Float, true},
             };
     }
     return {};
@@ -1585,6 +1600,9 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
                 } else if (*field == "srgb") {
                     auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
                     node.texture_srgb = *r;
+                } else if (*field == "custom_type") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.custom_type = std::move(*r);
                 } else if (*field == "base_color") {
                     auto r = lex.read_float3(); if (!r) return std::unexpected(r.error());
                     node.master_base_color = *r;
@@ -1794,6 +1812,12 @@ std::string format_stmat(const MaterialGraph& graph) {
                                    fmt_f(n.master_subsurface_color.x), fmt_f(n.master_subsurface_color.y), fmt_f(n.master_subsurface_color.z));
                 out += "    opacity: " + fmt_f(n.master_opacity) + "\n";
                 break;
+            case MaterialNodeKind::Custom:
+                out += "    custom_type: " + escape_quoted(n.custom_type) + "\n";
+                out += "    a: " + fmt_f(n.float_val) + "\n";
+                out += "    b: " + fmt_f(n.float_val2) + "\n";
+                out += "    t: " + fmt_f(n.float_val3) + "\n";
+                break;
         }
         out += "  }\n";
     }
@@ -1873,6 +1897,7 @@ JsonValue material_graph_to_json(const MaterialGraph& graph) {
         nj.set("vec4_val", to_json_f4(n.vec4_val));
         nj.set("texture_uri", n.texture_uri);
         nj.set("texture_srgb", n.texture_srgb);
+        nj.set("custom_type", n.custom_type);
         nj.set("master_base_color", to_json_f3(n.master_base_color));
         nj.set("master_metallic", static_cast<double>(n.master_metallic));
         nj.set("master_roughness", static_cast<double>(n.master_roughness));
@@ -1976,6 +2001,7 @@ Result<MaterialGraph> material_graph_from_json(const JsonValue& json) {
         if (const auto* v4 = nj.find("vec4_val"); v4 && !try_json_f4(v4, n.vec4_val)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec4_val"));
         if (const auto* tu = nj.find("texture_uri"); tu && tu->is_string()) n.texture_uri = tu->string_val;
         if (const auto* ts = nj.find("texture_srgb"); ts && ts->is_bool()) n.texture_srgb = ts->bool_val;
+        if (const auto* ct = nj.find("custom_type"); ct && ct->is_string()) n.custom_type = ct->string_val;
         if (const auto* mb = nj.find("master_base_color"); mb && !try_json_f3(mb, n.master_base_color)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_base_color"));
         if (const auto* mm = nj.find("master_metallic"); mm && !try_json_f32(mm, n.master_metallic)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_metallic"));
         if (const auto* mr = nj.find("master_roughness"); mr && !try_json_f32(mr, n.master_roughness)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_roughness"));
@@ -2112,6 +2138,7 @@ uint64_t compute_material_graph_hash(const MaterialGraph& graph) noexcept {
         h = hash_f32(h, n.vec4_val.w);
         h = hash_str(h, n.texture_uri);
         h = hash_u64(h, n.texture_srgb ? 1u : 0u);
+        h = hash_str(h, n.custom_type);
         h = hash_f32(h, n.master_base_color.x);
         h = hash_f32(h, n.master_base_color.y);
         h = hash_f32(h, n.master_base_color.z);
@@ -2723,6 +2750,77 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 baked.subsurface_color = sanitize_f3(n.master_subsurface_color);
                 break;
             }
+            case MaterialNodeKind::Custom: {
+                const CustomMaterialNodeRegistry& reg =
+                    opts.custom_nodes ? *opts.custom_nodes : global_custom_material_node_registry();
+                auto fn = reg.find(n.custom_type);
+                if (!fn) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Unregistered custom material node type '" + n.custom_type + "'"));
+                }
+                const std::string a_e = get_glsl_vec3(nid, "a", Float3{n.float_val, n.float_val, n.float_val});
+                const std::string b_e = get_glsl_vec3(nid, "b", Float3{n.float_val2, n.float_val2, n.float_val2});
+                const std::string t_e = get_glsl_float(nid, "t", n.float_val3);
+                const Float3 av = get_cpu_vec3(nid, "a", Float3{n.float_val, n.float_val, n.float_val});
+                const Float3 bv = get_cpu_vec3(nid, "b", Float3{n.float_val2, n.float_val2, n.float_val2});
+                const float tv = get_cpu_float(nid, "t", n.float_val3);
+
+                CustomMaterialNodeEvalInput ev_in{};
+                ev_in.node_id = nid;
+                ev_in.node_name = n.name;
+                ev_in.custom_type = n.custom_type;
+                ev_in.input_a_glsl = a_e;
+                ev_in.input_b_glsl = b_e;
+                ev_in.input_t_glsl = t_e;
+                ev_in.param_a = n.float_val;
+                ev_in.param_b = n.float_val2;
+                ev_in.param_t = n.float_val3;
+                ev_in.cpu_a = av;
+                ev_in.cpu_b = bv;
+                ev_in.cpu_t = tv;
+
+                auto ev_res = (*fn)(ev_in);
+                if (!ev_res) {
+                    return std::unexpected(ev_res.error());
+                }
+                if (ev_res->glsl_expr.empty()) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Custom material node '" + n.custom_type + "' emitted empty GLSL expression"));
+                }
+                if (ev_res->glsl_statements.find("u_time") != std::string::npos ||
+                    ev_res->glsl_expr.find("u_time") != std::string::npos) {
+                    uses_time = true;
+                }
+                if (!ev_res->glsl_statements.empty()) {
+                    body << "    " << ev_res->glsl_statements;
+                    if (ev_res->glsl_statements.back() != '\n') {
+                        body << "\n";
+                    }
+                }
+                const std::string vn_out = pfx + "_custom_out";
+                const std::string vn_val = pfx + "_custom_val";
+                if (ev_res->output_type == MaterialPinType::Float) {
+                    body << "    float " << vn_val << " = (" << ev_res->glsl_expr << ");\n";
+                    body << "    vec3 " << vn_out << " = vec3(" << vn_val << ");\n";
+                } else {
+                    body << "    vec3 " << vn_out << " = (" << ev_res->glsl_expr << ");\n";
+                    body << "    float " << vn_val << " = (" << vn_out << ").r;\n";
+                }
+                glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn_out};
+                glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn_val};
+
+                CpuPinVal cv3{};
+                cv3.type = MaterialPinType::Vec3;
+                cv3.v3 = sanitize_f3(ev_res->cpu_rgb);
+                CpuPinVal cv1{};
+                cv1.type = MaterialPinType::Float;
+                cv1.f = sanitize_f(ev_res->cpu_scalar);
+                cpu_vals[key_for(nid, "out")] = cv3;
+                cpu_vals[key_for(nid, "value")] = cv1;
+                break;
+            }
         }
     }
 
@@ -2895,6 +2993,71 @@ Result<std::vector<uint32_t>> load_spirv_words(const std::filesystem::path& path
         return std::unexpected(make_error(ErrorCode::ParseError, "Invalid SPIR-V magic number: " + path.string()));
     }
     return words;
+}
+
+bool CustomMaterialNodeRegistry::register_node(std::string_view type_name,
+                                               CustomMaterialNodeFn fn) {
+    if (type_name.empty() || !fn) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    nodes_.insert_or_assign(std::string(type_name), std::move(fn));
+    return true;
+}
+
+bool CustomMaterialNodeRegistry::unregister_node(std::string_view type_name) {
+    if (type_name.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return nodes_.erase(std::string(type_name)) > 0u;
+}
+
+bool CustomMaterialNodeRegistry::has_node(std::string_view type_name) const {
+    if (type_name.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return nodes_.find(type_name) != nodes_.end();
+}
+
+std::optional<CustomMaterialNodeFn> CustomMaterialNodeRegistry::find(
+    std::string_view type_name) const {
+    if (type_name.empty()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = nodes_.find(type_name);
+    if (it == nodes_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<std::string> CustomMaterialNodeRegistry::registered_types() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.reserve(nodes_.size());
+    for (const auto& [k, v] : nodes_) {
+        (void)v;
+        out.push_back(k);
+    }
+    return out;
+}
+
+void CustomMaterialNodeRegistry::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nodes_.clear();
+}
+
+size_t CustomMaterialNodeRegistry::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return nodes_.size();
+}
+
+CustomMaterialNodeRegistry& global_custom_material_node_registry() {
+    static CustomMaterialNodeRegistry instance;
+    return instance;
 }
 
 } // namespace stratum::scene

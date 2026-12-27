@@ -5,6 +5,8 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -12,6 +14,33 @@
 #include <vector>
 
 namespace stratum::assets {
+
+// Extensible custom asset importer registry (Rank 25 Plugin SDK).
+// Allows plugins to register custom file extensions (e.g. ".stcustom") discovered by
+// AssetDatabase::scan and cooked by AssetCooker.
+using CustomAssetImportCallback = std::function<Result<std::filesystem::path>(
+    const std::filesystem::path& source_path,
+    const std::filesystem::path& out_dir,
+    std::string_view asset_name)>;
+
+class CustomAssetImporterRegistry {
+public:
+    bool register_importer(std::string_view extension, CustomAssetImportCallback fn);
+    bool unregister_importer(std::string_view extension);
+    [[nodiscard]] bool has_importer(std::string_view extension) const;
+    [[nodiscard]] std::optional<CustomAssetImportCallback> find(std::string_view extension) const;
+    [[nodiscard]] std::vector<std::string> registered_extensions() const;
+    void clear();
+    [[nodiscard]] size_t size() const;
+
+private:
+    [[nodiscard]] static std::string normalize_ext(std::string_view extension);
+
+    mutable std::mutex mutex_;
+    std::map<std::string, CustomAssetImportCallback, std::less<>> importers_;
+};
+
+[[nodiscard]] CustomAssetImporterRegistry& global_custom_asset_importers();
 
 struct AssetRecord {
     AssetUuid uuid{};

@@ -55,6 +55,7 @@ struct EditorConfig {
     bool auto_save = true;
     bool poll_disk = true;
     bool nextgen_rendering = false;
+    std::vector<std::filesystem::path> plugin_paths;
 };
 
 class EditorApp {
@@ -302,6 +303,22 @@ public:
     [[nodiscard]] float timeline_scrub_time_sec() const noexcept { return timeline_scrub_time_sec_; }
     [[nodiscard]] bool is_timeline_playing() const noexcept { return timeline_preview_playing_; }
 
+    // Rank 25 Plugin & Extension SDK Panels
+    [[nodiscard]] Result<plugin::LoadedPluginInfo> load_plugin(const std::filesystem::path& library_path) {
+        return runtime_.load_plugin(library_path);
+    }
+    [[nodiscard]] Status unload_plugin(std::string_view plugin_name) {
+        return runtime_.unload_plugin(plugin_name);
+    }
+    [[nodiscard]] plugin::PluginManager& plugin_manager() noexcept { return runtime_.plugin_manager(); }
+    [[nodiscard]] const plugin::PluginManager& plugin_manager() const noexcept { return runtime_.plugin_manager(); }
+    [[nodiscard]] size_t plugin_panel_count() const {
+        return runtime_.plugin_manager().editor_panels().size();
+    }
+    [[nodiscard]] uint64_t plugin_panels_drawn_count() const noexcept {
+        return plugin_panels_drawn_count_;
+    }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -363,6 +380,7 @@ private:
     [[nodiscard]] Status compile_and_preview_anim_graph(const animation::AnimGraph& graph);
     [[nodiscard]] ecs::Entity resolve_anim_preview_entity() const noexcept;
     void build_timeline_ui();
+    void build_plugin_panels_ui();
     [[nodiscard]] Status sync_timeline_to_runtime(bool preserve_scrub_pose);
     void handle_shortcuts();
     void handle_viewport_interaction(float dt);
@@ -463,6 +481,7 @@ private:
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;
     std::filesystem::path last_profiler_trace_path_;
+    uint64_t plugin_panels_drawn_count_ = 0ULL;
     bool initialized_ = false;
 };
 

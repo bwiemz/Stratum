@@ -9,6 +9,7 @@
 #include "stratum/mcp/gpu_backend.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
@@ -49,20 +50,22 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "                                         Split scene into spatial grid cells + HLOD .stpartition\n"
         "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
         "                        [--deploy] [--target auto|linux|windows|all]\n"
-        "                                         Build relocatable standalone bundle with cooked assets\n\n"
+        "                                         Build relocatable standalone bundle with cooked assets\n"
+        "  plugin new <name> [--dir <path>]       Scaffold a C++23 plugin linking StratumPluginAPI\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen]\n"
+        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen]\n"
+        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
         "  bench [options]                        Run in-process engine benchmarks\n"
         "      [--scene empty|dense|physics|nextgen|all] [--frames N] [--warmup W]\n"
         "      [--width W] [--height H] [--json <path>]\n"
-        "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14 tools)\n"
-        "      [--project <dir>] [--scene <path>] [--headless]\n"
+        "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
+        "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
-        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>]\n\n"
-        "Options:\n"
+        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n\n"
+        "Global Options:\n"
+        "  --plugin <path>                        Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                             Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -79,6 +82,7 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
         "  --playback-replay <path>    Play back recorded .streplay inputs deterministically\n"
         "  --verify-replay             Fail with non-zero exit if any replay checkpoint hash diverges\n"
+        "  --plugin <path>             Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -92,6 +96,7 @@ void print_editor_usage(FILE* stream, std::string_view argv0) {
         "  --width <W>         Window/render width in pixels (default 1280)\n"
         "  --height <H>        Window/render height in pixels (default 720)\n"
         "  --nextgen           Enable Next-Gen rendering inside the editor viewport\n"
+        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help          Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -155,10 +160,10 @@ bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
            cmd == "build" || cmd == "cook" || cmd == "assets" ||
-           cmd == "import" || cmd == "partition";
+           cmd == "import" || cmd == "partition" || cmd == "plugin";
 }
 
-int cmd_run_scene(int argc, char** argv) {
+int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     std::filesystem::path scene_path;
     bool headless = false;
@@ -171,6 +176,7 @@ int cmd_run_scene(int argc, char** argv) {
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
     bool verify_replay = false;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -223,6 +229,10 @@ int cmd_run_scene(int argc, char** argv) {
                 std::fprintf(stderr, "Invalid --height value\n");
                 return 2;
             }
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
         } else if (!arg.empty() && arg.front() == '-') {
             std::fprintf(stderr, "Unknown option for run: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -295,6 +305,7 @@ int cmd_run_scene(int argc, char** argv) {
         cfg.quit_on_escape = true;
         cfg.max_frames = has_frame_limit ? frames : 0u;
         cfg.scene_path = scene_path;
+        cfg.plugin_paths = plugin_paths;
         if (replay_player.is_loaded()) {
             cfg.clock.fixed_dt = replay_player.data().header.fixed_dt;
         }
@@ -416,7 +427,7 @@ int cmd_run_scene(int argc, char** argv) {
     return exit_code;
 }
 
-int cmd_editor(int argc, char** argv) {
+int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     std::filesystem::path scene_path;
     bool headless = false;
@@ -426,6 +437,7 @@ int cmd_editor(int argc, char** argv) {
     uint32_t width = 1280;
     uint32_t height = 720;
     std::filesystem::path dump_ppm_path;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -468,6 +480,10 @@ int cmd_editor(int argc, char** argv) {
                 std::fprintf(stderr, "Invalid --height value\n");
                 return 2;
             }
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
         } else if (!arg.empty() && arg.front() == '-') {
             std::fprintf(stderr, "Unknown option for editor: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -501,6 +517,7 @@ int cmd_editor(int argc, char** argv) {
         ecfg.scene_path = scene_path;
         ecfg.nextgen_rendering = nextgen;
         ecfg.poll_disk = !scene_path.empty();
+        ecfg.plugin_paths = plugin_paths;
 
         if (auto st = app.init(ecfg); !st) {
             std::fprintf(stderr, "Editor init failed: %s\n", st.error().message.c_str());
@@ -734,6 +751,7 @@ void print_mcp_usage(FILE* stream, std::string_view argv0) {
         "  --project <dir>     Project root directory\n"
         "  --scene <path>      Initial .stscene file to load into the session\n"
         "  --headless          Run in headless mode (default true)\n"
+        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help          Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -746,14 +764,16 @@ void print_tool_usage(FILE* stream, std::string_view argv0) {
         "  --project <dir>     Project root directory\n"
         "  --scene <path>      Initial .stscene file to load into the session\n"
         "  --list              List all available structured tools\n"
+        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help          Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
-int cmd_mcp(int argc, char** argv) {
+int cmd_mcp(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     stratum::mcp::AuthoringSessionConfig cfg{};
     cfg.headless = true;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -778,6 +798,10 @@ int cmd_mcp(int argc, char** argv) {
             cfg.scene_path = v;
         } else if (arg == "--headless") {
             cfg.headless = true;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
         } else {
             std::fprintf(stderr, "Unknown option for mcp: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -792,16 +816,30 @@ int cmd_mcp(int argc, char** argv) {
 
     int rc = 0;
     {
+        stratum::plugin::PluginManager pm;
+        for (const std::filesystem::path& pp : plugin_paths) {
+            if (auto pres = pm.load_plugin(pp); !pres) {
+                std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
+                             pp.string().c_str(), pres.error().message.c_str());
+                pm.unload_all();
+                return 1;
+            }
+        }
+
         stratum::mcp::AuthoringSession session;
+        session.set_plugin_manager(&pm);
         session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
         if (auto st = session.init(cfg); !st) {
             std::fprintf(stderr, "MCP session init failed: %s\n", st.error().message.c_str());
+            pm.unload_all();
             return 1;
         }
 
         stratum::mcp::McpServer server(session);
         rc = server.serve(std::cin, std::cout);
+        session.set_plugin_manager(nullptr);
         session.shutdown();
+        pm.unload_all();
     }
 
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
@@ -813,7 +851,7 @@ int cmd_mcp(int argc, char** argv) {
     return rc;
 }
 
-int cmd_tool(int argc, char** argv) {
+int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     stratum::mcp::AuthoringSessionConfig cfg{};
     cfg.headless = true;
@@ -821,6 +859,7 @@ int cmd_tool(int argc, char** argv) {
     std::string args_json_str;
     std::filesystem::path args_file;
     bool list_only = false;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -853,6 +892,10 @@ int cmd_tool(int argc, char** argv) {
             const char* v = need_val(arg);
             if (!v) return 2;
             cfg.scene_path = v;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
         } else if (!arg.empty() && arg.front() == '-') {
             std::fprintf(stderr, "Unknown option for tool: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -870,13 +913,26 @@ int cmd_tool(int argc, char** argv) {
     stratum::set_log_stderr_only(true);
 
     if (list_only) {
+        stratum::plugin::PluginManager pm;
+        for (const std::filesystem::path& pp : plugin_paths) {
+            if (auto pres = pm.load_plugin(pp); !pres) {
+                std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
+                             pp.string().c_str(), pres.error().message.c_str());
+                pm.unload_all();
+                return 1;
+            }
+        }
+        stratum::mcp::AuthoringSession session;
+        session.set_plugin_manager(&pm);
         stratum::scene::JsonValue arr = stratum::scene::JsonValue::make_array();
-        for (const auto& def : stratum::mcp::AuthoringSession::tool_definitions()) {
+        for (const auto& def : session.all_tool_definitions()) {
             stratum::scene::JsonValue o = stratum::scene::JsonValue::make_object();
             o.set("name", def.name);
             o.set("description", def.description);
             arr.push_back(std::move(o));
         }
+        session.set_plugin_manager(nullptr);
+        pm.unload_all();
         const std::string out = stratum::scene::dump_json(arr, 2);
         std::fwrite(out.data(), 1, out.size(), stdout);
         std::fputc('\n', stdout);
@@ -912,10 +968,22 @@ int cmd_tool(int argc, char** argv) {
 
     int exit_code = 0;
     {
+        stratum::plugin::PluginManager pm;
+        for (const std::filesystem::path& pp : plugin_paths) {
+            if (auto pres = pm.load_plugin(pp); !pres) {
+                std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
+                             pp.string().c_str(), pres.error().message.c_str());
+                pm.unload_all();
+                return 1;
+            }
+        }
+
         stratum::mcp::AuthoringSession session;
+        session.set_plugin_manager(&pm);
         session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
         if (auto st = session.init(cfg); !st) {
             std::fprintf(stderr, "Session init failed: %s\n", st.error().message.c_str());
+            pm.unload_all();
             return 1;
         }
         auto res = session.call_tool(tool_name, args_val);
@@ -927,7 +995,9 @@ int cmd_tool(int argc, char** argv) {
             std::fwrite(out.data(), 1, out.size(), stdout);
             std::fputc('\n', stdout);
         }
+        session.set_plugin_manager(nullptr);
         session.shutdown();
+        pm.unload_all();
     }
 
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
@@ -948,34 +1018,126 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::string_view cmd(argv[1]);
+    // Parse any global leading `--plugin <path>` flags before the subcommand
+    std::vector<std::filesystem::path> global_plugins;
+    std::vector<char*> filtered_argv;
+    filtered_argv.reserve(static_cast<size_t>(argc));
+    filtered_argv.push_back(argv[0]);
+    int idx = 1;
+    while (idx < argc) {
+        const std::string_view a(argv[idx]);
+        if (a == "--plugin") {
+            if (idx + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --plugin\n");
+                return 2;
+            }
+            global_plugins.emplace_back(argv[idx + 1]);
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    while (idx < argc) {
+        filtered_argv.push_back(argv[idx++]);
+    }
+    const int sub_argc = static_cast<int>(filtered_argv.size());
+    char** sub_argv = filtered_argv.data();
+
+    if (sub_argc < 2) {
+        print_root_usage(stderr, argv0);
+        return 1;
+    }
+
+    const std::string_view cmd(sub_argv[1]);
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         print_root_usage(stdout, argv0);
         return 0;
     }
 
     if (is_authoring_command(cmd)) {
-        return stratum::cli::run_authoring_cli(argc, argv);
+        if (global_plugins.empty()) {
+            return stratum::cli::run_authoring_cli(sub_argc, sub_argv);
+        }
+        int rc = 1;
+        {
+            stratum::plugin::PluginManager pm;
+            for (const std::filesystem::path& pp : global_plugins) {
+                if (auto pres = pm.load_plugin(pp); !pres) {
+                    std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
+                                 pp.string().c_str(), pres.error().message.c_str());
+                    pm.unload_all();
+                    return 1;
+                }
+            }
+            rc = stratum::cli::run_authoring_cli(sub_argc, sub_argv);
+            pm.unload_all();
+        }
+        const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+        if (live_bytes != 0ULL) {
+            std::fprintf(stderr, "Memory leak detected after authoring CLI with plugins: %llu bytes live\n",
+                         static_cast<unsigned long long>(live_bytes));
+            return 1;
+        }
+        return rc;
     }
 
     if (cmd == "run") {
-        return cmd_run_scene(argc, argv);
+        return cmd_run_scene(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "editor") {
-        return cmd_editor(argc, argv);
+        return cmd_editor(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "bench") {
-        return cmd_bench(argc, argv);
+        return cmd_bench(sub_argc, sub_argv);
     }
 
     if (cmd == "mcp") {
-        return cmd_mcp(argc, argv);
+        return cmd_mcp(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "tool") {
-        return cmd_tool(argc, argv);
+        return cmd_tool(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (!global_plugins.empty()) {
+        int rc = 1;
+        {
+            stratum::plugin::PluginManager pm;
+            for (const std::filesystem::path& pp : global_plugins) {
+                if (auto pres = pm.load_plugin(pp); !pres) {
+                    std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
+                                 pp.string().c_str(), pres.error().message.c_str());
+                    pm.unload_all();
+                    return 1;
+                }
+            }
+            if (pm.has_cli_command(cmd)) {
+                std::vector<std::string> cmd_args;
+                for (int i = 2; i < sub_argc; ++i) {
+                    cmd_args.emplace_back(sub_argv[i]);
+                }
+                auto cres = pm.run_cli_command(cmd, cmd_args);
+                if (!cres) {
+                    std::fprintf(stderr, "Plugin command '%.*s' failed: %s\n",
+                                 static_cast<int>(cmd.size()), cmd.data(),
+                                 cres.error().message.c_str());
+                    rc = 1;
+                } else {
+                    rc = static_cast<int>(*cres);
+                }
+                pm.unload_all();
+                const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+                if (live_bytes != 0ULL) {
+                    std::fprintf(stderr, "Memory leak detected after plugin CLI command: %llu bytes live\n",
+                                 static_cast<unsigned long long>(live_bytes));
+                    return 1;
+                }
+                return rc;
+            }
+            pm.unload_all();
+        }
     }
 
     std::fprintf(stderr, "Unknown command: %.*s\n", static_cast<int>(cmd.size()), cmd.data());

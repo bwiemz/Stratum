@@ -472,6 +472,7 @@ std::string_view asset_type_to_string(AssetType type) noexcept {
         case AssetType::AnimGraph: return "anim_graph";
         case AssetType::BehaviorTree: return "behavior_tree";
         case AssetType::Sequence:  return "sequence";
+        case AssetType::Custom:    return "custom";
         case AssetType::Unknown:
         default:                  return "unknown";
     }
@@ -491,6 +492,7 @@ AssetType parse_asset_type(std::string_view text) noexcept {
     if (lower == "anim_graph") return AssetType::AnimGraph;
     if (lower == "behavior_tree") return AssetType::BehaviorTree;
     if (lower == "sequence")   return AssetType::Sequence;
+    if (lower == "custom")     return AssetType::Custom;
     return AssetType::Unknown;
 }
 

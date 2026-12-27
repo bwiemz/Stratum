@@ -90,6 +90,10 @@ struct BuildOptions {
                                          std::optional<assets::TextureImportSettings> tex_settings,
                                          std::optional<assets::MeshImportSettings> mesh_settings);
 
+[[nodiscard]] Result<std::filesystem::path> cmd_plugin_new(
+    std::string_view plugin_name,
+    const std::filesystem::path& parent_dir = std::filesystem::path("."));
+
 int run_authoring_cli(int argc, char** argv);
 
 } // namespace stratum::cli

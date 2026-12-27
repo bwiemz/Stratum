@@ -119,6 +119,7 @@ Status EditorApp::init(const EditorConfig& config) {
     rcfg.defer_input_begin_frame = true;
     rcfg.quit_on_escape = false;
     rcfg.scene_path = config_.scene_path;
+    rcfg.plugin_paths = config_.plugin_paths;
 
     runtime::RuntimeHooks hooks{};
     hooks.on_frame_input = [this](runtime::EngineRuntime& rt, float raw_dt) {
@@ -2352,8 +2353,10 @@ void EditorApp::build_profiler_overlay_ui() {
 
     static constexpr const char* kTagNames[] = {
         "Core", "ECS", "Render", "Phys", "Assets", "Scene", "Temp", "Anim",
-        "Editor", "Audio", "Script", "Net", "UI", "Nav", "Part", "Terr"
+        "Editor", "Audio", "Script", "Net", "UI", "Nav", "Part", "Terr",
+        "AI", "Plugin"
     };
+    static_assert(std::size(kTagNames) == static_cast<size_t>(MemoryTag::Count));
     const uint64_t total_live = std::max<uint64_t>(1ULL, MemoryTracker::total_live_bytes());
     std::string tag_summary = "Tags:";
     for (uint8_t t = 0u; t < static_cast<uint8_t>(MemoryTag::Count); ++t) {
@@ -2380,6 +2383,7 @@ void EditorApp::build_ui() {
     build_material_graph_ui();
     build_anim_graph_ui();
     build_timeline_ui();
+    build_plugin_panels_ui();
     build_profiler_overlay_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
@@ -2763,6 +2767,7 @@ void EditorApp::shutdown() noexcept {
     inspector_scroll_y_ = 0.0f;
     frame_count_ = 0;
     current_frame_slot_ = 0;
+    plugin_panels_drawn_count_ = 0ULL;
     if (profiler_owned_enable_) {
         core::Profiler::set_enabled(false);
         profiler_owned_enable_ = false;
@@ -3158,6 +3163,11 @@ void EditorApp::build_material_graph_ui() {
                     param_changed |= ui_.slider_float("mg_p_mm", "Metal", sx + 120.0f, py_bar, 114.0f, 20.0f, sn.master_metallic, 0.0f, 1.0f);
                     param_changed |= ui_.slider_float("mg_p_mc", "Coat", sx + 240.0f, py_bar, 114.0f, 20.0f, sn.master_clearcoat, 0.0f, 1.0f);
                     break;
+                case scene::MaterialNodeKind::Custom:
+                    param_changed |= ui_.slider_float("mg_p_ca", "A", sx, py_bar, 108.0f, 20.0f, sn.float_val, -4.0f, 4.0f);
+                    param_changed |= ui_.slider_float("mg_p_cb", "B", sx + 114.0f, py_bar, 108.0f, 20.0f, sn.float_val2, -4.0f, 4.0f);
+                    param_changed |= ui_.slider_float("mg_p_ct", "T", sx + 228.0f, py_bar, 108.0f, 20.0f, sn.float_val3, 0.0f, 1.0f);
+                    break;
                 default:
                     break;
             }
@@ -3187,6 +3197,7 @@ void EditorApp::build_material_graph_ui() {
             case scene::MaterialNodeKind::Fresnel:
             case scene::MaterialNodeKind::Lerp:
             case scene::MaterialNodeKind::Math:          return pack_rgba(78, 86, 152, 255);
+            case scene::MaterialNodeKind::Custom:        return pack_rgba(128, 72, 168, 255);
             default:                                     return pack_rgba(54, 96, 138, 255);
         }
     };
@@ -4256,6 +4267,65 @@ void EditorApp::build_timeline_ui() {
                         pack_rgba(255, 72, 72, 255));
 
     ui_.end_panel();
+}
+
+void EditorApp::build_plugin_panels_ui() {
+    const auto panels = runtime_.plugin_manager().editor_panels();
+    if (panels.empty()) {
+        return;
+    }
+
+    auto ui_add_rect = [](void* canvas_ctx, float x, float y, float w, float h, uint32_t rgba) {
+        if (auto* c = static_cast<UiCanvas*>(canvas_ctx)) {
+            c->add_rect_filled(x, y, w, h, rgba);
+        }
+    };
+    auto ui_add_text = [](void* canvas_ctx, float x, float y, const char* text, uint32_t rgba, float scale) {
+        if (auto* c = static_cast<UiCanvas*>(canvas_ctx); c && text) {
+            c->add_text(x, y, text, rgba, scale);
+        }
+    };
+    auto ui_button = [](void* canvas_ctx, const char* id, const char* label,
+                        float x, float y, float w, float h) -> int32_t {
+        if (auto* c = static_cast<UiCanvas*>(canvas_ctx); c && id && label) {
+            return c->button(id, label, x, y, w, h) ? 1 : 0;
+        }
+        return 0;
+    };
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::min(250.0f, std::max(160.0f, vp.w - 20.0f));
+    const float ph = 112.0f;
+    float px = vp.x + 10.0f;
+    float py = vp.y + 10.0f;
+
+    for (const plugin::RegisteredEditorPanelInfo& panel : panels) {
+        if (!panel.draw_fn) {
+            continue;
+        }
+        ui_.begin_panel(panel.title, px, py, pw, ph, pack_rgba(24, 28, 40, 232));
+
+        StratumPluginUiDrawApi api{};
+        api.api_version = STRATUM_PLUGIN_API_VERSION;
+        api.x = px + 8.0f;
+        api.y = py + 28.0f;
+        api.w = pw - 16.0f;
+        api.h = ph - 36.0f;
+        api.canvas_ctx = &ui_;
+        api.add_rect_filled = ui_add_rect;
+        api.add_text = ui_add_text;
+        api.button = ui_button;
+
+        panel.draw_fn(&api, panel.user_data);
+        ui_.end_panel();
+        ++plugin_panels_drawn_count_;
+
+        py += ph + 8.0f;
+        if (py + ph > vp.y + vp.h - 10.0f) {
+            py = vp.y + 10.0f;
+            px += pw + 8.0f;
+        }
+    }
 }
 
 Result<scene::JsonValue> EditorApp::query_scene_structured(const scene::JsonValue& args) const {

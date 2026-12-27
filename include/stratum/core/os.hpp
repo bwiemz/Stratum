@@ -10,10 +10,12 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-    #define STRATUM_EXPORT __declspec(dllexport)
-#else
-    #define STRATUM_EXPORT __attribute__((visibility("default")))
+#ifndef STRATUM_EXPORT
+    #if defined(_WIN32)
+        #define STRATUM_EXPORT __declspec(dllexport)
+    #else
+        #define STRATUM_EXPORT __attribute__((visibility("default")))
+    #endif
 #endif
 
 namespace stratum::core {

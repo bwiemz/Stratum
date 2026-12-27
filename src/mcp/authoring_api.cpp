@@ -281,6 +281,7 @@ std::string_view memory_tag_name(MemoryTag tag) noexcept {
         case MemoryTag::Particles: return "Particles";
         case MemoryTag::Terrain: return "Terrain";
         case MemoryTag::AI: return "AI";
+        case MemoryTag::Plugin: return "Plugin";
         case MemoryTag::Count: return "Count";
     }
     return "Unknown";
@@ -2854,6 +2855,23 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
 }
 
+std::vector<ToolDefinition> AuthoringSession::all_tool_definitions() const {
+    std::vector<ToolDefinition> defs = tool_definitions();
+    if (plugin_manager_) {
+        for (const plugin::RegisteredMcpToolInfo& pt : plugin_manager_->mcp_tools()) {
+            defs.push_back(ToolDefinition{pt.name, pt.description, pt.input_schema});
+        }
+    }
+    return defs;
+}
+
+bool AuthoringSession::is_known_tool_in_session(std::string_view tool_name) const noexcept {
+    if (is_known_tool(tool_name)) {
+        return true;
+    }
+    return plugin_manager_ != nullptr && plugin_manager_->has_mcp_tool(tool_name);
+}
+
 Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const JsonValue& args) {
     if (!initialized_) {
         if (auto st = init(); !st) return std::unexpected(st.error());
@@ -2875,6 +2893,10 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "profiler.capture") return tool_profiler_capture(a);
     if (tool_name == "editor.undo") return tool_editor_undo(a);
     if (tool_name == "project.package") return tool_project_package(a);
+
+    if (plugin_manager_ && plugin_manager_->has_mcp_tool(tool_name)) {
+        return plugin_manager_->call_mcp_tool(tool_name, a);
+    }
 
     return std::unexpected(make_error(ErrorCode::NotFound, "Unknown tool: " + std::string(tool_name)));
 }
@@ -4104,6 +4126,26 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             qj.set("cues_fired", uint32_t{0u});
         }
         out.set("sequence", std::move(qj));
+    }
+
+    {
+        JsonValue pj = JsonValue::make_object();
+        JsonValue pnames = JsonValue::make_array();
+        JsonValue ptools = JsonValue::make_array();
+        if (plugin_manager_) {
+            for (const auto& info : plugin_manager_->loaded_plugins()) {
+                pnames.push_back(info.name);
+            }
+            for (const auto& pt : plugin_manager_->mcp_tools()) {
+                ptools.push_back(pt.name);
+            }
+            pj.set("count", static_cast<uint64_t>(plugin_manager_->plugin_count()));
+        } else {
+            pj.set("count", uint64_t{0ULL});
+        }
+        pj.set("names", std::move(pnames));
+        pj.set("tools", std::move(ptools));
+        out.set("plugins", std::move(pj));
     }
 
     return out;

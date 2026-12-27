@@ -1,0 +1,712 @@
+#include "stratum/ai/behavior_tree.hpp"
+#include "stratum/ai/blackboard.hpp"
+#include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/asset_database.hpp"
+#include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/core/os.hpp"
+#include "stratum/mcp/authoring_api.hpp"
+#include "stratum/mcp/mcp_server.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/scene/json.hpp"
+#include "stratum/scene/material_graph.hpp"
+#include "stratum/test/test_harness.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace stratum;
+namespace fs = std::filesystem;
+
+struct TempDir {
+    fs::path path;
+    explicit TempDir(const char* prefix) {
+        static std::atomic<uint64_t> counter{0ULL};
+        path = core::os_temp_dir() /
+               (std::string(prefix) + "_" + std::to_string(core::os_pid()) + "_" +
+                std::to_string(counter.fetch_add(1ULL)));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+scene::MaterialGraph make_plugin_material_graph() {
+    scene::MaterialGraph g{};
+    g.name = "PluginPulseMat";
+    g.version = scene::kCurrentMaterialGraphVersion;
+
+    scene::MaterialNode ca{};
+    ca.id = 1u;
+    ca.kind = scene::MaterialNodeKind::ConstantColor;
+    ca.name = "ColorA";
+    ca.vec4_val = Float4{0.1f, 0.3f, 0.9f, 1.0f};
+
+    scene::MaterialNode cb{};
+    cb.id = 2u;
+    cb.kind = scene::MaterialNodeKind::ConstantColor;
+    cb.name = "ColorB";
+    cb.vec4_val = Float4{0.9f, 0.7f, 0.1f, 1.0f};
+
+    scene::MaterialNode custom{};
+    custom.id = 3u;
+    custom.kind = scene::MaterialNodeKind::Custom;
+    custom.name = "PulseNode";
+    custom.custom_type = "PluginPulseTint";
+    custom.float_val = 2.5f;  // freq
+    custom.float_val3 = 0.0f; // phase t=0 -> w = 0.5
+
+    scene::MaterialNode master{};
+    master.id = 4u;
+    master.kind = scene::MaterialNodeKind::MasterPBR;
+    master.name = "MasterPBR";
+    master.master_roughness = 0.35f;
+
+    g.nodes = {ca, cb, custom, master};
+    g.links = {
+        scene::MaterialLink{1u, "rgb", 3u, "a"},
+        scene::MaterialLink{2u, "rgb", 3u, "b"},
+        scene::MaterialLink{3u, "out", 4u, "BaseColor"},
+    };
+    return g;
+}
+
+ai::BehaviorTreeAsset make_plugin_bt() {
+    const char* stbt_src = R"stbt(
+behavior_tree "PluginBtTest" {
+  version: 1
+  root: 1
+  node 1 "RootSeq" {
+    kind: Sequence
+    children: [2]
+  }
+  node 2 "PluginPulseLeaf" {
+    kind: CustomLeaf
+    custom_type: "PluginPatrolPulse"
+    arg: "pulse_tag" = "unit_test_tag"
+  }
+}
+)stbt";
+    auto res = ai::parse_stbt(stbt_src);
+    STRATUM_EXPECT_TRUE(res.has_value());
+    return res ? *res : ai::BehaviorTreeAsset{};
+}
+
+} // namespace
+
+STRATUM_TEST(rank25_plugin_abi_mismatch_and_failed_load_rollback) {
+    {
+        plugin::PluginManager pm;
+        ai::BtLeafRegistry bt_reg;
+        pm.attach_bt_registry(&bt_reg);
+
+        // 1. Missing library path rejected cleanly
+        auto miss = pm.load_plugin("/nonexistent/stratum_missing_plugin.so");
+        STRATUM_EXPECT_FALSE(miss.has_value());
+        STRATUM_EXPECT_EQ(miss.error().code, ErrorCode::NotFound);
+        STRATUM_EXPECT_EQ(pm.plugin_count(), 0u);
+
+        // 2. ABI version mismatch (999 != 1) rejected cleanly before on_load
+        auto bad_ver = pm.load_plugin(STRATUM_BAD_VERSION_PLUGIN_PATH);
+        STRATUM_EXPECT_FALSE(bad_ver.has_value());
+        STRATUM_EXPECT_EQ(bad_ver.error().code, ErrorCode::PluginError);
+        STRATUM_EXPECT_EQ(pm.plugin_count(), 0u);
+
+        // 3. Failing on_load() rolls back ALL 8 partial registrations with zero dangling hooks or leaks
+        auto failed = pm.load_plugin(STRATUM_FAILING_LOAD_PLUGIN_PATH);
+        STRATUM_EXPECT_FALSE(failed.has_value());
+        STRATUM_EXPECT_EQ(failed.error().code, ErrorCode::PluginError);
+        STRATUM_EXPECT_EQ(pm.plugin_count(), 0u);
+        STRATUM_EXPECT_FALSE(pm.has_component("PartialComp"));
+        STRATUM_EXPECT_FALSE(pm.has_cli_command("partial-cmd"));
+        STRATUM_EXPECT_FALSE(pm.has_mcp_tool("partial.tool"));
+        STRATUM_EXPECT_TRUE(pm.editor_panels().empty());
+        STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("PartialBtLeaf"));
+        STRATUM_EXPECT_FALSE(assets::global_custom_asset_importers().has_importer(".stpartial"));
+        STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("PartialMatNode"));
+
+        pm.detach_bt_registry(&bt_reg);
+        pm.unload_all();
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
+    TempDir tmp("rank25_plugin_cpu");
+
+    {
+        plugin::PluginManager pm;
+        ai::BtLeafRegistry bt_reg;
+        pm.attach_bt_registry(&bt_reg);
+
+        // 1. Load reference SamplePlugin
+        auto loaded = pm.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (!loaded) return;
+
+        STRATUM_EXPECT_EQ(loaded->name, std::string("SamplePlugin"));
+        STRATUM_EXPECT_EQ(loaded->version, std::string("1.0.0"));
+        STRATUM_EXPECT_EQ(loaded->api_version, STRATUM_PLUGIN_API_VERSION);
+        STRATUM_EXPECT_EQ(loaded->component_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->system_count, 2u);
+        STRATUM_EXPECT_EQ(loaded->asset_importer_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->cli_command_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->editor_panel_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->mcp_tool_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->bt_node_count, 1u);
+        STRATUM_EXPECT_EQ(loaded->material_node_count, 1u);
+        STRATUM_EXPECT_TRUE(loaded->live_alloc_bytes > 0ULL);
+        STRATUM_EXPECT_TRUE(MemoryTracker::stats(MemoryTag::Plugin).current_bytes > 0ULL);
+
+        // Duplicate plugin load rejected cleanly
+        STRATUM_EXPECT_FALSE(pm.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH).has_value());
+
+        // 2. Extension 1: Custom ECS Component
+        STRATUM_EXPECT_TRUE(pm.has_component("CitadelPluginBeacon"));
+        const auto comps = pm.registered_components();
+        STRATUM_EXPECT_EQ(comps.size(), 1u);
+        STRATUM_EXPECT_EQ(comps[0].data_size, 16u);
+
+        // 3. Extension 2: Deterministic FixedUpdate & VariableUpdate systems
+        for (uint64_t t = 1ULL; t <= 5ULL; ++t) {
+            pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f,
+                            static_cast<double>(t) / 60.0, t, 12u, nullptr);
+        }
+        for (uint64_t f = 1ULL; f <= 3ULL; ++f) {
+            pm.tick_systems(STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE, 1.0f / 60.0f,
+                            static_cast<double>(f) / 60.0, 5ULL, 12u, nullptr);
+        }
+
+        // 4. Extension 3: Custom Behavior Tree Leaf Node ("PluginPatrolPulse")
+        STRATUM_EXPECT_TRUE(bt_reg.has_leaf_node("PluginPatrolPulse"));
+        const ai::BehaviorTreeAsset bt_asset = make_plugin_bt();
+        ai::BtInstance bt_inst;
+        STRATUM_EXPECT_TRUE(bt_inst.init(bt_asset).has_value());
+        ai::Blackboard bb;
+        ai::BtTickContext bt_ctx{};
+        bt_ctx.blackboard = &bb;
+        bt_ctx.leaf_registry = &bt_reg;
+        for (int i = 0; i < 3; ++i) {
+            STRATUM_EXPECT_EQ(bt_inst.tick(1.0f / 60.0f, bt_ctx), ai::BtStatus::Success);
+        }
+        STRATUM_EXPECT_TRUE(bb.get_bool("plugin_bt_active").value_or(false));
+        STRATUM_EXPECT_EQ(bb.get_int("plugin_bt_ticks").value_or(0), 3);
+        STRATUM_EXPECT_EQ(bb.get_string("plugin_pulse_tag").value_or(""), std::string("unit_test_tag"));
+
+        // 5. Extension 4: Custom Material Graph Node ("PluginPulseTint") + .stmat/JSON roundtrip + GLSL/CPU bake
+        STRATUM_EXPECT_TRUE(scene::global_custom_material_node_registry().has_node("PluginPulseTint"));
+        const scene::MaterialGraph mg = make_plugin_material_graph();
+        const std::string stmat_txt = scene::format_stmat(mg);
+        auto mg_parsed = scene::parse_stmat(stmat_txt);
+        STRATUM_EXPECT_TRUE(mg_parsed.has_value());
+        STRATUM_EXPECT_TRUE(*mg_parsed == mg);
+        auto mg_json = scene::material_graph_from_json(scene::material_graph_to_json(mg));
+        STRATUM_EXPECT_TRUE(mg_json.has_value());
+        STRATUM_EXPECT_TRUE(*mg_json == mg);
+
+        auto compiled = scene::compile_material_graph(mg);
+        STRATUM_EXPECT_TRUE(compiled.has_value());
+        if (compiled) {
+            STRATUM_EXPECT_TRUE(compiled->uses_time);
+            STRATUM_EXPECT_TRUE(compiled->glsl_fragment_source.find("n_3_plugin_w") != std::string::npos);
+            STRATUM_EXPECT_TRUE(compiled->glsl_fragment_source.find("mix(") != std::string::npos);
+            // At t=0, w = 0.5 -> midpoint between (0.1, 0.3, 0.9) and (0.9, 0.7, 0.1) == (0.5, 0.5, 0.5)
+            STRATUM_EXPECT_NEAR(compiled->baked_material.albedo.x, 0.5f, 1e-4f);
+            STRATUM_EXPECT_NEAR(compiled->baked_material.albedo.y, 0.5f, 1e-4f);
+            STRATUM_EXPECT_NEAR(compiled->baked_material.albedo.z, 0.5f, 1e-4f);
+            if (!scene::find_glslc_executable().empty()) {
+                auto spv = scene::compile_material_glsl_to_spv(compiled->glsl_fragment_source, "plugin_pulse.frag");
+                STRATUM_EXPECT_TRUE(spv.has_value() && !spv->empty());
+            }
+        }
+
+        // 6. Extension 5: Custom Asset Importer (".stcustom") hooked into AssetDatabase + AssetCooker
+        STRATUM_EXPECT_TRUE(assets::global_custom_asset_importers().has_importer(".stcustom"));
+        const fs::path proj_dir = tmp.path / "custom_asset_proj";
+        const fs::path custom_file = proj_dir / "data" / "rune_table.stcustom";
+        fs::create_directories(custom_file.parent_path());
+        {
+            std::ofstream ofs(custom_file, std::ios::binary | std::ios::trunc);
+            ofs << "rune=citadel_alpha\n";
+        }
+        assets::AssetDatabase db;
+        STRATUM_EXPECT_TRUE(db.scan(proj_dir, true).has_value());
+        const assets::AssetRecord* crec = db.find_by_path(custom_file);
+        STRATUM_EXPECT_TRUE(crec != nullptr);
+        if (crec) {
+            STRATUM_EXPECT_EQ(crec->type, assets::AssetType::Custom);
+            assets::AssetCooker cooker;
+            assets::CookOptions copts{};
+            copts.cache_dir = tmp.path / "cook_cache";
+            auto cook_res = cooker.cook_project(db, copts);
+            STRATUM_EXPECT_TRUE(cook_res.has_value());
+            if (cook_res) {
+                STRATUM_EXPECT_EQ(cook_res->entries.size(), 1u);
+                const fs::path cooked_path = cook_res->entries[0].cooked_path;
+                STRATUM_EXPECT_TRUE(fs::exists(cooked_path));
+                std::ifstream cifs(cooked_path, std::ios::binary);
+                std::ostringstream css;
+                css << cifs.rdbuf();
+                STRATUM_EXPECT_TRUE(css.str().find("STCUSTOM_COOKED_V1") != std::string::npos);
+                STRATUM_EXPECT_TRUE(css.str().find("rune=citadel_alpha") != std::string::npos);
+            }
+        }
+
+        // 7. Extension 6: Custom CLI Command ("sample-ping")
+        STRATUM_EXPECT_TRUE(pm.has_cli_command("sample-ping"));
+        std::string cli_out;
+        auto cli_rc = pm.run_cli_command("sample-ping", {"rank25"}, &cli_out, nullptr);
+        STRATUM_EXPECT_TRUE(cli_rc.has_value() && *cli_rc == 0);
+        STRATUM_EXPECT_TRUE(cli_out.find("sample-pong: rank25") != std::string::npos);
+
+        // 8. Extension 7: Custom Editor Panel ("Sample Plugin") invoked via StratumPluginUiDrawApi
+        const auto panels = pm.editor_panels();
+        STRATUM_EXPECT_EQ(panels.size(), 1u);
+        STRATUM_EXPECT_EQ(panels[0].title, std::string("Sample Plugin"));
+        struct MockCanvas {
+            uint32_t rects = 0u;
+            uint32_t texts = 0u;
+            uint32_t buttons = 0u;
+        } mock_canvas{};
+        StratumPluginUiDrawApi ui_api{};
+        ui_api.api_version = STRATUM_PLUGIN_API_VERSION;
+        ui_api.x = 10.0f; ui_api.y = 40.0f; ui_api.w = 240.0f; ui_api.h = 100.0f;
+        ui_api.canvas_ctx = &mock_canvas;
+        ui_api.add_rect_filled = [](void* c, float, float, float, float, uint32_t) {
+            ++static_cast<MockCanvas*>(c)->rects;
+        };
+        ui_api.add_text = [](void* c, float, float, const char*, uint32_t, float) {
+            ++static_cast<MockCanvas*>(c)->texts;
+        };
+        ui_api.button = [](void* c, const char*, const char*, float, float, float, float) -> int32_t {
+            ++static_cast<MockCanvas*>(c)->buttons;
+            return 0;
+        };
+        panels[0].draw_fn(&ui_api, panels[0].user_data);
+        STRATUM_EXPECT_EQ(mock_canvas.rects, 1u);
+        STRATUM_EXPECT_EQ(mock_canvas.texts, 1u);
+        STRATUM_EXPECT_EQ(mock_canvas.buttons, 1u);
+
+        // 9. Extension 8: Custom MCP Tool ("plugin.status") wired through AuthoringSession + McpServer!
+        mcp::AuthoringSession session;
+        session.set_plugin_manager(&pm);
+        mcp::AuthoringSessionConfig scfg{};
+        scfg.project_dir = tmp.path;
+        scfg.headless = true;
+        STRATUM_EXPECT_TRUE(session.init(scfg).has_value());
+        mcp::McpServer server(session);
+
+        auto list_resp = server.handle_raw(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+        STRATUM_EXPECT_TRUE(list_resp.has_value());
+        bool found_plugin_tool = false;
+        if (list_resp) {
+            const auto* tools = list_resp->find("result") ? list_resp->find("result")->find("tools") : nullptr;
+            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
+            if (tools) {
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 15u); // 14 built-in + 1 plugin tool!
+                for (const auto& t : tools->array_val) {
+                    if (t.find("name") && t.find("name")->string_val == "plugin.status") {
+                        found_plugin_tool = true;
+                    }
+                }
+            }
+        }
+        STRATUM_EXPECT_TRUE(found_plugin_tool);
+
+        auto call_resp = server.handle_raw(
+            R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plugin.status","arguments":{"echo":"mcp_verified"}}})");
+        STRATUM_EXPECT_TRUE(call_resp.has_value());
+        if (call_resp) {
+            const auto* res = call_resp->find("result");
+            STRATUM_EXPECT_TRUE(res != nullptr && res->find("isError") && !res->find("isError")->bool_val);
+            const auto* sc = res ? res->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(sc != nullptr && sc->is_object());
+            if (sc) {
+                STRATUM_EXPECT_EQ(sc->find("plugin")->string_val, std::string("SamplePlugin"));
+                STRATUM_EXPECT_EQ(sc->find("echo")->string_val, std::string("mcp_verified"));
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("fixed_ticks")->number_val), 5ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("variable_ticks")->number_val), 3ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("bt_calls")->number_val), 3ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("panel_draws")->number_val), 1ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("import_calls")->number_val), 1ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("material_codegen_calls")->number_val), 1ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sc->find("cli_calls")->number_val), 1ULL);
+            }
+        }
+
+        // 10. Repeated hot-reload preserves host integrity & resets plugin state cleanly
+        auto rel1 = pm.reload_plugin("SamplePlugin");
+        STRATUM_EXPECT_TRUE(rel1.has_value());
+        if (rel1) STRATUM_EXPECT_EQ(rel1->reload_count, 1u);
+        auto rel2 = pm.reload_plugin("SamplePlugin", STRATUM_SAMPLE_PLUGIN_PATH);
+        STRATUM_EXPECT_TRUE(rel2.has_value());
+        if (rel2) STRATUM_EXPECT_EQ(rel2->reload_count, 2u);
+        pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016, 1ULL, 1u, nullptr);
+        auto post_reload_status = session.call_tool("plugin.status", scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(post_reload_status.has_value());
+        if (post_reload_status) {
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(post_reload_status->find("fixed_ticks")->number_val), 1ULL);
+        }
+
+        // 11. Unload plugin -> ZERO dangling callbacks, ZERO lingering hooks, ZERO leaked bytes!
+        STRATUM_EXPECT_TRUE(pm.unload_plugin("SamplePlugin").has_value());
+        STRATUM_EXPECT_EQ(pm.plugin_count(), 0u);
+        STRATUM_EXPECT_FALSE(pm.has_component("CitadelPluginBeacon"));
+        STRATUM_EXPECT_FALSE(pm.has_cli_command("sample-ping"));
+        STRATUM_EXPECT_FALSE(pm.has_mcp_tool("plugin.status"));
+        STRATUM_EXPECT_TRUE(pm.editor_panels().empty());
+        STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("PluginPatrolPulse"));
+        STRATUM_EXPECT_FALSE(assets::global_custom_asset_importers().has_importer(".stcustom"));
+        STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("PluginPulseTint"));
+        STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+
+        // Compiling the Custom MaterialGraph after unload fails cleanly (proving no dangling function pointer)
+        STRATUM_EXPECT_FALSE(scene::compile_material_graph(mg).has_value());
+        // BT CustomLeaf after unload returns Failure safely
+        STRATUM_EXPECT_EQ(bt_inst.tick(1.0f / 60.0f, bt_ctx), ai::BtStatus::Failure);
+        // MCP tools/list returns to exact 14 built-in tools
+        auto list_after = server.handle_raw(R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
+        STRATUM_EXPECT_TRUE(list_after.has_value());
+        if (list_after) {
+            const auto* tools = list_after->find("result")->find("tools");
+            STRATUM_EXPECT_EQ(tools->array_val.size(), 14u);
+        }
+
+        // Re-load after unload succeeds cleanly
+        STRATUM_EXPECT_TRUE(pm.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH).has_value());
+        STRATUM_EXPECT_EQ(pm.plugin_count(), 1u);
+
+        session.set_plugin_manager(nullptr);
+        session.shutdown();
+        pm.detach_bt_registry(&bt_reg);
+        pm.unload_all();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank25_plugin_new_scaffold_generates_and_compiles_cleanly) {
+    TempDir tmp("rank25_plugin_scaffold");
+
+    auto scaffold_res = cli::cmd_plugin_new("citadel_ext", tmp.path);
+    STRATUM_EXPECT_TRUE(scaffold_res.has_value());
+    if (!scaffold_res) return;
+
+    const fs::path cmake_file = *scaffold_res / "CMakeLists.txt";
+    const fs::path cpp_file = *scaffold_res / "citadel_ext_plugin.cpp";
+    STRATUM_EXPECT_TRUE(fs::exists(cmake_file));
+    STRATUM_EXPECT_TRUE(fs::exists(cpp_file));
+
+    // Verify generated plugin source compiles cleanly into a real shared library & loads in PluginManager!
+#if !defined(_WIN32)
+    bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    under_sanitizer = true;
+#endif
+#endif
+    if (!under_sanitizer) {
+        const fs::path compiler = !core::os_find_executable("c++").empty()
+            ? core::os_find_executable("c++")
+            : core::os_find_executable("g++");
+        if (!compiler.empty()) {
+            const fs::path out_so = tmp.path / ("libcitadel_ext" + std::string(core::os_shared_library_extension()));
+            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
+            std::string comp_out;
+            auto rc = core::os_run_process(compiler, {
+                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-I" + inc_dir.string(),
+                cpp_file.string(),
+                "-o", out_so.string()
+            }, &comp_out);
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            if (rc && *rc == 0) {
+                plugin::PluginManager pm;
+                auto info = pm.load_plugin(out_so);
+                STRATUM_EXPECT_TRUE(info.has_value());
+                if (info) {
+                    STRATUM_EXPECT_EQ(info->name, std::string("citadel_ext"));
+                    STRATUM_EXPECT_TRUE(pm.has_component("citadel_extTag"));
+                    STRATUM_EXPECT_TRUE(pm.has_cli_command("citadel_ext-info"));
+                    STRATUM_EXPECT_TRUE(pm.has_mcp_tool("citadel_ext.info"));
+                    pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016, 1ULL, 1u, nullptr);
+                    auto mres = pm.call_mcp_tool("citadel_ext.info", scene::JsonValue::make_object());
+                    STRATUM_EXPECT_TRUE(mres.has_value());
+                    if (mres) {
+                        STRATUM_EXPECT_EQ(static_cast<uint64_t>(mres->find("fixed_ticks")->number_val), 1ULL);
+                    }
+                }
+                pm.unload_all();
+            }
+        }
+    }
+#endif
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_collisions_cooker) {
+    TempDir tmp("rank25_adversarial");
+
+    {
+        plugin::PluginManager pm;
+        ai::BtLeafRegistry bt_reg;
+        pm.attach_bt_registry(&bt_reg);
+
+        // Load SamplePlugin first
+        auto sample_info = pm.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+        STRATUM_EXPECT_TRUE(sample_info.has_value());
+        if (!sample_info) return;
+
+        // Tick 3 times so we can verify reload pre-validation failures do NOT unload or reset SamplePlugin
+        for (uint64_t t = 1ULL; t <= 3ULL; ++t) {
+            pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016 * static_cast<double>(t), t, 4u, nullptr);
+        }
+
+        // --- Fix 1: Long CLI arg (> 256B), long MCP echo (> 1024B), and JSON special-char escaping ---
+        {
+            const std::string long_arg(1200u, 'A');
+            std::string cli_out;
+            auto crc = pm.run_cli_command("sample-ping", {long_arg}, &cli_out, nullptr);
+            STRATUM_EXPECT_TRUE(crc.has_value() && *crc == 0);
+            STRATUM_EXPECT_TRUE(cli_out.find("sample-pong: " + long_arg) != std::string::npos);
+
+            const std::string long_echo = std::string(1500u, 'E') + "_tail";
+            scene::JsonValue args_long = scene::JsonValue::make_object();
+            args_long.set("echo", long_echo);
+            auto mlong = pm.call_mcp_tool("plugin.status", args_long);
+            STRATUM_EXPECT_TRUE(mlong.has_value());
+            if (mlong) {
+                STRATUM_EXPECT_EQ(mlong->find("echo")->string_val, long_echo);
+            }
+
+            const std::string escaped_echo = "hello\"world\\slash\nline\ttab";
+            scene::JsonValue args_esc = scene::JsonValue::make_object();
+            args_esc.set("nested", scene::JsonValue::make_object());
+            args_esc.set("other", "fake:\"echo\":\"wrong\"");
+            args_esc.set("echo", escaped_echo);
+            auto mesc = pm.call_mcp_tool("plugin.status", args_esc);
+            STRATUM_EXPECT_TRUE(mesc.has_value());
+            if (mesc) {
+                STRATUM_EXPECT_EQ(mesc->find("echo")->string_val, escaped_echo);
+            }
+        }
+
+        // --- Fix 4: reload_plugin pre-validation & name-mismatch MUST keep live SamplePlugin intact ---
+        {
+            auto r_badver = pm.reload_plugin("SamplePlugin", STRATUM_BAD_VERSION_PLUGIN_PATH);
+            STRATUM_EXPECT_FALSE(r_badver.has_value());
+            STRATUM_EXPECT_EQ(r_badver.error().code, ErrorCode::PluginError);
+            STRATUM_EXPECT_TRUE(pm.is_loaded("SamplePlugin"));
+
+            auto r_diff_fail = pm.reload_plugin("SamplePlugin", STRATUM_FAILING_LOAD_PLUGIN_PATH);
+            STRATUM_EXPECT_FALSE(r_diff_fail.has_value());
+            STRATUM_EXPECT_EQ(r_diff_fail.error().code, ErrorCode::PluginError);
+            STRATUM_EXPECT_TRUE(pm.is_loaded("SamplePlugin"));
+
+            auto r_diff_valid = pm.reload_plugin("SamplePlugin", STRATUM_ADVERSARIAL_PLUGIN_PATH);
+            STRATUM_EXPECT_FALSE(r_diff_valid.has_value());
+            STRATUM_EXPECT_EQ(r_diff_valid.error().code, ErrorCode::PluginError);
+            STRATUM_EXPECT_TRUE(pm.is_loaded("SamplePlugin"));
+            STRATUM_EXPECT_FALSE(pm.is_loaded("AdversarialPlugin"));
+
+            // Live SamplePlugin was NEVER unloaded -> fixed_ticks MUST still be 3 and reload_count == 0!
+            auto st_mid = pm.call_mcp_tool("plugin.status", scene::JsonValue::make_object());
+            STRATUM_EXPECT_TRUE(st_mid.has_value());
+            if (st_mid) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(st_mid->find("fixed_ticks")->number_val), 3ULL);
+            }
+            const auto finfo = pm.find_plugin("SamplePlugin");
+            STRATUM_EXPECT_TRUE(finfo.has_value() && finfo->reload_count == 0u);
+
+            // Same-name failing on_load (with intentional 256B leak) -> must roll back & restore SamplePlugin!
+            auto r_same_fail = pm.reload_plugin("SamplePlugin", STRATUM_SAME_NAME_FAIL_PLUGIN_PATH);
+            STRATUM_EXPECT_FALSE(r_same_fail.has_value());
+            STRATUM_EXPECT_EQ(r_same_fail.error().code, ErrorCode::PluginError);
+            STRATUM_EXPECT_TRUE(pm.is_loaded("SamplePlugin"));
+            STRATUM_EXPECT_FALSE(pm.has_component("TempReloadComp"));
+            STRATUM_EXPECT_FALSE(assets::global_custom_asset_importers().has_importer(".sttmpreload"));
+            STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("TempReloadMat"));
+            STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("TempReloadBt"));
+            STRATUM_EXPECT_TRUE(pm.has_component("CitadelPluginBeacon"));
+            STRATUM_EXPECT_TRUE(assets::global_custom_asset_importers().has_importer(".stcustom"));
+            STRATUM_EXPECT_TRUE(scene::global_custom_material_node_registry().has_node("PluginPulseTint"));
+            STRATUM_EXPECT_TRUE(bt_reg.has_leaf_node("PluginPatrolPulse"));
+            const auto finfo_rb = pm.find_plugin("SamplePlugin");
+            STRATUM_EXPECT_TRUE(finfo_rb.has_value() && finfo_rb->reload_count == 0u);
+        }
+
+        // --- Fixes 2, 3, 5, 6 via AdversarialPlugin loaded alongside SamplePlugin ---
+        {
+            auto adv_info = pm.load_plugin(STRATUM_ADVERSARIAL_PLUGIN_PATH);
+            STRATUM_EXPECT_TRUE(adv_info.has_value());
+            if (!adv_info) return;
+
+            // Tick systems -> triggers adv_fixed_tick which tries all 8 post-on_load registrations
+            pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016, 1ULL, 2u, nullptr);
+
+            auto rep = pm.call_mcp_tool("adv.report", scene::JsonValue::make_object());
+            STRATUM_EXPECT_TRUE(rep.has_value());
+            if (rep) {
+                STRATUM_EXPECT_TRUE(rep->find("null_ctx_alloc_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("bad_align_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("reserved_mcp_all_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("reserved_cli_all_rejected")->bool_val);
+                STRATUM_EXPECT_EQ(static_cast<int32_t>(rep->find("dup_panel_rc")->number_val),
+                                  static_cast<int32_t>(STRATUM_PLUGIN_ERR_ALREADY_EXISTS));
+                STRATUM_EXPECT_TRUE(rep->find("post_load_all_rejected")->bool_val);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(rep->find("tick_count")->number_val), 1ULL);
+            }
+            // Verify zero post-tick hooks leaked into registries
+            STRATUM_EXPECT_FALSE(pm.has_component("posttickComp"));
+            STRATUM_EXPECT_FALSE(pm.has_cli_command("posttick-cmd"));
+            STRATUM_EXPECT_FALSE(pm.has_mcp_tool("posttick.tool"));
+            STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("posttickBtLeaf"));
+            STRATUM_EXPECT_FALSE(assets::global_custom_asset_importers().has_importer(".posttickext"));
+            STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("posttickMatNode"));
+
+            // Fix 6: AssetCooker rejects custom importer returning OK with non-existent file OR directory
+            {
+                const fs::path p_miss = tmp.path / "cook_missing_proj";
+                const fs::path f_miss = p_miss / "bad.stmissing";
+                fs::create_directories(p_miss);
+                {
+                    std::ofstream ofs(f_miss, std::ios::binary);
+                    ofs << "payload\n";
+                }
+                assets::AssetDatabase db_miss;
+                STRATUM_EXPECT_TRUE(db_miss.scan(p_miss, true).has_value());
+                assets::AssetCooker cooker;
+                assets::CookOptions copts{};
+                copts.cache_dir = tmp.path / "cook_missing_cache";
+                auto cres = cooker.cook_project(db_miss, copts);
+                STRATUM_EXPECT_FALSE(cres.has_value());
+                STRATUM_EXPECT_EQ(cres.error().code, ErrorCode::PluginError);
+                STRATUM_EXPECT_FALSE(fs::exists(copts.cache_dir / "cook_index.json"));
+            }
+            {
+                const fs::path p_dir = tmp.path / "cook_dir_proj";
+                const fs::path f_dir = p_dir / "bad.stdir";
+                fs::create_directories(p_dir);
+                {
+                    std::ofstream ofs(f_dir, std::ios::binary);
+                    ofs << "payload\n";
+                }
+                assets::AssetDatabase db_dir;
+                STRATUM_EXPECT_TRUE(db_dir.scan(p_dir, true).has_value());
+                assets::AssetCooker cooker;
+                assets::CookOptions copts{};
+                copts.cache_dir = tmp.path / "cook_dir_cache";
+                auto cres = cooker.cook_project(db_dir, copts);
+                STRATUM_EXPECT_FALSE(cres.has_value());
+                STRATUM_EXPECT_EQ(cres.error().code, ErrorCode::PluginError);
+            }
+
+            // Unload AdversarialPlugin -> triggers adv_on_unload which tries to register zombie global hooks
+            // AND intentionally leaks 256B -> PluginManager MUST reject zombie hooks AND reclaim the 256B!
+            STRATUM_EXPECT_TRUE(pm.unload_plugin("AdversarialPlugin").has_value());
+            STRATUM_EXPECT_FALSE(assets::global_custom_asset_importers().has_importer(".zombieext"));
+            STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("zombieMatNode"));
+            STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("zombieBtLeaf"));
+            STRATUM_EXPECT_FALSE(pm.has_component("zombieComp"));
+            STRATUM_EXPECT_FALSE(pm.has_cli_command("zombie-cmd"));
+            STRATUM_EXPECT_FALSE(pm.has_mcp_tool("zombie.tool"));
+        }
+
+        // --- Fix 4 (in-place overwrite rollback): copy SamplePlugin to live.so, overwrite with broken binary ---
+        {
+            STRATUM_EXPECT_TRUE(pm.unload_plugin("SamplePlugin").has_value());
+            const fs::path live_so = tmp.path / ("live_sample" + std::string(core::os_shared_library_extension()));
+            std::error_code ec;
+            STRATUM_EXPECT_TRUE(fs::copy_file(STRATUM_SAMPLE_PLUGIN_PATH, live_so, fs::copy_options::overwrite_existing, ec) && !ec);
+            STRATUM_EXPECT_TRUE(pm.load_plugin(live_so).has_value());
+            STRATUM_EXPECT_TRUE(fs::copy_file(STRATUM_SAME_NAME_FAIL_PLUGIN_PATH, live_so, fs::copy_options::overwrite_existing, ec) && !ec);
+
+            // Empty new_library_path reloads live_so (now broken!), must fail AND restore working SamplePlugin from backup!
+            auto r_inplace = pm.reload_plugin("SamplePlugin");
+            STRATUM_EXPECT_FALSE(r_inplace.has_value());
+            STRATUM_EXPECT_EQ(r_inplace.error().code, ErrorCode::PluginError);
+            STRATUM_EXPECT_TRUE(pm.is_loaded("SamplePlugin"));
+            STRATUM_EXPECT_TRUE(pm.has_mcp_tool("plugin.status"));
+            auto post_rb = pm.call_mcp_tool("plugin.status", scene::JsonValue::make_object());
+            STRATUM_EXPECT_TRUE(post_rb.has_value());
+        }
+
+        // Verify AuthoringSession built-in tool list stays 100% synced (14 built-in tools)
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 14u);
+
+        pm.detach_bt_registry(&bt_reg);
+        pm.unload_all();
+    }
+
+    // Fix 1: cmd_plugin_new with a >140-char plugin name compiles & runs CLI without over-read
+    {
+        const std::string long_name = "long_plugin_" + std::string(140u, 'x');
+        auto sc = cli::cmd_plugin_new(long_name, tmp.path);
+        STRATUM_EXPECT_TRUE(sc.has_value());
+#if !defined(_WIN32)
+        bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        under_sanitizer = true;
+#endif
+#endif
+        if (sc && !under_sanitizer) {
+            const fs::path compiler = !core::os_find_executable("c++").empty()
+                ? core::os_find_executable("c++")
+                : core::os_find_executable("g++");
+            if (!compiler.empty()) {
+                const fs::path cpp_file = *sc / (long_name + "_plugin.cpp");
+                const fs::path out_so = tmp.path / ("liblong_plug" + std::string(core::os_shared_library_extension()));
+                const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
+                std::string comp_out;
+                auto rc = core::os_run_process(compiler, {
+                    "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                    "-I" + inc_dir.string(), cpp_file.string(), "-o", out_so.string()
+                }, &comp_out);
+                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+                if (rc && *rc == 0) {
+                    plugin::PluginManager pm;
+                    STRATUM_EXPECT_TRUE(pm.load_plugin(out_so).has_value());
+                    std::string out_cli;
+                    auto crc = pm.run_cli_command(long_name + "-info", {}, &out_cli, nullptr);
+                    STRATUM_EXPECT_TRUE(crc.has_value() && *crc == 0);
+                    STRATUM_EXPECT_TRUE(out_cli.find(long_name + " plugin OK") != std::string::npos);
+                    pm.unload_all();
+                }
+            }
+        }
+#endif
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main() {
+    const int rc = stratum::run_all_tests();
+    if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected in test_plugin: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return rc;
+}

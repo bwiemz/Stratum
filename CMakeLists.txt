@@ -82,6 +82,7 @@ set(_stratum_subdirs
     src/nav
     src/animation
     src/ai
+    src/plugin
     src/audio
     src/scripting
     src/network
@@ -89,6 +90,7 @@ set(_stratum_subdirs
     src/runtime
     src/editor
     src/mcp
+    samples/sample_plugin
 )
 
 if(NOT STRATUM_NO_VULKAN)
@@ -106,6 +108,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/nav
         src/animation
         src/ai
+        src/plugin
         src/audio
         src/scripting
         src/network
@@ -114,6 +117,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/editor
         src/mcp
         src/cli
+        samples/sample_plugin
         samples/orbital_foundry
         samples/stratum_demo
         benchmarks
@@ -131,6 +135,7 @@ list(APPEND _stratum_subdirs
     tests/nav
     tests/animation
     tests/ai
+    tests/plugin
     tests/audio
     tests/scripting
     tests/network
