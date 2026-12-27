@@ -12,8 +12,8 @@ inline constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
 [[nodiscard]] constexpr uint64_t fnv1a_64(std::string_view sv,
                                           uint64_t seed = kFnv1a64OffsetBasis) noexcept {
     uint64_t h = seed;
-    for (unsigned char c : sv) {
-        h ^= static_cast<uint64_t>(c);
+    for (char ch : sv) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(ch));
         h *= kFnv1a64Prime;
     }
     return h;

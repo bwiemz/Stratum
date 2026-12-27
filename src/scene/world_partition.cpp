@@ -311,7 +311,8 @@ bool WorldPartitionGrid::cell_intersects_aabb_xz(GridCoord coord, const AABB& bo
 bool is_safe_partition_relative_path(std::string_view rel) noexcept {
     if (rel.empty() || rel.size() > 512u) return false;
     if (rel.front() == '/' || rel.front() == '\\') return false;
-    for (unsigned char c : rel) {
+    for (char ch : rel) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < 32u || c == 127u || c == '\\' || c == ':') return false;
     }
     size_t pos = 0u;

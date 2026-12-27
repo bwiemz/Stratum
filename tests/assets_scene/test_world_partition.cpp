@@ -123,7 +123,7 @@ scene::SceneDocument make_4x4_world_scene(const std::filesystem::path& src_dir, 
             write_solid_ppm(src_dir / tex_rel,
                             static_cast<uint8_t>(60u + static_cast<uint32_t>(cx) * 55u),
                             static_cast<uint8_t>(70u + static_cast<uint32_t>(cz) * 50u),
-                            static_cast<uint8_t>(110u + static_cast<uint32_t>((cx + cz) * 20u)),
+                            static_cast<uint8_t>(110u + static_cast<uint32_t>(cx + cz) * 20u),
                             32u);
             write_unit_cube_obj(src_dir / mesh_rel);
 

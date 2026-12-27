@@ -27,7 +27,8 @@ inline constexpr size_t kMaxUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
 }
 
 [[nodiscard]] uint16_t read_le16(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint16_t>(
+        static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u));
 }
 
 [[nodiscard]] bool checked_rgba_size(uint32_t w, uint32_t h, size_t& out_bytes) noexcept {
@@ -503,7 +504,8 @@ void write_png_pixel(uint32_t x, uint32_t y, uint32_t width,
         const uint8_t gray = extract_sample_8bit(row, src_x, bit_depth, 0, 1);
         r = g = b = gray;
         if (trns.size() >= 2) {
-            const uint16_t key = (static_cast<uint16_t>(trns[0]) << 8) | trns[1];
+            const uint16_t key = static_cast<uint16_t>(
+                (static_cast<uint32_t>(trns[0]) << 8u) | static_cast<uint32_t>(trns[1]));
             const uint32_t raw_v = (bit_depth == 16)
                 ? ((static_cast<uint32_t>(row[src_x * 2]) << 8) | row[src_x * 2 + 1])
                 : extract_raw_index(row, src_x, bit_depth);
@@ -514,9 +516,12 @@ void write_png_pixel(uint32_t x, uint32_t y, uint32_t width,
         g = extract_sample_8bit(row, src_x, bit_depth, 1, 3);
         b = extract_sample_8bit(row, src_x, bit_depth, 2, 3);
         if (trns.size() >= 6) {
-            const uint16_t kr = (static_cast<uint16_t>(trns[0]) << 8) | trns[1];
-            const uint16_t kg = (static_cast<uint16_t>(trns[2]) << 8) | trns[3];
-            const uint16_t kb = (static_cast<uint16_t>(trns[4]) << 8) | trns[5];
+            const uint16_t kr = static_cast<uint16_t>(
+                (static_cast<uint32_t>(trns[0]) << 8u) | static_cast<uint32_t>(trns[1]));
+            const uint16_t kg = static_cast<uint16_t>(
+                (static_cast<uint32_t>(trns[2]) << 8u) | static_cast<uint32_t>(trns[3]));
+            const uint16_t kb = static_cast<uint16_t>(
+                (static_cast<uint32_t>(trns[4]) << 8u) | static_cast<uint32_t>(trns[5]));
             uint32_t rr = r, gg = g, bb = b;
             if (bit_depth == 16) {
                 rr = (static_cast<uint32_t>(row[src_x * 6 + 0]) << 8) | row[src_x * 6 + 1];
@@ -527,10 +532,11 @@ void write_png_pixel(uint32_t x, uint32_t y, uint32_t width,
         }
     } else if (color_type == 3) {
         const uint8_t idx = extract_raw_index(row, src_x, bit_depth);
-        if (static_cast<size_t>(idx) * 3 + 2 < plte.size()) {
-            r = plte[idx * 3 + 0];
-            g = plte[idx * 3 + 1];
-            b = plte[idx * 3 + 2];
+        if (static_cast<size_t>(idx) * 3u + 2u < plte.size()) {
+            const size_t base = static_cast<size_t>(idx) * 3u;
+            r = plte[base + 0u];
+            g = plte[base + 1u];
+            b = plte[base + 2u];
         }
         if (idx < trns.size()) {
             a = trns[idx];
@@ -556,7 +562,7 @@ void write_png_pixel(uint32_t x, uint32_t y, uint32_t width,
 uint32_t compute_mip_levels(uint32_t width, uint32_t height) noexcept {
     const uint32_t m = std::max(width, height);
     if (m <= 1u) return 1u;
-    return 1u + static_cast<uint32_t>(std::bit_width(m) - 1u);
+    return 1u + (static_cast<uint32_t>(std::bit_width(m)) - 1u);
 }
 
 bool is_supported_procedural_texture_uri(std::string_view uri) noexcept {
@@ -1025,7 +1031,8 @@ Result<TextureData> parse_ppm(std::span<const uint8_t> bytes, bool srgb) {
         if (sv.empty()) {
             return false;
         }
-        for (unsigned char c : sv) {
+        for (char ch : sv) {
+            const unsigned char c = static_cast<unsigned char>(ch);
             if (c < '0' || c > '9') {
                 return false;
             }
@@ -1091,16 +1098,16 @@ Result<TextureData> parse_ppm(std::span<const uint8_t> bytes, bool srgb) {
         }
     } else {
         for (size_t i = 0; i < px_count; ++i) {
-            for (int c = 0; c < 3; ++c) {
+            for (size_t c = 0; c < 3u; ++c) {
                 auto vt = next_token();
                 if (!vt) return std::unexpected(vt.error());
                 uint32_t v = 0;
                 if (!parse_strict_uint32(*vt, v) || v > max_v) {
                     return std::unexpected(make_error(ErrorCode::ParseError, "Invalid or out-of-range P3 PPM sample"));
                 }
-                tex.rgba8[i * 4 + c] = static_cast<uint8_t>((v * 255u) / max_v);
+                tex.rgba8[i * 4u + c] = static_cast<uint8_t>((v * 255u) / max_v);
             }
-            tex.rgba8[i * 4 + 3] = 255;
+            tex.rgba8[i * 4u + 3u] = 255;
         }
     }
 

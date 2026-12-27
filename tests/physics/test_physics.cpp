@@ -294,7 +294,7 @@ STRATUM_TEST(physics_static_planes_outside_bvh_and_multi_box_stacking) {
         }
 
         // Verify stack height and lateral stability
-        for (int i = 0; i < kStackSize; ++i) {
+        for (size_t i = 0; i < static_cast<size_t>(kStackSize); ++i) {
             const Vec3 p = world.body_position(boxes[i]);
             const float expected_y = 0.5f + static_cast<float>(i) * 1.0f;
             STRATUM_EXPECT_NEAR(p.y, expected_y, 0.03f);

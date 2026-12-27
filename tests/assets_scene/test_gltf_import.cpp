@@ -13,6 +13,7 @@
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>

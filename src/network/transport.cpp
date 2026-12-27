@@ -265,7 +265,7 @@ Status UdpTransport::bind(const NetAddress& addr) {
     if (domain == AF_INET6) {
         const int v6only = 1;
         (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY,
-                           reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+                           reinterpret_cast<const char*>(&v6only), static_cast<int>(sizeof(v6only)));
     }
 #else
     NativeSocket sock = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
@@ -355,7 +355,7 @@ Status UdpTransport::send(const NetAddress& dst, std::span<const uint8_t> data) 
         ss_len);
     if (sent < 0) {
         const int err = errno;
-        if (err == EAGAIN || err == EWOULDBLOCK) {
+        if (err == EAGAIN || (EWOULDBLOCK != EAGAIN && err == EWOULDBLOCK)) {
             return {};
         }
         return std::unexpected(make_error(ErrorCode::NetworkError,
@@ -401,7 +401,7 @@ Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_bu
         &ss_len);
     if (n < 0) {
         const int err = errno;
-        if (err == EAGAIN || err == EWOULDBLOCK) {
+        if (err == EAGAIN || (EWOULDBLOCK != EAGAIN && err == EWOULDBLOCK)) {
             return size_t{0};
         }
         return std::unexpected(make_error(ErrorCode::NetworkError,

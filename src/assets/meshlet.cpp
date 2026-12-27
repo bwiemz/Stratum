@@ -122,7 +122,8 @@ std::vector<Triangle> build_lod_triangles(const MeshData& mesh,
 
     if (best.empty()) {
         // Guarantee non-empty LOD fallback
-        best.assign(base_tris.begin(), base_tris.begin() + std::min(base_tris.size(), std::max<size_t>(1, target_tris)));
+        const size_t fallback_cnt = std::min(base_tris.size(), std::max<size_t>(1, target_tris));
+        best.assign(base_tris.begin(), base_tris.begin() + static_cast<std::ptrdiff_t>(fallback_cnt));
     }
     return best;
 }

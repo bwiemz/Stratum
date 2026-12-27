@@ -321,7 +321,8 @@ void push_raw_event_hot(const RawEvent& ev) noexcept {
 
 void append_json_escaped(std::string& out, std::string_view s) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;

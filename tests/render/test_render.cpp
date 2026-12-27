@@ -53,6 +53,11 @@ using namespace stratum::rhi;
 
 namespace {
 
+bool env_flag_enabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+
 Quat make_look_at_quat(Float3 pos, Float3 target) {
     Vec3 fwd = normalize(Vec3(target) - Vec3(pos));
     Vec3 up(0.0f, 1.0f, 0.0f);
@@ -157,7 +162,9 @@ std::vector<uint8_t> build_stored_rgba_png(uint32_t w, uint32_t h, std::span<con
     for (uint32_t y = 0; y < h; ++y) {
         raw.push_back(0); // filter None
         const size_t row_off = static_cast<size_t>(y) * w * 4u;
-        raw.insert(raw.end(), rgba.begin() + row_off, rgba.begin() + row_off + w * 4u);
+        raw.insert(raw.end(),
+                   rgba.begin() + static_cast<std::ptrdiff_t>(row_off),
+                   rgba.begin() + static_cast<std::ptrdiff_t>(row_off + w * 4u));
     }
 
     std::vector<uint8_t> zlib;
@@ -4537,12 +4544,20 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().active);
 
             const VkContext& ctx = renderer.context();
-            STRATUM_EXPECT_TRUE(ctx.has_acceleration_structure());
-            STRATUM_EXPECT_TRUE(ctx.has_ray_query());
-            STRATUM_EXPECT_TRUE(ctx.has_ray_tracing_pipeline());
-            STRATUM_EXPECT_TRUE(ctx.acceleration_structure_properties().minAccelerationStructureScratchOffsetAlignment > 0u);
-            STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupHandleSize > 0u);
-            STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupBaseAlignment > 0u);
+            const bool require_hw_rt = env_flag_enabled("STRATUM_REQUIRE_HW_RT");
+            const bool has_hw_rt = ctx.has_acceleration_structure() &&
+                                   ctx.has_ray_query() &&
+                                   ctx.has_ray_tracing_pipeline();
+            if (require_hw_rt) {
+                STRATUM_EXPECT_TRUE(ctx.has_acceleration_structure());
+                STRATUM_EXPECT_TRUE(ctx.has_ray_query());
+                STRATUM_EXPECT_TRUE(ctx.has_ray_tracing_pipeline());
+            }
+            if (has_hw_rt) {
+                STRATUM_EXPECT_TRUE(ctx.acceleration_structure_properties().minAccelerationStructureScratchOffsetAlignment > 0u);
+                STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupHandleSize > 0u);
+                STRATUM_EXPECT_TRUE(ctx.ray_tracing_pipeline_properties().shaderGroupBaseAlignment > 0u);
+            }
 
             for (uint32_t f = 0u; f < 3u; ++f) {
                 STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
@@ -4552,16 +4567,23 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_rt_on).has_value());
 
             const RtGpuStats st_on = renderer.rt_gpu_stats();
-            STRATUM_EXPECT_TRUE(st_on.active);
-            STRATUM_EXPECT_TRUE(st_on.rt_shadows_active);
-            STRATUM_EXPECT_TRUE(st_on.rt_reflections_active);
-            STRATUM_EXPECT_TRUE(st_on.blas_count >= 2u);
-            STRATUM_EXPECT_TRUE(st_on.tlas_instances >= 3u);
-            STRATUM_EXPECT_TRUE(st_on.sbt_bytes > 0ULL);
-            STRATUM_EXPECT_TRUE(fs_on.rt_active);
-            STRATUM_EXPECT_TRUE(fs_on.rt_blas_count >= 2u);
-            STRATUM_EXPECT_TRUE(fs_on.rt_tlas_instances >= 3u);
-            STRATUM_EXPECT_TRUE(fs_on.rt_ms >= 0.0f);
+            if (has_hw_rt) {
+                STRATUM_EXPECT_TRUE(st_on.active);
+                STRATUM_EXPECT_TRUE(st_on.rt_shadows_active);
+                STRATUM_EXPECT_TRUE(st_on.rt_reflections_active);
+                STRATUM_EXPECT_TRUE(st_on.blas_count >= 2u);
+                STRATUM_EXPECT_TRUE(st_on.tlas_instances >= 3u);
+                STRATUM_EXPECT_TRUE(st_on.sbt_bytes > 0ULL);
+                STRATUM_EXPECT_TRUE(fs_on.rt_active);
+                STRATUM_EXPECT_TRUE(fs_on.rt_blas_count >= 2u);
+                STRATUM_EXPECT_TRUE(fs_on.rt_tlas_instances >= 3u);
+                STRATUM_EXPECT_TRUE(fs_on.rt_ms >= 0.0f);
+            } else {
+                STRATUM_EXPECT_FALSE(st_on.active);
+                STRATUM_EXPECT_FALSE(st_on.rt_shadows_active);
+                STRATUM_EXPECT_FALSE(st_on.rt_reflections_active);
+                STRATUM_EXPECT_FALSE(fs_on.rt_active);
+            }
 
             // Toggle RT OFF -> SSR fallback on exact same world!
             cfg.enable_ray_tracing = false;
@@ -4578,16 +4600,21 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             const auto rgb_off = roi_mean_rgb(ppm_rt_off, 110u, 55u, 210u, 115u);
             const double magenta_on = rgb_on[0] - rgb_on[1];
             const double magenta_off = rgb_off[0] - rgb_off[1];
-            std::printf("  [Rank29] Off-screen Reflection (Behind-Camera Arch): "
+            std::printf("  [Rank29] Off-screen Reflection (Behind-Camera Arch, hw_rt=%s): "
                         "RT=(%.1f,%.1f,%.1f) vs SSR=(%.1f,%.1f,%.1f), sbt=%lluB, blas=%u, tlas=%u, rt_ms=%.3f\n",
+                        has_hw_rt ? "yes" : "fallback",
                         rgb_on[0], rgb_on[1], rgb_on[2],
                         rgb_off[0], rgb_off[1], rgb_off[2],
                         static_cast<unsigned long long>(st_on.sbt_bytes),
                         st_on.blas_count, st_on.tlas_instances, static_cast<double>(fs_on.rt_ms));
-            STRATUM_EXPECT_TRUE(rgb_on[0] > 110.0);
-            STRATUM_EXPECT_TRUE(rgb_on[2] > 90.0);
-            STRATUM_EXPECT_TRUE(magenta_on > 55.0);
-            STRATUM_EXPECT_TRUE(magenta_on > magenta_off + 50.0);
+            if (has_hw_rt) {
+                STRATUM_EXPECT_TRUE(rgb_on[0] > 110.0);
+                STRATUM_EXPECT_TRUE(rgb_on[2] > 90.0);
+                STRATUM_EXPECT_TRUE(magenta_on > 55.0);
+                STRATUM_EXPECT_TRUE(magenta_on > magenta_off + 50.0);
+            } else {
+                STRATUM_EXPECT_TRUE(roi_mean_luma(ppm_rt_on, 0u, 0u, 320u, 180u) > 5.0);
+            }
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
             renderer.shutdown();
         }
@@ -4700,6 +4727,13 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             cfg.rt_config.denoise_iterations = 0u;
             STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
 
+            const bool require_hw_rt = env_flag_enabled("STRATUM_REQUIRE_HW_RT");
+            const bool has_rt_shadows = renderer.context().has_acceleration_structure() &&
+                                        renderer.context().has_ray_query();
+            if (require_hw_rt) {
+                STRATUM_EXPECT_TRUE(has_rt_shadows);
+            }
+
             STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
             FrameStats fs_sh{};
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_sh).has_value());
@@ -4739,12 +4773,15 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             double soft_umbra = 0.0, soft_lit = 0.0;
             const uint32_t hard_mid = count_penumbra_pixels(ppm_hard, hard_umbra, hard_lit);
             const uint32_t soft_mid = count_penumbra_pixels(ppm_soft, soft_umbra, soft_lit);
-            std::printf("  [Rank29] RT Soft Shadows: hard(umbra=%.1f, lit=%.1f, mid_px=%u) vs "
+            std::printf("  [Rank29] RT Soft Shadows (hw_rt=%s): hard(umbra=%.1f, lit=%.1f, mid_px=%u) vs "
                         "soft(umbra=%.1f, lit=%.1f, mid_px=%u)\n",
+                        has_rt_shadows ? "yes" : "fallback",
                         hard_umbra, hard_lit, hard_mid, soft_umbra, soft_lit, soft_mid);
             STRATUM_EXPECT_TRUE(hard_lit > hard_umbra + 55.0);
             STRATUM_EXPECT_TRUE(soft_lit > soft_umbra + 55.0);
-            STRATUM_EXPECT_TRUE(soft_mid > hard_mid + 30u);
+            if (has_rt_shadows) {
+                STRATUM_EXPECT_TRUE(soft_mid > hard_mid + 30u);
+            }
 
             // Dynamic BLAS UPDATE_KHR Refit:
             // Step 1 transitions blocker to ALLOW_UPDATE dynamic BLAS;
@@ -4769,8 +4806,12 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
                         "left(%.1f->%.1f), right(%.1f->%.1f)\n",
                         st_refit.blas_refits_last_frame, st_refit.dynamic_blas_count,
                         left_before, left_after, right_before, right_after);
-            STRATUM_EXPECT_TRUE(st_refit.dynamic_blas_count >= 1u);
-            STRATUM_EXPECT_TRUE(st_refit.blas_refits_last_frame >= 1u);
+            if (has_rt_shadows) {
+                STRATUM_EXPECT_TRUE(st_refit.dynamic_blas_count >= 1u);
+                STRATUM_EXPECT_TRUE(st_refit.blas_refits_last_frame >= 1u);
+            } else {
+                STRATUM_EXPECT_FALSE(st_refit.active);
+            }
             STRATUM_EXPECT_TRUE(left_after > left_before + 40.0);
             STRATUM_EXPECT_TRUE(right_before > right_after + 40.0);
 
@@ -4920,26 +4961,53 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
             const std::filesystem::path ppm_chain = tmp_dir / "p3_chained.ppm";
             STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_chain).has_value());
 
+            const bool require_hw_rt = env_flag_enabled("STRATUM_REQUIRE_HW_RT");
+            const bool has_rt_q = renderer.context().has_acceleration_structure() &&
+                                  renderer.context().has_ray_query();
+            const bool has_rt_p = renderer.context().has_acceleration_structure() &&
+                                  renderer.context().has_ray_tracing_pipeline();
+            const bool has_rt_any = has_rt_q || has_rt_p;
+            if (require_hw_rt) {
+                STRATUM_EXPECT_TRUE(has_rt_q && has_rt_p);
+            }
+
             const RtGpuStats st_chain = renderer.rt_gpu_stats();
             const auto wall_rgb = roi_mean_rgb(ppm_chain, 95u, 45u, 150u, 95u);
-            std::printf("  [Rank29] Chained P3 (RT+RT-DDGI+VGeo+VT): rt_gi=%s, blas=%u, tlas=%u, "
+            std::printf("  [Rank29] Chained P3 (RT+RT-DDGI+VGeo+VT, hw_rt=%s): rt_gi=%s, blas=%u, tlas=%u, "
                         "vgeo_clusters=%u, vt_streamed=%llu, wall_rgb=(%.1f,%.1f,%.1f)\n",
+                        (has_rt_q && has_rt_p) ? "yes" : "fallback",
                         st_chain.rt_gi_active ? "true" : "false",
                         st_chain.blas_count, st_chain.tlas_instances,
                         renderer.vgeo_gpu_stats().drawn_clusters,
                         static_cast<unsigned long long>(renderer.vt_gpu_stats().total_streamed_tiles),
                         wall_rgb[0], wall_rgb[1], wall_rgb[2]);
 
-            STRATUM_EXPECT_TRUE(st_chain.active);
-            STRATUM_EXPECT_TRUE(st_chain.rt_shadows_active);
-            STRATUM_EXPECT_TRUE(st_chain.rt_reflections_active);
-            STRATUM_EXPECT_TRUE(st_chain.rt_gi_active);
             STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
             STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
             STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().total_streamed_tiles >= 4u);
-            STRATUM_EXPECT_TRUE(fs_chain.rt_active);
-            // RT-DDGI crimson bounce warms the neutral backdrop wall near the red emitter!
-            STRATUM_EXPECT_TRUE(wall_rgb[0] > wall_rgb[2] + 8.0);
+            if (has_rt_any) {
+                STRATUM_EXPECT_TRUE(st_chain.active);
+                STRATUM_EXPECT_TRUE(fs_chain.rt_active);
+            } else {
+                STRATUM_EXPECT_FALSE(st_chain.active);
+                STRATUM_EXPECT_FALSE(fs_chain.rt_active);
+            }
+            if (has_rt_q) {
+                STRATUM_EXPECT_TRUE(st_chain.rt_shadows_active);
+                STRATUM_EXPECT_TRUE(st_chain.rt_gi_active);
+                // RT-DDGI crimson bounce warms the neutral backdrop wall near the red emitter!
+                STRATUM_EXPECT_TRUE(wall_rgb[0] > wall_rgb[2] + 8.0);
+            } else {
+                STRATUM_EXPECT_FALSE(st_chain.rt_shadows_active);
+                STRATUM_EXPECT_FALSE(st_chain.rt_gi_active);
+                // Voxel-DDGI fallback still warms the neutral backdrop wall near the red emitter!
+                STRATUM_EXPECT_TRUE(wall_rgb[0] > wall_rgb[2]);
+            }
+            if (has_rt_p) {
+                STRATUM_EXPECT_TRUE(st_chain.rt_reflections_active);
+            } else {
+                STRATUM_EXPECT_FALSE(st_chain.rt_reflections_active);
+            }
 
             // Runtime dynamic toggle: RT ON -> OFF -> partial (shadows+RT-GI only) -> full ON
             cfg.enable_ray_tracing = false;
@@ -4960,15 +5028,24 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
                 STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
             }
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
             STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_reflections_active);
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            if (has_rt_q) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_shadows_active);
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_gi_active);
+            }
 
             cfg.rt_reflections = true;
             STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
             STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
+            if (has_rt_p) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_reflections_active);
+            }
 
             // Runtime toggle DDGI OFF -> ON while RT remains active (verifies zero dangling DDGI descriptors
             // in RayTracingRenderer::fs.gi_set / bound_ddgi_* under Khronos Vulkan Validation!)
@@ -4978,7 +5055,11 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
                 STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
             }
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
+            if (has_rt_any) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().active);
+            }
             STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_gi_active);
             STRATUM_EXPECT_EQ(renderer.ddgi_gpu_stats().probe_count, 0u);
 
@@ -4988,7 +5069,11 @@ STRATUM_TEST(rank29_hardware_ray_tracing_shadows_reflections_refit_and_ddgi) {
                 STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
             }
             STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            if (has_rt_q) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_gi_active);
+            }
             STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
 
@@ -5549,9 +5634,26 @@ STRATUM_TEST(rank30_temporal_upscaling_psnr_quality_switch_ngx_and_chained_p3) {
             STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
             STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
             STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().total_streamed_tiles >= 4u);
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            const bool require_hw_rt = env_flag_enabled("STRATUM_REQUIRE_HW_RT");
+            const bool has_rt_q = renderer.context().has_acceleration_structure() &&
+                                  renderer.context().has_ray_query();
+            const bool has_rt_p = renderer.context().has_acceleration_structure() &&
+                                  renderer.context().has_ray_tracing_pipeline();
+            if (require_hw_rt) {
+                STRATUM_EXPECT_TRUE(has_rt_q && has_rt_p);
+            }
+            if (has_rt_q) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_shadows_active);
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_shadows_active);
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_gi_active);
+            }
+            if (has_rt_p) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_reflections_active);
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().rt_reflections_active);
+            }
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
 
             renderer.shutdown();
@@ -6292,8 +6394,19 @@ STRATUM_TEST(rank31_cloth_hair_xpbd_marschner_blas_refit_and_chained_p3) {
             STRATUM_EXPECT_TRUE(fs_chain.active_hair_strands > 0u);
             STRATUM_EXPECT_TRUE(fs_chain.upscale_active);
             STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
-            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
-            STRATUM_EXPECT_TRUE(max_rt_refits >= 2u); // Both skinned hero AND deformed cloth BLAS refit via UPDATE_KHR!
+            const bool require_hw_rt = env_flag_enabled("STRATUM_REQUIRE_HW_RT");
+            const bool has_hw_rt = renderer.context().has_acceleration_structure() &&
+                                   (renderer.context().has_ray_query() ||
+                                    renderer.context().has_ray_tracing_pipeline());
+            if (require_hw_rt) {
+                STRATUM_EXPECT_TRUE(has_hw_rt);
+            }
+            if (has_hw_rt) {
+                STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
+                STRATUM_EXPECT_TRUE(max_rt_refits >= 2u); // Both skinned hero AND deformed cloth BLAS refit via UPDATE_KHR!
+            } else {
+                STRATUM_EXPECT_FALSE(renderer.rt_gpu_stats().active);
+            }
 
             // 2b. Verify moving hair under Rank 30 NativeTSR Upscaling produces zero ghosting in its wake
             //     (exact hair velocity output in hair_strand.frag cleanly rejects stale TSR history!)

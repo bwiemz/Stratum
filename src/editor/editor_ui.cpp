@@ -787,7 +787,8 @@ void UiCanvas::add_text(float x, float y, std::string_view text, uint32_t color,
     constexpr float inv_w = 1.0f / static_cast<float>(kAtlasWidth);
     constexpr float inv_h = 1.0f / static_cast<float>(kAtlasHeight);
 
-    for (unsigned char ch : text) {
+    for (char raw_ch : text) {
+        unsigned char ch = static_cast<unsigned char>(raw_ch);
         if (ch == '\n') {
             cx = std::floor(x);
             cy += glyph_sz + 2.0f * scale;
@@ -1046,7 +1047,8 @@ bool UiCanvas::text_input(std::string_view id,
     const bool focused = (focused_text_id_ == wid);
     if (focused) {
         text_input_requested_this_frame_ = true;
-        for (unsigned char c : frame_text_input_) {
+        for (char raw_c : frame_text_input_) {
+            const unsigned char c = static_cast<unsigned char>(raw_c);
             if (c == '\b' || c == 0x7Fu) {
                 if (!text.empty()) {
                     text.pop_back();

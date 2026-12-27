@@ -445,7 +445,8 @@ Result<std::vector<uint8_t>> decode_base64(std::string_view b64) {
     out.reserve((b64.size() * 3) / 4);
     uint32_t accum = 0;
     int bits = 0;
-    for (unsigned char uc : b64) {
+    for (char ch : b64) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
         if (uc == ' ' || uc == '\t' || uc == '\r' || uc == '\n') continue;
         const int8_t val = kTable[uc];
         if (val == -2) break; // '=' padding

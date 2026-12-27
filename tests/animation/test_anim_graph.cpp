@@ -12,6 +12,7 @@
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>

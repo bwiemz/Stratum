@@ -49,7 +49,8 @@ uint64_t hash_u64(uint64_t seed, uint64_t v) noexcept {
 std::string json_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 4);
-    for (unsigned char c : s) {
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;

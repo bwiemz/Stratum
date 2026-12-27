@@ -6,6 +6,7 @@
 #include "stratum/scene/save_game.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

@@ -4,6 +4,7 @@
 #include "stratum/physics/physics_world.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace stratum::network {
 

@@ -69,7 +69,8 @@ inline void write_le32(uint8_t* dst, uint32_t v) noexcept {
 }
 
 inline uint16_t read_le16(const uint8_t* src) noexcept {
-    return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+    return static_cast<uint16_t>(
+        static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8u));
 }
 
 inline uint32_t read_le32(const uint8_t* src) noexcept {
@@ -306,14 +307,14 @@ void encode_bc4_block(const uint8_t values[16], uint8_t out[8]) noexcept {
         pal[0] = a0;
         pal[1] = a1;
         if (a0 > a1) {
-            for (int k = 1; k <= 6; ++k) {
-                pal[1 + k] = static_cast<uint8_t>(
-                    ((7 - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 3u) / 7u);
+            for (uint32_t k = 1u; k <= 6u; ++k) {
+                pal[1u + k] = static_cast<uint8_t>(
+                    ((7u - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 3u) / 7u);
             }
         } else {
-            for (int k = 1; k <= 4; ++k) {
-                pal[1 + k] = static_cast<uint8_t>(
-                    ((5 - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 2u) / 5u);
+            for (uint32_t k = 1u; k <= 4u; ++k) {
+                pal[1u + k] = static_cast<uint8_t>(
+                    ((5u - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 2u) / 5u);
             }
             pal[6] = 0;
             pal[7] = 255;
@@ -408,14 +409,14 @@ void decode_bc4_block(const uint8_t in[8], uint8_t out_vals[16]) noexcept {
     pal[0] = a0;
     pal[1] = a1;
     if (a0 > a1) {
-        for (int k = 1; k <= 6; ++k) {
-            pal[1 + k] = static_cast<uint8_t>(
-                ((7 - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 3u) / 7u);
+        for (uint32_t k = 1u; k <= 6u; ++k) {
+            pal[1u + k] = static_cast<uint8_t>(
+                ((7u - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 3u) / 7u);
         }
     } else {
-        for (int k = 1; k <= 4; ++k) {
-            pal[1 + k] = static_cast<uint8_t>(
-                ((5 - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 2u) / 5u);
+        for (uint32_t k = 1u; k <= 4u; ++k) {
+            pal[1u + k] = static_cast<uint8_t>(
+                ((5u - k) * static_cast<uint32_t>(a0) + k * static_cast<uint32_t>(a1) + 2u) / 5u);
         }
         pal[6] = 0;
         pal[7] = 255;

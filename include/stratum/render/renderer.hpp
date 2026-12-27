@@ -25,6 +25,7 @@
 #include "stratum/rhi/vk_device.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

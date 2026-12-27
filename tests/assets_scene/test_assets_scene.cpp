@@ -28,6 +28,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -593,20 +594,45 @@ STRATUM_TEST(scene_cli_init_inspect_add_set_remove_validate_build) {
     // 8. Verify StratumConfig.cmake works for scaffolded projects when full Stratum is built
     const fs::path bin_dir(STRATUM_TEST_BINARY_DIR);
     const fs::path src_dir(STRATUM_TEST_SOURCE_DIR);
+    const bool has_render_lib =
+        fs::exists(bin_dir / "src/render/libstratum_render.a") ||
+        fs::exists(bin_dir / "src/render/stratum_render.lib");
+    const bool has_physics_lib =
+        fs::exists(bin_dir / "src/physics/libstratum_physics.a") ||
+        fs::exists(bin_dir / "src/physics/stratum_physics.lib");
     if (fs::exists(bin_dir / "StratumConfig.cmake") &&
         fs::exists(src_dir / "include/stratum/render/renderer.hpp") &&
         fs::exists(src_dir / "include/stratum/physics/physics_world.hpp") &&
-        fs::exists(bin_dir / "src/render/libstratum_render.a") &&
-        fs::exists(bin_dir / "src/physics/libstratum_physics.a")) {
-        const fs::path game_build = proj_dir / "build";
-        const std::string cfg_cmd =
-            "cmake -S \"" + proj_dir.string() + "\" -B \"" + game_build.string() +
-            "\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=\"" +
-            bin_dir.string() + "\" >/dev/null 2>&1";
-        STRATUM_EXPECT_EQ(std::system(cfg_cmd.c_str()), 0);
-        const std::string bld_cmd =
-            "cmake --build \"" + game_build.string() + "\" >/dev/null 2>&1";
-        STRATUM_EXPECT_EQ(std::system(bld_cmd.c_str()), 0);
+        has_render_lib && has_physics_lib) {
+        const fs::path cmake_exe = stratum::core::os_find_executable("cmake");
+        STRATUM_EXPECT_FALSE(cmake_exe.empty());
+        if (!cmake_exe.empty()) {
+            const fs::path game_build = proj_dir / "build";
+            std::vector<std::string> cfg_args = {
+                "-S", proj_dir.string(),
+                "-B", game_build.string(),
+                "-G", "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_PREFIX_PATH=" + bin_dir.string()
+            };
+#ifdef STRATUM_CXX_COMPILER
+            if constexpr (!std::string_view(STRATUM_CXX_COMPILER).empty()) {
+                cfg_args.push_back(std::string("-DCMAKE_CXX_COMPILER=") + STRATUM_CXX_COMPILER);
+            } else
+#endif
+            if (const char* cxx_env = std::getenv("CXX"); cxx_env != nullptr && cxx_env[0] != '\0') {
+                cfg_args.push_back(std::string("-DCMAKE_CXX_COMPILER=") + cxx_env);
+            }
+            std::string cfg_out;
+            auto cfg_rc = stratum::core::os_run_process(cmake_exe, cfg_args, &cfg_out);
+            STRATUM_EXPECT_TRUE(cfg_rc.has_value() && *cfg_rc == 0);
+
+            std::string bld_out;
+            auto bld_rc = stratum::core::os_run_process(cmake_exe, {
+                "--build", game_build.string()
+            }, &bld_out);
+            STRATUM_EXPECT_TRUE(bld_rc.has_value() && *bld_rc == 0);
+        }
     }
 }
 

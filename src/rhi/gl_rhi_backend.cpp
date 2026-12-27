@@ -368,9 +368,61 @@ struct GlTerrainVertex {
     float rm[2];
 };
 
+uint32_t query_context_glsl_version_num(const GlDispatchTable& g) noexcept {
+    if (!g.get_string) return 460u;
+    const auto* sl = g.get_string(gl::kGlShadingLanguageVersion);
+    if (!sl) return 460u;
+    const char* s = reinterpret_cast<const char*>(sl);
+    uint32_t major = 0u;
+    uint32_t minor = 0u;
+    while (*s >= '0' && *s <= '9') {
+        major = major * 10u + static_cast<uint32_t>(*s - '0');
+        ++s;
+    }
+    if (*s == '.') {
+        ++s;
+        uint32_t digits = 0u;
+        while (*s >= '0' && *s <= '9' && digits < 2u) {
+            minor = minor * 10u + static_cast<uint32_t>(*s - '0');
+            ++s;
+            ++digits;
+        }
+        if (digits == 1u) minor *= 10u;
+    }
+    const uint32_t ver = major * 100u + minor;
+    return (ver >= 330u && ver <= 460u) ? ver : 460u;
+}
+
+bool is_software_gl_renderer(std::string_view device_name) noexcept {
+    std::string lower;
+    lower.reserve(device_name.size());
+    for (char ch : device_name) {
+        unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc >= 'A' && uc <= 'Z') uc = static_cast<unsigned char>(uc + ('a' - 'A'));
+        lower.push_back(static_cast<char>(uc));
+    }
+    return lower.find("llvmpipe") != std::string::npos ||
+           lower.find("softpipe") != std::string::npos ||
+           lower.find("swrast") != std::string::npos ||
+           lower.find("software") != std::string::npos;
+}
+
 Result<gl::GLuint> compile_gl_shader(const GlDispatchTable& g,
                                      gl::GLenum type,
                                      std::string_view src) {
+    // Mesa llvmpipe on headless Ubuntu 24.04 may expose OpenGL 4.5 Core (GLSL 450)
+    // while Stratum shaders target #version 460 core without using 460-only syntax.
+    std::string adapted;
+    constexpr std::string_view kVer460 = "#version 460 core";
+    if (src.starts_with(kVer460)) {
+        const uint32_t ctx_glsl = query_context_glsl_version_num(g);
+        if (ctx_glsl < 460u) {
+            adapted = std::format("#version {} core", ctx_glsl);
+            adapted.append(src.substr(kVer460.size()));
+            src = adapted;
+        }
+    }
+
     const gl::GLuint sh = g.create_shader(type);
     if (sh == 0u) {
         return std::unexpected(make_error(ErrorCode::Internal, "glCreateShader returned 0"));
@@ -732,7 +784,7 @@ Status GlRhiBackend::init(const RhiDeviceConfig& config) {
     gl::GLint max_tex = 4096;
     gl_.get_integerv(gl::kGlMaxTextureSize, &max_tex);
     caps_.max_texture_dim = static_cast<uint32_t>(std::max<gl::GLint>(1024, max_tex));
-    caps_.hardware_accelerated = true;
+    caps_.hardware_accelerated = !is_software_gl_renderer(caps_.device_name);
     caps_.supports_compute = true;
     caps_.supports_headless = true;
     caps_.supports_shadows = true;
@@ -1374,7 +1426,6 @@ RhiBackendInfo probe_opengl_backend() {
     }
 
     info.runtime_available = true;
-    info.caps.hardware_accelerated = true;
     info.caps.supports_compute = true;
     info.caps.supports_headless = true;
     info.caps.supports_shadows = true;
@@ -1382,6 +1433,7 @@ RhiBackendInfo probe_opengl_backend() {
     if (const auto* r = g.get_string(gl::kGlRenderer)) {
         info.caps.device_name = reinterpret_cast<const char*>(r);
     }
+    info.caps.hardware_accelerated = !is_software_gl_renderer(info.caps.device_name);
     if (const auto* v = g.get_string(gl::kGlVersion)) {
         info.caps.api_version = reinterpret_cast<const char*>(v);
     }

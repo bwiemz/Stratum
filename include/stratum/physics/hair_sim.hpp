@@ -8,6 +8,7 @@
 #include "stratum/physics/bvh.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <vector>

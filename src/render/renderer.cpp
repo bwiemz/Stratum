@@ -17,6 +17,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -351,14 +352,19 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    const VkFormat nextgen_vel_fmt = (velocity_img_.format != VK_FORMAT_UNDEFINED)
+        ? velocity_img_.format : VK_FORMAT_R16G16_SFLOAT;
+    const VkFormat nextgen_nr_fmt = (normal_roughness_img_.format != VK_FORMAT_UNDEFINED)
+        ? normal_roughness_img_.format : VK_FORMAT_R16G16B16A16_SFLOAT;
+
     {
         TerrainRendererInit tinit{};
         tinit.ctx = &ctx_;
         tinit.pbr_nextgen_set_layout = pbr_nextgen_set_layout_;
         tinit.bindless_set_layout = bindless_set_layout_;
         tinit.hdr_format = hdr_img_.format;
-        tinit.velocity_format = velocity_img_.format;
-        tinit.normal_roughness_format = normal_roughness_img_.format;
+        tinit.velocity_format = nextgen_vel_fmt;
+        tinit.normal_roughness_format = nextgen_nr_fmt;
         tinit.depth_format = depth_img_.format;
         if (auto st = terrain_renderer_.init(tinit); !st) {
             shutdown();
@@ -374,8 +380,8 @@ Status Renderer::init(const RendererConfig& config) {
         finit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
         finit.scene_ubo_size = sizeof(GpuSceneUniforms);
         finit.hdr_format = hdr_img_.format;
-        finit.velocity_format = velocity_img_.format;
-        finit.normal_roughness_format = normal_roughness_img_.format;
+        finit.velocity_format = nextgen_vel_fmt;
+        finit.normal_roughness_format = nextgen_nr_fmt;
         finit.depth_format = depth_img_.format;
         if (auto st = foliage_renderer_.init(finit); !st) {
             shutdown();
@@ -2971,10 +2977,10 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
             add_img(fr.bloom_down_sets[m], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
                     dst_v, VK_IMAGE_LAYOUT_GENERAL);
         }
-        for (int32_t m = static_cast<int32_t>(kBloomMips) - 2; m >= 0; --m) {
-            VkImageView low_v = (m == static_cast<int32_t>(kBloomMips) - 2)
-                ? fr.graph.get_image_view(fr.rg_bloom_down[kBloomMips - 1])
-                : fr.graph.get_image_view(fr.rg_bloom_up[m + 1]);
+        for (uint32_t m = kBloomMips - 1u; m-- > 0u; ) {
+            VkImageView low_v = (m == kBloomMips - 2u)
+                ? fr.graph.get_image_view(fr.rg_bloom_down[kBloomMips - 1u])
+                : fr.graph.get_image_view(fr.rg_bloom_up[m + 1u]);
             VkImageView cur_v = fr.graph.get_image_view(fr.rg_bloom_down[m]);
             VkImageView dst_v = fr.graph.get_image_view(fr.rg_bloom_up[m]);
             add_img(fr.bloom_up_sets[m], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
@@ -4577,15 +4583,15 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             src_h = dst_h;
         }
 
-        for (int32_t m = static_cast<int32_t>(kBloomMips) - 2; m >= 0; --m) {
-            const RGImageHandle low_hnd = (m == static_cast<int32_t>(kBloomMips) - 2)
-                ? fr.rg_bloom_down[kBloomMips - 1]
-                : fr.rg_bloom_up[m + 1];
+        for (uint32_t m = kBloomMips - 1u; m-- > 0u; ) {
+            const RGImageHandle low_hnd = (m == kBloomMips - 2u)
+                ? fr.rg_bloom_down[kBloomMips - 1u]
+                : fr.rg_bloom_up[m + 1u];
             const RGImageHandle cur_hnd = fr.rg_bloom_down[m];
             const RGImageHandle dst_hnd = fr.rg_bloom_up[m];
             const BloomUpPush pc{
-                1.0f / static_cast<float>(mip_w[m + 1]),
-                1.0f / static_cast<float>(mip_h[m + 1]),
+                1.0f / static_cast<float>(mip_w[m + 1u]),
+                1.0f / static_cast<float>(mip_h[m + 1u]),
                 mip_w[m], mip_h[m], 1.0f
             };
             fr.graph.add_compute_pass(
@@ -4602,7 +4608,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     vk.cmd_push_constants(cmd, bloom_up_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(pc), &pc);
                     vk.cmd_dispatch(cmd, (pc.dst_w + 7u) / 8u, (pc.dst_h + 7u) / 8u, 1);
-                    if (m == 0) {
+                    if (m == 0u) {
                         vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 13);
                     }
                 });
@@ -4650,6 +4656,14 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
                                      size_t mesh_desc_count,
                                      size_t meshlet_count) {
     bool reallocated = false;
+    const bool needs_grow =
+        (vertex_count > gpu_vertex_capacity_) ||
+        (index_count > gpu_index_capacity_) ||
+        (mesh_desc_count > gpu_mesh_desc_capacity_) ||
+        (meshlet_count > gpu_meshlet_capacity_);
+    if (needs_grow && initialized_ && ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
 
     const VkBufferUsageFlags rt_build_input_flags = ctx_.has_acceleration_structure()
         ? static_cast<VkBufferUsageFlags>(

@@ -799,19 +799,19 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
     std::shared_ptr<AsyncState> state = async_;
     std::string uri_copy(uri);
     core::JobHandle jh = jobs.dispatch(
-        [state, req_id, is_proc, uri_copy = std::move(uri_copy),
-         canonical_uri = std::move(canonical_uri), dedup_key,
-         disk_path = std::move(disk_path), mesh_scale]() mutable {
+        [state, req_id, is_proc, uri_cap = std::move(uri_copy),
+         canon_cap = std::move(canonical_uri), dedup_key,
+         disk_cap = std::move(disk_path), mesh_scale]() mutable {
             AsyncState::CompletedJob job{};
             job.request_id = req_id;
             job.is_texture = false;
-            job.canonical_uri = std::move(canonical_uri);
+            job.canonical_uri = std::move(canon_cap);
             job.dedup_key = std::move(dedup_key);
 
             if (!state->cancelled.load(std::memory_order_acquire)) {
                 auto loaded = is_proc
-                    ? generate_procedural_mesh(uri_copy)
-                    : load_mesh_from_disk(disk_path, mesh_scale);
+                    ? generate_procedural_mesh(uri_cap)
+                    : load_mesh_from_disk(disk_cap, mesh_scale);
                 if (!loaded) {
                     job.error = loaded.error();
                 } else {
@@ -941,20 +941,20 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
     std::shared_ptr<AsyncState> state = async_;
     std::string uri_copy(uri);
     core::JobHandle jh = jobs.dispatch(
-        [state, req_id, is_proc, srgb, uri_copy = std::move(uri_copy),
-         canonical_uri = std::move(canonical_uri), dedup_key,
-         disk_path = std::move(disk_path), meta_tex_settings]() mutable {
+        [state, req_id, is_proc, srgb, uri_cap = std::move(uri_copy),
+         canon_cap = std::move(canonical_uri), dedup_key,
+         disk_cap = std::move(disk_path), meta_tex_settings]() mutable {
             AsyncState::CompletedJob job{};
             job.request_id = req_id;
             job.is_texture = true;
-            job.canonical_uri = std::move(canonical_uri);
+            job.canonical_uri = std::move(canon_cap);
             job.dedup_key = std::move(dedup_key);
             job.srgb = srgb;
 
             if (!state->cancelled.load(std::memory_order_acquire)) {
                 auto loaded = is_proc
-                    ? generate_procedural_texture(uri_copy)
-                    : load_texture_from_disk(disk_path, srgb,
+                    ? generate_procedural_texture(uri_cap)
+                    : load_texture_from_disk(disk_cap, srgb,
                                              meta_tex_settings ? &(*meta_tex_settings) : nullptr);
                 if (!loaded) {
                     job.error = loaded.error();

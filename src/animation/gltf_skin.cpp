@@ -410,7 +410,8 @@ Result<std::vector<uint8_t>> decode_base64(std::string_view b64) {
     out.reserve((b64.size() * 3) / 4);
     uint32_t accum = 0;
     int bits = 0;
-    for (unsigned char uc : b64) {
+    for (char ch : b64) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
         if (uc == ' ' || uc == '\t' || uc == '\r' || uc == '\n') continue;
         const int8_t val = kTable[uc];
         if (val == -2) break;
@@ -1105,7 +1106,7 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
                 for (size_t i = 0; i < vcount; ++i) {
                     const uint8_t* ptr = w0_slice->base + i * w0_slice->stride;
                     float sum = 0.0f;
-                    for (int k = 0; k < 4; ++k) {
+                    for (size_t k = 0; k < 4u; ++k) {
                         const float w = std::max(0.0f, read_normalized_component(ptr + k * csz, w0_slice->component_type));
                         prim_sw[i].weights[k] = w;
                         sum += w;

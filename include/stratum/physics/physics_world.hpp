@@ -10,6 +10,8 @@
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/physics/queries.hpp"
 
+#include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstdint>
 #include <functional>

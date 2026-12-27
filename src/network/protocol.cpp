@@ -69,8 +69,8 @@ uint8_t read_u8(const uint8_t* src) noexcept {
 }
 
 uint16_t read_u16_le(const uint8_t* src) noexcept {
-    return static_cast<uint16_t>(src[0]) |
-           (static_cast<uint16_t>(src[1]) << 8);
+    return static_cast<uint16_t>(
+        static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8u));
 }
 
 uint32_t read_u32_le(const uint8_t* src) noexcept {

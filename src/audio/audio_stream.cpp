@@ -16,7 +16,8 @@ namespace {
 inline constexpr uint64_t kMaxDecodedClipFrames = 48000ULL * 3600ULL; // 1 hour safety cap
 
 [[nodiscard]] uint16_t read_u16_le(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint16_t>(
+        static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u));
 }
 
 [[nodiscard]] uint32_t read_u32_le(const uint8_t* p) noexcept {

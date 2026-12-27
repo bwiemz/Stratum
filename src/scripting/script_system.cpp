@@ -2,6 +2,7 @@
 
 #include "stratum/core/log.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <fstream>

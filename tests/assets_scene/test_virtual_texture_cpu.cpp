@@ -2,6 +2,7 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>

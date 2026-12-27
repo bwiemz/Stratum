@@ -4,6 +4,8 @@
 #include "stratum/core/math.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

@@ -9,10 +9,12 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <unordered_map>
 #include <utility>

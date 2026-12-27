@@ -344,9 +344,9 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
             dl->direction = light_dir.to_float3();
         } else {
             bool updated_sun = false;
-            world.each<ecs::DirectionalLightComponent>([&](ecs::Entity, ecs::DirectionalLightComponent& dl) {
+            world.each<ecs::DirectionalLightComponent>([&](ecs::Entity, ecs::DirectionalLightComponent& sun_dl) {
                 if (!updated_sun) {
-                    dl.direction = light_dir.to_float3();
+                    sun_dl.direction = light_dir.to_float3();
                     updated_sun = true;
                 }
             });

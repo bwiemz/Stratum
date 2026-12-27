@@ -5,6 +5,7 @@
 #include "stratum/core/memory.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>

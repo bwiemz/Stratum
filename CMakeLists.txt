@@ -39,7 +39,7 @@ endif()
 
 if(MSVC)
     add_compile_options(/W4 /wd4324 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
-    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
     if(STRATUM_WERROR)
         add_compile_options(/WX)
     endif()

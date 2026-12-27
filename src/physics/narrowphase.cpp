@@ -805,7 +805,8 @@ bool collide_box_box(const ColliderShape& a, Vec3 pos_a, Quat rot_a,
                 .point_a = pa,
                 .point_b = pb,
                 .penetration = pen,
-                .feature_id = static_cast<uint32_t>((best_axis << 8) | (inc_idx << 4) | i),
+                .feature_id = (static_cast<uint32_t>(best_axis) << 8u) |
+                              (static_cast<uint32_t>(inc_idx) << 4u) | i,
             };
         }
     }

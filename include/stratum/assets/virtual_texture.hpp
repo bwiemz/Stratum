@@ -3,6 +3,7 @@
 #include "stratum/assets/texture.hpp"
 #include "stratum/core/error.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>

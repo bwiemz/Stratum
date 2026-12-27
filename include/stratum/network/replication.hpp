@@ -8,6 +8,7 @@
 #include "stratum/network/protocol.hpp"
 #include "stratum/network/transport.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>

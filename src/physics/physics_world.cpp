@@ -1489,7 +1489,7 @@ void PhysicsWorld::step_substep(float dt) {
                     }
                 }
                 if (best_ci >= 0) {
-                    const auto& old_p = cached->points[best_ci];
+                    const auto& old_p = cached->points[static_cast<size_t>(best_ci)];
                     sp.normal_impulse = old_p.normal_impulse;
                     const F3 old_t_vec = f3_add(f3_mul(to_f3(cached->t1), old_p.tangent_impulse[0]),
                                                 f3_mul(to_f3(cached->t2), old_p.tangent_impulse[1]));

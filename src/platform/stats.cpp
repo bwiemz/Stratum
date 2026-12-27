@@ -49,10 +49,10 @@ ProcessMemoryStats query_process_memory() {
     ProcessMemoryStats stats;
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof(pmc);
+    pmc.cb = static_cast<DWORD>(sizeof(pmc));
     if (::GetProcessMemoryInfo(::GetCurrentProcess(),
                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
-                               sizeof(pmc))) {
+                               static_cast<DWORD>(sizeof(pmc)))) {
         stats.rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
         stats.peak_rss_bytes = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
         stats.virtual_bytes = static_cast<uint64_t>(pmc.PrivateUsage);

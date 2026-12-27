@@ -6,6 +6,7 @@
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/rhi/vk_rt.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
