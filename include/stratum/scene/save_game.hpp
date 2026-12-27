@@ -40,6 +40,9 @@ inline constexpr uint32_t kMaxSaveVmVars = 1024u;
 inline constexpr uint32_t kMaxSaveVmRegs = 64u;
 inline constexpr uint32_t kMaxSavePhysicsManifolds = 1u << 18;
 inline constexpr uint32_t kMaxSaveStreamCells = 65536u;
+inline constexpr uint32_t kMaxSaveBlackboardEntries = 1024u;
+inline constexpr uint32_t kMaxSaveBtMemory = 1024u;
+inline constexpr uint32_t kMaxSaveAiMemories = 256u;
 
 enum class SaveFormat : uint8_t {
     Binary = 0, // Compact binary `.stsave`
@@ -233,6 +236,66 @@ struct SaveScriptState {
     bool operator==(const SaveScriptState&) const = default;
 };
 
+struct SaveBlackboardEntry {
+    std::string key;
+    uint8_t value_type = 0; // 0=None, 1=Bool, 2=Int, 3=Float, 4=Vec3, 5=EntityId, 6=String
+    bool bool_val = false;
+    int32_t int_val = 0;
+    float float_val = 0.0f;
+    Float3 vec3_val{0.0f, 0.0f, 0.0f};
+    EntityId entity_val{};
+    std::string string_val;
+    bool dirty = false;
+
+    bool operator==(const SaveBlackboardEntry&) const = default;
+};
+
+struct SaveBtNodeMemory {
+    uint32_t node_id = 0;
+    uint32_t active_child = 0;
+    uint32_t repeat_done = 0;
+    float elapsed_sec = 0.0f;
+    float cooldown_remaining = 0.0f;
+    uint8_t last_status = 0;
+    bool started = false;
+
+    constexpr bool operator==(const SaveBtNodeMemory&) const = default;
+};
+
+struct SavePerceivedStimulus {
+    EntityId target_id{};
+    Float3 last_known_pos{0.0f, 0.0f, 0.0f};
+    uint8_t kind = 0; // 0=Sight, 1=Hearing
+    float strength = 0.0f;
+    float threat_multiplier = 1.0f;
+    float threat_score = 0.0f;
+    float age_sec = 0.0f;
+    bool currently_sensed = false;
+
+    constexpr bool operator==(const SavePerceivedStimulus&) const = default;
+};
+
+struct SaveAiAgentState {
+    uint64_t bt_asset_id = 0;
+    float sight_range = 16.0f;
+    float fov_deg = 110.0f;
+    float eye_height = 1.4f;
+    float hearing_range = 18.0f;
+    float hearing_threshold = 0.2f;
+    float memory_duration_sec = 6.0f;
+    uint32_t los_collision_mask = 1u;
+    uint32_t team_id = 1u;
+    Float3 patrol_a{0.0f, 0.0f, 0.0f};
+    Float3 patrol_b{0.0f, 0.0f, 0.0f};
+    bool has_patrol = false;
+    bool enabled = true;
+    std::vector<SaveBlackboardEntry> blackboard;
+    std::vector<SaveBtNodeMemory> bt_memory;
+    std::vector<SavePerceivedStimulus> memories;
+
+    bool operator==(const SaveAiAgentState&) const = default;
+};
+
 struct SavePhysicsContactPoint {
     Float3 position{0.0f, 0.0f, 0.0f};
     uint32_t feature_id = 0;
@@ -273,6 +336,7 @@ struct SaveEntitySnapshot {
     std::optional<SaveParticleEmitterState> particle_emitter;
     std::optional<SaveNavAgentState> nav_agent;
     std::optional<SaveScriptState> script;
+    std::optional<SaveAiAgentState> ai_agent;
 
     bool operator==(const SaveEntitySnapshot&) const = default;
 };
@@ -383,6 +447,9 @@ struct SaveCaptureHooks {
     // Optional: capture AnimationSystem layer weights/times/blendspace phases.
     std::function<void(ecs::Entity, SaveSkinnedState& io_state)> capture_animation_state;
 
+    // Optional: capture AiSystem Blackboard, BT memory, and perception memories.
+    std::function<void(ecs::Entity, SaveAiAgentState& io_state)> capture_ai_state;
+
     // Optional: capture physics solver warm-start contact cache mapped to persistent EntityId pairs.
     std::function<void(std::vector<SavePhysicsManifold>& out_manifolds)> capture_physics_manifolds;
 };
@@ -408,6 +475,9 @@ struct SaveRestoreHooks {
 
     // Optional: sync AudioSystem voice state after restoring AudioSourceComponent.
     std::function<void(ecs::Entity, const SaveAudioState&)> restore_audio_state;
+
+    // Optional: restore AiSystem Blackboard, BT memory, and perception memories (called after all entities exist).
+    std::function<void(ecs::Entity, const SaveAiAgentState&)> restore_ai_state;
 
     // Optional: restore physics solver warm-start contact manifolds after all bodies are synced.
     std::function<void(std::span<const SavePhysicsManifold>)> restore_physics_manifolds;

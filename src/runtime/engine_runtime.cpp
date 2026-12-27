@@ -114,13 +114,20 @@ struct EngineRuntime::StagedSubsystems {
         animation::CompiledAnimGraph compiled{};
     };
 
+    struct StagedBehaviorTree {
+        std::string uri;
+        ai::BehaviorTreeAsset asset{};
+    };
+
     std::vector<StagedSkeleton> skeletons;
     std::vector<StagedAudioClip> audio_clips;
     std::vector<StagedAudioStream> audio_streams;
     std::vector<StagedScript> scripts;
     std::vector<StagedMaterialGraph> custom_materials;
     std::vector<StagedAnimGraph> anim_graphs;
+    std::vector<StagedBehaviorTree> behavior_trees;
     bool need_audio = false;
+    bool need_ai = false;
 
     std::unique_ptr<animation::AnimationSystem> pending_anim;
     std::unique_ptr<audio::AudioSystem> pending_audio;
@@ -168,9 +175,11 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     std::unordered_map<std::string, bool> seen_scripts;
     std::unordered_set<std::string> seen_materials;
     std::unordered_set<std::string> seen_anim_graphs;
+    std::unordered_set<std::string> seen_behavior_trees;
 
     bool has_audio_binding = false;
     bool has_script_binding = false;
+    bool has_ai_binding = false;
 
     for (const scene::SceneEntity& se : doc.entities) {
         if (!se.material_graph_uri.empty() && seen_materials.insert(se.material_graph_uri).second) {
@@ -348,9 +357,26 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                 }
             }
         }
+        if (config_.enable_ai && se.ai_agent) {
+            has_ai_binding = true;
+            if (!se.ai_agent->behavior_tree_uri.empty() &&
+                seen_behavior_trees.insert(se.ai_agent->behavior_tree_uri).second) {
+                const std::filesystem::path btp = resolve_uri_path(
+                    se.ai_agent->behavior_tree_uri, base_dir, assets_.asset_database());
+                auto bt_res = ai::load_stbt(btp);
+                if (!bt_res) {
+                    return std::unexpected(bt_res.error());
+                }
+                staged.behavior_trees.push_back(StagedSubsystems::StagedBehaviorTree{
+                    se.ai_agent->behavior_tree_uri,
+                    std::move(*bt_res)
+                });
+            }
+        }
     }
 
     staged.need_audio = config_.enable_audio || has_audio_binding || has_script_binding;
+    staged.need_ai = config_.enable_ai && has_ai_binding;
 
     if (initialize_missing_systems) {
         if (!staged.skeletons.empty() && !anim_) {
@@ -588,6 +614,67 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
     } else if (scripts_) {
         scripts_->clear();
         scripts_.reset();
+    }
+
+    // 3b. AI subsystem (Rank 22 Behavior Trees & Perception)
+    if (staged.need_ai) {
+        if (!ai_) {
+            ai_ = std::make_unique<ai::AiSystem>();
+        }
+        for (auto& sbt : staged.behavior_trees) {
+            if (auto r = ai_->register_behavior_tree(sbt.uri, std::move(sbt.asset)); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+        std::unordered_set<uint64_t> bound_ai_entities;
+        for (const auto& ab : entity_map_.ai_agent_bindings) {
+            if (!ab.uri.empty()) {
+                bound_ai_entities.insert(ab.entity.packed());
+                const uint64_t btid = assets::AssetRegistry::compute_asset_id(ab.uri);
+                if (auto st = ai_->bind_agent(ab.entity, btid); !st) {
+                    return st;
+                }
+            } else {
+                ai_->unbind_agent(ab.entity);
+            }
+        }
+        if (mode == SceneTransitionMode::ReconcileInPlace) {
+            ai_->reclaim_orphaned_entities(world_);
+            world_.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) {
+                if (!bound_ai_entities.contains(e.packed())) {
+                    ai_->unbind_agent(e);
+                }
+            });
+        }
+        ai_->set_anim_param_callback([this](ecs::Entity agent,
+                                            std::string_view pname,
+                                            animation::AnimGraphParamType ptype,
+                                            float fv,
+                                            int32_t iv,
+                                            bool bv) {
+            if (!anim_) return;
+            if (auto* ag = anim_->get_anim_graph(agent)) {
+                switch (ptype) {
+                    case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
+                    case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
+                    case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
+                    case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
+                }
+            }
+        });
+        if (audio_) {
+            audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
+                if (ai_) {
+                    (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
+                }
+            });
+        }
+    } else if (ai_) {
+        if (audio_) {
+            audio_->set_sound_stimulus_callback(nullptr);
+        }
+        ai_->shutdown();
+        ai_.reset();
     }
 
     // 4. Renderer settings sync (ambient color, bindless textures & Rank 11 advanced lighting auto-enable)
@@ -883,8 +970,13 @@ void EngineRuntime::unload_active_scene() noexcept {
         scripts_.reset();
     }
     if (audio_) {
+        audio_->set_sound_stimulus_callback(nullptr);
         audio_->shutdown();
         audio_.reset();
+    }
+    if (ai_) {
+        ai_->shutdown();
+        ai_.reset();
     }
     if (anim_) {
         anim_->detach_renderer();
@@ -1201,6 +1293,63 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
             }
         }
 
+        // 3b. Bind streamed AI Behavior Trees (Rank 22)
+        if (config_.enable_ai) {
+            std::vector<scene::SceneResourceBinding> ai_list;
+            for (const auto& b : entity_map_.ai_agent_bindings) {
+                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
+                    ai_list.push_back(b);
+                }
+            }
+            if (!ai_list.empty()) {
+                if (!ai_) {
+                    ai_ = std::make_unique<ai::AiSystem>();
+                }
+                for (const auto& b : ai_list) {
+                    if (b.uri.empty()) continue;
+                    const uint64_t btid = assets::AssetRegistry::compute_asset_id(b.uri);
+                    if (!ai_->has_behavior_tree(btid)) {
+                        const std::filesystem::path p = resolve_uri_path(
+                            b.uri, cell_base_dir, assets_.asset_database());
+                        if (auto lr = ai_->load_behavior_tree(b.uri, p); !lr) {
+                            core::log_warn("WorldStreamer",
+                                           "Failed to load streamed behavior tree '{}': {}",
+                                           b.uri, lr.error().message);
+                            continue;
+                        }
+                    }
+                    if (auto st = ai_->bind_agent(b.entity, btid); !st) {
+                        core::log_warn("WorldStreamer",
+                                       "Failed to bind streamed AI agent '{}': {}",
+                                       b.uri, st.error().message);
+                    }
+                }
+                ai_->set_anim_param_callback([this](ecs::Entity agent,
+                                                    std::string_view pname,
+                                                    animation::AnimGraphParamType ptype,
+                                                    float fv,
+                                                    int32_t iv,
+                                                    bool bv) {
+                    if (!anim_) return;
+                    if (auto* ag = anim_->get_anim_graph(agent)) {
+                        switch (ptype) {
+                            case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
+                            case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
+                            case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
+                            case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
+                        }
+                    }
+                });
+                if (audio_) {
+                    audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
+                        if (ai_) {
+                            (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
+                        }
+                    });
+                }
+            }
+        }
+
         // 4. Enable bindless textures on renderer if streamed cell introduced the first texture
         if (renderer_.is_initialized() && assets_.texture_count() > 0 &&
             !renderer_.config().enable_bindless_textures) {
@@ -1222,6 +1371,9 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
             }
             if (anim_) {
                 anim_->unbind_entity(e);
+            }
+            if (ai_) {
+                ai_->unbind_agent(e);
             }
             if (scripts_) {
                 scripts_->unbind_entity(world_, e);
@@ -1436,6 +1588,18 @@ Result<scene::SaveWriteResult> EngineRuntime::save_to_slot(
         }
     };
 
+    hooks.capture_ai_state = [this](ecs::Entity e, scene::SaveAiAgentState& io_state) {
+        if (!ai_) return;
+        auto to_pid = [this](ecs::Entity ent) -> scene::EntityId {
+            if (!ent.is_valid() || !world_.is_alive(ent)) return scene::EntityId{};
+            if (const auto* pid = world_.get<ecs::PersistentIdComponent>(ent)) {
+                return scene::EntityId{pid->hi, pid->lo};
+            }
+            return scene::EntityId{};
+        };
+        ai_->capture_agent_save_state(e, io_state, to_pid);
+    };
+
     auto save_res = scene::capture_save_state(world_, ctx, hooks);
     if (!save_res) {
         return std::unexpected(save_res.error());
@@ -1580,6 +1744,20 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                     rebound_any_skeleton = true;
                 }
             }
+            if (config_.enable_ai && se.ai_agent) {
+                if (!ai_) {
+                    ai_ = std::make_unique<ai::AiSystem>();
+                }
+                if (!se.ai_agent->behavior_tree_uri.empty()) {
+                    const uint64_t btid = assets::AssetRegistry::compute_asset_id(se.ai_agent->behavior_tree_uri);
+                    if (!ai_->has_behavior_tree(btid)) {
+                        const std::filesystem::path btp = resolve_uri_path(
+                            se.ai_agent->behavior_tree_uri, scene_base_dir_, assets_.asset_database());
+                        (void)ai_->load_behavior_tree(se.ai_agent->behavior_tree_uri, btp);
+                    }
+                    (void)ai_->bind_agent(recreated, btid);
+                }
+            }
         }
         staged.mark_committed();
         if (rebound_any_skeleton && anim_ && renderer_.is_initialized()) {
@@ -1636,6 +1814,9 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         if (anim_) {
             anim_->unbind_entity(e);
         }
+        if (ai_) {
+            ai_->unbind_agent(e);
+        }
         if (scripts_) {
             scripts_->unbind_entity(world_, e);
         }
@@ -1667,6 +1848,9 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         }
         if (!se.skinned_mesh && anim_) {
             anim_->unbind_entity(e);
+        }
+        if (!se.ai_agent && ai_) {
+            ai_->unbind_agent(e);
         }
         if (!se.script && scripts_) {
             scripts_->unbind_entity(world_, e);
@@ -1875,6 +2059,19 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         physics_.import_warm_start_cache(raw);
     };
 
+    hooks.restore_ai_state = [this](ecs::Entity e, const scene::SaveAiAgentState& ais) {
+        if (!config_.enable_ai) return;
+        if (!ai_) {
+            ai_ = std::make_unique<ai::AiSystem>();
+        }
+        auto from_pid = [this](scene::EntityId pid) -> ecs::Entity {
+            if (!pid.is_valid()) return ecs::Entity::null();
+            auto it = entity_map_.by_id.find(pid);
+            return (it != entity_map_.by_id.end() && world_.is_alive(it->second)) ? it->second : ecs::Entity::null();
+        };
+        ai_->restore_agent_save_state(e, ais, from_pid);
+    };
+
     auto restore_res = scene::restore_save_state(save, world_, &entity_map_, hooks);
     if (!restore_res) {
         return std::unexpected(restore_res.error());
@@ -1888,6 +2085,33 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     }
     if (anim_) {
         anim_->refresh_ik_and_skin_matrices(world_);
+    }
+    if (ai_) {
+        ai_->perception().clear_pending_sounds();
+        ai_->reclaim_orphaned_entities(world_);
+        ai_->set_anim_param_callback([this](ecs::Entity agent,
+                                            std::string_view pname,
+                                            animation::AnimGraphParamType ptype,
+                                            float fv,
+                                            int32_t iv,
+                                            bool bv) {
+            if (!anim_) return;
+            if (auto* ag = anim_->get_anim_graph(agent)) {
+                switch (ptype) {
+                    case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
+                    case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
+                    case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
+                    case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
+                }
+            }
+        });
+        if (audio_) {
+            audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
+                if (ai_) {
+                    (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
+                }
+            });
+        }
     }
 
     clock_.restore_state(
@@ -2216,6 +2440,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             if (scripts_) {
                 scripts_->update(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), step_dt);
             }
+            if (ai_) {
+                ai_->update(world_, &physics_, crowd_, step_dt);
+            }
             if (hooks_.on_fixed_update) {
                 hooks_.on_fixed_update(*this, step_dt);
             }
@@ -2514,8 +2741,13 @@ void EngineRuntime::shutdown() noexcept {
         scripts_.reset();
     }
     if (audio_) {
+        audio_->set_sound_stimulus_callback(nullptr);
         audio_->shutdown();
         audio_.reset();
+    }
+    if (ai_) {
+        ai_->shutdown();
+        ai_.reset();
     }
     if (anim_) {
         anim_->detach_renderer();

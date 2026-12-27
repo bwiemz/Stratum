@@ -394,6 +394,22 @@ struct TerrainComponent {
     uint64_t synced_physics_revision = 0u;
 };
 
+struct AiAgentComponent {
+    uint64_t bt_asset_id = 0u;
+    float sight_range = 16.0f;
+    float fov_deg = 110.0f;
+    float eye_height = 1.4f;
+    float hearing_range = 18.0f;
+    float hearing_threshold = 0.2f;
+    float memory_duration_sec = 6.0f;
+    uint32_t los_collision_mask = 1u;
+    uint32_t team_id = 1u;
+    Float3 patrol_a{0.0f, 0.0f, 0.0f};
+    Float3 patrol_b{0.0f, 0.0f, 0.0f};
+    bool has_patrol = false;
+    bool enabled = true;
+};
+
 // Cleanly attaches `child` under `parent` (creating HierarchyComponent if needed),
 // unlinking from any previous parent first and preventing self-parenting.
 void attach_child(World& world, Entity child, Entity parent);

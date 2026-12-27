@@ -170,24 +170,28 @@ scene "StratumDemoCitadel" {
     mesh: "proc://sphere"
     material: { albedo: [0.16, 0.88, 0.78, 1.0], metallic: 0.4, roughness: 0.25 }
     nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.6, max_acceleration: 14.0, target: [2.6, 0.0, -0.2] }
+    ai_agent: { behavior_tree: "../ai/sentinel_guard.stbt", sight_range: 14.0, fov_deg: 150.0, eye_height: 0.8, hearing_range: 14.0, hearing_threshold: 0.18, memory_duration: 6.0, patrol_a: [-2.6, 0.0, -0.2], patrol_b: [2.6, 0.0, -0.2] }
   }
   entity "Sentinel_2" {
     pos: [-2.6, 0.45, -1.1], scale: [0.7, 0.9, 0.7]
     mesh: "proc://sphere"
     material: { albedo: [0.22, 0.76, 0.95, 1.0], metallic: 0.4, roughness: 0.25 }
     nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.6, max_acceleration: 14.0, target: [2.6, 0.0, -1.1] }
+    ai_agent: { behavior_tree: "../ai/sentinel_guard.stbt", sight_range: 14.0, fov_deg: 150.0, eye_height: 0.8, hearing_range: 14.0, hearing_threshold: 0.18, memory_duration: 6.0, patrol_a: [-2.6, 0.0, -1.1], patrol_b: [2.6, 0.0, -1.1] }
   }
   entity "Sentinel_3" {
     pos: [2.6, 0.45, -0.2], scale: [0.7, 0.9, 0.7]
     mesh: "proc://sphere"
     material: { albedo: [0.95, 0.72, 0.20, 1.0], metallic: 0.4, roughness: 0.25 }
     nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.6, max_acceleration: 14.0, target: [-2.6, 0.0, -0.2] }
+    ai_agent: { behavior_tree: "../ai/sentinel_guard.stbt", sight_range: 14.0, fov_deg: 150.0, eye_height: 0.8, hearing_range: 14.0, hearing_threshold: 0.18, memory_duration: 6.0, patrol_a: [2.6, 0.0, -0.2], patrol_b: [-2.6, 0.0, -0.2] }
   }
   entity "Sentinel_4" {
     pos: [2.6, 0.45, -1.1], scale: [0.7, 0.9, 0.7]
     mesh: "proc://sphere"
     material: { albedo: [0.96, 0.48, 0.28, 1.0], metallic: 0.4, roughness: 0.25 }
     nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.6, max_acceleration: 14.0, target: [-2.6, 0.0, -1.1] }
+    ai_agent: { behavior_tree: "../ai/sentinel_guard.stbt", sight_range: 14.0, fov_deg: 150.0, eye_height: 0.8, hearing_range: 14.0, hearing_threshold: 0.18, memory_duration: 6.0, patrol_a: [2.6, 0.0, -1.1], patrol_b: [-2.6, 0.0, -1.1] }
   }
 
   # Rank 6 Prefab Instance with Rank 11 Clearcoat Override

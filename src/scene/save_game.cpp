@@ -73,7 +73,8 @@ constexpr uint16_t kCompBitAudioSource         = 1u << 5;
 constexpr uint16_t kCompBitParticleEmitter     = 1u << 6;
 constexpr uint16_t kCompBitNavAgent            = 1u << 7;
 constexpr uint16_t kCompBitScript              = 1u << 8;
-constexpr uint16_t kCompValidMask              = 0x01FFu;
+constexpr uint16_t kCompBitAiAgent             = 1u << 9;
+constexpr uint16_t kCompValidMask              = 0x03FFu;
 
 constexpr uint8_t kCustomTagBool   = 0u;
 constexpr uint8_t kCustomTagInt64  = 1u;
@@ -366,6 +367,21 @@ void canonicalize_save_copy(SaveGameData& data) {
                           return a.reg_idx < b.reg_idx;
                       });
         }
+        if (ent.ai_agent) {
+            std::sort(ent.ai_agent->blackboard.begin(), ent.ai_agent->blackboard.end(),
+                      [](const SaveBlackboardEntry& a, const SaveBlackboardEntry& b) noexcept {
+                          return a.key < b.key;
+                      });
+            std::sort(ent.ai_agent->bt_memory.begin(), ent.ai_agent->bt_memory.end(),
+                      [](const SaveBtNodeMemory& a, const SaveBtNodeMemory& b) noexcept {
+                          return a.node_id < b.node_id;
+                      });
+            std::sort(ent.ai_agent->memories.begin(), ent.ai_agent->memories.end(),
+                      [](const SavePerceivedStimulus& a, const SavePerceivedStimulus& b) noexcept {
+                          if (a.target_id != b.target_id) return a.target_id < b.target_id;
+                          return a.kind < b.kind;
+                      });
+        }
     }
 
     std::sort(data.despawned_entities.begin(), data.despawned_entities.end());
@@ -456,6 +472,7 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
         if (ent.particle_emitter)     comp_mask |= kCompBitParticleEmitter;
         if (ent.nav_agent)            comp_mask |= kCompBitNavAgent;
         if (ent.script)               comp_mask |= kCompBitScript;
+        if (ent.ai_agent)             comp_mask |= kCompBitAiAgent;
         write_u16_le(out, comp_mask);
 
         if (ent.transform) {
@@ -579,6 +596,59 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             write_u32_le(out, static_cast<uint32_t>(sc.native_state.size()));
             if (!sc.native_state.empty()) {
                 out.insert(out.end(), sc.native_state.begin(), sc.native_state.end());
+            }
+        }
+        if (ent.ai_agent) {
+            const auto& ai = *ent.ai_agent;
+            write_u64_le(out, ai.bt_asset_id);
+            write_f32_le(out, ai.sight_range);
+            write_f32_le(out, ai.fov_deg);
+            write_f32_le(out, ai.eye_height);
+            write_f32_le(out, ai.hearing_range);
+            write_f32_le(out, ai.hearing_threshold);
+            write_f32_le(out, ai.memory_duration_sec);
+            write_u32_le(out, ai.los_collision_mask);
+            write_u32_le(out, ai.team_id);
+            write_f3_le(out, ai.patrol_a);
+            write_f3_le(out, ai.patrol_b);
+            write_u8(out, ai.has_patrol ? 1u : 0u);
+            write_u8(out, ai.enabled ? 1u : 0u);
+
+            write_u32_le(out, static_cast<uint32_t>(ai.blackboard.size()));
+            for (const SaveBlackboardEntry& be : ai.blackboard) {
+                write_string_le(out, be.key);
+                write_u8(out, be.value_type);
+                write_u8(out, be.dirty ? 1u : 0u);
+                switch (be.value_type) {
+                    case 1u: write_u8(out, be.bool_val ? 1u : 0u); break;
+                    case 2u: write_u32_le(out, static_cast<uint32_t>(be.int_val)); break;
+                    case 3u: write_f32_le(out, be.float_val); break;
+                    case 4u: write_f3_le(out, be.vec3_val); break;
+                    case 5u: write_entity_id_le(out, be.entity_val); break;
+                    case 6u: write_string_le(out, be.string_val); break;
+                    default: break;
+                }
+            }
+            write_u32_le(out, static_cast<uint32_t>(ai.bt_memory.size()));
+            for (const SaveBtNodeMemory& bm : ai.bt_memory) {
+                write_u32_le(out, bm.node_id);
+                write_u32_le(out, bm.active_child);
+                write_u32_le(out, bm.repeat_done);
+                write_f32_le(out, bm.elapsed_sec);
+                write_f32_le(out, bm.cooldown_remaining);
+                write_u8(out, bm.last_status);
+                write_u8(out, bm.started ? 1u : 0u);
+            }
+            write_u32_le(out, static_cast<uint32_t>(ai.memories.size()));
+            for (const SavePerceivedStimulus& pm : ai.memories) {
+                write_entity_id_le(out, pm.target_id);
+                write_f3_le(out, pm.last_known_pos);
+                write_u8(out, pm.kind);
+                write_f32_le(out, pm.strength);
+                write_f32_le(out, pm.threat_multiplier);
+                write_f32_le(out, pm.threat_score);
+                write_f32_le(out, pm.age_sec);
+                write_u8(out, pm.currently_sensed ? 1u : 0u);
             }
         }
     }
@@ -914,6 +984,92 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 return fail("Truncated native script state bytes");
             }
             ent.script = std::move(sc);
+        }
+        if ((comp_mask & kCompBitAiAgent) != 0u) {
+            SaveAiAgentState ai{};
+            uint32_t bb_count = 0u;
+            uint32_t bt_count = 0u;
+            uint32_t mem_count = 0u;
+            if (!r.read_u64_le(ai.bt_asset_id) ||
+                !r.read_f32_le(ai.sight_range) ||
+                !r.read_f32_le(ai.fov_deg) ||
+                !r.read_f32_le(ai.eye_height) ||
+                !r.read_f32_le(ai.hearing_range) ||
+                !r.read_f32_le(ai.hearing_threshold) ||
+                !r.read_f32_le(ai.memory_duration_sec) ||
+                !r.read_u32_le(ai.los_collision_mask) ||
+                !r.read_u32_le(ai.team_id) ||
+                !r.read_f3_le(ai.patrol_a) ||
+                !r.read_f3_le(ai.patrol_b) ||
+                !r.read_bool(ai.has_patrol) ||
+                !r.read_bool(ai.enabled) ||
+                !r.read_u32_le(bb_count) ||
+                bb_count > kMaxSaveBlackboardEntries) {
+                return fail("Corrupt AiAgentComponent header in save payload");
+            }
+            ai.blackboard.resize(bb_count);
+            for (uint32_t bi = 0u; bi < bb_count; ++bi) {
+                SaveBlackboardEntry& be = ai.blackboard[bi];
+                if (!r.read_string_le(be.key) ||
+                    !r.read_u8(be.value_type) ||
+                    be.value_type > 6u ||
+                    !r.read_bool(be.dirty)) {
+                    return fail("Corrupt Blackboard entry header in save payload");
+                }
+                bool val_ok = true;
+                switch (be.value_type) {
+                    case 0u: break;
+                    case 1u: val_ok = r.read_bool(be.bool_val); break;
+                    case 2u: val_ok = r.read_i32_le(be.int_val); break;
+                    case 3u: val_ok = r.read_f32_le(be.float_val); break;
+                    case 4u: val_ok = r.read_f3_le(be.vec3_val); break;
+                    case 5u: val_ok = r.read_entity_id_le(be.entity_val); break;
+                    case 6u: val_ok = r.read_string_le(be.string_val); break;
+                    default: val_ok = false; break;
+                }
+                if (!val_ok) {
+                    return fail("Corrupt Blackboard entry value in save payload");
+                }
+            }
+            if (!r.read_u32_le(bt_count) ||
+                bt_count > kMaxSaveBtMemory ||
+                !r.has_at_least(bt_count, 22u)) {
+                return fail("Corrupt BT memory count in save payload");
+            }
+            ai.bt_memory.resize(bt_count);
+            for (uint32_t mi = 0u; mi < bt_count; ++mi) {
+                SaveBtNodeMemory& bm = ai.bt_memory[mi];
+                if (!r.read_u32_le(bm.node_id) ||
+                    !r.read_u32_le(bm.active_child) ||
+                    !r.read_u32_le(bm.repeat_done) ||
+                    !r.read_f32_le(bm.elapsed_sec) ||
+                    !r.read_f32_le(bm.cooldown_remaining) ||
+                    !r.read_u8(bm.last_status) ||
+                    !r.read_bool(bm.started)) {
+                    return fail("Corrupt BT memory entry in save payload");
+                }
+            }
+            if (!r.read_u32_le(mem_count) ||
+                mem_count > kMaxSaveAiMemories ||
+                !r.has_at_least(mem_count, 46u)) {
+                return fail("Corrupt AI perception memory count in save payload");
+            }
+            ai.memories.resize(mem_count);
+            for (uint32_t pi = 0u; pi < mem_count; ++pi) {
+                SavePerceivedStimulus& pm = ai.memories[pi];
+                if (!r.read_entity_id_le(pm.target_id) ||
+                    !r.read_f3_le(pm.last_known_pos) ||
+                    !r.read_u8(pm.kind) ||
+                    pm.kind > 1u ||
+                    !r.read_f32_le(pm.strength) ||
+                    !r.read_f32_le(pm.threat_multiplier) ||
+                    !r.read_f32_le(pm.threat_score) ||
+                    !r.read_f32_le(pm.age_sec) ||
+                    !r.read_bool(pm.currently_sensed)) {
+                    return fail("Corrupt AI perception memory entry in save payload");
+                }
+            }
+            ent.ai_agent = std::move(ai);
         }
 
         out.entities.push_back(std::move(ent));
@@ -1726,6 +1882,44 @@ Status validate_save_data(const SaveGameData& data) {
                 }
             }
         }
+        if (ent.ai_agent) {
+            const auto& ai = *ent.ai_agent;
+            if (!is_finite_f(ai.sight_range) || ai.sight_range < 0.0f ||
+                !is_finite_f(ai.fov_deg) || ai.fov_deg <= 0.0f || ai.fov_deg > 360.0f ||
+                !is_finite_f(ai.eye_height) ||
+                !is_finite_f(ai.hearing_range) || ai.hearing_range < 0.0f ||
+                !is_finite_f(ai.hearing_threshold) || ai.hearing_threshold < 0.0f ||
+                !is_finite_f(ai.memory_duration_sec) || ai.memory_duration_sec < 0.0f ||
+                !is_finite_f3(ai.patrol_a) || !is_finite_f3(ai.patrol_b) ||
+                ai.blackboard.size() > kMaxSaveBlackboardEntries ||
+                ai.bt_memory.size() > kMaxSaveBtMemory ||
+                ai.memories.size() > kMaxSaveAiMemories) {
+                return fail("Invalid AiAgent field or bounds exceeded");
+            }
+            for (const SaveBlackboardEntry& be : ai.blackboard) {
+                if (be.key.empty() || be.key.size() > kMaxSaveStringBytes ||
+                    be.value_type > 6u || be.string_val.size() > kMaxSaveStringBytes ||
+                    !is_finite_f(be.float_val) || !is_finite_f3(be.vec3_val)) {
+                    return fail("Invalid Blackboard entry in AiAgent");
+                }
+            }
+            for (const SaveBtNodeMemory& bm : ai.bt_memory) {
+                if (!is_finite_f(bm.elapsed_sec) || bm.elapsed_sec < 0.0f ||
+                    !is_finite_f(bm.cooldown_remaining) || bm.cooldown_remaining < 0.0f ||
+                    bm.last_status > 2u) {
+                    return fail("Invalid BT node memory in AiAgent");
+                }
+            }
+            for (const SavePerceivedStimulus& pm : ai.memories) {
+                if (!is_finite_f3(pm.last_known_pos) || pm.kind > 1u ||
+                    !is_finite_f(pm.strength) || pm.strength < 0.0f ||
+                    !is_finite_f(pm.threat_multiplier) || pm.threat_multiplier < 0.0f ||
+                    !is_finite_f(pm.threat_score) || pm.threat_score < 0.0f ||
+                    !is_finite_f(pm.age_sec) || pm.age_sec < 0.0f) {
+                    return fail("Invalid perception memory in AiAgent");
+                }
+            }
+        }
     }
 
     for (const EntityId& did : data.despawned_entities) {
@@ -2153,6 +2347,72 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jsc.set("native_state_hex", bytes_to_hex(sc.native_state));
             je.set("script", std::move(jsc));
         }
+        if (ent.ai_agent) {
+            const auto& ai = *ent.ai_agent;
+            JsonValue jai = JsonValue::make_object();
+            jai.set("bt_asset_id", u64_to_json(ai.bt_asset_id));
+            jai.set("sight_range", static_cast<double>(canonical_f32(ai.sight_range)));
+            jai.set("fov_deg", static_cast<double>(canonical_f32(ai.fov_deg)));
+            jai.set("eye_height", static_cast<double>(canonical_f32(ai.eye_height)));
+            jai.set("hearing_range", static_cast<double>(canonical_f32(ai.hearing_range)));
+            jai.set("hearing_threshold", static_cast<double>(canonical_f32(ai.hearing_threshold)));
+            jai.set("memory_duration_sec", static_cast<double>(canonical_f32(ai.memory_duration_sec)));
+            jai.set("los_collision_mask", ai.los_collision_mask);
+            jai.set("team_id", ai.team_id);
+            jai.set("patrol_a", f3_to_json(ai.patrol_a));
+            jai.set("patrol_b", f3_to_json(ai.patrol_b));
+            jai.set("has_patrol", ai.has_patrol);
+            jai.set("enabled", ai.enabled);
+
+            JsonValue jbb = JsonValue::make_array();
+            for (const SaveBlackboardEntry& be : ai.blackboard) {
+                JsonValue jb = JsonValue::make_object();
+                jb.set("key", be.key);
+                jb.set("type", static_cast<uint32_t>(be.value_type));
+                jb.set("dirty", be.dirty);
+                switch (be.value_type) {
+                    case 1u: jb.set("val", be.bool_val); break;
+                    case 2u: jb.set("val", static_cast<double>(be.int_val)); break;
+                    case 3u: jb.set("val", static_cast<double>(canonical_f32(be.float_val))); break;
+                    case 4u: jb.set("val", f3_to_json(be.vec3_val)); break;
+                    case 5u: jb.set("val", be.entity_val.is_valid() ? be.entity_val.to_string() : std::string()); break;
+                    case 6u: jb.set("val", be.string_val); break;
+                    default: break;
+                }
+                jbb.push_back(std::move(jb));
+            }
+            jai.set("blackboard", std::move(jbb));
+
+            JsonValue jbt = JsonValue::make_array();
+            for (const SaveBtNodeMemory& bm : ai.bt_memory) {
+                JsonValue jm = JsonValue::make_object();
+                jm.set("node_id", bm.node_id);
+                jm.set("active_child", bm.active_child);
+                jm.set("repeat_done", bm.repeat_done);
+                jm.set("elapsed_sec", static_cast<double>(canonical_f32(bm.elapsed_sec)));
+                jm.set("cooldown_remaining", static_cast<double>(canonical_f32(bm.cooldown_remaining)));
+                jm.set("last_status", static_cast<uint32_t>(bm.last_status));
+                jm.set("started", bm.started);
+                jbt.push_back(std::move(jm));
+            }
+            jai.set("bt_memory", std::move(jbt));
+
+            JsonValue jmem = JsonValue::make_array();
+            for (const SavePerceivedStimulus& pm : ai.memories) {
+                JsonValue jp = JsonValue::make_object();
+                jp.set("target_id", pm.target_id.is_valid() ? pm.target_id.to_string() : std::string());
+                jp.set("last_known_pos", f3_to_json(pm.last_known_pos));
+                jp.set("kind", static_cast<uint32_t>(pm.kind));
+                jp.set("strength", static_cast<double>(canonical_f32(pm.strength)));
+                jp.set("threat_multiplier", static_cast<double>(canonical_f32(pm.threat_multiplier)));
+                jp.set("threat_score", static_cast<double>(canonical_f32(pm.threat_score)));
+                jp.set("age_sec", static_cast<double>(canonical_f32(pm.age_sec)));
+                jp.set("currently_sensed", pm.currently_sensed);
+                jmem.push_back(std::move(jp));
+            }
+            jai.set("memories", std::move(jmem));
+            je.set("ai_agent", std::move(jai));
+        }
 
         jents.push_back(std::move(je));
     }
@@ -2536,6 +2796,106 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
             }
             ent.script = std::move(sc);
         }
+        if (const JsonValue* jai = je.find("ai_agent")) {
+            if (!jai->is_object()) return fail("Invalid JSON ai_agent");
+            SaveAiAgentState ai{};
+            if (!json_to_u64(jai->find("bt_asset_id"), ai.bt_asset_id) ||
+                !json_to_f32(jai->find("sight_range"), ai.sight_range) ||
+                !json_to_f32(jai->find("fov_deg"), ai.fov_deg) ||
+                !json_to_f32(jai->find("eye_height"), ai.eye_height) ||
+                !json_to_f32(jai->find("hearing_range"), ai.hearing_range) ||
+                !json_to_f32(jai->find("hearing_threshold"), ai.hearing_threshold) ||
+                !json_to_f32(jai->find("memory_duration_sec"), ai.memory_duration_sec) ||
+                !json_to_u32(jai->find("los_collision_mask"), ai.los_collision_mask) ||
+                !json_to_u32(jai->find("team_id"), ai.team_id) ||
+                !json_to_f3(jai->find("patrol_a"), ai.patrol_a) ||
+                !json_to_f3(jai->find("patrol_b"), ai.patrol_b) ||
+                !json_to_bool(jai->find("has_patrol"), ai.has_patrol) ||
+                !json_to_bool(jai->find("enabled"), ai.enabled)) {
+                return fail("Invalid base fields in JSON ai_agent");
+            }
+            if (const JsonValue* jbb = jai->find("blackboard")) {
+                if (!jbb->is_array() || jbb->array_val.size() > kMaxSaveBlackboardEntries) {
+                    return fail("Invalid JSON ai_agent.blackboard");
+                }
+                ai.blackboard.reserve(jbb->array_val.size());
+                for (const JsonValue& jb : jbb->array_val) {
+                    if (!jb.is_object()) return fail("blackboard entry must be object");
+                    SaveBlackboardEntry be{};
+                    uint32_t vtype = 0u;
+                    if (!json_to_str(jb.find("key"), be.key) ||
+                        !json_to_u32(jb.find("type"), vtype) || vtype > 6u ||
+                        !json_to_bool(jb.find("dirty"), be.dirty)) {
+                        return fail("Invalid JSON blackboard entry header");
+                    }
+                    be.value_type = static_cast<uint8_t>(vtype);
+                    const JsonValue* jv = jb.find("val");
+                    bool ok = true;
+                    switch (be.value_type) {
+                        case 0u: break;
+                        case 1u: ok = json_to_bool(jv, be.bool_val); break;
+                        case 2u: ok = json_to_i32(jv, be.int_val); break;
+                        case 3u: ok = json_to_f32(jv, be.float_val); break;
+                        case 4u: ok = json_to_f3(jv, be.vec3_val); break;
+                        case 5u: ok = json_to_entity_id(jv, be.entity_val, true); break;
+                        case 6u: ok = json_to_str(jv, be.string_val); break;
+                        default: ok = false; break;
+                    }
+                    if (!ok) return fail("Invalid JSON blackboard entry value");
+                    ai.blackboard.push_back(std::move(be));
+                }
+            }
+            if (const JsonValue* jbt = jai->find("bt_memory")) {
+                if (!jbt->is_array() || jbt->array_val.size() > kMaxSaveBtMemory) {
+                    return fail("Invalid JSON ai_agent.bt_memory");
+                }
+                ai.bt_memory.reserve(jbt->array_val.size());
+                for (const JsonValue& jm : jbt->array_val) {
+                    if (!jm.is_object()) return fail("bt_memory entry must be object");
+                    SaveBtNodeMemory bm{};
+                    uint32_t lst = 0u;
+                    if (!json_to_u32(jm.find("node_id"), bm.node_id) ||
+                        !json_to_u32(jm.find("active_child"), bm.active_child) ||
+                        !json_to_u32(jm.find("repeat_done"), bm.repeat_done) ||
+                        !json_to_f32(jm.find("elapsed_sec"), bm.elapsed_sec) ||
+                        !json_to_f32(jm.find("cooldown_remaining"), bm.cooldown_remaining) ||
+                        !json_to_u32(jm.find("last_status"), lst) || lst > 2u ||
+                        !json_to_bool(jm.find("started"), bm.started)) {
+                        return fail("Invalid JSON bt_memory entry");
+                    }
+                    bm.last_status = static_cast<uint8_t>(lst);
+                    ai.bt_memory.push_back(bm);
+                }
+            }
+            if (const JsonValue* jmem = jai->find("memories")) {
+                if (!jmem->is_array() || jmem->array_val.size() > kMaxSaveAiMemories) {
+                    return fail("Invalid JSON ai_agent.memories");
+                }
+                ai.memories.reserve(jmem->array_val.size());
+                for (const JsonValue& jp : jmem->array_val) {
+                    if (!jp.is_object()) return fail("ai memory entry must be object");
+                    SavePerceivedStimulus pm{};
+                    uint32_t kind = 0u;
+                    if (!json_to_entity_id(jp.find("target_id"), pm.target_id, true) ||
+                        !json_to_f3(jp.find("last_known_pos"), pm.last_known_pos) ||
+                        !json_to_u32(jp.find("kind"), kind) || kind > 1u ||
+                        !json_to_f32(jp.find("strength"), pm.strength) ||
+                        !json_to_f32(jp.find("threat_score"), pm.threat_score) ||
+                        !json_to_f32(jp.find("age_sec"), pm.age_sec) ||
+                        !json_to_bool(jp.find("currently_sensed"), pm.currently_sensed)) {
+                        return fail("Invalid JSON ai memory entry");
+                    }
+                    if (const JsonValue* tm = jp.find("threat_multiplier")) {
+                        if (!json_to_f32(tm, pm.threat_multiplier)) {
+                            return fail("Invalid JSON ai memory threat_multiplier");
+                        }
+                    }
+                    pm.kind = static_cast<uint8_t>(kind);
+                    ai.memories.push_back(pm);
+                }
+            }
+            ent.ai_agent = std::move(ai);
+        }
 
         out.entities.push_back(std::move(ent));
     }
@@ -2686,6 +3046,7 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
     world.each<ecs::ParticleEmitterComponent>([&](ecs::Entity e, const ecs::ParticleEmitterComponent&) { collect_entity(e); });
     world.each<ecs::NavAgentComponent>([&](ecs::Entity e, const ecs::NavAgentComponent&) { collect_entity(e); });
     world.each<ecs::ScriptComponent>([&](ecs::Entity e, const ecs::ScriptComponent&) { collect_entity(e); });
+    world.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) { collect_entity(e); });
 
     // Resolve unique EntityIds for all collected entities first so parent_id resolution works.
     std::unordered_map<uint64_t, EntityId> packed_to_id;
@@ -2876,6 +3237,27 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
             snap.script = std::move(scs);
         }
 
+        if (const auto* ai = world.get<ecs::AiAgentComponent>(e)) {
+            SaveAiAgentState ais{};
+            ais.bt_asset_id = ai->bt_asset_id;
+            ais.sight_range = ai->sight_range;
+            ais.fov_deg = ai->fov_deg;
+            ais.eye_height = ai->eye_height;
+            ais.hearing_range = ai->hearing_range;
+            ais.hearing_threshold = ai->hearing_threshold;
+            ais.memory_duration_sec = ai->memory_duration_sec;
+            ais.los_collision_mask = ai->los_collision_mask;
+            ais.team_id = ai->team_id;
+            ais.patrol_a = ai->patrol_a;
+            ais.patrol_b = ai->patrol_b;
+            ais.has_patrol = ai->has_patrol;
+            ais.enabled = ai->enabled;
+            if (hooks.capture_ai_state) {
+                hooks.capture_ai_state(e, ais);
+            }
+            snap.ai_agent = std::move(ais);
+        }
+
         save.entities.push_back(std::move(snap));
     }
 
@@ -2941,6 +3323,7 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
     world.each<ecs::ParticleEmitterComponent>([&](ecs::Entity e, const ecs::ParticleEmitterComponent&) { index_live(e); });
     world.each<ecs::NavAgentComponent>([&](ecs::Entity e, const ecs::NavAgentComponent&) { index_live(e); });
     world.each<ecs::ScriptComponent>([&](ecs::Entity e, const ecs::ScriptComponent&) { index_live(e); });
+    world.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) { index_live(e); });
 
     if (entity_map) {
         for (const auto& [eid, ent] : entity_map->by_id) {
@@ -3062,6 +3445,9 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
         }
         if (!se.script && world.has<ecs::ScriptComponent>(target)) {
             world.remove_component<ecs::ScriptComponent>(target);
+        }
+        if (!se.ai_agent && world.has<ecs::AiAgentComponent>(target)) {
+            world.remove_component<ecs::AiAgentComponent>(target);
         }
 
         if (se.has_mesh_renderer) {
@@ -3241,6 +3627,38 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
                 sc.script_id = se.script->script_id;
                 sc.enabled = se.script->enabled;
                 world.add_component(target, sc);
+            }
+        }
+
+        if (se.ai_agent) {
+            ecs::AiAgentComponent ai{};
+            if (const auto* prev_ai = world.get<ecs::AiAgentComponent>(target)) {
+                ai = *prev_ai;
+            }
+            ai.bt_asset_id = se.ai_agent->bt_asset_id;
+            ai.sight_range = se.ai_agent->sight_range;
+            ai.fov_deg = se.ai_agent->fov_deg;
+            ai.eye_height = se.ai_agent->eye_height;
+            ai.hearing_range = se.ai_agent->hearing_range;
+            ai.hearing_threshold = se.ai_agent->hearing_threshold;
+            ai.memory_duration_sec = se.ai_agent->memory_duration_sec;
+            ai.los_collision_mask = se.ai_agent->los_collision_mask;
+            ai.team_id = se.ai_agent->team_id;
+            ai.patrol_a = se.ai_agent->patrol_a;
+            ai.patrol_b = se.ai_agent->patrol_b;
+            ai.has_patrol = se.ai_agent->has_patrol;
+            ai.enabled = se.ai_agent->enabled;
+            world.add_component(target, ai);
+        }
+    }
+
+    // 2b. Restore AI subsystem runtime state (Blackboard/BT/Perception) now that all saved entities exist.
+    if (hooks.restore_ai_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.ai_agent) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                hooks.restore_ai_state(it->second, *se.ai_agent);
             }
         }
     }

@@ -288,6 +288,12 @@ Status verify_entity_external_deps(const SceneEntity& se,
         }
     }
 
+    if (se.ai_agent && !se.ai_agent->behavior_tree_uri.empty()) {
+        if (auto st = verify_readable_file(se.ai_agent->behavior_tree_uri, base_dir, "behavior_tree", db); !st) {
+            return st;
+        }
+    }
+
     return {};
 }
 
@@ -885,6 +891,41 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.remove_component<ecs::NavAgentComponent>(target);
     }
 
+    if (se.ai_agent) {
+        ecs::AiAgentComponent ai{};
+        if (const auto* old_ai = world.get<ecs::AiAgentComponent>(target)) {
+            ai = *old_ai;
+        }
+        ai.bt_asset_id = se.ai_agent->behavior_tree_uri.empty()
+            ? 0u
+            : assets::AssetRegistry::compute_asset_id(se.ai_agent->behavior_tree_uri);
+        ai.sight_range = se.ai_agent->sight_range;
+        ai.fov_deg = se.ai_agent->fov_deg;
+        ai.eye_height = se.ai_agent->eye_height;
+        ai.hearing_range = se.ai_agent->hearing_range;
+        ai.hearing_threshold = se.ai_agent->hearing_threshold;
+        ai.memory_duration_sec = se.ai_agent->memory_duration_sec;
+        ai.los_collision_mask = se.ai_agent->los_collision_mask;
+        ai.team_id = se.ai_agent->team_id;
+        ai.patrol_a = se.ai_agent->patrol_a;
+        ai.patrol_b = se.ai_agent->patrol_b;
+        ai.has_patrol = se.ai_agent->has_patrol;
+        ai.enabled = se.ai_agent->enabled;
+        world.add_component(target, ai);
+
+        if (out_bindings) {
+            out_bindings->ai_agent_bindings.push_back(SceneResourceBinding{
+                target,
+                se.ai_agent->behavior_tree_uri,
+                se.name,
+                se.ai_agent->sight_range,
+                se.ai_agent->enabled
+            });
+        }
+    } else if (world.has<ecs::AiAgentComponent>(target)) {
+        world.remove_component<ecs::AiAgentComponent>(target);
+    }
+
     if (se.nav_obstacle) {
         ecs::NavObstacleComponent no{};
         if (const auto* old_no = world.get<ecs::NavObstacleComponent>(target)) {
@@ -1353,6 +1394,7 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
     entity_map.script_bindings.clear();
     entity_map.material_graph_bindings.clear();
     entity_map.anim_graph_bindings.clear();
+    entity_map.ai_agent_bindings.clear();
 
     for (size_t i = 0; i < n_incoming; ++i) {
         const SceneEntity& se = expanded_doc_.entities[i];

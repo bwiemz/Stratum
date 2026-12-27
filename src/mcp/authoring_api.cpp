@@ -279,6 +279,7 @@ std::string_view memory_tag_name(MemoryTag tag) noexcept {
         case MemoryTag::Navigation: return "Navigation";
         case MemoryTag::Particles: return "Particles";
         case MemoryTag::Terrain: return "Terrain";
+        case MemoryTag::AI: return "AI";
         case MemoryTag::Count: return "Count";
     }
     return "Unknown";
@@ -643,6 +644,52 @@ Status parse_nav_agent_patch(scene::SceneNavAgent& na, const JsonValue& j) {
     }
     if (const auto* v = j.find("enabled")) {
         if (!try_get_bool(v, na.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid nav_agent.enabled"));
+    }
+    return {};
+}
+
+Status parse_ai_agent_patch(scene::SceneAiAgent& ai, const JsonValue& j) {
+    if (!j.is_object()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "ai_agent must be an object"));
+    if (const auto* v = j.find("behavior_tree")) {
+        if (!try_get_str(v, ai.behavior_tree_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.behavior_tree"));
+    }
+    if (const auto* v = j.find("sight_range")) {
+        if (!try_get_f32(v, ai.sight_range) || ai.sight_range < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.sight_range"));
+    }
+    if (const auto* v = j.find("fov_deg")) {
+        if (!try_get_f32(v, ai.fov_deg) || ai.fov_deg <= 0.0f || ai.fov_deg > 360.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.fov_deg"));
+    }
+    if (const auto* v = j.find("eye_height")) {
+        if (!try_get_f32(v, ai.eye_height)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.eye_height"));
+    }
+    if (const auto* v = j.find("hearing_range")) {
+        if (!try_get_f32(v, ai.hearing_range) || ai.hearing_range < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.hearing_range"));
+    }
+    if (const auto* v = j.find("hearing_threshold")) {
+        if (!try_get_f32(v, ai.hearing_threshold) || ai.hearing_threshold < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.hearing_threshold"));
+    }
+    if (const auto* v = j.find("memory_duration")) {
+        if (!try_get_f32(v, ai.memory_duration_sec) || ai.memory_duration_sec < 0.0f) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.memory_duration"));
+    }
+    if (const auto* v = j.find("los_mask")) {
+        if (!try_get_u32(v, ai.los_collision_mask)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.los_mask"));
+    }
+    if (const auto* v = j.find("team")) {
+        if (!try_get_u32(v, ai.team_id)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.team"));
+    }
+    if (const auto* v = j.find("patrol_a")) {
+        if (!try_get_float3(v, ai.patrol_a)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.patrol_a"));
+        ai.has_patrol = true;
+    }
+    if (const auto* v = j.find("patrol_b")) {
+        if (!try_get_float3(v, ai.patrol_b)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.patrol_b"));
+        ai.has_patrol = true;
+    }
+    if (const auto* v = j.find("has_patrol")) {
+        if (!try_get_bool(v, ai.has_patrol)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.has_patrol"));
+    }
+    if (const auto* v = j.find("enabled")) {
+        if (!try_get_bool(v, ai.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid ai_agent.enabled"));
     }
     return {};
 }
@@ -1046,6 +1093,10 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         if (!e.nav_agent) e.nav_agent = scene::SceneNavAgent{};
         return parse_nav_agent_patch(*e.nav_agent, val);
     }
+    if (field == "ai_agent") {
+        if (!e.ai_agent) e.ai_agent = scene::SceneAiAgent{};
+        return parse_ai_agent_patch(*e.ai_agent, val);
+    }
     if (field == "nav_obstacle") {
         if (!e.nav_obstacle) e.nav_obstacle = scene::SceneNavObstacle{};
         return parse_nav_obstacle_patch(*e.nav_obstacle, val);
@@ -1081,6 +1132,12 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         JsonValue wrap = JsonValue::make_object();
         wrap.set(field.substr(10), val);
         return parse_nav_agent_patch(*e.nav_agent, wrap);
+    }
+    if (field.starts_with("ai_agent.")) {
+        if (!e.ai_agent) e.ai_agent = scene::SceneAiAgent{};
+        JsonValue wrap = JsonValue::make_object();
+        wrap.set(field.substr(9), val);
+        return parse_ai_agent_patch(*e.ai_agent, wrap);
     }
     if (field.starts_with("nav_obstacle.")) {
         if (!e.nav_obstacle) e.nav_obstacle = scene::SceneNavObstacle{};
@@ -1140,6 +1197,7 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "physics") return e.physics.has_value();
     if (comp == "character_controller") return e.character_controller.has_value();
     if (comp == "nav_agent") return e.nav_agent.has_value();
+    if (comp == "ai_agent") return e.ai_agent.has_value();
     if (comp == "nav_obstacle") return e.nav_obstacle.has_value();
     if (comp == "particle_emitter") return e.particle_emitter.has_value();
     if (comp == "terrain") return e.terrain.has_value();
@@ -1160,6 +1218,7 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.physics) arr.push_back("physics");
     if (e.character_controller) arr.push_back("character_controller");
     if (e.nav_agent) arr.push_back("nav_agent");
+    if (e.ai_agent) arr.push_back("ai_agent");
     if (e.nav_obstacle) arr.push_back("nav_obstacle");
     if (e.particle_emitter) arr.push_back("particle_emitter");
     if (e.terrain) arr.push_back("terrain");
@@ -1546,6 +1605,7 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.physics != e.physics) fields.push_back("physics");
             if (prev.character_controller != e.character_controller) fields.push_back("character_controller");
             if (prev.nav_agent != e.nav_agent) fields.push_back("nav_agent");
+            if (prev.ai_agent != e.ai_agent) fields.push_back("ai_agent");
             if (prev.nav_obstacle != e.nav_obstacle) fields.push_back("nav_obstacle");
             if (prev.particle_emitter != e.particle_emitter) fields.push_back("particle_emitter");
             if (prev.terrain != e.terrain) fields.push_back("terrain");
@@ -1817,6 +1877,9 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             } else if (comp == "nav_agent") {
                 if (!target->nav_agent) target->nav_agent = scene::SceneNavAgent{};
                 if (auto st = parse_nav_agent_patch(*target->nav_agent, data); !st) return std::unexpected(st.error());
+            } else if (comp == "ai_agent") {
+                if (!target->ai_agent) target->ai_agent = scene::SceneAiAgent{};
+                if (auto st = parse_ai_agent_patch(*target->ai_agent, data); !st) return std::unexpected(st.error());
             } else if (comp == "nav_obstacle") {
                 if (!target->nav_obstacle) target->nav_obstacle = scene::SceneNavObstacle{};
                 if (auto st = parse_nav_obstacle_patch(*target->nav_obstacle, data); !st) return std::unexpected(st.error());
@@ -1963,6 +2026,7 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             else if (comp == "physics") target->physics.reset();
             else if (comp == "character_controller") target->character_controller.reset();
             else if (comp == "nav_agent") target->nav_agent.reset();
+            else if (comp == "ai_agent") target->ai_agent.reset();
             else if (comp == "nav_obstacle") target->nav_obstacle.reset();
             else if (comp == "particle_emitter") target->particle_emitter.reset();
             else if (comp == "terrain") target->terrain.reset();
@@ -2504,7 +2568,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
         p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
         p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
-        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|skeleton|audio|script|network)"));
+        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|skeleton|audio|script|network|ai_agent)"));
         p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
         p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
         p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
@@ -3662,6 +3726,23 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             nj.set("has_target", nac->has_target);
             nj.set("enabled", nac->enabled);
             ej.set("nav_agent", std::move(nj));
+        }
+        if (const auto* aic = w.get<ecs::AiAgentComponent>(e)) {
+            JsonValue aij = JsonValue::make_object();
+            aij.set("bt_asset_id", aic->bt_asset_id);
+            aij.set("sight_range", aic->sight_range);
+            aij.set("fov_deg", aic->fov_deg);
+            aij.set("eye_height", aic->eye_height);
+            aij.set("hearing_range", aic->hearing_range);
+            aij.set("hearing_threshold", aic->hearing_threshold);
+            aij.set("memory_duration_sec", aic->memory_duration_sec);
+            aij.set("los_collision_mask", aic->los_collision_mask);
+            aij.set("team_id", aic->team_id);
+            aij.set("patrol_a", float3_to_json(aic->patrol_a));
+            aij.set("patrol_b", float3_to_json(aic->patrol_b));
+            aij.set("has_patrol", aic->has_patrol);
+            aij.set("enabled", aic->enabled);
+            ej.set("ai_agent", std::move(aij));
         }
         if (const auto* noc = w.get<ecs::NavObstacleComponent>(e)) {
             JsonValue oj = JsonValue::make_object();

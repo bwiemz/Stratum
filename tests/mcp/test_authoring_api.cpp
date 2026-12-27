@@ -920,6 +920,110 @@ scene "McpAnimScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(mcp_ai_agent_query_patch_diff_and_runtime_inspect) {
+    TempDir tmp("mcp_ai_agent");
+    fs::create_directories(tmp.path / "scenes");
+    fs::create_directories(tmp.path / "ai");
+
+    {
+        std::ofstream ofs(tmp.path / "ai" / "patrol.stbt", std::ios::binary | std::ios::trunc);
+        ofs << R"(behavior_tree "Patrol" {
+  version: 1
+  root: 1
+  node 1 "W" { kind: Wait, duration: 0.1 }
+}
+)";
+    }
+    const fs::path scene_path = tmp.path / "scenes" / "ai_test.stscene";
+    {
+        std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+        ofs << R"stscene(scene "AiMcpTest" {
+  version: 2
+  camera "MainCamera" { pos: [0, 3, 6], look_at: [0, 0, 0], fov: 60, primary: true }
+  entity "Sentry" {
+    pos: [0, 0, 0]
+    mesh: "proc://sphere"
+  }
+}
+)stscene";
+    }
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. Add ai_agent component via scene.patch + set sight_range
+        JsonValue patch_args = JsonValue::make_object();
+        JsonValue ops = JsonValue::make_array();
+        {
+            JsonValue op = JsonValue::make_object();
+            op.set("op", "add_component");
+            op.set("entity", "Sentry");
+            op.set("component", "ai_agent");
+            JsonValue data = JsonValue::make_object();
+            data.set("behavior_tree", "../ai/patrol.stbt");
+            data.set("sight_range", 20.0);
+            data.set("fov_deg", 120.0);
+            op.set("data", std::move(data));
+            ops.push_back(std::move(op));
+        }
+        {
+            JsonValue op = JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", "Sentry");
+            op.set("field", "ai_agent.hearing_range");
+            op.set("value", 24.0);
+            ops.push_back(std::move(op));
+        }
+        patch_args.set("ops", std::move(ops));
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", patch_args).has_value());
+
+        // 2. scene.query filters by component: "ai_agent"
+        JsonValue qargs = JsonValue::make_object();
+        qargs.set("component", "ai_agent");
+        auto qres = sess.call_tool("scene.query", qargs);
+        STRATUM_EXPECT_TRUE(qres.has_value());
+        if (qres) {
+            const auto* ents = qres->find("entities");
+            STRATUM_EXPECT_TRUE(ents != nullptr && ents->is_array() && ents->array_val.size() == 1u);
+            if (ents && ents->array_val.size() == 1u) {
+                const auto* ai = ents->array_val[0].find("ai_agent");
+                STRATUM_EXPECT_TRUE(ai != nullptr && ai->is_object());
+                if (ai) {
+                    const auto* bt = ai->find("behavior_tree");
+                    STRATUM_EXPECT_TRUE(bt != nullptr && bt->is_string() && bt->string_val == "../ai/patrol.stbt");
+                }
+            }
+        }
+
+        // 3. scene.diff reports ai_agent changed
+        JsonValue dargs = JsonValue::make_object();
+        dargs.set("against", "disk");
+        auto dres = sess.call_tool("scene.diff", dargs);
+        STRATUM_EXPECT_TRUE(dres.has_value());
+        if (dres) {
+            STRATUM_EXPECT_TRUE(scene::dump_json(*dres).find("ai_agent") != std::string::npos);
+        }
+
+        // 4. runtime.inspect reports live ECS AiAgentComponent + MemoryTag::AI
+        auto ires = sess.call_tool("runtime.inspect", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(ires.has_value());
+        if (ires) {
+            const std::string dumped = scene::dump_json(*ires);
+            STRATUM_EXPECT_TRUE(dumped.find("\"ai_agent\"") != std::string::npos);
+            STRATUM_EXPECT_TRUE(dumped.find("\"hearing_range\": 24") != std::string::npos);
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

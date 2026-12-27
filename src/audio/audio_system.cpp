@@ -72,6 +72,7 @@ void AudioSystem::shutdown() noexcept {
     uri_to_id_.clear();
     prev_entity_positions_.clear();
     ecs_voices_.clear();
+    on_sound_stimulus_ = nullptr;
 
     initialized_ = false;
     headless_ = false;
@@ -195,15 +196,19 @@ VoiceHandle AudioSystem::play_clip(ClipId clip_id,
     if (!clip) {
         return kInvalidVoice;
     }
-    return mixer_.play_clip(clip,
-                            volume,
-                            pitch,
-                            looping,
-                            spatial,
-                            position,
-                            velocity,
-                            min_distance,
-                            max_distance);
+    const VoiceHandle vh = mixer_.play_clip(clip,
+                                            volume,
+                                            pitch,
+                                            looping,
+                                            spatial,
+                                            position,
+                                            velocity,
+                                            min_distance,
+                                            max_distance);
+    if (vh != kInvalidVoice && spatial && volume > 0.0f && on_sound_stimulus_) {
+        on_sound_stimulus_(position, volume, "audio_clip");
+    }
+    return vh;
 }
 
 Result<VoiceHandle> AudioSystem::play_stream(const std::filesystem::path& wav_path,
@@ -246,6 +251,9 @@ Result<VoiceHandle> AudioSystem::play_stream(const std::filesystem::path& wav_pa
         .handle = handle,
         .source = std::move(src),
     });
+    if (spatial && volume > 0.0f && on_sound_stimulus_) {
+        on_sound_stimulus_(position, volume, "audio_stream");
+    }
     return handle;
 }
 

@@ -81,6 +81,7 @@ set(_stratum_subdirs
     src/physics
     src/nav
     src/animation
+    src/ai
     src/audio
     src/scripting
     src/network
@@ -104,6 +105,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/physics
         src/nav
         src/animation
+        src/ai
         src/audio
         src/scripting
         src/network
@@ -128,6 +130,7 @@ list(APPEND _stratum_subdirs
     tests/physics
     tests/nav
     tests/animation
+    tests/ai
     tests/audio
     tests/scripting
     tests/network

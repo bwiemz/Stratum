@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -88,6 +89,12 @@ public:
     [[nodiscard]] AudioMixer& mixer() noexcept { return mixer_; }
     [[nodiscard]] const AudioMixer& mixer() const noexcept { return mixer_; }
 
+    // Optional spatial sound stimulus hook (e.g. bridging spatial AudioSystem playback -> AiSystem Hearing).
+    using SoundStimulusCallback = std::function<void(Vec3 position, float loudness, std::string_view tag)>;
+    void set_sound_stimulus_callback(SoundStimulusCallback cb) noexcept {
+        on_sound_stimulus_ = std::move(cb);
+    }
+
 private:
     struct StreamVoiceEntry {
         VoiceHandle handle = kInvalidVoice;
@@ -114,6 +121,7 @@ private:
     std::vector<StreamVoiceEntry> active_streams_;
     std::unordered_map<uint64_t, Vec3> prev_entity_positions_;
     std::unordered_map<uint64_t, VoiceHandle> ecs_voices_;
+    SoundStimulusCallback on_sound_stimulus_;
 };
 
 } // namespace stratum::audio

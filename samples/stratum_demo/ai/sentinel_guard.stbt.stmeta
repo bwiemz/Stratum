@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "beb2788b-8db7-4e25-b32c-2881bf4d7102",
+  "source_path": "ai/sentinel_guard.stbt",
+  "asset_type": "behavior_tree",
+  "content_hash": "2c2a3fdb87e71f39",
+  "settings_hash": "af63c64c8601c72a",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

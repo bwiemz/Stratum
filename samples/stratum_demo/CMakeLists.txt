@@ -23,6 +23,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/assets"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/materials"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/animations"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:stratum_demo>/ai"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/scenes/citadel.stscene"
         "$<TARGET_FILE_DIR:stratum_demo>/scenes/citadel.stscene"
@@ -47,5 +48,8 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/animations/guardian.stanim"
         "$<TARGET_FILE_DIR:stratum_demo>/animations/guardian.stanim"
-    COMMENT "Copying Stratum Demo scene, outposts partition, prefabs, materials, animations, and assets to executable directory"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/ai/sentinel_guard.stbt"
+        "$<TARGET_FILE_DIR:stratum_demo>/ai/sentinel_guard.stbt"
+    COMMENT "Copying Stratum Demo scene, outposts partition, prefabs, materials, animations, AI trees, and assets to executable directory"
 )

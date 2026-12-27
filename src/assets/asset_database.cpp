@@ -117,7 +117,7 @@ std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::pat
     const std::string& src = *text_res;
     static constexpr std::string_view kKeys[] = {
         "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base",
-        "material_graph", "anim_graph", "texture", "texture_uri"
+        "material_graph", "anim_graph", "behavior_tree", "texture", "texture_uri"
     };
 
     size_t i = 0;

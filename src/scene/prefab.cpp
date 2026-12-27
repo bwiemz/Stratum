@@ -85,6 +85,9 @@ void rebase_entity_uris(SceneEntity& e,
     if (e.script) {
         e.script->uri = rebase_relative_uri(e.script->uri, from_dir, to_dir);
     }
+    if (e.ai_agent && !e.ai_agent->behavior_tree_uri.empty()) {
+        e.ai_agent->behavior_tree_uri = rebase_relative_uri(e.ai_agent->behavior_tree_uri, from_dir, to_dir);
+    }
     if (e.particle_emitter && !e.particle_emitter->texture_uri.empty()) {
         e.particle_emitter->texture_uri = rebase_relative_uri(e.particle_emitter->texture_uri, from_dir, to_dir);
     }
@@ -822,11 +825,13 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
              ov.field_path == "script.uri" ||
              ov.field_path == "skeleton.uri" ||
              ov.field_path == "skeleton.anim_graph" ||
+             ov.field_path == "ai_agent.behavior_tree" ||
              ov.field_path == "particle_emitter.texture_uri")) {
             add_dep(ov.value.string_val);
         } else if (ov.value.is_object()) {
             if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -907,6 +912,14 @@ Status apply_prefab_override(SceneEntity& entity,
             entity.network.reset();
             return {};
         }
+        if (fp == "ai_agent") {
+            entity.ai_agent.reset();
+            return {};
+        }
+        if (fp == "ai_agent.behavior_tree") {
+            if (entity.ai_agent) entity.ai_agent->behavior_tree_uri.clear();
+            return {};
+        }
         return std::unexpected(make_error(ErrorCode::ValidationError,
                                           "Unknown component for remove_component override: " + std::string(fp)));
     }
@@ -969,7 +982,7 @@ Status apply_prefab_override(SceneEntity& entity,
     // Full component object replacement (e.g. field="material", value={...})
     if (fp == "material" || fp == "physics" || fp == "character_controller" ||
         fp == "nav_agent" || fp == "nav_obstacle" || fp == "particle_emitter" ||
-        fp == "audio" || fp == "script" || fp == "skeleton" || fp == "network") {
+        fp == "audio" || fp == "script" || fp == "skeleton" || fp == "network" || fp == "ai_agent") {
         JsonValue wrapper = JsonValue::make_object();
         wrapper.set("name", entity.name.empty() ? std::string("_") : entity.name);
         wrapper.set(fp, ov.value);
@@ -988,6 +1001,7 @@ Status apply_prefab_override(SceneEntity& entity,
         else if (fp == "script") entity.script = parsed->script;
         else if (fp == "skeleton") entity.skeleton = parsed->skeleton;
         else if (fp == "network") entity.network = parsed->network;
+        else if (fp == "ai_agent") entity.ai_agent = parsed->ai_agent;
         return {};
     }
 
@@ -1283,6 +1297,96 @@ Status apply_prefab_override(SceneEntity& entity,
             return {};
         }
         return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown nav_agent override field: " + std::string(fp)));
+    }
+
+    // AiAgent subfields
+    if (fp.starts_with("ai_agent.")) {
+        if (!entity.ai_agent) entity.ai_agent = SceneAiAgent{};
+        const std::string_view sub = fp.substr(9);
+        if (sub == "behavior_tree") {
+            if (!ov.value.is_string()) return std::unexpected(make_error(ErrorCode::ValidationError, "Expected string ai_agent.behavior_tree"));
+            entity.ai_agent->behavior_tree_uri = maybe_rebase(ov.value.string_val);
+            return {};
+        }
+        if (sub == "sight_range") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->sight_range = *r;
+            return {};
+        }
+        if (sub == "fov_deg") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->fov_deg = *r;
+            return {};
+        }
+        if (sub == "eye_height") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->eye_height = *r;
+            return {};
+        }
+        if (sub == "hearing_range") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->hearing_range = *r;
+            return {};
+        }
+        if (sub == "hearing_threshold") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->hearing_threshold = *r;
+            return {};
+        }
+        if (sub == "memory_duration") {
+            auto r = json_val_to_f1(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->memory_duration_sec = *r;
+            return {};
+        }
+        if (sub == "los_mask") {
+            if (!ov.value.is_number() || !std::isfinite(ov.value.number_val) ||
+                ov.value.number_val < 0.0 ||
+                ov.value.number_val > static_cast<double>(std::numeric_limits<uint32_t>::max()) ||
+                std::floor(ov.value.number_val) != ov.value.number_val) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Expected uint32 ai_agent.los_mask"));
+            }
+            entity.ai_agent->los_collision_mask = static_cast<uint32_t>(ov.value.number_val);
+            return {};
+        }
+        if (sub == "team") {
+            if (!ov.value.is_number() || !std::isfinite(ov.value.number_val) ||
+                ov.value.number_val < 0.0 ||
+                ov.value.number_val > static_cast<double>(std::numeric_limits<uint32_t>::max()) ||
+                std::floor(ov.value.number_val) != ov.value.number_val) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Expected uint32 ai_agent.team"));
+            }
+            entity.ai_agent->team_id = static_cast<uint32_t>(ov.value.number_val);
+            return {};
+        }
+        if (sub == "patrol_a") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->patrol_a = *r;
+            entity.ai_agent->has_patrol = true;
+            return {};
+        }
+        if (sub == "patrol_b") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.ai_agent->patrol_b = *r;
+            entity.ai_agent->has_patrol = true;
+            return {};
+        }
+        if (sub == "has_patrol" && ov.value.is_bool()) {
+            entity.ai_agent->has_patrol = ov.value.bool_val;
+            return {};
+        }
+        if (sub == "enabled" && ov.value.is_bool()) {
+            entity.ai_agent->enabled = ov.value.bool_val;
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Unknown ai_agent override field: " + std::string(fp)));
     }
 
     // NavObstacle subfields

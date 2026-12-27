@@ -1089,6 +1089,69 @@ private:
         });
     }
 
+    Status parse_ai_agent(SceneAiAgent& ai) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "behavior_tree") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                ai.behavior_tree_uri = std::move(*v);
+            } else if (key == "sight_range") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.sight_range = *v;
+            } else if (key == "fov_deg") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.fov_deg = *v;
+            } else if (key == "eye_height") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.eye_height = *v;
+            } else if (key == "hearing_range") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.hearing_range = *v;
+            } else if (key == "hearing_threshold") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.hearing_threshold = *v;
+            } else if (key == "memory_duration") {
+                auto v = parse_float();
+                if (!v) return std::unexpected(v.error());
+                ai.memory_duration_sec = *v;
+            } else if (key == "los_mask") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                ai.los_collision_mask = *v;
+            } else if (key == "team") {
+                auto v = parse_u32();
+                if (!v) return std::unexpected(v.error());
+                ai.team_id = *v;
+            } else if (key == "patrol_a") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                ai.patrol_a = *v;
+                ai.has_patrol = true;
+            } else if (key == "patrol_b") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                ai.patrol_b = *v;
+                ai.has_patrol = true;
+            } else if (key == "has_patrol") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                ai.has_patrol = *v;
+            } else if (key == "enabled") {
+                auto v = parse_bool();
+                if (!v) return std::unexpected(v.error());
+                ai.enabled = *v;
+            } else {
+                return fail("Unknown ai_agent field: " + key);
+            }
+            return {};
+        });
+    }
+
     Status parse_nav_obstacle(SceneNavObstacle& no) {
         return parse_block([&](const std::string& key) -> Status {
             if (key == "shape") {
@@ -1858,6 +1921,10 @@ private:
                 SceneNavAgent na;
                 if (auto st = parse_nav_agent(na); !st) return st;
                 ent.nav_agent = na;
+            } else if (key == "ai_agent") {
+                SceneAiAgent ai;
+                if (auto st = parse_ai_agent(ai); !st) return st;
+                ent.ai_agent = std::move(ai);
             } else if (key == "nav_obstacle") {
                 SceneNavObstacle no;
                 if (auto st = parse_nav_obstacle(no); !st) return st;
@@ -2265,6 +2332,41 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         }
         if (!na.enabled) {
             out << ", enabled: false";
+        }
+        out << " }\n";
+    }
+    if (e.ai_agent) {
+        const SceneAiAgent& ai = *e.ai_agent;
+        out << inner << "ai_agent: { ";
+        bool first = true;
+        auto sep = [&]() {
+            if (!first) out << ", ";
+            first = false;
+        };
+        if (!ai.behavior_tree_uri.empty()) {
+            sep();
+            out << "behavior_tree: " << escape_st_string(ai.behavior_tree_uri);
+        }
+        sep(); out << "sight_range: " << format_float(ai.sight_range);
+        sep(); out << "fov_deg: " << format_float(ai.fov_deg);
+        sep(); out << "eye_height: " << format_float(ai.eye_height);
+        sep(); out << "hearing_range: " << format_float(ai.hearing_range);
+        sep(); out << "hearing_threshold: " << format_float(ai.hearing_threshold);
+        sep(); out << "memory_duration: " << format_float(ai.memory_duration_sec);
+        if (ai.los_collision_mask != 1u) {
+            sep(); out << "los_mask: " << ai.los_collision_mask;
+        }
+        if (ai.team_id != 1u) {
+            sep(); out << "team: " << ai.team_id;
+        }
+        if (ai.has_patrol) {
+            sep(); out << "patrol_a: [" << format_float(ai.patrol_a.x) << ", "
+                       << format_float(ai.patrol_a.y) << ", " << format_float(ai.patrol_a.z) << "]";
+            sep(); out << "patrol_b: [" << format_float(ai.patrol_b.x) << ", "
+                       << format_float(ai.patrol_b.y) << ", " << format_float(ai.patrol_b.z) << "]";
+        }
+        if (!ai.enabled) {
+            sep(); out << "enabled: false";
         }
         out << " }\n";
     }
@@ -2759,6 +2861,25 @@ JsonValue entity_to_json(const SceneEntity& e) {
         naj.set("enabled", e.nav_agent->enabled);
         ej.set("nav_agent", std::move(naj));
     }
+    if (e.ai_agent) {
+        JsonValue aij = JsonValue::make_object();
+        if (!e.ai_agent->behavior_tree_uri.empty()) {
+            aij.set("behavior_tree", e.ai_agent->behavior_tree_uri);
+        }
+        aij.set("sight_range", e.ai_agent->sight_range);
+        aij.set("fov_deg", e.ai_agent->fov_deg);
+        aij.set("eye_height", e.ai_agent->eye_height);
+        aij.set("hearing_range", e.ai_agent->hearing_range);
+        aij.set("hearing_threshold", e.ai_agent->hearing_threshold);
+        aij.set("memory_duration", e.ai_agent->memory_duration_sec);
+        aij.set("los_mask", e.ai_agent->los_collision_mask);
+        aij.set("team", e.ai_agent->team_id);
+        aij.set("patrol_a", f3_to_json(e.ai_agent->patrol_a));
+        aij.set("patrol_b", f3_to_json(e.ai_agent->patrol_b));
+        aij.set("has_patrol", e.ai_agent->has_patrol);
+        aij.set("enabled", e.ai_agent->enabled);
+        ej.set("ai_agent", std::move(aij));
+    }
     if (e.nav_obstacle) {
         JsonValue noj = JsonValue::make_object();
         noj.set("shape", e.nav_obstacle->shape == 1u ? "cylinder" : "box");
@@ -3185,6 +3306,79 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             na.enabled = v->bool_val;
         }
         e.nav_agent = na;
+    }
+    if (const auto* aij = ej.find("ai_agent"); aij && aij->is_object()) {
+        SceneAiAgent ai;
+        if (const auto* v = aij->find("behavior_tree"); v && v->is_string()) {
+            ai.behavior_tree_uri = v->string_val;
+        }
+        if (const auto* v = aij->find("sight_range"); v) {
+            auto r = json_to_f1(v, "ai_agent.sight_range");
+            if (!r) return std::unexpected(r.error());
+            ai.sight_range = *r;
+        }
+        if (const auto* v = aij->find("fov_deg"); v) {
+            auto r = json_to_f1(v, "ai_agent.fov_deg");
+            if (!r) return std::unexpected(r.error());
+            ai.fov_deg = *r;
+        }
+        if (const auto* v = aij->find("eye_height"); v) {
+            auto r = json_to_f1(v, "ai_agent.eye_height");
+            if (!r) return std::unexpected(r.error());
+            ai.eye_height = *r;
+        }
+        if (const auto* v = aij->find("hearing_range"); v) {
+            auto r = json_to_f1(v, "ai_agent.hearing_range");
+            if (!r) return std::unexpected(r.error());
+            ai.hearing_range = *r;
+        }
+        if (const auto* v = aij->find("hearing_threshold"); v) {
+            auto r = json_to_f1(v, "ai_agent.hearing_threshold");
+            if (!r) return std::unexpected(r.error());
+            ai.hearing_threshold = *r;
+        }
+        if (const auto* v = aij->find("memory_duration"); v) {
+            auto r = json_to_f1(v, "ai_agent.memory_duration");
+            if (!r) return std::unexpected(r.error());
+            ai.memory_duration_sec = *r;
+        }
+        if (const auto* v = aij->find("los_mask"); v) {
+            if (!v->is_number() || !std::isfinite(v->number_val) ||
+                v->number_val < 0.0 ||
+                v->number_val > static_cast<double>(std::numeric_limits<uint32_t>::max()) ||
+                std::floor(v->number_val) != v->number_val) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid uint32 ai_agent.los_mask"));
+            }
+            ai.los_collision_mask = static_cast<uint32_t>(v->number_val);
+        }
+        if (const auto* v = aij->find("team"); v) {
+            if (!v->is_number() || !std::isfinite(v->number_val) ||
+                v->number_val < 0.0 ||
+                v->number_val > static_cast<double>(std::numeric_limits<uint32_t>::max()) ||
+                std::floor(v->number_val) != v->number_val) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid uint32 ai_agent.team"));
+            }
+            ai.team_id = static_cast<uint32_t>(v->number_val);
+        }
+        if (const auto* v = aij->find("patrol_a"); v) {
+            auto r = json_to_f3(v, "ai_agent.patrol_a");
+            if (!r) return std::unexpected(r.error());
+            ai.patrol_a = *r;
+            ai.has_patrol = true;
+        }
+        if (const auto* v = aij->find("patrol_b"); v) {
+            auto r = json_to_f3(v, "ai_agent.patrol_b");
+            if (!r) return std::unexpected(r.error());
+            ai.patrol_b = *r;
+            ai.has_patrol = true;
+        }
+        if (const auto* v = aij->find("has_patrol"); v && v->is_bool()) {
+            ai.has_patrol = v->bool_val;
+        }
+        if (const auto* v = aij->find("enabled"); v && v->is_bool()) {
+            ai.enabled = v->bool_val;
+        }
+        e.ai_agent = std::move(ai);
     }
     if (const auto* noj = ej.find("nav_obstacle"); noj && noj->is_object()) {
         SceneNavObstacle no;
@@ -4257,6 +4451,32 @@ Status validate_scene(const SceneDocument& doc) {
                                                   "Invalid nav_agent parameters on entity: " + e.name));
             }
         }
+        if (e.ai_agent) {
+            const SceneAiAgent& ai = *e.ai_agent;
+            if (!ai.behavior_tree_uri.empty()) {
+                if (ai.behavior_tree_uri.starts_with("asset://")) {
+                    if (auto u = assets::AssetUuid::parse(ai.behavior_tree_uri); !u) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Invalid asset:// behavior_tree URI '" + ai.behavior_tree_uri + "' on entity " + e.name));
+                    }
+                } else if (const size_t scheme = ai.behavior_tree_uri.find("://"); scheme != std::string_view::npos) {
+                    if (ai.behavior_tree_uri.substr(0, scheme) != "file" || ai.behavior_tree_uri.size() <= scheme + 3) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Unsupported behavior_tree URI scheme '" + ai.behavior_tree_uri + "' on entity " + e.name));
+                    }
+                }
+            }
+            if (!std::isfinite(ai.sight_range) || ai.sight_range < 0.0f ||
+                !std::isfinite(ai.fov_deg) || ai.fov_deg <= 0.0f || ai.fov_deg > 360.0f ||
+                !std::isfinite(ai.eye_height) ||
+                !std::isfinite(ai.hearing_range) || ai.hearing_range < 0.0f ||
+                !std::isfinite(ai.hearing_threshold) || ai.hearing_threshold < 0.0f ||
+                !std::isfinite(ai.memory_duration_sec) || ai.memory_duration_sec < 0.0f ||
+                !is_finite_f3(ai.patrol_a) || !is_finite_f3(ai.patrol_b)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid ai_agent parameters on entity: " + e.name));
+            }
+        }
         if (e.nav_obstacle) {
             const SceneNavObstacle& no = *e.nav_obstacle;
             if (no.shape > 1u ||
@@ -4521,6 +4741,9 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             add_dep(e.skeleton->uri);
             add_dep(e.skeleton->anim_graph_uri);
         }
+        if (e.ai_agent) {
+            add_dep(e.ai_agent->behavior_tree_uri);
+        }
         if (e.audio) {
             add_dep(e.audio->uri);
         }
@@ -4551,11 +4774,13 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                  ov.field_path == "audio.uri" ||
                  ov.field_path == "script.uri" ||
                  ov.field_path == "skeleton.uri" ||
-                 ov.field_path == "skeleton.anim_graph")) {
+                 ov.field_path == "skeleton.anim_graph" ||
+                 ov.field_path == "ai_agent.behavior_tree")) {
                 add_dep(ov.value.string_val);
             } else if (ov.value.is_object()) {
                 if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);

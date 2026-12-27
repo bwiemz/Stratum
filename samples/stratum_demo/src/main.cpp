@@ -247,6 +247,9 @@ int main(int argc, char** argv) {
     uint32_t custom_mat_draws = 0u;
     size_t anim_graphs = 0u;
     std::string anim_graph_state = "none";
+    size_t ai_agents = 0u;
+    size_t ai_alerts = 0u;
+    uint64_t ai_stimuli = 0u;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -478,16 +481,20 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        // Subscribe animation events -> spatial 3D AudioSystem footsteps
+                        // Subscribe animation events -> spatial 3D AudioSystem footsteps & Rank 22 AI Hearing stimuli
                         r.animation()->add_event_callback([&](const animation::FiredAnimEvent& ev) {
                             ++anim_events_fired;
-                            if (r.audio() && r.audio()->is_initialized() && footstep_clip_id != 0 &&
-                                (ev.name == "footstep_l" || ev.name == "footstep_r")) {
-                                const float pitch = (ev.name == "footstep_l") ? 0.96f : 1.05f;
-                                const auto vh = r.audio()->play_clip(
-                                    footstep_clip_id, 0.7f, pitch, false, true, last_pos, Vec3::zero(), 1.0f, 25.0f);
-                                if (vh != audio::kInvalidVoice) {
-                                    ++audio_voices_triggered;
+                            if (ev.name == "footstep_l" || ev.name == "footstep_r") {
+                                if (r.audio() && r.audio()->is_initialized() && footstep_clip_id != 0) {
+                                    const float pitch = (ev.name == "footstep_l") ? 0.96f : 1.05f;
+                                    const auto vh = r.audio()->play_clip(
+                                        footstep_clip_id, 0.7f, pitch, false, true, last_pos, Vec3::zero(), 1.0f, 25.0f);
+                                    if (vh != audio::kInvalidVoice) {
+                                        ++audio_voices_triggered;
+                                    }
+                                }
+                                if (r.ai()) {
+                                    (void)r.ai()->report_sound_stimulus(last_pos, 0.95f, player_ent, ev.name, 0u);
                                 }
                             }
                         });
@@ -544,6 +551,7 @@ int main(int argc, char** argv) {
 
                     // Spawn crowd agents for all ECS NavAgentComponent entities
                     crowd.init(&navmesh, 32u);
+                    r.set_crowd_manager(&crowd);
                     sentinel_bindings.clear();
                     r.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
                         [&](ecs::Entity ent, const ecs::TransformComponent& tf, ecs::NavAgentComponent& nac) {
@@ -558,6 +566,9 @@ int main(int argc, char** argv) {
                                 nac.agent_handle = *ah;
                                 if (nac.has_target) {
                                     (void)crowd.set_agent_target(*ah, Vec3(nac.target));
+                                }
+                                if (r.ai() && r.ai()->has_agent(ent)) {
+                                    r.ai()->set_agent_crowd_handle(ent, *ah);
                                 }
                                 Vec3 init_p = start_p;
                                 if (const auto* ag = crowd.get_agent(*ah)) {
@@ -915,6 +926,7 @@ int main(int argc, char** argv) {
             auto run_verify_save_reload = [&]() -> bool {
                 const scene::SaveCustomBag bag = make_demo_custom_bag();
                 const uint64_t saved_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+                const uint64_t saved_ai_hash = rt.ai() ? rt.ai()->compute_state_hash() : 0ULL;
                 const uint64_t saved_tick = rt.clock().fixed_tick();
                 const double saved_sim_time = rt.clock().sim_time();
                 const float saved_elapsed_sim = elapsed_sim;
@@ -1001,11 +1013,12 @@ int main(int argc, char** argv) {
                     (rt.clock().fixed_tick() == saved_tick) &&
                     (std::abs(rt.clock().sim_time() - saved_sim_time) <= 1e-12);
                 const bool world_ok = (restored_hash == saved_hash);
+                const bool ai_ok = (!rt.ai() || rt.ai()->compute_state_hash() == saved_ai_hash);
 
-                if (!bag_ok || !clock_ok || !world_ok) {
+                if (!bag_ok || !clock_ok || !world_ok || !ai_ok) {
                     core::log_error("StratumDemo",
-                                    "Save reload mismatch (bag_ok={}, clock_ok={}, world_ok={})",
-                                    bag_ok, clock_ok, world_ok);
+                                    "Save reload mismatch (bag_ok={}, clock_ok={}, world_ok={}, ai_ok={})",
+                                    bag_ok, clock_ok, world_ok, ai_ok);
                     return false;
                 }
 
@@ -1039,6 +1052,9 @@ int main(int argc, char** argv) {
                                 nac.agent_handle = *ah;
                                 if (nac.has_target) {
                                     (void)crowd.set_agent_target(*ah, Vec3(nac.target));
+                                }
+                                if (rt.ai() && rt.ai()->has_agent(ent)) {
+                                    rt.ai()->set_agent_crowd_handle(ent, *ah);
                                 }
                                 Vec3 p0 = cur_p;
                                 if (const auto* ag = crowd.get_agent(*ah)) p0 = ag->position;
@@ -1187,8 +1203,16 @@ int main(int argc, char** argv) {
             stream_evicted = sstats.evicted_meshes + sstats.evicted_textures;
         }
 
+        if (rt.ai()) {
+            const ai::AiSystemStats ast = rt.ai()->stats();
+            ai_agents = ast.agent_count;
+            ai_alerts = ast.alerted_agents;
+            ai_stimuli = ast.stimuli_processed;
+        }
+
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
+        rt.set_crowd_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
         navmesh.clear();
@@ -1205,7 +1229,7 @@ int main(int argc, char** argv) {
         "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
-        "anim_graphs=%zu | anim_graph_state=%s | live_bytes=%llu\n",
+        "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1241,6 +1265,9 @@ int main(int argc, char** argv) {
         custom_mat_draws,
         anim_graphs,
         anim_graph_state.c_str(),
+        ai_agents,
+        ai_alerts,
+        static_cast<unsigned long long>(ai_stimuli),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

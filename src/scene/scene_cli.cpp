@@ -942,6 +942,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, PackedAssetInfo> packed_terrain;
     std::unordered_map<std::string, PackedAssetInfo> packed_materials;
     std::unordered_map<std::string, PackedAssetInfo> packed_anim_graphs;
+    std::unordered_map<std::string, PackedAssetInfo> packed_behavior_trees;
     std::unordered_map<std::string, PackedAssetInfo> packed_prefabs;
     std::vector<PackedAssetInfo> packed_list;
 
@@ -1470,6 +1471,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         if (e.script && !e.script->uri.empty()) {
             if (auto st = pack_copied_dep(e.script->uri, "script", packed_scripts, cur_base_dir, strip_assets_prefix); !st) return st;
         }
+        if (e.ai_agent && !e.ai_agent->behavior_tree_uri.empty()) {
+            if (auto st = pack_copied_dep(e.ai_agent->behavior_tree_uri, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix); !st) return st;
+        }
         if (e.terrain) {
             if (!e.terrain->heightmap_uri.empty()) {
                 if (auto st = pack_copied_dep(e.terrain->heightmap_uri, "terrain", packed_terrain, cur_base_dir, strip_assets_prefix); !st) return st;
@@ -1512,6 +1516,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             if (ov.field_path == "script.uri") {
                 return pack_copied_dep(ov.value.string_val, "script", packed_scripts, cur_base_dir, strip_assets_prefix);
             }
+            if (ov.field_path == "ai_agent.behavior_tree") {
+                return pack_copied_dep(ov.value.string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix);
+            }
         } else if (ov.value.is_object()) {
             if (ov.field_path == "material") {
                 if (auto* u = ov.value.find("albedo_tex"); u && u->is_string() && !u->string_val.empty()) {
@@ -1541,6 +1548,10 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             } else if (ov.field_path == "script") {
                 if (auto* u = ov.value.find("uri"); u && u->is_string() && !u->string_val.empty()) {
                     if (auto st = pack_copied_dep(u->string_val, "script", packed_scripts, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+            } else if (ov.field_path == "ai_agent") {
+                if (auto* bt = ov.value.find("behavior_tree"); bt && bt->is_string() && !bt->string_val.empty()) {
+                    if (auto st = pack_copied_dep(bt->string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix); !st) return st;
                 }
             }
         }

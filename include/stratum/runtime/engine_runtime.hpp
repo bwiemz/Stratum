@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/ai/ai_system.hpp"
 #include "stratum/animation/anim_graph.hpp"
 #include "stratum/animation/animation_system.hpp"
 #include "stratum/assets/asset_database.hpp"
@@ -8,6 +9,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/nav/crowd.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
@@ -50,6 +52,7 @@ struct RuntimeConfig {
 
     bool enable_audio = false;
     bool enable_animation = true;
+    bool enable_ai = true;
     bool enable_scripts = true;
     bool enable_job_system = false;
     bool enable_ui = true;
@@ -233,6 +236,10 @@ public:
 
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }
+    [[nodiscard]] ai::AiSystem* ai() noexcept { return ai_.get(); }
+    [[nodiscard]] const ai::AiSystem* ai() const noexcept { return ai_.get(); }
+    void set_crowd_manager(nav::CrowdManager* crowd) noexcept { crowd_ = crowd; }
+    [[nodiscard]] nav::CrowdManager* crowd_manager() noexcept { return crowd_; }
     [[nodiscard]] audio::AudioSystem* audio() noexcept { return audio_.get(); }
     [[nodiscard]] const audio::AudioSystem* audio() const noexcept { return audio_.get(); }
     [[nodiscard]] scripting::ScriptSystem* scripts() noexcept { return scripts_.get(); }
@@ -304,6 +311,8 @@ private:
     static void ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);
 
     std::unique_ptr<animation::AnimationSystem> anim_;
+    std::unique_ptr<ai::AiSystem> ai_;
+    nav::CrowdManager* crowd_ = nullptr;
     std::unique_ptr<audio::AudioSystem> audio_;
     std::unique_ptr<scripting::ScriptSystem> scripts_;
     std::unique_ptr<ui::UiContext> ui_;

@@ -1,0 +1,92 @@
+behavior_tree "SentinelGuard" {
+  version: 1
+  root: 1
+
+  node 1 "SentinelRoot" {
+    kind: Selector
+    children: [2, 7]
+  }
+
+  # Priority 1: Investigate any Sight or Hearing threat detected by PerceptionSystem
+  node 2 "HasThreatCondition" {
+    kind: Condition
+    children: [3]
+    key: "has_target"
+    op: ==
+    value: Bool true
+  }
+
+  node 3 "InvestigateThreat" {
+    kind: Sequence
+    children: [4, 5, 6]
+  }
+
+  node 4 "SetAlertMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "investigate"
+  }
+
+  node 5 "MoveToThreat" {
+    kind: MoveTo
+    target_key: "target_pos"
+    target_pos: [0.0, 0.0, 0.0]
+    arrival_tolerance: 0.85
+    speed_scale: 1.1
+  }
+
+  node 6 "AlertScanCooldown" {
+    kind: Cooldown
+    children: [13]
+    cooldown: 0.45
+  }
+
+  # Priority 2: Patrol between courtyard waypoints around CourtyardBarricade
+  node 7 "PatrolSequence" {
+    kind: Sequence
+    children: [8, 9, 10, 11, 12]
+  }
+
+  node 8 "SetPatrolMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "patrol"
+  }
+
+  node 9 "PatrolToB" {
+    kind: MoveTo
+    target_key: "patrol_b"
+    target_pos: [2.6, 0.0, -0.2]
+    arrival_tolerance: 0.55
+    speed_scale: 1.0
+  }
+
+  node 10 "WaypointCooldown" {
+    kind: Cooldown
+    children: [14]
+    cooldown: 0.35
+  }
+
+  node 11 "PatrolToA" {
+    kind: MoveTo
+    target_key: "patrol_a"
+    target_pos: [-2.6, 0.0, -0.2]
+    arrival_tolerance: 0.55
+    speed_scale: 1.0
+  }
+
+  node 12 "HoldAtA" {
+    kind: Wait
+    duration: 0.15
+  }
+
+  node 13 "ScanThreatWait" {
+    kind: Wait
+    duration: 0.2
+  }
+
+  node 14 "HoldAtB" {
+    kind: Wait
+    duration: 0.15
+  }
+}

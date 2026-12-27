@@ -301,6 +301,24 @@ struct SceneTerrain {
     bool operator==(const SceneTerrain&) const = default;
 };
 
+struct SceneAiAgent {
+    std::string behavior_tree_uri{};
+    float sight_range = 16.0f;
+    float fov_deg = 110.0f;
+    float eye_height = 1.4f;
+    float hearing_range = 18.0f;
+    float hearing_threshold = 0.2f;
+    float memory_duration_sec = 6.0f;
+    uint32_t los_collision_mask = 1u;
+    uint32_t team_id = 1u;
+    Float3 patrol_a{0.0f, 0.0f, 0.0f};
+    Float3 patrol_b{0.0f, 0.0f, 0.0f};
+    bool has_patrol = false;
+    bool enabled = true;
+
+    bool operator==(const SceneAiAgent&) const = default;
+};
+
 struct SceneEntity {
     EntityId id{};
     std::string name;
@@ -322,6 +340,7 @@ struct SceneEntity {
     std::optional<SceneAudio> audio;
     std::optional<SceneScript> script;
     std::optional<SceneNetwork> network;
+    std::optional<SceneAiAgent> ai_agent;
 
     bool operator==(const SceneEntity&) const = default;
 };
@@ -380,6 +399,7 @@ struct EntityMap {
     std::vector<SceneResourceBinding> script_bindings;
     std::vector<SceneResourceBinding> material_graph_bindings;
     std::vector<SceneResourceBinding> anim_graph_bindings;
+    std::vector<SceneResourceBinding> ai_agent_bindings;
 };
 
 [[nodiscard]] Result<SceneDocument> parse_stscene(std::string_view src);

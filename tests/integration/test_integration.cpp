@@ -6998,6 +6998,157 @@ STRATUM_TEST(chained_rank21_anim_graph_citadel_demo_and_relocatable_build) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank22_ai_bt_perception_citadel_demo_and_relocatable_build) {
+    TempDir tmp("rank22_ai_e2e");
+
+    // 1. Live `stratum_demo` running Sentinel_1..4 with sentinel_guard.stbt + Sight LOS + Hearing (footstep AnimEvents)
+    //    + Rank 14 CrowdManager detour around CourtyardBarricade + Rank 19 save/reload + Rank 16 profile trace
+    {
+        const fs::path trace_path = tmp.path / "citadel_r22_trace.json";
+        const fs::path ppm_rec = tmp.path / "citadel_r22_rec.ppm";
+        const fs::path ppm_play = tmp.path / "citadel_r22_play.ppm";
+        const fs::path rep_path = tmp.path / "citadel_r22.strep";
+
+        std::string out_save;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--verify-save-reload",
+            "--profile-trace", trace_path.string()
+        }, tmp.path, &out_save), 0);
+
+        STRATUM_EXPECT_TRUE(out_save.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("ai_alerts=0") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("ai_stimuli=0") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("nav_detour=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("crowd_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("anim_graphs=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("custom_mats=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_save.find("live_bytes=0") != std::string::npos);
+
+        // Bit-exact --replay-out / --replay-in PPM parity
+        std::string out_rec, out_play;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "180",
+            "--replay-out", rep_path.string(),
+            "--dump-ppm", ppm_rec.string()
+        }, tmp.path, &out_rec), 0);
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "45",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm_play.string()
+        }, tmp.path, &out_play), 0);
+        STRATUM_EXPECT_TRUE(out_play.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_play.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_play.find("live_bytes=0") != std::string::npos);
+        auto cmp_rep = stratum::test::compare_ppm(ppm_rec, ppm_play);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    // 2. Relocatable `stratum build` packages sentinel_guard.stbt + EngineRuntime AI save/reload & ReconcileInPlace cleanup
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path dist_dir = tmp.path / "citadel_r22_dist";
+    const fs::path reloc_dir = tmp.path / "citadel_r22_reloc";
+    stratum::cli::BuildOptions bopts{};
+    bopts.out_dir = dist_dir;
+    bopts.cache_dir = tmp.path / "build_cache";
+    STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(demo_scene, bopts).has_value());
+
+    std::error_code ec;
+    fs::rename(dist_dir, reloc_dir, ec);
+    STRATUM_EXPECT_FALSE(ec);
+
+    bool found_stbt = false;
+    for (const auto& entry : fs::directory_iterator(reloc_dir / "assets")) {
+        if (entry.path().filename().string().ends_with(".stbt")) found_stbt = true;
+    }
+    STRATUM_EXPECT_TRUE(found_stbt);
+
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = false;
+        rcfg.enable_animation = true;
+        rcfg.enable_ai = true;
+        rcfg.enable_particles = false;
+        rcfg.enable_ui = false;
+        rcfg.scene_path = reloc_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.ai() != nullptr);
+        if (rt.ai()) {
+            STRATUM_EXPECT_EQ(rt.ai()->agent_count(), 4u);
+            const stratum::ecs::Entity player = rt.entity_map().entities.at("Player");
+            const stratum::ecs::Entity s1 = rt.entity_map().entities.at("Sentinel_1");
+            STRATUM_EXPECT_TRUE(rt.ai()->report_sound_stimulus(
+                stratum::Vec3(-2.0f, 0.0f, 1.0f), 1.0f, player, "footstep_l", 0u));
+            for (int f = 0; f < 10; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            STRATUM_EXPECT_TRUE(rt.ai()->alerted_agent_count() >= 1u);
+            STRATUM_EXPECT_EQ(*rt.ai()->get_blackboard(s1)->get_string("mode"), "investigate");
+
+            // Save/reload preserves exact AiSystem hash (Blackboard + BT + Perception memories)
+            // AND clears any pre-reload pending sound stimuli queued between save and load!
+            const uint64_t ai_hash_saved = rt.ai()->compute_state_hash();
+            const fs::path ai_save_path = tmp.path / "r22_ai_state.stsave";
+            STRATUM_EXPECT_TRUE(rt.save_to_slot(ai_save_path).has_value());
+            (void)rt.ai()->get_blackboard(s1)->set_string("mode", "mutated");
+            STRATUM_EXPECT_TRUE(rt.ai()->report_sound_stimulus(
+                stratum::Vec3(9.0f, 0.0f, 9.0f), 4.0f, player, "pre_reload_leak", 0u));
+            STRATUM_EXPECT_EQ(rt.ai()->perception().pending_sound_count(), 1u);
+            STRATUM_EXPECT_TRUE(rt.ai()->compute_state_hash() != ai_hash_saved);
+            STRATUM_EXPECT_TRUE(rt.load_from_slot(ai_save_path).has_value());
+            STRATUM_EXPECT_EQ(rt.ai()->perception().pending_sound_count(), 0u);
+            STRATUM_EXPECT_EQ(rt.ai()->compute_state_hash(), ai_hash_saved);
+            STRATUM_EXPECT_EQ(*rt.ai()->get_blackboard(s1)->get_string("mode"), "investigate");
+
+            // ReconcileInPlace clearing ai_agent.behavior_tree to "" on Sentinel_1 unbinds its stale BT!
+            stratum::scene::SceneDocument clear_s1_doc = rt.scene_doc();
+            for (auto& se : clear_s1_doc.entities) {
+                if (se.name == "Sentinel_1" && se.ai_agent) {
+                    se.ai_agent->behavior_tree_uri.clear();
+                }
+            }
+            const fs::path clear_s1_scene = reloc_dir / "main_clear_s1_bt.stscene";
+            STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(clear_s1_scene, clear_s1_doc).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_transactional(
+                clear_s1_scene, stratum::runtime::SceneTransitionMode::ReconcileInPlace).has_value());
+            STRATUM_EXPECT_TRUE(rt.ai() != nullptr);
+            if (rt.ai()) {
+                STRATUM_EXPECT_FALSE(rt.ai()->has_agent(s1));
+                STRATUM_EXPECT_EQ(rt.ai()->agent_count(), 3u);
+            }
+
+            // ReconcileInPlace removing all ai_agent components shuts down stale AI agents cleanly
+            stratum::scene::SceneDocument no_ai_doc = rt.scene_doc();
+            for (auto& se : no_ai_doc.entities) {
+                se.ai_agent.reset();
+            }
+            const fs::path no_ai_scene = reloc_dir / "main_no_ai.stscene";
+            STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(no_ai_scene, no_ai_doc).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_transactional(
+                no_ai_scene, stratum::runtime::SceneTransitionMode::ReconcileInPlace).has_value());
+            STRATUM_EXPECT_TRUE(rt.ai() == nullptr);
+        }
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::stats(stratum::MemoryTag::AI).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {
