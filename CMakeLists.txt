@@ -10,9 +10,27 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(STRATUM_HEADLESS_CPU_ONLY "Build only CPU libraries and tests (forces STRATUM_NO_VULKAN and STRATUM_NO_SDL3)" OFF)
 option(STRATUM_NO_VULKAN "Disable Vulkan/GPU libraries, shaders, and GPU tests" OFF)
 option(STRATUM_NO_SDL3 "Disable SDL3 windowing and audio device backend" OFF)
+option(STRATUM_ENABLE_OPENGL "Enable dynamic OpenGL 4.6 / EGL 1.5 RHI backend (zero link-time GL deps)" ON)
+option(STRATUM_ENABLE_D3D12 "Enable Direct3D 12 RHI backend (Windows only)" OFF)
+option(STRATUM_ENABLE_METAL "Enable Apple Metal RHI backend (macOS/iOS only)" OFF)
+option(STRATUM_TARGET_WASM "Configure Stratum for WebAssembly / Emscripten (pure CPU + Software RHI)" OFF)
+option(STRATUM_TARGET_ANDROID "Configure Stratum for Android NDK target" OFF)
+option(STRATUM_TARGET_IOS "Configure Stratum for Apple iOS target" OFF)
 option(STRATUM_WERROR "Treat compiler warnings as errors" OFF)
 set(STRATUM_SANITIZER "none" CACHE STRING "Sanitizer configuration: none|asan_ubsan|tsan")
 set_property(CACHE STRATUM_SANITIZER PROPERTY STRINGS none asan_ubsan tsan)
+
+if(EMSCRIPTEN OR STRATUM_TARGET_WASM)
+    set(STRATUM_TARGET_WASM ON)
+    set(STRATUM_HEADLESS_CPU_ONLY ON)
+    add_compile_definitions(STRATUM_TARGET_WASM=1)
+endif()
+if(ANDROID OR STRATUM_TARGET_ANDROID)
+    add_compile_definitions(STRATUM_TARGET_ANDROID=1)
+endif()
+if(STRATUM_TARGET_IOS)
+    add_compile_definitions(STRATUM_TARGET_IOS=1)
+endif()
 
 if(STRATUM_HEADLESS_CPU_ONLY)
     set(STRATUM_NO_VULKAN ON)
@@ -36,7 +54,7 @@ else()
     if(WIN32)
         add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT STRATUM_TARGET_WASM)
         add_compile_options(-mavx2 -mfma -mf16c)
     endif()
 endif()
@@ -75,6 +93,7 @@ set(_stratum_subdirs
     src/platform
     src/assets
     src/terrain
+    src/rhi
     src/scene
     src/particles
     src/render
@@ -101,6 +120,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/platform
         src/assets
         src/terrain
+        src/rhi
         src/scene
         src/particles
         src/render

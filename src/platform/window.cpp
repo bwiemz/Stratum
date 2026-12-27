@@ -26,6 +26,7 @@ PlatformWindow::PlatformWindow(PlatformWindow&& other) noexcept
       width_(std::exchange(other.width_, 0)),
       height_(std::exchange(other.height_, 0)),
       headless_(std::exchange(other.headless_, false)),
+      opengl_(std::exchange(other.opengl_, false)),
       initialized_(std::exchange(other.initialized_, false)),
       sdl_video_acquired_(std::exchange(other.sdl_video_acquired_, false)),
       should_close_(std::exchange(other.should_close_, false)),
@@ -38,6 +39,7 @@ PlatformWindow& PlatformWindow::operator=(PlatformWindow&& other) noexcept {
         width_ = std::exchange(other.width_, 0);
         height_ = std::exchange(other.height_, 0);
         headless_ = std::exchange(other.headless_, false);
+        opengl_ = std::exchange(other.opengl_, false);
         initialized_ = std::exchange(other.initialized_, false);
         sdl_video_acquired_ = std::exchange(other.sdl_video_acquired_, false);
         should_close_ = std::exchange(other.should_close_, false);
@@ -57,6 +59,7 @@ Status PlatformWindow::init(const WindowDesc& desc) {
     width_ = desc.width;
     height_ = desc.height;
     headless_ = desc.headless;
+    opengl_ = desc.opengl;
     should_close_ = false;
     resized_ = false;
 
@@ -81,9 +84,16 @@ Status PlatformWindow::init(const WindowDesc& desc) {
     }
     sdl_video_acquired_ = true;
 
-    SDL_WindowFlags flags = SDL_WINDOW_VULKAN;
+    SDL_WindowFlags flags = desc.opengl ? SDL_WINDOW_OPENGL : SDL_WINDOW_VULKAN;
     if (desc.resizable) {
         flags |= SDL_WINDOW_RESIZABLE;
+    }
+    if (desc.opengl) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 6);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     }
 
     SDL_Window* win = SDL_CreateWindow(desc.title.c_str(),
@@ -124,6 +134,7 @@ void PlatformWindow::shutdown() noexcept {
 #endif
     initialized_ = false;
     headless_ = false;
+    opengl_ = false;
     width_ = 0;
     height_ = 0;
     should_close_ = false;
@@ -245,6 +256,61 @@ bool PlatformWindow::create_vulkan_surface(void* vk_instance,
     static_assert(sizeof(VkSurfaceKHR) == sizeof(uint64_t));
     *out_surface_handle = std::bit_cast<uint64_t>(surface);
     return true;
+#endif
+}
+
+void* PlatformWindow::create_gl_context() const {
+    if (headless_ || !initialized_ || !window_ || !opengl_) {
+        return nullptr;
+    }
+#ifdef STRATUM_NO_SDL3
+    return nullptr;
+#else
+    return static_cast<void*>(SDL_GL_CreateContext(static_cast<SDL_Window*>(window_)));
+#endif
+}
+
+void PlatformWindow::destroy_gl_context(void* gl_context) const noexcept {
+    if (!gl_context) {
+        return;
+    }
+#ifdef STRATUM_NO_SDL3
+    (void)gl_context;
+#else
+    SDL_GL_DestroyContext(static_cast<SDL_GLContext>(gl_context));
+#endif
+}
+
+bool PlatformWindow::make_gl_current(void* gl_context) const noexcept {
+    if (headless_ || !initialized_ || !window_) {
+        return false;
+    }
+#ifdef STRATUM_NO_SDL3
+    (void)gl_context;
+    return false;
+#else
+    return SDL_GL_MakeCurrent(static_cast<SDL_Window*>(window_),
+                              static_cast<SDL_GLContext>(gl_context));
+#endif
+}
+
+void PlatformWindow::swap_gl_buffers() const noexcept {
+    if (headless_ || !initialized_ || !window_ || !opengl_) {
+        return;
+    }
+#ifndef STRATUM_NO_SDL3
+    SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
+#endif
+}
+
+void* PlatformWindow::get_gl_proc_address(const char* proc_name) noexcept {
+    if (!proc_name) {
+        return nullptr;
+    }
+#ifdef STRATUM_NO_SDL3
+    return nullptr;
+#else
+    return reinterpret_cast<void*>(SDL_GL_GetProcAddress(proc_name));
 #endif
 }
 

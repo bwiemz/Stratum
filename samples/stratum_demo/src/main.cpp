@@ -43,6 +43,7 @@ namespace {
 using namespace stratum;
 
 struct DemoOptions {
+    rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = false;
     bool nextgen = false;
     bool enable_gi = false;
@@ -96,6 +97,7 @@ void print_usage(const char* argv0) {
                  "  --frames <N>          Number of frames to simulate & render\n"
                  "  --width <W>           Viewport width (default 1280)\n"
                  "  --height <H>          Viewport height (default 720)\n"
+                 "  --backend <name>      Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
                  "  --scene <path>        Path to .stscene (defaults to citadel.stscene)\n"
                  "  --dump-ppm <path>     Write final rendered frame to a binary P6 PPM file\n"
                  "  --replay-out <path>   Record deterministic .streplay trace to file\n"
@@ -261,6 +263,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             if (!parse_u32(argv[++i], opts.width) || opts.width == 0) return false;
         } else if (arg == "--height" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.height) || opts.height == 0) return false;
+        } else if (arg == "--backend" && i + 1 < argc) {
+            if (!rhi::parse_rhi_backend(argv[++i], opts.backend)) return false;
         } else if (arg == "--scene" && i + 1 < argc) {
             opts.scene_path = argv[++i];
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
@@ -460,6 +464,7 @@ int main(int argc, char** argv) {
     float bp_charge = 0.0f;
     bool bp_unlocked = false;
     float bp_gate_y = 0.0f;
+    std::string active_backend_name = "vulkan";
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -482,6 +487,7 @@ int main(int argc, char** argv) {
     {
         runtime::EngineRuntime rt;
         runtime::RuntimeConfig cfg{};
+        cfg.backend = opts.backend;
         cfg.headless = opts.headless;
         cfg.enable_renderer = true;
         cfg.enable_animation = true;
@@ -2140,6 +2146,7 @@ int main(int argc, char** argv) {
         }
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
+        active_backend_name = std::string(rt.renderer().active_backend_name());
         rt.set_crowd_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
@@ -2169,7 +2176,7 @@ int main(int argc, char** argv) {
         "clouds_atmo=%s | clouds=%s | clouds_atmo_ms=%.3f | "
         "mp_stress=%s | mp_shards=%u | mp_clients=%u | mp_entities=%u | mp_handoffs=%llu | "
         "mp_lag_hits=%llu/%llu | mp_bw=%.1f/%.1f<=%.1fkbps | mp_ok=%s | "
-        "bp_scripts=%zu | bp_ticks=%.0f | bp_charge=%.2f | bp_unlocked=%s | bp_gate_y=%.2f | live_bytes=%llu\n",
+        "bp_scripts=%zu | bp_ticks=%.0f | bp_charge=%.2f | bp_unlocked=%s | bp_gate_y=%.2f | backend=%s | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -2269,6 +2276,7 @@ int main(int argc, char** argv) {
         static_cast<double>(bp_charge),
         bp_unlocked ? "true" : "false",
         static_cast<double>(bp_gate_y),
+        active_backend_name.c_str(),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

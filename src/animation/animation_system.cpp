@@ -101,6 +101,11 @@ Status AnimationSystem::init(render::Renderer& renderer) {
     if (!renderer.is_initialized()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer is not initialized"));
     }
+    if (!renderer.context().is_initialized()) {
+        // Non-Vulkan RHI backend (OpenGL / Software): keep pure-CPU skeletal animation, IK,
+        // blend spaces, root motion, and animation events active without Vulkan GPU compute skinning.
+        return {};
+    }
     // Renderer owns a non-const VkContext internally; non-const Renderer grants mutable access.
     return init(const_cast<rhi::VkContext&>(renderer.context()));
 }

@@ -56,6 +56,25 @@ target_link_libraries(test_atmosphere_cpu
 
 add_test(NAME test_atmosphere_cpu COMMAND test_atmosphere_cpu)
 
+add_executable(test_rhi_backends_cpu
+    test_rhi_backends_cpu.cpp
+)
+
+target_link_libraries(test_rhi_backends_cpu
+    PRIVATE
+        stratum_rhi_core
+)
+
+if(NOT STRATUM_NO_VULKAN)
+    target_compile_definitions(test_rhi_backends_cpu
+        PRIVATE
+            STRATUM_COMPILED_SHADERS_DIR="${CMAKE_BINARY_DIR}/src/render/shaders"
+    )
+    add_dependencies(test_rhi_backends_cpu stratum_render)
+endif()
+
+add_test(NAME test_rhi_backends_cpu COMMAND test_rhi_backends_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp

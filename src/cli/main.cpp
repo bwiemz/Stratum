@@ -10,8 +10,11 @@
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/scene.hpp"
@@ -56,7 +59,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  plugin new <name> [--dir <path>]       Scaffold a C++23 plugin linking StratumPluginAPI\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
+        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H]\n"
+        "      [--backend auto|vulkan|opengl|software] [--nextgen] [--plugin <path>]\n"
+        "  info [--backends] [--json]             Inspect host platform targets & RHI graphics backends\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
         "  bench [options]                        Run in-process engine benchmarks\n"
@@ -83,6 +88,7 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --dump-ppm <path>           Write final rendered frame to a binary P6 PPM file\n"
         "  --width <W>                 Render width in pixels (default 1280)\n"
         "  --height <H>                Render height in pixels (default 720)\n"
+        "  --backend <name>            Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
         "  --nextgen                   Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
         "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
         "  --playback-replay <path>    Play back recorded .streplay inputs deterministically\n"
@@ -195,6 +201,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
+    stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
     std::filesystem::path dump_ppm_path;
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
@@ -250,6 +257,12 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, height) || height == 0) {
                 std::fprintf(stderr, "Invalid --height value\n");
+                return 2;
+            }
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|d3d12|metal|software)\n");
                 return 2;
             }
         } else if (arg == "--plugin") {
@@ -315,6 +328,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     {
         stratum::runtime::EngineRuntime rt;
         stratum::runtime::RuntimeConfig cfg{};
+        cfg.backend = backend;
         cfg.headless = headless;
         cfg.enable_renderer = true;
         cfg.width = width;
@@ -459,6 +473,7 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
+    stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
     std::filesystem::path dump_ppm_path;
     std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
@@ -503,6 +518,12 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
                 std::fprintf(stderr, "Invalid --height value\n");
                 return 2;
             }
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|d3d12|metal|software)\n");
+                return 2;
+            }
         } else if (arg == "--plugin") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -519,6 +540,18 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
                          static_cast<int>(arg.size()), arg.data());
             return 2;
         }
+    }
+
+    if (backend != stratum::rhi::RhiBackendKind::Auto &&
+        backend != stratum::rhi::RhiBackendKind::Vulkan) {
+        std::fprintf(stderr,
+                     "Stratum Editor requires the Vulkan backend (requested '--backend %.*s'); "
+                     "use 'stratum run <scene> --backend %.*s' for OpenGL/Software rendering.\n",
+                     static_cast<int>(stratum::rhi::to_string(backend).size()),
+                     stratum::rhi::to_string(backend).data(),
+                     static_cast<int>(stratum::rhi::to_string(backend).size()),
+                     stratum::rhi::to_string(backend).data());
+        return 2;
     }
 
     if (headless && !frames_specified) {
@@ -1248,6 +1281,99 @@ int cmd_server(int argc, char** argv) {
     return 0;
 }
 
+int cmd_info(int argc, char** argv) {
+    bool json_out = false;
+    bool backends_only = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            std::fprintf(stdout,
+                         "Usage: %s info [--backends] [--json]\n"
+                         "  --backends   Display available RHI graphics backends & hardware capabilities\n"
+                         "  --json       Output structured JSON\n",
+                         argc > 0 ? argv[0] : "stratum");
+            return 0;
+        } else if (arg == "--backends") {
+            backends_only = true;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else {
+            std::fprintf(stderr, "Unknown option for info: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    if (json_out) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    stratum::rhi::register_gpu_rhi_backends();
+    const stratum::platform::PlatformCapabilities pcaps = stratum::platform::query_platform_capabilities();
+    const std::vector<stratum::rhi::RhiBackendInfo> backends = stratum::rhi::enumerate_rhi_backends();
+    const stratum::rhi::RhiBackendKind auto_resolved =
+        stratum::rhi::resolve_rhi_backend_from(stratum::rhi::RhiBackendKind::Auto, backends);
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+
+    if (json_out) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        if (!backends_only) {
+            stratum::scene::JsonValue plat = stratum::scene::JsonValue::make_object();
+            plat.set("target", stratum::scene::JsonValue(std::string(stratum::platform::to_string(pcaps.target))));
+            plat.set("arch", stratum::scene::JsonValue(pcaps.arch));
+            plat.set("dpi_scale", stratum::scene::JsonValue(static_cast<double>(pcaps.dpi_scale)));
+            plat.set("cpu_cores", stratum::scene::JsonValue(pcaps.logical_cpu_cores));
+            plat.set("has_touch", stratum::scene::JsonValue(pcaps.has_touch));
+            plat.set("has_gamepad", stratum::scene::JsonValue(pcaps.has_gamepad));
+            plat.set("is_headless_env", stratum::scene::JsonValue(pcaps.is_headless_env));
+            plat.set("recommended_backend", stratum::scene::JsonValue(pcaps.recommended_backend));
+            root.set("platform", std::move(plat));
+        }
+        root.set("auto_backend", stratum::scene::JsonValue(std::string(stratum::rhi::to_string(auto_resolved))));
+        stratum::scene::JsonValue arr = stratum::scene::JsonValue::make_array();
+        for (const auto& b : backends) {
+            stratum::scene::JsonValue bj = stratum::scene::JsonValue::make_object();
+            bj.set("name", stratum::scene::JsonValue(b.name));
+            bj.set("compiled_in", stratum::scene::JsonValue(b.compiled_in));
+            bj.set("runtime_available", stratum::scene::JsonValue(b.runtime_available));
+            bj.set("device_name", stratum::scene::JsonValue(b.caps.device_name));
+            bj.set("api_version", stratum::scene::JsonValue(b.caps.api_version));
+            bj.set("hardware_accelerated", stratum::scene::JsonValue(b.caps.hardware_accelerated));
+            bj.set("detail", stratum::scene::JsonValue(b.detail));
+            arr.array_val.push_back(std::move(bj));
+        }
+        root.set("backends", std::move(arr));
+        root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
+        const std::string out = stratum::scene::dump_json(root, 2);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+    } else {
+        if (!backends_only) {
+            std::printf("Platform: %s (%s) | cores=%u | dpi=%.2f | headless_env=%s | recommended=%s | auto=%s\n",
+                        std::string(stratum::platform::to_string(pcaps.target)).c_str(),
+                        pcaps.arch.c_str(),
+                        pcaps.logical_cpu_cores,
+                        static_cast<double>(pcaps.dpi_scale),
+                        pcaps.is_headless_env ? "true" : "false",
+                        pcaps.recommended_backend.c_str(),
+                        std::string(stratum::rhi::to_string(auto_resolved)).c_str());
+        }
+        std::printf("RHI Backends (auto -> %s):\n",
+                    std::string(stratum::rhi::to_string(auto_resolved)).c_str());
+        for (const auto& b : backends) {
+            std::printf("  - %-10s compiled=%-5s available=%-5s hw=%-5s | %s\n",
+                        b.name.c_str(),
+                        b.compiled_in ? "true" : "false",
+                        b.runtime_available ? "true" : "false",
+                        b.caps.hardware_accelerated ? "true" : "false",
+                        b.detail.c_str());
+        }
+        std::printf("MemoryTracker | live_bytes=%llu\n", static_cast<unsigned long long>(live_bytes));
+    }
+
+    return live_bytes == 0ULL ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1322,6 +1448,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "run") {
         return cmd_run_scene(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "info") {
+        return cmd_info(sub_argc, sub_argv);
     }
 
     if (cmd == "editor") {

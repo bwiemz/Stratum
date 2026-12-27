@@ -6,6 +6,7 @@ add_library(stratum_platform STATIC
     input.cpp
     window.cpp
     stats.cpp
+    platform_caps.cpp
 )
 
 add_library(Stratum::stratum_platform ALIAS stratum_platform)

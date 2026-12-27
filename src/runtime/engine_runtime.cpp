@@ -908,6 +908,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         wdesc.height = config_.height;
         wdesc.headless = config_.headless;
         wdesc.resizable = config_.resizable;
+        wdesc.opengl = (config_.backend == rhi::RhiBackendKind::OpenGL);
 
         if (auto st = window_.init(wdesc); !st) {
             initial_staged.rollback();
@@ -916,6 +917,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         }
 
         render::RendererConfig rcfg{};
+        rcfg.backend = config_.backend;
         rcfg.headless = config_.headless;
         rcfg.width = config_.width;
         rcfg.height = config_.height;
@@ -995,7 +997,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
             shutdown();
             return st;
         }
-        if (config_.enable_renderer && renderer_.is_initialized()) {
+        if (config_.enable_renderer && renderer_.is_initialized() && renderer_.context().is_initialized()) {
             ui_renderer_ = std::make_unique<ui::UiRenderer>();
             auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer_.context());
             if (auto st = ui_renderer_->init(vk_ctx, ui_->font()); !st) {

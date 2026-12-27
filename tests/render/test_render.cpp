@@ -23,8 +23,15 @@
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/ui/ui_context.hpp"
 #include "stratum/ui/ui_renderer.hpp"
+#if defined(STRATUM_ENABLE_OPENGL)
+#include "stratum/rhi/gl_rhi_backend.hpp"
+#endif
+#include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_cross.hpp"
+#include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
+#include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
@@ -6865,6 +6872,357 @@ STRATUM_TEST(rank32_atmosphere_luts_volumetric_clouds_occlusion_shadows_and_chai
             STRATUM_EXPECT_TRUE(roi_luma(ppm_chain, 0u, 0u, 320u, 180u) > 20.0);
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
             renderer.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(Rank35_MultiBackendRhi_VulkanOpenGLSoftwareParityAndCrossCompile) {
+    // 1. Probe live hardware backends (Vulkan 1.3/1.4 + OpenGL 4.6 EGL Blackwell + Software)
+    rhi::register_gpu_rhi_backends();
+    const std::vector<rhi::RhiBackendInfo> backends = rhi::enumerate_rhi_backends();
+    STRATUM_EXPECT_EQ(backends.size(), 5u);
+    bool vk_avail = false;
+    bool gl_avail = false;
+    bool sw_avail = false;
+    for (const auto& b : backends) {
+        if (b.kind == rhi::RhiBackendKind::Vulkan) vk_avail = b.compiled_in && b.runtime_available;
+        if (b.kind == rhi::RhiBackendKind::OpenGL) gl_avail = b.compiled_in && b.runtime_available;
+        if (b.kind == rhi::RhiBackendKind::Software) sw_avail = b.compiled_in && b.runtime_available;
+    }
+    STRATUM_EXPECT_TRUE(vk_avail);
+#if defined(STRATUM_ENABLE_OPENGL)
+    STRATUM_EXPECT_TRUE(gl_avail);
+#else
+    STRATUM_EXPECT_FALSE(gl_avail);
+#endif
+    STRATUM_EXPECT_TRUE(sw_avail);
+
+    {
+        TempDirGuard tmp("stratum_rank35_parity");
+        assets::AssetRegistry assets;
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto sphere_id = assets.load_mesh("proc://sphere");
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto checker_id = assets.load_texture("tex://checker");
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(checker_id.has_value());
+
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 2.4f, 7.5f},
+            .rotation = make_look_at_quat({0.0f, 2.4f, 7.5f}, {0.0f, 1.0f, 0.0f}),
+            .dirty = true
+        });
+        world.add_component(cam, ecs::CameraComponent{
+            .fov_y_deg = 55.0f, .near_z = 0.1f, .far_z = 150.0f, .primary = true
+        });
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -1.0f, -0.35f},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 3.0f,
+            .cast_shadows = true
+        });
+
+        const ecs::Entity floor_e = world.create_entity();
+        world.add_component(floor_e, ecs::TransformComponent{
+            .position = {0.0f, 0.0f, 0.0f}, .scale = {16.0f, 1.0f, 16.0f}, .dirty = true
+        });
+        world.add_component(floor_e, ecs::MeshRendererComponent{
+            .mesh_asset_id = *plane_id,
+            .bounds_min = {-0.5f, -0.05f, -0.5f},
+            .bounds_max = { 0.5f,  0.05f,  0.5f},
+            .visible = true,
+            .cast_shadows = false
+        });
+        world.add_component(floor_e, ecs::MaterialComponent{
+            .base_color = {0.36f, 0.38f, 0.42f, 1.0f}, .metallic = 0.05f, .roughness = 0.70f
+        });
+
+        // Center crimson monolith
+        const ecs::Entity center_cube = world.create_entity();
+        world.add_component(center_cube, ecs::TransformComponent{
+            .position = {0.0f, 1.1f, 0.0f}, .scale = {1.8f, 2.2f, 1.8f}, .dirty = true
+        });
+        world.add_component(center_cube, ecs::MeshRendererComponent{
+            .mesh_asset_id = *cube_id,
+            .bounds_min = {-0.5f, -0.5f, -0.5f},
+            .bounds_max = { 0.5f,  0.5f,  0.5f},
+            .visible = true,
+            .cast_shadows = true
+        });
+        world.add_component(center_cube, ecs::MaterialComponent{
+            .base_color = {0.92f, 0.14f, 0.12f, 1.0f}, .metallic = 0.10f, .roughness = 0.42f
+        });
+
+        // Left textured cyan pillar
+        const ecs::Entity left_pillar = world.create_entity();
+        world.add_component(left_pillar, ecs::TransformComponent{
+            .position = {-2.8f, 1.2f, -0.4f}, .scale = {1.4f, 2.4f, 1.4f}, .dirty = true
+        });
+        world.add_component(left_pillar, ecs::MeshRendererComponent{
+            .mesh_asset_id = *cube_id,
+            .bounds_min = {-0.5f, -0.5f, -0.5f},
+            .bounds_max = { 0.5f,  0.5f,  0.5f},
+            .visible = true,
+            .cast_shadows = true
+        });
+        world.add_component(left_pillar, ecs::MaterialComponent{
+            .base_color = {0.20f, 0.85f, 0.96f, 1.0f},
+            .metallic = 0.15f,
+            .roughness = 0.40f,
+            .albedo_tex_id = *checker_id
+        });
+
+        // Right emerald sphere
+        const ecs::Entity right_sphere = world.create_entity();
+        world.add_component(right_sphere, ecs::TransformComponent{
+            .position = {2.1f, 1.1f, 0.3f}, .scale = {1.8f, 1.8f, 1.8f}, .dirty = true
+        });
+        world.add_component(right_sphere, ecs::MeshRendererComponent{
+            .mesh_asset_id = *sphere_id,
+            .bounds_min = {-0.5f, -0.5f, -0.5f},
+            .bounds_max = { 0.5f,  0.5f,  0.5f},
+            .visible = true,
+            .cast_shadows = true
+        });
+        world.add_component(right_sphere, ecs::MaterialComponent{
+            .base_color = {0.16f, 0.88f, 0.28f, 1.0f}, .metallic = 0.12f, .roughness = 0.36f
+        });
+
+        ecs::propagate_transforms(world);
+
+        auto render_with_backend = [&](rhi::RhiBackendKind bk,
+                                       const std::filesystem::path& ppm_out,
+                                       std::vector<uint8_t>& out_rgba,
+                                       double& out_mean_luma,
+                                       double& out_center_r,
+                                       double& out_center_g,
+                                       double& out_center_b,
+                                       double& out_right_g,
+                                       double& out_right_r) {
+            Renderer renderer;
+            RendererConfig rcfg{};
+            rcfg.backend = bk;
+            rcfg.headless = true;
+            rcfg.width = 320u;
+            rcfg.height = 180u;
+            rcfg.enable_validation = true;
+            rcfg.shadow_map_size = 512u;
+            STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.active_backend(), bk);
+            for (int f = 0; f < 2; ++f) {
+                auto rres = renderer.render_world(world, assets);
+                STRATUM_EXPECT_TRUE(rres.has_value());
+            }
+            FrameStats fs{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_out).has_value());
+
+            uint32_t rw = 0u, rh = 0u;
+            STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(out_rgba, rw, rh).has_value());
+            STRATUM_EXPECT_EQ(rw, 320u);
+            STRATUM_EXPECT_EQ(rh, 180u);
+
+            auto sample_roi = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                  double& r_avg, double& g_avg, double& b_avg) {
+                double rs = 0.0, gs = 0.0, bs = 0.0;
+                uint64_t cnt = 0u;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    for (uint32_t x = x0; x < x1; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * rw + x) * 4u;
+                        rs += out_rgba[idx + 0u];
+                        gs += out_rgba[idx + 1u];
+                        bs += out_rgba[idx + 2u];
+                        ++cnt;
+                    }
+                }
+                const double inv = (cnt > 0u) ? (1.0 / static_cast<double>(cnt)) : 0.0;
+                r_avg = rs * inv;
+                g_avg = gs * inv;
+                b_avg = bs * inv;
+            };
+
+            double fr = 0.0, fg = 0.0, fb = 0.0;
+            sample_roi(0u, 0u, rw, rh, fr, fg, fb);
+            out_mean_luma = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
+
+            // Center ROI hitting the crimson monolith (x=0 -> px ~160)
+            sample_roi(148u, 78u, 172u, 102u, out_center_r, out_center_g, out_center_b);
+            // Right ROI hitting the emerald sphere (x=2.1 at dist=7.2 -> px ~210)
+            double rb_unused = 0.0;
+            sample_roi(200u, 82u, 222u, 104u, out_right_r, out_right_g, rb_unused);
+
+            if (bk == rhi::RhiBackendKind::Vulkan) {
+                STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            }
+            renderer.shutdown();
+        };
+
+        std::vector<uint8_t> rgba_vk, rgba_gl, rgba_sw;
+        double luma_vk = 0.0, cr_vk = 0.0, cg_vk = 0.0, cb_vk = 0.0, rg_vk = 0.0, rr_vk = 0.0;
+        double luma_gl = 0.0, cr_gl = 0.0, cg_gl = 0.0, cb_gl = 0.0, rg_gl = 0.0, rr_gl = 0.0;
+        double luma_sw = 0.0, cr_sw = 0.0, cg_sw = 0.0, cb_sw = 0.0, rg_sw = 0.0, rr_sw = 0.0;
+
+        render_with_backend(rhi::RhiBackendKind::Vulkan, tmp.path / "vk.ppm",
+                            rgba_vk, luma_vk, cr_vk, cg_vk, cb_vk, rg_vk, rr_vk);
+#if defined(STRATUM_ENABLE_OPENGL)
+        render_with_backend(rhi::RhiBackendKind::OpenGL, tmp.path / "gl.ppm",
+                            rgba_gl, luma_gl, cr_gl, cg_gl, cb_gl, rg_gl, rr_gl);
+#else
+        rgba_gl = rgba_vk; luma_gl = luma_vk; cr_gl = cr_vk; cb_gl = cb_vk; rg_gl = rg_vk; rr_gl = rr_vk;
+        (void)cg_gl;
+#endif
+        render_with_backend(rhi::RhiBackendKind::Software, tmp.path / "sw.ppm",
+                            rgba_sw, luma_sw, cr_sw, cg_sw, cb_sw, rg_sw, rr_sw);
+
+        std::printf("  [Rank35] 3-Way Parity: VK(luma=%.1f red=%.0f/%.0f green=%.0f/%.0f) | "
+                    "GL(luma=%.1f red=%.0f/%.0f green=%.0f/%.0f) | "
+                    "SW(luma=%.1f red=%.0f/%.0f green=%.0f/%.0f)\n",
+                    luma_vk, cr_vk, cb_vk, rg_vk, rr_vk,
+                    luma_gl, cr_gl, cb_gl, rg_gl, rr_gl,
+                    luma_sw, cr_sw, cb_sw, rg_sw, rr_sw);
+
+        // Verify all 3 backends render valid non-blank frames with consistent framing & color dominance
+        STRATUM_EXPECT_TRUE(luma_vk > 25.0 && luma_gl > 25.0 && luma_sw > 25.0);
+        STRATUM_EXPECT_TRUE(cr_vk > cb_vk * 2.0 && cr_gl > cb_gl * 2.0 && cr_sw > cb_sw * 2.0);
+        STRATUM_EXPECT_TRUE(rg_vk > rr_vk * 1.4 && rg_gl > rr_gl * 1.4 && rg_sw > rr_sw * 1.4);
+
+        // Verify all 3 backends agree closely on global luminance (same PBR + shadow + ACES pipeline)
+        STRATUM_EXPECT_TRUE(std::abs(luma_vk - luma_gl) < 12.0);
+        STRATUM_EXPECT_TRUE(std::abs(luma_gl - luma_sw) < 12.0);
+
+        // 2. Live repeated backend switch & re-init stress + non-Vulkan DDGI / invalidate_texture safety
+        {
+            Renderer switcher;
+            RendererConfig scfg{};
+            scfg.headless = true;
+            scfg.width = 160u;
+            scfg.height = 90u;
+            scfg.enable_validation = true;
+            scfg.enable_ddgi = true;
+#if defined(STRATUM_ENABLE_OPENGL)
+            const std::vector<rhi::RhiBackendKind> seq = {
+                rhi::RhiBackendKind::Vulkan,
+                rhi::RhiBackendKind::OpenGL,
+                rhi::RhiBackendKind::Software,
+                rhi::RhiBackendKind::OpenGL,
+                rhi::RhiBackendKind::Vulkan
+            };
+#else
+            const std::vector<rhi::RhiBackendKind> seq = {
+                rhi::RhiBackendKind::Vulkan,
+                rhi::RhiBackendKind::Software,
+                rhi::RhiBackendKind::Vulkan
+            };
+#endif
+            scfg.backend = seq[0];
+            STRATUM_EXPECT_TRUE(switcher.init(scfg).has_value());
+            STRATUM_EXPECT_TRUE(switcher.render_world(world, assets).has_value());
+            for (size_t i = 1u; i < seq.size(); ++i) {
+                scfg.backend = seq[i];
+                STRATUM_EXPECT_TRUE(switcher.set_config(scfg).has_value());
+                STRATUM_EXPECT_EQ(switcher.active_backend(), seq[i]);
+                // Must be safe (no null deref) on non-Vulkan backends even with enable_ddgi=true
+                DdgiVolumeConfig dcfg{};
+                dcfg.probe_count_x = 4u;
+                dcfg.probe_count_y = 2u;
+                dcfg.probe_count_z = 4u;
+                STRATUM_EXPECT_TRUE(switcher.set_ddgi_config(dcfg).has_value());
+                switcher.invalidate_texture(*checker_id);
+                STRATUM_EXPECT_TRUE(switcher.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_EQ(switcher.context().validation_error_count(), 0ULL);
+            switcher.shutdown();
+        }
+
+        // 3. Test VkRhiBackend adapter directly + ShaderCrossCompiler across ALL compiled .spv shaders
+        //    AND live-compile EVERY Vertex/Fragment/Compute emitted GLSL 460 Core shader on Blackwell OpenGL 4.6!
+        {
+            auto vk_dev = rhi::create_rhi_device(rhi::RhiBackendKind::Vulkan);
+            STRATUM_EXPECT_TRUE(vk_dev.has_value());
+            rhi::RhiDeviceConfig dcfg{};
+            dcfg.preferred_backend = rhi::RhiBackendKind::Vulkan;
+            dcfg.headless = true;
+            dcfg.width = 160u;
+            dcfg.height = 90u;
+            dcfg.enable_validation = true;
+            STRATUM_EXPECT_TRUE((*vk_dev)->init(dcfg).has_value());
+            STRATUM_EXPECT_TRUE((*vk_dev)->render_world(world, assets).has_value());
+            (*vk_dev)->shutdown();
+
+#if defined(STRATUM_ENABLE_OPENGL)
+            rhi::GlRhiBackend gl_compiler;
+            dcfg.preferred_backend = rhi::RhiBackendKind::OpenGL;
+            STRATUM_EXPECT_TRUE(gl_compiler.init(dcfg).has_value());
+
+            std::error_code ec;
+            std::filesystem::path spv_dir =
+                core::os_executable_path().parent_path().parent_path().parent_path() / "src" / "render" / "shaders";
+            if (!std::filesystem::exists(spv_dir, ec)) {
+                spv_dir = std::filesystem::current_path() / "build" / "src" / "render" / "shaders";
+            }
+            STRATUM_EXPECT_TRUE(std::filesystem::exists(spv_dir, ec));
+
+            uint32_t spv_checked = 0u;
+            uint32_t gl_compiled = 0u;
+            uint32_t gl_failures = 0u;
+            std::vector<std::filesystem::path> spv_files;
+            for (const auto& ent : std::filesystem::directory_iterator(spv_dir, ec)) {
+                if (ent.is_regular_file() && ent.path().extension() == ".spv") {
+                    spv_files.push_back(ent.path());
+                }
+            }
+            std::sort(spv_files.begin(), spv_files.end());
+
+            for (const auto& p : spv_files) {
+                auto words = rhi::ShaderCrossCompiler::load_spirv_file(p);
+                STRATUM_EXPECT_TRUE(words.has_value());
+                auto refl = rhi::ShaderCrossCompiler::reflect_spirv(*words);
+                STRATUM_EXPECT_TRUE(refl.has_value());
+                for (rhi::ShaderTargetLanguage lang : {
+                         rhi::ShaderTargetLanguage::HlslSm6,
+                         rhi::ShaderTargetLanguage::Msl23,
+                         rhi::ShaderTargetLanguage::Wgsl}) {
+                    auto other_res = rhi::ShaderCrossCompiler::transpile_from_reflection(
+                        *refl, rhi::ShaderCrossOptions{lang});
+                    STRATUM_EXPECT_TRUE(other_res.has_value());
+                    STRATUM_EXPECT_TRUE(!other_res->source.empty());
+                }
+                auto glsl_res = rhi::ShaderCrossCompiler::transpile_from_reflection(
+                    *refl, rhi::ShaderCrossOptions{rhi::ShaderTargetLanguage::Glsl460});
+                STRATUM_EXPECT_TRUE(glsl_res.has_value());
+                ++spv_checked;
+
+                const rhi::ShaderStage st = glsl_res->reflection.stage;
+                if (st == rhi::ShaderStage::Vertex ||
+                    st == rhi::ShaderStage::Fragment ||
+                    st == rhi::ShaderStage::Compute) {
+                    auto cst = gl_compiler.verify_compile_glsl(st, glsl_res->source);
+                    if (!cst) {
+                        ++gl_failures;
+                        std::fprintf(stderr, "GL compile check failed for %s: %s\n%s\n",
+                                     p.filename().string().c_str(),
+                                     cst.error().message.c_str(),
+                                     glsl_res->source.c_str());
+                    } else {
+                        ++gl_compiled;
+                    }
+                }
+            }
+            std::printf("  [Rank35] ShaderCross all-SPV audit: reflected=%u, GL460 compiled=%u, failures=%u\n",
+                        spv_checked, gl_compiled, gl_failures);
+            STRATUM_EXPECT_TRUE(spv_checked >= 50u);
+            STRATUM_EXPECT_TRUE(gl_compiled >= 50u);
+            STRATUM_EXPECT_EQ(gl_failures, 0u);
+            gl_compiler.shutdown();
+#endif
         }
     }
 

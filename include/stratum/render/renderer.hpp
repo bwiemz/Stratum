@@ -20,12 +20,14 @@
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
+#include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -113,6 +115,7 @@ struct alignas(16) GpuSceneUniforms {
 };
 
 struct RendererConfig {
+    rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = true;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -294,6 +297,9 @@ public:
     [[nodiscard]] Status init(const RendererConfig& config);
     [[nodiscard]] Result<FrameStats> render_world(const ecs::World& world,
                                                   const assets::AssetRegistry& assets);
+    [[nodiscard]] Status readback_ldr_rgba8(std::vector<uint8_t>& out_rgba8,
+                                            uint32_t& out_width,
+                                            uint32_t& out_height);
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
 
     // Explicitly waits for the last submitted frame and populates GPU timings & draw counts.
@@ -467,6 +473,9 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] const RendererConfig& config() const noexcept { return config_; }
+    [[nodiscard]] rhi::RhiBackendKind active_backend() const noexcept { return active_backend_; }
+    [[nodiscard]] std::string_view active_backend_name() const noexcept { return rhi::to_string(active_backend_); }
+    [[nodiscard]] const rhi::IRhiDevice* active_rhi_device() const noexcept { return alt_backend_.get(); }
     [[nodiscard]] const rhi::VkContext& context() const noexcept { return ctx_; }
     [[nodiscard]] uint64_t frame_index() const noexcept { return frame_index_; }
     [[nodiscard]] const FrameStats& last_frame_stats() const noexcept { return last_stats_; }
@@ -673,6 +682,8 @@ private:
     [[nodiscard]] VkShaderModule create_shader_module(const uint32_t* code, size_t size_bytes);
 
     RendererConfig config_{};
+    rhi::RhiBackendKind active_backend_ = rhi::RhiBackendKind::Vulkan;
+    std::unique_ptr<rhi::IRhiDevice> alt_backend_;
     rhi::VkContext ctx_{};
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;

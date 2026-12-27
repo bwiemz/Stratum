@@ -37,6 +37,7 @@ namespace {
 using namespace stratum;
 
 struct GameOptions {
+    rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = false;
     bool nextgen = false;
     bool no_plugin = false;
@@ -79,6 +80,7 @@ void print_usage(const char* argv0) {
         "  --frames <N>            Render frame limit (alternative to --sim-ticks)\n"
         "  --width <W>             Framebuffer width (default 1280)\n"
         "  --height <H>            Framebuffer height (default 720)\n"
+        "  --backend <name>        Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
         "  --scene <path>          Override Level 1 scene path\n"
         "  --level2 <path>         Override Level 2 scene path\n"
         "  --dump-ppm <path>       Write final framebuffer P6 PPM\n"
@@ -129,6 +131,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             if (!parse_u32(argv[++i], opts.width) || opts.width == 0u) return false;
         } else if (arg == "--height" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.height) || opts.height == 0u) return false;
+        } else if (arg == "--backend" && i + 1 < argc) {
+            if (!rhi::parse_rhi_backend(argv[++i], opts.backend)) return false;
         } else if (arg == "--scene" && i + 1 < argc) {
             opts.scene_path = argv[++i];
         } else if (arg == "--level2" && i + 1 < argc) {
@@ -337,6 +341,7 @@ int main(int argc, char** argv) {
         cfg.width = opts.width;
         cfg.height = opts.height;
         cfg.title = "Aether Citadel: Relic Run";
+        cfg.backend = opts.backend;
         cfg.nextgen = opts.nextgen;
         if (!opts.no_plugin) {
             cfg.scene_path = level1_path;

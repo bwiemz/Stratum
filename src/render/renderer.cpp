@@ -5,6 +5,11 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
+#if defined(STRATUM_ENABLE_OPENGL)
+#include "stratum/rhi/gl_rhi_backend.hpp"
+#endif
+#include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -101,9 +106,63 @@ Status Renderer::init(const RendererConfig& config) {
                                           "Windowed renderer requires non-null PlatformWindow*"));
     }
 
+    rhi::register_gpu_rhi_backends();
+
     config_ = config;
     config_.shadow_map_size = std::max<uint32_t>(config_.shadow_map_size, 256u);
     config_.csm_shadow_map_size = std::max<uint32_t>(config_.csm_shadow_map_size, 256u);
+
+    auto init_alt_backend = [&](rhi::RhiBackendKind target_kind) -> Status {
+        rhi::RhiDeviceConfig dcfg{};
+        dcfg.preferred_backend = target_kind;
+        dcfg.headless = config_.headless;
+        dcfg.width = config_.width;
+        dcfg.height = config_.height;
+        dcfg.shadow_map_size = config_.shadow_map_size;
+        dcfg.exposure = config_.exposure;
+        dcfg.shadow_ortho_half_extent = config_.shadow_ortho_half_extent;
+        dcfg.shadow_bias = config_.shadow_bias;
+        dcfg.ambient_color = config_.ambient_color;
+        dcfg.enable_validation = config_.enable_validation;
+        dcfg.window = config_.window;
+
+        std::unique_ptr<rhi::IRhiDevice> dev;
+        if (target_kind == rhi::RhiBackendKind::OpenGL) {
+#if defined(STRATUM_ENABLE_OPENGL)
+            dev = std::make_unique<rhi::GlRhiBackend>();
+#else
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "OpenGL backend disabled at build time (-DSTRATUM_ENABLE_OPENGL=OFF)"));
+#endif
+        } else if (target_kind == rhi::RhiBackendKind::Software) {
+            dev = std::make_unique<rhi::SoftwareRhiBackend>();
+        } else {
+            auto created = rhi::create_rhi_device(target_kind);
+            if (!created) return std::unexpected(created.error());
+            dev = std::move(*created);
+        }
+        if (auto st = dev->init(dcfg); !st) {
+            return st;
+        }
+        alt_backend_ = std::move(dev);
+        active_backend_ = alt_backend_->backend_kind();
+        render_width_ = config_.width;
+        render_height_ = config_.height;
+        frame_index_ = 0u;
+        last_stats_ = FrameStats{};
+        initialized_ = true;
+        return {};
+    };
+
+    if (config_.backend != rhi::RhiBackendKind::Auto &&
+        config_.backend != rhi::RhiBackendKind::Vulkan) {
+        if (auto st = init_alt_backend(config_.backend); !st) {
+            shutdown();
+            return st;
+        }
+        return {};
+    }
 
     rhi::VkContextConfig vcfg{};
     vcfg.app_name = "Stratum";
@@ -116,7 +175,27 @@ Status Renderer::init(const RendererConfig& config) {
         vcfg.instance_extensions = config_.window->get_vulkan_instance_extensions();
     }
 
+    auto allow_auto_fallback = [&](const Error& err) noexcept -> bool {
+        if (config_.backend != rhi::RhiBackendKind::Auto) return false;
+        if (err.code == ErrorCode::ValidationError) return false;
+        if (const char* req = std::getenv("STRATUM_REQUIRE_VK_VALIDATION"); req && req[0] == '1') {
+            return false;
+        }
+        return true;
+    };
+
     if (auto st = ctx_.init_instance(vcfg); !st) {
+        if (allow_auto_fallback(st.error())) {
+            const RendererConfig saved = config_;
+            shutdown();
+            config_ = saved;
+            if (auto gl_st = init_alt_backend(rhi::RhiBackendKind::OpenGL); gl_st) {
+                return {};
+            }
+            if (auto sw_st = init_alt_backend(rhi::RhiBackendKind::Software); sw_st) {
+                return {};
+            }
+        }
         shutdown();
         return st;
     }
@@ -132,9 +211,21 @@ Status Renderer::init(const RendererConfig& config) {
     }
 
     if (auto st = ctx_.init_device(surface_); !st) {
+        if (allow_auto_fallback(st.error())) {
+            const RendererConfig saved = config_;
+            shutdown();
+            config_ = saved;
+            if (auto gl_st = init_alt_backend(rhi::RhiBackendKind::OpenGL); gl_st) {
+                return {};
+            }
+            if (auto sw_st = init_alt_backend(rhi::RhiBackendKind::Software); sw_st) {
+                return {};
+            }
+        }
         shutdown();
         return st;
     }
+    active_backend_ = rhi::RhiBackendKind::Vulkan;
 
     max_tex_slots_ = ctx_.has_bindless_textures() ? kMaxBindlessTextures : kFallbackTextureSlots;
     next_bindless_slot_ = 4;
@@ -5118,6 +5209,16 @@ bool Renderer::invalidate_mesh(uint64_t mesh_asset_id) {
     if (!initialized_) {
         return false;
     }
+    if (alt_backend_) {
+#if defined(STRATUM_ENABLE_OPENGL)
+        if (active_backend_ == rhi::RhiBackendKind::OpenGL) {
+            static_cast<rhi::GlRhiBackend*>(alt_backend_.get())->invalidate_mesh(mesh_asset_id);
+        }
+#else
+        (void)mesh_asset_id;
+#endif
+        return true;
+    }
     auto it = asset_to_gpu_mesh_.find(mesh_asset_id);
     if (it == asset_to_gpu_mesh_.end()) {
         return false;
@@ -5140,6 +5241,10 @@ Status Renderer::update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
                                               std::span<const assets::PackedVertex> vertices) {
     if (!initialized_ || vertices.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid update_dynamic_mesh_vertices arguments"));
+    }
+    if (alt_backend_) {
+        (void)invalidate_mesh(mesh_asset_id);
+        return {};
     }
     auto it = asset_to_gpu_mesh_.find(mesh_asset_id);
     if (it == asset_to_gpu_mesh_.end() || it->second >= cpu_mesh_descs_.size()) {
@@ -5180,6 +5285,18 @@ Status Renderer::update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
 
 bool Renderer::invalidate_texture(uint64_t texture_asset_id) {
     if (!initialized_) {
+        return false;
+    }
+    if (alt_backend_) {
+#if defined(STRATUM_ENABLE_OPENGL)
+        if (active_backend_ == rhi::RhiBackendKind::OpenGL) {
+            static_cast<rhi::GlRhiBackend*>(alt_backend_.get())->invalidate_texture(texture_asset_id);
+            return true;
+        }
+#endif
+        if (active_backend_ == rhi::RhiBackendKind::Software) {
+            return static_cast<rhi::SoftwareRhiBackend*>(alt_backend_.get())->invalidate_texture(texture_asset_id);
+        }
         return false;
     }
     auto it = asset_to_bindless_slot_.find(texture_asset_id);
@@ -5240,6 +5357,33 @@ VkFormat Renderer::texture_gpu_format(uint64_t texture_asset_id) const noexcept 
 Status Renderer::set_config(const RendererConfig& config) {
     if (!initialized_) {
         config_ = config;
+        return {};
+    }
+    if (config.backend != config_.backend) {
+        return init(config);
+    }
+    if (alt_backend_) {
+        const uint32_t old_w = config_.width;
+        const uint32_t old_h = config_.height;
+        config_ = config;
+        if (config_.width != old_w || config_.height != old_h) {
+            if (auto st = alt_backend_->resize(config_.width, config_.height); !st) {
+                return st;
+            }
+            render_width_ = config_.width;
+            render_height_ = config_.height;
+        }
+        if (active_backend_ == rhi::RhiBackendKind::OpenGL) {
+#if defined(STRATUM_ENABLE_OPENGL)
+            auto* gl_dev = static_cast<rhi::GlRhiBackend*>(alt_backend_.get());
+            gl_dev->set_exposure(config_.exposure);
+            gl_dev->set_ambient_color(config_.ambient_color);
+#endif
+        } else if (active_backend_ == rhi::RhiBackendKind::Software) {
+            auto* sw_dev = static_cast<rhi::SoftwareRhiBackend*>(alt_backend_.get());
+            sw_dev->set_exposure(config_.exposure);
+            sw_dev->set_ambient_color(config_.ambient_color);
+        }
         return {};
     }
     ctx_.vk().device_wait_idle(ctx_.device());
@@ -5537,7 +5681,7 @@ Status Renderer::sync_ddgi_renderer_state() {
 
 Status Renderer::set_ddgi_config(const DdgiVolumeConfig& cfg) {
     config_.ddgi_config = cfg;
-    if (!initialized_ || !config_.enable_ddgi) {
+    if (!initialized_ || !config_.enable_ddgi || alt_backend_) {
         return {};
     }
     ctx_.vk().device_wait_idle(ctx_.device());
@@ -6039,6 +6183,37 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     STRATUM_PROFILE_CAT("Renderer::render_world", "render");
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+
+    if (alt_backend_) [[unlikely]] {
+        if (!config_.headless && config_.window && config_.window->was_resized()) {
+            const uint32_t nw = config_.window->width();
+            const uint32_t nh = config_.window->height();
+            if (nw > 0u && nh > 0u) {
+                if (auto st = alt_backend_->resize(nw, nh); !st) {
+                    return std::unexpected(st.error());
+                }
+                config_.width = nw;
+                config_.height = nh;
+                render_width_ = nw;
+                render_height_ = nh;
+                config_.window->clear_resized();
+            }
+        }
+        auto rres = alt_backend_->render_world(world, assets);
+        if (!rres) {
+            return std::unexpected(rres.error());
+        }
+        ++frame_index_;
+        last_stats_ = FrameStats{};
+        last_stats_.total_instances = rres->total_instances;
+        last_stats_.main_visible_draws = rres->visible_draws;
+        last_stats_.shadow_visible_draws = rres->shadow_draws;
+        last_stats_.cpu_record_ms = rres->cpu_ms;
+        last_stats_.total_gpu_ms = rres->gpu_ms;
+        last_stats_.render_width = config_.width;
+        last_stats_.render_height = config_.height;
+        return last_stats_;
     }
 
     const auto cpu_start = std::chrono::steady_clock::now();
@@ -7508,6 +7683,10 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
     }
+    if (alt_backend_) {
+        out_stats = last_stats_;
+        return {};
+    }
     if (frame_index_ == 0) {
         out_stats = FrameStats{};
         return {};
@@ -7601,7 +7780,91 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
     return {};
 }
 
+Status Renderer::readback_ldr_rgba8(std::vector<uint8_t>& out_rgba8,
+                                    uint32_t& out_width,
+                                    uint32_t& out_height) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (alt_backend_) {
+        return alt_backend_->readback_rgba8(out_rgba8, out_width, out_height);
+    }
+    if (!ldr_img_.is_valid()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer LDR image not valid"));
+    }
+
+    const auto& vk = ctx_.vk();
+    vk.device_wait_idle(ctx_.device());
+
+    const uint32_t w = ldr_img_.width;
+    const uint32_t h = ldr_img_.height;
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * 4ULL;
+
+    auto staging_res = ctx_.create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!staging_res) return std::unexpected(staging_res.error());
+    rhi::GpuBuffer staging = *staging_res;
+
+    const VkImageLayout prev_layout = ldr_img_.layout;
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        if (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            VkImageMemoryBarrier2 imb{};
+            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            imb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            imb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            imb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            imb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            imb.oldLayout = prev_layout;
+            imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.image = ldr_img_.image;
+            imb.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &imb;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+
+        VkBufferImageCopy region{};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = VkOffset3D{0, 0, 0};
+        region.imageExtent = VkExtent3D{w, h, 1};
+        vk.cmd_copy_image_to_buffer(cmd, ldr_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    staging.buffer, 1, &region);
+    });
+
+    if (!st) {
+        ctx_.destroy_buffer(staging);
+        return st;
+    }
+    ldr_state_ = RenderGraph::RGImageState{
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COPY_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT
+    };
+    ldr_img_.layout = ldr_state_.layout;
+
+    out_width = w;
+    out_height = h;
+    out_rgba8.resize(static_cast<size_t>(byte_size));
+    std::memcpy(out_rgba8.data(), staging.alloc.mapped, static_cast<size_t>(byte_size));
+    ctx_.destroy_buffer(staging);
+    return {};
+}
+
 Status Renderer::dump_ppm(const std::filesystem::path& out_path) {
+    if (alt_backend_) {
+        return alt_backend_->dump_ppm(out_path);
+    }
     if (!initialized_ || !ldr_img_.is_valid()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
     }
@@ -7702,12 +7965,26 @@ Status Renderer::dump_ppm(const std::filesystem::path& out_path) {
 }
 
 rhi::VramStats Renderer::vram_stats() const {
+    if (alt_backend_) {
+        rhi::VramStats vs{};
+        const uint64_t bytes = alt_backend_->allocated_bytes();
+        vs.tracked_used_bytes = bytes;
+        vs.tracked_allocated_bytes = bytes;
+        return vs;
+    }
     return ctx_.allocator().query_vram_stats();
 }
 
 Status Renderer::register_custom_material_spv(uint64_t material_id,
                                               std::span<const uint32_t> spv_words,
                                               bool alpha_blend) {
+    if (alt_backend_) {
+        // Custom SPIR-V Vulkan material pipelines gracefully fall back to standard PBR on non-Vulkan backends.
+        (void)material_id;
+        (void)spv_words;
+        (void)alpha_blend;
+        return {};
+    }
     if (!initialized_ || !ctx_.is_initialized()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
     }
@@ -7943,6 +8220,12 @@ void Renderer::clear_custom_materials() noexcept {
 }
 
 void Renderer::shutdown() noexcept {
+    if (alt_backend_) {
+        alt_backend_->shutdown();
+        alt_backend_.reset();
+    }
+    active_backend_ = rhi::RhiBackendKind::Vulkan;
+
     if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
         ctx_.vk().device_wait_idle(ctx_.device());
     }

@@ -172,6 +172,42 @@
         "CMAKE_BUILD_TYPE": "Release",
         "STRATUM_HEADLESS_CPU_ONLY": "ON"
       }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release (Metal + Vulkan/MoltenVK + Software)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-macos-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATUM_ENABLE_METAL": "ON"
+      }
+    },
+    {
+      "name": "wasm-release",
+      "displayName": "WebAssembly Emscripten Release (CPU + Software RHI)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-wasm-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATUM_TARGET_WASM": "ON",
+        "STRATUM_HEADLESS_CPU_ONLY": "ON"
+      }
+    },
+    {
+      "name": "android-arm64-release",
+      "displayName": "Android ARM64 Release (Vulkan + OpenGL + Software)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-android-arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATUM_TARGET_ANDROID": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -187,7 +223,10 @@
     { "name": "clang-tsan", "configurePreset": "clang-tsan" },
     { "name": "msvc-release", "configurePreset": "msvc-release" },
     { "name": "msvc-debug", "configurePreset": "msvc-debug" },
-    { "name": "msvc-cpu-only-release", "configurePreset": "msvc-cpu-only-release" }
+    { "name": "msvc-cpu-only-release", "configurePreset": "msvc-cpu-only-release" },
+    { "name": "macos-release", "configurePreset": "macos-release" },
+    { "name": "wasm-release", "configurePreset": "wasm-release" },
+    { "name": "android-arm64-release", "configurePreset": "android-arm64-release" }
   ],
   "testPresets": [
     {

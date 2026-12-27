@@ -42,6 +42,7 @@ namespace stratum::runtime {
 class EngineRuntime;
 
 struct RuntimeConfig {
+    rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = true;
     bool enable_renderer = true;
     uint32_t width = 1280;

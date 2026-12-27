@@ -1,0 +1,216 @@
+#pragma once
+
+#include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/error.hpp"
+#include "stratum/core/math.hpp"
+#include "stratum/ecs/world.hpp"
+#include "stratum/platform/platform_caps.hpp"
+#include "stratum/platform/window.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace stratum::rhi {
+
+enum class RhiBackendKind : uint8_t {
+    Auto = 0,
+    Vulkan = 1,
+    OpenGL = 2,
+    Direct3D12 = 3,
+    Metal = 4,
+    Software = 5
+};
+
+enum class RhiPixelFormat : uint8_t {
+    Unknown = 0,
+    RGBA8_UNORM,
+    RGBA8_SRGB,
+    BGRA8_UNORM,
+    RGBA16_FLOAT,
+    RG16_FLOAT,
+    RG16_UINT,
+    R32_FLOAT,
+    D32_FLOAT,
+    D24_UNORM_S8_UINT,
+    BC1_UNORM,
+    BC1_SRGB,
+    BC3_UNORM,
+    BC3_SRGB,
+    BC5_UNORM
+};
+
+[[nodiscard]] constexpr std::string_view to_string(RhiBackendKind kind) noexcept {
+    switch (kind) {
+        case RhiBackendKind::Auto: return "auto";
+        case RhiBackendKind::Vulkan: return "vulkan";
+        case RhiBackendKind::OpenGL: return "opengl";
+        case RhiBackendKind::Direct3D12: return "d3d12";
+        case RhiBackendKind::Metal: return "metal";
+        case RhiBackendKind::Software: return "software";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] bool parse_rhi_backend(std::string_view text, RhiBackendKind& out) noexcept;
+
+struct RhiCapabilities {
+    RhiBackendKind backend = RhiBackendKind::Software;
+    std::string device_name;
+    std::string api_version;
+    std::string driver_info;
+    bool hardware_accelerated = false;
+    bool supports_compute = false;
+    bool supports_mesh_shaders = false;
+    bool supports_ray_tracing = false;
+    bool supports_bindless = false;
+    bool supports_headless = true;
+    bool supports_shadows = true;
+    bool supports_textures = true;
+    uint32_t max_texture_dim = 4096u;
+    uint64_t dedicated_vram_bytes = 0u;
+};
+
+struct RhiBackendInfo {
+    RhiBackendKind kind = RhiBackendKind::Software;
+    std::string name;
+    bool compiled_in = false;
+    bool runtime_available = false;
+    std::string detail;
+    RhiCapabilities caps{};
+};
+
+struct RhiDeviceConfig {
+    RhiBackendKind preferred_backend = RhiBackendKind::Auto;
+    bool headless = true;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t shadow_map_size = 1024u;
+    float exposure = 1.0f;
+    float shadow_ortho_half_extent = 45.0f;
+    float shadow_bias = 0.0025f;
+    Float3 ambient_color{0.12f, 0.14f, 0.18f};
+    bool enable_validation = false;
+    platform::PlatformWindow* window = nullptr;
+};
+
+struct RhiFrameStats {
+    uint32_t total_instances = 0u;
+    uint32_t visible_draws = 0u;
+    uint32_t triangles_rendered = 0u;
+    uint32_t shadow_draws = 0u;
+    float cpu_ms = 0.0f;
+    float gpu_ms = 0.0f;
+    uint64_t tracked_memory_bytes = 0u;
+    RhiBackendKind active_backend = RhiBackendKind::Software;
+};
+
+// Shared pure-CPU scene light / camera snapshot used by Software & OpenGL backends
+// to guarantee matching framing, lighting, shadows, and ACES tonemapping with Vulkan.
+struct RhiPointLight {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 0.0f;
+    float range = 10.0f;
+};
+
+struct RhiSpotLight {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Float3 direction{0.0f, -1.0f, 0.0f};
+    Float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 0.0f;
+    float range = 12.0f;
+    float inner_cos = 0.94f;
+    float outer_cos = 0.82f;
+};
+
+struct RhiSceneCameraAndLights {
+    Vec3 cam_pos{0.0f, 5.0f, 15.0f};
+    Vec3 cam_fwd{0.0f, -0.25f, -1.0f};
+    Vec3 cam_up{0.0f, 1.0f, 0.0f};
+    float fov_deg = 60.0f;
+    float near_z = 0.1f;
+    float far_z = 500.0f;
+
+    Vec3 sun_dir{-0.4f, -1.0f, -0.3f};
+    Float3 sun_color{1.0f, 0.96f, 0.9f};
+    float sun_intensity = 3.0f;
+    bool sun_cast_shadows = true;
+    Float3 ambient_color{0.12f, 0.14f, 0.18f};
+
+    float fog_density = 0.0f;
+    float fog_height_falloff = 0.15f;
+    float fog_start = 0.0f;
+    Float3 fog_color{0.55f, 0.65f, 0.78f};
+
+    std::vector<RhiPointLight> point_lights;
+    std::vector<RhiSpotLight> spot_lights;
+};
+
+// Non-intrusive multi-backend RHI device interface.
+// Vulkan 1.3/1.4 remains the zero-overhead primary path inside render::Renderer.
+class IRhiDevice {
+public:
+    virtual ~IRhiDevice() = default;
+
+    [[nodiscard]] virtual RhiBackendKind backend_kind() const noexcept = 0;
+    [[nodiscard]] virtual const RhiCapabilities& capabilities() const noexcept = 0;
+
+    [[nodiscard]] virtual Status init(const RhiDeviceConfig& config) = 0;
+    virtual void shutdown() noexcept = 0;
+    [[nodiscard]] virtual bool is_initialized() const noexcept = 0;
+
+    [[nodiscard]] virtual Status resize(uint32_t width, uint32_t height) = 0;
+    [[nodiscard]] virtual Result<RhiFrameStats> render_world(
+        const ecs::World& world,
+        const assets::AssetRegistry& assets) = 0;
+    [[nodiscard]] virtual Status readback_rgba8(
+        std::vector<uint8_t>& out_rgba8,
+        uint32_t& out_width,
+        uint32_t& out_height) = 0;
+    [[nodiscard]] virtual Status dump_ppm(const std::filesystem::path& out_path) = 0;
+
+    [[nodiscard]] virtual uint64_t allocated_bytes() const noexcept { return 0u; }
+};
+
+using RhiDeviceFactoryFn = std::unique_ptr<IRhiDevice> (*)();
+using RhiBackendProbeFn = RhiBackendInfo (*)();
+
+// Registers a backend factory & probe into the process-wide capability registry.
+void register_rhi_backend(RhiBackendKind kind,
+                          RhiDeviceFactoryFn factory,
+                          RhiBackendProbeFn probe) noexcept;
+
+// Enumerates all 5 concrete RHI backends (Vulkan, OpenGL, Direct3D12, Metal, Software).
+[[nodiscard]] std::vector<RhiBackendInfo> enumerate_rhi_backends();
+
+// Resolves `RhiBackendKind::Auto` using host platform capabilities & runtime availability.
+[[nodiscard]] RhiBackendKind resolve_rhi_backend(RhiBackendKind requested) noexcept;
+[[nodiscard]] RhiBackendKind resolve_rhi_backend_from(
+    RhiBackendKind requested,
+    std::span<const RhiBackendInfo> backends) noexcept;
+
+// Creates a concrete IRhiDevice for `requested` (resolving `Auto` automatically).
+[[nodiscard]] Result<std::unique_ptr<IRhiDevice>> create_rhi_device(
+    RhiBackendKind requested = RhiBackendKind::Auto);
+
+// Shared helpers for camera/light extraction, OpenGL projection matrices, ACES tonemapping, and PPM output.
+[[nodiscard]] RhiSceneCameraAndLights extract_rhi_scene_camera_and_lights(
+    const ecs::World& world,
+    Float3 default_ambient);
+
+[[nodiscard]] Mat4 make_perspective_gl(float fov_y_rad, float aspect, float near_z, float far_z) noexcept;
+[[nodiscard]] Mat4 make_ortho_gl(float left, float right, float bottom, float top, float near_z, float far_z) noexcept;
+
+[[nodiscard]] Float3 aces_filmic_tonemap(Float3 hdr) noexcept;
+[[nodiscard]] Float3 linear_to_srgb(Float3 linear_rgb) noexcept;
+[[nodiscard]] Status write_rgba8_ppm(const std::filesystem::path& out_path,
+                                     std::span<const uint8_t> rgba8,
+                                     uint32_t width,
+                                     uint32_t height);
+
+} // namespace stratum::rhi

@@ -1,0 +1,920 @@
+#include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/assets/mesh.hpp"
+#include "stratum/assets/texture_compress.hpp"
+#include "stratum/core/memory.hpp"
+#include "stratum/ecs/components.hpp"
+#include "stratum/terrain/terrain_data.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+
+namespace stratum::rhi {
+
+namespace {
+
+constexpr float kSwPi = 3.14159265359f;
+
+struct ClipVert {
+    Vec4 clip{0.0f, 0.0f, 0.0f, 1.0f};
+    Vec3 world_pos{0.0f, 0.0f, 0.0f};
+    Vec3 world_normal{0.0f, 1.0f, 0.0f};
+    Float2 uv{0.0f, 0.0f};
+    Float3 vert_color{1.0f, 1.0f, 1.0f};
+    float roughness_override = -1.0f;
+    float metallic_override = -1.0f;
+};
+
+ClipVert lerp_clip_vert(const ClipVert& a, const ClipVert& b, float t) noexcept {
+    ClipVert out{};
+    out.clip = a.clip + (b.clip - a.clip) * t;
+    out.world_pos = a.world_pos + (b.world_pos - a.world_pos) * t;
+    out.world_normal = a.world_normal + (b.world_normal - a.world_normal) * t;
+    out.uv = Float2{a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t};
+    out.vert_color = Float3{
+        a.vert_color.x + (b.vert_color.x - a.vert_color.x) * t,
+        a.vert_color.y + (b.vert_color.y - a.vert_color.y) * t,
+        a.vert_color.z + (b.vert_color.z - a.vert_color.z) * t
+    };
+    out.roughness_override = a.roughness_override;
+    out.metallic_override = a.metallic_override;
+    return out;
+}
+
+// Sutherland-Hodgman clip against near plane z >= 0 (Vulkan clip space) and w >= eps.
+uint32_t clip_triangle_near(const ClipVert in_tri[3], ClipVert out_poly[6]) noexcept {
+    constexpr float kMinW = 1e-4f;
+    auto inside = [](const ClipVert& v) noexcept {
+        return v.clip.w >= kMinW && v.clip.z >= 0.0f;
+    };
+    auto eval_dist = [](const ClipVert& v) noexcept {
+        return v.clip.z; // near plane z >= 0
+    };
+
+    ClipVert tmp[6];
+    uint32_t tmp_cnt = 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const ClipVert& a = in_tri[i];
+        const ClipVert& b = in_tri[(i + 1u) % 3u];
+        const bool a_in = a.clip.w >= kMinW;
+        const bool b_in = b.clip.w >= kMinW;
+        if (a_in && b_in) {
+            tmp[tmp_cnt++] = b;
+        } else if (a_in && !b_in) {
+            const float denom = a.clip.w - b.clip.w;
+            const float t = (std::abs(denom) > 1e-6f) ? ((a.clip.w - kMinW) / denom) : 0.0f;
+            tmp[tmp_cnt++] = lerp_clip_vert(a, b, std::clamp(t, 0.0f, 1.0f));
+        } else if (!a_in && b_in) {
+            const float denom = a.clip.w - b.clip.w;
+            const float t = (std::abs(denom) > 1e-6f) ? ((a.clip.w - kMinW) / denom) : 0.0f;
+            tmp[tmp_cnt++] = lerp_clip_vert(a, b, std::clamp(t, 0.0f, 1.0f));
+            tmp[tmp_cnt++] = b;
+        }
+    }
+    if (tmp_cnt < 3u) {
+        return 0u;
+    }
+
+    uint32_t out_cnt = 0u;
+    for (uint32_t i = 0u; i < tmp_cnt; ++i) {
+        const ClipVert& a = tmp[i];
+        const ClipVert& b = tmp[(i + 1u) % tmp_cnt];
+        const bool a_in = inside(a);
+        const bool b_in = inside(b);
+        if (a_in && b_in) {
+            out_poly[out_cnt++] = b;
+        } else if (a_in && !b_in) {
+            const float da = eval_dist(a);
+            const float db = eval_dist(b);
+            const float t = (std::abs(da - db) > 1e-6f) ? (da / (da - db)) : 0.0f;
+            out_poly[out_cnt++] = lerp_clip_vert(a, b, std::clamp(t, 0.0f, 1.0f));
+        } else if (!a_in && b_in) {
+            const float da = eval_dist(a);
+            const float db = eval_dist(b);
+            const float t = (std::abs(da - db) > 1e-6f) ? (da / (da - db)) : 0.0f;
+            out_poly[out_cnt++] = lerp_clip_vert(a, b, std::clamp(t, 0.0f, 1.0f));
+            out_poly[out_cnt++] = b;
+        }
+        if (out_cnt >= 6u) break;
+    }
+    return out_cnt;
+}
+
+float srgb_to_linear_u8(uint8_t c) noexcept {
+    const float f = static_cast<float>(c) * (1.0f / 255.0f);
+    if (f <= 0.04045f) {
+        return f / 12.92f;
+    }
+    return std::pow((f + 0.055f) / 1.055f, 2.4f);
+}
+
+float ggx_d(float ndoth, float roughness) noexcept {
+    const float a = roughness * roughness;
+    const float a2 = a * a;
+    const float d = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+    return a2 / std::max(kSwPi * d * d, 1e-5f);
+}
+
+float schlick_g1(float ndotx, float roughness) noexcept {
+    const float r = roughness + 1.0f;
+    const float k = (r * r) * 0.125f;
+    return ndotx / std::max(ndotx * (1.0f - k) + k, 1e-5f);
+}
+
+Vec3 fresnel_schlick(float cos_theta, Vec3 f0) noexcept {
+    const float one_m = std::clamp(1.0f - cos_theta, 0.0f, 1.0f);
+    const float p2 = one_m * one_m;
+    const float p5 = p2 * p2 * one_m;
+    return f0 + (Vec3::one() - f0) * p5;
+}
+
+Vec3 shade_pbr_direct(Vec3 N, Vec3 V, Vec3 L, Vec3 albedo, float metallic, float roughness, Vec3 radiance) noexcept {
+    const float ndotl = std::max(dot(N, L), 0.0f);
+    if (ndotl <= 0.0f) {
+        return Vec3::zero();
+    }
+    const float ndotv = std::max(dot(N, V), 1e-4f);
+    const Vec3 H = normalize(V + L);
+    const float ndoth = std::max(dot(N, H), 0.0f);
+    const float hdotv = std::max(dot(H, V), 0.0f);
+
+    const Vec3 f0 = lerp(Vec3(0.04f), albedo, metallic);
+    const float ndf = ggx_d(ndoth, roughness);
+    const float g = schlick_g1(ndotv, roughness) * schlick_g1(ndotl, roughness);
+    const Vec3 f = fresnel_schlick(hdotv, f0);
+
+    const Vec3 spec = (f * (ndf * g)) * (1.0f / std::max(4.0f * ndotv * ndotl, 0.001f));
+    const Vec3 kd = (Vec3::one() - f) * (1.0f - metallic);
+    return (kd * albedo * (1.0f / kSwPi) + spec) * radiance * ndotl;
+}
+
+void compute_normal_matrix_3x3(const Mat4& wm, float out_m[9]) noexcept {
+    // Cofactor transpose (adjugate^T) of upper-left 3x3 for accurate non-uniform scale normals
+    const float a00 = wm.cols[0].x, a01 = wm.cols[1].x, a02 = wm.cols[2].x;
+    const float a10 = wm.cols[0].y, a11 = wm.cols[1].y, a12 = wm.cols[2].y;
+    const float a20 = wm.cols[0].z, a21 = wm.cols[1].z, a22 = wm.cols[2].z;
+
+    out_m[0] = a11 * a22 - a12 * a21;
+    out_m[1] = a12 * a20 - a10 * a22;
+    out_m[2] = a10 * a21 - a11 * a20;
+    out_m[3] = a02 * a21 - a01 * a22;
+    out_m[4] = a00 * a22 - a02 * a20;
+    out_m[5] = a01 * a20 - a00 * a21;
+    out_m[6] = a01 * a12 - a02 * a11;
+    out_m[7] = a02 * a10 - a00 * a12;
+    out_m[8] = a00 * a11 - a01 * a10;
+
+    const float det = a00 * out_m[0] + a01 * out_m[1] + a02 * out_m[2];
+    if (det < 0.0f) {
+        for (int i = 0; i < 9; ++i) out_m[i] = -out_m[i];
+    }
+}
+
+Vec3 apply_mat3_rows(const float m[9], Vec3 v) noexcept {
+    return Vec3(
+        m[0] * v.x + m[1] * v.y + m[2] * v.z,
+        m[3] * v.x + m[4] * v.y + m[5] * v.z,
+        m[6] * v.x + m[7] * v.y + m[8] * v.z
+    );
+}
+
+void rasterize_shadow_triangle(const Vec4& c0, const Vec4& c1, const Vec4& c2,
+                               float* shadow_buf, uint32_t sres) noexcept {
+    if (c0.w <= 1e-4f || c1.w <= 1e-4f || c2.w <= 1e-4f) return;
+    const float iw0 = 1.0f / c0.w;
+    const float iw1 = 1.0f / c1.w;
+    const float iw2 = 1.0f / c2.w;
+
+    const float sf = static_cast<float>(sres);
+    const float x0 = (c0.x * iw0 * 0.5f + 0.5f) * sf;
+    const float y0 = (c0.y * iw0 * 0.5f + 0.5f) * sf;
+    const float z0 = c0.z * iw0;
+
+    const float x1 = (c1.x * iw1 * 0.5f + 0.5f) * sf;
+    const float y1 = (c1.y * iw1 * 0.5f + 0.5f) * sf;
+    const float z1 = c1.z * iw1;
+
+    const float x2 = (c2.x * iw2 * 0.5f + 0.5f) * sf;
+    const float y2 = (c2.y * iw2 * 0.5f + 0.5f) * sf;
+    const float z2 = c2.z * iw2;
+
+    const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (std::abs(area) < 1e-5f) return;
+    const float inv_area = 1.0f / area;
+
+    const int min_x = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+    const int max_x = std::min(static_cast<int>(sres) - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+    const int min_y = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+    const int max_y = std::min(static_cast<int>(sres) - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+    if (min_x > max_x || min_y > max_y) return;
+
+    const bool neg_area = (area < 0.0f);
+    for (int py = min_y; py <= max_y; ++py) {
+        const float fy = static_cast<float>(py) + 0.5f;
+        float* row = shadow_buf + static_cast<size_t>(py) * sres;
+        for (int px = min_x; px <= max_x; ++px) {
+            const float fx = static_cast<float>(px) + 0.5f;
+            const float e0 = (x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1);
+            const float e1 = (x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2);
+            const float e2 = (x1 - x0) * (fy - y0) - (y1 - y0) * (fx - x0);
+            if (neg_area ? (e0 <= 0.0f && e1 <= 0.0f && e2 <= 0.0f)
+                         : (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f)) {
+                const float w0 = e0 * inv_area;
+                const float w1 = e1 * inv_area;
+                const float w2 = 1.0f - w0 - w1;
+                const float z = w0 * z0 + w1 * z1 + w2 * z2;
+                if (z >= 0.0f && z <= 1.0f && z < row[px]) {
+                    row[px] = z;
+                }
+            }
+        }
+    }
+}
+
+float sample_shadow_pcf(const float* shadow_buf, uint32_t sres,
+                        const Mat4& light_vp, Vec3 world_pos, Vec3 N, Vec3 L, float base_bias) noexcept {
+    const Vec4 lc = light_vp * Vec4(world_pos, 1.0f);
+    if (lc.w <= 1e-4f) return 1.0f;
+    const float inv_w = 1.0f / lc.w;
+    const float u = lc.x * inv_w * 0.5f + 0.5f;
+    const float v = lc.y * inv_w * 0.5f + 0.5f;
+    const float cur_d = lc.z * inv_w;
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f || cur_d < 0.0f || cur_d > 1.0f) {
+        return 1.0f;
+    }
+
+    const float ndotl = std::max(dot(N, L), 0.0f);
+    // Slightly wider slope-scaled bias for 512x512 CPU shadow map avoids grazing-face self-shadowing acne
+    const float bias = std::max(base_bias * 4.5f * (1.0f - ndotl), base_bias * 2.2f);
+    const float sf = static_cast<float>(sres);
+    const float cx = u * sf;
+    const float cy = v * sf;
+
+    static constexpr float kOff[4][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f}};
+    float vis = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int sx = std::clamp(static_cast<int>(cx + kOff[i][0]), 0, static_cast<int>(sres) - 1);
+        const int sy = std::clamp(static_cast<int>(cy + kOff[i][1]), 0, static_cast<int>(sres) - 1);
+        const float d = shadow_buf[static_cast<size_t>(sy) * sres + static_cast<size_t>(sx)];
+        vis += (cur_d - bias <= d) ? 1.0f : 0.0f;
+    }
+    return vis * 0.25f;
+}
+
+} // namespace
+
+SoftwareRhiBackend::~SoftwareRhiBackend() {
+    shutdown();
+}
+
+RhiCapabilities SoftwareRhiBackend::static_capabilities() {
+    RhiCapabilities caps{};
+    caps.backend = RhiBackendKind::Software;
+    caps.device_name = "Stratum Software PBR Rasterizer (CPU)";
+    caps.api_version = "Software 1.0 (C++23)";
+    caps.driver_info = "Pure-CPU Zero-GPU Barycentric PBR";
+    caps.hardware_accelerated = false;
+    caps.supports_compute = false;
+    caps.supports_mesh_shaders = false;
+    caps.supports_ray_tracing = false;
+    caps.supports_bindless = false;
+    caps.supports_headless = true;
+    caps.supports_shadows = true;
+    caps.supports_textures = true;
+    caps.max_texture_dim = 4096u;
+    caps.dedicated_vram_bytes = 0u;
+    return caps;
+}
+
+Status SoftwareRhiBackend::allocate_buffers(uint32_t width, uint32_t height, uint32_t shadow_size) {
+    free_buffers();
+
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t spixels = static_cast<size_t>(shadow_size) * static_cast<size_t>(shadow_size);
+
+    hdr_bytes_ = pixels * sizeof(Float3);
+    depth_bytes_ = pixels * sizeof(float);
+    ldr_bytes_ = pixels * 4u;
+    shadow_bytes_ = spixels * sizeof(float);
+
+    hdr_buf_ = static_cast<Float3*>(tracked_alloc(hdr_bytes_, 16u, MemoryTag::Render));
+    depth_buf_ = static_cast<float*>(tracked_alloc(depth_bytes_, 16u, MemoryTag::Render));
+    ldr_rgba8_ = static_cast<uint8_t*>(tracked_alloc(ldr_bytes_, 16u, MemoryTag::Render));
+    shadow_buf_ = static_cast<float*>(tracked_alloc(shadow_bytes_, 16u, MemoryTag::Render));
+
+    if (!hdr_buf_ || !depth_buf_ || !ldr_rgba8_ || !shadow_buf_) {
+        free_buffers();
+        return std::unexpected(make_error(ErrorCode::OutOfMemory,
+                                          "SoftwareRhiBackend failed to allocate framebuffers"));
+    }
+
+    shadow_size_ = shadow_size;
+    tracked_bytes_ = static_cast<uint64_t>(hdr_bytes_ + depth_bytes_ + ldr_bytes_ + shadow_bytes_);
+    return {};
+}
+
+void SoftwareRhiBackend::free_buffers() noexcept {
+    if (hdr_buf_) {
+        tracked_free(hdr_buf_, hdr_bytes_, MemoryTag::Render);
+        hdr_buf_ = nullptr;
+        hdr_bytes_ = 0u;
+    }
+    if (depth_buf_) {
+        tracked_free(depth_buf_, depth_bytes_, MemoryTag::Render);
+        depth_buf_ = nullptr;
+        depth_bytes_ = 0u;
+    }
+    if (ldr_rgba8_) {
+        tracked_free(ldr_rgba8_, ldr_bytes_, MemoryTag::Render);
+        ldr_rgba8_ = nullptr;
+        ldr_bytes_ = 0u;
+    }
+    if (shadow_buf_) {
+        tracked_free(shadow_buf_, shadow_bytes_, MemoryTag::Render);
+        shadow_buf_ = nullptr;
+        shadow_bytes_ = 0u;
+    }
+    tracked_bytes_ = 0u;
+}
+
+Status SoftwareRhiBackend::init(const RhiDeviceConfig& config) {
+    shutdown();
+    if (config.width == 0u || config.height == 0u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "SoftwareRhiBackend dimensions must be non-zero"));
+    }
+    config_ = config;
+    caps_ = static_capabilities();
+
+    const uint32_t sres = std::clamp(config_.shadow_map_size, 256u, 512u);
+    if (auto st = allocate_buffers(config_.width, config_.height, sres); !st) {
+        return st;
+    }
+    initialized_ = true;
+    return {};
+}
+
+void SoftwareRhiBackend::shutdown() noexcept {
+    free_buffers();
+    texture_cache_.clear();
+    terrain_cache_.clear();
+    initialized_ = false;
+}
+
+bool SoftwareRhiBackend::invalidate_texture(uint64_t tex_asset_id) noexcept {
+    return texture_cache_.erase(tex_asset_id) > 0u;
+}
+
+Status SoftwareRhiBackend::resize(uint32_t width, uint32_t height) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "SoftwareRhiBackend not initialized"));
+    }
+    if (width == 0u || height == 0u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid resize dimensions"));
+    }
+    if (width == config_.width && height == config_.height) {
+        return {};
+    }
+    config_.width = width;
+    config_.height = height;
+    return allocate_buffers(width, height, shadow_size_);
+}
+
+const SoftwareRhiBackend::CachedTexture* SoftwareRhiBackend::resolve_texture(
+    uint64_t tex_id,
+    const assets::AssetRegistry& assets) {
+    if (tex_id == 0u) return nullptr;
+    if (auto it = texture_cache_.find(tex_id); it != texture_cache_.end()) {
+        return &it->second;
+    }
+    const assets::TextureData* td = assets.get_texture(tex_id);
+    if (!td || td->width == 0u || td->height == 0u || !td->has_pixel_payload()) {
+        return nullptr;
+    }
+
+    CachedTexture ct{};
+    ct.width = td->width;
+    ct.height = td->height;
+    ct.srgb = td->srgb;
+
+    if (!td->rgba8.empty()) {
+        ct.rgba8 = td->rgba8;
+    } else if (td->is_block_compressed()) {
+        auto dec = assets::decompress_texture_to_rgba8(*td, false);
+        if (!dec || dec->rgba8.empty()) {
+            return nullptr;
+        }
+        ct.rgba8 = std::move(dec->rgba8);
+    } else {
+        return nullptr;
+    }
+
+    auto [ins, ok] = texture_cache_.emplace(tex_id, std::move(ct));
+    (void)ok;
+    return &ins->second;
+}
+
+Result<RhiFrameStats> SoftwareRhiBackend::render_world(
+    const ecs::World& world,
+    const assets::AssetRegistry& assets) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "SoftwareRhiBackend not initialized"));
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const uint32_t w = config_.width;
+    const uint32_t h = config_.height;
+    const size_t total_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const RhiSceneCameraAndLights sc = extract_rhi_scene_camera_and_lights(world, config_.ambient_color);
+
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const Mat4 view = Mat4::look_at(sc.cam_pos, sc.cam_pos + sc.cam_fwd, sc.cam_up);
+    const Mat4 proj = Mat4::perspective_vk(radians(sc.fov_deg), aspect, sc.near_z, sc.far_z);
+    const Mat4 view_proj = proj * view;
+    const Frustum cam_frustum = Frustum::from_view_proj(view_proj);
+
+    // Shadow ortho frustum matching Vulkan's directional shadow framing
+    const Vec3 sun_l = normalize(-sc.sun_dir);
+    const Vec3 sun_up = (std::abs(sun_l.y) > 0.95f) ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(0.0f, 1.0f, 0.0f);
+    const float ext = std::min(config_.shadow_ortho_half_extent, 32.0f);
+    const Vec3 focus(0.0f, 0.0f, 0.0f);
+    const Mat4 light_view = Mat4::look_at(focus + sun_l * (ext * 1.4f), focus, sun_up);
+    const Mat4 light_proj = Mat4::ortho_vk(-ext, ext, -ext, ext, 0.5f, ext * 3.2f);
+    const Mat4 light_vp = light_proj * light_view;
+
+    // 1. Clear depth, shadow depth, and atmospheric sky gradient background
+    std::fill_n(depth_buf_, total_px, 1.0f);
+    std::fill_n(shadow_buf_, static_cast<size_t>(shadow_size_) * shadow_size_, 1.0f);
+
+    const Float3 sky_zenith = sc.fog_density > 0.0f
+        ? Float3{sc.fog_color.x * 0.12f, sc.fog_color.y * 0.16f, sc.fog_color.z * 0.24f}
+        : Float3{0.04f, 0.06f, 0.10f};
+    const Float3 sky_horizon = sc.fog_density > 0.0f
+        ? Float3{sc.fog_color.x * 0.32f, sc.fog_color.y * 0.38f, sc.fog_color.z * 0.48f}
+        : Float3{0.04f, 0.06f, 0.10f};
+
+    for (uint32_t y = 0u; y < h; ++y) {
+        const float ty = static_cast<float>(y) / static_cast<float>(std::max(1u, h - 1u));
+        const float blend = std::clamp(ty * 1.35f, 0.0f, 1.0f);
+        const Float3 row_col{
+            sky_zenith.x + (sky_horizon.x - sky_zenith.x) * blend,
+            sky_zenith.y + (sky_horizon.y - sky_zenith.y) * blend,
+            sky_zenith.z + (sky_horizon.z - sky_zenith.z) * blend
+        };
+        Float3* row = hdr_buf_ + static_cast<size_t>(y) * w;
+        for (uint32_t x = 0u; x < w; ++x) {
+            row[x] = row_col;
+        }
+    }
+
+    struct SwDrawItem {
+        const assets::MeshData* mesh = nullptr;
+        Mat4 model{Mat4::identity()};
+        float normal_mat[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        Float4 base_color{1.0f, 1.0f, 1.0f, 1.0f};
+        float metallic = 0.0f;
+        float roughness = 0.5f;
+        float emissive = 0.0f;
+        uint8_t alpha_mode = 0u;
+        float alpha_cutoff = 0.5f;
+        bool cast_shadows = true;
+        const CachedTexture* albedo_tex = nullptr;
+        float dist_sq = 0.0f;
+    };
+
+    std::vector<SwDrawItem> opaque_draws;
+    std::vector<SwDrawItem> blend_draws;
+    uint32_t total_instances = 0u;
+
+    world.each<ecs::TransformComponent, ecs::MeshRendererComponent>(
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::MeshRendererComponent& mr) {
+            if (!mr.visible) return;
+            const assets::MeshData* md = assets.get_mesh(mr.mesh_asset_id);
+            if (!md || md->vertices.empty() || md->indices.empty()) return;
+            ++total_instances;
+
+            const Mat4 wm = tf.dirty
+                ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale))
+                : tf.world_matrix;
+
+            SwDrawItem item{};
+            item.mesh = md;
+            item.model = wm;
+            compute_normal_matrix_3x3(wm, item.normal_mat);
+            item.cast_shadows = mr.cast_shadows;
+            if (const auto* mc = world.get<ecs::MaterialComponent>(e)) {
+                item.base_color = mc->base_color;
+                item.metallic = std::clamp(mc->metallic, 0.0f, 1.0f);
+                item.roughness = std::clamp(mc->roughness, 0.045f, 1.0f);
+                item.emissive = std::max(0.0f, mc->emissive);
+                item.alpha_mode = mc->alpha_mode;
+                item.alpha_cutoff = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
+                item.albedo_tex = resolve_texture(mc->albedo_tex_id, assets);
+            }
+            const Vec3 diff = wm.cols[3].xyz() - sc.cam_pos;
+            item.dist_sq = dot(diff, diff);
+
+            if (item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend)) {
+                blend_draws.push_back(item);
+            } else {
+                opaque_draws.push_back(item);
+            }
+        });
+
+    std::sort(blend_draws.begin(), blend_draws.end(),
+              [](const SwDrawItem& a, const SwDrawItem& b) { return a.dist_sq > b.dist_sq; });
+
+    RhiFrameStats stats{};
+    stats.total_instances = total_instances;
+    stats.active_backend = RhiBackendKind::Software;
+
+    // 2. Shadow map pass
+    if (sc.sun_cast_shadows) {
+        for (const SwDrawItem& item : opaque_draws) {
+            if (!item.cast_shadows) continue;
+            const Mat4 mvp = light_vp * item.model;
+            const auto& verts = item.mesh->vertices;
+            const auto& idxs = item.mesh->indices;
+            for (size_t i = 0u; i + 2u < idxs.size(); i += 3u) {
+                const auto& v0 = verts[idxs[i + 0u]];
+                const auto& v1 = verts[idxs[i + 1u]];
+                const auto& v2 = verts[idxs[i + 2u]];
+                const Vec4 c0 = mvp * Vec4(v0.pos[0], v0.pos[1], v0.pos[2], 1.0f);
+                const Vec4 c1 = mvp * Vec4(v1.pos[0], v1.pos[1], v1.pos[2], 1.0f);
+                const Vec4 c2 = mvp * Vec4(v2.pos[0], v2.pos[1], v2.pos[2], 1.0f);
+                rasterize_shadow_triangle(c0, c1, c2, shadow_buf_, shadow_size_);
+            }
+            ++stats.shadow_draws;
+        }
+    }
+
+    const Vec3 sun_rad = Vec3(sc.sun_color) * sc.sun_intensity;
+    const Vec3 amb_ground = Vec3(sc.ambient_color) * 0.45f;
+    const Vec3 amb_sky = Vec3(sc.ambient_color) * 1.45f;
+
+    auto rasterize_clipped_tri = [&](const ClipVert& a, const ClipVert& b, const ClipVert& c,
+                                     const Float4& base_col, float metallic, float roughness,
+                                     float emissive, uint8_t alpha_mode, float alpha_cutoff,
+                                     const CachedTexture* tex, bool double_sided, bool write_depth) {
+        const float iw0 = 1.0f / a.clip.w;
+        const float iw1 = 1.0f / b.clip.w;
+        const float iw2 = 1.0f / c.clip.w;
+
+        const float wf = static_cast<float>(w);
+        const float hf = static_cast<float>(h);
+
+        const float x0 = (a.clip.x * iw0 * 0.5f + 0.5f) * wf;
+        const float y0 = (a.clip.y * iw0 * 0.5f + 0.5f) * hf;
+        const float z0 = a.clip.z * iw0;
+
+        const float x1 = (b.clip.x * iw1 * 0.5f + 0.5f) * wf;
+        const float y1 = (b.clip.y * iw1 * 0.5f + 0.5f) * hf;
+        const float z1 = b.clip.z * iw1;
+
+        const float x2 = (c.clip.x * iw2 * 0.5f + 0.5f) * wf;
+        const float y2 = (c.clip.y * iw2 * 0.5f + 0.5f) * hf;
+        const float z2 = c.clip.z * iw2;
+
+        // Vulkan Y-down screen space: front-facing CCW triangles have area < 0
+        const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (!double_sided && area >= 0.0f) return;
+        if (std::abs(area) < 1e-4f) return;
+        const float inv_area = 1.0f / area;
+        const bool neg_area = (area < 0.0f);
+
+        const int min_x = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+        const int max_x = std::min(static_cast<int>(w) - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+        const int min_y = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+        const int max_y = std::min(static_cast<int>(h) - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+        if (min_x > max_x || min_y > max_y) return;
+
+        const Vec3 wp0 = a.world_pos * iw0;
+        const Vec3 wp1 = b.world_pos * iw1;
+        const Vec3 wp2 = c.world_pos * iw2;
+        const Vec3 wn0 = a.world_normal * iw0;
+        const Vec3 wn1 = b.world_normal * iw1;
+        const Vec3 wn2 = c.world_normal * iw2;
+        const float u0 = a.uv.x * iw0, v0 = a.uv.y * iw0;
+        const float u1 = b.uv.x * iw1, v1 = b.uv.y * iw1;
+        const float u2 = c.uv.x * iw2, v2 = c.uv.y * iw2;
+        const Vec3 vc0 = Vec3(a.vert_color) * iw0;
+        const Vec3 vc1 = Vec3(b.vert_color) * iw1;
+        const Vec3 vc2 = Vec3(c.vert_color) * iw2;
+        const bool use_vert_pbr = (a.roughness_override >= 0.0f);
+
+        for (int py = min_y; py <= max_y; ++py) {
+            const float fy = static_cast<float>(py) + 0.5f;
+            float* drow = depth_buf_ + static_cast<size_t>(py) * w;
+            Float3* hrow = hdr_buf_ + static_cast<size_t>(py) * w;
+
+            for (int px = min_x; px <= max_x; ++px) {
+                const float fx = static_cast<float>(px) + 0.5f;
+                const float e0 = (x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1);
+                const float e1 = (x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2);
+                const float e2 = (x1 - x0) * (fy - y0) - (y1 - y0) * (fx - x0);
+                if (neg_area ? !(e0 <= 0.0f && e1 <= 0.0f && e2 <= 0.0f)
+                             : !(e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f)) {
+                    continue;
+                }
+
+                const float b0 = e0 * inv_area;
+                const float b1 = e1 * inv_area;
+                const float b2 = 1.0f - b0 - b1;
+                const float depth = b0 * z0 + b1 * z1 + b2 * z2;
+                if (depth < 0.0f || depth > 1.0f || depth > drow[px]) {
+                    continue;
+                }
+
+                const float inv_w_interp = b0 * iw0 + b1 * iw1 + b2 * iw2;
+                if (inv_w_interp <= 1e-8f) continue;
+                const float w_corr = 1.0f / inv_w_interp;
+
+                float alpha = base_col.w;
+                Vec3 albedo = Vec3(base_col.x, base_col.y, base_col.z) * ((vc0 * b0 + vc1 * b1 + vc2 * b2) * w_corr);
+
+                if (tex && tex->width > 0u && tex->height > 0u) {
+                    const float u = (u0 * b0 + u1 * b1 + u2 * b2) * w_corr;
+                    const float v = (v0 * b0 + v1 * b1 + v2 * b2) * w_corr;
+                    const float fu = u - std::floor(u);
+                    const float fv = v - std::floor(v);
+                    const uint32_t tx = std::min(tex->width - 1u, static_cast<uint32_t>(fu * static_cast<float>(tex->width)));
+                    const uint32_t ty = std::min(tex->height - 1u, static_cast<uint32_t>(fv * static_cast<float>(tex->height)));
+                    const uint8_t* p = tex->rgba8.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4u;
+                    const float ta = static_cast<float>(p[3]) * (1.0f / 255.0f);
+                    alpha *= ta;
+                    if (tex->srgb) {
+                        albedo *= Vec3(srgb_to_linear_u8(p[0]), srgb_to_linear_u8(p[1]), srgb_to_linear_u8(p[2]));
+                    } else {
+                        albedo *= Vec3(static_cast<float>(p[0]) / 255.0f,
+                                       static_cast<float>(p[1]) / 255.0f,
+                                       static_cast<float>(p[2]) / 255.0f);
+                    }
+                }
+
+                if (alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask) && alpha < alpha_cutoff) {
+                    continue;
+                }
+
+                const Vec3 wpos = (wp0 * b0 + wp1 * b1 + wp2 * b2) * w_corr;
+                Vec3 N = normalize((wn0 * b0 + wn1 * b1 + wn2 * b2) * w_corr);
+                if (length_sq(N) < 1e-6f) N = Vec3(0.0f, 1.0f, 0.0f);
+                const Vec3 V = normalize(sc.cam_pos - wpos);
+                if (double_sided && dot(N, V) < 0.0f) {
+                    N = -N;
+                }
+
+                const float mat_rough = use_vert_pbr ? a.roughness_override : roughness;
+                const float mat_metal = use_vert_pbr ? a.metallic_override : metallic;
+
+                const float shadow = sc.sun_cast_shadows
+                    ? sample_shadow_pcf(shadow_buf_, shadow_size_, light_vp, wpos, N, sun_l, config_.shadow_bias)
+                    : 1.0f;
+
+                Vec3 color = shade_pbr_direct(N, V, sun_l, albedo, mat_metal, mat_rough, sun_rad) * shadow;
+
+                // Local point lights
+                for (const RhiPointLight& pl : sc.point_lights) {
+                    const Vec3 to_l = Vec3(pl.position) - wpos;
+                    const float d2 = dot(to_l, to_l);
+                    const float r2 = pl.range * pl.range;
+                    if (d2 >= r2 || d2 < 1e-6f) continue;
+                    const float dist = std::sqrt(d2);
+                    const float ratio = d2 / r2;
+                    const float win = std::max(0.0f, 1.0f - ratio * ratio);
+                    const float atten = (win * win) / (d2 + 1.0f);
+                    color += shade_pbr_direct(N, V, to_l * (1.0f / dist), albedo, mat_metal, mat_rough,
+                                              Vec3(pl.color) * (pl.intensity * atten));
+                }
+
+                // Local spot lights
+                for (const RhiSpotLight& sl : sc.spot_lights) {
+                    const Vec3 to_l = Vec3(sl.position) - wpos;
+                    const float d2 = dot(to_l, to_l);
+                    const float r2 = sl.range * sl.range;
+                    if (d2 >= r2 || d2 < 1e-6f) continue;
+                    const float dist = std::sqrt(d2);
+                    const Vec3 L = to_l * (1.0f / dist);
+                    const float cos_a = dot(-L, Vec3(sl.direction));
+                    if (cos_a <= sl.outer_cos) continue;
+                    const float cone = std::clamp((cos_a - sl.outer_cos) / std::max(sl.inner_cos - sl.outer_cos, 1e-4f), 0.0f, 1.0f);
+                    const float ratio = d2 / r2;
+                    const float win = std::max(0.0f, 1.0f - ratio * ratio);
+                    const float atten = (win * win * cone * cone) / (d2 + 1.0f);
+                    color += shade_pbr_direct(N, V, L, albedo, mat_metal, mat_rough,
+                                              Vec3(sl.color) * (sl.intensity * atten));
+                }
+
+                // Hemisphere ambient + emissive
+                const float hemi = 0.5f * N.y + 0.5f;
+                const Vec3 amb = lerp(amb_ground, amb_sky, hemi) * albedo * (1.0f - mat_metal * 0.5f);
+                color += amb + albedo * emissive;
+
+                // Subtle distance/height fog when EnvironmentComponent sets fog_density > 0
+                if (sc.fog_density > 0.0f) {
+                    const float cam_dist = length(wpos - sc.cam_pos);
+                    const float fdist = std::max(0.0f, cam_dist - sc.fog_start);
+                    const float hfactor = std::exp(-std::max(0.0f, wpos.y) * sc.fog_height_falloff);
+                    const float fog_t = 1.0f - std::exp(-fdist * sc.fog_density * 0.45f * hfactor);
+                    color = lerp(color, Vec3(sc.fog_color), std::clamp(fog_t, 0.0f, 0.85f));
+                }
+
+                if (write_depth) {
+                    drow[px] = depth;
+                    hrow[px] = color.to_float3();
+                } else {
+                    const float a_clamped = std::clamp(alpha, 0.0f, 1.0f);
+                    const Vec3 dst(hrow[px]);
+                    hrow[px] = (dst * (1.0f - a_clamped) + color * a_clamped).to_float3();
+                }
+            }
+        }
+    };
+
+    auto draw_mesh_item = [&](const SwDrawItem& item, bool write_depth) {
+        // Sphere frustum cull
+        const Float4& bs = item.mesh->bounding_sphere;
+        const Vec3 center = item.model.transform_point(Vec3(bs.x, bs.y, bs.z));
+        const float sx = length(item.model.cols[0].xyz());
+        const float sy = length(item.model.cols[1].xyz());
+        const float sz = length(item.model.cols[2].xyz());
+        const float radius = bs.w * std::max({sx, sy, sz, 1e-4f});
+        if (!cam_frustum.intersects_sphere(center, radius)) {
+            return;
+        }
+
+        const auto& verts = item.mesh->vertices;
+        const auto& idxs = item.mesh->indices;
+        const bool double_sided = !write_depth || item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask);
+        ++stats.visible_draws;
+
+        for (size_t i = 0u; i + 2u < idxs.size(); i += 3u) {
+            ClipVert tri[3]{};
+            for (int k = 0; k < 3; ++k) {
+                const assets::PackedVertex& pv = verts[idxs[i + static_cast<size_t>(k)]];
+                const Vec3 wp = item.model.transform_point(Vec3(pv.pos[0], pv.pos[1], pv.pos[2]));
+                const Float3 ln = assets::decode_oct_snorm16x2(pv.normal_oct);
+                tri[k].clip = view_proj * Vec4(wp, 1.0f);
+                tri[k].world_pos = wp;
+                tri[k].world_normal = normalize(apply_mat3_rows(item.normal_mat, Vec3(ln)));
+                tri[k].uv = Float2{assets::f16_to_float(pv.uv[0]), assets::f16_to_float(pv.uv[1])};
+                tri[k].vert_color = Float3{1.0f, 1.0f, 1.0f};
+            }
+            ClipVert poly[6]{};
+            const uint32_t cnt = clip_triangle_near(tri, poly);
+            for (uint32_t t = 1u; t + 1u < cnt; ++t) {
+                rasterize_clipped_tri(poly[0], poly[t], poly[t + 1u],
+                                      item.base_color, item.metallic, item.roughness,
+                                      item.emissive, item.alpha_mode, item.alpha_cutoff,
+                                      item.albedo_tex, double_sided, write_depth);
+                ++stats.triangles_rendered;
+            }
+        }
+    };
+
+    // 3. Render TerrainComponent landscapes (cached CPU mesh with 4-layer splat albedo)
+    world.each<ecs::TransformComponent, ecs::TerrainComponent>(
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::TerrainComponent& tc) {
+            if (!tc.visible) return;
+            auto td = terrain::terrain_data_from_component(tc);
+            if (!td || !td->is_valid()) return;
+
+            auto& cached = terrain_cache_[e.packed()];
+            if (cached.revision != td->revision() || cached.vertices.empty()) {
+                cached.revision = td->revision();
+                cached.vertices.clear();
+                cached.indices.clear();
+
+                // Subsample large heightfields to <= 33x33 for fast CPU software rasterization
+                const uint32_t tw = td->width();
+                const uint32_t td_d = td->depth();
+                const uint32_t step = std::max<uint32_t>(1u, std::max(tw, td_d) / 33u);
+                const uint32_t gw = (tw - 1u) / step + 1u;
+                const uint32_t gd = (td_d - 1u) / step + 1u;
+                const auto& layers = td->layers();
+
+                cached.vertices.reserve(static_cast<size_t>(gw) * gd);
+                for (uint32_t gz = 0u; gz < gd; ++gz) {
+                    const uint32_t iz = std::min(td_d - 1u, gz * step);
+                    for (uint32_t gx = 0u; gx < gw; ++gx) {
+                        const uint32_t ix = std::min(tw - 1u, gx * step);
+                        const Vec3 p = td->vertex_local_pos(ix, iz);
+                        const Vec3 n = td->vertex_normal(ix, iz);
+                        const Float4 splat = td->splat_at(ix, iz);
+                        const Float3 c{
+                            layers[0].albedo.x * splat.x + layers[1].albedo.x * splat.y +
+                                layers[2].albedo.x * splat.z + layers[3].albedo.x * splat.w,
+                            layers[0].albedo.y * splat.x + layers[1].albedo.y * splat.y +
+                                layers[2].albedo.y * splat.z + layers[3].albedo.y * splat.w,
+                            layers[0].albedo.z * splat.x + layers[1].albedo.z * splat.y +
+                                layers[2].albedo.z * splat.z + layers[3].albedo.z * splat.w
+                        };
+                        const float rough =
+                            layers[0].roughness * splat.x + layers[1].roughness * splat.y +
+                            layers[2].roughness * splat.z + layers[3].roughness * splat.w;
+                        const float metal =
+                            layers[0].metallic * splat.x + layers[1].metallic * splat.y +
+                            layers[2].metallic * splat.z + layers[3].metallic * splat.w;
+                        cached.vertices.push_back(CachedTerrainVertex{
+                            p.to_float3(), n.to_float3(), c, std::clamp(rough, 0.08f, 1.0f), std::clamp(metal, 0.0f, 1.0f)
+                        });
+                    }
+                }
+                cached.indices.reserve(static_cast<size_t>(gw - 1u) * (gd - 1u) * 6u);
+                for (uint32_t gz = 0u; gz + 1u < gd; ++gz) {
+                    for (uint32_t gx = 0u; gx + 1u < gw; ++gx) {
+                        const uint32_t i00 = gz * gw + gx;
+                        const uint32_t i10 = gz * gw + (gx + 1u);
+                        const uint32_t i01 = (gz + 1u) * gw + gx;
+                        const uint32_t i11 = (gz + 1u) * gw + (gx + 1u);
+                        cached.indices.push_back(i00);
+                        cached.indices.push_back(i01);
+                        cached.indices.push_back(i11);
+                        cached.indices.push_back(i00);
+                        cached.indices.push_back(i11);
+                        cached.indices.push_back(i10);
+                    }
+                }
+            }
+
+            const Vec3 offset(tf.position);
+            ++stats.visible_draws;
+            for (size_t i = 0u; i + 2u < cached.indices.size(); i += 3u) {
+                ClipVert tri[3]{};
+                for (int k = 0; k < 3; ++k) {
+                    const auto& tv = cached.vertices[cached.indices[i + static_cast<size_t>(k)]];
+                    const Vec3 wp = Vec3(tv.pos) + offset;
+                    tri[k].clip = view_proj * Vec4(wp, 1.0f);
+                    tri[k].world_pos = wp;
+                    tri[k].world_normal = Vec3(tv.normal);
+                    tri[k].vert_color = tv.color;
+                    tri[k].roughness_override = tv.roughness;
+                    tri[k].metallic_override = tv.metallic;
+                }
+                ClipVert poly[6]{};
+                const uint32_t cnt = clip_triangle_near(tri, poly);
+                for (uint32_t t = 1u; t + 1u < cnt; ++t) {
+                    rasterize_clipped_tri(poly[0], poly[t], poly[t + 1u],
+                                          Float4{1.0f, 1.0f, 1.0f, 1.0f}, 0.0f, 0.85f,
+                                          0.0f, 0u, 0.5f, nullptr, false, true);
+                    ++stats.triangles_rendered;
+                }
+            }
+        });
+
+    // 4. Opaque & Alpha-Mask meshes
+    for (const SwDrawItem& item : opaque_draws) {
+        draw_mesh_item(item, true);
+    }
+
+    // 5. Sorted back-to-front Alpha-Blend meshes
+    for (const SwDrawItem& item : blend_draws) {
+        draw_mesh_item(item, false);
+    }
+
+    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8
+    const float exposure = std::max(config_.exposure, 0.01f);
+    for (size_t i = 0u; i < total_px; ++i) {
+        const Float3 exposed{
+            hdr_buf_[i].x * exposure,
+            hdr_buf_[i].y * exposure,
+            hdr_buf_[i].z * exposure
+        };
+        const Float3 srgb = linear_to_srgb(aces_filmic_tonemap(exposed));
+        ldr_rgba8_[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(srgb.x * 255.0f + 0.5f, 0.0f, 255.0f));
+        ldr_rgba8_[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(srgb.y * 255.0f + 0.5f, 0.0f, 255.0f));
+        ldr_rgba8_[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(srgb.z * 255.0f + 0.5f, 0.0f, 255.0f));
+        ldr_rgba8_[i * 4u + 3u] = 255u;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    stats.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    stats.gpu_ms = stats.cpu_ms;
+    stats.tracked_memory_bytes = tracked_bytes_;
+    return stats;
+}
+
+Status SoftwareRhiBackend::readback_rgba8(
+    std::vector<uint8_t>& out_rgba8,
+    uint32_t& out_width,
+    uint32_t& out_height) {
+    if (!initialized_ || !ldr_rgba8_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "SoftwareRhiBackend not initialized"));
+    }
+    out_width = config_.width;
+    out_height = config_.height;
+    out_rgba8.assign(ldr_rgba8_, ldr_rgba8_ + ldr_bytes_);
+    return {};
+}
+
+Status SoftwareRhiBackend::dump_ppm(const std::filesystem::path& out_path) {
+    if (!initialized_ || !ldr_rgba8_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "SoftwareRhiBackend not initialized"));
+    }
+    return write_rgba8_ppm(out_path, std::span<const uint8_t>(ldr_rgba8_, ldr_bytes_),
+                           config_.width, config_.height);
+}
+
+} // namespace stratum::rhi

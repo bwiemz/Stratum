@@ -22,10 +22,11 @@ target_link_libraries(stratum_lighting_core
 )
 
 if(NOT STRATUM_NO_VULKAN)
-    add_library(stratum_render STATIC
+    set(_render_sources
         ../rhi/vk_loader.cpp
         ../rhi/vk_device.cpp
         ../rhi/vk_rt.cpp
+        ../rhi/vk_rhi_backend.cpp
         render_graph.cpp
         particles.cpp
         terrain_renderer.cpp
@@ -41,8 +42,20 @@ if(NOT STRATUM_NO_VULKAN)
         atmosphere_renderer.cpp
         renderer.cpp
     )
+    if(STRATUM_ENABLE_OPENGL)
+        list(APPEND _render_sources
+            ../rhi/gl_loader.cpp
+            ../rhi/gl_rhi_backend.cpp
+        )
+    endif()
+
+    add_library(stratum_render STATIC ${_render_sources})
 
     add_library(Stratum::stratum_render ALIAS stratum_render)
+
+    if(STRATUM_ENABLE_OPENGL)
+        target_compile_definitions(stratum_render PUBLIC STRATUM_ENABLE_OPENGL=1)
+    endif()
 
     target_include_directories(stratum_render
         PUBLIC
@@ -57,6 +70,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_ecs
             stratum_assets
             stratum_platform
+            stratum_rhi_core
             stratum_lighting_core
             stratum_particles_core
             stratum_terrain_core
