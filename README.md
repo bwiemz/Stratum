@@ -8,15 +8,18 @@
 
 ---
 
-## Engine Capabilities (P0 – P2 Complete)
+## Engine Capabilities (P0 – P3 Complete, Ranks 1–35)
 
-- **Core, Memory & Profiling (`stratum_core`)**: Explicit `ArenaAllocator`, `LinearFrameAllocator`, and `FixedPoolAllocator` with atomic per-tag `MemoryTracker` accounting, AVX2/FMA SIMD math, lock-free Chase-Lev work-stealing `JobSystem`, cross-platform OS abstraction (Linux/Windows/macOS), and a lock-free hierarchical CPU + Vulkan GPU profiler exporting Perfetto/Chrome Trace JSON (`--profile-trace`).
+- **Core, Memory & Profiling (`stratum_core`)**: Explicit `ArenaAllocator`, `LinearFrameAllocator`, and `FixedPoolAllocator` with atomic per-tag `MemoryTracker` accounting, AVX2/FMA SIMD math, lock-free Chase-Lev work-stealing `JobSystem`, cross-platform OS/platform capability abstraction (`Linux`, `Windows`, `macOS`, `Android`, `iOS`, `WebAssembly`), and a lock-free hierarchical CPU + Vulkan GPU profiler exporting Perfetto/Chrome Trace JSON (`--profile-trace`).
 - **16 KiB SoA Archetype ECS & Runtime (`stratum_ecs`, `stratum_runtime`)**: Cache-resident `16,384`-byte SoA chunks, persistent v2 `EntityId`s, transactional two-phase `EngineRuntime` (`ReplaceWorld` / `ReconcileInPlace`), fixed-step `SimulationClock` + `FixedStepInputBuffer`, deterministic `.streplay` recording/verification (bit-exact across 30/60/120 FPS), and versioned `.stsave` / `.stsave.json` save-games with atomic writes, CRC32 validation, and `.bak` fallback.
-- **GPU-Driven Vulkan 1.3/1.4 Renderer (`stratum_render`)**: Dynamic `libvulkan` loader, cached `RenderGraph` with dead-pass culling & memory aliasing, 4-cascade CSM sun shadows, clustered point/spot/area lights with local shadow atlas, procedural sky/IBL & height fog, PBR extensions (clearcoat, sheen, subsurface, alpha-mask, sorted alpha-blend), Next-Gen stack (bindless textures, 3-level meshlets, GI probes, SSR, SSAO, bloom, TAA), GPU compute particle emitters with `OnDeath`/`OnCollision` sub-emitters & ribbon trails, CDLOD 4-layer splatmap terrain, and Bridson Poisson-disk wind-animated instanced foliage.
+- **Next-Gen GPU-Driven Vulkan 1.3/1.4 Renderer & Multi-Backend RHI (`stratum_render`, `stratum_rhi_core`)**:
+  - Dynamic `libvulkan` loader, cached `RenderGraph` with dead-pass culling & memory aliasing, 4-cascade CSM sun shadows, clustered point/spot/area lights with local shadow atlas, PBR extensions (clearcoat, sheen, subsurface, alpha-mask, sorted alpha-blend), GPU compute particles with `OnDeath`/`OnCollision` sub-emitters & ribbons, CDLOD 4-layer splatmap terrain, and Bridson Poisson-disk wind-animated instanced foliage.
+  - **P3 Next-Gen Rendering**: Geometry-Aware Voxel-Card **Dynamic Diffuse GI (DDGI)** upgraded to **Hardware RT-DDGI**; **Virtualized Geometry** hierarchical cluster DAG with `VK_EXT_mesh_shader` + Hi-Z occlusion culling; **8K Sparse-Page Virtual Texturing** inside a strict `<= 16 MiB` physical tile atlas; **Hardware Ray Tracing** (`VK_KHR_acceleration_structure`, dynamic BLAS refits, Vogel-disk RT soft shadows, `vkCmdTraceRaysKHR` SBT off-screen reflections); **Temporal Upscaling** (`NativeTSR+RCAS`, live `libnvidia-ngx.so.1` DLSS probe, FSR & plugin upscalers); **XPBD GPU Cloth & Marschner Hair** with skeletal bone pinning & capsule collision; and **Hillaire 2020 Sky-Atmosphere LUTs & Multi-Scattering Volumetric Clouds** with cloud shadows & `.stseq` atmosphere tracks.
+  - **Multi-Backend RHI & Cross-Shader Compiler (`stratum_rhi_core`)**: Zero-dependency pure-CPU SPIR-V reflector & emitter (`GLSL 460`, `HLSL SM 6.0`, `MSL 2.3`, `WGSL`), live **OpenGL 4.6 Core / EGL 1.5 Surfaceless** backend (dynamic `dlopen`, 0 link-time GL/EGL deps), **CPU Software PBR Rasterizer** (works in `cpu-only-release` and WebAssembly with zero GPU), plus OS-guarded **Direct3D 12** & **Apple Metal** backends (`--backend auto|vulkan|opengl|software`).
 - **3D Physics, Navigation & AI (`stratum_physics`, `stratum_nav`, `stratum_ai`)**: Dynamic SAH BVH, SAT Box-Box & GJK/EPA convex narrowphase, sleeping islands, swept capsule `CharacterController` (stairs, slopes, moving platforms, non-blocking triggers), continuous collision detection (CCD), constraints/joints (`Fixed`, `Distance`, `Hinge`, `BallSocket`, `Slider`), collision layers/masks, tiled `NavMesh` + `OffMeshLink` + dynamic carved `NavObstacle` + `CrowdManager` RVO/ORCA avoidance, and `.stbt` Behavior Trees + Sight (LOS raycast) & Hearing `PerceptionSystem`.
-- **Animation, Audio, UI, Scripting & Networking (`stratum_animation`, `stratum_audio`, `stratum_ui`, `stratum_scripting`, `stratum_network`)**: Binary `.glb`/glTF 2.0 skeleton/clip/morph import, `.stanim` Visual Animation Graphs (state machines, 2D blendspaces, masked additive layers, 2-bone & FABRIK IK, root motion, `AnimEvent`s), GPU compute skinning & morph targets, 48 kHz spatial 3D audio mixer, retained SDF-text `UiContext` (flex layout, nine-slice, controller navigation, unscaled pause tweens), native `.so`/`.stscript` scripting, and UDP/Loopback replication with interest culling & prediction.
-- **Assets, World Partitioning, Visual Shaders & Editor (`stratum_assets`, `stratum_scene`, `stratum_editor`)**: `.stmeta` UUIDs (`asset://`), incremental `AssetCooker` with BC1/BC3/BC5 compression, nested/variant `.stprefab`s, `.stmat` Visual Material Graph (`GLSL` -> `SPIR-V`), `.stseq` Cinematic Timeline Sequencer, `.stpartition` asynchronous `WorldStreamer` with HLOD swaps & entity cell migration, relocatable `stratum build --deploy --target all` packaging, and the native Vulkan+SDL3 `EditorApp` (`stratum editor`) with Undo/Redo, multi-select, isolated Play/Stop, and headless parity.
-- **AI Authoring MCP Server & Plugin SDK (`stratum_mcp`, `stratum_plugin`)**: Stdio JSON-RPC 2.0 MCP server (`stratum mcp`, 14 built-in structured tools + dynamic plugin tools) and a versioned C11/C++23 `Stratum::PluginAPI` ABI (`STRATUM_PLUGIN_API_VERSION = 1`) with copy-to-temp hot-reload, transactional rollback, and 8 extension points (components, systems, asset importers, CLI commands, editor panels, MCP tools, BT leaves, and material graph nodes). See [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md).
+- **Animation, Audio, UI, Visual Blueprints & Large-Scale Multiplayer (`stratum_animation`, `stratum_audio`, `stratum_ui`, `stratum_scripting`, `stratum_network`)**: Binary `.glb`/glTF 2.0 skeleton/clip/morph import, `.stanim` Visual Animation Graphs (state machines, 2D blendspaces, masked additive layers, 2-bone & FABRIK IK, root motion, `AnimEvent`s), GPU compute skinning & morph targets, 48 kHz spatial 3D audio mixer, retained SDF-text `UiContext` (flex layout, nine-slice, controller navigation, unscaled pause tweens), native `.so`/`.stscript` + **`.stbp` Visual Gameplay Blueprints** (typed DAG compiler -> `ScriptVm`, live breakpoints/watch debugger, `[Blueprint]` Editor panel), and **Large-Scale Multiplayer Infrastructure** (`stratum server`: multi-tier interest LODs, spatial shard handoffs with 0 dropped ticks, 100ms RTT lag compensation, matchmaking/sessions, and strict per-client kbps budgets).
+- **Assets, World Partitioning, Visual Shaders & Editor (`stratum_assets`, `stratum_scene`, `stratum_editor`)**: `.stmeta` UUIDs (`asset://`), incremental `AssetCooker` with BC1/BC3/BC5 compression, nested/variant `.stprefab`s, `.stmat` Visual Material Graph (`GLSL` -> `SPIR-V`), `.stseq` Cinematic Timeline Sequencer (including `atmosphere_track`), `.stpartition` asynchronous `WorldStreamer` with HLOD swaps & entity cell migration, relocatable `stratum build --deploy --target all` packaging, and the native Vulkan+SDL3 `EditorApp` (`stratum editor`) with Undo/Redo, multi-select, isolated Play/Stop, `[Blueprint]` visual graph editor, and headless parity.
+- **AI Authoring MCP Server & Plugin SDK (`stratum_mcp`, `stratum_plugin`)**: Stdio JSON-RPC 2.0 MCP server (`stratum mcp`, 17 built-in structured tools including `blueprint.inspect`/`blueprint.edit`/`blueprint.compile` + dynamic plugin tools) and a versioned C11/C++23 `Stratum::PluginAPI` ABI (`STRATUM_PLUGIN_API_VERSION = 1`) with copy-to-temp hot-reload, transactional rollback, and 8 extension points. See [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md).
 
 ---
 
@@ -47,7 +50,7 @@ cd Stratum
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATUM_WERROR=ON
 cmake --build build -j
 
-# Run full automated CTest suite (34 suites including E2E external game build)
+# Run full automated CTest suite (44 suites including E2E external game build & multi-backend RHI)
 ctest --test-dir build --output-on-failure
 ```
 
@@ -59,33 +62,43 @@ cmake --preset gcc-asan-ubsan   && cmake --build --preset gcc-asan-ubsan   && ct
 cmake --preset clang-tsan       && cmake --build --preset clang-tsan       && ctest --preset clang-tsan --output-on-failure
 ```
 
-### Build & Play **Aether Citadel: Relic Run** (`samples/aether_citadel/`)
+### Build & Play **Aether Citadel: Relic Run — P3 Edition** (`samples/aether_citadel/`)
 
-`samples/aether_citadel/` is a complete standalone external game project built out-of-tree against Stratum via `find_package(Stratum CONFIG REQUIRED)` (linking `Stratum::Engine` plus its own external plugin `aether_game_plugin` linking only `Stratum::PluginAPI`):
+`samples/aether_citadel/` is a complete standalone external game project built out-of-tree against Stratum via `find_package(Stratum CONFIG REQUIRED)` (linking `Stratum::Engine` plus its own external plugin `aether_game_plugin` linking only `Stratum::PluginAPI`), exercising all 35 engine ranks simultaneously:
 
 ```bash
 # Build Aether Citadel out-of-tree against your Stratum build directory
 cmake -S samples/aether_citadel -B build-aether -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build"
 cmake --build build-aether -j
 
-# Play interactively (windowed Vulkan + SDL3)
-./build-aether/run.sh
+# Play interactively (windowed Vulkan + SDL3, full P3 stack)
+./build-aether/run.sh --p3-all
 
-# Or run deterministic headless full playthrough (intro -> Level 1 -> save/reload -> pause menu -> Level 2 -> Victory)
-./build-aether/run.sh --headless --sim-ticks 180 --verify-save-reload --verify-pause-menu --dump-ppm build-aether/victory.ppm
+# Run deterministic headless full P3 playthrough (DDGI+VGeo+8K VT+RT+Upscale+Cloth/Hair+Clouds+Blueprint+Multiplayer+Save/Reload+Pause -> Victory)
+./build-aether/run.sh --headless --p3-all --multiplayer-test --sim-ticks 180 --verify-save-reload --verify-pause-menu --dump-ppm build-aether/victory_p3.ppm
+
+# Run across multiple RHI backends (Vulkan 1.3/1.4, OpenGL 4.6 EGL, or pure-CPU Software rasterizer)
+./build-aether/run.sh --headless --frames 15 --backend opengl
+./build-aether/run.sh --headless --frames 15 --backend software
 ```
 
-### Run the Built-in Samples, Editor, MCP Server & Benchmarks
+### Run the Built-in Samples, Dedicated Server, Editor, MCP Server & Benchmarks
 
 ```bash
-# Built-in Citadel feature demo (`stratum_demo`) & `orbital_foundry`
-./build/samples/stratum_demo/stratum_demo --headless --frames 60 --verify-save-reload
+# Built-in Citadel feature demo (`stratum_demo` with --p3-all or individual flags) & `orbital_foundry`
+./build/samples/stratum_demo/stratum_demo --headless --p3-all --frames 60 --verify-save-reload
 ./build/samples/orbital_foundry/orbital_foundry --headless --frames 120 --nextgen --dump-ppm build/orbital_foundry.ppm
 
-# Visual Scene Editor (windowed or --headless) with optional plugin
+# Inspect platform & RHI graphics backends (`vulkan`, `opengl`, `d3d12`, `metal`, `software`)
+./build/src/cli/stratum info --backends --json
+
+# Run multi-shard dedicated server loopback simulation (Rank 33)
+./build/src/cli/stratum server --loopback-bots 16 --shards 4 --ticks 60 --json
+
+# Visual Scene & Blueprint Editor (windowed or --headless) with optional plugin
 ./build/src/cli/stratum editor samples/aether_citadel/scenes/level1_courtyard.stscene --plugin build-aether/plugins/libaether_game_plugin.so
 
-# Stdio JSON-RPC 2.0 MCP Server & CLI plugin scaffold
+# Stdio JSON-RPC 2.0 MCP Server (17 built-in tools incl. blueprint.inspect/edit/compile) & CLI plugin scaffold
 ./build/src/cli/stratum mcp --project samples/aether_citadel --scene samples/aether_citadel/scenes/level1_courtyard.stscene --plugin build-aether/plugins/libaether_game_plugin.so
 ./build/src/cli/stratum plugin new my_game_ext --dir ./plugins
 
@@ -124,7 +137,7 @@ Stratum/
 │   ├── orbital_foundry/         # Physics + PBR + input sample
 │   └── sample_plugin/           # Reference plugin & ABI negative-test plugins
 ├── benchmarks/                  # Reproducible benchmark suite (stratum_bench)
-├── tests/                       # 34 CTest unit & chained E2E integration suites
+├── tests/                       # 44 CTest unit, multi-backend RHI & chained E2E integration suites
 └── docs/                        # Guides, SDK docs, schema reference, architecture, benchmarks
 ```
 

@@ -424,6 +424,8 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             renderer_.reset_foliage();
             renderer_.reset_ddgi();
             renderer_.reset_virtual_geometry();
+            renderer_.reset_virtual_texturing();
+            renderer_.reset_upscaler_history();
             renderer_.reset_cloth_hair();
             renderer_.reset_atmosphere_history();
             renderer_.clear_custom_materials();
@@ -1088,6 +1090,10 @@ void EngineRuntime::unload_active_scene() noexcept {
         renderer_.reset_particles();
         renderer_.reset_terrains();
         renderer_.reset_foliage();
+        renderer_.reset_ddgi();
+        renderer_.reset_virtual_geometry();
+        renderer_.reset_virtual_texturing();
+        renderer_.reset_upscaler_history();
         renderer_.reset_cloth_hair();
         renderer_.reset_atmosphere_history();
         renderer_.clear_custom_materials();

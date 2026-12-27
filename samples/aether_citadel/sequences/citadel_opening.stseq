@@ -26,6 +26,12 @@ sequence "AetherCitadelOpening" {
     key { time: 0.45, albedo: [0.24, 0.12, 0.48, 1], emissive: 0, roughness: 0.85, metallic: 0, easing: "linear" }
   }
 
+  atmosphere_track "AetherSky" {
+    key { time: 0, sun_elevation_deg: 8.5, sun_azimuth_deg: 155, cloud_coverage: 0.46, cloud_wind: [22, 0, 10], aerial_perspective_strength: 1.15, easing: "ease_in_out_cubic" }
+    key { time: 0.30, sun_elevation_deg: 24.0, sun_azimuth_deg: 172, cloud_coverage: 0.56, cloud_wind: [28, 0, 14], aerial_perspective_strength: 1.05, easing: "smoothstep" }
+    key { time: 0.45, sun_elevation_deg: 15.5, sun_azimuth_deg: 180, cloud_coverage: 0.52, cloud_wind: [24, 0, 11], aerial_perspective_strength: 1.10, easing: "linear" }
+  }
+
   anim_cues {
     cue { time: 0.30, target: "Player", param: "alert", value: 0.92 }
     cue { time: 0.32, target: "Player", trigger: "salute" }

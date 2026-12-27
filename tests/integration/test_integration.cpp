@@ -8014,6 +8014,64 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_TRUE(out_noplug.find("plugin_ticks=0") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_noplug.find("plugin_bt_calls=0") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_noplug.find("live_bytes=0") != std::string::npos);
+
+        // 2b. Full P3 Edition playthrough: ALL 10 P3 features (Ranks 26-35) + ALL 25 P0-P2 features simultaneously!
+        const fs::path p3_ppm = tmp.path / "aether_p3_victory.ppm";
+        std::string out_p3;
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless",
+            "--p3-all",
+            "--multiplayer-test",
+            "--sim-ticks", "180",
+            "--width", "640", "--height", "360",
+            "--verify-save-reload",
+            "--verify-pause-menu",
+            "--dump-ppm", p3_ppm.string()
+        }, stratum::core::os_temp_dir(), &out_p3), 0);
+
+        STRATUM_EXPECT_TRUE(out_p3.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("relics=3/3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("bak_fallback_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("pause_menu_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("ddgi=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("ddgi_probes=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("vgeo=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("vgeo_clusters=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("vt=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("vt_res=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("rt=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("rt_gi=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("upscale=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("cloth_hair=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("cloth_verts=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("hair_strands=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("clouds_atmo=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("clouds=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("mp_test=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("mp_handoffs=0 ") == std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("mp_dropped=0 ") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("mp_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("bp_scripts=1") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("bp_unlocked=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("backend=vulkan") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("live_bytes=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fs::exists(p3_ppm) && fs::file_size(p3_ppm) > 640u * 360u * 3u);
+
+        // 2c. Rank 35 multi-backend verification on external standalone game (Vulkan / OpenGL / Software)
+        for (const char* bk : {"vulkan", "opengl", "software"}) {
+            std::string bk_out;
+            STRATUM_EXPECT_EQ(run_process({
+                game_exe.string(),
+                "--headless",
+                "--frames", "3",
+                "--width", "320", "--height", "180",
+                "--backend", bk
+            }, stratum::core::os_temp_dir(), &bk_out), 0);
+            STRATUM_EXPECT_TRUE(bk_out.find(std::string("backend=") + bk) != std::string::npos);
+            STRATUM_EXPECT_TRUE(bk_out.find("live_bytes=0") != std::string::npos);
+        }
     }
 
     // 3. Bit-exact deterministic `.streplay` recorded at 60 FPS and verified at 30 FPS & 120 FPS (0-byte PPM diff + SSIM == 1.0)
@@ -8187,7 +8245,9 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
                 mcp_ppm.generic_string() + R"(","width":320,"height":180}}})" + "\n" +
             std::string(R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"profiler.capture","arguments":{"frames":3,"width":320,"height":180,"export_chrome_trace_path":")") +
                 mcp_trace.generic_string() + R"("}}})" + "\n" +
-            std::string(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"aether.game_state","arguments":{"echo":"mcp_aether_ok"}}})") + "\n";
+            std::string(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"aether.game_state","arguments":{"echo":"mcp_aether_ok"}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blueprint.inspect","arguments":{"entity":"SanctumPortalPedestal"}}})") + "\n" +
+            std::string(R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"blueprint.compile","arguments":{"entity":"SanctumPortalPedestal"}}})") + "\n";
 
         std::string mcp_out;
         STRATUM_EXPECT_EQ(run_process_with_stdin({
@@ -8207,8 +8267,8 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
             STRATUM_EXPECT_TRUE(j.has_value());
             if (j) resps.push_back(std::move(*j));
         }
-        STRATUM_EXPECT_EQ(resps.size(), 10u);
-        if (resps.size() == 10u) {
+        STRATUM_EXPECT_EQ(resps.size(), 12u);
+        if (resps.size() == 12u) {
             const auto* tools = resps[1].find("result") ? resps[1].find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 18u);
 
@@ -8227,6 +8287,21 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
                 STRATUM_EXPECT_EQ(plug_sc->find("plugin")->string_val, std::string("AetherGamePlugin"));
                 STRATUM_EXPECT_EQ(plug_sc->find("echo")->string_val, std::string("mcp_aether_ok"));
                 STRATUM_EXPECT_TRUE(static_cast<uint64_t>(plug_sc->find("material_codegen_calls")->number_val) >= 1ULL);
+            }
+
+            const auto* bp_insp = resps[10].find("result") ? resps[10].find("result")->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(bp_insp != nullptr && bp_insp->is_object());
+            if (bp_insp) {
+                STRATUM_EXPECT_EQ(bp_insp->find("name")->string_val, std::string("AetherSanctumRelicPortal"));
+                STRATUM_EXPECT_TRUE(bp_insp->find("valid") && bp_insp->find("valid")->bool_val);
+            }
+
+            const auto* bp_comp = resps[11].find("result") ? resps[11].find("result")->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(bp_comp != nullptr && bp_comp->is_object());
+            if (bp_comp) {
+                STRATUM_EXPECT_TRUE(bp_comp->find("compiled") && bp_comp->find("compiled")->bool_val);
+                STRATUM_EXPECT_TRUE(bp_comp->find("is_blueprint") && bp_comp->find("is_blueprint")->bool_val);
+                STRATUM_EXPECT_TRUE(static_cast<uint64_t>(bp_comp->find("instruction_count")->number_val) > 0ULL);
             }
         }
 

@@ -106,6 +106,7 @@ void print_usage(const char* argv0) {
                  "  --save-slot <path>    Save Rank 19 .stsave / .stsave.json checkpoint slot\n"
                  "  --verify-save-reload  Run mid-run save, corrupt rejection, mutation, and exact reload test\n"
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
+                 "  --p3-all              Enable ALL P3 systems simultaneously (NextGen + DDGI + VGeo + 8K VT + RT + Upscale + Cloth/Hair + Clouds + Blueprint)\n"
                  "  --gi                  Enable Rank 26 Geometry-Aware Dynamic Diffuse GI (Voxel-Card DDGI)\n"
                  "  --no-gi               Disable Rank 26 Dynamic Diffuse GI for A/B comparison\n"
                  "  --vgeo                Enable Rank 27 Virtualized Geometry (Cluster DAG + Mesh Shaders + Hi-Z)\n"
@@ -164,6 +165,19 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.headless = true;
         } else if (arg == "--nextgen") {
             opts.nextgen = true;
+        } else if (arg == "--p3-all") {
+            opts.nextgen = true;
+            opts.enable_gi = true;
+            opts.enable_vgeo = true;
+            opts.enable_vt = true;
+            opts.enable_rt = true;
+            opts.rt_flag_seen = true;
+            opts.enable_upscale = true;
+            opts.upscale_bilinear_only = false;
+            opts.upscale_backend = render::UpscalerBackend::Auto;
+            opts.upscale_quality = render::UpscalerQuality::Quality;
+            opts.enable_cloth_hair = true;
+            opts.enable_clouds = true;
         } else if (arg == "--gi") {
             opts.enable_gi = true;
         } else if (arg == "--no-gi") {

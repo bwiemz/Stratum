@@ -74,6 +74,9 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/quests"
         "$<TARGET_FILE_DIR:aether_citadel>/quests"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+        "$<TARGET_FILE_DIR:aether_citadel>/scripts"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets"
         "$<TARGET_FILE_DIR:aether_citadel>/assets"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different

@@ -181,6 +181,12 @@ scene "AetherCitadel_Level1_Courtyard" {
     material: { albedo: [0.22, 0.85, 1.0, 0.42], metallic: 0.1, roughness: 0.08, clearcoat: 1.0, clearcoat_roughness: 0.05, alpha_mode: "blend" }
     physics: { body: static, mass: 0, shape: box, half_extents: [0.4, 1.1, 1.1], collision_layer: 4, collision_mask: 2, is_trigger: true }
   }
+  entity "SanctumPortalPedestal" {
+    pos: [5.9, 0.85, 0.7], scale: [0.72, 1.4, 0.72]
+    mesh: "proc://cube"
+    material: { albedo: [0.20, 0.88, 1.0, 1.0], metallic: 0.72, roughness: 0.20, emissive: 1.75, clearcoat: 0.9, clearcoat_roughness: 0.08 }
+    script: { uri: "../scripts/sanctum_relic_portal.stbp", kind: "blueprint", enabled: true }
+  }
 
   # Rank 7 CCD High-Speed Orb vs Thin Barrier / Hinge Gate (layer 8 filtered!)
   entity "HingeGatePost" {

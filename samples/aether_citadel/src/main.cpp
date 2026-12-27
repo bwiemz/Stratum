@@ -1,5 +1,6 @@
 #include "stratum/ai/ai_system.hpp"
 #include "stratum/animation/animation_system.hpp"
+#include "stratum/assets/virtual_texture.hpp"
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
@@ -9,6 +10,7 @@
 #include "stratum/nav/nav_obstacle.hpp"
 #include "stratum/nav/navmesh.hpp"
 #include "stratum/nav/pathfinder.hpp"
+#include "stratum/network/dedicated_server.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
@@ -16,6 +18,7 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/save_game.hpp"
+#include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
 
 #include <algorithm>
@@ -40,6 +43,8 @@ struct GameOptions {
     rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = false;
     bool nextgen = false;
+    bool p3_all = false;
+    bool multiplayer_test = false;
     bool no_plugin = false;
     bool no_intro = false;
     bool no_level2 = false;
@@ -94,6 +99,8 @@ void print_usage(const char* argv0) {
         "  --no-plugin             Disable dynamic aether_game_plugin loading\n"
         "  --no-intro              Skip opening cinematic sequence\n"
         "  --nextgen               Enable Next-Gen PBR rendering stack\n"
+        "  --p3-all                Enable ALL P3 features (DDGI+VGeo+8K VT+RT+Upscale+Cloth/Hair+Clouds+Blueprint)\n"
+        "  --multiplayer-test      Run live sharded DedicatedServer + 100ms RTT lag-comp & handoff verification\n"
         "  -h, --help              Show this help\n",
         argv0 ? argv0 : "aether_citadel");
 }
@@ -109,6 +116,11 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.headless = true;
         } else if (arg == "--nextgen") {
             opts.nextgen = true;
+        } else if (arg == "--p3-all") {
+            opts.p3_all = true;
+            opts.nextgen = true;
+        } else if (arg == "--multiplayer-test") {
+            opts.multiplayer_test = true;
         } else if (arg == "--no-plugin") {
             opts.no_plugin = true;
         } else if (arg == "--no-intro") {
@@ -310,6 +322,38 @@ int main(int argc, char** argv) {
     uint64_t plugin_score = 0ULL;
     uint64_t total_fixed_ticks = 0ULL;
 
+    // P3 (Ranks 26-35) telemetry accumulators across Level 1 + Level 2
+    bool ddgi_on = false;
+    uint32_t ddgi_probes = 0u;
+    bool vgeo_on = false;
+    bool vgeo_mesh_shader = false;
+    uint32_t vgeo_clusters = 0u;
+    bool vt_on = false;
+    uint32_t vt_resident = 0u;
+    double vt_vram_mb = 0.0;
+    bool rt_on = false;
+    uint32_t rt_blas = 0u;
+    uint32_t rt_tlas = 0u;
+    uint32_t rt_refits = 0u;
+    bool rt_gi_on = false;
+    bool up_on = false;
+    std::string up_backend = "none";
+    uint32_t up_rw = 0u;
+    uint32_t up_rh = 0u;
+    uint32_t up_dw = 0u;
+    uint32_t up_dh = 0u;
+    bool ch_on = false;
+    uint32_t ch_cloth_verts = 0u;
+    uint32_t ch_hair_strands = 0u;
+    bool atmo_on = false;
+    bool clouds_on = false;
+    network::DedicatedServerStats mp_final_stats{};
+    uint64_t mp_dropped_ticks = 0ULL;
+    size_t bp_scripts = 0u;
+    float bp_charge = 0.0f;
+    bool bp_unlocked = false;
+    std::string active_backend_name = "vulkan";
+
     const bool enable_profiler = !opts.profile_trace_path.empty();
     struct ProfilerGuard {
         bool active = false;
@@ -335,14 +379,32 @@ int main(int argc, char** argv) {
         cfg.enable_animation = true;
         cfg.enable_ui = true;
         cfg.enable_audio = true;
+        cfg.enable_scripts = true;
         cfg.enable_particles = true;
         cfg.enable_job_system = true;
         cfg.defer_input_begin_frame = true;
         cfg.width = opts.width;
         cfg.height = opts.height;
-        cfg.title = "Aether Citadel: Relic Run";
+        cfg.title = opts.p3_all ? "Aether Citadel: Relic Run (P3 Edition)" : "Aether Citadel: Relic Run";
         cfg.backend = opts.backend;
         cfg.nextgen = opts.nextgen;
+        if (opts.p3_all) {
+            cfg.enable_ddgi = true;
+            cfg.enable_virtual_geometry = true;
+            cfg.prefer_mesh_shaders = true;
+            cfg.enable_virtual_texturing = true;
+            cfg.enable_ray_tracing = true;
+            cfg.rt_shadows = true;
+            cfg.rt_reflections = true;
+            cfg.rt_gi = true;
+            cfg.enable_upscaling = true;
+            cfg.upscaler_backend = render::UpscalerBackend::Auto;
+            cfg.upscaler_quality = render::UpscalerQuality::Quality;
+            cfg.upscaler_sharpness = 0.35f;
+            cfg.enable_cloth_hair = true;
+            cfg.enable_atmosphere = true;
+            cfg.enable_volumetric_clouds = true;
+        }
         if (!opts.no_plugin) {
             cfg.scene_path = level1_path;
             const std::filesystem::path pp = resolve_game_plugin(argv[0]);
@@ -384,7 +446,16 @@ int main(int argc, char** argv) {
         ecs::Entity ccd_orb_ent = ecs::Entity::null();
         ecs::Entity pickup_vfx_ent = ecs::Entity::null();
         ecs::Entity victory_vfx_ent = ecs::Entity::null();
+        ecs::Entity portal_pedestal_ent = ecs::Entity::null();
+        ecs::Entity hero_cape_ent = ecs::Entity::null();
+        ecs::Entity hero_hair_ent = ecs::Entity::null();
+        ecs::Entity aether_sky_ent = ecs::Entity::null();
         physics::JointHandle hinge_joint = physics::kInvalidJoint;
+
+        // Rank 33 Sharded DedicatedServer for --multiplayer-test
+        network::DedicatedServer mp_server;
+        float mp_tick_accum = 0.0f;
+        bool mp_initialized = false;
         Quat hinge_initial_rot = Quat::identity();
 
         physics::CharacterController cc;
@@ -412,8 +483,13 @@ int main(int argc, char** argv) {
         // UI handles (HUD + Interactive Pause Menu)
         ui::UiNodeId hud_relics_label{};
         ui::UiNodeId hud_obj_label{};
+        ui::UiNodeId hud_bp_label{};
         ui::UiNodeId hud_hp_bar{};
         ui::UiNodeId hud_energy_bar{};
+        ui::UiNodeId mp_topo_label{};
+        ui::UiNodeId mp_handoff_label{};
+        ui::UiNodeId mp_lag_label{};
+        ui::UiNodeId mp_bw_label{};
         ui::UiNodeId pause_panel{};
         ui::UiNodeId pause_resume_btn{};
         ui::UiNodeId pause_save_btn{};
@@ -451,6 +527,12 @@ int main(int argc, char** argv) {
                     n->text = "COURTYARD: COLLECT AETHER RELICS";
                 }
             }
+            if (auto* n = tree.get(hud_bp_label)) {
+                if (bp_unlocked || current_level == 2u) {
+                    n->text = "PORTAL BLUEPRINT: UNLOCKED (100%)";
+                    n->style.text_color = ui::UiColor::from_rgba8(120, 255, 175, 255);
+                }
+            }
             if (auto* bar = tree.get(hud_hp_bar)) {
                 bar->value = std::clamp(hero_hp / 100.0f, 0.0f, 1.0f);
             }
@@ -470,15 +552,18 @@ int main(int argc, char** argv) {
                 n->layout.anchor_min = {0.0f, 0.0f};
                 n->layout.anchor_max = {0.0f, 0.0f};
                 n->layout.offset_min = {14.0f, 14.0f};
-                n->layout.size = {430.0f, 114.0f};
+                n->layout.size = {430.0f, 130.0f};
                 n->layout.padding = ui::UiEdges::all(10.0f);
                 n->layout.flex_direction = ui::FlexDirection::Column;
-                n->layout.gap = 5.0f;
+                n->layout.gap = 4.0f;
                 n->style.bg_color = ui::UiColor::from_rgba8(12, 18, 32, 220);
                 n->style.border_color = ui::UiColor::from_rgba8(72, 200, 255, 235);
                 n->style.border_width = 2.0f;
             }
-            const auto title = tree.create_label("HudTitle", "AETHER CITADEL: RELIC RUN", 14.0f, panel);
+            const auto title = tree.create_label(
+                "HudTitle",
+                opts.p3_all ? "AETHER CITADEL: RELIC RUN (P3)" : "AETHER CITADEL: RELIC RUN",
+                14.0f, panel);
             if (auto* n = tree.get(title)) {
                 n->style.text_color = ui::UiColor::from_rgba8(248, 224, 128, 255);
             }
@@ -490,6 +575,10 @@ int main(int argc, char** argv) {
             if (auto* n = tree.get(hud_obj_label)) {
                 n->style.text_color = ui::UiColor::from_rgba8(205, 230, 255, 255);
             }
+            hud_bp_label = tree.create_label("HudBp", "PORTAL BLUEPRINT: CHARGING (0%)", 10.5f, panel);
+            if (auto* n = tree.get(hud_bp_label)) {
+                n->style.text_color = ui::UiColor::from_rgba8(150, 240, 210, 255);
+            }
             hud_hp_bar = tree.create_progress_bar("HudHpBar", 1.0f, panel);
             if (auto* n = tree.get(hud_hp_bar)) {
                 n->layout.size = {400.0f, 10.0f};
@@ -499,6 +588,36 @@ int main(int argc, char** argv) {
             if (auto* n = tree.get(hud_energy_bar)) {
                 n->layout.size = {400.0f, 8.0f};
                 n->style.fill_color = ui::UiColor::from_rgba8(64, 184, 255, 255);
+            }
+
+            if (opts.multiplayer_test) {
+                const auto mp_panel = tree.create_panel("AetherMpHud");
+                if (auto* n = tree.get(mp_panel)) {
+                    n->layout.anchor_min = {1.0f, 0.0f};
+                    n->layout.anchor_max = {1.0f, 0.0f};
+                    n->layout.pivot = {1.0f, 0.0f};
+                    n->layout.offset_min = {-14.0f, 14.0f};
+                    n->layout.size = {360.0f, 102.0f};
+                    n->layout.padding = ui::UiEdges::all(9.0f);
+                    n->layout.flex_direction = ui::FlexDirection::Column;
+                    n->layout.gap = 4.0f;
+                    n->style.bg_color = ui::UiColor::from_rgba8(12, 20, 34, 224);
+                    n->style.border_color = ui::UiColor::from_rgba8(75, 225, 185, 235);
+                    n->style.border_width = 1.5f;
+                }
+                const auto mpt = tree.create_label("MpTitle", "SHARDED MULTIPLAYER (RANK 33)", 12.0f, mp_panel);
+                if (auto* n = tree.get(mpt)) {
+                    n->style.text_color = ui::UiColor::from_rgba8(248, 224, 128, 255);
+                }
+                mp_topo_label = tree.create_label("MpTopo", "SHARDS: 4 | BOTS: 16 | ENTS: 128", 10.5f, mp_panel);
+                mp_handoff_label = tree.create_label("MpHandoff", "HANDOFFS: 0 (0 DROP)", 10.5f, mp_panel);
+                mp_lag_label = tree.create_label("MpLag", "LAG-COMP (100ms RTT): 0/0 HITS", 10.5f, mp_panel);
+                mp_bw_label = tree.create_label("MpBw", "BW: 0.0/0.0 <= 64.0 kbps [OK]", 10.5f, mp_panel);
+                for (ui::UiNodeId id : {mp_topo_label, mp_handoff_label, mp_lag_label, mp_bw_label}) {
+                    if (auto* n = tree.get(id)) {
+                        n->style.text_color = ui::UiColor::from_rgba8(165, 240, 215, 255);
+                    }
+                }
             }
 
             // 2. Interactive Pause Menu (hidden during normal play; controller-navigable + unscaled tween!)
@@ -629,9 +748,33 @@ int main(int argc, char** argv) {
             ccd_orb_ent = ecs::Entity::null();
             pickup_vfx_ent = ecs::Entity::null();
             victory_vfx_ent = ecs::Entity::null();
+            portal_pedestal_ent = ecs::Entity::null();
+            hero_cape_ent = ecs::Entity::null();
+            hero_hair_ent = ecs::Entity::null();
+            aether_sky_ent = ecs::Entity::null();
             hinge_joint = physics::kInvalidJoint;
             ik2_idx = SIZE_MAX;
             fabrik_idx = SIZE_MAX;
+
+            if (opts.multiplayer_test && !mp_initialized) {
+                network::DedicatedServerConfig mcfg{};
+                mcfg.use_udp = false;
+                mcfg.shard_count = 4u;
+                mcfg.max_clients = 32u;
+                mcfg.tick_rate_hz = 20.0f;
+                mcfg.client_budget_kbps = 64.0;
+                mcfg.loopback_bot_count = 16u;
+                mcfg.extra_world_entities = 112u;
+                mcfg.worker_threads = 2u;
+                mcfg.loopback_config.base_latency_sec = 0.050; // 100ms RTT lag compensation
+                mcfg.loopback_config.jitter_sec = 0.010;
+                mcfg.loopback_config.drop_rate = 0.03f;
+                mcfg.loopback_config.seed = 0xAE74E233ULL;
+                if (auto mst = mp_server.init(mcfg); mst.has_value()) {
+                    mp_server.run_ticks(12u);
+                    mp_initialized = true;
+                }
+            }
 
             if (auto it = r.entity_map().entities.find("Player"); it != r.entity_map().entities.end()) {
                 player_ent = it->second;
@@ -667,6 +810,313 @@ int main(int argc, char** argv) {
             }
             if (auto it = r.entity_map().entities.find("VictoryShrineVfx"); it != r.entity_map().entities.end()) {
                 victory_vfx_ent = it->second;
+            }
+            if (auto it = r.entity_map().entities.find("SanctumPortalPedestal"); it != r.entity_map().entities.end()) {
+                portal_pedestal_ent = it->second;
+            }
+
+            // Full P3 Scene Enrichment (--p3-all): Ranks 26-32 live together in Courtyard & Sanctum!
+            if (opts.p3_all) {
+                // Rank 27 Virtualized Geometry: 51.5k-tri sculpted Citadel Guardian monoliths (Mesh Shaders + Hi-Z)
+                if (auto mono_id = r.assets().load_mesh("proc://monolith"); mono_id.has_value()) {
+                    struct MonoPlacement {
+                        const char* name;
+                        Float3 pos;
+                        Float3 scale;
+                        Float4 color;
+                    };
+                    const MonoPlacement l1_monos[2] = {
+                        {"GuardianMonolith_W", {-5.8f, 0.0f, -5.8f}, {0.85f, 0.90f, 0.85f}, {0.82f, 0.80f, 0.78f, 1.0f}},
+                        {"GuardianMonolith_E", { 6.0f, 0.0f, -5.8f}, {0.85f, 0.90f, 0.85f}, {0.78f, 0.82f, 0.86f, 1.0f}},
+                    };
+                    const MonoPlacement l2_monos[2] = {
+                        {"SanctumMonolith_W", {-4.8f, 0.0f, -4.4f}, {0.82f, 0.88f, 0.82f}, {0.80f, 0.82f, 0.88f, 1.0f}},
+                        {"SanctumMonolith_E", { 4.8f, 0.0f, -4.4f}, {0.82f, 0.88f, 0.82f}, {0.84f, 0.80f, 0.76f, 1.0f}},
+                    };
+                    const auto& placements = (current_level == 1u) ? l1_monos : l2_monos;
+                    for (const auto& mp : placements) {
+                        const ecs::Entity me = r.world().create_entity();
+                        ecs::NameComponent nc{}; nc.set_name(mp.name);
+                        r.world().add_component(me, nc);
+                        r.world().add_component(me, ecs::TransformComponent{
+                            .position = mp.pos, .scale = mp.scale, .dirty = true
+                        });
+                        r.world().add_component(me, ecs::MeshRendererComponent{
+                            .mesh_asset_id = *mono_id,
+                            .bounds_min = {-1.0f, 0.0f, -1.0f},
+                            .bounds_max = { 1.0f, 4.4f,  1.0f},
+                            .visible = true,
+                            .cast_shadows = true
+                        });
+                        r.world().add_component(me, ecs::MaterialComponent{
+                            .base_color = mp.color, .metallic = 0.16f, .roughness = 0.44f
+                        });
+                    }
+                }
+
+                // Rank 28 8K Virtual Texturing (<= 16 MiB tile atlas) on Courtyard/Sanctum stonework & terrain
+                if (r.renderer().is_initialized() &&
+                    r.renderer().active_backend() == rhi::RhiBackendKind::Vulkan) {
+                    const uint64_t vt_stone_id = assets::AssetRegistry::compute_asset_id("vt://aether_stone_runes_8k");
+                    assets::ProceduralVirtualTextureSource stone_src{};
+                    stone_src.virtual_width = 8192u;
+                    stone_src.virtual_height = 8192u;
+                    stone_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
+                    stone_src.wrap_mode = assets::VirtualTextureWrapMode::Repeat;
+                    if (r.renderer().register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value()) {
+                        const char* floor_name = (current_level == 1u) ? "CourtyardFloor" : "SanctumFloor";
+                        if (auto fit = r.entity_map().entities.find(floor_name); fit != r.entity_map().entities.end()) {
+                            if (auto* fmat = r.world().get<ecs::MaterialComponent>(fit->second)) {
+                                fmat->virtual_tex_id = vt_stone_id;
+                                fmat->base_color = {0.90f, 0.92f, 0.96f, 1.0f};
+                            }
+                        }
+                        if (current_level == 1u) {
+                            for (const char* deck : {"UpperDeck", "EastLanding"}) {
+                                if (auto dit = r.entity_map().entities.find(deck); dit != r.entity_map().entities.end()) {
+                                    if (auto* dmat = r.world().get<ecs::MaterialComponent>(dit->second)) {
+                                        dmat->virtual_tex_id = vt_stone_id;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (current_level == 1u) {
+                        const uint64_t vt_land_id = assets::AssetRegistry::compute_asset_id("vt://aether_terrain_8k");
+                        assets::ProceduralVirtualTextureSource land_src{};
+                        land_src.virtual_width = 8192u;
+                        land_src.virtual_height = 8192u;
+                        land_src.pattern = assets::ProceduralVtPattern::TerrainBiomeDetail;
+                        land_src.wrap_mode = assets::VirtualTextureWrapMode::Repeat;
+                        if (r.renderer().register_procedural_virtual_texture(vt_land_id, land_src, 2.0f).has_value()) {
+                            r.renderer().set_terrain_virtual_texture(vt_land_id, 2.0f, 0.50f);
+                        }
+                    }
+                }
+
+                // Rank 29 Hardware Ray Tracing: polished floor + Reflective Beacon Shield + off-screen Portal Arch
+                {
+                    const char* floor_name = (current_level == 1u) ? "CourtyardFloor" : "SanctumFloor";
+                    if (auto fit = r.entity_map().entities.find(floor_name); fit != r.entity_map().entities.end()) {
+                        if (auto* fmat = r.world().get<ecs::MaterialComponent>(fit->second)) {
+                            fmat->roughness = (current_level == 1u) ? 0.16f : 0.08f;
+                            fmat->metallic = (current_level == 1u) ? 0.14f : 0.22f;
+                        }
+                    }
+                    if (auto cube_id = r.assets().load_mesh("proc://cube"); cube_id.has_value()) {
+                        const ecs::Entity shield = r.world().create_entity();
+                        ecs::NameComponent snc{}; snc.set_name("ReflectiveBeaconShield");
+                        r.world().add_component(shield, snc);
+                        r.world().add_component(shield, ecs::TransformComponent{
+                            .position = (current_level == 1u) ? Float3{0.0f, 2.3f, -6.2f} : Float3{0.0f, 2.2f, -5.6f},
+                            .scale = {2.0f, 3.2f, 0.18f},
+                            .dirty = true
+                        });
+                        r.world().add_component(shield, ecs::MeshRendererComponent{
+                            .mesh_asset_id = *cube_id,
+                            .bounds_min = {-0.5f, -0.5f, -0.5f},
+                            .bounds_max = { 0.5f,  0.5f,  0.5f},
+                            .visible = true,
+                            .cast_shadows = true
+                        });
+                        r.world().add_component(shield, ecs::MaterialComponent{
+                            .base_color = {0.16f, 0.18f, 0.22f, 1.0f}, .metallic = 0.96f, .roughness = 0.025f
+                        });
+
+                        const float arch_z = (current_level == 1u) ? 18.5f : 15.0f;
+                        struct ArchPart { const char* name; Float3 pos; Float3 scale; Float4 col; };
+                        const ArchPart parts[3] = {
+                            {"OffscreenArch_W", {-3.4f, 3.2f, arch_z}, {1.2f, 6.4f, 0.9f}, {1.0f, 0.10f, 0.72f, 1.0f}},
+                            {"OffscreenArch_E", { 3.4f, 3.2f, arch_z}, {1.2f, 6.4f, 0.9f}, {0.08f, 0.90f, 1.0f, 1.0f}},
+                            {"OffscreenArch_T", { 0.0f, 6.0f, arch_z}, {8.2f, 1.2f, 0.9f}, {1.0f, 0.78f, 0.14f, 1.0f}},
+                        };
+                        for (const auto& ap : parts) {
+                            const ecs::Entity ae = r.world().create_entity();
+                            ecs::NameComponent anc{}; anc.set_name(ap.name);
+                            r.world().add_component(ae, anc);
+                            r.world().add_component(ae, ecs::TransformComponent{
+                                .position = ap.pos, .scale = ap.scale, .dirty = true
+                            });
+                            r.world().add_component(ae, ecs::MeshRendererComponent{
+                                .mesh_asset_id = *cube_id,
+                                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                                .visible = true,
+                                .cast_shadows = false
+                            });
+                            r.world().add_component(ae, ecs::MaterialComponent{
+                                .base_color = ap.col, .metallic = 0.0f, .roughness = 0.35f, .emissive = 4.6f
+                            });
+                        }
+                    }
+                }
+
+                // Rank 31 XPBD Cloth Watchtower Banners + Hero Skeletal Cloak + Marschner Hero Hair
+                {
+                    struct BannerDef { const char* name; Float3 pos; Float4 col; Float3 wind; };
+                    const BannerDef l1_banners[2] = {
+                        {"Banner_WestCitadel", {-6.6f, 5.1f, -2.5f}, {0.82f, 0.08f, 0.14f, 1.0f}, {2.2f, -0.35f, 3.5f}},
+                        {"Banner_EastCitadel", { 6.8f, 5.1f, -2.5f}, {0.08f, 0.32f, 0.88f, 1.0f}, {2.0f, -0.35f, 3.4f}},
+                    };
+                    const BannerDef l2_banners[2] = {
+                        {"Banner_SanctumW", {-2.5f, 4.7f, -5.6f}, {0.82f, 0.08f, 0.14f, 1.0f}, {1.6f, -0.30f, 2.4f}},
+                        {"Banner_SanctumE", { 2.5f, 4.7f, -5.6f}, {0.08f, 0.32f, 0.88f, 1.0f}, {1.6f, -0.30f, 2.4f}},
+                    };
+                    const auto& banners = (current_level == 1u) ? l1_banners : l2_banners;
+                    for (const auto& bd : banners) {
+                        const ecs::Entity be = r.world().create_entity();
+                        ecs::NameComponent bnc{}; bnc.set_name(bd.name);
+                        r.world().add_component(be, bnc);
+                        r.world().add_component(be, ecs::TransformComponent{.position = bd.pos, .dirty = true});
+                        ecs::ClothComponent cl{};
+                        cl.cols = 12u;
+                        cl.rows = 18u;
+                        cl.width = 1.40f;
+                        cl.bottom_width = 1.40f;
+                        cl.height = 2.65f;
+                        cl.pin_mode = 0u;
+                        cl.wind_velocity = bd.wind;
+                        cl.wind_turbulence = 1.55f;
+                        cl.drag_coeff = 0.48f;
+                        cl.lift_coeff = 0.18f;
+                        cl.bend_compliance = 3.5e-3f;
+                        cl.damping = 0.038f;
+                        cl.substeps = 3u;
+                        cl.solver_iterations = 3u;
+                        cl.enable_self_collision = true;
+                        cl.collide_with_ground = true;
+                        cl.use_gpu_compute = true;
+                        r.world().add_component(be, cl);
+                        r.world().add_component(be, ecs::MaterialComponent{
+                            .base_color = bd.col, .metallic = 0.06f, .roughness = 0.46f,
+                            .sheen = 0.95f, .sheen_color = {1.0f, 0.94f, 0.84f}
+                        });
+                    }
+
+                    if (player_ent.is_valid() && r.world().is_alive(player_ent)) {
+                        const Float3 ppos = r.world().get<ecs::TransformComponent>(player_ent)->position;
+                        hero_cape_ent = r.world().create_entity();
+                        ecs::NameComponent cnc{}; cnc.set_name("HeroCape");
+                        r.world().add_component(hero_cape_ent, cnc);
+                        r.world().add_component(hero_cape_ent, ecs::TransformComponent{
+                            .position = {ppos.x, ppos.y + 0.73f, ppos.z - 0.56f}, .dirty = true
+                        });
+                        ecs::ClothComponent cape{};
+                        cape.cols = 10u;
+                        cape.rows = 14u;
+                        cape.width = 1.05f;
+                        cape.bottom_width = 1.60f;
+                        cape.height = 1.40f;
+                        cape.pin_mode = 3u; // CapeShoulders
+                        cape.skeleton_entity_name = "Player";
+                        cape.attach_bone_name = "Spine";
+                        cape.attach_offset = {0.0f, 0.48f, -0.56f};
+                        cape.has_body_capsule = true;
+                        cape.capsule_entity_name = "Player";
+                        cape.capsule_a = {0.0f, -0.65f, 0.0f};
+                        cape.capsule_b = {0.0f,  0.65f, 0.0f};
+                        cape.capsule_radius = 0.48f;
+                        cape.wind_velocity = {-1.8f, -0.40f, -2.2f};
+                        cape.wind_turbulence = 1.10f;
+                        cape.drag_coeff = 0.45f;
+                        cape.lift_coeff = 0.15f;
+                        cape.bend_compliance = 3.0e-3f;
+                        cape.damping = 0.042f;
+                        cape.substeps = 3u;
+                        cape.solver_iterations = 3u;
+                        cape.enable_self_collision = true;
+                        cape.collide_with_ground = true;
+                        cape.ground_y = 0.02f;
+                        cape.use_gpu_compute = true;
+                        r.world().add_component(hero_cape_ent, cape);
+                        r.world().add_component(hero_cape_ent, ecs::MaterialComponent{
+                            .base_color = {0.76f, 0.06f, 0.14f, 1.0f}, .metallic = 0.06f, .roughness = 0.48f,
+                            .sheen = 0.95f, .sheen_color = {1.0f, 0.82f, 0.72f}
+                        });
+
+                        hero_hair_ent = r.world().create_entity();
+                        ecs::NameComponent hnc{}; hnc.set_name("HeroHair");
+                        r.world().add_component(hero_hair_ent, hnc);
+                        r.world().add_component(hero_hair_ent, ecs::TransformComponent{
+                            .position = {ppos.x, ppos.y + 1.22f, ppos.z - 0.10f}, .dirty = true
+                        });
+                        ecs::HairComponent hair{};
+                        hair.guide_strand_count = 64u;
+                        hair.points_per_strand = 12u;
+                        hair.child_strands_per_guide = 6u;
+                        hair.spline_subdivisions = 2u;
+                        hair.strand_length = 0.88f;
+                        hair.root_width = 0.018f;
+                        hair.tip_width = 0.0032f;
+                        hair.scalp_radius = 0.25f;
+                        hair.clump_radius = 0.020f;
+                        hair.frizz_amplitude = 0.004f;
+                        hair.wind_velocity = {-1.8f, -0.35f, -1.6f};
+                        hair.wind_turbulence = 0.75f;
+                        hair.damping = 0.055f;
+                        hair.root_color = {0.09f, 0.025f, 0.012f};
+                        hair.tip_color = {0.42f, 0.16f, 0.04f};
+                        hair.roughness = 0.24f;
+                        hair.azimuthal_roughness = 0.28f;
+                        hair.shift_deg = -7.0f;
+                        hair.specular_intensity = 1.85f;
+                        hair.secondary_specular_intensity = 1.25f;
+                        hair.transmission_intensity = 0.60f;
+                        hair.root_ao = 0.35f;
+                        hair.skeleton_entity_name = "Player";
+                        hair.scalp_bone_name = "Head";
+                        hair.scalp_offset = {0.0f, 0.30f, -0.06f};
+                        hair.has_head_capsule = true;
+                        hair.head_capsule_a = {0.0f, -0.22f, 0.12f};
+                        hair.head_capsule_b = {0.0f, -0.06f, 0.12f};
+                        hair.head_capsule_radius = 0.24f;
+                        hair.has_shoulder_capsule = true;
+                        hair.shoulder_capsule_a = {-0.52f, -0.52f, 0.04f};
+                        hair.shoulder_capsule_b = { 0.52f, -0.52f, 0.04f};
+                        hair.shoulder_capsule_radius = 0.22f;
+                        hair.use_gpu_compute = true;
+                        r.world().add_component(hero_hair_ent, hair);
+                    }
+                }
+
+                // Rank 32 Golden-Hour Physical Hillaire Sky-Atmosphere & Volumetric Clouds
+                // (dynamically animated by citadel_opening.stseq atmosphere_track "AetherSky"!)
+                {
+                    aether_sky_ent = r.world().create_entity();
+                    ecs::NameComponent snc{}; snc.set_name("AetherSky");
+                    r.world().add_component(aether_sky_ent, snc);
+                    r.world().add_component(aether_sky_ent, ecs::TransformComponent{});
+
+                    ecs::AtmosphereComponent ac{};
+                    ac.sun_elevation_deg = (current_level == 1u) ? 16.0f : 10.5f;
+                    ac.sun_azimuth_deg = (current_level == 1u) ? 175.0f : 185.0f;
+                    ac.sun_illuminance = 18.0f;
+                    ac.aerial_perspective_strength = 1.10f;
+                    ac.multi_scattering_factor = 1.0f;
+                    ac.drive_directional_sun = true;
+                    ac.enabled = true;
+                    r.world().add_component(aether_sky_ent, ac);
+
+                    ecs::VolumetricCloudComponent vc{};
+                    vc.altitude_bottom_m = 1350.0f;
+                    vc.altitude_top_m = 3900.0f;
+                    vc.coverage = (current_level == 1u) ? 0.52f : 0.48f;
+                    vc.density = 0.044f;
+                    vc.silver_lining_g0 = 0.78f;
+                    vc.silver_lining_g1 = -0.32f;
+                    vc.powder_strength = 0.85f;
+                    vc.wind_velocity = {24.0f, 0.0f, 11.0f};
+                    vc.shadow_strength = 0.65f;
+                    vc.noise_seed = 2599u;
+                    vc.enabled = true;
+                    r.world().add_component(aether_sky_ent, vc);
+
+                    r.world().each<ecs::EnvironmentComponent>([](ecs::Entity, ecs::EnvironmentComponent& env) {
+                        env.fog_density = std::min(env.fog_density, 0.004f);
+                    });
+                }
+
+                ecs::propagate_transforms(r.world());
             }
 
             if (current_level == 1u) {
@@ -863,6 +1313,43 @@ int main(int argc, char** argv) {
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
 
+            // 0. Step Rank 33 Sharded DedicatedServer (--multiplayer-test) at 20 Hz
+            if (opts.multiplayer_test && mp_server.is_running()) {
+                mp_tick_accum += fixed_dt;
+                constexpr float kMpStep = 0.05f;
+                while (mp_tick_accum >= kMpStep) {
+                    mp_server.tick(static_cast<double>(kMpStep));
+                    mp_tick_accum -= kMpStep;
+                }
+                if (r.ui_context() != nullptr) {
+                    const network::DedicatedServerStats ms = mp_server.stats();
+                    char buf[128]{};
+                    if (auto* lbl = r.ui().tree().get(mp_topo_label)) {
+                        std::snprintf(buf, sizeof(buf), "SHARDS: %u | BOTS: %u | ENTS: %u",
+                                      ms.shard_count, ms.active_clients, ms.replicated_entities);
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_handoff_label)) {
+                        std::snprintf(buf, sizeof(buf), "HANDOFFS: %llu (%llu DROP)",
+                                      static_cast<unsigned long long>(ms.handoffs_completed),
+                                      static_cast<unsigned long long>(mp_server.shards().total_dropped_tick_errors()));
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_lag_label)) {
+                        std::snprintf(buf, sizeof(buf), "LAG-COMP (100ms RTT): %llu/%llu HITS",
+                                      static_cast<unsigned long long>(ms.lag_comp_hits),
+                                      static_cast<unsigned long long>(ms.lag_comp_queries));
+                        lbl->text = buf;
+                    }
+                    if (auto* lbl = r.ui().tree().get(mp_bw_label)) {
+                        std::snprintf(buf, sizeof(buf), "BW: %.1f/%.1f <= %.1f kbps [%s]",
+                                      ms.avg_client_kbps, ms.peak_client_kbps, ms.budget_kbps_cap,
+                                      ms.budget_compliant ? "OK" : "CAP");
+                        lbl->text = buf;
+                    }
+                }
+            }
+
             // 1. Drive Kinematic MovingPlatform smoothly in Level 1 (docks at UpperDeck, carries Hero to EastLanding!)
             if (current_level == 1u && platform_ent.is_valid() && r.world().is_alive(platform_ent)) {
                 platform_phase_sec += fixed_dt;
@@ -953,6 +1440,57 @@ int main(int argc, char** argv) {
                 if (r.animation()) {
                     const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(tick) * 0.12f);
                     r.animation()->set_morph_weight_override(player_ent, 0u, pulse);
+                }
+                if (hero_cape_ent.is_valid() && r.world().is_alive(hero_cape_ent)) {
+                    if (auto* ctf = r.world().get<ecs::TransformComponent>(hero_cape_ent)) {
+                        ctf->position = {mres.final_pos.x, mres.final_pos.y + 0.73f, mres.final_pos.z - 0.56f};
+                        ctf->dirty = true;
+                    }
+                }
+                if (hero_hair_ent.is_valid() && r.world().is_alive(hero_hair_ent)) {
+                    float mw = 0.0f;
+                    if (r.animation()) {
+                        const auto weights = r.animation()->entity_morph_weights(player_ent);
+                        if (!weights.empty()) mw = std::clamp(weights[0], 0.0f, 1.5f);
+                    }
+                    const float crown_y = 0.28f + 0.72f * mw;
+                    const float crown_z = -(0.06f + 0.12f * mw);
+                    if (auto* htf = r.world().get<ecs::TransformComponent>(hero_hair_ent)) {
+                        htf->position = {mres.final_pos.x, mres.final_pos.y + 0.70f + crown_y, mres.final_pos.z + crown_z};
+                        htf->dirty = true;
+                    }
+                    if (auto* hcomp = r.world().get<ecs::HairComponent>(hero_hair_ent)) {
+                        hcomp->scalp_offset = {0.0f, crown_y, crown_z};
+                        hcomp->head_capsule_radius = 0.24f + 0.42f * mw;
+                        hcomp->head_capsule_a = {0.0f, -(0.22f + 0.36f * mw), 0.12f + 0.16f * mw};
+                        hcomp->head_capsule_b = {0.0f, -(0.06f + 0.08f * mw), 0.12f + 0.16f * mw};
+                        hcomp->shoulder_capsule_a = {-(0.52f + 0.25f * mw), -(0.52f + 0.42f * mw), 0.04f};
+                        hcomp->shoulder_capsule_b = { (0.52f + 0.25f * mw), -(0.52f + 0.42f * mw), 0.04f};
+                    }
+                }
+            }
+
+            // Update Rank 34 Blueprint Portal HUD label
+            if (r.ui_context() != nullptr && r.scripts() &&
+                portal_pedestal_ent.is_valid() && r.world().is_alive(portal_pedestal_ent)) {
+                const auto watch = r.scripts()->inspect_entity_variables(r.world(), portal_pedestal_ent);
+                float cur_charge = 0.0f;
+                bool cur_unlocked = false;
+                for (const auto& w : watch) {
+                    if (w.name == "charge") cur_charge = w.float_val;
+                    if (w.name == "portal_unlocked") cur_unlocked = w.bool_val;
+                }
+                if (auto* blbl = r.ui().tree().get(hud_bp_label)) {
+                    char buf[96]{};
+                    if (cur_unlocked) {
+                        std::snprintf(buf, sizeof(buf), "PORTAL BLUEPRINT: UNLOCKED (100%%)");
+                        blbl->style.text_color = ui::UiColor::from_rgba8(120, 255, 175, 255);
+                    } else {
+                        std::snprintf(buf, sizeof(buf), "PORTAL BLUEPRINT: CHARGING (%d%%)",
+                                      static_cast<int>(std::clamp(cur_charge * 100.0f, 0.0f, 100.0f)));
+                        blbl->style.text_color = ui::UiColor::from_rgba8(150, 240, 210, 255);
+                    }
+                    blbl->text = buf;
                 }
             }
 
@@ -1181,6 +1719,18 @@ int main(int argc, char** argv) {
                     cc.set_position(last_pos);
                 }
             }
+            if (opts.p3_all) {
+                hero_cape_ent = ecs::Entity::null();
+                hero_hair_ent = ecs::Entity::null();
+                aether_sky_ent = ecs::Entity::null();
+                rt.world().each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+                    const std::string_view nm(nc.name);
+                    if (nm == "HeroCape") hero_cape_ent = e;
+                    else if (nm == "HeroHair") hero_hair_ent = e;
+                    else if (nm == "AetherSky") aether_sky_ent = e;
+                    else if (nm == "SanctumPortalPedestal") portal_pedestal_ent = e;
+                });
+            }
             rebuild_nav_and_crowd(rt);
 
             if (using_temp) {
@@ -1243,8 +1793,67 @@ int main(int argc, char** argv) {
                    pause_resume_clicked && !rt.clock().is_paused();
         };
 
+        auto capture_p3_telemetry = [&]() {
+            if (rt.renderer().is_initialized()) {
+                render::FrameStats pfs{};
+                (void)rt.flush_and_readback_stats(pfs);
+                active_backend_name = std::string(rt.renderer().active_backend_name());
+                const auto& rcfg = rt.renderer().config();
+                if (rcfg.enable_ddgi) {
+                    ddgi_on = true;
+                    ddgi_probes = std::max(ddgi_probes, rt.renderer().ddgi_gpu_stats().probe_count);
+                }
+                if (rcfg.enable_virtual_geometry) {
+                    vgeo_on = true;
+                    const auto& vs = rt.renderer().vgeo_gpu_stats();
+                    vgeo_mesh_shader = vgeo_mesh_shader || vs.using_mesh_shaders;
+                    vgeo_clusters = std::max(vgeo_clusters, vs.drawn_clusters);
+                }
+                if (rcfg.enable_virtual_texturing) {
+                    vt_on = true;
+                    const auto& vts = rt.renderer().vt_gpu_stats();
+                    vt_resident = std::max(vt_resident, vts.resident_tiles);
+                    vt_vram_mb = std::max(vt_vram_mb, static_cast<double>(vts.total_vt_vram_bytes) / (1024.0 * 1024.0));
+                }
+                const auto& rts = rt.renderer().rt_gpu_stats();
+                if (rts.active) {
+                    rt_on = true;
+                    rt_blas = std::max(rt_blas, rts.blas_count);
+                    rt_tlas = std::max(rt_tlas, rts.tlas_instances);
+                    rt_refits = std::max(rt_refits, rts.blas_refits_last_frame);
+                    rt_gi_on = rt_gi_on || rts.rt_gi_active;
+                }
+                const auto& ups = rt.renderer().upscaler_stats();
+                if (ups.active) {
+                    up_on = true;
+                    up_backend = ups.active_backend_name;
+                    up_rw = ups.render_width;
+                    up_rh = ups.render_height;
+                    up_dw = ups.display_width;
+                    up_dh = ups.display_height;
+                }
+                if (pfs.cloth_hair_active) {
+                    ch_on = true;
+                    ch_cloth_verts = std::max(ch_cloth_verts, pfs.active_cloth_vertices);
+                    ch_hair_strands = std::max(ch_hair_strands, pfs.active_hair_strands);
+                }
+                if (pfs.atmosphere_active) atmo_on = true;
+                if (pfs.volumetric_clouds_active) clouds_on = true;
+            }
+            if (rt.scripts()) {
+                bp_scripts = std::max(bp_scripts, rt.scripts()->vm_script_count());
+                if (portal_pedestal_ent.is_valid() && rt.world().is_alive(portal_pedestal_ent)) {
+                    for (const auto& w : rt.scripts()->inspect_entity_variables(rt.world(), portal_pedestal_ent)) {
+                        if (w.name == "charge") bp_charge = std::max(bp_charge, w.float_val);
+                        if (w.name == "portal_unlocked") bp_unlocked = bp_unlocked || w.bool_val;
+                    }
+                }
+            }
+        };
+
         auto transition_to_level2 = [&]() -> bool {
-            // Snapshot Level 1 streaming/terrain/foliage/sequence/AI metrics before transitioning!
+            // Snapshot Level 1 streaming/terrain/foliage/sequence/AI/P3 metrics before transitioning!
+            capture_p3_telemetry();
             if (rt.renderer().is_initialized()) {
                 render::FrameStats fs{};
                 (void)rt.flush_and_readback_stats(fs);
@@ -1487,6 +2096,13 @@ int main(int argc, char** argv) {
             }
         }
 
+        capture_p3_telemetry();
+        if (opts.multiplayer_test && mp_server.is_running()) {
+            mp_final_stats = mp_server.stats();
+            mp_dropped_ticks = mp_server.shards().total_dropped_tick_errors();
+            mp_server.shutdown();
+        }
+
         rt.set_crowd_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
@@ -1506,7 +2122,12 @@ int main(int argc, char** argv) {
         "foliage_layers=%u | foliage_instances=%u | stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | "
         "custom_mats=%zu | custom_mat_draws=%u | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
         "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
-        "plugin_score=%llu | live_bytes=%llu\n",
+        "plugin_score=%llu | ddgi=%s | ddgi_probes=%u | vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | "
+        "vt=%s | vt_res=%u | vt_vram=%.2fMiB | rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | "
+        "upscale=%s | upscale_backend=%s | up_res=%ux%u->%ux%u | cloth_hair=%s | cloth_verts=%u | hair_strands=%u | "
+        "clouds_atmo=%s | clouds=%s | mp_test=%s | mp_shards=%u | mp_handoffs=%llu | mp_dropped=%llu | "
+        "mp_lag_hits=%llu/%llu | mp_ok=%s | bp_scripts=%zu | bp_charge=%.2f | bp_unlocked=%s | "
+        "backend=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
         relics_collected,
         triggers_fired,
@@ -1559,17 +2180,56 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(plugin_ticks),
         static_cast<unsigned long long>(plugin_bt_calls),
         static_cast<unsigned long long>(plugin_score),
+        ddgi_on ? "true" : "false",
+        ddgi_probes,
+        vgeo_on ? "true" : "false",
+        vgeo_mesh_shader ? "mesh_shader" : "indirect",
+        vgeo_clusters,
+        vt_on ? "true" : "false",
+        vt_resident,
+        vt_vram_mb,
+        rt_on ? "true" : "false",
+        rt_blas,
+        rt_tlas,
+        rt_refits,
+        rt_gi_on ? "true" : "false",
+        up_on ? "true" : "false",
+        up_backend.c_str(),
+        up_rw,
+        up_rh,
+        up_dw,
+        up_dh,
+        ch_on ? "true" : "false",
+        ch_cloth_verts,
+        ch_hair_strands,
+        atmo_on ? "true" : "false",
+        clouds_on ? "true" : "false",
+        opts.multiplayer_test ? "true" : "false",
+        mp_final_stats.shard_count,
+        static_cast<unsigned long long>(mp_final_stats.handoffs_completed),
+        static_cast<unsigned long long>(mp_dropped_ticks),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_hits),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_queries),
+        mp_final_stats.budget_compliant ? "true" : "false",
+        bp_scripts,
+        static_cast<double>(bp_charge),
+        bp_unlocked ? "true" : "false",
+        active_backend_name.c_str(),
         static_cast<unsigned long long>(live_bytes));
 
-    if (live_bytes != 0ULL || !replay_ok ||
+    const bool mp_failed = opts.multiplayer_test &&
+        (mp_final_stats.handoffs_completed == 0ULL || mp_dropped_ticks != 0ULL ||
+         mp_final_stats.lag_comp_hits == 0ULL || !mp_final_stats.budget_compliant);
+    if (live_bytes != 0ULL || !replay_ok || mp_failed ||
         (opts.verify_save_reload && (!save_ok || !bak_fallback_ok)) ||
         (opts.verify_pause_menu && !pause_menu_ok)) {
-        std::fprintf(stderr, "AetherCitadel verification failure (live_bytes=%llu, replay_ok=%d, save_ok=%d, bak=%d, pause=%d)\n",
+        std::fprintf(stderr, "AetherCitadel verification failure (live_bytes=%llu, replay_ok=%d, save_ok=%d, bak=%d, pause=%d, mp_failed=%d)\n",
                      static_cast<unsigned long long>(live_bytes),
                      replay_ok ? 1 : 0,
                      save_ok ? 1 : 0,
                      bak_fallback_ok ? 1 : 0,
-                     pause_menu_ok ? 1 : 0);
+                     pause_menu_ok ? 1 : 0,
+                     mp_failed ? 1 : 0);
         return 1;
     }
     return 0;

@@ -8,22 +8,33 @@ Stratum is built from scratch in **C++23** and **GLSL 460 (SPIR-V / Vulkan 1.3�
 
 ```text
 stratum_core
-  ├── stratum_ecs           ──> stratum_core
-  ├── stratum_platform      ──> stratum_core (private: SDL3::SDL3)
-  ├── stratum_assets        ──> stratum_core
-  ├── stratum_physics       ──> stratum_core, stratum_ecs
-  ├── stratum_render        ──> stratum_core, stratum_ecs, stratum_assets, stratum_platform (private: dl)
-  ├── stratum_animation     ──> stratum_core, stratum_ecs, stratum_assets, stratum_render
-  ├── stratum_audio         ──> stratum_core, stratum_ecs (private: SDL3::SDL3)
-  ├── stratum_scripting     ──> stratum_core, stratum_ecs, stratum_physics, stratum_platform, stratum_audio (private: dl)
-  ├── stratum_network       ──> stratum_core, stratum_ecs, stratum_physics
-  ├── stratum_scene         ──> stratum_core, stratum_ecs, stratum_assets
-  │     └── stratum_scene_cli ──> stratum_scene
-  ├── stratum_editor        ──> stratum_core, stratum_ecs, stratum_assets, stratum_scene, stratum_platform, stratum_render, stratum_physics
-  ├── stratum_bench_lib     ──> core, ecs, platform, assets, scene, render, physics, animation, audio, scripting, network
+  ├── stratum_ecs            ──> stratum_core
+  ├── stratum_platform       ──> stratum_core (private: SDL3::SDL3; PlatformCaps CPU-only safe)
+  ├── stratum_assets         ──> stratum_core
+  ├── stratum_terrain_core   ──> stratum_core
+  ├── stratum_particles_core ──> stratum_core, stratum_ecs
+  ├── stratum_rhi_core       ──> stratum_core, stratum_ecs, stratum_assets, stratum_terrain_core (0 GPU/SDL/GL deps!)
+  ├── stratum_physics        ──> stratum_core, stratum_ecs, stratum_terrain_core
+  ├── stratum_nav            ──> stratum_core, stratum_ecs, stratum_assets, stratum_physics
+  ├── stratum_ai             ──> stratum_core, stratum_ecs, stratum_physics, stratum_nav
+  ├── stratum_render         ──> stratum_core, stratum_ecs, stratum_assets, stratum_terrain_core, stratum_particles_core, stratum_rhi_core, stratum_platform (private: dl)
+  ├── stratum_animation_core ──> stratum_core, stratum_ecs, stratum_assets
+  │     └── stratum_animation──> stratum_animation_core, stratum_render
+  ├── stratum_audio          ──> stratum_core, stratum_ecs (private: SDL3::SDL3)
+  ├── stratum_ui_core        ──> stratum_core, stratum_platform
+  │     └── stratum_ui       ──> stratum_ui_core, stratum_render
+  ├── stratum_scripting      ──> stratum_core, stratum_ecs, stratum_physics, stratum_platform, stratum_audio (private: dl)
+  ├── stratum_network        ──> stratum_core, stratum_ecs, stratum_physics
+  ├── stratum_plugin         ──> stratum_core (Stratum::PluginAPI header-only ABI)
+  ├── stratum_scene          ──> stratum_core, stratum_ecs, stratum_assets, stratum_terrain_core, stratum_particles_core
+  │     └── stratum_scene_cli──> stratum_scene, stratum_plugin
+  ├── stratum_runtime        ──> core, ecs, assets, scene, platform, render, physics, nav, ai, animation, audio, ui, scripting, network, plugin
+  ├── stratum_editor         ──> stratum_runtime, stratum_scene_cli (incl. [Blueprint] graph editor)
+  ├── stratum_mcp_core       ──> stratum_scene_cli, stratum_scripting, stratum_plugin
+  │     └── stratum_mcp      ──> stratum_mcp_core, stratum_runtime
+  ├── stratum_bench_lib      ──> stratum_runtime
   │     └── stratum_bench
-  ├── orbital_foundry       ──> core, ecs, platform, assets, scene, render, physics, animation, audio
-  └── stratum (stratum_cli) ──> stratum_scene_cli, platform, render, physics, animation, audio, scripting, network, editor, stratum_bench_lib
+  └── stratum (stratum_cli)  ──> stratum_runtime, stratum_editor, stratum_mcp, stratum_bench_lib
 ```
 
 - **Decoupled Scene Layer**: `stratum_scene` depends only on POD descriptors in `include/stratum/ecs/components.hpp` (`RigidBodyDescComponent`, `ColliderDescComponent`, `MaterialComponent`, `MeshRendererComponent`, `SkinnedMeshComponent`, `AudioSourceComponent`, `AudioListenerComponent`, `ScriptComponent`, `NetworkIdentityComponent`) and emits `SceneResourceBinding` vectors in `EntityMap`—never linking `stratum_render`, `stratum_physics`, `stratum_animation`, `stratum_audio`, `stratum_scripting`, or `stratum_network`.
@@ -123,5 +134,25 @@ All GLSL 460 shaders are compiled to SPIR-V at build time by `glslc` via `cmake/
 - **Gameplay Scripting & Hot-Reload (`stratum_scripting`)**:
   - Native C++23 `.so` hot-reload (`ScriptModuleHost` with header-only C ABI `script_abi.hpp` preserving `MemoryTracker` isolation across DSO boundaries and serializing live instance state across reloads).
   - Compact register bytecode VM (`ScriptVm`) compiling readable `.stscript` rules and JSON action graphs with zero heap allocations during `execute_frame()`.
-- **Multiplayer Networking (`stratum_network`)**:
-  - Non-blocking POSIX UDP (`UdpTransport`) and deterministic `LoopbackTransport` with explicit little-endian wire packing, bounded reliable-ordered resend queue, delta-compressed `ReplicationServer` / `SnapshotInterpolator`, spatial cell `InterestManager`, and wrap-safe `PredictionController` rewind/replay reconciliation.
+- **Multiplayer Networking & Large-Scale Infrastructure (`stratum_network`)**:
+  - Non-blocking POSIX UDP (`UdpTransport`) and deterministic `LoopbackTransport` with explicit little-endian wire packing, bounded reliable-ordered resend queue, delta-compressed `ReplicationServer` / `SnapshotInterpolator`, multi-tier interest LODs, spatial shard handoffs (`0` dropped ticks), 100ms RTT lag compensation, matchmaking/session flow, per-client kbps budget enforcement, and `stratum server` dedicated server CLI.
+
+---
+
+## 7. Phase 3 Advanced Subsystems (Ranks 26–35)
+
+- **Geometry-Aware Dynamic Diffuse GI & Hardware Ray Tracing (`ddgi_renderer`, `ray_tracing_renderer`)**:
+  - 64x32x64 6-face surface radiance voxel cache + 64-ray Fibonacci DDA probe tracer (`gi_voxelize.comp`, `gi_trace_probes.comp`, `gi_probe_update.comp`) writing octahedral irradiance & Chebyshev visibility atlases with probe relocation.
+  - Hardware `VK_KHR_acceleration_structure` BLAS/TLAS manager with in-place dynamic BLAS refits (`UPDATE_KHR`), `VK_KHR_ray_query` Vogel-disk RT soft shadows & RT-DDGI upgrade (`rt_gi_trace.comp`), and `VK_KHR_ray_tracing_pipeline` SBT off-screen reflections (`rt_reflections.rgen/.rmiss/.rchit`).
+- **Virtualized Geometry & 8K Sparse-Page Virtual Texturing (`virtual_geometry_renderer`, `virtual_texture_renderer`)**:
+  - Hierarchical cluster DAG (`<= 64` verts / `<= 124` tris per cluster, crack-free screen-error cuts) driven via `VK_EXT_mesh_shader` (`vgeo.task` / `vgeo.mesh`) + Hi-Z occlusion culling with universal indirect fallback.
+  - Feedback-driven 8K (`8192x8192`) sparse-page Virtual Texture cache streaming 128x128 tiles with 4px borders into a strict `<= 16 MiB` physical VRAM atlas (`vt_feedback_resolve.comp`).
+- **Temporal Upscaling, GPU Cloth/Hair & Physical Sky/Clouds (`upscaler`, `cloth_hair_renderer`, `atmosphere_renderer`)**:
+  - Multi-backend temporal upscaler (`NativeTSR+RCAS`, live `libnvidia-ngx.so.1` DLSS probe, FSR, plugin upscalers) preserving native-resolution HUD rendering and zero-ghosting history resets on scene transitions.
+  - XPBD GPU compute cloth (`cloth_sim.comp`, skeletal bone pinning, body capsule collision, wind/drag) and Marschner-shaded hair strands (`hair_sim.comp`, `hair_strand.vert/.frag`) with dynamic RT BLAS refits and full save-game persistence.
+  - Hillaire 2020 physical sky-atmosphere LUTs (`atmo_transmittance.comp`, `atmo_multiscatter.comp`, `atmo_skyview.comp`, `atmo_aerial.comp`) + temporally reprojected multi-scattering volumetric clouds (`volumetric_clouds.comp`) with ground cloud-shadow projection and `.stseq` `atmosphere_track` animation.
+- **Visual Gameplay Blueprints (`blueprint_graph`, `blueprint_compiler`, `stratum_editor`, `stratum_mcp`)**:
+  - `.stbp` typed visual execution/data DAGs compiled cleanly to `ScriptVm` register bytecode with source maps, live breakpoints/variable watch debugger, interactive `[Blueprint]` Editor panel, and `blueprint.inspect`/`blueprint.edit`/`blueprint.compile` MCP tools.
+- **Multi-Backend RHI & Cross-Shader Compiler (`stratum_rhi_core`, `gl_rhi_backend`, `software_rhi_backend`, `d3d12_rhi_backend`, `metal_rhi_backend`)**:
+  - Pure-CPU `stratum_rhi_core` (`0` Vulkan/SDL3/GL link deps) housing `IRhiDevice`, backend capability registry, `ShaderCrossCompiler` (binary SPIR-V reflector + `GLSL 460`, `HLSL SM 6.0`, `MSL 2.3`, `WGSL` emitters), and CPU `SoftwareRhiBackend` PBR rasterizer.
+  - Dynamic `dlopen` OpenGL 4.6 Core / EGL 1.5 Surfaceless backend (`0` link-time GL/EGL deps), thin zero-overhead `VkRhiBackend`, OS-guarded Direct3D 12 & Apple Metal backends with always-compiled CPU translation helpers, and `PlatformCaps` across Linux, Windows, macOS, Android, iOS, and WebAssembly.
