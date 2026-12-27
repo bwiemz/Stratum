@@ -6,6 +6,8 @@
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
@@ -419,11 +421,18 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             renderer_.reset_foliage();
             renderer_.reset_ddgi();
             renderer_.reset_virtual_geometry();
+            renderer_.reset_cloth_hair();
             renderer_.clear_custom_materials();
         }
     }
     if (config_.enable_particles) {
         particles_.sync_from_ecs(world_);
+    }
+    if (renderer_.is_initialized()) {
+        renderer_.reset_cloth_hair();
+    }
+    if (config_.enable_cloth_hair) {
+        sync_world_cloth_meshes();
     }
 
     // 1. Animation subsystem
@@ -773,7 +782,61 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
     }
 
     ecs::propagate_transforms(world_);
+    if (config_.enable_cloth_hair) {
+        sync_world_cloth_meshes();
+    }
     return {};
+}
+
+void EngineRuntime::sync_world_cloth_meshes() {
+    struct PendingMeshAdd {
+        ecs::Entity entity{};
+        ecs::MeshRendererComponent mr{};
+    };
+    std::vector<PendingMeshAdd> pending_adds;
+
+    world_.each<ecs::ClothComponent>([&](ecs::Entity e, ecs::ClothComponent& cc) {
+        if (!cc.enabled) return;
+        const auto* tf = world_.get<ecs::TransformComponent>(e);
+        const Mat4 wm = tf
+            ? (tf->dirty ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale)) : tf->world_matrix)
+            : Mat4::identity();
+        physics::ClothSim& sim = physics::ensure_cloth_sim(cc, wm);
+
+        auto* mr = world_.get<ecs::MeshRendererComponent>(e);
+        const bool needs_mesh = (mr == nullptr) || (mr->mesh_asset_id == 0u) ||
+                                (assets_.get_mesh(mr->mesh_asset_id) == nullptr);
+        if (needs_mesh && sim.is_initialized()) {
+            const std::string uri = "proc://cloth_" + std::to_string(e.packed()) + "_" +
+                                    std::to_string(cc.config_revision);
+            const assets::MeshData mesh = sim.build_render_mesh_data(wm.inverse());
+            const uint64_t mid = assets_.register_mesh(uri, mesh);
+            if (mr == nullptr) {
+                pending_adds.push_back(PendingMeshAdd{
+                    .entity = e,
+                    .mr = ecs::MeshRendererComponent{
+                        .mesh_asset_id = mid,
+                        .bounds_min = mesh.aabb_min,
+                        .bounds_max = mesh.aabb_max,
+                        .visible = cc.visible,
+                        .cast_shadows = cc.cast_shadows
+                    }
+                });
+            } else {
+                mr->mesh_asset_id = mid;
+                mr->bounds_min = mesh.aabb_min;
+                mr->bounds_max = mesh.aabb_max;
+                mr->visible = cc.visible;
+                mr->cast_shadows = cc.cast_shadows;
+            }
+        }
+    });
+
+    for (const PendingMeshAdd& pm : pending_adds) {
+        if (world_.is_alive(pm.entity)) {
+            world_.add_component(pm.entity, pm.mr);
+        }
+    }
 }
 
 Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
@@ -871,6 +934,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.upscaler_quality = config_.upscaler_quality;
         rcfg.upscaler_sharpness = config_.upscaler_sharpness;
         rcfg.upscaler_bilinear_only = config_.upscaler_bilinear_only;
+        rcfg.enable_cloth_hair = config_.enable_cloth_hair;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
@@ -1018,6 +1082,7 @@ void EngineRuntime::unload_active_scene() noexcept {
         renderer_.reset_particles();
         renderer_.reset_terrains();
         renderer_.reset_foliage();
+        renderer_.reset_cloth_hair();
         renderer_.clear_custom_materials();
     }
 
@@ -1634,6 +1699,46 @@ Result<scene::SaveWriteResult> EngineRuntime::save_to_slot(
         ai_->capture_agent_save_state(e, io_state, to_pid);
     };
 
+    hooks.capture_cloth_state = [this](ecs::Entity e, scene::SaveClothState& io_state) {
+        if (const auto* cl = world_.get<ecs::ClothComponent>(e)) {
+            if (const physics::ClothSim* sim = physics::get_cloth_sim(*cl); sim && sim->is_initialized()) {
+                const physics::ClothSimSnapshot snap = sim->capture_snapshot();
+                io_state.sim_time = snap.sim_time;
+                io_state.step_count = snap.step_count;
+                io_state.torn_edge_count = snap.torn_edge_count;
+                io_state.torn_triangle_count = snap.torn_triangle_count;
+                io_state.positions = snap.positions;
+                io_state.prev_positions = snap.prev_positions;
+                io_state.velocities = snap.velocities;
+                io_state.inv_masses = snap.inv_masses;
+                io_state.stretch_active = snap.stretch_active;
+                io_state.bend_active = snap.bend_active;
+                io_state.tri_torn = snap.tri_torn;
+                io_state.bone_pins.clear();
+                io_state.bone_pins.reserve(snap.bone_pins.size());
+                for (const physics::ClothBonePin& bp : snap.bone_pins) {
+                    io_state.bone_pins.push_back(scene::SaveClothBonePin{
+                        bp.vertex_index, bp.bone_index, bp.local_offset
+                    });
+                }
+            }
+        }
+    };
+
+    hooks.capture_hair_state = [this](ecs::Entity e, scene::SaveHairState& io_state) {
+        if (const auto* hr = world_.get<ecs::HairComponent>(e)) {
+            if (const physics::HairSim* sim = physics::get_hair_sim(*hr); sim && sim->is_initialized()) {
+                const physics::HairSimSnapshot snap = sim->capture_snapshot();
+                io_state.sim_time = snap.sim_time;
+                io_state.step_count = snap.step_count;
+                io_state.positions = snap.positions;
+                io_state.prev_positions = snap.prev_positions;
+                io_state.prev_frame_positions = snap.prev_frame_positions;
+                io_state.velocities = snap.velocities;
+            }
+        }
+    };
+
     auto save_res = scene::capture_save_state(world_, ctx, hooks);
     if (!save_res) {
         return std::unexpected(save_res.error());
@@ -2108,6 +2213,63 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         ai_->restore_agent_save_state(e, ais, from_pid);
     };
 
+    hooks.restore_cloth_state = [this](ecs::Entity e, const scene::SaveClothState& cls) {
+        auto* cl = world_.get<ecs::ClothComponent>(e);
+        if (!cl || cls.positions.empty()) return;
+        const auto* tf = world_.get<ecs::TransformComponent>(e);
+        const Mat4 wm = tf
+            ? (tf->dirty ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale)) : tf->world_matrix)
+            : Mat4::identity();
+        physics::ClothSim& sim = physics::ensure_cloth_sim(*cl, wm);
+        physics::ClothSimSnapshot snap{};
+        snap.positions = cls.positions;
+        snap.prev_positions = cls.prev_positions;
+        snap.velocities = cls.velocities;
+        snap.inv_masses = cls.inv_masses;
+        snap.stretch_active = cls.stretch_active;
+        snap.bend_active = cls.bend_active;
+        snap.tri_torn = cls.tri_torn;
+        snap.bone_pins.clear();
+        snap.bone_pins.reserve(cls.bone_pins.size());
+        for (const scene::SaveClothBonePin& bp : cls.bone_pins) {
+            snap.bone_pins.push_back(physics::ClothBonePin{
+                bp.vertex_index, bp.bone_index, bp.local_offset
+            });
+        }
+        snap.sim_time = cls.sim_time;
+        snap.step_count = cls.step_count;
+        snap.torn_edge_count = cls.torn_edge_count;
+        snap.torn_triangle_count = cls.torn_triangle_count;
+        (void)sim.restore_snapshot(snap);
+        ++cl->gpu_state_revision;
+    };
+
+    hooks.restore_hair_state = [this](ecs::Entity e, const scene::SaveHairState& hrs) {
+        auto* hr = world_.get<ecs::HairComponent>(e);
+        if (!hr || hrs.positions.empty()) return;
+        physics::BoneMatrixLookupFn bone_lookup;
+        physics::BoneIndexLookupFn bone_index_lookup;
+        if (anim_) {
+            bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
+                return anim_->compute_entity_joint_world_matrices(sk, world_, out_m);
+            };
+            bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
+                return anim_->find_entity_joint_index(sk, jn);
+            };
+        }
+        const Mat4 scalp_wm = physics::resolve_hair_scalp_matrix(world_, e, *hr, bone_lookup, bone_index_lookup);
+        physics::HairSim& sim = physics::ensure_hair_sim(*hr, scalp_wm);
+        physics::HairSimSnapshot snap{};
+        snap.positions = hrs.positions;
+        snap.prev_positions = hrs.prev_positions;
+        snap.prev_frame_positions = hrs.prev_frame_positions;
+        snap.velocities = hrs.velocities;
+        snap.sim_time = hrs.sim_time;
+        snap.step_count = hrs.step_count;
+        (void)sim.restore_snapshot(snap);
+        ++hr->gpu_state_revision;
+    };
+
     auto restore_res = scene::restore_save_state(save, world_, &entity_map_, hooks);
     if (!restore_res) {
         return std::unexpected(restore_res.error());
@@ -2118,6 +2280,12 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     }
     if (config_.enable_particles) {
         particles_.sync_from_ecs(world_);
+    }
+    if (renderer_.is_initialized()) {
+        renderer_.reset_cloth_hair();
+    }
+    if (config_.enable_cloth_hair) {
+        sync_world_cloth_meshes();
     }
     if (anim_) {
         anim_->refresh_ik_and_skin_matrices(world_);
@@ -2495,7 +2663,18 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     // 3. Deterministic fixed-step simulation substeps
     bool anim_stepped_in_fixed = false;
     uint32_t particle_ticks_this_frame = 0u;
+    uint32_t cloth_hair_ticks_this_frame = 0u;
     active_fixed_substep_index_ = 0u;
+    physics::BoneMatrixLookupFn cloth_bone_lookup;
+    physics::BoneIndexLookupFn cloth_bone_index_lookup;
+    if (anim_) {
+        cloth_bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
+            return anim_->compute_entity_joint_world_matrices(sk, world_, out_m);
+        };
+        cloth_bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
+            return anim_->find_entity_joint_index(sk, jn);
+        };
+    }
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         STRATUM_PROFILE_CAT("EngineRuntime::FixedStep", "runtime");
         active_fixed_substep_index_ = particle_ticks_this_frame;
@@ -2543,10 +2722,17 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             hooks_.on_post_physics(*this, fixed_dt);
         }
 
+        ecs::propagate_transforms(world_);
         if (config_.enable_particles) {
-            ecs::propagate_transforms(world_);
             particles_.step(world_, fixed_dt, Vec3(scene_doc_.settings.gravity));
             ++particle_ticks_this_frame;
+        }
+        if (config_.enable_cloth_hair) {
+            physics::step_world_cloth(world_, &physics_, fixed_dt, Vec3(scene_doc_.settings.gravity),
+                                      cloth_bone_lookup, cloth_bone_index_lookup);
+            physics::step_world_hair(world_, fixed_dt, Vec3(scene_doc_.settings.gravity),
+                                     cloth_bone_lookup, cloth_bone_index_lookup);
+            ++cloth_hair_ticks_this_frame;
         }
 
         if (replay_recorder_ && replay_recorder_->is_recording()) {
@@ -2650,6 +2836,18 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 &particles_);
         } else {
             renderer_.set_particle_step_params(0u, clock_.fixed_dt_f32(), Vec3(scene_doc_.settings.gravity), nullptr);
+        }
+
+        if (config_.enable_cloth_hair) {
+            sync_world_cloth_meshes();
+            render::ClothHairStepParams ch_params{};
+            ch_params.fixed_steps = cloth_hair_ticks_this_frame;
+            ch_params.fixed_dt = clock_.fixed_dt_f32();
+            ch_params.world_gravity = Vec3(scene_doc_.settings.gravity);
+            ch_params.physics_world = &physics_;
+            ch_params.bone_lookup = cloth_bone_lookup;
+            ch_params.bone_index_lookup = cloth_bone_index_lookup;
+            renderer_.set_cloth_hair_step_params(std::move(ch_params));
         }
 
         renderer_.set_shader_time(static_cast<float>(clock_.sim_time()));

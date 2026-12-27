@@ -1,3 +1,4 @@
+#include "stratum/animation/animation_system.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/meshlet.hpp"
@@ -9,6 +10,8 @@
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/renderer.hpp"
@@ -5544,6 +5547,815 @@ STRATUM_TEST(rank30_temporal_upscaling_psnr_quality_switch_ngx_and_chained_p3) {
             STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().rt_gi_active);
             STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
 
+            renderer.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank31_cloth_hair_xpbd_marschner_blas_refit_and_chained_p3) {
+    using namespace stratum::render;
+    using namespace stratum::assets;
+    using namespace stratum::physics;
+    using namespace stratum::animation;
+
+    {
+        AssetRegistry assets;
+        const auto plane_id = assets.load_mesh("proc://plane");
+        const auto sphere_id = assets.load_mesh("proc://sphere");
+        const auto cube_id = assets.load_mesh("proc://cube");
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+
+        const std::filesystem::path tmp = core::os_temp_dir();
+        const auto ppm_gpu = tmp / "stratum_r31_gpu.ppm";
+        const auto ppm_cpu_fb = tmp / "stratum_r31_cpu_fb.ppm";
+        const auto ppm_hair_on = tmp / "stratum_r31_hair_on.ppm";
+        const auto ppm_hair_noshad = tmp / "stratum_r31_hair_noshad.ppm";
+        const auto ppm_hair_off = tmp / "stratum_r31_hair_off.ppm";
+        const auto ppm_tear_intact = tmp / "stratum_r31_tear_intact.ppm";
+        const auto ppm_tear_gpu = tmp / "stratum_r31_tear_gpu.ppm";
+        const auto ppm_tear_cpu = tmp / "stratum_r31_tear_cpu.ppm";
+        const auto ppm_hair_tsr_moved = tmp / "stratum_r31_hair_tsr_moved.ppm";
+        struct CleanupGuard {
+            std::vector<std::filesystem::path> paths;
+            ~CleanupGuard() {
+                std::error_code ec;
+                for (const auto& p : paths) std::filesystem::remove(p, ec);
+            }
+        } cleanup{{ppm_gpu, ppm_cpu_fb, ppm_hair_on, ppm_hair_noshad, ppm_hair_off,
+                   ppm_tear_intact, ppm_tear_gpu, ppm_tear_cpu, ppm_hair_tsr_moved}};
+
+        auto load_ppm_rgb = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) {
+            std::vector<uint8_t> rgb;
+            std::ifstream f(p, std::ios::binary);
+            std::string magic;
+            uint32_t maxv = 0u;
+            f >> magic >> out_w >> out_h >> maxv;
+            f.get();
+            if (!f || out_w == 0u || out_h == 0u) return rgb;
+            rgb.resize(static_cast<size_t>(out_w) * out_h * 3u);
+            f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+            return rgb;
+        };
+        auto compute_psnr_db = [&](const std::filesystem::path& a_path, const std::filesystem::path& b_path) -> double {
+            uint32_t wa = 0u, ha = 0u, wb = 0u, hb = 0u;
+            const auto a = load_ppm_rgb(a_path, wa, ha);
+            const auto b = load_ppm_rgb(b_path, wb, hb);
+            if (wa == 0u || wa != wb || ha != hb || a.size() != b.size()) return 0.0;
+            double mse = 0.0;
+            for (size_t i = 0u; i < a.size(); ++i) {
+                const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                mse += d * d;
+            }
+            mse /= static_cast<double>(a.size());
+            if (mse <= 1e-12) return 100.0;
+            return 10.0 * std::log10((255.0 * 255.0) / mse);
+        };
+
+        // --------------------------------------------------------------------
+        // 1. GPU Compute XPBD vs CPU XPBD Parity (Cloth + Hair) & CPU Fallback
+        // --------------------------------------------------------------------
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 2.0f, 5.2f},
+                .rotation = make_look_at_quat({0.0f, 2.0f, 5.2f}, {0.0f, 1.8f, 0.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{52.0f, 0.1f, 120.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.35f, -0.95f, -0.35f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 3.2f,
+                .cast_shadows = true
+            });
+
+            // Bright neutral ground plane to catch hair & cloth shadows
+            const ecs::Entity floor_e = world.create_entity();
+            world.add_component(floor_e, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {12.0f, 1.0f, 12.0f}
+            });
+            world.add_component(floor_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_e, ecs::MaterialComponent{
+                .base_color = {0.88f, 0.88f, 0.88f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.75f
+            });
+
+            // Shadow-casting local spot light to exercise LocalShadowAtlas hair shadow tiles too
+            const ecs::Entity spot_e = world.create_entity();
+            world.add_component(spot_e, ecs::TransformComponent{
+                .position = {1.5f, 4.2f, 1.4f},
+                .rotation = make_look_at_quat({1.5f, 4.2f, 1.4f}, {0.95f, 1.5f, 0.0f}),
+                .dirty = true
+            });
+            world.add_component(spot_e, ecs::SpotLightComponent{
+                .color = {1.0f, 0.94f, 0.86f},
+                .intensity = 18.0f,
+                .range = 16.0f,
+                .inner_cone_deg = 22.0f,
+                .outer_cone_deg = 42.0f,
+                .cast_shadows = true
+            });
+
+            // Cloth banner entity (with GPU self-collision enabled for full CPU/GPU parity!)
+            const ecs::Entity cloth_e = world.create_entity();
+            const Mat4 cloth_wm = Mat4::translate(Vec3(-1.35f, 3.1f, 0.0f));
+            world.add_component(cloth_e, ecs::TransformComponent{
+                .position = {-1.35f, 3.1f, 0.0f},
+                .dirty = true
+            });
+            ecs::ClothComponent ccomp{};
+            ccomp.cols = 8u;
+            ccomp.rows = 10u;
+            ccomp.width = 1.2f;
+            ccomp.height = 1.6f;
+            ccomp.bottom_width = 1.2f;
+            ccomp.pin_mode = 0u; // TopEdge
+            ccomp.wind_velocity = {3.6f, 0.25f, 0.85f};
+            ccomp.wind_turbulence = 0.7f;
+            ccomp.enable_self_collision = true;
+            ccomp.self_collision_thickness = 0.025f;
+            ccomp.collide_with_physics_world = false;
+            ccomp.collide_with_ground = true;
+            ccomp.ground_y = 0.0f;
+            ccomp.has_body_capsule = true;
+            ccomp.capsule_a = {0.0f, -1.2f, -0.25f};
+            ccomp.capsule_b = {0.0f, -0.2f, -0.25f};
+            ccomp.capsule_radius = 0.28f;
+            ccomp.use_gpu_compute = true;
+            ClothSim& cloth_init_sim = ensure_cloth_sim(ccomp, cloth_wm);
+            const assets::MeshData cloth_mesh = cloth_init_sim.build_render_mesh_data(cloth_wm.inverse());
+            const uint64_t cloth_mesh_id = assets.register_mesh("proc://r31_test_cloth", cloth_mesh);
+            world.add_component(cloth_e, ccomp);
+            world.add_component(cloth_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = cloth_mesh_id,
+                .bounds_min = cloth_mesh.aabb_min,
+                .bounds_max = cloth_mesh.aabb_max,
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(cloth_e, ecs::MaterialComponent{
+                .base_color = {0.86f, 0.14f, 0.18f, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.72f,
+                .sheen = 0.85f
+            });
+
+            // Hair strand entity
+            const ecs::Entity hair_e = world.create_entity();
+            const Mat4 hair_wm = Mat4::translate(Vec3(0.95f, 1.95f, 0.0f));
+            world.add_component(hair_e, ecs::TransformComponent{
+                .position = {0.95f, 1.95f, 0.0f},
+                .dirty = true
+            });
+            ecs::HairComponent hcomp{};
+            hcomp.guide_strand_count = 36u;
+            hcomp.points_per_strand = 10u;
+            hcomp.child_strands_per_guide = 4u;
+            hcomp.spline_subdivisions = 2u;
+            hcomp.strand_length = 0.78f;
+            hcomp.root_width = 0.032f;
+            hcomp.tip_width = 0.008f;
+            hcomp.scalp_radius = 0.28f;
+            hcomp.wind_velocity = {2.6f, 0.12f, 0.55f};
+            hcomp.wind_turbulence = 0.65f;
+            hcomp.root_color = {0.22f, 0.08f, 0.03f};
+            hcomp.tip_color = {0.82f, 0.44f, 0.12f};
+            hcomp.shift_deg = -7.0f;
+            hcomp.specular_intensity = 1.8f;
+            hcomp.secondary_specular_intensity = 1.2f;
+            hcomp.transmission_intensity = 0.8f;
+            hcomp.has_head_capsule = true;
+            hcomp.head_capsule_a = {0.0f, -0.05f, 0.0f};
+            hcomp.head_capsule_b = {0.0f,  0.05f, 0.0f};
+            hcomp.head_capsule_radius = 0.24f;
+            hcomp.use_gpu_compute = true;
+            HairSim& hair_init_sim = ensure_hair_sim(hcomp, hair_wm);
+            world.add_component(hair_e, hcomp);
+            ecs::propagate_transforms(world);
+
+            // Clone exact CPU reference simulators at t = 0
+            ClothSim cpu_cloth_ref = cloth_init_sim;
+            HairSim cpu_hair_ref = hair_init_sim;
+            std::vector<ClothCollider> cloth_cols;
+            std::vector<ClothCollider> hair_cols;
+            collect_cloth_colliders_for_entity(world, cloth_e, *world.get<ecs::ClothComponent>(cloth_e), nullptr, cloth_cols);
+            collect_hair_colliders_for_entity(world, hair_e, *world.get<ecs::HairComponent>(hair_e), hair_wm, hair_cols);
+
+            Renderer renderer;
+            RendererConfig rcfg = RendererConfig::nextgen_defaults();
+            rcfg.headless = true;
+            rcfg.width = 480u;
+            rcfg.height = 320u;
+            rcfg.enable_validation = true;
+            rcfg.enable_cloth_hair = true;
+            STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+            constexpr uint32_t kParityFrames = 20u;
+            for (uint32_t f = 0u; f < kParityFrames; ++f) {
+                ClothHairStepParams sp{};
+                sp.fixed_steps = 1u;
+                sp.fixed_dt = 1.0f / 60.0f;
+                sp.world_gravity = Vec3(0.0f, -9.81f, 0.0f);
+                renderer.set_cloth_hair_step_params(sp);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+                cpu_cloth_ref.step(1.0f / 60.0f, cloth_cols);
+                cpu_hair_ref.step(1.0f / 60.0f, hair_wm, hair_cols);
+            }
+
+            FrameStats fs_gpu{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_gpu).has_value());
+            STRATUM_EXPECT_TRUE(fs_gpu.cloth_hair_active);
+            STRATUM_EXPECT_EQ(fs_gpu.active_cloth_vertices, cpu_cloth_ref.vertex_count());
+            STRATUM_EXPECT_EQ(fs_gpu.active_hair_strands, cpu_hair_ref.total_child_strands());
+            STRATUM_EXPECT_TRUE(fs_gpu.cloth_hair_ms >= 0.0f);
+            STRATUM_EXPECT_EQ(renderer.cloth_hair_gpu_stats().gpu_cloth_entities, 1u);
+            STRATUM_EXPECT_EQ(renderer.cloth_hair_gpu_stats().gpu_hair_entities, 1u);
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_gpu).has_value());
+
+            // Read back GPU particle/guide positions & compare against CPU reference XPBD!
+            std::vector<Float3> gpu_cloth_pos;
+            std::vector<Float3> gpu_hair_pos;
+            STRATUM_EXPECT_TRUE(renderer.readback_cloth_positions(cloth_e, gpu_cloth_pos).has_value());
+            STRATUM_EXPECT_TRUE(renderer.readback_hair_guide_positions(hair_e, gpu_hair_pos).has_value());
+            STRATUM_EXPECT_EQ(gpu_cloth_pos.size(), cpu_cloth_ref.positions().size());
+            STRATUM_EXPECT_EQ(gpu_hair_pos.size(), cpu_hair_ref.positions().size());
+
+            double cloth_sq_err = 0.0;
+            float cloth_max_deflect_x = 0.0f;
+            for (size_t i = 0u; i < gpu_cloth_pos.size(); ++i) {
+                const Vec3 d = Vec3(gpu_cloth_pos[i]) - Vec3(cpu_cloth_ref.positions()[i]);
+                STRATUM_EXPECT_TRUE(std::isfinite(gpu_cloth_pos[i].x) && std::isfinite(gpu_cloth_pos[i].y));
+                cloth_sq_err += static_cast<double>(length_sq(d));
+                cloth_max_deflect_x = std::max(cloth_max_deflect_x, gpu_cloth_pos[i].x - (-1.35f));
+            }
+            const double cloth_rms = std::sqrt(cloth_sq_err / static_cast<double>(gpu_cloth_pos.size()));
+
+            double hair_sq_err = 0.0;
+            for (size_t i = 0u; i < gpu_hair_pos.size(); ++i) {
+                const Vec3 d = Vec3(gpu_hair_pos[i]) - Vec3(cpu_hair_ref.positions()[i]);
+                STRATUM_EXPECT_TRUE(std::isfinite(gpu_hair_pos[i].x) && std::isfinite(gpu_hair_pos[i].y));
+                hair_sq_err += static_cast<double>(length_sq(d));
+            }
+            const double hair_rms = std::sqrt(hair_sq_err / static_cast<double>(gpu_hair_pos.size()));
+
+            std::printf("  [Rank31] GPU vs CPU XPBD Parity: cloth_rms=%.5fm (billow_x=%.3fm), hair_rms=%.5fm, ch_ms=%.3f\n",
+                        cloth_rms, static_cast<double>(cloth_max_deflect_x), hair_rms, static_cast<double>(fs_gpu.cloth_hair_ms));
+            STRATUM_EXPECT_TRUE(cloth_rms < 0.015);
+            STRATUM_EXPECT_TRUE(hair_rms < 0.015);
+            STRATUM_EXPECT_TRUE(cloth_max_deflect_x > 0.25f);
+
+            // Switch BOTH cloth & hair to CPU fallback upload (`use_gpu_compute = false`) with exact CPU state
+            {
+                auto* cc = world.get<ecs::ClothComponent>(cloth_e);
+                cc->use_gpu_compute = false;
+                *get_cloth_sim(*cc) = cpu_cloth_ref;
+                auto* hc = world.get<ecs::HairComponent>(hair_e);
+                hc->use_gpu_compute = false;
+                *get_hair_sim(*hc) = cpu_hair_ref;
+            }
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_cpu_fb).has_value());
+            const double gpu_vs_cpu_psnr = compute_psnr_db(ppm_gpu, ppm_cpu_fb);
+            std::printf("  [Rank31] GPU Compute vs CPU Fallback Visual PSNR = %.2f dB\n", gpu_vs_cpu_psnr);
+            STRATUM_EXPECT_TRUE(gpu_vs_cpu_psnr > 26.0);
+
+            // Hair Marschner rendering & shadow casting verification (hair+shadow ON vs shadow OFF vs hair OFF)
+            // Move camera slightly closer to hair canopy & ground shadow region
+            if (auto* ctf = world.get<ecs::TransformComponent>(cam)) {
+                ctf->position = {0.95f, 2.2f, 3.2f};
+                ctf->rotation = make_look_at_quat({0.95f, 2.2f, 3.2f}, {0.95f, 1.35f, 0.0f});
+                ctf->dirty = true;
+            }
+            ecs::propagate_transforms(world);
+            world.get<ecs::HairComponent>(hair_e)->cast_shadows = true;
+            world.get<ecs::HairComponent>(hair_e)->visible = true;
+            for (uint32_t f = 0u; f < 3u; ++f) STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hair_on).has_value());
+
+            world.get<ecs::HairComponent>(hair_e)->cast_shadows = false;
+            for (uint32_t f = 0u; f < 3u; ++f) STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hair_noshad).has_value());
+
+            world.get<ecs::HairComponent>(hair_e)->visible = false;
+            for (uint32_t f = 0u; f < 3u; ++f) STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hair_off).has_value());
+
+            // Verify hair visibly renders (hair_on vs hair_off PSNR low) and casts measurable shadow (on vs noshad differs)
+            const double hair_vis_psnr = compute_psnr_db(ppm_hair_on, ppm_hair_off);
+            const double hair_shad_psnr = compute_psnr_db(ppm_hair_on, ppm_hair_noshad);
+            std::printf("  [Rank31] Hair visibility PSNR(on vs off)=%.2f dB, shadow PSNR(shad vs noshad)=%.2f dB\n",
+                        hair_vis_psnr, hair_shad_psnr);
+            STRATUM_EXPECT_TRUE(hair_vis_psnr < 28.0);
+            STRATUM_EXPECT_TRUE(hair_shad_psnr < 45.0);
+
+            // 1b. GPU Self-Collision Separation Test (two overlapping patches separated on GPU!)
+            {
+                const ecs::Entity sc_e = world.create_entity();
+                world.add_component(sc_e, ecs::TransformComponent{.position = {0.0f, 1.5f, 0.0f}, .dirty = true});
+                ecs::ClothComponent scc{};
+                scc.enable_self_collision = true;
+                scc.self_collision_thickness = 0.08f;
+                scc.gravity_scale = 0.0f;
+                scc.wind_velocity = {0.0f, 0.0f, 0.0f};
+                scc.wind_turbulence = 0.0f;
+                scc.damping = 0.02f;
+                scc.substeps = 2u;
+                scc.solver_iterations = 2u;
+                scc.collide_with_ground = false;
+                scc.use_gpu_compute = true;
+                auto sc_sim = std::make_shared<ClothSim>();
+                ClothSimDesc scd = cloth_desc_from_component(scc, Vec3::zero());
+                std::vector<Float3> ppos = {
+                    {-0.2f, 1.3f, -0.01f}, {0.2f, 1.3f, -0.01f}, {0.2f, 1.7f, -0.01f}, {-0.2f, 1.7f, -0.01f},
+                    {-0.2f, 1.3f,  0.01f}, {0.2f, 1.3f,  0.01f}, {0.2f, 1.7f,  0.01f}, {-0.2f, 1.7f,  0.01f},
+                };
+                std::vector<Float2> puv(8, Float2{0.0f, 0.0f});
+                std::vector<uint32_t> pidx = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+                std::vector<float> pim(8, 1.0f);
+                sc_sim->init_from_mesh(scd, ppos, puv, pidx, pim);
+                scc.cloth_sim = sc_sim;
+                const assets::MeshData sc_mesh = sc_sim->build_render_mesh_data(Mat4::translate(Vec3(0.0f, 1.5f, 0.0f)).inverse());
+                const uint64_t sc_mid = assets.register_mesh("proc://r31_gpu_self_coll", sc_mesh);
+                world.add_component(sc_e, scc);
+                world.add_component(sc_e, ecs::MeshRendererComponent{.mesh_asset_id = sc_mid, .visible = true});
+                ecs::propagate_transforms(world);
+                for (uint32_t f = 0u; f < 10u; ++f) {
+                    ClothHairStepParams sp{};
+                    sp.fixed_steps = 1u;
+                    sp.fixed_dt = 1.0f / 60.0f;
+                    sp.world_gravity = Vec3::zero();
+                    renderer.set_cloth_hair_step_params(sp);
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                std::vector<Float3> sc_gpu_pos;
+                STRATUM_EXPECT_TRUE(renderer.readback_cloth_positions(sc_e, sc_gpu_pos).has_value());
+                STRATUM_EXPECT_EQ(sc_gpu_pos.size(), 8u);
+                float min_cross = 1e9f;
+                for (uint32_t a = 0u; a < 4u; ++a) {
+                    for (uint32_t b = 4u; b < 8u; ++b) {
+                        min_cross = std::min(min_cross, length(Vec3(sc_gpu_pos[a]) - Vec3(sc_gpu_pos[b])));
+                    }
+                }
+                std::printf("  [Rank31] GPU Self-Collision min cross-patch separation = %.4fm (thickness=0.080m)\n",
+                            static_cast<double>(min_cross));
+                STRATUM_EXPECT_TRUE(min_cross >= 0.08f * 0.85f);
+                world.destroy_entity(sc_e);
+            }
+
+            // 1c. Entity Destroy/Prune/Respawn Lifecycle Test (verifies GPU buffer & descriptor pruning!)
+            {
+                world.destroy_entity(cloth_e);
+                world.destroy_entity(hair_e);
+                for (uint32_t f = 0u; f < 5u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                const auto& st_pruned = renderer.cloth_hair_gpu_stats();
+                STRATUM_EXPECT_EQ(st_pruned.cached_cloth_entities, 0u);
+                STRATUM_EXPECT_EQ(st_pruned.cached_hair_entities, 0u);
+
+                // Respawn both to verify recycled descriptor sets work with 0 validation errors
+                const ecs::Entity re_cloth = world.create_entity();
+                world.add_component(re_cloth, ecs::TransformComponent{.position = {-0.8f, 2.6f, 0.0f}, .dirty = true});
+                ecs::ClothComponent rc{};
+                rc.cols = 4u; rc.rows = 4u; rc.width = 0.8f; rc.height = 0.8f; rc.use_gpu_compute = true;
+                ClothSim& rcsim = ensure_cloth_sim(rc, Mat4::translate(Vec3(-0.8f, 2.6f, 0.0f)));
+                const uint64_t rcmid = assets.register_mesh("proc://r31_respawn_cloth",
+                    rcsim.build_render_mesh_data(Mat4::translate(Vec3(-0.8f, 2.6f, 0.0f)).inverse()));
+                world.add_component(re_cloth, rc);
+                world.add_component(re_cloth, ecs::MeshRendererComponent{.mesh_asset_id = rcmid, .visible = true});
+
+                const ecs::Entity re_hair = world.create_entity();
+                world.add_component(re_hair, ecs::TransformComponent{.position = {0.8f, 2.0f, 0.0f}, .dirty = true});
+                ecs::HairComponent rh{};
+                rh.guide_strand_count = 12u; rh.points_per_strand = 6u; rh.use_gpu_compute = true;
+                (void)ensure_hair_sim(rh, Mat4::translate(Vec3(0.8f, 2.0f, 0.0f)));
+                world.add_component(re_hair, rh);
+                ecs::propagate_transforms(world);
+                for (uint32_t f = 0u; f < 2u; ++f) {
+                    STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                }
+                STRATUM_EXPECT_EQ(renderer.cloth_hair_gpu_stats().cached_cloth_entities, 1u);
+                STRATUM_EXPECT_EQ(renderer.cloth_hair_gpu_stats().cached_hair_entities, 1u);
+            }
+
+            // 1d. Live Cloth Tearing Rendering Verification (BOTH GPU Compute AND CPU Fallback!)
+            {
+                ecs::World tear_w;
+                const ecs::Entity tcam = tear_w.create_entity();
+                tear_w.add_component(tcam, ecs::TransformComponent{
+                    .position = {0.0f, 1.5f, 3.0f},
+                    .rotation = make_look_at_quat({0.0f, 1.5f, 3.0f}, {0.0f, 1.5f, 0.0f})
+                });
+                tear_w.add_component(tcam, ecs::CameraComponent{50.0f, 0.1f, 60.0f, true});
+                const ecs::Entity tsun = tear_w.create_entity();
+                tear_w.add_component(tsun, ecs::DirectionalLightComponent{
+                    .direction = {0.0f, -0.3f, -1.0f}, .color = {1.0f, 1.0f, 1.0f}, .intensity = 3.0f, .cast_shadows = false
+                });
+                // Dark backdrop directly behind cloth so any torn gap shows up as a dark cutout
+                const ecs::Entity bg = tear_w.create_entity();
+                tear_w.add_component(bg, ecs::TransformComponent{.position = {0.0f, 1.5f, -1.5f}, .scale = {8.0f, 6.0f, 0.2f}});
+                tear_w.add_component(bg, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = false});
+                tear_w.add_component(bg, ecs::MaterialComponent{.base_color = {0.02f, 0.02f, 0.04f, 1.0f}, .roughness = 0.95f});
+
+                auto make_tear_cloth = [&](bool gpu_mode, bool pull_to_tear, const std::string& uri) {
+                    const ecs::Entity te = tear_w.create_entity();
+                    const Mat4 twm = Mat4::translate(Vec3(0.0f, 2.2f, 0.0f));
+                    tear_w.add_component(te, ecs::TransformComponent{.position = {0.0f, 2.2f, 0.0f}, .dirty = true});
+                    ecs::ClothComponent tc{};
+                    tc.cols = 6u; tc.rows = 6u; tc.width = 1.6f; tc.bottom_width = 1.6f; tc.height = 1.4f;
+                    tc.pin_mode = 0u;
+                    tc.enable_tearing = true;
+                    tc.tear_strain_threshold = 1.18f;
+                    tc.stretch_compliance = 2e-3f;
+                    tc.wind_velocity = {0.0f, 0.0f, 0.0f};
+                    tc.wind_turbulence = 0.0f;
+                    tc.collide_with_ground = false;
+                    tc.use_gpu_compute = gpu_mode;
+                    ClothSim& tsim = ensure_cloth_sim(tc, twm);
+                    if (pull_to_tear) {
+                        // Pin bottom row far below rest pose to induce stress tearing across the sheet
+                        for (uint32_t c = 0u; c <= tc.cols; ++c) {
+                            const uint32_t bot = tc.rows * (tc.cols + 1u) + c;
+                            const Float3 p = tsim.positions()[bot];
+                            tsim.set_pin(bot, true, Float3{p.x, p.y - 2.2f, p.z});
+                        }
+                    }
+                    const assets::MeshData tmesh = tsim.build_render_mesh_data(twm.inverse());
+                    const uint64_t tmid = assets.register_mesh(uri, tmesh);
+                    tear_w.add_component(te, tc);
+                    tear_w.add_component(te, ecs::MeshRendererComponent{.mesh_asset_id = tmid, .visible = true, .cast_shadows = false});
+                    tear_w.add_component(te, ecs::MaterialComponent{.base_color = {0.95f, 0.15f, 0.15f, 1.0f}, .roughness = 0.6f});
+                    return te;
+                };
+
+                auto mean_red_center = [&](const std::filesystem::path& p) -> double {
+                    uint32_t w = 0u, h = 0u;
+                    const auto rgb = load_ppm_rgb(p, w, h);
+                    if (w == 0u || h == 0u) return 0.0;
+                    double sr = 0.0; uint64_t cnt = 0u;
+                    for (uint32_t y = h / 3u; y < (h * 2u) / 3u; ++y) {
+                        for (uint32_t x = w / 3u; x < (w * 2u) / 3u; ++x) {
+                            sr += rgb[(static_cast<size_t>(y) * w + x) * 3u];
+                            ++cnt;
+                        }
+                    }
+                    return cnt > 0u ? (sr / static_cast<double>(cnt)) : 0.0;
+                };
+
+                // Intact cloth baseline
+                const ecs::Entity te_intact = make_tear_cloth(true, false, "proc://r31_tear_intact");
+                ecs::propagate_transforms(tear_w);
+                for (uint32_t f = 0u; f < 2u; ++f) {
+                    ClothHairStepParams sp{}; sp.fixed_steps = 0u;
+                    renderer.set_cloth_hair_step_params(sp);
+                    STRATUM_EXPECT_TRUE(renderer.render_world(tear_w, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_tear_intact).has_value());
+                const double intact_red = mean_red_center(ppm_tear_intact);
+                tear_w.destroy_entity(te_intact);
+
+                // GPU Compute live tearing
+                const ecs::Entity te_gpu = make_tear_cloth(true, true, "proc://r31_tear_gpu");
+                ecs::propagate_transforms(tear_w);
+                for (uint32_t f = 0u; f < 10u; ++f) {
+                    ClothHairStepParams sp{}; sp.fixed_steps = 1u; sp.fixed_dt = 1.0f / 60.0f;
+                    renderer.set_cloth_hair_step_params(sp);
+                    STRATUM_EXPECT_TRUE(renderer.render_world(tear_w, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_tear_gpu).has_value());
+                const double torn_gpu_red = mean_red_center(ppm_tear_gpu);
+                tear_w.destroy_entity(te_gpu);
+
+                // CPU Fallback live tearing
+                const ecs::Entity te_cpu = make_tear_cloth(false, true, "proc://r31_tear_cpu");
+                ecs::propagate_transforms(tear_w);
+                for (uint32_t f = 0u; f < 10u; ++f) {
+                    get_cloth_sim(*tear_w.get<ecs::ClothComponent>(te_cpu))->step(1.0f / 60.0f);
+                    STRATUM_EXPECT_TRUE(renderer.render_world(tear_w, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_tear_cpu).has_value());
+                const double torn_cpu_red = mean_red_center(ppm_tear_cpu);
+
+                std::printf("  [Rank31] Live Tearing Center Red: intact=%.1f -> GPU torn=%.1f, CPU torn=%.1f\n",
+                            intact_red, torn_gpu_red, torn_cpu_red);
+                STRATUM_EXPECT_TRUE(intact_red > 110.0);
+                STRATUM_EXPECT_TRUE(torn_gpu_red < intact_red - 25.0);
+                STRATUM_EXPECT_TRUE(torn_cpu_red < intact_red - 25.0);
+            }
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // --------------------------------------------------------------------
+        // 2. Full Chained P3 Scene: Rank 21 Skinning + Rank 26/29 RT-DDGI
+        //    + Rank 29 RT Dynamic Cloth BLAS UPDATE_KHR Refit + Rank 30 Upscaling
+        //    + Rank 31 Skinned-Pin Cloth Cape & Scalp-Pin Hair
+        // --------------------------------------------------------------------
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 2.3f, 5.8f},
+                .rotation = make_look_at_quat({0.0f, 2.3f, 5.8f}, {0.0f, 1.3f, 0.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{52.0f, 0.1f, 150.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.4f, -0.95f, -0.3f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 3.0f,
+                .cast_shadows = true
+            });
+
+            // Glossy mirror floor so Rank 29 RT reflects the live billowing cloth!
+            const ecs::Entity floor_e = world.create_entity();
+            world.add_component(floor_e, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {14.0f, 1.0f, 14.0f}
+            });
+            world.add_component(floor_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(floor_e, ecs::MaterialComponent{
+                .base_color = {0.26f, 0.28f, 0.34f, 1.0f},
+                .metallic = 0.45f,
+                .roughness = 0.06f
+            });
+
+            // Synthesize a 3-bone Rank 21 skinned character asset (Root -> Spine -> Head)
+            SkinnedMeshAsset sk_asset{};
+            sk_asset.skeleton.name = "HeroRig";
+            Joint j0{}; j0.name = "Root";  j0.parent_index = -1; j0.rest_pos = {0.0f, 0.0f, 0.0f};
+            Joint j1{}; j1.name = "Spine"; j1.parent_index = 0;  j1.rest_pos = {0.0f, 0.8f, 0.0f};
+            Joint j2{}; j2.name = "Head";  j2.parent_index = 1;  j2.rest_pos = {0.0f, 0.6f, 0.0f};
+            j1.inverse_bind_matrix = Mat4::translate(Vec3(0.0f, -0.8f, 0.0f));
+            j2.inverse_bind_matrix = Mat4::translate(Vec3(0.0f, -1.4f, 0.0f));
+            sk_asset.skeleton.joints = {j0, j1, j2};
+            sk_asset.rest_mesh = make_capsule_mesh(0.30f, 0.55f, 16u, 6u);
+            sk_asset.skinned_vertices.resize(sk_asset.rest_mesh.vertices.size());
+            for (size_t vi = 0u; vi < sk_asset.rest_mesh.vertices.size(); ++vi) {
+                SkinnedVertex sv{};
+                sv.base = sk_asset.rest_mesh.vertices[vi];
+                const float vy = sv.base.pos[1];
+                sv.joints[0] = (vy > 0.35f) ? 2u : ((vy > -0.1f) ? 1u : 0u);
+                sv.weights[0] = 1.0f;
+                sk_asset.skinned_vertices[vi] = sv;
+            }
+            // Add sway clip on Spine & Head
+            AnimationClip clip{};
+            clip.name = "IdleSway";
+            clip.duration_sec = 1.0f;
+            JointTrack jt{};
+            jt.joint_index = 1u;
+            jt.rotations = {
+                {0.0f, Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), -0.25f)},
+                {0.5f, Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f),  0.25f)},
+                {1.0f, Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), -0.25f)},
+            };
+            clip.tracks.push_back(jt);
+            sk_asset.clips.push_back(clip);
+
+            Renderer renderer;
+            RendererConfig cfg = RendererConfig::p3_defaults();
+            cfg.headless = true;
+            cfg.width = 640u;
+            cfg.height = 360u;
+            cfg.enable_validation = true;
+            cfg.enable_virtual_geometry = false;
+            cfg.enable_virtual_texturing = false;
+            cfg.ddgi_config.probe_count_x = 6u;
+            cfg.ddgi_config.probe_count_y = 4u;
+            cfg.ddgi_config.probe_count_z = 6u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            AnimationSystem anim;
+            STRATUM_EXPECT_TRUE(anim.init(renderer).has_value());
+            const uint64_t sk_id = anim.register_skinned_asset("proc://r31_hero_rig", std::move(sk_asset), &assets);
+
+            const ecs::Entity hero_e = world.create_entity();
+            ecs::NameComponent hnc{}; hnc.set_name("Hero");
+            world.add_component(hero_e, hnc);
+            world.add_component(hero_e, ecs::TransformComponent{.position = {0.0f, 0.9f, 0.0f}, .dirty = true});
+            world.add_component(hero_e, ecs::MeshRendererComponent{
+                .mesh_asset_id = sk_id,
+                .bounds_min = {-0.5f, -0.9f, -0.5f},
+                .bounds_max = { 0.5f,  0.9f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(hero_e, ecs::MaterialComponent{
+                .base_color = {0.25f, 0.65f, 0.95f, 1.0f},
+                .metallic = 0.3f,
+                .roughness = 0.3f
+            });
+            world.add_component(hero_e, ecs::SkinnedMeshComponent{
+                .skeleton_asset_id = sk_id,
+                .active_clip_index = 0u,
+                .playing = true,
+                .looping = true
+            });
+            (void)anim.bind_entity(hero_e, sk_id);
+            anim.register_with_renderer(renderer, &world);
+
+            // Skinned-bone-attached Cape + Scalp-bone-attached Hair on Hero
+            const ecs::Entity cape_e = world.create_entity();
+            world.add_component(cape_e, ecs::TransformComponent{.position = {0.0f, 1.7f, -0.1f}, .dirty = true});
+            ecs::ClothComponent cape_c{};
+            cape_c.cols = 8u; cape_c.rows = 10u; cape_c.width = 0.65f; cape_c.bottom_width = 1.0f; cape_c.height = 1.2f;
+            cape_c.pin_mode = 3u; // CapeShoulders
+            cape_c.skeleton_entity_name = "Hero";
+            cape_c.attach_bone_name = "Spine";
+            cape_c.attach_offset = {0.0f, 0.1f, -0.1f};
+            cape_c.has_body_capsule = true;
+            cape_c.capsule_entity_name = "Hero";
+            cape_c.capsule_a = {0.0f, -0.45f, 0.0f};
+            cape_c.capsule_b = {0.0f,  0.45f, 0.0f};
+            cape_c.capsule_radius = 0.34f;
+            cape_c.wind_velocity = {3.2f, 0.2f, -1.8f};
+            cape_c.use_gpu_compute = true;
+            world.add_component(cape_e, cape_c);
+
+            const ecs::Entity hair_e = world.create_entity();
+            world.add_component(hair_e, ecs::TransformComponent{.position = {0.0f, 2.3f, 0.0f}, .dirty = true});
+            ecs::HairComponent hair_c{};
+            hair_c.guide_strand_count = 32u; hair_c.points_per_strand = 8u;
+            hair_c.child_strands_per_guide = 4u; hair_c.spline_subdivisions = 2u;
+            hair_c.skeleton_entity_name = "Hero";
+            hair_c.scalp_bone_name = "Head";
+            hair_c.wind_velocity = {2.5f, 0.15f, -1.0f};
+            hair_c.use_gpu_compute = true;
+            world.add_component(hair_e, hair_c);
+
+            ecs::propagate_transforms(world);
+            auto bone_lookup = [&](ecs::Entity sk, std::vector<Mat4>& out_m) {
+                return anim.compute_entity_joint_world_matrices(sk, world, out_m);
+            };
+            auto bone_idx_lookup = [&](ecs::Entity sk, std::string_view jn) {
+                return anim.find_entity_joint_index(sk, jn);
+            };
+
+            // Initialize cape mesh from ClothSim & register in AssetRegistry
+            anim.update(world, 1.0f / 60.0f);
+            step_world_cloth(world, nullptr, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f), bone_lookup, bone_idx_lookup);
+            step_world_hair(world, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f), bone_lookup, bone_idx_lookup);
+            {
+                const auto* cc = world.get<ecs::ClothComponent>(cape_e);
+                const ClothSim* csim = get_cloth_sim(*cc);
+                STRATUM_EXPECT_TRUE(csim != nullptr && !csim->bone_pins().empty());
+                const Mat4 cwm = world.get<ecs::TransformComponent>(cape_e)->world_matrix;
+                const assets::MeshData cm = csim->build_render_mesh_data(cwm.inverse());
+                const uint64_t cmid = assets.register_mesh("proc://r31_chained_cape", cm);
+                world.add_component(cape_e, ecs::MeshRendererComponent{
+                    .mesh_asset_id = cmid,
+                    .bounds_min = cm.aabb_min,
+                    .bounds_max = cm.aabb_max,
+                    .visible = true,
+                    .cast_shadows = true
+                });
+                world.add_component(cape_e, ecs::MaterialComponent{
+                    .base_color = {0.78f, 0.12f, 0.20f, 1.0f},
+                    .metallic = 0.0f,
+                    .roughness = 0.68f,
+                    .sheen = 0.9f
+                });
+            }
+
+            uint32_t max_rt_refits = 0u;
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                if (auto* htf = world.get<ecs::TransformComponent>(hero_e)) {
+                    htf->position.x = -0.8f + 0.16f * static_cast<float>(f);
+                    htf->dirty = true;
+                }
+                if (auto* ctf = world.get<ecs::TransformComponent>(cape_e)) {
+                    ctf->position.x = -0.8f + 0.16f * static_cast<float>(f);
+                    ctf->dirty = true;
+                }
+                ecs::propagate_transforms(world);
+                anim.update(world, 1.0f / 60.0f);
+                step_world_cloth(world, nullptr, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f), bone_lookup, bone_idx_lookup);
+                step_world_hair(world, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f), bone_lookup, bone_idx_lookup);
+
+                ClothHairStepParams sp{};
+                sp.fixed_steps = 1u;
+                sp.fixed_dt = 1.0f / 60.0f;
+                sp.world_gravity = Vec3(0.0f, -9.81f, 0.0f);
+                sp.bone_lookup = bone_lookup;
+                sp.bone_index_lookup = bone_idx_lookup;
+                renderer.set_cloth_hair_step_params(std::move(sp));
+
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+                max_rt_refits = std::max(max_rt_refits, renderer.rt_gpu_stats().blas_refits_last_frame);
+            }
+
+            FrameStats fs_chain{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+
+            std::printf("  [Rank31] Chained (Skin+Cloth+Hair+RT+DDGI+Upscale): cloth_v=%u, hair_s=%u, "
+                        "rt_refits=%u, rt_tlas=%u, up=%ux%u->%ux%u, ch_ms=%.3f\n",
+                        fs_chain.active_cloth_vertices, fs_chain.active_hair_strands,
+                        max_rt_refits, renderer.rt_gpu_stats().tlas_instances,
+                        fs_chain.render_width, fs_chain.render_height, cfg.width, cfg.height,
+                        static_cast<double>(fs_chain.cloth_hair_ms));
+
+            STRATUM_EXPECT_TRUE(fs_chain.cloth_hair_active);
+            STRATUM_EXPECT_TRUE(fs_chain.active_cloth_vertices > 0u);
+            STRATUM_EXPECT_TRUE(fs_chain.active_hair_strands > 0u);
+            STRATUM_EXPECT_TRUE(fs_chain.upscale_active);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_TRUE(renderer.rt_gpu_stats().active);
+            STRATUM_EXPECT_TRUE(max_rt_refits >= 2u); // Both skinned hero AND deformed cloth BLAS refit via UPDATE_KHR!
+
+            // 2b. Verify moving hair under Rank 30 NativeTSR Upscaling produces zero ghosting in its wake
+            //     (exact hair velocity output in hair_strand.frag cleanly rejects stale TSR history!)
+            {
+                ecs::World tsr_w;
+                const ecs::Entity tcam = tsr_w.create_entity();
+                tsr_w.add_component(tcam, ecs::TransformComponent{
+                    .position = {0.0f, 1.8f, 4.0f},
+                    .rotation = make_look_at_quat({0.0f, 1.8f, 4.0f}, {0.0f, 1.8f, 0.0f})
+                });
+                tsr_w.add_component(tcam, ecs::CameraComponent{50.0f, 0.1f, 60.0f, true});
+                const ecs::Entity tsun = tsr_w.create_entity();
+                tsr_w.add_component(tsun, ecs::DirectionalLightComponent{
+                    .direction = {-0.2f, -0.6f, -0.8f}, .color = {1.0f, 0.96f, 0.90f}, .intensity = 3.2f, .cast_shadows = false
+                });
+                // Dark neutral wall directly behind the hair so any TSR ghosting stands out immediately
+                const ecs::Entity wall = tsr_w.create_entity();
+                tsr_w.add_component(wall, ecs::TransformComponent{.position = {0.0f, 1.8f, -1.2f}, .scale = {10.0f, 6.0f, 0.2f}});
+                tsr_w.add_component(wall, ecs::MeshRendererComponent{.mesh_asset_id = *cube_id, .visible = true, .cast_shadows = false});
+                tsr_w.add_component(wall, ecs::MaterialComponent{.base_color = {0.03f, 0.03f, 0.04f, 1.0f}, .roughness = 0.95f});
+
+                const ecs::Entity mh_e = tsr_w.create_entity();
+                tsr_w.add_component(mh_e, ecs::TransformComponent{.position = {-0.85f, 1.9f, 0.0f}, .dirty = true});
+                ecs::HairComponent mhc{};
+                mhc.guide_strand_count = 40u; mhc.points_per_strand = 8u; mhc.child_strands_per_guide = 5u;
+                mhc.strand_length = 0.75f; mhc.root_width = 0.035f; mhc.tip_width = 0.010f; mhc.scalp_radius = 0.28f;
+                mhc.root_color = {0.95f, 0.65f, 0.12f}; mhc.tip_color = {1.0f, 0.85f, 0.35f};
+                mhc.specular_intensity = 2.0f; mhc.use_gpu_compute = true; mhc.cast_shadows = false;
+                (void)ensure_hair_sim(mhc, Mat4::translate(Vec3(-0.85f, 1.9f, 0.0f)));
+                tsr_w.add_component(mh_e, mhc);
+                ecs::propagate_transforms(tsr_w);
+
+                // Settle TSR history at x = -0.85 for 6 frames, then sweep hair across to x = +1.05
+                for (uint32_t f = 0u; f < 14u; ++f) {
+                    const float x = (f < 6u) ? -0.85f : (-0.85f + 0.24f * static_cast<float>(f - 5u));
+                    if (auto* tf = tsr_w.get<ecs::TransformComponent>(mh_e)) {
+                        tf->position.x = x;
+                        tf->dirty = true;
+                    }
+                    ecs::propagate_transforms(tsr_w);
+                    ClothHairStepParams sp{}; sp.fixed_steps = 1u; sp.fixed_dt = 1.0f / 60.0f;
+                    renderer.set_cloth_hair_step_params(sp);
+                    STRATUM_EXPECT_TRUE(renderer.render_world(tsr_w, assets).has_value());
+                }
+                STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_hair_tsr_moved).has_value());
+                uint32_t uw = 0u, uh = 0u;
+                const auto rgb = load_ppm_rgb(ppm_hair_tsr_moved, uw, uh);
+                // Sample wake ROI on the left (where bright gold hair sat before moving right)
+                double wake_r = 0.0, wake_g = 0.0, wake_b = 0.0;
+                uint64_t wcnt = 0u;
+                for (uint32_t y = uh / 3u; y < (uh * 2u) / 3u; ++y) {
+                    for (uint32_t x = uw / 6u; x < uw / 3u; ++x) {
+                        const size_t off = (static_cast<size_t>(y) * uw + x) * 3u;
+                        wake_r += rgb[off + 0u]; wake_g += rgb[off + 1u]; wake_b += rgb[off + 2u];
+                        ++wcnt;
+                    }
+                }
+                const double inv = wcnt > 0u ? (1.0 / static_cast<double>(wcnt)) : 0.0;
+                wake_r *= inv; wake_g *= inv; wake_b *= inv;
+                std::printf("  [Rank31] Moving Hair NativeTSR Wake RGB (dark backdrop): (%.1f, %.1f, %.1f)\n",
+                            wake_r, wake_g, wake_b);
+                // Dark backdrop stays dark (< 65) with zero bright golden ghost trail
+                STRATUM_EXPECT_TRUE(wake_r < 65.0 && wake_g < 65.0 && wake_b < 65.0);
+            }
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+            anim.detach_renderer();
+            anim.shutdown();
             renderer.shutdown();
         }
     }

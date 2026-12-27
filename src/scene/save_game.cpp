@@ -74,7 +74,9 @@ constexpr uint16_t kCompBitParticleEmitter     = 1u << 6;
 constexpr uint16_t kCompBitNavAgent            = 1u << 7;
 constexpr uint16_t kCompBitScript              = 1u << 8;
 constexpr uint16_t kCompBitAiAgent             = 1u << 9;
-constexpr uint16_t kCompValidMask              = 0x03FFu;
+constexpr uint16_t kCompBitCloth               = 1u << 10;
+constexpr uint16_t kCompBitHair                = 1u << 11;
+constexpr uint16_t kCompValidMask              = 0x0FFFu;
 
 constexpr uint8_t kCustomTagBool   = 0u;
 constexpr uint8_t kCustomTagInt64  = 1u;
@@ -492,6 +494,8 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
         if (ent.nav_agent)            comp_mask |= kCompBitNavAgent;
         if (ent.script)               comp_mask |= kCompBitScript;
         if (ent.ai_agent)             comp_mask |= kCompBitAiAgent;
+        if (ent.cloth)                comp_mask |= kCompBitCloth;
+        if (ent.hair)                 comp_mask |= kCompBitHair;
         write_u16_le(out, comp_mask);
 
         if (ent.transform) {
@@ -669,6 +673,59 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
                 write_f32_le(out, pm.age_sec);
                 write_u8(out, pm.currently_sensed ? 1u : 0u);
             }
+        }
+        if (ent.cloth) {
+            const auto& cl = *ent.cloth;
+            write_u32_le(out, cl.cols);
+            write_u32_le(out, cl.rows);
+            write_f32_le(out, cl.width);
+            write_f32_le(out, cl.height);
+            write_f32_le(out, cl.bottom_width);
+            write_u8(out, cl.pin_mode);
+            write_u8(out, cl.use_gpu_compute ? 1u : 0u);
+            write_u8(out, cl.visible ? 1u : 0u);
+            write_u8(out, cl.cast_shadows ? 1u : 0u);
+            write_u8(out, cl.enabled ? 1u : 0u);
+            write_f32_le(out, cl.sim_time);
+            write_u64_le(out, cl.step_count);
+            write_u32_le(out, cl.torn_edge_count);
+            write_u32_le(out, cl.torn_triangle_count);
+            write_u32_le(out, static_cast<uint32_t>(cl.positions.size()));
+            for (const Float3& v : cl.positions) write_f3_le(out, v);
+            for (const Float3& v : cl.prev_positions) write_f3_le(out, v);
+            for (const Float3& v : cl.velocities) write_f3_le(out, v);
+            for (float im : cl.inv_masses) write_f32_le(out, im);
+            write_u32_le(out, static_cast<uint32_t>(cl.stretch_active.size()));
+            for (uint8_t a : cl.stretch_active) write_u8(out, a);
+            write_u32_le(out, static_cast<uint32_t>(cl.bend_active.size()));
+            for (uint8_t a : cl.bend_active) write_u8(out, a);
+            write_u32_le(out, static_cast<uint32_t>(cl.tri_torn.size()));
+            for (uint8_t a : cl.tri_torn) write_u8(out, a);
+            write_u32_le(out, static_cast<uint32_t>(cl.bone_pins.size()));
+            for (const SaveClothBonePin& bp : cl.bone_pins) {
+                write_u32_le(out, bp.vertex_index);
+                write_u32_le(out, bp.bone_index);
+                write_f3_le(out, bp.local_offset);
+            }
+        }
+        if (ent.hair) {
+            const auto& hr = *ent.hair;
+            write_u32_le(out, hr.guide_strand_count);
+            write_u32_le(out, hr.points_per_strand);
+            write_u32_le(out, hr.child_strands_per_guide);
+            write_u32_le(out, hr.spline_subdivisions);
+            write_f32_le(out, hr.strand_length);
+            write_u8(out, hr.use_gpu_compute ? 1u : 0u);
+            write_u8(out, hr.visible ? 1u : 0u);
+            write_u8(out, hr.cast_shadows ? 1u : 0u);
+            write_u8(out, hr.enabled ? 1u : 0u);
+            write_f32_le(out, hr.sim_time);
+            write_u64_le(out, hr.step_count);
+            write_u32_le(out, static_cast<uint32_t>(hr.positions.size()));
+            for (const Float3& v : hr.positions) write_f3_le(out, v);
+            for (const Float3& v : hr.prev_positions) write_f3_le(out, v);
+            for (const Float3& v : hr.prev_frame_positions) write_f3_le(out, v);
+            for (const Float3& v : hr.velocities) write_f3_le(out, v);
         }
     }
 
@@ -1117,6 +1174,72 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 }
             }
             ent.ai_agent = std::move(ai);
+        }
+        if ((comp_mask & kCompBitCloth) != 0u) {
+            SaveClothState cl{};
+            uint32_t vcount = 0u;
+            if (!r.read_u32_le(cl.cols) || !r.read_u32_le(cl.rows) ||
+                !r.read_f32_le(cl.width) || !r.read_f32_le(cl.height) ||
+                !r.read_f32_le(cl.bottom_width) || !r.read_u8(cl.pin_mode) ||
+                !r.read_bool(cl.use_gpu_compute) || !r.read_bool(cl.visible) ||
+                !r.read_bool(cl.cast_shadows) || !r.read_bool(cl.enabled) ||
+                !r.read_f32_le(cl.sim_time) || !r.read_u64_le(cl.step_count) ||
+                !r.read_u32_le(cl.torn_edge_count) || !r.read_u32_le(cl.torn_triangle_count) ||
+                !r.read_u32_le(vcount) || vcount > kMaxSaveClothVerts ||
+                !r.has_at_least(vcount, 40u)) {
+                return fail("Corrupt ClothComponent header in save payload");
+            }
+            cl.positions.resize(vcount);
+            cl.prev_positions.resize(vcount);
+            cl.velocities.resize(vcount);
+            cl.inv_masses.resize(vcount);
+            for (uint32_t i = 0u; i < vcount; ++i) if (!r.read_f3_le(cl.positions[i])) return fail("Truncated cloth positions");
+            for (uint32_t i = 0u; i < vcount; ++i) if (!r.read_f3_le(cl.prev_positions[i])) return fail("Truncated cloth prev_positions");
+            for (uint32_t i = 0u; i < vcount; ++i) if (!r.read_f3_le(cl.velocities[i])) return fail("Truncated cloth velocities");
+            for (uint32_t i = 0u; i < vcount; ++i) if (!r.read_f32_le(cl.inv_masses[i])) return fail("Truncated cloth inv_masses");
+            uint32_t sc_n = 0u, bc_n = 0u, tr_n = 0u;
+            if (!r.read_u32_le(sc_n) || sc_n > kMaxSaveClothConstraints || !r.has_at_least(sc_n, 1u)) return fail("Corrupt cloth stretch_active");
+            cl.stretch_active.resize(sc_n);
+            for (uint32_t i = 0u; i < sc_n; ++i) if (!r.read_u8(cl.stretch_active[i])) return fail("Truncated cloth stretch_active");
+            if (!r.read_u32_le(bc_n) || bc_n > kMaxSaveClothConstraints || !r.has_at_least(bc_n, 1u)) return fail("Corrupt cloth bend_active");
+            cl.bend_active.resize(bc_n);
+            for (uint32_t i = 0u; i < bc_n; ++i) if (!r.read_u8(cl.bend_active[i])) return fail("Truncated cloth bend_active");
+            if (!r.read_u32_le(tr_n) || tr_n > kMaxSaveClothConstraints || !r.has_at_least(tr_n, 1u)) return fail("Corrupt cloth tri_torn");
+            cl.tri_torn.resize(tr_n);
+            for (uint32_t i = 0u; i < tr_n; ++i) if (!r.read_u8(cl.tri_torn[i])) return fail("Truncated cloth tri_torn");
+            uint32_t bp_n = 0u;
+            if (!r.read_u32_le(bp_n) || bp_n > kMaxSaveClothVerts || !r.has_at_least(bp_n, 20u)) return fail("Corrupt cloth bone_pins");
+            cl.bone_pins.resize(bp_n);
+            for (uint32_t i = 0u; i < bp_n; ++i) {
+                if (!r.read_u32_le(cl.bone_pins[i].vertex_index) ||
+                    !r.read_u32_le(cl.bone_pins[i].bone_index) ||
+                    !r.read_f3_le(cl.bone_pins[i].local_offset)) {
+                    return fail("Truncated cloth bone_pin");
+                }
+            }
+            ent.cloth = std::move(cl);
+        }
+        if ((comp_mask & kCompBitHair) != 0u) {
+            SaveHairState hr{};
+            uint32_t pcount = 0u;
+            if (!r.read_u32_le(hr.guide_strand_count) || !r.read_u32_le(hr.points_per_strand) ||
+                !r.read_u32_le(hr.child_strands_per_guide) || !r.read_u32_le(hr.spline_subdivisions) ||
+                !r.read_f32_le(hr.strand_length) || !r.read_bool(hr.use_gpu_compute) ||
+                !r.read_bool(hr.visible) || !r.read_bool(hr.cast_shadows) || !r.read_bool(hr.enabled) ||
+                !r.read_f32_le(hr.sim_time) || !r.read_u64_le(hr.step_count) ||
+                !r.read_u32_le(pcount) || pcount > kMaxSaveHairPoints ||
+                !r.has_at_least(pcount, 48u)) {
+                return fail("Corrupt HairComponent header in save payload");
+            }
+            hr.positions.resize(pcount);
+            hr.prev_positions.resize(pcount);
+            hr.prev_frame_positions.resize(pcount);
+            hr.velocities.resize(pcount);
+            for (uint32_t i = 0u; i < pcount; ++i) if (!r.read_f3_le(hr.positions[i])) return fail("Truncated hair positions");
+            for (uint32_t i = 0u; i < pcount; ++i) if (!r.read_f3_le(hr.prev_positions[i])) return fail("Truncated hair prev_positions");
+            for (uint32_t i = 0u; i < pcount; ++i) if (!r.read_f3_le(hr.prev_frame_positions[i])) return fail("Truncated hair prev_frame_positions");
+            for (uint32_t i = 0u; i < pcount; ++i) if (!r.read_f3_le(hr.velocities[i])) return fail("Truncated hair velocities");
+            ent.hair = std::move(hr);
         }
 
         out.entities.push_back(std::move(ent));
@@ -2037,6 +2160,54 @@ Status validate_save_data(const SaveGameData& data) {
                 }
             }
         }
+        if (ent.cloth) {
+            const auto& cl = *ent.cloth;
+            if (cl.cols < 2u || cl.rows < 2u || cl.pin_mode > 4u ||
+                !is_finite_f(cl.width) || cl.width <= 0.0f ||
+                !is_finite_f(cl.height) || cl.height <= 0.0f ||
+                !is_finite_f(cl.bottom_width) || cl.bottom_width <= 0.0f ||
+                !is_finite_f(cl.sim_time) || cl.sim_time < 0.0f ||
+                cl.positions.size() > kMaxSaveClothVerts ||
+                cl.prev_positions.size() != cl.positions.size() ||
+                cl.velocities.size() != cl.positions.size() ||
+                cl.inv_masses.size() != cl.positions.size() ||
+                cl.stretch_active.size() > kMaxSaveClothConstraints ||
+                cl.bend_active.size() > kMaxSaveClothConstraints ||
+                cl.tri_torn.size() > kMaxSaveClothConstraints ||
+                cl.bone_pins.size() > kMaxSaveClothVerts) {
+                return fail("Invalid Cloth state in save data");
+            }
+            for (size_t i = 0u; i < cl.positions.size(); ++i) {
+                if (!is_finite_f3(cl.positions[i]) || !is_finite_f3(cl.prev_positions[i]) ||
+                    !is_finite_f3(cl.velocities[i]) || !is_finite_f(cl.inv_masses[i]) || cl.inv_masses[i] < 0.0f) {
+                    return fail("Non-finite Cloth particle in save data");
+                }
+            }
+            for (const SaveClothBonePin& bp : cl.bone_pins) {
+                if (!is_finite_f3(bp.local_offset) ||
+                    (!cl.positions.empty() && bp.vertex_index >= cl.positions.size())) {
+                    return fail("Invalid Cloth bone_pin in save data");
+                }
+            }
+        }
+        if (ent.hair) {
+            const auto& hr = *ent.hair;
+            if (hr.guide_strand_count == 0u || hr.points_per_strand < 3u ||
+                !is_finite_f(hr.strand_length) || hr.strand_length <= 0.0f ||
+                !is_finite_f(hr.sim_time) || hr.sim_time < 0.0f ||
+                hr.positions.size() > kMaxSaveHairPoints ||
+                hr.prev_positions.size() != hr.positions.size() ||
+                hr.prev_frame_positions.size() != hr.positions.size() ||
+                hr.velocities.size() != hr.positions.size()) {
+                return fail("Invalid Hair state in save data");
+            }
+            for (size_t i = 0u; i < hr.positions.size(); ++i) {
+                if (!is_finite_f3(hr.positions[i]) || !is_finite_f3(hr.prev_positions[i]) ||
+                    !is_finite_f3(hr.prev_frame_positions[i]) || !is_finite_f3(hr.velocities[i])) {
+                    return fail("Non-finite Hair point in save data");
+                }
+            }
+        }
     }
 
     for (const EntityId& did : data.despawned_entities) {
@@ -2559,6 +2730,78 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             }
             jai.set("memories", std::move(jmem));
             je.set("ai_agent", std::move(jai));
+        }
+        if (ent.cloth) {
+            const auto& cl = *ent.cloth;
+            JsonValue jcl = JsonValue::make_object();
+            jcl.set("cols", cl.cols);
+            jcl.set("rows", cl.rows);
+            jcl.set("width", static_cast<double>(canonical_f32(cl.width)));
+            jcl.set("height", static_cast<double>(canonical_f32(cl.height)));
+            jcl.set("bottom_width", static_cast<double>(canonical_f32(cl.bottom_width)));
+            jcl.set("pin_mode", static_cast<uint32_t>(cl.pin_mode));
+            jcl.set("use_gpu_compute", cl.use_gpu_compute);
+            jcl.set("visible", cl.visible);
+            jcl.set("cast_shadows", cl.cast_shadows);
+            jcl.set("enabled", cl.enabled);
+            jcl.set("sim_time", static_cast<double>(canonical_f32(cl.sim_time)));
+            jcl.set("step_count", static_cast<double>(cl.step_count));
+            jcl.set("torn_edge_count", cl.torn_edge_count);
+            jcl.set("torn_triangle_count", cl.torn_triangle_count);
+            auto vec_f3_json = [](const std::vector<Float3>& arr) {
+                JsonValue a = JsonValue::make_array();
+                for (const Float3& v : arr) a.push_back(f3_to_json(v));
+                return a;
+            };
+            auto vec_u8_json = [](const std::vector<uint8_t>& arr) {
+                JsonValue a = JsonValue::make_array();
+                for (uint8_t v : arr) a.push_back(static_cast<uint32_t>(v));
+                return a;
+            };
+            jcl.set("positions", vec_f3_json(cl.positions));
+            jcl.set("prev_positions", vec_f3_json(cl.prev_positions));
+            jcl.set("velocities", vec_f3_json(cl.velocities));
+            JsonValue jim = JsonValue::make_array();
+            for (float v : cl.inv_masses) jim.push_back(static_cast<double>(canonical_f32(v)));
+            jcl.set("inv_masses", std::move(jim));
+            jcl.set("stretch_active", vec_u8_json(cl.stretch_active));
+            jcl.set("bend_active", vec_u8_json(cl.bend_active));
+            jcl.set("tri_torn", vec_u8_json(cl.tri_torn));
+            JsonValue jbp = JsonValue::make_array();
+            for (const SaveClothBonePin& bp : cl.bone_pins) {
+                JsonValue o = JsonValue::make_object();
+                o.set("vertex_index", bp.vertex_index);
+                o.set("bone_index", bp.bone_index);
+                o.set("local_offset", f3_to_json(bp.local_offset));
+                jbp.push_back(std::move(o));
+            }
+            jcl.set("bone_pins", std::move(jbp));
+            je.set("cloth", std::move(jcl));
+        }
+        if (ent.hair) {
+            const auto& hr = *ent.hair;
+            JsonValue jhr = JsonValue::make_object();
+            jhr.set("guide_strand_count", hr.guide_strand_count);
+            jhr.set("points_per_strand", hr.points_per_strand);
+            jhr.set("child_strands_per_guide", hr.child_strands_per_guide);
+            jhr.set("spline_subdivisions", hr.spline_subdivisions);
+            jhr.set("strand_length", static_cast<double>(canonical_f32(hr.strand_length)));
+            jhr.set("use_gpu_compute", hr.use_gpu_compute);
+            jhr.set("visible", hr.visible);
+            jhr.set("cast_shadows", hr.cast_shadows);
+            jhr.set("enabled", hr.enabled);
+            jhr.set("sim_time", static_cast<double>(canonical_f32(hr.sim_time)));
+            jhr.set("step_count", static_cast<double>(hr.step_count));
+            auto vec_f3_json = [](const std::vector<Float3>& arr) {
+                JsonValue a = JsonValue::make_array();
+                for (const Float3& v : arr) a.push_back(f3_to_json(v));
+                return a;
+            };
+            jhr.set("positions", vec_f3_json(hr.positions));
+            jhr.set("prev_positions", vec_f3_json(hr.prev_positions));
+            jhr.set("prev_frame_positions", vec_f3_json(hr.prev_frame_positions));
+            jhr.set("velocities", vec_f3_json(hr.velocities));
+            je.set("hair", std::move(jhr));
         }
 
         jents.push_back(std::move(je));
@@ -3086,6 +3329,113 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
             }
             ent.ai_agent = std::move(ai);
         }
+        if (const JsonValue* jcl = je.find("cloth")) {
+            if (!jcl->is_object()) return fail("Invalid JSON cloth");
+            SaveClothState cl{};
+            uint32_t pm = 0u;
+            if (!json_to_u32(jcl->find("cols"), cl.cols) ||
+                !json_to_u32(jcl->find("rows"), cl.rows) ||
+                !json_to_f32(jcl->find("width"), cl.width) ||
+                !json_to_f32(jcl->find("height"), cl.height) ||
+                !json_to_f32(jcl->find("bottom_width"), cl.bottom_width) ||
+                !json_to_u32(jcl->find("pin_mode"), pm) || pm > 4u ||
+                !json_to_bool(jcl->find("use_gpu_compute"), cl.use_gpu_compute) ||
+                !json_to_bool(jcl->find("visible"), cl.visible) ||
+                !json_to_bool(jcl->find("cast_shadows"), cl.cast_shadows) ||
+                !json_to_bool(jcl->find("enabled"), cl.enabled) ||
+                !json_to_f32(jcl->find("sim_time"), cl.sim_time) ||
+                !json_to_u64(jcl->find("step_count"), cl.step_count) ||
+                !json_to_u32(jcl->find("torn_edge_count"), cl.torn_edge_count) ||
+                !json_to_u32(jcl->find("torn_triangle_count"), cl.torn_triangle_count)) {
+                return fail("Invalid base fields in JSON cloth");
+            }
+            cl.pin_mode = static_cast<uint8_t>(pm);
+            auto read_f3_arr = [&](const char* k, std::vector<Float3>& dst, size_t max_n) -> bool {
+                const JsonValue* a = jcl->find(k);
+                if (!a || !a->is_array() || a->array_val.size() > max_n) return false;
+                dst.resize(a->array_val.size());
+                for (size_t i = 0u; i < a->array_val.size(); ++i) {
+                    if (!json_to_f3(&a->array_val[i], dst[i])) return false;
+                }
+                return true;
+            };
+            auto read_u8_arr = [&](const char* k, std::vector<uint8_t>& dst, size_t max_n) -> bool {
+                const JsonValue* a = jcl->find(k);
+                if (!a || !a->is_array() || a->array_val.size() > max_n) return false;
+                dst.resize(a->array_val.size());
+                for (size_t i = 0u; i < a->array_val.size(); ++i) {
+                    uint32_t v = 0u;
+                    if (!json_to_u32(&a->array_val[i], v) || v > 255u) return false;
+                    dst[i] = static_cast<uint8_t>(v);
+                }
+                return true;
+            };
+            if (!read_f3_arr("positions", cl.positions, kMaxSaveClothVerts) ||
+                !read_f3_arr("prev_positions", cl.prev_positions, kMaxSaveClothVerts) ||
+                !read_f3_arr("velocities", cl.velocities, kMaxSaveClothVerts)) {
+                return fail("Invalid JSON cloth particle arrays");
+            }
+            const JsonValue* jim = jcl->find("inv_masses");
+            if (!jim || !jim->is_array() || jim->array_val.size() > kMaxSaveClothVerts) return fail("Invalid JSON cloth inv_masses");
+            cl.inv_masses.resize(jim->array_val.size());
+            for (size_t i = 0u; i < jim->array_val.size(); ++i) {
+                if (!json_to_f32(&jim->array_val[i], cl.inv_masses[i])) return fail("Invalid JSON cloth inv_mass");
+            }
+            if (!read_u8_arr("stretch_active", cl.stretch_active, kMaxSaveClothConstraints) ||
+                !read_u8_arr("bend_active", cl.bend_active, kMaxSaveClothConstraints) ||
+                !read_u8_arr("tri_torn", cl.tri_torn, kMaxSaveClothConstraints)) {
+                return fail("Invalid JSON cloth constraint flags");
+            }
+            if (const JsonValue* jbp = jcl->find("bone_pins")) {
+                if (!jbp->is_array() || jbp->array_val.size() > kMaxSaveClothVerts) {
+                    return fail("Invalid JSON cloth bone_pins");
+                }
+                cl.bone_pins.resize(jbp->array_val.size());
+                for (size_t i = 0u; i < jbp->array_val.size(); ++i) {
+                    const JsonValue& o = jbp->array_val[i];
+                    if (!o.is_object() ||
+                        !json_to_u32(o.find("vertex_index"), cl.bone_pins[i].vertex_index) ||
+                        !json_to_u32(o.find("bone_index"), cl.bone_pins[i].bone_index) ||
+                        !json_to_f3(o.find("local_offset"), cl.bone_pins[i].local_offset)) {
+                        return fail("Invalid JSON cloth bone_pin entry");
+                    }
+                }
+            }
+            ent.cloth = std::move(cl);
+        }
+        if (const JsonValue* jhr = je.find("hair")) {
+            if (!jhr->is_object()) return fail("Invalid JSON hair");
+            SaveHairState hr{};
+            if (!json_to_u32(jhr->find("guide_strand_count"), hr.guide_strand_count) ||
+                !json_to_u32(jhr->find("points_per_strand"), hr.points_per_strand) ||
+                !json_to_u32(jhr->find("child_strands_per_guide"), hr.child_strands_per_guide) ||
+                !json_to_u32(jhr->find("spline_subdivisions"), hr.spline_subdivisions) ||
+                !json_to_f32(jhr->find("strand_length"), hr.strand_length) ||
+                !json_to_bool(jhr->find("use_gpu_compute"), hr.use_gpu_compute) ||
+                !json_to_bool(jhr->find("visible"), hr.visible) ||
+                !json_to_bool(jhr->find("cast_shadows"), hr.cast_shadows) ||
+                !json_to_bool(jhr->find("enabled"), hr.enabled) ||
+                !json_to_f32(jhr->find("sim_time"), hr.sim_time) ||
+                !json_to_u64(jhr->find("step_count"), hr.step_count)) {
+                return fail("Invalid base fields in JSON hair");
+            }
+            auto read_f3_arr = [&](const char* k, std::vector<Float3>& dst, size_t max_n) -> bool {
+                const JsonValue* a = jhr->find(k);
+                if (!a || !a->is_array() || a->array_val.size() > max_n) return false;
+                dst.resize(a->array_val.size());
+                for (size_t i = 0u; i < a->array_val.size(); ++i) {
+                    if (!json_to_f3(&a->array_val[i], dst[i])) return false;
+                }
+                return true;
+            };
+            if (!read_f3_arr("positions", hr.positions, kMaxSaveHairPoints) ||
+                !read_f3_arr("prev_positions", hr.prev_positions, kMaxSaveHairPoints) ||
+                !read_f3_arr("prev_frame_positions", hr.prev_frame_positions, kMaxSaveHairPoints) ||
+                !read_f3_arr("velocities", hr.velocities, kMaxSaveHairPoints)) {
+                return fail("Invalid JSON hair point arrays");
+            }
+            ent.hair = std::move(hr);
+        }
 
         out.entities.push_back(std::move(ent));
     }
@@ -3238,6 +3588,8 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
     world.each<ecs::NavAgentComponent>([&](ecs::Entity e, const ecs::NavAgentComponent&) { collect_entity(e); });
     world.each<ecs::ScriptComponent>([&](ecs::Entity e, const ecs::ScriptComponent&) { collect_entity(e); });
     world.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) { collect_entity(e); });
+    world.each<ecs::ClothComponent>([&](ecs::Entity e, const ecs::ClothComponent&) { collect_entity(e); });
+    world.each<ecs::HairComponent>([&](ecs::Entity e, const ecs::HairComponent&) { collect_entity(e); });
 
     // Resolve unique EntityIds for all collected entities first so parent_id resolution works.
     std::unordered_map<uint64_t, EntityId> packed_to_id;
@@ -3449,6 +3801,41 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
             snap.ai_agent = std::move(ais);
         }
 
+        if (const auto* cl = world.get<ecs::ClothComponent>(e)) {
+            SaveClothState cls{};
+            cls.cols = cl->cols;
+            cls.rows = cl->rows;
+            cls.width = cl->width;
+            cls.height = cl->height;
+            cls.bottom_width = cl->bottom_width;
+            cls.pin_mode = cl->pin_mode;
+            cls.use_gpu_compute = cl->use_gpu_compute;
+            cls.visible = cl->visible;
+            cls.cast_shadows = cl->cast_shadows;
+            cls.enabled = cl->enabled;
+            if (hooks.capture_cloth_state) {
+                hooks.capture_cloth_state(e, cls);
+            }
+            snap.cloth = std::move(cls);
+        }
+
+        if (const auto* hr = world.get<ecs::HairComponent>(e)) {
+            SaveHairState hrs{};
+            hrs.guide_strand_count = hr->guide_strand_count;
+            hrs.points_per_strand = hr->points_per_strand;
+            hrs.child_strands_per_guide = hr->child_strands_per_guide;
+            hrs.spline_subdivisions = hr->spline_subdivisions;
+            hrs.strand_length = hr->strand_length;
+            hrs.use_gpu_compute = hr->use_gpu_compute;
+            hrs.visible = hr->visible;
+            hrs.cast_shadows = hr->cast_shadows;
+            hrs.enabled = hr->enabled;
+            if (hooks.capture_hair_state) {
+                hooks.capture_hair_state(e, hrs);
+            }
+            snap.hair = std::move(hrs);
+        }
+
         save.entities.push_back(std::move(snap));
     }
 
@@ -3515,6 +3902,8 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
     world.each<ecs::NavAgentComponent>([&](ecs::Entity e, const ecs::NavAgentComponent&) { index_live(e); });
     world.each<ecs::ScriptComponent>([&](ecs::Entity e, const ecs::ScriptComponent&) { index_live(e); });
     world.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) { index_live(e); });
+    world.each<ecs::ClothComponent>([&](ecs::Entity e, const ecs::ClothComponent&) { index_live(e); });
+    world.each<ecs::HairComponent>([&](ecs::Entity e, const ecs::HairComponent&) { index_live(e); });
 
     if (entity_map) {
         for (const auto& [eid, ent] : entity_map->by_id) {
@@ -3639,6 +4028,12 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
         }
         if (!se.ai_agent && world.has<ecs::AiAgentComponent>(target)) {
             world.remove_component<ecs::AiAgentComponent>(target);
+        }
+        if (!se.cloth && world.has<ecs::ClothComponent>(target)) {
+            world.remove_component<ecs::ClothComponent>(target);
+        }
+        if (!se.hair && world.has<ecs::HairComponent>(target)) {
+            world.remove_component<ecs::HairComponent>(target);
         }
 
         if (se.has_mesh_renderer) {
@@ -3841,15 +4236,70 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             ai.enabled = se.ai_agent->enabled;
             world.add_component(target, ai);
         }
+
+        if (se.cloth) {
+            ecs::ClothComponent cl{};
+            if (const auto* prev_cl = world.get<ecs::ClothComponent>(target)) {
+                cl = *prev_cl;
+            }
+            cl.cols = se.cloth->cols;
+            cl.rows = se.cloth->rows;
+            cl.width = se.cloth->width;
+            cl.height = se.cloth->height;
+            cl.bottom_width = se.cloth->bottom_width;
+            cl.pin_mode = se.cloth->pin_mode;
+            cl.use_gpu_compute = se.cloth->use_gpu_compute;
+            cl.visible = se.cloth->visible;
+            cl.cast_shadows = se.cloth->cast_shadows;
+            cl.enabled = se.cloth->enabled;
+            ++cl.gpu_state_revision;
+            world.add_component(target, std::move(cl));
+        }
+
+        if (se.hair) {
+            ecs::HairComponent hr{};
+            if (const auto* prev_hr = world.get<ecs::HairComponent>(target)) {
+                hr = *prev_hr;
+            }
+            hr.guide_strand_count = se.hair->guide_strand_count;
+            hr.points_per_strand = se.hair->points_per_strand;
+            hr.child_strands_per_guide = se.hair->child_strands_per_guide;
+            hr.spline_subdivisions = se.hair->spline_subdivisions;
+            hr.strand_length = se.hair->strand_length;
+            hr.use_gpu_compute = se.hair->use_gpu_compute;
+            hr.visible = se.hair->visible;
+            hr.cast_shadows = se.hair->cast_shadows;
+            hr.enabled = se.hair->enabled;
+            ++hr.gpu_state_revision;
+            world.add_component(target, std::move(hr));
+        }
     }
 
-    // 2b. Restore AI subsystem runtime state (Blackboard/BT/Perception) now that all saved entities exist.
+    // 2b. Restore AI & Cloth/Hair runtime state now that all saved entities exist.
     if (hooks.restore_ai_state) {
         for (const SaveEntitySnapshot& se : save.entities) {
             if (!se.ai_agent) continue;
             auto it = restored_by_id.find(se.id);
             if (it != restored_by_id.end()) {
                 hooks.restore_ai_state(it->second, *se.ai_agent);
+            }
+        }
+    }
+    if (hooks.restore_cloth_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.cloth) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                hooks.restore_cloth_state(it->second, *se.cloth);
+            }
+        }
+    }
+    if (hooks.restore_hair_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.hair) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                hooks.restore_hair_state(it->second, *se.hair);
             }
         }
     }

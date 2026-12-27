@@ -54,6 +54,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_render
             stratum_scene
             stratum_ui
+            stratum_animation
     )
 
     add_test(NAME test_render COMMAND test_render)

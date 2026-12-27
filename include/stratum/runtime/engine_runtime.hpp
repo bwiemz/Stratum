@@ -63,6 +63,7 @@ struct RuntimeConfig {
     render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
+    bool enable_cloth_hair = false;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 
@@ -316,6 +317,7 @@ private:
 
     void unload_active_scene() noexcept;
     void ensure_owned_asset_database(const std::filesystem::path& dir_or_file);
+    void sync_world_cloth_meshes();
     [[nodiscard]] Result<StagedSubsystems> stage_scene_subsystems(
         const scene::SceneDocument& doc,
         const std::filesystem::path& base_dir,

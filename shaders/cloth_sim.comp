@@ -1,0 +1,718 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuClothParticle {
+    vec4 pos_inv_mass;    // xyz = world_pos, w = inv_mass
+    vec4 prev_pos_pad;    // xyz = prev_pos
+    vec4 vel_pad;         // xyz = velocity
+    vec4 pin_target_bone; // xyz = pin_target, w = uintBitsToFloat(bone_idx or 0xFFFFFFFF)
+};
+
+struct GpuClothVertexMeta {
+    vec4 local_pin_uv;    // xyz = bone_local_offset, w = uintBitsToFloat(uv_packed)
+    uvec4 tri_tether;     // x = tri_offset, y = tri_count, z = tether_anchor (or 0xFFFFFFFF), w = floatBitsToUint(tether_max_dist)
+};
+
+struct GpuClothStretch {
+    uint i0;
+    uint i1;
+    uint active_flag;
+    uint pad0;
+    float rest_length;
+    float compliance;
+    float lambda;
+    float pad1;
+};
+
+struct GpuClothBend {
+    uint i0;
+    uint i1;
+    uint i2;
+    uint i3;
+    float rest_angle;
+    float compliance;
+    float lambda;
+    float active_flag;
+};
+
+struct GpuClothCollider {
+    vec4 center_a_radius; // xyz = center_a, w = radius
+    vec4 center_b_margin; // xyz = center_b, w = margin
+    vec4 normal_offset;   // xyz = normal, w = plane_offset
+    vec4 type_friction;   // x = type (0=sphere, 1=capsule, 2=plane), y = friction
+};
+
+layout(std140, set = 0, binding = 0) uniform ClothSimUBO {
+    mat4 inv_entity_world;
+    vec4 gravity_dt;    // xyz = gravity, w = h
+    vec4 wind_turb;     // xyz = base_wind, w = turbulence
+    vec4 aero_params;   // x = drag, y = lift, z = damp_factor, w = sim_time
+    vec4 cloth_params;  // x = friction, y = half_thickness, z = self_coll_thickness, w = tear_thresh
+    uvec4 counts0;      // x = vertex_count, y = triangle_count, z = collider_count, w = stretch_count
+    uvec4 counts1;      // x = dst_vertex_offset, y = bend_count, z = bone_count, w = enable_tearing
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer ParticleBuffer {
+    GpuClothParticle particles[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VertexMetaBuffer {
+    GpuClothVertexMeta vtx_meta[];
+};
+
+layout(std430, set = 0, binding = 3) buffer StretchBuffer {
+    GpuClothStretch stretches[];
+};
+
+layout(std430, set = 0, binding = 4) buffer BendBuffer {
+    GpuClothBend bends[];
+};
+
+layout(std430, set = 0, binding = 5) buffer TriangleBuffer {
+    uvec4 triangles[]; // xyz = i0,i1,i2, w = torn
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer VtxTriIndicesBuffer {
+    uint vtx_tri_indices[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer ColliderBuffer {
+    GpuClothCollider colliders[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer BoneMatrixBuffer {
+    mat4 bone_matrices[];
+};
+
+layout(std430, set = 0, binding = 9) writeonly buffer OutPackedVertexWords {
+    uint out_packed_words[];
+};
+
+layout(push_constant) uniform ClothPC {
+    uint phase;
+    uint batch_offset;
+    uint batch_count;
+    float step_sim_time;
+} pc;
+
+const float PI = 3.14159265359;
+const float kMaxAeroRelSpeed = 80.0;
+const float kMaxAeroAccel = 220.0;
+const float kMaxParticleSpeed = 60.0;
+
+shared vec4 s_sc_pos[64];
+
+vec3 safe_normalize(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    if (l2 <= 1e-12 || isnan(l2) || isinf(l2)) {
+        return fb;
+    }
+    return v * inversesqrt(l2);
+}
+
+vec3 eval_cloth_wind(vec3 p, float t, vec3 base_wind, float turb) {
+    if (turb <= 1e-6) {
+        return base_wind;
+    }
+    float wx = sin(t * 2.7 + p.x * 0.9 + p.y * 0.6) +
+               0.5 * cos(t * 5.3 - p.z * 1.1 + p.x * 0.7);
+    float wy = 0.35 * sin(t * 3.4 + p.z * 1.2 - p.y * 0.8);
+    float wz = cos(t * 2.3 + p.x * 1.05 - p.z * 0.85) +
+               0.45 * sin(t * 4.7 + p.y * 1.1);
+    return base_wind + vec3(wx, wy, wz) * turb;
+}
+
+float wrap_angle_pi(float a) {
+    float two_pi = 2.0 * PI;
+    while (a > PI) a -= two_pi;
+    while (a < -PI) a += two_pi;
+    return a;
+}
+
+uint encode_oct_snorm16x2(vec3 v) {
+    vec3 n = safe_normalize(v, vec3(0.0, 0.0, 1.0));
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 e = n.xy / max(l1, 1e-8);
+    if (n.z < 0.0) {
+        vec2 s = vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);
+        e = (1.0 - abs(e.yx)) * s;
+    }
+    return packSnorm2x16(clamp(e, vec2(-1.0), vec2(1.0)));
+}
+
+void write_packed_vertex(uint vtx_idx, vec3 pos, vec3 nrm, vec3 tan, uint uv_packed) {
+    uint base = vtx_idx * 6u;
+    out_packed_words[base + 0u] = floatBitsToUint(pos.x);
+    out_packed_words[base + 1u] = floatBitsToUint(pos.y);
+    out_packed_words[base + 2u] = floatBitsToUint(pos.z);
+    out_packed_words[base + 3u] = encode_oct_snorm16x2(nrm);
+    out_packed_words[base + 4u] = encode_oct_snorm16x2(tan);
+    out_packed_words[base + 5u] = uv_packed;
+}
+
+// Phase 0: Update bone pins + gather aerodynamic drag/lift + symplectic prediction
+void phase_predict(uint i) {
+    if (i >= ubo.counts0.x) return;
+
+    GpuClothParticle pt = particles[i];
+    GpuClothVertexMeta meta = vtx_meta[i];
+    float h = ubo.gravity_dt.w;
+    float w = pt.pos_inv_mass.w;
+
+    // Update live skinned bone attachment pin if bound
+    uint bone_idx = floatBitsToUint(pt.pin_target_bone.w);
+    vec3 pin_target = pt.pin_target_bone.xyz;
+    if (bone_idx != 0xFFFFFFFFu && bone_idx < ubo.counts1.z) {
+        pin_target = (bone_matrices[bone_idx] * vec4(meta.local_pin_uv.xyz, 1.0)).xyz;
+        pt.pin_target_bone.xyz = pin_target;
+    }
+
+    vec3 pos = pt.pos_inv_mass.xyz;
+    vec3 vel = pt.vel_pad.xyz;
+
+    if (w <= 0.0) {
+        pt.prev_pos_pad.xyz = pos;
+        pt.pos_inv_mass.xyz = pin_target;
+        pt.vel_pad.xyz = vec3(0.0);
+        particles[i] = pt;
+        return;
+    }
+
+    // Gather-style aerodynamic drag + lift over incident non-torn triangles (matches CPU ClothSim)
+    vec3 base_wind = ubo.wind_turb.xyz;
+    float turb = max(ubo.wind_turb.w, 0.0);
+    float c_drag = max(ubo.aero_params.x, 0.0);
+    float c_lift = max(ubo.aero_params.y, 0.0);
+    if ((dot(base_wind, base_wind) > 1e-10 || turb > 1e-6) && (c_drag > 1e-6 || c_lift > 1e-6)) {
+        vec3 f_total = vec3(0.0);
+        uint t_off = meta.tri_tether.x;
+        uint t_cnt = meta.tri_tether.y;
+        for (uint k = 0u; k < t_cnt; ++k) {
+            uvec4 tri = triangles[vtx_tri_indices[t_off + k]];
+            if (tri.w != 0u) continue;
+            vec3 p0 = particles[tri.x].pos_inv_mass.xyz;
+            vec3 p1 = particles[tri.y].pos_inv_mass.xyz;
+            vec3 p2 = particles[tri.z].pos_inv_mass.xyz;
+            vec3 c = cross(p1 - p0, p2 - p0);
+            float dbl_area = length(c);
+            if (dbl_area <= 1e-7 || isnan(dbl_area) || isinf(dbl_area)) continue;
+            float area = 0.5 * dbl_area;
+            vec3 nrm = c / dbl_area;
+
+            vec3 tri_center = (p0 + p1 + p2) * (1.0 / 3.0);
+            vec3 tri_vel = (particles[tri.x].vel_pad.xyz +
+                            particles[tri.y].vel_pad.xyz +
+                            particles[tri.z].vel_pad.xyz) * (1.0 / 3.0);
+            vec3 wind = eval_cloth_wind(tri_center, pc.step_sim_time, base_wind, turb);
+            vec3 v_rel = wind - tri_vel;
+            float rel_speed = length(v_rel);
+            if (rel_speed <= 1e-5 || isnan(rel_speed) || isinf(rel_speed)) continue;
+            if (rel_speed > kMaxAeroRelSpeed) {
+                v_rel *= (kMaxAeroRelSpeed / rel_speed);
+                rel_speed = kMaxAeroRelSpeed;
+            }
+            float vn = dot(v_rel, nrm);
+            vec3 v_tan = v_rel - nrm * vn;
+            float vt_len = length(v_tan);
+            vec3 f_drag = nrm * (c_drag * vn * rel_speed * area * 0.5) +
+                          v_tan * (c_drag * 0.14 * rel_speed * area * 0.5);
+            vec3 f_lift = nrm * (c_lift * vn * vt_len * area * 0.5);
+            f_total += (f_drag + f_lift) * (1.0 / 3.0);
+        }
+        vec3 acc = f_total * w;
+        float a_len = length(acc);
+        if (!isnan(a_len) && !isinf(a_len) && a_len > 1e-8) {
+            if (a_len > kMaxAeroAccel) {
+                acc *= (kMaxAeroAccel / a_len);
+            }
+            vel += acc * h;
+        }
+    }
+
+    vec3 v_new = (vel + ubo.gravity_dt.xyz * h) * ubo.aero_params.z;
+    float sp = length(v_new);
+    if (isnan(sp) || isinf(sp)) {
+        v_new = vec3(0.0);
+    } else if (sp > kMaxParticleSpeed) {
+        v_new *= (kMaxParticleSpeed / sp);
+    }
+
+    pt.prev_pos_pad.xyz = pos;
+    pt.vel_pad.xyz = v_new;
+    pt.pos_inv_mass.xyz = pos + v_new * h;
+    particles[i] = pt;
+}
+
+// Phase 1: Reset XPBD Lagrange multipliers for this substep
+void phase_reset_lambdas(uint i) {
+    if (i < ubo.counts0.w) {
+        stretches[i].lambda = 0.0;
+    }
+    if (i < ubo.counts1.y) {
+        bends[i].lambda = 0.0;
+    }
+}
+
+// Phase 2: Graph-colored XPBD stretch constraints (race-free)
+void phase_stretch_batch(uint local_idx) {
+    if (local_idx >= pc.batch_count) return;
+    uint ci = pc.batch_offset + local_idx;
+    GpuClothStretch sc = stretches[ci];
+    if (sc.active_flag == 0u) return;
+
+    vec4 p0w = particles[sc.i0].pos_inv_mass;
+    vec4 p1w = particles[sc.i1].pos_inv_mass;
+    float w0 = p0w.w;
+    float w1 = p1w.w;
+    float w_sum = w0 + w1;
+    if (w_sum <= 1e-12) return;
+
+    vec3 diff = p1w.xyz - p0w.xyz;
+    float dist = length(diff);
+    if (dist <= 1e-7 || isnan(dist) || isinf(dist)) return;
+
+    float h = ubo.gravity_dt.w;
+    float alpha_tilde = sc.compliance / max(h * h, 1e-12);
+    float C = dist - sc.rest_length;
+    float dl = (-C - alpha_tilde * sc.lambda) / (w_sum + alpha_tilde);
+    sc.lambda += dl;
+    stretches[ci].lambda = sc.lambda;
+
+    vec3 corr = diff * (dl / dist);
+    if (w0 > 0.0) {
+        particles[sc.i0].pos_inv_mass.xyz = p0w.xyz - corr * w0;
+    }
+    if (w1 > 0.0) {
+        particles[sc.i1].pos_inv_mass.xyz = p1w.xyz + corr * w1;
+    }
+}
+
+// Phase 3: Graph-colored XPBD dihedral bend constraints (Bridson/XPBD analytic gradients)
+void phase_bend_batch(uint local_idx) {
+    if (local_idx >= pc.batch_count) return;
+    uint ci = pc.batch_offset + local_idx;
+    GpuClothBend bc = bends[ci];
+    if (bc.active_flag < 0.5) return;
+
+    vec4 p0w = particles[bc.i0].pos_inv_mass;
+    vec4 p1w = particles[bc.i1].pos_inv_mass;
+    vec4 p2w = particles[bc.i2].pos_inv_mass;
+    vec4 p3w = particles[bc.i3].pos_inv_mass;
+    float w0 = p0w.w, w1 = p1w.w, w2 = p2w.w, w3 = p3w.w;
+    if (w0 + w1 + w2 + w3 <= 1e-12) return;
+
+    vec3 x0 = p0w.xyz, x1 = p1w.xyz, x2 = p2w.xyz, x3 = p3w.xyz;
+    vec3 e = x1 - x0;
+    float e_len = length(e);
+    if (e_len <= 1e-6) return;
+
+    vec3 c1 = cross(e, x2 - x0);
+    vec3 c2 = cross(x3 - x0, e);
+    float a1 = length(c1);
+    float a2 = length(c2);
+    if (a1 <= 1e-6 || a2 <= 1e-6) return;
+
+    vec3 n1 = c1 / a1;
+    vec3 n2 = c2 / a2;
+    vec3 e_hat = e / e_len;
+
+    float cos_phi = clamp(dot(n1, n2), -1.0, 1.0);
+    float sin_phi = dot(cross(n2, n1), e_hat);
+    float phi = atan(sin_phi, cos_phi);
+    float C = wrap_angle_pi(phi - bc.rest_angle);
+    if (abs(C) <= 1e-6) return;
+
+    float inv_e_a1 = 1.0 / (e_len * a1);
+    float inv_e_a2 = 1.0 / (e_len * a2);
+    vec3 g2 = n1 * (e_len / a1);
+    vec3 g3 = n2 * (e_len / a2);
+    vec3 g0 = n1 * (-dot(x1 - x2, e) * inv_e_a1) + n2 * (-dot(x1 - x3, e) * inv_e_a2);
+    vec3 g1 = n1 * (-dot(x2 - x0, e) * inv_e_a1) + n2 * (-dot(x3 - x0, e) * inv_e_a2);
+
+    float denom_grad = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
+    if (denom_grad <= 1e-12 || isnan(denom_grad) || isinf(denom_grad)) return;
+
+    float h = ubo.gravity_dt.w;
+    float alpha_tilde = bc.compliance / max(h * h, 1e-12);
+    float dl = (-C - alpha_tilde * bc.lambda) / (denom_grad + alpha_tilde);
+    if (isnan(dl) || isinf(dl)) return;
+    bc.lambda += dl;
+    bends[ci].lambda = bc.lambda;
+
+    float max_corr = 0.08 * e_len;
+    if (w0 > 0.0) {
+        vec3 dx = g0 * (w0 * dl);
+        float dlen = length(dx);
+        if (dlen > max_corr) dx *= (max_corr / dlen);
+        particles[bc.i0].pos_inv_mass.xyz = x0 + dx;
+    }
+    if (w1 > 0.0) {
+        vec3 dx = g1 * (w1 * dl);
+        float dlen = length(dx);
+        if (dlen > max_corr) dx *= (max_corr / dlen);
+        particles[bc.i1].pos_inv_mass.xyz = x1 + dx;
+    }
+    if (w2 > 0.0) {
+        vec3 dx = g2 * (w2 * dl);
+        float dlen = length(dx);
+        if (dlen > max_corr) dx *= (max_corr / dlen);
+        particles[bc.i2].pos_inv_mass.xyz = x2 + dx;
+    }
+    if (w3 > 0.0) {
+        vec3 dx = g3 * (w3 * dl);
+        float dlen = length(dx);
+        if (dlen > max_corr) dx *= (max_corr / dlen);
+        particles[bc.i3].pos_inv_mass.xyz = x3 + dx;
+    }
+}
+
+// Phase 4: Long-range tethers + Sphere/Capsule/Plane colliders with friction + pin enforcement
+void phase_tethers_and_colliders(uint i) {
+    if (i >= ubo.counts0.x) return;
+
+    GpuClothParticle pt = particles[i];
+    if (pt.pos_inv_mass.w <= 0.0) {
+        particles[i].pos_inv_mass.xyz = pt.pin_target_bone.xyz;
+        return;
+    }
+
+    vec3 p = pt.pos_inv_mass.xyz;
+    vec3 prev = pt.prev_pos_pad.xyz;
+
+    // Tether constraint (unless tearing enabled, bit 0 of ubo.counts1.w)
+    GpuClothVertexMeta meta = vtx_meta[i];
+    if ((ubo.counts1.w & 1u) == 0u && meta.tri_tether.z != 0xFFFFFFFFu) {
+        vec3 anchor = particles[meta.tri_tether.z].pos_inv_mass.xyz;
+        float max_d = uintBitsToFloat(meta.tri_tether.w);
+        vec3 diff = p - anchor;
+        float dist = length(diff);
+        if (dist > max_d && dist > 1e-6) {
+            p = anchor + diff * (max_d / dist);
+        }
+    }
+
+    uint col_count = ubo.counts0.z;
+    for (uint c = 0u; c < col_count; ++c) {
+        GpuClothCollider col = colliders[c];
+        float eff_r = col.center_a_radius.w + col.center_b_margin.w;
+        float mu = clamp(col.type_friction.y * ubo.cloth_params.x, 0.0, 1.0);
+        uint ctype = uint(col.type_friction.x + 0.5);
+        bool hit = false;
+        vec3 nrm = vec3(0.0, 1.0, 0.0);
+        float pen = 0.0;
+
+        if (ctype == 0u) {
+            vec3 d = p - col.center_a_radius.xyz;
+            float dist = length(d);
+            if (dist < eff_r) {
+                hit = true;
+                nrm = (dist > 1e-6) ? (d / dist) : vec3(0.0, 1.0, 0.0);
+                pen = eff_r - dist;
+                p = col.center_a_radius.xyz + nrm * eff_r;
+            }
+        } else if (ctype == 1u) {
+            vec3 a = col.center_a_radius.xyz;
+            vec3 b = col.center_b_margin.xyz;
+            vec3 ab = b - a;
+            float ab2 = dot(ab, ab);
+            float t = (ab2 > 1e-10) ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0;
+            vec3 closest = a + ab * t;
+            vec3 d = p - closest;
+            float dist = length(d);
+            if (dist < eff_r) {
+                hit = true;
+                nrm = (dist > 1e-6) ? (d / dist) : vec3(0.0, 1.0, 0.0);
+                pen = eff_r - dist;
+                p = closest + nrm * eff_r;
+            }
+        } else if (ctype == 2u) {
+            vec3 pn = safe_normalize(col.normal_offset.xyz, vec3(0.0, 1.0, 0.0));
+            float sd = dot(p, pn) - col.normal_offset.w;
+            if (sd < col.center_b_margin.w) {
+                hit = true;
+                nrm = pn;
+                pen = col.center_b_margin.w - sd;
+                p = p + pn * pen;
+            }
+        }
+
+        if (hit && mu > 0.0) {
+            vec3 disp = p - prev;
+            vec3 disp_tan = disp - nrm * dot(disp, nrm);
+            float tl = length(disp_tan);
+            if (tl > 1e-7) {
+                float max_f = mu * pen;
+                float sc = (tl <= max_f) ? 1.0 : (max_f / tl);
+                p -= disp_tan * sc;
+            }
+        }
+    }
+
+    particles[i].pos_inv_mass.xyz = p;
+}
+
+// Phase 5: Derive XPBD velocity from corrected position
+void phase_velocity_update(uint i) {
+    if (i >= ubo.counts0.x) return;
+    GpuClothParticle pt = particles[i];
+    if (pt.pos_inv_mass.w <= 0.0) {
+        particles[i].pos_inv_mass.xyz = pt.pin_target_bone.xyz;
+        particles[i].vel_pad.xyz = vec3(0.0);
+        return;
+    }
+    float inv_h = 1.0 / max(ubo.gravity_dt.w, 1e-6);
+    vec3 v = (pt.pos_inv_mass.xyz - pt.prev_pos_pad.xyz) * inv_h;
+    float sp = length(v);
+    if (isnan(sp) || isinf(sp)) {
+        particles[i].pos_inv_mass.xyz = pt.prev_pos_pad.xyz;
+        v = vec3(0.0);
+    } else if (sp > kMaxParticleSpeed) {
+        v *= (kMaxParticleSpeed / sp);
+    }
+    particles[i].vel_pad.xyz = v;
+}
+
+// Phase 6 helper: compute smooth area-weighted vertex normal/tangent from non-torn incident triangles
+void compute_vertex_local_frame(uint i, out vec3 local_p, out vec3 local_n, out vec3 local_t, out uint uv_packed) {
+    GpuClothVertexMeta meta = vtx_meta[i];
+    vec3 n_accum = vec3(0.0);
+    vec3 t_accum = vec3(0.0);
+    uint t_off = meta.tri_tether.x;
+    uint t_cnt = meta.tri_tether.y;
+    for (uint k = 0u; k < t_cnt; ++k) {
+        uvec4 tri = triangles[vtx_tri_indices[t_off + k]];
+        if (tri.w != 0u) continue;
+        vec3 p0 = particles[tri.x].pos_inv_mass.xyz;
+        vec3 p1 = particles[tri.y].pos_inv_mass.xyz;
+        vec3 p2 = particles[tri.z].pos_inv_mass.xyz;
+        vec3 e1 = p1 - p0;
+        vec3 e2 = p2 - p0;
+        n_accum += cross(e1, e2);
+
+        vec2 uv0 = unpackHalf2x16(floatBitsToUint(vtx_meta[tri.x].local_pin_uv.w));
+        vec2 uv1 = unpackHalf2x16(floatBitsToUint(vtx_meta[tri.y].local_pin_uv.w));
+        vec2 uv2 = unpackHalf2x16(floatBitsToUint(vtx_meta[tri.z].local_pin_uv.w));
+        float du1 = uv1.x - uv0.x;
+        float dv1 = uv1.y - uv0.y;
+        float du2 = uv2.x - uv0.x;
+        float dv2 = uv2.y - uv0.y;
+        float det = du1 * dv2 - du2 * dv1;
+        if (abs(det) > 1e-8) {
+            t_accum += (e1 * dv2 - e2 * dv1) / det;
+        } else {
+            t_accum += e1;
+        }
+    }
+
+    vec3 world_n = safe_normalize(n_accum, vec3(0.0, 0.0, 1.0));
+    vec3 ortho_t = t_accum - world_n * dot(t_accum, world_n);
+    if (dot(ortho_t, ortho_t) <= 1e-10) {
+        vec3 ref = (abs(world_n.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        ortho_t = cross(ref, world_n);
+    }
+    vec3 world_t = safe_normalize(ortho_t, vec3(1.0, 0.0, 0.0));
+
+    vec3 world_p = particles[i].pos_inv_mass.xyz;
+    local_p = (ubo.inv_entity_world * vec4(world_p, 1.0)).xyz;
+    mat3 inv_rot = mat3(ubo.inv_entity_world);
+    local_n = safe_normalize(inv_rot * world_n, vec3(0.0, 0.0, 1.0));
+    local_t = safe_normalize(inv_rot * world_t, vec3(1.0, 0.0, 0.0));
+    uv_packed = floatBitsToUint(meta.local_pin_uv.w);
+}
+
+// Phase 6: Smooth area-weighted normal recomputation + shared two-sided PackedVertex output (non-tearing)
+void phase_pack_vertices(uint i) {
+    uint n = ubo.counts0.x;
+    if (i >= n) return;
+
+    vec3 local_p, local_n, local_t;
+    uint uv_packed;
+    compute_vertex_local_frame(i, local_p, local_n, local_t, uv_packed);
+
+    float half_t = max(ubo.cloth_params.y, 0.0005);
+    uint dst_base = ubo.counts1.x;
+
+    write_packed_vertex(dst_base + i,     local_p + local_n * half_t,  local_n, local_t, uv_packed);
+    write_packed_vertex(dst_base + n + i, local_p - local_n * half_t, -local_n, local_t, uv_packed);
+}
+
+// Phase 7: Shared-memory tiled race-free Jacobi self-collision separation (non-neighbor vertices)
+// Uniform control flow around barrier() so all 64 workgroup lanes synchronize cleanly.
+void phase_self_collision_gather(uint i) {
+    uint n = ubo.counts0.x;
+    uint lid = gl_LocalInvocationID.x;
+    bool valid = (i < n);
+    vec3 pi = valid ? particles[i].pos_inv_mass.xyz : vec3(0.0);
+    float wi = valid ? particles[i].pos_inv_mass.w : 0.0;
+    float thickness = max(ubo.cloth_params.z, 1e-4);
+    float thick2 = thickness * thickness;
+    uint t_off = valid ? vtx_meta[i].tri_tether.x : 0u;
+    uint t_cnt = valid ? vtx_meta[i].tri_tether.y : 0u;
+
+    vec3 total_corr = vec3(0.0);
+    uint hit_cnt = 0u;
+    for (uint base = 0u; base < n; base += 64u) {
+        uint idx = base + lid;
+        s_sc_pos[lid] = (idx < n) ? particles[idx].pos_inv_mass : vec4(1e20, 1e20, 1e20, 0.0);
+        barrier();
+
+        if (valid && wi > 0.0) {
+            uint tile_end = min(64u, n - base);
+            for (uint k = 0u; k < tile_end; ++k) {
+                uint j = base + k;
+                if (j == i) continue;
+                vec4 pjw = s_sc_pos[k];
+                float w_sum = wi + pjw.w;
+                if (w_sum <= 1e-12) continue;
+                vec3 diff = pjw.xyz - pi;
+                float d2 = dot(diff, diff);
+                if (d2 >= thick2) continue;
+
+                // Topological neighbors share an incident triangle with vertex i
+                bool neighbor = false;
+                for (uint ti = 0u; ti < t_cnt; ++ti) {
+                    uvec4 tri = triangles[vtx_tri_indices[t_off + ti]];
+                    if (tri.x == j || tri.y == j || tri.z == j) {
+                        neighbor = true;
+                        break;
+                    }
+                }
+                if (neighbor) continue;
+
+                float dist = sqrt(d2);
+                vec3 dir = (dist > 1e-6) ? (diff / dist) : vec3(0.0, 1.0, 0.0);
+                float corr = (thickness - dist) * (wi / w_sum);
+                total_corr -= dir * corr;
+                ++hit_cnt;
+            }
+        }
+        barrier();
+    }
+
+    if (valid) {
+        if (hit_cnt > 0u) {
+            float scale = (hit_cnt > 1u) ? inversesqrt(float(hit_cnt)) : 1.0;
+            vec3 d = total_corr * scale;
+            float dl = length(d);
+            if (dl > thickness) d *= (thickness / dl);
+            particles[i].vel_pad.xyz = d;
+        } else {
+            particles[i].vel_pad.xyz = vec3(0.0);
+        }
+    }
+}
+
+// Phase 8: Apply self-collision delta and re-project colliders + pins (matches CPU ClothSim::step)
+void phase_self_collision_apply(uint i) {
+    if (i >= ubo.counts0.x) return;
+    if (particles[i].pos_inv_mass.w > 0.0) {
+        particles[i].pos_inv_mass.xyz += particles[i].vel_pad.xyz;
+    }
+    phase_tethers_and_colliders(i);
+}
+
+// Phase 9: Stress-based tearing evaluation on stretch constraints + incident triangle marking
+void phase_eval_tearing_stretch(uint ci) {
+    if (ci >= ubo.counts0.w) return;
+    GpuClothStretch sc = stretches[ci];
+    if (sc.active_flag == 0u || sc.rest_length <= 1e-6) return;
+    float thresh = max(ubo.cloth_params.w, 1.05);
+    float dist = length(particles[sc.i1].pos_inv_mass.xyz - particles[sc.i0].pos_inv_mass.xyz);
+    if (dist > sc.rest_length * thresh) {
+        stretches[ci].active_flag = 0u;
+        GpuClothVertexMeta meta = vtx_meta[sc.i0];
+        uint t_off = meta.tri_tether.x;
+        uint t_cnt = meta.tri_tether.y;
+        for (uint k = 0u; k < t_cnt; ++k) {
+            uint ti = vtx_tri_indices[t_off + k];
+            uvec4 tri = triangles[ti];
+            bool has0 = (tri.x == sc.i0 || tri.y == sc.i0 || tri.z == sc.i0);
+            bool has1 = (tri.x == sc.i1 || tri.y == sc.i1 || tri.z == sc.i1);
+            if (has0 && has1) {
+                atomicExchange(triangles[ti].w, 1u);
+            }
+        }
+    }
+}
+
+// Phase 10: Disable dihedral bend constraints whose shared edge belongs to a torn triangle
+void phase_eval_tearing_bend(uint bi) {
+    if (bi >= ubo.counts1.y) return;
+    GpuClothBend bc = bends[bi];
+    if (bc.active_flag < 0.5) return;
+    GpuClothVertexMeta meta = vtx_meta[bc.i0];
+    uint t_off = meta.tri_tether.x;
+    uint t_cnt = meta.tri_tether.y;
+    for (uint k = 0u; k < t_cnt; ++k) {
+        uvec4 tri = triangles[vtx_tri_indices[t_off + k]];
+        if (tri.w == 0u) continue;
+        bool has0 = (tri.x == bc.i0 || tri.y == bc.i0 || tri.z == bc.i0);
+        bool has1 = (tri.x == bc.i1 || tri.y == bc.i1 || tri.z == bc.i1);
+        if (has0 && has1) {
+            bends[bi].active_flag = 0.0;
+            return;
+        }
+    }
+}
+
+// Phase 11: Per-triangle unshared two-sided PackedVertex output for tearing cloths
+// (collapses torn triangles to zero-area degenerate vertices cleanly for PBR, Shadow & RT BLAS refit)
+void phase_pack_tearing_triangles(uint t) {
+    if (t >= ubo.counts0.y) return;
+    uvec4 tri = triangles[t];
+    uint dst_base = ubo.counts1.x + t * 6u;
+    if (tri.w != 0u) {
+        vec3 lp0 = (ubo.inv_entity_world * vec4(particles[tri.x].pos_inv_mass.xyz, 1.0)).xyz;
+        uint uv0 = floatBitsToUint(vtx_meta[tri.x].local_pin_uv.w);
+        for (uint k = 0u; k < 6u; ++k) {
+            write_packed_vertex(dst_base + k, lp0, vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), uv0);
+        }
+        return;
+    }
+
+    vec3 lp0, ln0, lt0, lp1, ln1, lt1, lp2, ln2, lt2;
+    uint uv0, uv1, uv2;
+    compute_vertex_local_frame(tri.x, lp0, ln0, lt0, uv0);
+    compute_vertex_local_frame(tri.y, lp1, ln1, lt1, uv1);
+    compute_vertex_local_frame(tri.z, lp2, ln2, lt2, uv2);
+
+    float half_t = max(ubo.cloth_params.y, 0.0005);
+    // Front face (i0, i1, i2)
+    write_packed_vertex(dst_base + 0u, lp0 + ln0 * half_t,  ln0, lt0, uv0);
+    write_packed_vertex(dst_base + 1u, lp1 + ln1 * half_t,  ln1, lt1, uv1);
+    write_packed_vertex(dst_base + 2u, lp2 + ln2 * half_t,  ln2, lt2, uv2);
+    // Back face (i0, i2, i1)
+    write_packed_vertex(dst_base + 3u, lp0 - ln0 * half_t, -ln0, lt0, uv0);
+    write_packed_vertex(dst_base + 4u, lp2 - ln2 * half_t, -ln2, lt2, uv2);
+    write_packed_vertex(dst_base + 5u, lp1 - ln1 * half_t, -ln1, lt1, uv1);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (pc.phase == 0u) {
+        phase_predict(gid);
+    } else if (pc.phase == 1u) {
+        phase_reset_lambdas(gid);
+    } else if (pc.phase == 2u) {
+        phase_stretch_batch(gid);
+    } else if (pc.phase == 3u) {
+        phase_bend_batch(gid);
+    } else if (pc.phase == 4u) {
+        phase_tethers_and_colliders(gid);
+    } else if (pc.phase == 5u) {
+        phase_velocity_update(gid);
+    } else if (pc.phase == 6u) {
+        phase_pack_vertices(gid);
+    } else if (pc.phase == 7u) {
+        phase_self_collision_gather(gid);
+    } else if (pc.phase == 8u) {
+        phase_self_collision_apply(gid);
+    } else if (pc.phase == 9u) {
+        phase_eval_tearing_stretch(gid);
+    } else if (pc.phase == 10u) {
+        phase_eval_tearing_bend(gid);
+    } else if (pc.phase == 11u) {
+        phase_pack_tearing_triangles(gid);
+    }
+}

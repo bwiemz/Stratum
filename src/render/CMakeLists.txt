@@ -36,6 +36,7 @@ if(NOT STRATUM_NO_VULKAN)
         upscaler.cpp
         upscaler_ngx.cpp
         upscaler_fsr.cpp
+        cloth_hair_renderer.cpp
         renderer.cpp
     )
 
@@ -57,6 +58,7 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_lighting_core
             stratum_particles_core
             stratum_terrain_core
+            stratum_physics
             stratum_plugin
     )
     if(NOT WIN32)
@@ -160,6 +162,15 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "nonuniformEXT(" "min(63u, " _rt_gi_src "${_rt_gi_src}")
     file(WRITE "${_rt_gi_fallback_comp}" "${_rt_gi_src}")
 
+    set(_hair_frag "${CMAKE_SOURCE_DIR}/shaders/hair_strand.frag")
+    set(_hair_base_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/hair_strand_base.frag")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_hair_frag}")
+    file(READ "${_hair_frag}" _hair_src)
+    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _hair_base "${_hair_src}")
+    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _hair_base "${_hair_base}")
+    string(REGEX REPLACE "//HAIR_NEXTGEN_OUTPUTS_BEGIN.*//HAIR_NEXTGEN_OUTPUTS_END" "" _hair_base "${_hair_base}")
+    file(WRITE "${_hair_base_frag}" "${_hair_base}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -223,6 +234,12 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/upscale_prepare.comp"
             "${CMAKE_SOURCE_DIR}/shaders/upscale_accumulate.comp"
             "${CMAKE_SOURCE_DIR}/shaders/upscale_rcas.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/cloth_sim.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/hair_sim.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/hair_strand.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/hair_strand.frag"
+            "${_hair_base_frag}"
+            "${CMAKE_SOURCE_DIR}/shaders/hair_shadow.vert"
             "${CMAKE_SOURCE_DIR}/shaders/tonemap.comp"
         HEADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated/stratum_shaders.hpp"
         NAMESPACE stratum::render::shaders

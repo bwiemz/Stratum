@@ -327,6 +327,13 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    if (config_.enable_cloth_hair) {
+        if (auto st = sync_cloth_hair_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -2959,6 +2966,7 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
     h = hash_combine(h, config_.csm_shadow_map_size);
     const bool rt_ready = config_.enable_ray_tracing && rt_renderer_.is_initialized();
     const bool up_ready = config_.enable_upscaling && upscaler_manager_.is_initialized();
+    const bool ch_ready = config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized();
     const uint64_t flags =
         (config_.enable_bindless_textures ? 1ULL : 0ULL) |
         (config_.enable_meshlets ? 2ULL : 0ULL) |
@@ -2977,7 +2985,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         ((rt_ready && config_.rt_shadows && rt_renderer_.has_ray_query()) ? 16384ULL : 0ULL) |
         ((rt_ready && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline()) ? 32768ULL : 0ULL) |
         ((rt_ready && config_.rt_gi && rt_renderer_.has_ray_query()) ? 65536ULL : 0ULL) |
-        (up_ready ? 131072ULL : 0ULL);
+        (up_ready ? 131072ULL : 0ULL) |
+        (ch_ready ? 262144ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -3462,6 +3471,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
                     fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
             }
+            if (fr.submitted_sun_cast_shadows && config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+                cloth_hair_renderer_.record_hair_shadow_draws(
+                    cmd, fr.slot_index, fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
+            }
             vk.cmd_end_rendering(cmd);
             vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
         });
@@ -3531,6 +3544,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                             cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
                             fr.submitted_csm_vp[c], csm_shadow_img_.width, csm_shadow_img_.height);
                     }
+                    if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+                        cloth_hair_renderer_.record_hair_shadow_draws(
+                            cmd, fr.slot_index, fr.submitted_csm_vp[c], csm_shadow_img_.width, csm_shadow_img_.height);
+                    }
                     vk.cmd_end_rendering(cmd);
                 }
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 19);
@@ -3593,6 +3610,15 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                                     item.first_index, item.vertex_offset, item.inst_idx);
                             }
                         }
+                    }
+                }
+                if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+                    for (const LocalShadowSlotDesc& sdesc : fr.submitted_local_shadows) {
+                        cloth_hair_renderer_.record_hair_shadow_draws(
+                            cmd, fr.slot_index, sdesc.view_proj,
+                            sdesc.tile_size, sdesc.tile_size,
+                            static_cast<int32_t>(sdesc.tile_x),
+                            static_cast<int32_t>(sdesc.tile_y));
                     }
                 }
                 vk.cmd_end_rendering(cmd);
@@ -3687,6 +3713,10 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     foliage_renderer_.record_shadow_draws(
                         cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
                         fr.submitted_jittered_vp, render_width_, render_height_);
+                }
+                if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+                    cloth_hair_renderer_.record_hair_shadow_draws(
+                        cmd, fr.slot_index, fr.submitted_jittered_vp, render_width_, render_height_);
                 }
                 vk.cmd_end_rendering(cmd);
             });
@@ -3923,6 +3953,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 foliage_renderer_.record_pbr_draws(
                     cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
                     fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
+                    hdr_img_.width, hdr_img_.height);
+            }
+            if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+                cloth_hair_renderer_.record_hair_draws(
+                    cmd, fr.slot_index, fr.pbr_nextgen_set, nextgen_pbr,
                     hdr_img_.width, hdr_img_.height);
             }
             vk.cmd_end_rendering(cmd);
@@ -4653,10 +4688,10 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
         }
     }
 
-    // Reserve dynamic skinning tail if skinning callback is registered
+    // Reserve dynamic vertex/descriptor tail if skinning OR Rank 31 cloth/hair is active
     uint32_t req_skin_slot_cap = 0;
     uint32_t req_skin_desc_cap = 0;
-    if (skinning_cb_ != nullptr) {
+    if (skinning_cb_ != nullptr || (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized())) {
         req_skin_slot_cap = std::max<uint32_t>({skinned_slot_vertex_cap_, min_skinned_verts, 16384u});
         req_skin_desc_cap = frames_[0].skinned_desc_capacity;
     }
@@ -5212,6 +5247,7 @@ Status Renderer::set_config(const RendererConfig& config) {
     if (auto st = sync_vt_renderer_state(); !st) return st;
     if (auto st = sync_rt_renderer_state(); !st) return st;
     if (auto st = sync_upscaler_state(); !st) return st;
+    if (auto st = sync_cloth_hair_state(); !st) return st;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
@@ -5228,7 +5264,8 @@ void Renderer::set_skinning_callback(SkinningCallback cb, void* user_data) noexc
 
 Result<SkinnedTargetSlice> Renderer::allocate_skinned_mesh_instance(uint64_t entity_packed,
                                                                     uint64_t base_mesh_asset_id,
-                                                                    uint32_t vertex_count) {
+                                                                    uint32_t vertex_count,
+                                                                    const Float4* bounds_sphere_override) {
     if (!initialized_ || vertex_count == 0) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skinned mesh slice request"));
     }
@@ -5255,8 +5292,15 @@ Result<SkinnedTargetSlice> Renderer::allocate_skinned_mesh_instance(uint64_t ent
 
     GpuMeshDesc desc = cpu_mesh_descs_[it->second];
     desc.vertex_offset = static_cast<int32_t>(vtx_offset);
-    // Conservative bounds expansion for dynamic skinned poses (1.5x radius)
-    desc.sphere[3] *= 1.5f;
+    if (bounds_sphere_override != nullptr) {
+        desc.sphere[0] = bounds_sphere_override->x;
+        desc.sphere[1] = bounds_sphere_override->y;
+        desc.sphere[2] = bounds_sphere_override->z;
+        desc.sphere[3] = bounds_sphere_override->w;
+    } else {
+        // Conservative bounds expansion for dynamic skinned poses (1.5x radius)
+        desc.sphere[3] *= 1.5f;
+    }
 
     auto* staging_descs = static_cast<GpuMeshDesc*>(fr.skinned_desc_staging_buf.alloc.mapped);
     staging_descs[active_skinning_desc_cursor_] = desc;
@@ -5743,6 +5787,38 @@ Status Renderer::sync_upscaler_state() {
     return {};
 }
 
+Status Renderer::sync_cloth_hair_state() {
+    if (config_.enable_cloth_hair) {
+        if (!cloth_hair_renderer_.is_initialized()) {
+            ClothHairRendererInit ch_init{};
+            ch_init.ctx = &ctx_;
+            ch_init.pbr_nextgen_set_layout = pbr_nextgen_set_layout_;
+            ch_init.hdr_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ch_init.velocity_format = VK_FORMAT_R16G16_SFLOAT;
+            ch_init.normal_roughness_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ch_init.depth_format = VK_FORMAT_D32_SFLOAT;
+            if (auto st = cloth_hair_renderer_.init(ch_init); !st) {
+                return st;
+            }
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        }
+    } else if (cloth_hair_renderer_.is_initialized()) {
+        cloth_hair_renderer_.shutdown();
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+    return {};
+}
+
+void Renderer::reset_cloth_hair() noexcept {
+    if (cloth_hair_renderer_.is_initialized()) {
+        cloth_hair_renderer_.reset_simulations();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -5755,7 +5831,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    static constexpr uint32_t kNumTrackedPasses = 25u;
+    static constexpr uint32_t kNumTrackedPasses = 26u;
     bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
@@ -5789,6 +5865,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"RtShadows", 22u, 44u},
         {"RtReflections", 23u, 46u},
         {"TemporalUpscale", 24u, 48u},
+        {"ClothHairSim", 25u, 50u},
     };
 
     for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
@@ -5826,6 +5903,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     last_stats_.vt_ms = pair_ms(19u) + pair_ms(20u);
     last_stats_.rt_ms = pair_ms(21u) + pair_ms(22u) + pair_ms(23u);
     last_stats_.upscale_ms = pair_ms(24u);
+    last_stats_.cloth_hair_ms = pair_ms(25u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
@@ -5949,11 +6027,20 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
     }
 
-    // Estimate skinned vertices needed if skinning callback is registered
+    // Estimate dynamic vertices needed for GPU skinning & Rank 31 cloth meshes
     uint32_t est_skinned_verts = 0;
     if (skinning_cb_ != nullptr) {
         world.each<ecs::SkinnedMeshComponent, ecs::MeshRendererComponent>(
             [&](ecs::Entity, const ecs::SkinnedMeshComponent&, const ecs::MeshRendererComponent& mr) {
+                if (const auto* md = assets.get_mesh(mr.mesh_asset_id)) {
+                    est_skinned_verts += static_cast<uint32_t>(md->vertices.size());
+                }
+            });
+    }
+    if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+        world.each<ecs::ClothComponent, ecs::MeshRendererComponent>(
+            [&](ecs::Entity, const ecs::ClothComponent& cc, const ecs::MeshRendererComponent& mr) {
+                if (!cc.enabled || !cc.visible || !mr.visible) return;
                 if (const auto* md = assets.get_mesh(mr.mesh_asset_id)) {
                     est_skinned_verts += static_cast<uint32_t>(md->vertices.size());
                 }
@@ -6027,59 +6114,96 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.submitted_cpu_start_ns = submit_cpu_start_ns;
     fr.submitted_frame_index = frame_index_ + 1u;
 
-    // M2 Skinning Hook
+    // M2 Skinning Hook + Rank 31 Cloth & Hair XPBD Compute/Upload Hook
     skinned_entity_mesh_override_.clear();
-    if (skinning_cb_ != nullptr) {
-        active_skinning_slot_ = slot;
-        active_skinning_vtx_cursor_ = 0;
-        active_skinning_desc_cursor_ = 0;
+    active_skinning_slot_ = slot;
+    active_skinning_vtx_cursor_ = 0;
+    active_skinning_desc_cursor_ = 0;
 
+    if (skinning_cb_ != nullptr) {
         SkinningDispatchContext sctx{fr.cmd, slot, &vk};
         skinning_cb_(sctx, skinning_user_data_);
+    }
+    const bool had_skinning_writes = (active_skinning_desc_cursor_ > 0);
 
-        if (active_skinning_desc_cursor_ > 0) {
-            const VkDeviceSize copy_bytes =
-                static_cast<VkDeviceSize>(active_skinning_desc_cursor_) * sizeof(GpuMeshDesc);
-            const VkDeviceSize dst_off =
-                static_cast<VkDeviceSize>(cpu_mesh_descs_.size() + slot * fr.skinned_desc_capacity) * sizeof(GpuMeshDesc);
-            VkBufferCopy cpy{0, dst_off, copy_bytes};
-            vk.cmd_copy_buffer(fr.cmd, fr.skinned_desc_staging_buf.buffer, mesh_desc_buf_.buffer, 1, &cpy);
-
-            VkBufferMemoryBarrier2 bmbs[2]{};
-            bmbs[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-            bmbs[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            bmbs[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            bmbs[0].dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                (ctx_.has_acceleration_structure()
-                    ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-                    : 0ULL);
-            bmbs[0].dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                (ctx_.has_acceleration_structure()
-                    ? VK_ACCESS_2_SHADER_READ_BIT
-                    : 0ULL);
-            bmbs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bmbs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bmbs[0].buffer = vertex_buf_.buffer;
-            bmbs[0].offset = 0;
-            bmbs[0].size = VK_WHOLE_SIZE;
-
-            bmbs[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-            bmbs[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-            bmbs[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            bmbs[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            bmbs[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-            bmbs[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bmbs[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            bmbs[1].buffer = mesh_desc_buf_.buffer;
-            bmbs[1].offset = 0;
-            bmbs[1].size = VK_WHOLE_SIZE;
-
-            VkDependencyInfo dep{};
-            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep.bufferMemoryBarrierCount = 2;
-            dep.pBufferMemoryBarriers = bmbs;
-            vk.cmd_pipeline_barrier2(fr.cmd, &dep);
+    bool cloth_wrote_vtx = false;
+    if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
+        ClothHairStepParams ch_params{};
+        if (has_explicit_cloth_hair_step_) {
+            ch_params = std::move(cloth_hair_step_params_);
+            cloth_hair_step_params_ = ClothHairStepParams{};
+            has_explicit_cloth_hair_step_ = false;
         }
+        auto alloc_cb = [this](uint64_t ep, uint64_t mesh_id, uint32_t vcnt,
+                               const Float4* bounds_override) -> Result<SkinnedTargetSlice> {
+            return allocate_skinned_mesh_instance(ep, mesh_id, vcnt, bounds_override);
+        };
+        if (auto cst = cloth_hair_renderer_.prepare_frame(
+                world, slot, vertex_buf_.buffer, ch_params, alloc_cb); !cst) {
+            return std::unexpected(cst.error());
+        }
+        bool cloth_wrote_ts = false;
+        cloth_wrote_vtx = cloth_hair_renderer_.record_compute(
+            fr.cmd, slot, vertex_buf_.buffer, fr.timestamp_pool, 50u, 51u,
+            had_skinning_writes, &cloth_wrote_ts);
+        if (cloth_wrote_ts) {
+            fr.submitted_pass_ts_mask |= (1ULL << 25);
+        }
+        const ClothHairGpuStats& chs = cloth_hair_renderer_.gpu_stats();
+        last_stats_.cloth_hair_active = (chs.active_cloth_entities > 0u || chs.active_hair_entities > 0u);
+        last_stats_.active_cloth_vertices = chs.active_cloth_vertices;
+        last_stats_.active_hair_strands = chs.active_hair_child_strands;
+    } else {
+        has_explicit_cloth_hair_step_ = false;
+        last_stats_.cloth_hair_active = false;
+        last_stats_.active_cloth_vertices = 0u;
+        last_stats_.active_hair_strands = 0u;
+    }
+
+    if (active_skinning_desc_cursor_ > 0) {
+        const VkDeviceSize copy_bytes =
+            static_cast<VkDeviceSize>(active_skinning_desc_cursor_) * sizeof(GpuMeshDesc);
+        const VkDeviceSize dst_off =
+            static_cast<VkDeviceSize>(cpu_mesh_descs_.size() + slot * fr.skinned_desc_capacity) * sizeof(GpuMeshDesc);
+        VkBufferCopy cpy{0, dst_off, copy_bytes};
+        vk.cmd_copy_buffer(fr.cmd, fr.skinned_desc_staging_buf.buffer, mesh_desc_buf_.buffer, 1, &cpy);
+
+        VkBufferMemoryBarrier2 bmbs[2]{};
+        bmbs[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        bmbs[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            (cloth_wrote_vtx ? VK_PIPELINE_STAGE_2_COPY_BIT : 0ULL);
+        bmbs[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+            (cloth_wrote_vtx ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0ULL);
+        bmbs[0].dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            (ctx_.has_acceleration_structure()
+                ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                : 0ULL);
+        bmbs[0].dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+            (ctx_.has_acceleration_structure()
+                ? VK_ACCESS_2_SHADER_READ_BIT
+                : 0ULL);
+        bmbs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmbs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmbs[0].buffer = vertex_buf_.buffer;
+        bmbs[0].offset = 0;
+        bmbs[0].size = VK_WHOLE_SIZE;
+
+        bmbs[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        bmbs[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        bmbs[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bmbs[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        bmbs[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        bmbs[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmbs[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmbs[1].buffer = mesh_desc_buf_.buffer;
+        bmbs[1].offset = 0;
+        bmbs[1].size = VK_WHOLE_SIZE;
+
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.bufferMemoryBarrierCount = 2;
+        dep.pBufferMemoryBarriers = bmbs;
+        vk.cmd_pipeline_barrier2(fr.cmd, &dep);
     }
 
     // Extract camera & directional light from ECS
@@ -7642,6 +7766,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    cloth_hair_renderer_.shutdown();
     upscaler_manager_.shutdown();
     rt_renderer_.shutdown();
     vt_renderer_.shutdown();

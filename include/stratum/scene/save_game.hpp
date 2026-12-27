@@ -44,6 +44,9 @@ inline constexpr uint32_t kMaxSaveBlackboardEntries = 1024u;
 inline constexpr uint32_t kMaxSaveBtMemory = 1024u;
 inline constexpr uint32_t kMaxSaveAiMemories = 256u;
 inline constexpr uint32_t kMaxSaveSequenceCameras = 64u;
+inline constexpr uint32_t kMaxSaveClothVerts = 65536u;
+inline constexpr uint32_t kMaxSaveClothConstraints = 262144u;
+inline constexpr uint32_t kMaxSaveHairPoints = 65536u;
 
 enum class SaveFormat : uint8_t {
     Binary = 0, // Compact binary `.stsave`
@@ -297,6 +300,61 @@ struct SaveAiAgentState {
     bool operator==(const SaveAiAgentState&) const = default;
 };
 
+struct SaveClothBonePin {
+    uint32_t vertex_index = 0u;
+    uint32_t bone_index = 0u;
+    Float3 local_offset{0.0f, 0.0f, 0.0f};
+
+    bool operator==(const SaveClothBonePin&) const = default;
+};
+
+struct SaveClothState {
+    uint32_t cols = 12u;
+    uint32_t rows = 16u;
+    float width = 1.2f;
+    float height = 1.8f;
+    float bottom_width = 1.2f;
+    uint8_t pin_mode = 0u;
+    bool use_gpu_compute = true;
+    bool visible = true;
+    bool cast_shadows = true;
+    bool enabled = true;
+    float sim_time = 0.0f;
+    uint64_t step_count = 0u;
+    uint32_t torn_edge_count = 0u;
+    uint32_t torn_triangle_count = 0u;
+    std::vector<Float3> positions;
+    std::vector<Float3> prev_positions;
+    std::vector<Float3> velocities;
+    std::vector<float> inv_masses;
+    std::vector<uint8_t> stretch_active;
+    std::vector<uint8_t> bend_active;
+    std::vector<uint8_t> tri_torn;
+    std::vector<SaveClothBonePin> bone_pins;
+
+    bool operator==(const SaveClothState&) const = default;
+};
+
+struct SaveHairState {
+    uint32_t guide_strand_count = 48u;
+    uint32_t points_per_strand = 10u;
+    uint32_t child_strands_per_guide = 4u;
+    uint32_t spline_subdivisions = 2u;
+    float strand_length = 0.58f;
+    bool use_gpu_compute = true;
+    bool visible = true;
+    bool cast_shadows = true;
+    bool enabled = true;
+    float sim_time = 0.0f;
+    uint64_t step_count = 0u;
+    std::vector<Float3> positions;
+    std::vector<Float3> prev_positions;
+    std::vector<Float3> prev_frame_positions;
+    std::vector<Float3> velocities;
+
+    bool operator==(const SaveHairState&) const = default;
+};
+
 struct SavePhysicsContactPoint {
     Float3 position{0.0f, 0.0f, 0.0f};
     uint32_t feature_id = 0;
@@ -338,6 +396,8 @@ struct SaveEntitySnapshot {
     std::optional<SaveNavAgentState> nav_agent;
     std::optional<SaveScriptState> script;
     std::optional<SaveAiAgentState> ai_agent;
+    std::optional<SaveClothState> cloth;
+    std::optional<SaveHairState> hair;
 
     bool operator==(const SaveEntitySnapshot&) const = default;
 };
@@ -483,6 +543,10 @@ struct SaveCaptureHooks {
     // Optional: capture AiSystem Blackboard, BT memory, and perception memories.
     std::function<void(ecs::Entity, SaveAiAgentState& io_state)> capture_ai_state;
 
+    // Optional: capture deterministic ClothSim / HairSim particle state.
+    std::function<void(ecs::Entity, SaveClothState& io_state)> capture_cloth_state;
+    std::function<void(ecs::Entity, SaveHairState& io_state)> capture_hair_state;
+
     // Optional: capture physics solver warm-start contact cache mapped to persistent EntityId pairs.
     std::function<void(std::vector<SavePhysicsManifold>& out_manifolds)> capture_physics_manifolds;
 };
@@ -511,6 +575,10 @@ struct SaveRestoreHooks {
 
     // Optional: restore AiSystem Blackboard, BT memory, and perception memories (called after all entities exist).
     std::function<void(ecs::Entity, const SaveAiAgentState&)> restore_ai_state;
+
+    // Optional: restore deterministic ClothSim / HairSim particle state.
+    std::function<void(ecs::Entity, const SaveClothState&)> restore_cloth_state;
+    std::function<void(ecs::Entity, const SaveHairState&)> restore_hair_state;
 
     // Optional: restore physics solver warm-start contact manifolds after all bodies are synced.
     std::function<void(std::span<const SavePhysicsManifold>)> restore_physics_manifolds;

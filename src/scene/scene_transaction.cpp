@@ -1064,6 +1064,134 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         world.remove_component<ecs::AiAgentComponent>(target);
     }
 
+    if (se.cloth) {
+        const SceneCloth& sc = *se.cloth;
+        ecs::ClothComponent cl{};
+        if (const auto* old_cl = world.get<ecs::ClothComponent>(target)) {
+            cl = *old_cl;
+        }
+        const bool topology_changed =
+            (cl.cols != sc.cols) || (cl.rows != sc.rows) ||
+            (std::abs(cl.width - sc.width) > 1e-5f) ||
+            (std::abs(cl.height - sc.height) > 1e-5f) ||
+            (std::abs(cl.bottom_width - sc.bottom_width) > 1e-5f) ||
+            (cl.pin_mode != sc.pin_mode);
+        cl.cols = sc.cols;
+        cl.rows = sc.rows;
+        cl.width = sc.width;
+        cl.height = sc.height;
+        cl.bottom_width = sc.bottom_width;
+        cl.pin_mode = sc.pin_mode;
+        cl.stretch_compliance = sc.stretch_compliance;
+        cl.shear_compliance = sc.shear_compliance;
+        cl.bend_compliance = sc.bend_compliance;
+        cl.tether_max_stretch = sc.tether_max_stretch;
+        cl.damping = sc.damping;
+        cl.drag_coeff = sc.drag_coeff;
+        cl.lift_coeff = sc.lift_coeff;
+        cl.wind_velocity = sc.wind_velocity;
+        cl.wind_turbulence = sc.wind_turbulence;
+        cl.gravity_scale = sc.gravity_scale;
+        cl.friction = sc.friction;
+        cl.half_thickness = sc.half_thickness;
+        cl.substeps = sc.substeps;
+        cl.solver_iterations = sc.solver_iterations;
+        cl.enable_self_collision = sc.enable_self_collision;
+        cl.self_collision_thickness = sc.self_collision_thickness;
+        cl.enable_tearing = sc.enable_tearing;
+        cl.tear_strain_threshold = sc.tear_strain_threshold;
+        cl.skeleton_entity_name = sc.skeleton_entity;
+        cl.attach_bone_name = sc.attach_bone;
+        cl.attach_offset = sc.attach_offset;
+        cl.collide_with_physics_world = sc.collide_with_physics_world;
+        cl.collide_with_ground = sc.collide_with_ground;
+        cl.ground_y = sc.ground_y;
+        cl.has_body_capsule = sc.has_body_capsule;
+        cl.capsule_entity_name = sc.capsule_entity;
+        cl.capsule_a = sc.capsule_a;
+        cl.capsule_b = sc.capsule_b;
+        cl.capsule_radius = sc.capsule_radius;
+        cl.use_gpu_compute = sc.use_gpu_compute;
+        cl.visible = sc.visible;
+        cl.cast_shadows = sc.cast_shadows;
+        cl.enabled = sc.enabled;
+        if (topology_changed) {
+            cl.cloth_sim.reset();
+            ++cl.config_revision;
+        }
+        world.add_component(target, std::move(cl));
+    } else if (world.has<ecs::ClothComponent>(target)) {
+        world.remove_component<ecs::ClothComponent>(target);
+    }
+
+    if (se.hair) {
+        const SceneHair& sh = *se.hair;
+        ecs::HairComponent hr{};
+        if (const auto* old_hr = world.get<ecs::HairComponent>(target)) {
+            hr = *old_hr;
+        }
+        const bool topology_changed =
+            (hr.guide_strand_count != sh.guide_strand_count) ||
+            (hr.points_per_strand != sh.points_per_strand) ||
+            (hr.child_strands_per_guide != sh.child_strands_per_guide) ||
+            (hr.spline_subdivisions != sh.spline_subdivisions) ||
+            (std::abs(hr.strand_length - sh.strand_length) > 1e-5f) ||
+            (std::abs(hr.scalp_radius - sh.scalp_radius) > 1e-5f) ||
+            (hr.seed != sh.seed);
+        hr.guide_strand_count = sh.guide_strand_count;
+        hr.points_per_strand = sh.points_per_strand;
+        hr.child_strands_per_guide = sh.child_strands_per_guide;
+        hr.spline_subdivisions = sh.spline_subdivisions;
+        hr.strand_length = sh.strand_length;
+        hr.root_width = sh.root_width;
+        hr.tip_width = sh.tip_width;
+        hr.scalp_radius = sh.scalp_radius;
+        hr.clump_radius = sh.clump_radius;
+        hr.frizz_amplitude = sh.frizz_amplitude;
+        hr.stretch_compliance = sh.stretch_compliance;
+        hr.bend_compliance = sh.bend_compliance;
+        hr.lra_max_stretch = sh.lra_max_stretch;
+        hr.damping = sh.damping;
+        hr.friction = sh.friction;
+        hr.wind_velocity = sh.wind_velocity;
+        hr.wind_turbulence = sh.wind_turbulence;
+        hr.gravity_scale = sh.gravity_scale;
+        hr.substeps = sh.substeps;
+        hr.solver_iterations = sh.solver_iterations;
+        hr.seed = sh.seed;
+        hr.root_color = sh.root_color;
+        hr.tip_color = sh.tip_color;
+        hr.roughness = sh.roughness;
+        hr.azimuthal_roughness = sh.azimuthal_roughness;
+        hr.shift_deg = sh.shift_deg;
+        hr.specular_intensity = sh.specular_intensity;
+        hr.secondary_specular_intensity = sh.secondary_specular_intensity;
+        hr.transmission_intensity = sh.transmission_intensity;
+        hr.root_ao = sh.root_ao;
+        hr.skeleton_entity_name = sh.skeleton_entity;
+        hr.scalp_bone_name = sh.scalp_bone;
+        hr.scalp_offset = sh.scalp_offset;
+        hr.has_head_capsule = sh.has_head_capsule;
+        hr.head_capsule_a = sh.head_capsule_a;
+        hr.head_capsule_b = sh.head_capsule_b;
+        hr.head_capsule_radius = sh.head_capsule_radius;
+        hr.has_shoulder_capsule = sh.has_shoulder_capsule;
+        hr.shoulder_capsule_a = sh.shoulder_capsule_a;
+        hr.shoulder_capsule_b = sh.shoulder_capsule_b;
+        hr.shoulder_capsule_radius = sh.shoulder_capsule_radius;
+        hr.use_gpu_compute = sh.use_gpu_compute;
+        hr.visible = sh.visible;
+        hr.cast_shadows = sh.cast_shadows;
+        hr.enabled = sh.enabled;
+        if (topology_changed) {
+            hr.hair_sim.reset();
+            ++hr.config_revision;
+        }
+        world.add_component(target, std::move(hr));
+    } else if (world.has<ecs::HairComponent>(target)) {
+        world.remove_component<ecs::HairComponent>(target);
+    }
+
     if (se.nav_obstacle) {
         ecs::NavObstacleComponent no{};
         if (const auto* old_no = world.get<ecs::NavObstacleComponent>(target)) {

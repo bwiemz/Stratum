@@ -829,6 +829,47 @@ std::span<const PoseTrs> AnimationSystem::entity_local_pose(ecs::Entity entity) 
     return it->second.local_pose;
 }
 
+int32_t AnimationSystem::find_entity_joint_index(ecs::Entity entity, std::string_view joint_name) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        return -1;
+    }
+    const SkinnedMeshAsset* asset = get_skinned_asset(it->second.asset_id);
+    if (!asset) {
+        return -1;
+    }
+    return asset->skeleton.find_joint(joint_name);
+}
+
+bool AnimationSystem::compute_entity_joint_world_matrices(ecs::Entity entity,
+                                                          const ecs::World& world,
+                                                          std::vector<Mat4>& out_world_matrices) const {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        out_world_matrices.clear();
+        return false;
+    }
+    const SkinnedMeshAsset* asset = get_skinned_asset(it->second.asset_id);
+    if (!asset || asset->skeleton.joints.empty()) {
+        out_world_matrices.clear();
+        return false;
+    }
+    const uint32_t jcount = asset->skeleton.joint_count();
+    out_world_matrices.resize(jcount);
+    compute_global_transforms(asset->skeleton, it->second.local_pose, out_world_matrices);
+
+    Mat4 entity_wm = Mat4::identity();
+    if (const auto* tf = world.get<ecs::TransformComponent>(entity)) {
+        entity_wm = tf->dirty
+            ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
+            : tf->world_matrix;
+    }
+    for (Mat4& jm : out_world_matrices) {
+        jm = entity_wm * jm;
+    }
+    return true;
+}
+
 void AnimationSystem::register_with_renderer(render::Renderer& renderer, const ecs::World* world) {
     bound_renderer_ = &renderer;
     bound_world_ = world;

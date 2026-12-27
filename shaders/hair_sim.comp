@@ -1,0 +1,387 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuHairGuidePoint {
+    vec4 pos_seg;         // xyz = world_pos, w = rest_seg_len
+    vec4 prev_bend;       // xyz = prev_pos, w = rest_bend_len
+    vec4 prev_frame_arc;  // xyz = prev_frame_pos, w = rest_arc_len
+    vec4 vel_pad;         // xyz = velocity
+    vec4 rest_local_pad;  // xyz = rest_local_pos (in scalp bone space)
+};
+
+struct GpuHairCollider {
+    vec4 center_a_radius;
+    vec4 center_b_margin;
+    vec4 normal_offset;
+    vec4 type_friction;
+};
+
+struct GpuHairRibbonVertex {
+    vec4 curr_pos_width; // xyz = current world pos, w = half ribbon width
+    vec4 prev_pos_t;     // xyz = prev-frame world pos, w = t in [0..1]
+    vec4 tangent_seed;   // xyz = unit strand tangent, w = per-strand variation [0..1]
+};
+
+layout(std140, set = 0, binding = 0) uniform HairSimUBO {
+    mat4 scalp_world_matrix;
+    vec4 gravity_dt;    // xyz = gravity, w = h (substep dt)
+    vec4 wind_turb;     // xyz = base_wind, w = turbulence
+    vec4 xpbd_params;   // x = stretch_compliance, y = bend_compliance, z = lra_max_stretch, w = damp_factor
+    vec4 strand_params; // x = friction, y = root_width, z = tip_width, w = sim_time_start
+    vec4 child_params;  // x = clump_radius, y = frizz_amplitude, z = 0, w = 0
+    uvec4 counts0;      // x = guide_count, y = points_per_strand, z = children_per_guide, w = spline_subdivisions
+    uvec4 counts1;      // x = collider_count, y = seed, z = dst_ribbon_offset, w = total_substeps
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer GuidePointBuffer {
+    GpuHairGuidePoint guides[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ColliderBuffer {
+    GpuHairCollider colliders[];
+};
+
+layout(std430, set = 0, binding = 3) buffer OutRibbonBuffer {
+    GpuHairRibbonVertex ribbon_verts[];
+};
+
+layout(push_constant) uniform HairPC {
+    uint phase; // 0 = simulate guide strands, 1 = Catmull-Rom child-strand interpolation
+    uint substeps;
+    uint solver_iterations;
+    uint pad0;
+} pc;
+
+const uint kMaxPoints = 32u;
+const float kMaxHairSpeed = 45.0;
+const float kMaxWindAccel = 180.0;
+const float kGoldenAngle = 2.399963229728653;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float hash_01(uint x) {
+    return float(hash_u32(x) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 safe_normalize(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    if (l2 <= 1e-12 || isnan(l2) || isinf(l2)) {
+        return fb;
+    }
+    return v * inversesqrt(l2);
+}
+
+vec3 eval_hair_wind(vec3 world_pos, float sim_time, uint strand_idx, vec3 base_wind, float turb) {
+    if (turb <= 1e-6) {
+        return base_wind;
+    }
+    float phase = float(strand_idx) * 0.6180339;
+    float wx = sin(sim_time * 3.1 + world_pos.x * 1.4 + phase) +
+               0.45 * cos(sim_time * 6.2 + world_pos.y * 1.9 - phase * 0.7);
+    float wy = 0.28 * sin(sim_time * 3.9 + world_pos.z * 1.6 + phase * 1.3);
+    float wz = cos(sim_time * 2.6 - world_pos.x * 1.1 + phase * 0.9) +
+               0.40 * sin(sim_time * 5.4 + world_pos.y * 1.5);
+    return base_wind + vec3(wx, wy, wz) * turb;
+}
+
+vec3 catmull_rom(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (p1 * 2.0 +
+            (p2 - p0) * t +
+            (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2 +
+            (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3) * 0.5;
+}
+
+vec3 resolve_colliders(vec3 p, vec3 prev_p) {
+    uint ccount = ubo.counts1.x;
+    float hair_fric = ubo.strand_params.x;
+    for (uint c = 0u; c < ccount; ++c) {
+        GpuHairCollider col = colliders[c];
+        float eff_r = col.center_a_radius.w + col.center_b_margin.w;
+        float mu = clamp(col.type_friction.y * hair_fric, 0.0, 1.0);
+        uint ctype = uint(col.type_friction.x + 0.5);
+        bool hit = false;
+        vec3 nrm = vec3(0.0, 1.0, 0.0);
+        float pen = 0.0;
+
+        if (ctype == 0u) {
+            vec3 d = p - col.center_a_radius.xyz;
+            float dist = length(d);
+            if (dist < eff_r) {
+                hit = true;
+                nrm = (dist > 1e-6) ? (d / dist) : vec3(0.0, 1.0, 0.0);
+                pen = eff_r - dist;
+                p = col.center_a_radius.xyz + nrm * eff_r;
+            }
+        } else if (ctype == 1u) {
+            vec3 a = col.center_a_radius.xyz;
+            vec3 b = col.center_b_margin.xyz;
+            vec3 ab = b - a;
+            float ab2 = dot(ab, ab);
+            float t = (ab2 > 1e-10) ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0;
+            vec3 closest = a + ab * t;
+            vec3 d = p - closest;
+            float dist = length(d);
+            if (dist < eff_r) {
+                hit = true;
+                nrm = (dist > 1e-6) ? (d / dist) : vec3(0.0, 1.0, 0.0);
+                pen = eff_r - dist;
+                p = closest + nrm * eff_r;
+            }
+        } else if (ctype == 2u) {
+            vec3 pn = safe_normalize(col.normal_offset.xyz, vec3(0.0, 1.0, 0.0));
+            float sd = dot(p, pn) - col.normal_offset.w;
+            if (sd < col.center_b_margin.w) {
+                hit = true;
+                nrm = pn;
+                pen = col.center_b_margin.w - sd;
+                p = p + pn * pen;
+            }
+        }
+
+        if (hit && mu > 0.0) {
+            vec3 disp = p - prev_p;
+            vec3 disp_tan = disp - nrm * dot(disp, nrm);
+            float tl = length(disp_tan);
+            if (tl > 1e-7) {
+                float max_f = mu * pen;
+                float sc = (tl <= max_f) ? 1.0 : (max_f / tl);
+                p -= disp_tan * sc;
+            }
+        }
+    }
+    return p;
+}
+
+void phase_simulate_guide(uint s) {
+    if (s >= ubo.counts0.x) return;
+    uint P = min(ubo.counts0.y, kMaxPoints);
+    if (P < 3u) return;
+
+    uint base = s * P;
+    vec3 pos[kMaxPoints];
+    vec3 prev[kMaxPoints];
+    vec3 vel[kMaxPoints];
+    vec3 rest_l[kMaxPoints];
+    float seg_len[kMaxPoints];
+    float bend_len[kMaxPoints];
+    float arc_len[kMaxPoints];
+
+    for (uint k = 0u; k < P; ++k) {
+        GpuHairGuidePoint gp = guides[base + k];
+        pos[k] = gp.pos_seg.xyz;
+        seg_len[k] = gp.pos_seg.w;
+        prev[k] = gp.prev_bend.xyz;
+        bend_len[k] = gp.prev_bend.w;
+        arc_len[k] = gp.prev_frame_arc.w;
+        vel[k] = gp.vel_pad.xyz;
+        rest_l[k] = gp.rest_local_pad.xyz;
+        // Save start-of-frame position for exact velocity output
+        guides[base + k].prev_frame_arc.xyz = pos[k];
+    }
+
+    float h = ubo.gravity_dt.w;
+    float inv_h = 1.0 / max(h, 1e-6);
+    float inv_h2 = inv_h * inv_h;
+    float damp = ubo.xpbd_params.w;
+    float alpha_s = max(ubo.xpbd_params.x, 0.0) * inv_h2;
+    float alpha_b = max(ubo.xpbd_params.y, 0.0) * inv_h2;
+    float lra_mul = max(ubo.xpbd_params.z, 1.0);
+    float sim_t = ubo.strand_params.w;
+
+    vec3 root_world = (ubo.scalp_world_matrix * vec4(rest_l[0], 1.0)).xyz;
+    float lambda_s[kMaxPoints];
+    float lambda_b[kMaxPoints];
+
+    for (uint sub = 0u; sub < pc.substeps; ++sub) {
+        sim_t += h;
+
+        prev[0] = pos[0];
+        pos[0] = root_world;
+        vel[0] = vec3(0.0);
+
+        for (uint k = 1u; k < P; ++k) {
+            prev[k] = pos[k];
+            vec3 wind = eval_hair_wind(pos[k], sim_t, s, ubo.wind_turb.xyz, ubo.wind_turb.w);
+            vec3 aero = (wind - vel[k]) * 1.85;
+            float alen = length(aero);
+            if (isnan(alen) || isinf(alen)) {
+                aero = vec3(0.0);
+            } else if (alen > kMaxWindAccel) {
+                aero *= (kMaxWindAccel / alen);
+            }
+            vec3 v_new = (vel[k] + (ubo.gravity_dt.xyz + aero) * h) * damp;
+            float sp = length(v_new);
+            if (isnan(sp) || isinf(sp)) {
+                v_new = vec3(0.0);
+            } else if (sp > kMaxHairSpeed) {
+                v_new *= (kMaxHairSpeed / sp);
+            }
+            vel[k] = v_new;
+            pos[k] = pos[k] + v_new * h;
+            lambda_s[k] = 0.0;
+            lambda_b[k] = 0.0;
+        }
+
+        float root_stiff = 1.0 / (1.0 + alpha_b * 18.0);
+        uint root_k_end = min(P, 4u);
+
+        for (uint it = 0u; it < pc.solver_iterations; ++it) {
+            // Distance stretch constraints
+            for (uint k = 0u; k + 1u < P; ++k) {
+                float w0 = (k == 0u) ? 0.0 : 1.0;
+                float w1 = 1.0;
+                vec3 diff = pos[k + 1u] - pos[k];
+                float dist = length(diff);
+                if (dist <= 1e-7) continue;
+                float C = dist - seg_len[k + 1u];
+                float dl = (-C - alpha_s * lambda_s[k + 1u]) / (w0 + w1 + alpha_s);
+                lambda_s[k + 1u] += dl;
+                vec3 corr = diff * (dl / dist);
+                if (w0 > 0.0) pos[k] -= corr * w0;
+                pos[k + 1u] += corr * w1;
+            }
+
+            // 2-hop XPBD bend constraints
+            for (uint k = 1u; k + 1u < P; ++k) {
+                float w0 = (k == 1u) ? 0.0 : 1.0;
+                float w2 = 1.0;
+                vec3 diff = pos[k + 1u] - pos[k - 1u];
+                float dist = length(diff);
+                if (dist <= 1e-7) continue;
+                float C = dist - bend_len[k];
+                float dl = (-C - alpha_b * lambda_b[k]) / (w0 + w2 + alpha_b);
+                lambda_b[k] += dl;
+                vec3 corr = diff * (dl / dist);
+                if (w0 > 0.0) pos[k - 1u] -= corr * w0;
+                pos[k + 1u] += corr * w2;
+            }
+
+            // Cosserat root-frame stiffness
+            for (uint k = 1u; k < root_k_end; ++k) {
+                float falloff = (1.0 - float(k) / 4.0) * 0.22 * root_stiff;
+                vec3 rest_w = (ubo.scalp_world_matrix * vec4(rest_l[k], 1.0)).xyz;
+                pos[k] += (rest_w - pos[k]) * falloff;
+            }
+
+            // LRA root clamp + head/shoulder capsule collisions
+            for (uint k = 1u; k < P; ++k) {
+                vec3 from_root = pos[k] - root_world;
+                float rdist = length(from_root);
+                float max_arc = arc_len[k] * lra_mul;
+                if (rdist > max_arc && rdist > 1e-6) {
+                    pos[k] = root_world + from_root * (max_arc / rdist);
+                }
+                if (ubo.counts1.x > 0u) {
+                    pos[k] = resolve_colliders(pos[k], prev[k]);
+                }
+            }
+        }
+
+        for (uint k = 1u; k < P; ++k) {
+            vec3 v = (pos[k] - prev[k]) * inv_h;
+            float sp = length(v);
+            if (isnan(sp) || isinf(sp)) {
+                pos[k] = prev[k];
+                v = vec3(0.0);
+            } else if (sp > kMaxHairSpeed) {
+                v *= (kMaxHairSpeed / sp);
+            }
+            vel[k] = v;
+        }
+    }
+
+    for (uint k = 0u; k < P; ++k) {
+        guides[base + k].pos_seg.xyz = pos[k];
+        guides[base + k].prev_bend.xyz = prev[k];
+        guides[base + k].vel_pad.xyz = vel[k];
+    }
+}
+
+void phase_interpolate_child(uint child_global) {
+    uint gcount = ubo.counts0.x;
+    uint P = min(ubo.counts0.y, kMaxPoints);
+    uint children_per = max(ubo.counts0.z, 1u);
+    uint subdiv = max(ubo.counts0.w, 1u);
+    uint total_children = gcount * children_per;
+    if (child_global >= total_children || P < 2u) return;
+
+    uint g = child_global / children_per;
+    uint c = child_global - g * children_per;
+    uint gbase = g * P;
+    uint out_pts = (P - 1u) * subdiv + 1u;
+    uint obase = ubo.counts1.z + child_global * out_pts;
+
+    vec3 g_t0 = safe_normalize(guides[gbase + 1u].pos_seg.xyz - guides[gbase].pos_seg.xyz, vec3(0.0, -1.0, 0.0));
+    vec3 ref = (abs(g_t0.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 b1 = safe_normalize(cross(ref, g_t0), vec3(1.0, 0.0, 0.0));
+    vec3 b2 = cross(g_t0, b1);
+
+    float seed01 = hash_01(ubo.counts1.y ^ (child_global * 2654435761u));
+    float ang = float(c) * kGoldenAngle + seed01 * 1.2;
+    float rad_frac = (c == 0u) ? 0.0 : sqrt((float(c) + 0.5) / float(children_per));
+    vec3 clump_dir = b1 * cos(ang) + b2 * sin(ang);
+    float clump_r = ubo.child_params.x * rad_frac;
+    float frizz_amp = ubo.child_params.y;
+    float w_root = max(ubo.strand_params.y, 0.001);
+    float w_tip = max(ubo.strand_params.z, 0.0005);
+
+    for (uint oi = 0u; oi < out_pts; ++oi) {
+        uint seg = min(oi / subdiv, P - 2u);
+        float local_u = (oi == out_pts - 1u)
+            ? 1.0
+            : float(oi - seg * subdiv) / float(subdiv);
+        float t_global = float(oi) / float(out_pts - 1u);
+
+        uint k0 = (seg > 0u) ? (seg - 1u) : 0u;
+        uint k1 = seg;
+        uint k2 = seg + 1u;
+        uint k3 = min(seg + 2u, P - 1u);
+
+        vec3 curr_p = catmull_rom(
+            guides[gbase + k0].pos_seg.xyz, guides[gbase + k1].pos_seg.xyz,
+            guides[gbase + k2].pos_seg.xyz, guides[gbase + k3].pos_seg.xyz, local_u);
+        vec3 prev_p = catmull_rom(
+            guides[gbase + k0].prev_frame_arc.xyz, guides[gbase + k1].prev_frame_arc.xyz,
+            guides[gbase + k2].prev_frame_arc.xyz, guides[gbase + k3].prev_frame_arc.xyz, local_u);
+
+        float clump_env = 0.65 + 0.35 * (1.0 - t_global * 0.55);
+        float frizz = frizz_amp * t_global * sin(t_global * 14.0 + seed01 * 6.283185);
+        vec3 offset = clump_dir * (clump_r * clump_env + frizz);
+        curr_p += offset;
+        prev_p += offset;
+
+        float half_w = 0.5 * (w_root + (w_tip - w_root) * pow(t_global, 0.75));
+        ribbon_verts[obase + oi].curr_pos_width = vec4(curr_p, half_w);
+        ribbon_verts[obase + oi].prev_pos_t = vec4(prev_p, t_global);
+        ribbon_verts[obase + oi].tangent_seed = vec4(0.0, -1.0, 0.0, seed01);
+    }
+
+    // Smooth central-difference unit tangents
+    for (uint oi = 0u; oi < out_pts; ++oi) {
+        uint pi = (oi > 0u) ? (oi - 1u) : 0u;
+        uint ni = min(oi + 1u, out_pts - 1u);
+        vec3 a = ribbon_verts[obase + pi].curr_pos_width.xyz;
+        vec3 b = ribbon_verts[obase + ni].curr_pos_width.xyz;
+        vec3 tan = safe_normalize(b - a, vec3(0.0, -1.0, 0.0));
+        ribbon_verts[obase + oi].tangent_seed.xyz = tan;
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (pc.phase == 0u) {
+        phase_simulate_guide(gid);
+    } else {
+        phase_interpolate_child(gid);
+    }
+}

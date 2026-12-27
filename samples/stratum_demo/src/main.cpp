@@ -54,6 +54,7 @@ struct DemoOptions {
     render::UpscalerBackend upscale_backend = render::UpscalerBackend::Auto;
     render::UpscalerQuality upscale_quality = render::UpscalerQuality::Quality;
     float upscale_sharpness = 0.35f;
+    bool enable_cloth_hair = false;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -102,6 +103,8 @@ void print_usage(const char* argv0) {
                  "  --no-rt               Disable Rank 29 Hardware Ray Tracing for A/B comparison (same mirror showcase)\n"
                  "  --upscale <mode>      Enable Rank 30 Temporal Upscaling: auto|tsr|fsr|dlss|plugin|bilinear|off\n"
                  "  --upscale-quality <q> Upscale quality: native|ultra_quality|quality|balanced|performance|ultra_performance\n"
+                 "  --cloth-hair          Enable Rank 31 XPBD Cloth & Hair (banners, Guardian cape, Hero hair)\n"
+                 "  --no-cloth-hair       Disable Rank 31 XPBD Cloth & Hair for A/B comparison\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -178,6 +181,10 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             render::UpscalerQuality parsed{};
             if (!render::parse_upscaler_quality(argv[++i], parsed)) return false;
             opts.upscale_quality = parsed;
+        } else if (arg == "--cloth-hair") {
+            opts.enable_cloth_hair = true;
+        } else if (arg == "--no-cloth-hair") {
+            opts.enable_cloth_hair = false;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -391,6 +398,10 @@ int main(int argc, char** argv) {
     uint32_t up_dh = 0u;
     bool up_ngx = false;
     float up_ms = 0.0f;
+    bool ch_on = false;
+    uint32_t ch_cloth_verts = 0u;
+    uint32_t ch_hair_strands = 0u;
+    float ch_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -437,6 +448,7 @@ int main(int argc, char** argv) {
         cfg.upscaler_quality = opts.upscale_quality;
         cfg.upscaler_sharpness = opts.upscale_sharpness;
         cfg.upscaler_bilinear_only = opts.upscale_bilinear_only;
+        cfg.enable_cloth_hair = opts.enable_cloth_hair;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -449,6 +461,8 @@ int main(int argc, char** argv) {
         ecs::Entity brazier_ent = ecs::Entity::null();
         ecs::Entity crystal_vfx_ent = ecs::Entity::null();
         ecs::Entity orb_ent = ecs::Entity::null();
+        ecs::Entity guardian_cape_ent = ecs::Entity::null();
+        ecs::Entity hero_hair_ent = ecs::Entity::null();
         physics::CharacterController cc;
         Vec3 start_pos = Vec3::zero();
         Vec3 last_pos = Vec3::zero();
@@ -695,6 +709,157 @@ int main(int argc, char** argv) {
                     }
                     ecs::propagate_transforms(r.world());
                 }
+            }
+
+            // Rank 31 Advanced Cloth & Hair Showcase (--cloth-hair):
+            //   1. Two billowing Citadel watchtower banners mounted on Pillar_West & Pillar_East + Courtyard Pennant
+            //   2. Guardian skeletal cape attached via Rank 21 Spine bone pins & colliding with live body capsule
+            //   3. Flowing Hero Marschner-shaded hair strands attached to Guardian Head bone & head/shoulder capsules
+            if (opts.enable_cloth_hair) {
+                struct BannerSpec {
+                    const char* name;
+                    Float3 pos;
+                    Float4 color;
+                    float width;
+                    float height;
+                    uint8_t pin_mode;
+                    Float3 wind;
+                    float turb;
+                };
+                const BannerSpec banners[3] = {
+                    {"Banner_WestTower", {-5.35f, 4.95f, -2.65f}, {0.78f, 0.07f, 0.11f, 1.0f}, 1.45f, 2.85f, 0u, {2.3f, -0.35f, 3.6f}, 1.65f},
+                    {"Banner_EastTower", { 5.35f, 4.95f, -2.65f}, {0.08f, 0.28f, 0.84f, 1.0f}, 1.45f, 2.85f, 0u, {2.0f, -0.35f, 3.4f}, 1.55f},
+                    {"Banner_Courtyard", { 0.00f, 5.35f, -2.45f}, {0.92f, 0.62f, 0.08f, 1.0f}, 1.35f, 2.15f, 0u, {2.2f, -0.35f, 3.5f}, 1.60f},
+                };
+                for (const BannerSpec& bs : banners) {
+                    const ecs::Entity be = r.world().create_entity();
+                    ecs::NameComponent bnc{}; bnc.set_name(bs.name);
+                    r.world().add_component(be, bnc);
+                    r.world().add_component(be, ecs::TransformComponent{
+                        .position = bs.pos,
+                        .dirty = true
+                    });
+                    ecs::ClothComponent cl{};
+                    cl.cols = 12u;
+                    cl.rows = 18u;
+                    cl.width = bs.width;
+                    cl.bottom_width = bs.width;
+                    cl.height = bs.height;
+                    cl.pin_mode = bs.pin_mode;
+                    cl.wind_velocity = bs.wind;
+                    cl.wind_turbulence = bs.turb;
+                    cl.drag_coeff = 0.48f;
+                    cl.lift_coeff = 0.18f;
+                    cl.bend_compliance = 3.5e-3f;
+                    cl.damping = 0.038f;
+                    cl.substeps = 3u;
+                    cl.solver_iterations = 3u;
+                    cl.enable_self_collision = true;
+                    cl.collide_with_ground = true;
+                    cl.use_gpu_compute = true;
+                    r.world().add_component(be, cl);
+                    r.world().add_component(be, ecs::MaterialComponent{
+                        .base_color = bs.color,
+                        .metallic = 0.06f,
+                        .roughness = 0.46f,
+                        .sheen = 0.95f,
+                        .sheen_color = {1.0f, 0.94f, 0.84f}
+                    });
+                }
+
+                if (player_ent.is_valid() && r.world().is_alive(player_ent)) {
+                    const Float3 ppos = r.world().get<ecs::TransformComponent>(player_ent)->position;
+
+                    // Guardian skeletal cape (Rank 21 Spine bone pins + live body capsule collision)
+                    guardian_cape_ent = r.world().create_entity();
+                    ecs::NameComponent cnc{}; cnc.set_name("GuardianCape");
+                    r.world().add_component(guardian_cape_ent, cnc);
+                    r.world().add_component(guardian_cape_ent, ecs::TransformComponent{
+                        .position = {ppos.x, ppos.y + 0.73f, ppos.z - 0.56f},
+                        .dirty = true
+                    });
+                    ecs::ClothComponent cape{};
+                    cape.cols = 10u;
+                    cape.rows = 14u;
+                    cape.width = 1.05f;
+                    cape.bottom_width = 1.65f;
+                    cape.height = 1.45f;
+                    cape.pin_mode = 3u; // CapeShoulders
+                    cape.skeleton_entity_name = "Player";
+                    cape.attach_bone_name = "Spine";
+                    cape.attach_offset = {0.0f, 0.48f, -0.56f};
+                    cape.has_body_capsule = true;
+                    cape.capsule_entity_name = "Player";
+                    cape.capsule_a = {0.0f, -0.65f, 0.0f};
+                    cape.capsule_b = {0.0f,  0.65f, 0.0f};
+                    cape.capsule_radius = 0.48f;
+                    cape.wind_velocity = {1.8f, -0.45f, -2.5f};
+                    cape.wind_turbulence = 1.15f;
+                    cape.drag_coeff = 0.45f;
+                    cape.lift_coeff = 0.15f;
+                    cape.bend_compliance = 3.0e-3f;
+                    cape.damping = 0.042f;
+                    cape.substeps = 3u;
+                    cape.solver_iterations = 3u;
+                    cape.enable_self_collision = true;
+                    cape.collide_with_ground = true;
+                    cape.ground_y = 0.02f;
+                    cape.use_gpu_compute = true;
+                    r.world().add_component(guardian_cape_ent, cape);
+                    r.world().add_component(guardian_cape_ent, ecs::MaterialComponent{
+                        .base_color = {0.76f, 0.06f, 0.14f, 1.0f},
+                        .metallic = 0.06f,
+                        .roughness = 0.48f,
+                        .sheen = 0.95f,
+                        .sheen_color = {1.0f, 0.82f, 0.72f}
+                    });
+
+                    // Flowing Hero Marschner-shaded hair strands mounted on Guardian Head crown
+                    hero_hair_ent = r.world().create_entity();
+                    ecs::NameComponent hnc{}; hnc.set_name("HeroHair");
+                    r.world().add_component(hero_hair_ent, hnc);
+                    r.world().add_component(hero_hair_ent, ecs::TransformComponent{
+                        .position = {ppos.x, ppos.y + 1.22f, ppos.z - 0.10f},
+                        .dirty = true
+                    });
+                    ecs::HairComponent hair{};
+                    hair.guide_strand_count = 64u;
+                    hair.points_per_strand = 12u;
+                    hair.child_strands_per_guide = 6u;
+                    hair.spline_subdivisions = 2u;
+                    hair.strand_length = 0.92f;
+                    hair.root_width = 0.019f;
+                    hair.tip_width = 0.0032f;
+                    hair.scalp_radius = 0.26f;
+                    hair.clump_radius = 0.020f;
+                    hair.frizz_amplitude = 0.004f;
+                    hair.wind_velocity = {2.2f, -0.35f, -1.8f};
+                    hair.wind_turbulence = 0.75f;
+                    hair.damping = 0.055f;
+                    hair.root_color = {0.09f, 0.025f, 0.012f};
+                    hair.tip_color = {0.42f, 0.16f, 0.04f};
+                    hair.roughness = 0.24f;
+                    hair.azimuthal_roughness = 0.28f;
+                    hair.shift_deg = -7.0f;
+                    hair.specular_intensity = 1.85f;
+                    hair.secondary_specular_intensity = 1.25f;
+                    hair.transmission_intensity = 0.60f;
+                    hair.root_ao = 0.35f;
+                    hair.skeleton_entity_name = "Player";
+                    hair.scalp_bone_name = "Head";
+                    hair.scalp_offset = {0.0f, 0.30f, -0.06f};
+                    hair.has_head_capsule = true;
+                    hair.head_capsule_a = {0.0f, -0.22f, 0.12f};
+                    hair.head_capsule_b = {0.0f, -0.06f, 0.12f};
+                    hair.head_capsule_radius = 0.24f;
+                    hair.has_shoulder_capsule = true;
+                    hair.shoulder_capsule_a = {-0.52f, -0.52f, 0.04f};
+                    hair.shoulder_capsule_b = { 0.52f, -0.52f, 0.04f};
+                    hair.shoulder_capsule_radius = 0.22f;
+                    hair.use_gpu_compute = true;
+                    r.world().add_component(hero_hair_ent, hair);
+                }
+                ecs::propagate_transforms(r.world());
             }
 
             if (opts.no_custom_mat) {
@@ -1075,6 +1240,35 @@ int main(int argc, char** argv) {
                     tf->dirty = true;
                     if (auto* cc_comp = r.world().get<ecs::CharacterControllerComponent>(player_ent)) {
                         cc.sync_to_ecs(*tf, *cc_comp);
+                    }
+                    if (guardian_cape_ent.is_valid() && r.world().is_alive(guardian_cape_ent)) {
+                        if (auto* ctf = r.world().get<ecs::TransformComponent>(guardian_cape_ent)) {
+                            ctf->position = {res.final_pos.x, res.final_pos.y + 0.73f, res.final_pos.z - 0.56f};
+                            ctf->dirty = true;
+                        }
+                    }
+                    if (hero_hair_ent.is_valid() && r.world().is_alive(hero_hair_ent)) {
+                        float mw = 0.0f;
+                        if (r.animation()) {
+                            const auto weights = r.animation()->entity_morph_weights(player_ent);
+                            if (!weights.empty()) {
+                                mw = std::clamp(weights[0], 0.0f, 1.5f);
+                            }
+                        }
+                        const float crown_y = 0.28f + 0.72f * mw;
+                        const float crown_z = -(0.06f + 0.12f * mw);
+                        if (auto* htf = r.world().get<ecs::TransformComponent>(hero_hair_ent)) {
+                            htf->position = {res.final_pos.x, res.final_pos.y + 0.70f + crown_y, res.final_pos.z + crown_z};
+                            htf->dirty = true;
+                        }
+                        if (auto* hcomp = r.world().get<ecs::HairComponent>(hero_hair_ent)) {
+                            hcomp->scalp_offset = {0.0f, crown_y, crown_z};
+                            hcomp->head_capsule_radius = 0.24f + 0.42f * mw;
+                            hcomp->head_capsule_a = {0.0f, -(0.22f + 0.36f * mw), 0.12f + 0.16f * mw};
+                            hcomp->head_capsule_b = {0.0f, -(0.06f + 0.08f * mw), 0.12f + 0.16f * mw};
+                            hcomp->shoulder_capsule_a = {-(0.52f + 0.25f * mw), -(0.52f + 0.42f * mw), 0.04f};
+                            hcomp->shoulder_capsule_b = { (0.52f + 0.25f * mw), -(0.52f + 0.42f * mw), 0.04f};
+                        }
                     }
                 }
                 relic_score += 10;
@@ -1623,6 +1817,10 @@ int main(int argc, char** argv) {
             up_dh = upstats.display_height;
             up_ngx = upstats.ngx_runtime_detected;
             up_ms = final_fs.upscale_ms;
+            ch_on = final_fs.cloth_hair_active;
+            ch_cloth_verts = final_fs.active_cloth_vertices;
+            ch_hair_strands = final_fs.active_hair_strands;
+            ch_ms = final_fs.cloth_hair_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1678,7 +1876,8 @@ int main(int argc, char** argv) {
         "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | "
         "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | "
         "rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | rt_ms=%.3f | "
-        "upscale=%s | up_backend=%s | up_res=%ux%u->%ux%u | up_ngx=%s | up_ms=%.3f | live_bytes=%llu\n",
+        "upscale=%s | up_backend=%s | up_res=%ux%u->%ux%u | up_ngx=%s | up_ms=%.3f | "
+        "cloth_hair=%s | cloth_verts=%u | hair_strands=%u | cloth_hair_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1755,12 +1954,26 @@ int main(int argc, char** argv) {
         up_dh,
         up_ngx ? "true" : "false",
         static_cast<double>(up_ms),
+        ch_on ? "true" : "false",
+        ch_cloth_verts,
+        ch_hair_strands,
+        static_cast<double>(ch_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {
         if (live_bytes != 0ULL) {
             std::fprintf(stderr, "Memory leak detected in stratum_demo: %llu bytes live\n",
                          static_cast<unsigned long long>(live_bytes));
+            for (uint8_t t = 0u; t < static_cast<uint8_t>(MemoryTag::Count); ++t) {
+                const TagStats ts = MemoryTracker::stats(static_cast<MemoryTag>(t));
+                if (ts.current_bytes != 0ULL) {
+                    std::fprintf(stderr, "  tag=%u current=%llu allocs=%llu frees=%llu\n",
+                                 static_cast<unsigned>(t),
+                                 static_cast<unsigned long long>(ts.current_bytes),
+                                 static_cast<unsigned long long>(ts.total_allocs),
+                                 static_cast<unsigned long long>(ts.total_frees));
+                }
+            }
         }
         if (!replay_verified) {
             std::fprintf(stderr, "Replay verification failed in stratum_demo\n");

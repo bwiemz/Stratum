@@ -115,6 +115,27 @@ Result<uint8_t> sub_trigger_from_string(std::string_view s) {
                                       "Invalid particle_emitter.sub_emitter_trigger (expected none|on_death|on_birth): " + std::string(s)));
 }
 
+std::string cloth_pin_mode_to_string(uint8_t m) {
+    switch (m) {
+        case 0u: return "top_edge";
+        case 1u: return "top_corners";
+        case 2u: return "left_edge";
+        case 3u: return "cape_shoulders";
+        case 4u: return "none";
+        default: return "top_edge";
+    }
+}
+
+Result<uint8_t> cloth_pin_mode_from_string(std::string_view s) {
+    if (s == "top_edge" || s == "TopEdge") return 0u;
+    if (s == "top_corners" || s == "TopCorners") return 1u;
+    if (s == "left_edge" || s == "LeftEdge") return 2u;
+    if (s == "cape_shoulders" || s == "CapeShoulders") return 3u;
+    if (s == "none" || s == "None") return 4u;
+    return std::unexpected(make_error(ErrorCode::ParseError,
+                                      "Invalid cloth.pin_mode: " + std::string(s)));
+}
+
 // --- .stscene Lexer & Recursive Descent Parser ---
 
 class StSceneParser {
@@ -1161,6 +1182,116 @@ private:
         });
     }
 
+    Status parse_cloth(SceneCloth& cl) {
+        bool has_bottom_width = false;
+        Status st = parse_block([&](const std::string& key) -> Status {
+            if (key == "cols") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); cl.cols = *v; }
+            else if (key == "rows") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); cl.rows = *v; }
+            else if (key == "width") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.width = *v; }
+            else if (key == "height") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.height = *v; }
+            else if (key == "bottom_width") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.bottom_width = *v; has_bottom_width = true; }
+            else if (key == "pin_mode") {
+                std::string s;
+                if (peek() == '"') { auto sv = parse_string(); if (!sv) return std::unexpected(sv.error()); s = std::move(*sv); }
+                else { auto iv = parse_ident(); if (!iv) return std::unexpected(iv.error()); s = std::move(*iv); }
+                auto pm = cloth_pin_mode_from_string(s);
+                if (!pm) return std::unexpected(pm.error());
+                cl.pin_mode = *pm;
+            }
+            else if (key == "stretch_compliance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.stretch_compliance = *v; }
+            else if (key == "shear_compliance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.shear_compliance = *v; }
+            else if (key == "bend_compliance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.bend_compliance = *v; }
+            else if (key == "tether_max_stretch") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.tether_max_stretch = *v; }
+            else if (key == "damping") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.damping = *v; }
+            else if (key == "drag_coeff") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.drag_coeff = *v; }
+            else if (key == "lift_coeff") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.lift_coeff = *v; }
+            else if (key == "wind_velocity") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); cl.wind_velocity = *v; }
+            else if (key == "wind_turbulence") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.wind_turbulence = *v; }
+            else if (key == "gravity_scale") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.gravity_scale = *v; }
+            else if (key == "friction") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.friction = *v; }
+            else if (key == "half_thickness") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.half_thickness = *v; }
+            else if (key == "substeps") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); cl.substeps = *v; }
+            else if (key == "solver_iterations") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); cl.solver_iterations = *v; }
+            else if (key == "enable_self_collision") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.enable_self_collision = *v; }
+            else if (key == "self_collision_thickness") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.self_collision_thickness = *v; }
+            else if (key == "enable_tearing") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.enable_tearing = *v; }
+            else if (key == "tear_strain_threshold") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.tear_strain_threshold = *v; }
+            else if (key == "skeleton_entity") { auto v = parse_string(); if (!v) return std::unexpected(v.error()); cl.skeleton_entity = std::move(*v); }
+            else if (key == "attach_bone") { auto v = parse_string(); if (!v) return std::unexpected(v.error()); cl.attach_bone = std::move(*v); }
+            else if (key == "attach_offset") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); cl.attach_offset = *v; }
+            else if (key == "collide_with_physics_world") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.collide_with_physics_world = *v; }
+            else if (key == "collide_with_ground") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.collide_with_ground = *v; }
+            else if (key == "ground_y") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.ground_y = *v; }
+            else if (key == "has_body_capsule") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.has_body_capsule = *v; }
+            else if (key == "capsule_entity") { auto v = parse_string(); if (!v) return std::unexpected(v.error()); cl.capsule_entity = std::move(*v); }
+            else if (key == "capsule_a") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); cl.capsule_a = *v; cl.has_body_capsule = true; }
+            else if (key == "capsule_b") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); cl.capsule_b = *v; cl.has_body_capsule = true; }
+            else if (key == "capsule_radius") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); cl.capsule_radius = *v; }
+            else if (key == "use_gpu_compute") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.use_gpu_compute = *v; }
+            else if (key == "visible") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.visible = *v; }
+            else if (key == "cast_shadows") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.cast_shadows = *v; }
+            else if (key == "enabled") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); cl.enabled = *v; }
+            else { return fail("Unknown cloth field: " + key); }
+            return {};
+        });
+        if (st && !has_bottom_width) {
+            cl.bottom_width = cl.width;
+        }
+        return st;
+    }
+
+    Status parse_hair(SceneHair& hr) {
+        return parse_block([&](const std::string& key) -> Status {
+            if (key == "guide_strand_count") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.guide_strand_count = *v; }
+            else if (key == "points_per_strand") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.points_per_strand = *v; }
+            else if (key == "child_strands_per_guide") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.child_strands_per_guide = *v; }
+            else if (key == "spline_subdivisions") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.spline_subdivisions = *v; }
+            else if (key == "strand_length") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.strand_length = *v; }
+            else if (key == "root_width") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.root_width = *v; }
+            else if (key == "tip_width") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.tip_width = *v; }
+            else if (key == "scalp_radius") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.scalp_radius = *v; }
+            else if (key == "clump_radius") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.clump_radius = *v; }
+            else if (key == "frizz_amplitude") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.frizz_amplitude = *v; }
+            else if (key == "stretch_compliance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.stretch_compliance = *v; }
+            else if (key == "bend_compliance") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.bend_compliance = *v; }
+            else if (key == "lra_max_stretch") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.lra_max_stretch = *v; }
+            else if (key == "damping") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.damping = *v; }
+            else if (key == "friction") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.friction = *v; }
+            else if (key == "wind_velocity") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.wind_velocity = *v; }
+            else if (key == "wind_turbulence") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.wind_turbulence = *v; }
+            else if (key == "gravity_scale") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.gravity_scale = *v; }
+            else if (key == "substeps") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.substeps = *v; }
+            else if (key == "solver_iterations") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.solver_iterations = *v; }
+            else if (key == "seed") { auto v = parse_u32(); if (!v) return std::unexpected(v.error()); hr.seed = *v; }
+            else if (key == "root_color") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.root_color = *v; }
+            else if (key == "tip_color") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.tip_color = *v; }
+            else if (key == "roughness") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.roughness = *v; }
+            else if (key == "azimuthal_roughness") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.azimuthal_roughness = *v; }
+            else if (key == "shift_deg") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.shift_deg = *v; }
+            else if (key == "specular_intensity") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.specular_intensity = *v; }
+            else if (key == "secondary_specular_intensity") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.secondary_specular_intensity = *v; }
+            else if (key == "transmission_intensity") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.transmission_intensity = *v; }
+            else if (key == "root_ao") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.root_ao = *v; }
+            else if (key == "skeleton_entity") { auto v = parse_string(); if (!v) return std::unexpected(v.error()); hr.skeleton_entity = std::move(*v); }
+            else if (key == "scalp_bone") { auto v = parse_string(); if (!v) return std::unexpected(v.error()); hr.scalp_bone = std::move(*v); }
+            else if (key == "scalp_offset") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.scalp_offset = *v; }
+            else if (key == "has_head_capsule") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.has_head_capsule = *v; }
+            else if (key == "head_capsule_a") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.head_capsule_a = *v; }
+            else if (key == "head_capsule_b") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.head_capsule_b = *v; }
+            else if (key == "head_capsule_radius") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.head_capsule_radius = *v; }
+            else if (key == "has_shoulder_capsule") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.has_shoulder_capsule = *v; }
+            else if (key == "shoulder_capsule_a") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.shoulder_capsule_a = *v; hr.has_shoulder_capsule = true; }
+            else if (key == "shoulder_capsule_b") { auto v = parse_float3(); if (!v) return std::unexpected(v.error()); hr.shoulder_capsule_b = *v; hr.has_shoulder_capsule = true; }
+            else if (key == "shoulder_capsule_radius") { auto v = parse_float(); if (!v) return std::unexpected(v.error()); hr.shoulder_capsule_radius = *v; }
+            else if (key == "use_gpu_compute") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.use_gpu_compute = *v; }
+            else if (key == "visible") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.visible = *v; }
+            else if (key == "cast_shadows") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.cast_shadows = *v; }
+            else if (key == "enabled") { auto v = parse_bool(); if (!v) return std::unexpected(v.error()); hr.enabled = *v; }
+            else { return fail("Unknown hair field: " + key); }
+            return {};
+        });
+    }
+
     Status parse_nav_obstacle(SceneNavObstacle& no) {
         return parse_block([&](const std::string& key) -> Status {
             if (key == "shape") {
@@ -2152,6 +2283,14 @@ private:
                 SceneAiAgent ai;
                 if (auto st = parse_ai_agent(ai); !st) return st;
                 ent.ai_agent = std::move(ai);
+            } else if (key == "cloth") {
+                SceneCloth cl;
+                if (auto st = parse_cloth(cl); !st) return st;
+                ent.cloth = std::move(cl);
+            } else if (key == "hair") {
+                SceneHair hr;
+                if (auto st = parse_hair(hr); !st) return st;
+                ent.hair = std::move(hr);
             } else if (key == "nav_obstacle") {
                 SceneNavObstacle no;
                 if (auto st = parse_nav_obstacle(no); !st) return st;
@@ -2603,6 +2742,103 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
             sep(); out << "enabled: false";
         }
         out << " }\n";
+    }
+    if (e.cloth) {
+        const SceneCloth& cl = *e.cloth;
+        out << inner << "cloth: { cols: " << cl.cols << ", rows: " << cl.rows
+            << ", width: " << format_float(cl.width)
+            << ", height: " << format_float(cl.height)
+            << ", bottom_width: " << format_float(cl.bottom_width)
+            << ", pin_mode: " << cloth_pin_mode_to_string(cl.pin_mode)
+            << ", stretch_compliance: " << format_float(cl.stretch_compliance)
+            << ", shear_compliance: " << format_float(cl.shear_compliance)
+            << ", bend_compliance: " << format_float(cl.bend_compliance)
+            << ", tether_max_stretch: " << format_float(cl.tether_max_stretch)
+            << ", damping: " << format_float(cl.damping)
+            << ", drag_coeff: " << format_float(cl.drag_coeff)
+            << ", lift_coeff: " << format_float(cl.lift_coeff)
+            << ", wind_velocity: [" << format_float(cl.wind_velocity.x) << ", "
+            << format_float(cl.wind_velocity.y) << ", " << format_float(cl.wind_velocity.z) << "]"
+            << ", wind_turbulence: " << format_float(cl.wind_turbulence)
+            << ", gravity_scale: " << format_float(cl.gravity_scale)
+            << ", friction: " << format_float(cl.friction)
+            << ", half_thickness: " << format_float(cl.half_thickness)
+            << ", substeps: " << cl.substeps
+            << ", solver_iterations: " << cl.solver_iterations
+            << ", enable_self_collision: " << (cl.enable_self_collision ? "true" : "false")
+            << ", self_collision_thickness: " << format_float(cl.self_collision_thickness)
+            << ", enable_tearing: " << (cl.enable_tearing ? "true" : "false")
+            << ", tear_strain_threshold: " << format_float(cl.tear_strain_threshold);
+        if (!cl.skeleton_entity.empty()) out << ", skeleton_entity: " << escape_st_string(cl.skeleton_entity);
+        if (!cl.attach_bone.empty()) out << ", attach_bone: " << escape_st_string(cl.attach_bone);
+        out << ", attach_offset: [" << format_float(cl.attach_offset.x) << ", "
+            << format_float(cl.attach_offset.y) << ", " << format_float(cl.attach_offset.z) << "]"
+            << ", collide_with_physics_world: " << (cl.collide_with_physics_world ? "true" : "false")
+            << ", collide_with_ground: " << (cl.collide_with_ground ? "true" : "false")
+            << ", ground_y: " << format_float(cl.ground_y)
+            << ", has_body_capsule: " << (cl.has_body_capsule ? "true" : "false");
+        if (!cl.capsule_entity.empty()) out << ", capsule_entity: " << escape_st_string(cl.capsule_entity);
+        if (cl.has_body_capsule) {
+            out << ", capsule_a: [" << format_float(cl.capsule_a.x) << ", " << format_float(cl.capsule_a.y) << ", " << format_float(cl.capsule_a.z) << "]"
+                << ", capsule_b: [" << format_float(cl.capsule_b.x) << ", " << format_float(cl.capsule_b.y) << ", " << format_float(cl.capsule_b.z) << "]"
+                << ", capsule_radius: " << format_float(cl.capsule_radius);
+        }
+        out << ", use_gpu_compute: " << (cl.use_gpu_compute ? "true" : "false")
+            << ", visible: " << (cl.visible ? "true" : "false")
+            << ", cast_shadows: " << (cl.cast_shadows ? "true" : "false")
+            << ", enabled: " << (cl.enabled ? "true" : "false") << " }\n";
+    }
+    if (e.hair) {
+        const SceneHair& hr = *e.hair;
+        out << inner << "hair: { guide_strand_count: " << hr.guide_strand_count
+            << ", points_per_strand: " << hr.points_per_strand
+            << ", child_strands_per_guide: " << hr.child_strands_per_guide
+            << ", spline_subdivisions: " << hr.spline_subdivisions
+            << ", strand_length: " << format_float(hr.strand_length)
+            << ", root_width: " << format_float(hr.root_width)
+            << ", tip_width: " << format_float(hr.tip_width)
+            << ", scalp_radius: " << format_float(hr.scalp_radius)
+            << ", clump_radius: " << format_float(hr.clump_radius)
+            << ", frizz_amplitude: " << format_float(hr.frizz_amplitude)
+            << ", stretch_compliance: " << format_float(hr.stretch_compliance)
+            << ", bend_compliance: " << format_float(hr.bend_compliance)
+            << ", lra_max_stretch: " << format_float(hr.lra_max_stretch)
+            << ", damping: " << format_float(hr.damping)
+            << ", friction: " << format_float(hr.friction)
+            << ", wind_velocity: [" << format_float(hr.wind_velocity.x) << ", "
+            << format_float(hr.wind_velocity.y) << ", " << format_float(hr.wind_velocity.z) << "]"
+            << ", wind_turbulence: " << format_float(hr.wind_turbulence)
+            << ", gravity_scale: " << format_float(hr.gravity_scale)
+            << ", substeps: " << hr.substeps
+            << ", solver_iterations: " << hr.solver_iterations
+            << ", seed: " << hr.seed
+            << ", root_color: [" << format_float(hr.root_color.x) << ", " << format_float(hr.root_color.y) << ", " << format_float(hr.root_color.z) << "]"
+            << ", tip_color: [" << format_float(hr.tip_color.x) << ", " << format_float(hr.tip_color.y) << ", " << format_float(hr.tip_color.z) << "]"
+            << ", roughness: " << format_float(hr.roughness)
+            << ", azimuthal_roughness: " << format_float(hr.azimuthal_roughness)
+            << ", shift_deg: " << format_float(hr.shift_deg)
+            << ", specular_intensity: " << format_float(hr.specular_intensity)
+            << ", secondary_specular_intensity: " << format_float(hr.secondary_specular_intensity)
+            << ", transmission_intensity: " << format_float(hr.transmission_intensity)
+            << ", root_ao: " << format_float(hr.root_ao);
+        if (!hr.skeleton_entity.empty()) out << ", skeleton_entity: " << escape_st_string(hr.skeleton_entity);
+        if (!hr.scalp_bone.empty()) out << ", scalp_bone: " << escape_st_string(hr.scalp_bone);
+        out << ", scalp_offset: [" << format_float(hr.scalp_offset.x) << ", "
+            << format_float(hr.scalp_offset.y) << ", " << format_float(hr.scalp_offset.z) << "]"
+            << ", has_head_capsule: " << (hr.has_head_capsule ? "true" : "false")
+            << ", head_capsule_a: [" << format_float(hr.head_capsule_a.x) << ", " << format_float(hr.head_capsule_a.y) << ", " << format_float(hr.head_capsule_a.z) << "]"
+            << ", head_capsule_b: [" << format_float(hr.head_capsule_b.x) << ", " << format_float(hr.head_capsule_b.y) << ", " << format_float(hr.head_capsule_b.z) << "]"
+            << ", head_capsule_radius: " << format_float(hr.head_capsule_radius)
+            << ", has_shoulder_capsule: " << (hr.has_shoulder_capsule ? "true" : "false");
+        if (hr.has_shoulder_capsule) {
+            out << ", shoulder_capsule_a: [" << format_float(hr.shoulder_capsule_a.x) << ", " << format_float(hr.shoulder_capsule_a.y) << ", " << format_float(hr.shoulder_capsule_a.z) << "]"
+                << ", shoulder_capsule_b: [" << format_float(hr.shoulder_capsule_b.x) << ", " << format_float(hr.shoulder_capsule_b.y) << ", " << format_float(hr.shoulder_capsule_b.z) << "]"
+                << ", shoulder_capsule_radius: " << format_float(hr.shoulder_capsule_radius);
+        }
+        out << ", use_gpu_compute: " << (hr.use_gpu_compute ? "true" : "false")
+            << ", visible: " << (hr.visible ? "true" : "false")
+            << ", cast_shadows: " << (hr.cast_shadows ? "true" : "false")
+            << ", enabled: " << (hr.enabled ? "true" : "false") << " }\n";
     }
     if (e.nav_obstacle) {
         const SceneNavObstacle& no = *e.nav_obstacle;
@@ -3184,6 +3420,100 @@ JsonValue entity_to_json(const SceneEntity& e) {
         aij.set("enabled", e.ai_agent->enabled);
         ej.set("ai_agent", std::move(aij));
     }
+    if (e.cloth) {
+        const SceneCloth& cl = *e.cloth;
+        JsonValue clj = JsonValue::make_object();
+        clj.set("cols", cl.cols);
+        clj.set("rows", cl.rows);
+        clj.set("width", cl.width);
+        clj.set("height", cl.height);
+        clj.set("bottom_width", cl.bottom_width);
+        clj.set("pin_mode", cloth_pin_mode_to_string(cl.pin_mode));
+        clj.set("stretch_compliance", cl.stretch_compliance);
+        clj.set("shear_compliance", cl.shear_compliance);
+        clj.set("bend_compliance", cl.bend_compliance);
+        clj.set("tether_max_stretch", cl.tether_max_stretch);
+        clj.set("damping", cl.damping);
+        clj.set("drag_coeff", cl.drag_coeff);
+        clj.set("lift_coeff", cl.lift_coeff);
+        clj.set("wind_velocity", f3_to_json(cl.wind_velocity));
+        clj.set("wind_turbulence", cl.wind_turbulence);
+        clj.set("gravity_scale", cl.gravity_scale);
+        clj.set("friction", cl.friction);
+        clj.set("half_thickness", cl.half_thickness);
+        clj.set("substeps", cl.substeps);
+        clj.set("solver_iterations", cl.solver_iterations);
+        clj.set("enable_self_collision", cl.enable_self_collision);
+        clj.set("self_collision_thickness", cl.self_collision_thickness);
+        clj.set("enable_tearing", cl.enable_tearing);
+        clj.set("tear_strain_threshold", cl.tear_strain_threshold);
+        if (!cl.skeleton_entity.empty()) clj.set("skeleton_entity", cl.skeleton_entity);
+        if (!cl.attach_bone.empty()) clj.set("attach_bone", cl.attach_bone);
+        clj.set("attach_offset", f3_to_json(cl.attach_offset));
+        clj.set("collide_with_physics_world", cl.collide_with_physics_world);
+        clj.set("collide_with_ground", cl.collide_with_ground);
+        clj.set("ground_y", cl.ground_y);
+        clj.set("has_body_capsule", cl.has_body_capsule);
+        if (!cl.capsule_entity.empty()) clj.set("capsule_entity", cl.capsule_entity);
+        clj.set("capsule_a", f3_to_json(cl.capsule_a));
+        clj.set("capsule_b", f3_to_json(cl.capsule_b));
+        clj.set("capsule_radius", cl.capsule_radius);
+        clj.set("use_gpu_compute", cl.use_gpu_compute);
+        clj.set("visible", cl.visible);
+        clj.set("cast_shadows", cl.cast_shadows);
+        clj.set("enabled", cl.enabled);
+        ej.set("cloth", std::move(clj));
+    }
+    if (e.hair) {
+        const SceneHair& hr = *e.hair;
+        JsonValue hrj = JsonValue::make_object();
+        hrj.set("guide_strand_count", hr.guide_strand_count);
+        hrj.set("points_per_strand", hr.points_per_strand);
+        hrj.set("child_strands_per_guide", hr.child_strands_per_guide);
+        hrj.set("spline_subdivisions", hr.spline_subdivisions);
+        hrj.set("strand_length", hr.strand_length);
+        hrj.set("root_width", hr.root_width);
+        hrj.set("tip_width", hr.tip_width);
+        hrj.set("scalp_radius", hr.scalp_radius);
+        hrj.set("clump_radius", hr.clump_radius);
+        hrj.set("frizz_amplitude", hr.frizz_amplitude);
+        hrj.set("stretch_compliance", hr.stretch_compliance);
+        hrj.set("bend_compliance", hr.bend_compliance);
+        hrj.set("lra_max_stretch", hr.lra_max_stretch);
+        hrj.set("damping", hr.damping);
+        hrj.set("friction", hr.friction);
+        hrj.set("wind_velocity", f3_to_json(hr.wind_velocity));
+        hrj.set("wind_turbulence", hr.wind_turbulence);
+        hrj.set("gravity_scale", hr.gravity_scale);
+        hrj.set("substeps", hr.substeps);
+        hrj.set("solver_iterations", hr.solver_iterations);
+        hrj.set("seed", hr.seed);
+        hrj.set("root_color", f3_to_json(hr.root_color));
+        hrj.set("tip_color", f3_to_json(hr.tip_color));
+        hrj.set("roughness", hr.roughness);
+        hrj.set("azimuthal_roughness", hr.azimuthal_roughness);
+        hrj.set("shift_deg", hr.shift_deg);
+        hrj.set("specular_intensity", hr.specular_intensity);
+        hrj.set("secondary_specular_intensity", hr.secondary_specular_intensity);
+        hrj.set("transmission_intensity", hr.transmission_intensity);
+        hrj.set("root_ao", hr.root_ao);
+        if (!hr.skeleton_entity.empty()) hrj.set("skeleton_entity", hr.skeleton_entity);
+        if (!hr.scalp_bone.empty()) hrj.set("scalp_bone", hr.scalp_bone);
+        hrj.set("scalp_offset", f3_to_json(hr.scalp_offset));
+        hrj.set("has_head_capsule", hr.has_head_capsule);
+        hrj.set("head_capsule_a", f3_to_json(hr.head_capsule_a));
+        hrj.set("head_capsule_b", f3_to_json(hr.head_capsule_b));
+        hrj.set("head_capsule_radius", hr.head_capsule_radius);
+        hrj.set("has_shoulder_capsule", hr.has_shoulder_capsule);
+        hrj.set("shoulder_capsule_a", f3_to_json(hr.shoulder_capsule_a));
+        hrj.set("shoulder_capsule_b", f3_to_json(hr.shoulder_capsule_b));
+        hrj.set("shoulder_capsule_radius", hr.shoulder_capsule_radius);
+        hrj.set("use_gpu_compute", hr.use_gpu_compute);
+        hrj.set("visible", hr.visible);
+        hrj.set("cast_shadows", hr.cast_shadows);
+        hrj.set("enabled", hr.enabled);
+        ej.set("hair", std::move(hrj));
+    }
     if (e.nav_obstacle) {
         JsonValue noj = JsonValue::make_object();
         noj.set("shape", e.nav_obstacle->shape == 1u ? "cylinder" : "box");
@@ -3746,6 +4076,153 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             ai.enabled = v->bool_val;
         }
         e.ai_agent = std::move(ai);
+    }
+    if (const auto* clj = ej.find("cloth"); clj && clj->is_object()) {
+        SceneCloth cl;
+        auto read_u32 = [&](const char* k, uint32_t& dst) -> Status {
+            if (const auto* v = clj->find(k)) {
+                if (!v->is_number() || !std::isfinite(v->number_val) || v->number_val < 0.0) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, std::string("Invalid cloth.") + k));
+                }
+                dst = static_cast<uint32_t>(v->number_val);
+            }
+            return {};
+        };
+        auto read_f = [&](const char* k, float& dst) -> Status {
+            if (const auto* v = clj->find(k)) {
+                auto r = json_to_f1(v, std::string("cloth.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        auto read_f3 = [&](const char* k, Float3& dst) -> Status {
+            if (const auto* v = clj->find(k)) {
+                auto r = json_to_f3(v, std::string("cloth.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        if (auto st = read_u32("cols", cl.cols); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("rows", cl.rows); !st) return std::unexpected(st.error());
+        if (auto st = read_f("width", cl.width); !st) return std::unexpected(st.error());
+        if (auto st = read_f("height", cl.height); !st) return std::unexpected(st.error());
+        cl.bottom_width = cl.width;
+        if (auto st = read_f("bottom_width", cl.bottom_width); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("pin_mode"); v && v->is_string()) {
+            auto pm = cloth_pin_mode_from_string(v->string_val);
+            if (!pm) return std::unexpected(pm.error());
+            cl.pin_mode = *pm;
+        }
+        if (auto st = read_f("stretch_compliance", cl.stretch_compliance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("shear_compliance", cl.shear_compliance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("bend_compliance", cl.bend_compliance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("tether_max_stretch", cl.tether_max_stretch); !st) return std::unexpected(st.error());
+        if (auto st = read_f("damping", cl.damping); !st) return std::unexpected(st.error());
+        if (auto st = read_f("drag_coeff", cl.drag_coeff); !st) return std::unexpected(st.error());
+        if (auto st = read_f("lift_coeff", cl.lift_coeff); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("wind_velocity", cl.wind_velocity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("wind_turbulence", cl.wind_turbulence); !st) return std::unexpected(st.error());
+        if (auto st = read_f("gravity_scale", cl.gravity_scale); !st) return std::unexpected(st.error());
+        if (auto st = read_f("friction", cl.friction); !st) return std::unexpected(st.error());
+        if (auto st = read_f("half_thickness", cl.half_thickness); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("substeps", cl.substeps); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("solver_iterations", cl.solver_iterations); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("enable_self_collision"); v && v->is_bool()) cl.enable_self_collision = v->bool_val;
+        if (auto st = read_f("self_collision_thickness", cl.self_collision_thickness); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("enable_tearing"); v && v->is_bool()) cl.enable_tearing = v->bool_val;
+        if (auto st = read_f("tear_strain_threshold", cl.tear_strain_threshold); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("skeleton_entity"); v && v->is_string()) cl.skeleton_entity = v->string_val;
+        if (const auto* v = clj->find("attach_bone"); v && v->is_string()) cl.attach_bone = v->string_val;
+        if (auto st = read_f3("attach_offset", cl.attach_offset); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("collide_with_physics_world"); v && v->is_bool()) cl.collide_with_physics_world = v->bool_val;
+        if (const auto* v = clj->find("collide_with_ground"); v && v->is_bool()) cl.collide_with_ground = v->bool_val;
+        if (auto st = read_f("ground_y", cl.ground_y); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("has_body_capsule"); v && v->is_bool()) cl.has_body_capsule = v->bool_val;
+        if (const auto* v = clj->find("capsule_entity"); v && v->is_string()) cl.capsule_entity = v->string_val;
+        if (auto st = read_f3("capsule_a", cl.capsule_a); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("capsule_b", cl.capsule_b); !st) return std::unexpected(st.error());
+        if (auto st = read_f("capsule_radius", cl.capsule_radius); !st) return std::unexpected(st.error());
+        if (const auto* v = clj->find("use_gpu_compute"); v && v->is_bool()) cl.use_gpu_compute = v->bool_val;
+        if (const auto* v = clj->find("visible"); v && v->is_bool()) cl.visible = v->bool_val;
+        if (const auto* v = clj->find("cast_shadows"); v && v->is_bool()) cl.cast_shadows = v->bool_val;
+        if (const auto* v = clj->find("enabled"); v && v->is_bool()) cl.enabled = v->bool_val;
+        e.cloth = std::move(cl);
+    }
+    if (const auto* hrj = ej.find("hair"); hrj && hrj->is_object()) {
+        SceneHair hr;
+        auto read_u32 = [&](const char* k, uint32_t& dst) -> Status {
+            if (const auto* v = hrj->find(k)) {
+                if (!v->is_number() || !std::isfinite(v->number_val) || v->number_val < 0.0) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, std::string("Invalid hair.") + k));
+                }
+                dst = static_cast<uint32_t>(v->number_val);
+            }
+            return {};
+        };
+        auto read_f = [&](const char* k, float& dst) -> Status {
+            if (const auto* v = hrj->find(k)) {
+                auto r = json_to_f1(v, std::string("hair.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        auto read_f3 = [&](const char* k, Float3& dst) -> Status {
+            if (const auto* v = hrj->find(k)) {
+                auto r = json_to_f3(v, std::string("hair.") + k);
+                if (!r) return std::unexpected(r.error());
+                dst = *r;
+            }
+            return {};
+        };
+        if (auto st = read_u32("guide_strand_count", hr.guide_strand_count); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("points_per_strand", hr.points_per_strand); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("child_strands_per_guide", hr.child_strands_per_guide); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("spline_subdivisions", hr.spline_subdivisions); !st) return std::unexpected(st.error());
+        if (auto st = read_f("strand_length", hr.strand_length); !st) return std::unexpected(st.error());
+        if (auto st = read_f("root_width", hr.root_width); !st) return std::unexpected(st.error());
+        if (auto st = read_f("tip_width", hr.tip_width); !st) return std::unexpected(st.error());
+        if (auto st = read_f("scalp_radius", hr.scalp_radius); !st) return std::unexpected(st.error());
+        if (auto st = read_f("clump_radius", hr.clump_radius); !st) return std::unexpected(st.error());
+        if (auto st = read_f("frizz_amplitude", hr.frizz_amplitude); !st) return std::unexpected(st.error());
+        if (auto st = read_f("stretch_compliance", hr.stretch_compliance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("bend_compliance", hr.bend_compliance); !st) return std::unexpected(st.error());
+        if (auto st = read_f("lra_max_stretch", hr.lra_max_stretch); !st) return std::unexpected(st.error());
+        if (auto st = read_f("damping", hr.damping); !st) return std::unexpected(st.error());
+        if (auto st = read_f("friction", hr.friction); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("wind_velocity", hr.wind_velocity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("wind_turbulence", hr.wind_turbulence); !st) return std::unexpected(st.error());
+        if (auto st = read_f("gravity_scale", hr.gravity_scale); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("substeps", hr.substeps); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("solver_iterations", hr.solver_iterations); !st) return std::unexpected(st.error());
+        if (auto st = read_u32("seed", hr.seed); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("root_color", hr.root_color); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("tip_color", hr.tip_color); !st) return std::unexpected(st.error());
+        if (auto st = read_f("roughness", hr.roughness); !st) return std::unexpected(st.error());
+        if (auto st = read_f("azimuthal_roughness", hr.azimuthal_roughness); !st) return std::unexpected(st.error());
+        if (auto st = read_f("shift_deg", hr.shift_deg); !st) return std::unexpected(st.error());
+        if (auto st = read_f("specular_intensity", hr.specular_intensity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("secondary_specular_intensity", hr.secondary_specular_intensity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("transmission_intensity", hr.transmission_intensity); !st) return std::unexpected(st.error());
+        if (auto st = read_f("root_ao", hr.root_ao); !st) return std::unexpected(st.error());
+        if (const auto* v = hrj->find("skeleton_entity"); v && v->is_string()) hr.skeleton_entity = v->string_val;
+        if (const auto* v = hrj->find("scalp_bone"); v && v->is_string()) hr.scalp_bone = v->string_val;
+        if (auto st = read_f3("scalp_offset", hr.scalp_offset); !st) return std::unexpected(st.error());
+        if (const auto* v = hrj->find("has_head_capsule"); v && v->is_bool()) hr.has_head_capsule = v->bool_val;
+        if (auto st = read_f3("head_capsule_a", hr.head_capsule_a); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("head_capsule_b", hr.head_capsule_b); !st) return std::unexpected(st.error());
+        if (auto st = read_f("head_capsule_radius", hr.head_capsule_radius); !st) return std::unexpected(st.error());
+        if (const auto* v = hrj->find("has_shoulder_capsule"); v && v->is_bool()) hr.has_shoulder_capsule = v->bool_val;
+        if (auto st = read_f3("shoulder_capsule_a", hr.shoulder_capsule_a); !st) return std::unexpected(st.error());
+        if (auto st = read_f3("shoulder_capsule_b", hr.shoulder_capsule_b); !st) return std::unexpected(st.error());
+        if (auto st = read_f("shoulder_capsule_radius", hr.shoulder_capsule_radius); !st) return std::unexpected(st.error());
+        if (const auto* v = hrj->find("use_gpu_compute"); v && v->is_bool()) hr.use_gpu_compute = v->bool_val;
+        if (const auto* v = hrj->find("visible"); v && v->is_bool()) hr.visible = v->bool_val;
+        if (const auto* v = hrj->find("cast_shadows"); v && v->is_bool()) hr.cast_shadows = v->bool_val;
+        if (const auto* v = hrj->find("enabled"); v && v->is_bool()) hr.enabled = v->bool_val;
+        e.hair = std::move(hr);
     }
     if (const auto* noj = ej.find("nav_obstacle"); noj && noj->is_object()) {
         SceneNavObstacle no;
@@ -4955,6 +5432,44 @@ Status validate_scene(const SceneDocument& doc) {
                 !is_finite_f3(ai.patrol_a) || !is_finite_f3(ai.patrol_b)) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                                                   "Invalid ai_agent parameters on entity: " + e.name));
+            }
+        }
+        if (e.cloth) {
+            const SceneCloth& cl = *e.cloth;
+            if (cl.cols < 2u || cl.cols > 128u || cl.rows < 2u || cl.rows > 128u ||
+                !std::isfinite(cl.width) || cl.width <= 0.0f ||
+                !std::isfinite(cl.height) || cl.height <= 0.0f ||
+                !std::isfinite(cl.bottom_width) || cl.bottom_width <= 0.0f ||
+                cl.pin_mode > 4u ||
+                !std::isfinite(cl.stretch_compliance) || cl.stretch_compliance < 0.0f ||
+                !std::isfinite(cl.bend_compliance) || cl.bend_compliance < 0.0f ||
+                !std::isfinite(cl.damping) || cl.damping < 0.0f ||
+                !is_finite_f3(cl.wind_velocity) ||
+                !std::isfinite(cl.wind_turbulence) || cl.wind_turbulence < 0.0f ||
+                cl.substeps == 0u || cl.substeps > 16u ||
+                cl.solver_iterations == 0u || cl.solver_iterations > 16u ||
+                !is_finite_f3(cl.attach_offset) || !is_finite_f3(cl.capsule_a) || !is_finite_f3(cl.capsule_b) ||
+                !std::isfinite(cl.capsule_radius) || cl.capsule_radius <= 0.0f) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid cloth parameters on entity: " + e.name));
+            }
+        }
+        if (e.hair) {
+            const SceneHair& hr = *e.hair;
+            if (hr.guide_strand_count == 0u || hr.guide_strand_count > 1024u ||
+                hr.points_per_strand < 3u || hr.points_per_strand > 32u ||
+                hr.child_strands_per_guide == 0u || hr.child_strands_per_guide > 16u ||
+                hr.spline_subdivisions == 0u || hr.spline_subdivisions > 4u ||
+                !std::isfinite(hr.strand_length) || hr.strand_length <= 0.0f ||
+                !std::isfinite(hr.root_width) || hr.root_width <= 0.0f ||
+                !std::isfinite(hr.tip_width) || hr.tip_width <= 0.0f ||
+                !std::isfinite(hr.scalp_radius) || hr.scalp_radius <= 0.0f ||
+                !is_finite_f3(hr.wind_velocity) || !is_finite_f3(hr.root_color) || !is_finite_f3(hr.tip_color) ||
+                !std::isfinite(hr.roughness) || hr.roughness < 0.02f || hr.roughness > 1.0f ||
+                hr.substeps == 0u || hr.substeps > 16u ||
+                hr.solver_iterations == 0u || hr.solver_iterations > 16u) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid hair parameters on entity: " + e.name));
             }
         }
         if (e.nav_obstacle) {

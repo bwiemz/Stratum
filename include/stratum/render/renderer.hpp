@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/render/cloth_hair_renderer.hpp"
 #include "stratum/render/ddgi_renderer.hpp"
 #include "stratum/render/foliage_renderer.hpp"
 #include "stratum/render/gi_core.hpp"
@@ -155,6 +156,7 @@ struct RendererConfig {
     UpscalerQuality upscaler_quality = UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
+    bool enable_cloth_hair = false;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -188,6 +190,7 @@ struct RendererConfig {
         upscaler_quality = UpscalerQuality::Quality;
         upscaler_sharpness = 0.35f;
         upscaler_bilinear_only = false;
+        enable_cloth_hair = true;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -215,6 +218,7 @@ struct FrameStats {
     float vt_ms = 0.0f;
     float rt_ms = 0.0f;
     float upscale_ms = 0.0f;
+    float cloth_hair_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -233,6 +237,9 @@ struct FrameStats {
     uint32_t render_width = 0u;
     uint32_t render_height = 0u;
     UpscalerBackend active_upscaler = UpscalerBackend::NativeTsr;
+    bool cloth_hair_active = false;
+    uint32_t active_cloth_vertices = 0u;
+    uint32_t active_hair_strands = 0u;
 };
 
 // M2 Skinning Hook
@@ -368,6 +375,27 @@ public:
     [[nodiscard]] uint32_t render_height() const noexcept { return render_height_; }
     void reset_upscaler_history() noexcept { upscale_reset_pending_ = true; }
 
+    // Rank 31 Advanced Cloth & Hair Simulation (XPBD CPU+GPU) hooks
+    void set_cloth_hair_step_params(ClothHairStepParams params) noexcept {
+        cloth_hair_step_params_ = std::move(params);
+        has_explicit_cloth_hair_step_ = true;
+    }
+    void reset_cloth_hair() noexcept;
+    [[nodiscard]] const ClothHairGpuStats& cloth_hair_gpu_stats() const noexcept {
+        return cloth_hair_renderer_.gpu_stats();
+    }
+    [[nodiscard]] bool cloth_hair_active() const noexcept {
+        return config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized();
+    }
+    [[nodiscard]] Status readback_cloth_positions(ecs::Entity entity,
+                                                  std::vector<Float3>& out_world_positions) {
+        return cloth_hair_renderer_.readback_cloth_positions(entity, out_world_positions);
+    }
+    [[nodiscard]] Status readback_hair_guide_positions(ecs::Entity entity,
+                                                       std::vector<Float3>& out_world_positions) {
+        return cloth_hair_renderer_.readback_hair_guide_positions(entity, out_world_positions);
+    }
+
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
     void set_shader_time(float time_sec) noexcept {
         shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
@@ -390,9 +418,11 @@ public:
 
     // M2 skinning extension hooks
     void set_skinning_callback(SkinningCallback cb, void* user_data) noexcept;
-    [[nodiscard]] Result<SkinnedTargetSlice> allocate_skinned_mesh_instance(uint64_t entity_packed,
-                                                                            uint64_t base_mesh_asset_id,
-                                                                            uint32_t vertex_count);
+    [[nodiscard]] Result<SkinnedTargetSlice> allocate_skinned_mesh_instance(
+        uint64_t entity_packed,
+        uint64_t base_mesh_asset_id,
+        uint32_t vertex_count,
+        const Float4* bounds_sphere_override = nullptr);
 
     // M3 / Rank 9 overlay extension hooks (ordered ascending by `order`; set_overlay_callback
     // remains 100% backward-compatible and registers at order = 100 above runtime HUDs at order = 0).
@@ -574,6 +604,7 @@ private:
     [[nodiscard]] Status sync_vt_renderer_state();
     [[nodiscard]] Status sync_rt_renderer_state();
     [[nodiscard]] Status sync_upscaler_state();
+    [[nodiscard]] Status sync_cloth_hair_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -808,6 +839,9 @@ private:
     VirtualTextureRenderer vt_renderer_{};
     RayTracingRenderer rt_renderer_{};
     UpscalerManager upscaler_manager_{};
+    ClothHairRenderer cloth_hair_renderer_{};
+    ClothHairStepParams cloth_hair_step_params_{};
+    bool has_explicit_cloth_hair_step_ = false;
     const plugin::PluginManager* plugin_mgr_ = nullptr;
     uint32_t render_width_ = 1280u;
     uint32_t render_height_ = 720u;

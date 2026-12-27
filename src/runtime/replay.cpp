@@ -2,6 +2,8 @@
 #include "stratum/core/os.hpp"
 
 #include "stratum/ecs/components.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -295,6 +297,34 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
     }
 
     fnv_mix_u64(h, physics.compute_state_hash());
+
+    // Deterministically mix active Rank 31 Cloth & Hair XPBD states when present
+    std::vector<std::pair<ecs::Entity, uint64_t>> cloth_hair_hashes;
+    world.each<ecs::ClothComponent>([&](ecs::Entity e, const ecs::ClothComponent& cl) {
+        if (!cl.enabled) return;
+        if (const physics::ClothSim* sim = physics::get_cloth_sim(cl); sim && sim->is_initialized()) {
+            cloth_hair_hashes.emplace_back(e, sim->compute_state_hash() ^ 0x434C4F54483155ULL);
+        }
+    });
+    world.each<ecs::HairComponent>([&](ecs::Entity e, const ecs::HairComponent& hr) {
+        if (!hr.enabled) return;
+        if (const physics::HairSim* sim = physics::get_hair_sim(hr); sim && sim->is_initialized()) {
+            cloth_hair_hashes.emplace_back(e, sim->compute_state_hash() ^ 0x484149523155ULL);
+        }
+    });
+    if (!cloth_hair_hashes.empty()) {
+        std::sort(cloth_hair_hashes.begin(), cloth_hair_hashes.end(),
+                  [](const auto& a, const auto& b) noexcept {
+                      if (a.first.index != b.first.index) return a.first.index < b.first.index;
+                      if (a.first.generation != b.first.generation) return a.first.generation < b.first.generation;
+                      return a.second < b.second;
+                  });
+        fnv_mix_u64(h, static_cast<uint64_t>(cloth_hair_hashes.size()));
+        for (const auto& [ent, sh] : cloth_hair_hashes) {
+            fnv_mix_u32(h, ent.index);
+            fnv_mix_u64(h, sh);
+        }
+    }
     return h;
 }
 

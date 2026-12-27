@@ -425,6 +425,128 @@ struct AiAgentComponent {
     bool enabled = true;
 };
 
+struct ClothComponent {
+    // Procedural grid / cape layout (used when initializing ClothSim on first sync)
+    uint32_t cols = 12u;
+    uint32_t rows = 16u;
+    float width = 1.2f;
+    float height = 1.8f;
+    float bottom_width = 1.2f;
+    uint8_t pin_mode = 0u; // 0=TopEdge, 1=TopCorners, 2=LeftEdge, 3=CapeShoulders, 4=None
+
+    // XPBD physics parameters
+    float stretch_compliance = 1e-5f;
+    float shear_compliance = 4e-5f;
+    float bend_compliance = 2e-3f;
+    float tether_max_stretch = 1.04f;
+    float damping = 0.02f;
+    float drag_coeff = 0.35f;
+    float lift_coeff = 0.22f;
+    Float3 wind_velocity{3.2f, 0.15f, 0.6f};
+    float wind_turbulence = 0.65f;
+    float gravity_scale = 1.0f;
+    float friction = 0.45f;
+    float half_thickness = 0.0025f;
+    uint32_t substeps = 4u;
+    uint32_t solver_iterations = 4u;
+
+    // Self-collision & optional tearing
+    bool enable_self_collision = true;
+    float self_collision_thickness = 0.03f;
+    bool enable_tearing = false;
+    float tear_strain_threshold = 1.85f;
+
+    // Skinned bone attachment (Rank 21 AnimationSystem)
+    std::string skeleton_entity_name; // Empty => same entity or parent entity
+    std::string attach_bone_name;     // Empty => entity transform only
+    Float3 attach_offset{0.0f, 0.0f, 0.0f};
+
+    // Colliders (ground plane, optional body capsule, nearby physics bodies)
+    bool collide_with_physics_world = true;
+    bool collide_with_ground = true;
+    float ground_y = 0.0f;
+    bool has_body_capsule = false;
+    std::string capsule_entity_name;
+    Float3 capsule_a{0.0f, 0.35f, 0.0f};
+    Float3 capsule_b{0.0f, 1.35f, 0.0f};
+    float capsule_radius = 0.35f;
+
+    bool use_gpu_compute = true;
+    bool visible = true;
+    bool cast_shadows = true;
+    bool enabled = true;
+
+    // Type-erased owning pointer to physics::ClothSim (keeps stratum_ecs dependency-free).
+    // Control block invokes ~ClothSim() automatically on World::clear() / destroy().
+    std::shared_ptr<void> cloth_sim{};
+    uint64_t config_revision = 0u;
+    uint64_t gpu_state_revision = 0u;
+};
+
+struct HairComponent {
+    uint32_t guide_strand_count = 48u;
+    uint32_t points_per_strand = 10u;
+    uint32_t child_strands_per_guide = 4u;
+    uint32_t spline_subdivisions = 2u;
+
+    float strand_length = 0.58f;
+    float root_width = 0.018f;
+    float tip_width = 0.0025f;
+    float scalp_radius = 0.21f;
+    float clump_radius = 0.024f;
+    float frizz_amplitude = 0.005f;
+
+    // XPBD strand solver parameters
+    float stretch_compliance = 1e-6f;
+    float bend_compliance = 4e-4f;
+    float lra_max_stretch = 1.02f;
+    float damping = 0.03f;
+    float friction = 0.35f;
+    Float3 wind_velocity{2.4f, 0.12f, 0.55f};
+    float wind_turbulence = 0.70f;
+    float gravity_scale = 1.0f;
+    uint32_t substeps = 4u;
+    uint32_t solver_iterations = 4u;
+    uint32_t seed = 3101u;
+
+    // Marschner / Kajiya-Kay dual-lobe anisotropic shading parameters
+    Float3 root_color{0.16f, 0.07f, 0.03f};
+    Float3 tip_color{0.44f, 0.21f, 0.08f};
+    float roughness = 0.32f;
+    float azimuthal_roughness = 0.35f;
+    float shift_deg = -6.0f;
+    float specular_intensity = 1.35f;
+    float secondary_specular_intensity = 0.90f;
+    float transmission_intensity = 0.55f;
+    float root_ao = 0.35f;
+
+    // Scalp bone attachment (Rank 21 AnimationSystem)
+    std::string skeleton_entity_name;
+    std::string scalp_bone_name;
+    Float3 scalp_offset{0.0f, 0.0f, 0.0f};
+
+    // Head & shoulder collision capsules (in scalp/entity local coordinates)
+    bool has_head_capsule = true;
+    Float3 head_capsule_a{0.0f, -0.04f, 0.0f};
+    Float3 head_capsule_b{0.0f,  0.04f, 0.0f};
+    float head_capsule_radius = 0.19f;
+    bool has_shoulder_capsule = false;
+    Float3 shoulder_capsule_a{-0.28f, -0.30f, 0.0f};
+    Float3 shoulder_capsule_b{ 0.28f, -0.30f, 0.0f};
+    float shoulder_capsule_radius = 0.18f;
+
+    bool use_gpu_compute = true;
+    bool visible = true;
+    bool cast_shadows = true;
+    bool enabled = true;
+
+    // Type-erased owning pointer to physics::HairSim (keeps stratum_ecs dependency-free).
+    // Control block invokes ~HairSim() automatically on World::clear() / destroy().
+    std::shared_ptr<void> hair_sim{};
+    uint64_t config_revision = 0u;
+    uint64_t gpu_state_revision = 0u;
+};
+
 // Cleanly attaches `child` under `parent` (creating HierarchyComponent if needed),
 // unlinking from any previous parent first and preventing self-parenting.
 void attach_child(World& world, Entity child, Entity parent);

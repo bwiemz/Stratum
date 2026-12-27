@@ -118,6 +118,10 @@ public:
 
     [[nodiscard]] std::span<const Mat4> entity_skin_matrices(ecs::Entity entity) const noexcept;
     [[nodiscard]] std::span<const PoseTrs> entity_local_pose(ecs::Entity entity) const noexcept;
+    [[nodiscard]] int32_t find_entity_joint_index(ecs::Entity entity, std::string_view joint_name) const noexcept;
+    bool compute_entity_joint_world_matrices(ecs::Entity entity,
+                                             const ecs::World& world,
+                                             std::vector<Mat4>& out_world_matrices) const;
 
     // Registers AnimationSystem with Renderer::set_skinning_callback so skinned entities
     // automatically skin into per-frame vertex_buf_ slices across Shadow and PBR passes.
