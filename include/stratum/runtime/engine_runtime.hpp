@@ -173,9 +173,16 @@ public:
     [[nodiscard]] WorldStreamer* world_streamer() noexcept { return streamer_.get(); }
     [[nodiscard]] const WorldStreamer* world_streamer() const noexcept { return streamer_.get(); }
 
-    // Rank 19 Save-Game Serialization (.stsave / .stsave.json).
+    // Rank 19 Save-Game Serialization (.stsave / .stsave.json) with Rank 3 Transactional Restoration.
     void set_rng_seed(uint64_t seed) noexcept { rng_seed_ = seed; }
     [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
+
+    [[nodiscard]] Result<scene::SaveGameData> capture_save_data(
+        const scene::SaveCustomBag& custom_bag = {}) const;
+
+    [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
+        const scene::SaveGameData& save,
+        scene::SaveCustomBag* out_custom_bag = nullptr);
 
     [[nodiscard]] Result<scene::SaveWriteResult> save_to_slot(
         const std::filesystem::path& path,
@@ -334,9 +341,6 @@ private:
                                                       const std::filesystem::path& source_path,
                                                       SceneTransitionMode mode,
                                                       const scene::ReconcileOptions& reconcile_opts);
-    [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
-        const scene::SaveGameData& save,
-        scene::SaveCustomBag* out_custom_bag);
     void wire_sequence_callbacks();
 
     RuntimeConfig config_{};

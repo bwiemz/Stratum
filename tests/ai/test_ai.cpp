@@ -664,8 +664,8 @@ STRATUM_TEST(ai_moveto_crowd_character_controller_stsave_replay_determinism_and_
                     emap.by_id[{0xA1ULL, 0x01ULL}] = guard_e;
                     emap.by_id[{0xA1ULL, 0x02ULL}] = intruder_e;
                     scene::SaveRestoreHooks rhooks{};
-                    rhooks.restore_ai_state = [&](ecs::Entity e, const scene::SaveAiAgentState& st) {
-                        ai.restore_agent_save_state(e, st, [&](scene::EntityId pid) {
+                    rhooks.restore_ai_state = [&](ecs::Entity e, const scene::SaveAiAgentState& st) -> Status {
+                        return ai.restore_agent_save_state(e, st, [&](scene::EntityId pid) {
                             auto it = emap.by_id.find(pid);
                             return (it != emap.by_id.end()) ? it->second : ecs::Entity::null();
                         });

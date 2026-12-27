@@ -1045,4 +1045,87 @@ const EmitterRuntime* ParticleSystemCpu::find_emitter_by_name(std::string_view n
     return nullptr;
 }
 
+ParticleSystemSnapshot ParticleSystemCpu::capture_snapshot(const ecs::World& world) const {
+    ParticleSystemSnapshot snap{};
+    snap.emitters.reserve(emitters_.size());
+    for (const EmitterRuntime& em : emitters_) {
+        ParticleSystemSnapshot::SavedEmitter se{};
+        se.runtime = em;
+        if (em.entity.is_valid() && world.is_alive(em.entity)) {
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(em.entity); pid && pid->is_valid()) {
+                se.pid_hi = pid->hi;
+                se.pid_lo = pid->lo;
+            }
+        }
+        snap.emitters.push_back(std::move(se));
+    }
+    snap.pre_sync_entity_bursts.reserve(pre_sync_entity_bursts_.size());
+    for (const auto& [ent, pb] : pre_sync_entity_bursts_) {
+        ParticleSystemSnapshot::SavedEntityBurst sb{};
+        sb.entity = ent;
+        sb.burst = pb;
+        if (ent.is_valid() && world.is_alive(ent)) {
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                sb.pid_hi = pid->hi;
+                sb.pid_lo = pid->lo;
+            }
+        }
+        snap.pre_sync_entity_bursts.push_back(std::move(sb));
+    }
+    snap.pre_sync_name_bursts = pre_sync_name_bursts_;
+    return snap;
+}
+
+void ParticleSystemCpu::restore_snapshot(const ParticleSystemSnapshot& snap, const ecs::World& world) {
+    clear();
+
+    auto resolve_entity = [&](ecs::Entity orig, uint64_t pid_hi, uint64_t pid_lo, std::string_view name) -> ecs::Entity {
+        if (orig.is_valid() && world.is_alive(orig)) {
+            if (pid_hi == 0u && pid_lo == 0u) {
+                return orig;
+            }
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(orig);
+                pid && pid->hi == pid_hi && pid->lo == pid_lo) {
+                return orig;
+            }
+        }
+        if (pid_hi != 0u || pid_lo != 0u) {
+            ecs::Entity found = ecs::Entity::null();
+            world.each<ecs::PersistentIdComponent>([&](ecs::Entity e, const ecs::PersistentIdComponent& pid) {
+                if (!found.is_valid() && pid.hi == pid_hi && pid.lo == pid_lo) {
+                    found = e;
+                }
+            });
+            if (found.is_valid()) {
+                return found;
+            }
+        }
+        if (!name.empty()) {
+            ecs::Entity found = ecs::Entity::null();
+            world.each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+                if (!found.is_valid() && nc.view() == name) {
+                    found = e;
+                }
+            });
+            if (found.is_valid()) {
+                return found;
+            }
+        }
+        return orig;
+    };
+
+    emitters_.reserve(snap.emitters.size());
+    for (const auto& se : snap.emitters) {
+        EmitterRuntime em = se.runtime;
+        em.entity = resolve_entity(se.runtime.entity, se.pid_hi, se.pid_lo, se.runtime.entity_name);
+        emitters_.push_back(std::move(em));
+    }
+    pre_sync_entity_bursts_.reserve(snap.pre_sync_entity_bursts.size());
+    for (const auto& sb : snap.pre_sync_entity_bursts) {
+        const ecs::Entity resolved = resolve_entity(sb.entity, sb.pid_hi, sb.pid_lo, {});
+        pre_sync_entity_bursts_.emplace_back(resolved, sb.burst);
+    }
+    pre_sync_name_bursts_ = snap.pre_sync_name_bursts;
+}
+
 } // namespace stratum::particles

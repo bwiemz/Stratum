@@ -120,9 +120,9 @@ public:
     void capture_agent_save_state(ecs::Entity entity,
                                   scene::SaveAiAgentState& io_state,
                                   const Blackboard::EntityToPersistentFn& to_id = {}) const;
-    void restore_agent_save_state(ecs::Entity entity,
-                                  const scene::SaveAiAgentState& state,
-                                  const Blackboard::PersistentToEntityFn& from_id = {});
+    [[nodiscard]] Status restore_agent_save_state(ecs::Entity entity,
+                                                  const scene::SaveAiAgentState& state,
+                                                  const Blackboard::PersistentToEntityFn& from_id = {});
 
     [[nodiscard]] AiSystemStats stats() const noexcept;
     [[nodiscard]] size_t agent_count() const noexcept { return agents_.size(); }

@@ -411,15 +411,18 @@ void AiSystem::capture_agent_save_state(ecs::Entity entity,
     perception_.capture_memories(entity, io_state.memories, to_id);
 }
 
-void AiSystem::restore_agent_save_state(ecs::Entity entity,
-                                        const scene::SaveAiAgentState& state,
-                                        const Blackboard::PersistentToEntityFn& from_id) {
-    if (!entity.is_valid()) return;
+Status AiSystem::restore_agent_save_state(ecs::Entity entity,
+                                          const scene::SaveAiAgentState& state,
+                                          const Blackboard::PersistentToEntityFn& from_id) {
+    if (!entity.is_valid()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "Cannot restore AI agent state onto invalid entity"));
+    }
     auto it = agents_.find(entity.packed());
     if (it == agents_.end()) {
         if (state.bt_asset_id != 0u && has_behavior_tree(state.bt_asset_id)) {
-            if (!bind_agent(entity, state.bt_asset_id)) {
-                return;
+            if (auto bst = bind_agent(entity, state.bt_asset_id); !bst) {
+                return bst;
             }
             it = agents_.find(entity.packed());
         } else {
@@ -429,7 +432,10 @@ void AiSystem::restore_agent_save_state(ecs::Entity entity,
             it = agents_.find(entity.packed());
         }
     }
-    if (it == agents_.end()) return;
+    if (it == agents_.end()) {
+        return std::unexpected(make_error(
+            ErrorCode::Internal, "Missing AI agent runtime after bind during restore"));
+    }
 
     AiAgentRuntime& agent = it->second;
     agent.blackboard.from_save_entries(state.blackboard, from_id);
@@ -439,6 +445,7 @@ void AiSystem::restore_agent_save_state(ecs::Entity entity,
     perception_.restore_memories(entity, state.memories, from_id);
     agent.patrol_initialized = agent.blackboard.has("patrol_a") || agent.blackboard.has("patrol_b");
     sync_tracked_bytes();
+    return {};
 }
 
 AiSystemStats AiSystem::stats() const noexcept {

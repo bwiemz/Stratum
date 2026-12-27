@@ -139,6 +139,101 @@ struct WorldStreamer::PendingJob {
     Result<AsyncCellPayload> result = std::unexpected(make_error(ErrorCode::InvalidArgument, "Pending"));
 };
 
+struct WorldStreamer::StagedCellRestoreImpl {
+    Vec3 primary_source{0.0f, 0.0f, 0.0f};
+    std::vector<scene::GridCoord> target_loaded_cells;
+    bool need_replenish = false;
+    std::unordered_map<scene::GridCoord, std::shared_ptr<AsyncCellPayload>, scene::GridCoordHash> payloads;
+};
+
+Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_disk(
+    const std::filesystem::path& abs_scene_path,
+    const std::filesystem::path& cell_base_dir,
+    const std::atomic<bool>* cancel_flag) {
+    auto is_cancelled = [&]() noexcept -> bool {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
+    };
+
+    if (is_cancelled()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+    }
+
+    auto doc_res = scene::load_stscene(abs_scene_path);
+    if (!doc_res) {
+        return std::unexpected(doc_res.error());
+    }
+    if (is_cancelled()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+    }
+
+    scene::SceneDocument working = std::move(*doc_res);
+    if (auto mst = scene::migrate_scene_document(working); !mst) {
+        return std::unexpected(mst.error());
+    }
+    scene::ensure_scene_entity_ids(working);
+    if (auto vst = scene::validate_scene(working); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    auto exp_res = scene::resolve_scene_prefabs(working, cell_base_dir, nullptr);
+    if (!exp_res) {
+        return std::unexpected(exp_res.error());
+    }
+
+    WorldStreamer::AsyncCellPayload payload{};
+    payload.doc = std::move(working);
+    payload.expanded_doc = std::move(exp_res->expanded_doc);
+    payload.cell_base_dir = cell_base_dir;
+
+    std::unordered_set<std::string> seen_meshes;
+    std::unordered_set<std::string> seen_tex;
+
+    auto maybe_preload_tex = [&](const std::string& uri, bool srgb) -> Status {
+        if (!is_file_based_uri(uri)) return {};
+        const std::string canon = canonicalize_file_uri(uri, cell_base_dir);
+        const std::string key = canon + (srgb ? "|srgb" : "|lin");
+        if (!seen_tex.insert(key).second) return {};
+        auto tr = preload_texture_off_thread(resolve_file_uri(uri, cell_base_dir), srgb);
+        if (!tr) return std::unexpected(tr.error());
+        payload.textures.push_back(
+            WorldStreamer::AsyncCellPayload::PreloadedTexture{canon, srgb, std::move(*tr)});
+        return {};
+    };
+
+    for (const scene::SceneEntity& se : payload.expanded_doc.entities) {
+        if (is_cancelled()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+        }
+        if (is_file_based_uri(se.mesh)) {
+            const std::string canon = canonicalize_file_uri(se.mesh, cell_base_dir);
+            if (seen_meshes.insert(canon).second) {
+                auto mr = preload_mesh_off_thread(resolve_file_uri(se.mesh, cell_base_dir));
+                if (!mr) {
+                    return std::unexpected(mr.error());
+                }
+                payload.meshes.push_back(
+                    WorldStreamer::AsyncCellPayload::PreloadedMesh{canon, std::move(*mr)});
+            }
+        }
+        if (se.material) {
+            if (auto st = maybe_preload_tex(se.material->albedo_tex, true); !st) return std::unexpected(st.error());
+            if (auto st = maybe_preload_tex(se.material->normal_tex, false); !st) return std::unexpected(st.error());
+            if (auto st = maybe_preload_tex(se.material->orm_tex, false); !st) return std::unexpected(st.error());
+            if (auto st = maybe_preload_tex(se.material->emissive_tex, true); !st) return std::unexpected(st.error());
+        }
+        if (se.particle_emitter) {
+            if (auto st = maybe_preload_tex(se.particle_emitter->texture_uri, true); !st) return std::unexpected(st.error());
+        }
+        if (se.terrain) {
+            for (const std::string& lu : se.terrain->layer_albedo_uri) {
+                if (auto st = maybe_preload_tex(lu, true); !st) return std::unexpected(st.error());
+            }
+        }
+    }
+
+    return payload;
+}
+
 WorldStreamer::~WorldStreamer() noexcept {
     shutdown();
 }
@@ -470,124 +565,8 @@ void WorldStreamer::dispatch_cell_load(CellRuntime& cell) {
 
     job->handle = jobs_->dispatch([job]() {
         STRATUM_PROFILE_CAT("WorldStreamer::AsyncLoadCell", "streaming");
-        if (job->cancel.load(std::memory_order_acquire)) {
-            job->result = std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-
-        auto doc_res = scene::load_stscene(job->abs_scene_path);
-        if (!doc_res) {
-            job->result = std::unexpected(doc_res.error());
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-        if (job->cancel.load(std::memory_order_acquire)) {
-            job->result = std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-
-        scene::SceneDocument working = std::move(*doc_res);
-        if (auto mst = scene::migrate_scene_document(working); !mst) {
-            job->result = std::unexpected(mst.error());
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-        scene::ensure_scene_entity_ids(working);
-        if (auto vst = scene::validate_scene(working); !vst) {
-            job->result = std::unexpected(vst.error());
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-
-        auto exp_res = scene::resolve_scene_prefabs(working, job->cell_base_dir, nullptr);
-        if (!exp_res) {
-            job->result = std::unexpected(exp_res.error());
-            job->done.store(true, std::memory_order_release);
-            return;
-        }
-
-        AsyncCellPayload payload{};
-        payload.doc = std::move(working);
-        payload.expanded_doc = std::move(exp_res->expanded_doc);
-        payload.cell_base_dir = job->cell_base_dir;
-
-        // Pre-decode external file-based meshes & textures on the worker thread so main-thread
-        // commit has zero blocking disk I/O.
-        std::unordered_set<std::string> seen_meshes;
-        std::unordered_set<std::string> seen_tex;
-
-        auto maybe_preload_tex = [&](const std::string& uri, bool srgb) -> Status {
-            if (!is_file_based_uri(uri)) return {};
-            const std::string canon = canonicalize_file_uri(uri, job->cell_base_dir);
-            const std::string key = canon + (srgb ? "|srgb" : "|lin");
-            if (!seen_tex.insert(key).second) return {};
-            auto tr = preload_texture_off_thread(resolve_file_uri(uri, job->cell_base_dir), srgb);
-            if (!tr) return std::unexpected(tr.error());
-            payload.textures.push_back(AsyncCellPayload::PreloadedTexture{canon, srgb, std::move(*tr)});
-            return {};
-        };
-
-        for (const scene::SceneEntity& se : payload.expanded_doc.entities) {
-            if (job->cancel.load(std::memory_order_acquire)) {
-                job->result = std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
-                job->done.store(true, std::memory_order_release);
-                return;
-            }
-            if (is_file_based_uri(se.mesh)) {
-                const std::string canon = canonicalize_file_uri(se.mesh, job->cell_base_dir);
-                if (seen_meshes.insert(canon).second) {
-                    auto mr = preload_mesh_off_thread(resolve_file_uri(se.mesh, job->cell_base_dir));
-                    if (!mr) {
-                        job->result = std::unexpected(mr.error());
-                        job->done.store(true, std::memory_order_release);
-                        return;
-                    }
-                    payload.meshes.push_back(AsyncCellPayload::PreloadedMesh{canon, std::move(*mr)});
-                }
-            }
-            if (se.material) {
-                if (auto st = maybe_preload_tex(se.material->albedo_tex, true); !st) {
-                    job->result = std::unexpected(st.error());
-                    job->done.store(true, std::memory_order_release);
-                    return;
-                }
-                if (auto st = maybe_preload_tex(se.material->normal_tex, false); !st) {
-                    job->result = std::unexpected(st.error());
-                    job->done.store(true, std::memory_order_release);
-                    return;
-                }
-                if (auto st = maybe_preload_tex(se.material->orm_tex, false); !st) {
-                    job->result = std::unexpected(st.error());
-                    job->done.store(true, std::memory_order_release);
-                    return;
-                }
-                if (auto st = maybe_preload_tex(se.material->emissive_tex, true); !st) {
-                    job->result = std::unexpected(st.error());
-                    job->done.store(true, std::memory_order_release);
-                    return;
-                }
-            }
-            if (se.particle_emitter) {
-                if (auto st = maybe_preload_tex(se.particle_emitter->texture_uri, true); !st) {
-                    job->result = std::unexpected(st.error());
-                    job->done.store(true, std::memory_order_release);
-                    return;
-                }
-            }
-            if (se.terrain) {
-                for (const std::string& lu : se.terrain->layer_albedo_uri) {
-                    if (auto st = maybe_preload_tex(lu, true); !st) {
-                        job->result = std::unexpected(st.error());
-                        job->done.store(true, std::memory_order_release);
-                        return;
-                    }
-                }
-            }
-        }
-
-        job->result = std::move(payload);
+        job->result = load_cell_payload_from_disk(
+            job->abs_scene_path, job->cell_base_dir, &job->cancel);
         job->done.store(true, std::memory_order_release);
     });
 }
@@ -1191,12 +1170,71 @@ void WorldStreamer::prune_dead_entities() noexcept {
     recompute_state_counts();
 }
 
-Status WorldStreamer::restore_cell_states(Vec3 primary_source,
-                                          std::span<const scene::GridCoord> loaded_cells,
-                                          std::span<const scene::EntityId> missing_saved_ids) {
+Result<WorldStreamer::StagedCellRestore> WorldStreamer::stage_restore_cell_states(
+    Vec3 primary_source,
+    std::span<const scene::GridCoord> loaded_cells,
+    std::span<const scene::EntityId> missing_saved_ids) const {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
     }
+    if (!std::isfinite(primary_source.x) || !std::isfinite(primary_source.y) || !std::isfinite(primary_source.z)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Non-finite streaming primary source"));
+    }
+
+    auto impl = std::make_shared<StagedCellRestoreImpl>();
+    impl->primary_source = primary_source;
+    impl->need_replenish = !missing_saved_ids.empty();
+
+    std::unordered_set<scene::GridCoord, scene::GridCoordHash> seen_coords;
+    seen_coords.reserve(loaded_cells.size());
+    for (const scene::GridCoord& coord : loaded_cells) {
+        if (!seen_coords.insert(coord).second) {
+            continue;
+        }
+        auto cit = cells_.find(coord);
+        if (cit == cells_.end()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                std::format("Saved streamed cell ({}, {}) does not exist in active world partition",
+                            coord.x, coord.z)));
+        }
+        const CellRuntime& cell = cit->second;
+        const std::filesystem::path abs_scene_path = base_dir_.empty()
+            ? std::filesystem::path(cell.desc.scene_path)
+            : (base_dir_ / cell.desc.scene_path);
+        const std::filesystem::path cell_base_dir = abs_scene_path.parent_path();
+
+        auto payload_res = load_cell_payload_from_disk(abs_scene_path, cell_base_dir, nullptr);
+        if (!payload_res) {
+            return std::unexpected(payload_res.error());
+        }
+        // Also dry-validate non-file URIs (proc://, tex://, asset://, external deps) via StagedScene
+        // with immediate RAII rollback so zero live assets or cells are mutated on any cell error!
+        if (assets_ != nullptr) {
+            auto dry_staged = scene::StagedScene::stage_document(
+                payload_res->expanded_doc, *assets_, payload_res->cell_base_dir, true);
+            if (!dry_staged) {
+                return std::unexpected(dry_staged.error());
+            }
+            dry_staged->rollback();
+        }
+        impl->target_loaded_cells.push_back(coord);
+        impl->payloads.emplace(coord, std::make_shared<AsyncCellPayload>(std::move(*payload_res)));
+    }
+    std::sort(impl->target_loaded_cells.begin(), impl->target_loaded_cells.end());
+
+    return StagedCellRestore{std::move(impl)};
+}
+
+Status WorldStreamer::commit_staged_cell_states(StagedCellRestore&& staged) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
+    }
+    if (!staged.valid()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid StagedCellRestore"));
+    }
+
+    StagedCellRestoreImpl& impl = *staged.impl;
 
     for (const scene::GridCoord& coord : sorted_coords_) {
         cancel_cell_job(cells_.at(coord));
@@ -1205,13 +1243,10 @@ Status WorldStreamer::restore_cell_states(Vec3 primary_source,
     // Prune any entities that were destroyed directly in World so live_by_persistent_id_ is accurate!
     prune_dead_entities();
 
-    set_primary_source(primary_source);
+    set_primary_source(impl.primary_source);
 
-    std::unordered_set<scene::GridCoord, scene::GridCoordHash> want_loaded;
-    want_loaded.reserve(loaded_cells.size());
-    for (const scene::GridCoord& c : loaded_cells) {
-        want_loaded.insert(c);
-    }
+    std::unordered_set<scene::GridCoord, scene::GridCoordHash> want_loaded(
+        impl.target_loaded_cells.begin(), impl.target_loaded_cells.end());
 
     const float hlod_r = manifest_.grid.hlod_radius_m;
     bool unloaded_any = false;
@@ -1239,48 +1274,27 @@ Status WorldStreamer::restore_cell_states(Vec3 primary_source,
         }
     }
 
-    const bool need_replenish = !missing_saved_ids.empty();
-    std::unordered_set<scene::GridCoord, scene::GridCoordHash> already_loaded;
     for (const scene::GridCoord& coord : sorted_coords_) {
         if (!want_loaded.contains(coord)) {
             continue;
         }
         CellRuntime& cell = cells_.at(coord);
         cell.load_failed = false;
-        if (cell.state == CellStreamState::Loaded) {
-            if (need_replenish) {
-                already_loaded.insert(coord);
-                dispatch_cell_load(cell);
-            }
-        } else {
-            dispatch_cell_load(cell);
-        }
-    }
-
-    for (const scene::GridCoord& coord : sorted_coords_) {
-        CellRuntime& cell = cells_.at(coord);
-        if (!cell.inflight_job) {
+        const bool already_loaded = (cell.state == CellStreamState::Loaded);
+        if (already_loaded && !impl.need_replenish) {
             continue;
         }
-        if (jobs_) {
-            jobs_->wait(cell.inflight_job->handle);
+        auto pit = impl.payloads.find(coord);
+        if (pit == impl.payloads.end() || !pit->second) {
+            return std::unexpected(make_error(
+                ErrorCode::Internal,
+                std::format("Missing staged payload for cell ({}, {})", coord.x, coord.z)));
         }
-        std::shared_ptr<PendingJob> done_job = std::move(cell.inflight_job);
-        if (done_job->generation == cell.active_generation &&
-            !done_job->cancel.load(std::memory_order_acquire)) {
-            if (!done_job->result) {
-                last_error_ = done_job->result.error().message;
-                ++stats_.total_failed_loads;
-                cell.load_failed = true;
-                return std::unexpected(done_job->result.error());
-            }
-            const bool replenish = already_loaded.contains(coord);
-            if (auto st = commit_cell_payload(cell, *done_job->result, replenish); !st) {
-                last_error_ = st.error().message;
-                ++stats_.total_failed_loads;
-                cell.load_failed = true;
-                return st;
-            }
+        if (auto st = commit_cell_payload(cell, *pit->second, already_loaded); !st) {
+            last_error_ = st.error().message;
+            ++stats_.total_failed_loads;
+            cell.load_failed = true;
+            return st;
         }
     }
 
@@ -1292,6 +1306,17 @@ Status WorldStreamer::restore_cell_states(Vec3 primary_source,
     }
     recompute_state_counts();
     return {};
+}
+
+Status WorldStreamer::restore_cell_states(Vec3 primary_source,
+                                          std::span<const scene::GridCoord> loaded_cells,
+                                          std::span<const scene::EntityId> missing_saved_ids) {
+    auto staged = stage_restore_cell_states(primary_source, loaded_cells, missing_saved_ids);
+    if (!staged) {
+        last_error_ = staged.error().message;
+        return std::unexpected(staged.error());
+    }
+    return commit_staged_cell_states(std::move(*staged));
 }
 
 bool WorldStreamer::entity_owning_cell(ecs::Entity entity, scene::GridCoord& out_coord) const noexcept {

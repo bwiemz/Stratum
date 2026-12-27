@@ -3924,34 +3924,206 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
     std::unordered_set<EntityId> despawn_ids(
         save.despawned_entities.begin(), save.despawned_entities.end());
 
-    // 1. Despawn entities that were destroyed before save or spawned after save.
+    // Capture a complete pre-restore rollback snapshot for EVERY surviving entity, hierarchy
+    // relationship, and EntityMap BEFORE touching live ECS state. Entities in `to_despawn` are
+    // NOT destroyed until all fallible restore hooks succeed, so every pre-existing entity retains
+    // its exact `ecs::Entity{index, generation}` handle on rollback!
+    struct EntityRollbackRecord {
+        ecs::Entity entity = ecs::Entity::null();
+        std::optional<ecs::PersistentIdComponent> pid;
+        std::optional<ecs::NameComponent> name;
+        std::optional<ecs::MeshRendererComponent> mesh_renderer;
+        std::optional<ecs::TransformComponent> transform;
+        std::optional<ecs::ColliderDescComponent> collider;
+        std::optional<ecs::RigidBodyDescComponent> rigid_body;
+        std::optional<ecs::CharacterControllerComponent> character_controller;
+        std::optional<ecs::SkinnedMeshComponent> skinned_mesh;
+        std::optional<ecs::AudioSourceComponent> audio_source;
+        std::optional<ecs::ParticleEmitterComponent> particle_emitter;
+        std::optional<ecs::NavAgentComponent> nav_agent;
+        std::optional<ecs::ScriptComponent> script;
+        std::optional<ecs::AiAgentComponent> ai_agent;
+        std::optional<ecs::ClothComponent> cloth;
+        std::optional<ecs::HairComponent> hair;
+    };
+
+    auto capture_entity_record = [&](ecs::Entity e) -> EntityRollbackRecord {
+        EntityRollbackRecord rec{};
+        rec.entity = e;
+        if (const auto* c = world.get<ecs::PersistentIdComponent>(e)) rec.pid = *c;
+        if (const auto* c = world.get<ecs::NameComponent>(e)) rec.name = *c;
+        if (const auto* c = world.get<ecs::MeshRendererComponent>(e)) rec.mesh_renderer = *c;
+        if (const auto* c = world.get<ecs::TransformComponent>(e)) rec.transform = *c;
+        if (const auto* c = world.get<ecs::ColliderDescComponent>(e)) rec.collider = *c;
+        if (const auto* c = world.get<ecs::RigidBodyDescComponent>(e)) rec.rigid_body = *c;
+        if (const auto* c = world.get<ecs::CharacterControllerComponent>(e)) rec.character_controller = *c;
+        if (const auto* c = world.get<ecs::SkinnedMeshComponent>(e)) rec.skinned_mesh = *c;
+        if (const auto* c = world.get<ecs::AudioSourceComponent>(e)) rec.audio_source = *c;
+        if (const auto* c = world.get<ecs::ParticleEmitterComponent>(e)) rec.particle_emitter = *c;
+        if (const auto* c = world.get<ecs::NavAgentComponent>(e)) rec.nav_agent = *c;
+        if (const auto* c = world.get<ecs::ScriptComponent>(e)) rec.script = *c;
+        if (const auto* c = world.get<ecs::AiAgentComponent>(e)) rec.ai_agent = *c;
+        if (const auto* c = world.get<ecs::ClothComponent>(e)) rec.cloth = *c;
+        if (const auto* c = world.get<ecs::HairComponent>(e)) rec.hair = *c;
+        return rec;
+    };
+
+    // Snapshot original hierarchy parent + ordered children across ALL live entities.
+    std::unordered_set<uint64_t> orig_had_hierarchy;
+    std::unordered_map<uint64_t, ecs::Entity> orig_parent_of;
+    std::vector<std::pair<ecs::Entity, std::vector<ecs::Entity>>> orig_children_lists;
+    world.each<ecs::HierarchyComponent>([&](ecs::Entity e, const ecs::HierarchyComponent& hc) {
+        orig_had_hierarchy.insert(e.packed());
+        if (hc.parent.is_valid() && world.is_alive(hc.parent)) {
+            orig_parent_of.emplace(e.packed(), hc.parent);
+        }
+        if (hc.first_child.is_valid() && world.is_alive(hc.first_child)) {
+            std::vector<ecs::Entity> kids;
+            ecs::Entity cur = hc.first_child;
+            uint32_t guard = 0u;
+            while (cur.is_valid() && world.is_alive(cur) && guard < kMaxSaveEntities) {
+                kids.push_back(cur);
+                const auto* khc = world.get<ecs::HierarchyComponent>(cur);
+                cur = khc ? khc->next_sibling : ecs::Entity::null();
+                ++guard;
+            }
+            orig_children_lists.emplace_back(e, std::move(kids));
+        }
+    });
+
+    std::optional<EntityMap> orig_entity_map;
+    if (entity_map) {
+        orig_entity_map = *entity_map;
+    }
+
+    // 1. Identify entities scheduled for despawn (deferred until commit so rollback keeps exact handles!).
     std::vector<std::pair<EntityId, ecs::Entity>> to_despawn;
+    std::unordered_set<EntityId> despawn_scheduled;
     for (const auto& [lid, ent] : live_by_id) {
         if (despawn_ids.contains(lid) || !keep_ids.contains(lid)) {
             to_despawn.emplace_back(lid, ent);
+            despawn_scheduled.insert(lid);
         }
     }
-    for (const auto& [lid, ent] : to_despawn) {
-        if (!world.is_alive(ent)) {
-            continue;
-        }
-        if (hooks.on_entity_despawning) {
-            hooks.on_entity_despawning(ent);
-        }
-        if (entity_map) {
+
+    // Temporarily hide despawn-scheduled entries from entity_map while restoring surviving/spawned entities.
+    if (entity_map) {
+        for (const auto& [lid, ent] : to_despawn) {
             entity_map->by_id.erase(lid);
-            if (const auto* nc = world.get<ecs::NameComponent>(ent)) {
-                auto nit = entity_map->entities.find(std::string(nc->view()));
-                if (nit != entity_map->entities.end() && nit->second == ent) {
-                    entity_map->entities.erase(nit);
+            if (world.is_alive(ent)) {
+                if (const auto* nc = world.get<ecs::NameComponent>(ent)) {
+                    auto nit = entity_map->entities.find(std::string(nc->view()));
+                    if (nit != entity_map->entities.end() && nit->second == ent) {
+                        entity_map->entities.erase(nit);
+                    }
                 }
             }
         }
-        ecs::unlink_hierarchy(world, ent);
-        world.destroy_entity(ent);
-        live_by_id.erase(lid);
-        ++result.entities_despawned;
     }
+
+    std::vector<EntityRollbackRecord> surviving_backups;
+    surviving_backups.reserve(save.entities.size());
+    std::vector<ecs::Entity> newly_spawned;
+
+    auto restore_comp = [&]<typename T>(ecs::Entity e, const std::optional<T>& orig) {
+        if (orig.has_value()) {
+            world.add_component(e, *orig);
+        } else if (world.has<T>(e)) {
+            world.remove_component<T>(e);
+        }
+    };
+
+    auto rollback_world = [&]() {
+        // 1. Destroy every newly spawned entity (releasing any subsystem state attached during partial restore).
+        for (ecs::Entity e : newly_spawned) {
+            if (!world.is_alive(e)) {
+                continue;
+            }
+            if (hooks.on_entity_despawning) {
+                hooks.on_entity_despawning(e);
+            }
+            ecs::unlink_hierarchy(world, e);
+            world.destroy_entity(e);
+        }
+        newly_spawned.clear();
+
+        // 2. Clean any subsystem bindings transiently added during the aborted attempt, then
+        //    restore all 15 saveable components on every touched surviving entity.
+        for (const EntityRollbackRecord& rec : surviving_backups) {
+            if (!world.is_alive(rec.entity)) {
+                continue;
+            }
+            if (hooks.on_cleaning_stale_components) {
+                SaveEntitySnapshot orig_presence{};
+                if (rec.rigid_body) orig_presence.rigid_body = SaveRigidBodyState{};
+                if (rec.collider) orig_presence.collider = SaveColliderState{};
+                if (rec.audio_source) orig_presence.audio_source = SaveAudioState{};
+                if (rec.skinned_mesh) orig_presence.skinned_mesh = SaveSkinnedState{};
+                if (rec.ai_agent) orig_presence.ai_agent = SaveAiAgentState{};
+                if (rec.script) orig_presence.script = SaveScriptState{};
+                hooks.on_cleaning_stale_components(rec.entity, orig_presence);
+            }
+            restore_comp(rec.entity, rec.pid);
+            restore_comp(rec.entity, rec.name);
+            restore_comp(rec.entity, rec.mesh_renderer);
+            restore_comp(rec.entity, rec.transform);
+            restore_comp(rec.entity, rec.collider);
+            restore_comp(rec.entity, rec.rigid_body);
+            restore_comp(rec.entity, rec.character_controller);
+            restore_comp(rec.entity, rec.skinned_mesh);
+            restore_comp(rec.entity, rec.audio_source);
+            restore_comp(rec.entity, rec.particle_emitter);
+            restore_comp(rec.entity, rec.nav_agent);
+            restore_comp(rec.entity, rec.script);
+            restore_comp(rec.entity, rec.ai_agent);
+            restore_comp(rec.entity, rec.cloth);
+            restore_comp(rec.entity, rec.hair);
+        }
+
+        // 3. Restore exact original HierarchyComponent links (detach changed, then re-attach in original order).
+        std::vector<ecs::Entity> with_hc;
+        world.each<ecs::HierarchyComponent>([&](ecs::Entity e, const ecs::HierarchyComponent&) {
+            with_hc.push_back(e);
+        });
+        for (ecs::Entity e : with_hc) {
+            if (!world.is_alive(e)) continue;
+            const auto* hc = world.get<ecs::HierarchyComponent>(e);
+            if (hc && hc->parent.is_valid()) {
+                ecs::attach_child(world, e, ecs::Entity::null());
+            }
+        }
+        for (ecs::Entity e : with_hc) {
+            if (!world.is_alive(e)) continue;
+            if (!orig_had_hierarchy.contains(e.packed()) && world.has<ecs::HierarchyComponent>(e)) {
+                world.remove_component<ecs::HierarchyComponent>(e);
+            }
+        }
+        for (const auto& [parent, kids] : orig_children_lists) {
+            if (!world.is_alive(parent)) continue;
+            for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
+                if (world.is_alive(*it)) {
+                    ecs::attach_child(world, *it, parent);
+                }
+            }
+        }
+        // Also ensure any child whose parent was recorded in orig_parent_of is linked cleanly.
+        for (const auto& [child_packed, parent] : orig_parent_of) {
+            const ecs::Entity child{
+                static_cast<uint32_t>(child_packed & 0xFFFFFFFFULL),
+                static_cast<uint32_t>(child_packed >> 32u)
+            };
+            if (!world.is_alive(child) || !world.is_alive(parent)) continue;
+            const auto* hc = world.get<ecs::HierarchyComponent>(child);
+            if (!hc || hc->parent != parent) {
+                ecs::attach_child(world, child, parent);
+            }
+        }
+
+        if (entity_map && orig_entity_map) {
+            *entity_map = std::move(*orig_entity_map);
+        }
+        ecs::propagate_transforms(world);
+    };
 
     // 2. Restore surviving entities in-place and spawn missing entities.
     std::unordered_map<EntityId, ecs::Entity> restored_by_id;
@@ -3959,11 +4131,14 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
 
     for (const SaveEntitySnapshot& se : save.entities) {
         ecs::Entity target = ecs::Entity::null();
-        if (auto it = live_by_id.find(se.id); it != live_by_id.end() && world.is_alive(it->second)) {
+        if (auto it = live_by_id.find(se.id);
+            it != live_by_id.end() && !despawn_scheduled.contains(se.id) && world.is_alive(it->second)) {
             target = it->second;
+            surviving_backups.push_back(capture_entity_record(target));
             ++result.entities_restored;
         } else {
             target = world.create_entity();
+            newly_spawned.push_back(target);
             world.add_component(target, ecs::PersistentIdComponent{se.id.hi, se.id.lo});
             ++result.entities_spawned;
         }
@@ -4147,7 +4322,10 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             world.add_component(target, sk);
 
             if (hooks.restore_animation_state) {
-                hooks.restore_animation_state(target, *se.skinned_mesh);
+                if (auto ast = hooks.restore_animation_state(target, *se.skinned_mesh); !ast) {
+                    rollback_world();
+                    return std::unexpected(ast.error());
+                }
             }
         }
 
@@ -4168,7 +4346,10 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             world.add_component(target, au);
 
             if (hooks.restore_audio_state) {
-                hooks.restore_audio_state(target, *se.audio_source);
+                if (auto aust = hooks.restore_audio_state(target, *se.audio_source); !aust) {
+                    rollback_world();
+                    return std::unexpected(aust.error());
+                }
             }
         }
 
@@ -4205,6 +4386,7 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
         if (se.script) {
             if (hooks.restore_script_state) {
                 if (auto sst = hooks.restore_script_state(target, *se.script); !sst) {
+                    rollback_world();
                     return std::unexpected(sst.error());
                 }
             } else {
@@ -4243,6 +4425,10 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             ecs::ClothComponent cl{};
             if (const auto* prev_cl = world.get<ecs::ClothComponent>(target)) {
                 cl = *prev_cl;
+                if (cl.cols != se.cloth->cols || cl.rows != se.cloth->rows ||
+                    cl.pin_mode != se.cloth->pin_mode) {
+                    cl.cloth_sim.reset();
+                }
             }
             cl.cols = se.cloth->cols;
             cl.rows = se.cloth->rows;
@@ -4262,6 +4448,10 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             ecs::HairComponent hr{};
             if (const auto* prev_hr = world.get<ecs::HairComponent>(target)) {
                 hr = *prev_hr;
+                if (hr.guide_strand_count != se.hair->guide_strand_count ||
+                    hr.points_per_strand != se.hair->points_per_strand) {
+                    hr.hair_sim.reset();
+                }
             }
             hr.guide_strand_count = se.hair->guide_strand_count;
             hr.points_per_strand = se.hair->points_per_strand;
@@ -4274,35 +4464,6 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             hr.enabled = se.hair->enabled;
             ++hr.gpu_state_revision;
             world.add_component(target, std::move(hr));
-        }
-    }
-
-    // 2b. Restore AI & Cloth/Hair runtime state now that all saved entities exist.
-    if (hooks.restore_ai_state) {
-        for (const SaveEntitySnapshot& se : save.entities) {
-            if (!se.ai_agent) continue;
-            auto it = restored_by_id.find(se.id);
-            if (it != restored_by_id.end()) {
-                hooks.restore_ai_state(it->second, *se.ai_agent);
-            }
-        }
-    }
-    if (hooks.restore_cloth_state) {
-        for (const SaveEntitySnapshot& se : save.entities) {
-            if (!se.cloth) continue;
-            auto it = restored_by_id.find(se.id);
-            if (it != restored_by_id.end()) {
-                hooks.restore_cloth_state(it->second, *se.cloth);
-            }
-        }
-    }
-    if (hooks.restore_hair_state) {
-        for (const SaveEntitySnapshot& se : save.entities) {
-            if (!se.hair) continue;
-            auto it = restored_by_id.find(se.id);
-            if (it != restored_by_id.end()) {
-                hooks.restore_hair_state(it->second, *se.hair);
-            }
         }
     }
 
@@ -4342,8 +4503,73 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
 
     ecs::propagate_transforms(world);
 
+    // 4. Restore AI, Cloth, Hair, and physics manifold runtime state now that all entities & hierarchies exist.
+    if (hooks.restore_ai_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.ai_agent) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                if (auto st = hooks.restore_ai_state(it->second, *se.ai_agent); !st) {
+                    rollback_world();
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+    }
+    if (hooks.restore_cloth_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.cloth) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                if (auto st = hooks.restore_cloth_state(it->second, *se.cloth); !st) {
+                    rollback_world();
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+    }
+    if (hooks.restore_hair_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.hair) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                if (auto st = hooks.restore_hair_state(it->second, *se.hair); !st) {
+                    rollback_world();
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+    }
     if (hooks.restore_physics_manifolds) {
-        hooks.restore_physics_manifolds(save.physics_manifolds);
+        if (auto st = hooks.restore_physics_manifolds(save.physics_manifolds); !st) {
+            rollback_world();
+            return std::unexpected(st.error());
+        }
+    }
+
+    // 5. Commit point (infallible): despawn entities destroyed before save or spawned after save.
+    for (const auto& [lid, ent] : to_despawn) {
+        if (!world.is_alive(ent)) {
+            continue;
+        }
+        if (hooks.on_entity_despawning) {
+            hooks.on_entity_despawning(ent);
+        }
+        if (entity_map) {
+            auto bit = entity_map->by_id.find(lid);
+            if (bit != entity_map->by_id.end() && bit->second == ent) {
+                entity_map->by_id.erase(bit);
+            }
+            if (const auto* nc = world.get<ecs::NameComponent>(ent)) {
+                auto nit = entity_map->entities.find(std::string(nc->view()));
+                if (nit != entity_map->entities.end() && nit->second == ent) {
+                    entity_map->entities.erase(nit);
+                }
+            }
+        }
+        ecs::unlink_hierarchy(world, ent);
+        world.destroy_entity(ent);
+        ++result.entities_despawned;
     }
 
     return result;

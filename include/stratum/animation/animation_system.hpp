@@ -136,6 +136,38 @@ public:
     [[nodiscard]] const GpuSkinningSystem& gpu_skinning() const noexcept { return gpu_; }
     [[nodiscard]] uint64_t tracked_bytes() const noexcept { return tracked_bytes_; }
 
+    // Complete entity animation snapshot/restore for transactional rollback (Rank 3).
+    struct EntityAnimSnapshot {
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t asset_id = 0u;
+        bool use_state_machine = false;
+        AnimationStateMachine state_machine;
+        std::optional<AnimGraphInstance> anim_graph;
+        std::vector<AnimLayer> layers;
+        std::vector<TwoBoneIkParams> two_bone_iks;
+        std::vector<TwoBoneIkResult> two_bone_ik_results;
+        std::vector<FabrikIkParams> fabrik_iks;
+        std::vector<FabrikIkResult> fabrik_ik_results;
+        RootMotionConfig root_motion_cfg{};
+        RootMotionDelta last_root_motion{};
+        RootMotionDelta pending_root_motion{};
+        std::vector<PoseTrs> base_pose;
+        std::vector<PoseTrs> local_pose;
+        std::vector<Mat4> skin_matrices;
+        std::vector<float> morph_weights;
+        std::unordered_map<uint32_t, float> morph_overrides;
+    };
+
+    struct SkinnedAssetSnapshot {
+        uint64_t asset_id = 0u;
+        std::string uri;
+        SkinnedMeshAsset asset;
+    };
+
+    [[nodiscard]] std::vector<EntityAnimSnapshot> capture_all_entity_snapshots() const;
+    [[nodiscard]] std::vector<SkinnedAssetSnapshot> capture_all_skinned_assets() const;
+    void restore_entity_snapshot(ecs::Entity target, const EntityAnimSnapshot& snap);
+
 private:
     struct AssetEntry {
         std::string uri;

@@ -640,11 +640,35 @@ HairSimSnapshot HairSim::capture_snapshot() const {
 }
 
 bool HairSim::restore_snapshot(const HairSimSnapshot& snap) {
-    if (snap.positions.size() != positions_.size() ||
+    if (positions_.empty() ||
+        snap.positions.size() != positions_.size() ||
         snap.prev_positions.size() != prev_positions_.size() ||
         snap.velocities.size() != velocities_.size()) {
         return false;
     }
+    if (!snap.prev_frame_positions.empty() &&
+        snap.prev_frame_positions.size() != prev_frame_positions_.size()) {
+        return false;
+    }
+    if (!std::isfinite(snap.sim_time) || snap.sim_time < 0.0f) {
+        return false;
+    }
+    auto finite_f3 = [](const Float3& v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    for (size_t i = 0u; i < positions_.size(); ++i) {
+        if (!finite_f3(snap.positions[i]) ||
+            !finite_f3(snap.prev_positions[i]) ||
+            !finite_f3(snap.velocities[i])) {
+            return false;
+        }
+    }
+    for (const Float3& pfp : snap.prev_frame_positions) {
+        if (!finite_f3(pfp)) {
+            return false;
+        }
+    }
+
     for (size_t i = 0u; i < positions_.size(); ++i) {
         positions_[i] = snap.positions[i];
         prev_positions_[i] = snap.prev_positions[i];

@@ -2,11 +2,14 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scripting/script_host.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
@@ -778,7 +781,12 @@ scene "ActiveTxScene" {
         cfg.enable_animation = true;
         cfg.enable_scripts = true;
         cfg.scene_path = active_scene;
-        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
 
         // Advance 5 ticks so `counter` == 5.0 and RootActor.x == 5.0
         for (int i = 0; i < 5; ++i) {
@@ -1068,7 +1076,12 @@ scene "AudioReconcile" {
         cfg.enable_renderer = false;
         cfg.enable_audio = true;
         cfg.scene_path = audio_scene;
-        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
 
         // Regression #1: playing: true audio MUST start on tick 1 (not muted by voice_handle == 0)
         STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
@@ -1146,7 +1159,12 @@ scene "AnimReconcile" {
         cfg.enable_renderer = false;
         cfg.enable_animation = true;
         cfg.scene_path = anim_scene;
-        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
         STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
 
         const ecs::Entity guard_a = rt.entity_map().entities.at("GuardA");
@@ -1217,7 +1235,12 @@ scene "ScriptReconcile" {
         cfg.enable_renderer = false;
         cfg.enable_scripts = true;
         cfg.scene_path = script_scene;
-        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
         STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
         STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
         STRATUM_EXPECT_EQ(rt.scripts()->active_instance_count(), 3u);
@@ -1718,7 +1741,12 @@ scene "BlueprintSpawnPrefabTest" {
         cfg.enable_renderer = false;
         cfg.enable_scripts = true;
         cfg.scene_path = scene_path;
-        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
         STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
 
         const ecs::Entity spawner = rt.entity_map().entities.at("Spawner");
@@ -1755,6 +1783,1196 @@ scene "BlueprintSpawnPrefabTest" {
             STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].x, 4.0f, 1e-4f);
             STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].y, 1.7f, 1e-4f);
             STRATUM_EXPECT_NEAR(orb_tf->world_matrix.cols[3].z, -2.0f, 1e-4f);
+        }
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_transactional_save_restoration_fault_injection_matrix) {
+    TempDir tmp("rt_rank3_tx_save");
+    const fs::path scenes_dir = tmp.path / "scenes";
+    const fs::path scripts_dir = tmp.path / "scripts";
+    const fs::path seq_dir = tmp.path / "sequences";
+    const fs::path cells_dir = tmp.path / "cells";
+    fs::create_directories(scenes_dir);
+    fs::create_directories(scripts_dir);
+    fs::create_directories(seq_dir);
+    fs::create_directories(cells_dir);
+
+    // Real native C++23 module whose deserialize_state validates a magic header so we can
+    // deterministically succeed on entities #1 & #2 and fail mid-entity-loop on entity #3 of 5!
+    struct NativeCounterState {
+        const StratumScriptHostApi* host = nullptr;
+        void* host_ctx = nullptr;
+        uint64_t entity = 0u;
+        uint32_t counter = 0u;
+        float energy = 0.0f;
+    };
+    struct NativeWire {
+        uint32_t magic = 0x52335458u;
+        uint32_t counter = 0u;
+        float energy = 0.0f;
+    };
+    static const StratumScriptModuleDesc kFaultNativeMod = {
+        .abi_version = STRATUM_SCRIPT_ABI_VERSION,
+        .reserved = 0u,
+        .module_name = "rank3_fault_native_mod",
+        .create_instance = [](const StratumScriptHostApi* host, void* host_ctx, uint64_t entity) -> void* {
+            return new NativeCounterState{host, host_ctx, entity, 10u, 1.0f};
+        },
+        .destroy_instance = [](void* inst) {
+            delete static_cast<NativeCounterState*>(inst);
+        },
+        .on_init = [](void* inst) {
+            auto* s = static_cast<NativeCounterState*>(inst);
+            s->counter = 100u;
+            s->energy = 5.5f;
+        },
+        .on_update = [](void* inst, float dt) {
+            auto* s = static_cast<NativeCounterState*>(inst);
+            ++s->counter;
+            s->energy += dt * 4.0f;
+        },
+        .serialize_state = [](void* inst, void* out_bytes, size_t capacity) -> size_t {
+            if (!out_bytes || capacity < sizeof(NativeWire)) {
+                return sizeof(NativeWire);
+            }
+            const auto* s = static_cast<const NativeCounterState*>(inst);
+            const NativeWire w{0x52335458u, s->counter, s->energy};
+            std::memcpy(out_bytes, &w, sizeof(NativeWire));
+            return sizeof(NativeWire);
+        },
+        .deserialize_state = [](void* inst, const void* in_bytes, size_t len) -> bool {
+            if (!in_bytes || len != sizeof(NativeWire)) {
+                return false;
+            }
+            NativeWire w{};
+            std::memcpy(&w, in_bytes, sizeof(NativeWire));
+            if (w.magic != 0x52335458u) {
+                return false;
+            }
+            auto* s = static_cast<NativeCounterState*>(inst);
+            s->counter = w.counter;
+            s->energy = w.energy;
+            return true;
+        }
+    };
+
+    write_text(scripts_dir / "actor_vm.stscript", R"(
+var charge = 1.0
+on_init {
+  charge = 10.0
+}
+on_update {
+  charge = charge + dt * 6.0
+}
+)");
+
+    write_text(scripts_dir / "actor_bp.stbp", R"stbp(
+blueprint "Rank3CounterBP" version 1 {
+  var Float score = 2.0
+  node 1 OnUpdate @(20, 20) { title "On Update" }
+  node 2 GetVar @(20, 120) { str "score" }
+  node 3 ConstFloat @(20, 200) { float 1.5 }
+  node 4 FloatMath @(220, 140) { op "add" }
+  node 5 SetVar @(420, 20) { str "score" }
+  exec 1.exec -> 5.exec
+  data 2.value -> 4.a
+  data 3.value -> 4.b
+  data 4.result -> 5.value
+}
+)stbp");
+
+    const fs::path seq_path = seq_dir / "intro.stseq";
+    const std::string valid_seq_text = R"stseq(
+sequence "Rank3Intro" {
+  version: 1
+  duration: 4.0
+  loop: false
+  transform_track "Actor0" {
+    key { time: 0.0, pos: [0, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1] }
+    key { time: 4.0, pos: [8, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1] }
+  }
+}
+)stseq";
+    write_text(seq_path, valid_seq_text);
+
+    const fs::path cell0_path = cells_dir / "cell_0_0.stscene";
+    const fs::path cell1_path = cells_dir / "cell_1_0.stscene";
+    const std::string valid_cell0_text = R"stscene(
+scene "Cell00" {
+  version: 2
+  entity "StreamCrate00" {
+    pos: [10, 1, 10]
+    mesh: "proc://cube"
+  }
+}
+)stscene";
+    const std::string valid_cell1_text = R"stscene(
+scene "Cell10" {
+  version: 2
+  entity "StreamCrate10" {
+    pos: [42, 1, 10]
+    mesh: "proc://sphere"
+  }
+}
+)stscene";
+    write_text(cell0_path, valid_cell0_text);
+    write_text(cell1_path, valid_cell1_text);
+
+    const fs::path scene_a_path = scenes_dir / "scene_a.stscene";
+    write_text(scene_a_path, R"stscene(
+scene "Rank3SceneA" {
+  version: 2
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.3, -1.0, -0.2], intensity: 2.0 }
+  entity "Floor" {
+    pos: [0, 0, 0], scale: [30, 0.5, 30]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [15, 0.25, 15] }
+  }
+  entity "Actor0" {
+    pos: [0, 2, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, shape: box, half_extents: [0.5, 0.5, 0.5], mass: 1.0 }
+    script: { uri: "../scripts/actor_vm.stscript", kind: "vm", enabled: true }
+  }
+  entity "Actor1" {
+    pos: [2, 2, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, shape: box, half_extents: [0.5, 0.5, 0.5], mass: 1.5 }
+    script: { uri: "../scripts/actor_bp.stbp", kind: "blueprint", enabled: true }
+  }
+  entity "Actor2" {
+    pos: [4, 2, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }
+  }
+  entity "Actor3" {
+    pos: [6, 2, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }
+  }
+  entity "Actor4" {
+    pos: [8, 2, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }
+  }
+}
+)stscene");
+
+    const fs::path scene_b_path = scenes_dir / "scene_b.stscene";
+    write_text(scene_b_path, R"stscene(
+scene "Rank3SceneB" {
+  version: 2
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0] }
+  entity "OtherB" {
+    pos: [-5, 1, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+
+    const fs::path corrupt_scene_path = scenes_dir / "corrupt_scene.stscene";
+    write_text(corrupt_scene_path, "scene \"Broken\" { entity \"X\" { invalid_token {{{");
+
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_scripts = true;
+        cfg.enable_particles = true;
+        cfg.enable_cloth_hair = true;
+        cfg.enable_ui = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.scene_path = scene_a_path;
+        auto init_res = rt.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "rank3 rt.init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return;
+
+        // Bind native module to Actor2, Actor3, Actor4 (3 native entities + 2 VM/BP = 5 scripted actors!)
+        STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
+        auto mod_res = rt.scripts()->register_module("rank3_fault_native_mod", &kFaultNativeMod);
+        STRATUM_EXPECT_TRUE(mod_res.has_value());
+        const ecs::Entity actor0 = rt.entity_map().entities.at("Actor0");
+        const ecs::Entity actor1 = rt.entity_map().entities.at("Actor1");
+        const ecs::Entity actor2 = rt.entity_map().entities.at("Actor2");
+        const ecs::Entity actor3 = rt.entity_map().entities.at("Actor3");
+        const ecs::Entity actor4 = rt.entity_map().entities.at("Actor4");
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), actor2, *mod_res).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), actor3, *mod_res).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), actor4, *mod_res).has_value());
+
+        // Attach Cloth (4x4 -> 25 verts), Hair (8x6 -> 48 pts), and ParticleEmitter onto live actors!
+        {
+            ecs::ClothComponent cl{};
+            cl.cols = 4u;
+            cl.rows = 4u;
+            cl.width = 1.0f;
+            cl.height = 1.2f;
+            cl.bottom_width = 1.0f;
+            cl.use_gpu_compute = false;
+            cl.enabled = true;
+            rt.world().add_component(actor0, std::move(cl));
+
+            ecs::HairComponent hr{};
+            hr.guide_strand_count = 8u;
+            hr.points_per_strand = 6u;
+            hr.strand_length = 0.45f;
+            hr.use_gpu_compute = false;
+            hr.enabled = true;
+            rt.world().add_component(actor1, std::move(hr));
+
+            ecs::ParticleEmitterComponent pe{};
+            pe.seed = 777u;
+            pe.max_particles = 64u;
+            pe.spawn_rate = 60.0f;
+            pe.enabled = true;
+            rt.world().add_component(actor2, pe);
+            rt.particles().sync_from_ecs(rt.world());
+        }
+
+        // Attach WorldStreamer with cell (0,0) loaded and cell (1,0) unloaded
+        scene::WorldPartitionManifest man{};
+        man.name = "Rank3Part";
+        man.grid.cell_size_m = 32.0f;
+        man.grid.load_radius_m = 20.0f;
+        man.grid.unload_radius_m = 28.0f;
+        man.grid.hlod_radius_m = 80.0f;
+        scene::WorldCellDesc cell0{};
+        cell0.coord = scene::GridCoord{0, 0};
+        cell0.scene_path = "cells/cell_0_0.stscene";
+        cell0.world_bounds = AABB{Vec3(0.0f, 0.0f, 0.0f), Vec3(32.0f, 10.0f, 32.0f)};
+        man.cells.push_back(cell0);
+
+        scene::WorldCellDesc cell1{};
+        cell1.coord = scene::GridCoord{1, 0};
+        cell1.scene_path = "cells/cell_1_0.stscene";
+        cell1.world_bounds = AABB{Vec3(32.0f, 0.0f, 0.0f), Vec3(64.0f, 10.0f, 32.0f)};
+        man.cells.push_back(cell1);
+        WorldStreamerConfig scfg{};
+        scfg.deterministic_sync = true;
+        STRATUM_EXPECT_TRUE(rt.attach_world_partition(man, tmp.path, scfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->update(Vec3(4.0f, 1.0f, 16.0f)).has_value());
+        STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(scene::GridCoord{0, 0}), CellStreamState::Loaded);
+        STRATUM_EXPECT_NE(rt.world_streamer()->cell_state(scene::GridCoord{1, 0}), CellStreamState::Loaded);
+
+        // Start active cinematic sequence
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path, "../sequences/intro.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+
+        // Advance to tick 10 -> save backup snapshot (.bak)
+        rt.set_rng_seed(0x1111222233334444ULL);
+        for (int i = 0; i < 10; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        const uint64_t tick10_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        scene::SaveCustomBag bag10{};
+        bag10.set_int("stage", 10);
+        const fs::path slot_path = tmp.path / "rank3_slot.stsave";
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(slot_path, bag10, scene::SaveFormat::Binary, true).has_value());
+
+        // Advance to tick 15 -> capture target save snapshot & rotate tick-10 into .bak!
+        rt.set_rng_seed(0x5555666677778888ULL);
+        rt.physics().set_gravity(Vec3(0.0f, -12.0f, 0.0f));
+        for (int i = 0; i < 5; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        scene::SaveCustomBag bag15{};
+        bag15.set_int("stage", 15);
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(slot_path, bag15, scene::SaveFormat::Binary, true).has_value());
+        auto tick15_save_res = rt.capture_save_data(bag15);
+        STRATUM_EXPECT_TRUE(tick15_save_res.has_value());
+        const scene::SaveGameData valid_tick15_save = *tick15_save_res;
+
+        // Advance to tick 30 with distinct gravity & rng_seed so live state diverges sharply!
+        rt.set_rng_seed(0xAABBCCDDEEFF0011ULL);
+        rt.physics().set_gravity(Vec3(0.0f, -14.5f, 0.0f));
+        for (int i = 0; i < 15; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        // Capture COMPLETE pre-fault reference invariants at tick 30!
+        auto read_vm_var = [&](ecs::Entity e, std::string_view name) -> float {
+            const auto watch = rt.scripts()->inspect_entity_variables(rt.world(), e);
+            for (const auto& w : watch) {
+                if (w.name == name) return w.float_val;
+            }
+            scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+            auto cr = rt.scripts()->capture_entity_script_state(rt.world(), e, snap);
+            if (cr && *cr) {
+                const uint64_t nh = fnv1a_64(name);
+                for (const auto& sv : snap.vm_vars) {
+                    if (sv.name_hash == nh) return sv.value;
+                }
+            }
+            return -99999.0f;
+        };
+        auto read_native_wire = [&](ecs::Entity e) -> NativeWire {
+            scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+            auto cr = rt.scripts()->capture_entity_script_state(rt.world(), e, snap);
+            STRATUM_EXPECT_TRUE(cr.has_value() && *cr);
+            NativeWire w{};
+            if (snap.native_state.size() == sizeof(NativeWire)) {
+                std::memcpy(&w, snap.native_state.data(), sizeof(NativeWire));
+            }
+            return w;
+        };
+
+        const uint64_t pre_sim_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        const size_t pre_alive = rt.world().alive_count();
+        const uint64_t pre_tick = rt.clock().fixed_tick();
+        const double pre_sim_time = rt.clock().sim_time();
+        const double pre_accum = rt.clock().accumulator();
+        const uint64_t pre_rng = rt.rng_seed();
+        const Vec3 pre_grav = rt.physics().gravity();
+        const uint32_t pre_body_count = rt.physics().stats().body_count;
+        const float pre_vm_charge = read_vm_var(actor0, "charge");
+        const float pre_bp_score = read_vm_var(actor1, "score");
+        const NativeWire pre_nat2 = read_native_wire(actor2);
+        const NativeWire pre_nat3 = read_native_wire(actor3);
+        const NativeWire pre_nat4 = read_native_wire(actor4);
+        const uint64_t pre_cloth_hash = physics::get_cloth_sim(*rt.world().get<ecs::ClothComponent>(actor0))->compute_state_hash();
+        const uint64_t pre_hair_hash = physics::get_hair_sim(*rt.world().get<ecs::HairComponent>(actor1))->compute_state_hash();
+        const uint64_t pre_part_hash = rt.particles().compute_state_hash();
+        const uint32_t pre_part_alive = rt.particles().stats().particles_alive;
+        const uint64_t pre_seq_hash = rt.sequence_player().compute_state_hash();
+        const float pre_seq_time = rt.sequence_player().time_sec();
+        const std::vector<scene::GridCoord> pre_cells = rt.world_streamer()->loaded_cell_coords();
+        const auto pre_handles = std::array<ecs::Entity, 5>{actor0, actor1, actor2, actor3, actor4};
+        STRATUM_EXPECT_TRUE(pre_part_alive > 0u);
+        STRATUM_EXPECT_TRUE(pre_seq_time > 0.1f);
+        STRATUM_EXPECT_TRUE(pre_vm_charge > 10.0f);
+        STRATUM_EXPECT_TRUE(pre_bp_score > 20.0f);
+
+        auto assert_zero_partial_mutation = [&]() {
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+            STRATUM_EXPECT_EQ(rt.world().alive_count(), pre_alive);
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), pre_tick);
+            STRATUM_EXPECT_NEAR(rt.clock().sim_time(), pre_sim_time, 1e-12);
+            STRATUM_EXPECT_NEAR(rt.clock().accumulator(), pre_accum, 1e-12);
+            STRATUM_EXPECT_EQ(rt.rng_seed(), pre_rng);
+            STRATUM_EXPECT_NEAR(rt.physics().gravity().y, pre_grav.y, 1e-6f);
+            STRATUM_EXPECT_EQ(rt.physics().stats().body_count, pre_body_count);
+            for (size_t i = 0u; i < 5u; ++i) {
+                STRATUM_EXPECT_TRUE(rt.world().is_alive(pre_handles[i]));
+                STRATUM_EXPECT_EQ(rt.entity_map().entities.at("Actor" + std::to_string(i)), pre_handles[i]);
+            }
+            STRATUM_EXPECT_NEAR(read_vm_var(actor0, "charge"), pre_vm_charge, 1e-6f);
+            STRATUM_EXPECT_NEAR(read_vm_var(actor1, "score"), pre_bp_score, 1e-6f);
+            STRATUM_EXPECT_EQ(read_native_wire(actor2).counter, pre_nat2.counter);
+            STRATUM_EXPECT_NEAR(read_native_wire(actor2).energy, pre_nat2.energy, 1e-6f);
+            STRATUM_EXPECT_EQ(read_native_wire(actor3).counter, pre_nat3.counter);
+            STRATUM_EXPECT_NEAR(read_native_wire(actor3).energy, pre_nat3.energy, 1e-6f);
+            STRATUM_EXPECT_EQ(read_native_wire(actor4).counter, pre_nat4.counter);
+            STRATUM_EXPECT_NEAR(read_native_wire(actor4).energy, pre_nat4.energy, 1e-6f);
+            STRATUM_EXPECT_EQ(
+                physics::get_cloth_sim(*rt.world().get<ecs::ClothComponent>(actor0))->compute_state_hash(),
+                pre_cloth_hash);
+            STRATUM_EXPECT_EQ(
+                physics::get_hair_sim(*rt.world().get<ecs::HairComponent>(actor1))->compute_state_hash(),
+                pre_hair_hash);
+            STRATUM_EXPECT_EQ(rt.particles().compute_state_hash(), pre_part_hash);
+            STRATUM_EXPECT_EQ(rt.particles().stats().particles_alive, pre_part_alive);
+            STRATUM_EXPECT_EQ(rt.sequence_player().compute_state_hash(), pre_seq_hash);
+            STRATUM_EXPECT_NEAR(rt.sequence_player().time_sec(), pre_seq_time, 1e-6f);
+            STRATUM_EXPECT_EQ(rt.world_streamer()->loaded_cell_coords(), pre_cells);
+        };
+
+        // --- Fault 1: Missing & corrupt target scene_path ---
+        {
+            scene::SaveGameData bad = valid_tick15_save;
+            bad.meta.scene_uri = (scenes_dir / "does_not_exist.stscene").generic_string();
+            scene::SaveCustomBag bag_out{};
+            auto r = rt.apply_save_data(bad, &bag_out);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::NotFound);
+            STRATUM_EXPECT_TRUE(bag_out.empty());
+            assert_zero_partial_mutation();
+        }
+        {
+            scene::SaveGameData bad = valid_tick15_save;
+            bad.meta.scene_uri = corrupt_scene_path.generic_string();
+            scene::SaveCustomBag bag_out{};
+            auto r = rt.apply_save_data(bad, &bag_out);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_TRUE(bag_out.empty());
+            assert_zero_partial_mutation();
+        }
+
+        // --- Fault 2: Corrupt / missing / unknown streamed partition cell in save.meta.loaded_stream_cells (Phase 2) ---
+        {
+            scene::SaveGameData bad = valid_tick15_save;
+            bad.meta.loaded_stream_cells = {scene::GridCoord{9, 9}};
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::NotFound);
+            assert_zero_partial_mutation();
+        }
+        {
+            write_text(cell1_path, "scene \"CorruptCell\" { broken {{{");
+            scene::SaveGameData bad = valid_tick15_save;
+            bad.meta.loaded_stream_cells = {scene::GridCoord{0, 0}, scene::GridCoord{1, 0}};
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            assert_zero_partial_mutation();
+
+            fs::remove(cell1_path);
+            auto r2 = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r2.has_value());
+            STRATUM_EXPECT_EQ(r2.error().code, ErrorCode::NotFound);
+            assert_zero_partial_mutation();
+
+            write_text(cell1_path, valid_cell1_text);
+        }
+
+        // --- Fault 3: Failing restore_script_state mid-entity-loop on entity #3 of 5 (Phase 4) ---
+        // Entities #0 (VM), #1 (Blueprint), #2 (native) succeed & mutate live memory first;
+        // Entity #3 (native) fails deserialize_state due to bad magic -> FULL ROLLBACK!
+        {
+            scene::SaveGameData bad = valid_tick15_save;
+            uint32_t native_seen = 0u;
+            for (auto& se : bad.entities) {
+                if (se.script && se.script->is_native_module) {
+                    ++native_seen;
+                    if (native_seen == 2u) {
+                        // Corrupt the 2nd native entity (which is scripted entity #4 / mid-loop after #0,#1,#2 mutated!)
+                        NativeWire bad_wire{0xBAD0BEEFu, 999u, 999.0f};
+                        se.script->native_state.resize(sizeof(NativeWire));
+                        std::memcpy(se.script->native_state.data(), &bad_wire, sizeof(NativeWire));
+                    }
+                }
+            }
+            STRATUM_EXPECT_EQ(native_seen, 3u);
+            scene::SaveCustomBag bag_out{};
+            auto r = rt.apply_save_data(bad, &bag_out);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_TRUE(bag_out.empty());
+            assert_zero_partial_mutation();
+        }
+        // Also verify missing .stscript URI and kind mismatch fail cleanly
+        {
+            scene::SaveGameData bad = valid_tick15_save;
+            for (auto& se : bad.entities) {
+                if (se.name == "Actor0" && se.script) {
+                    se.script->is_native_module = true; // kind mismatch against VM script
+                }
+            }
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ValidationError);
+            assert_zero_partial_mutation();
+        }
+
+        // --- Fault 4: Mismatched / corrupt cloth and hair snapshot counts (Phase 4 — previously ignored `(void)`!) ---
+        {
+            scene::SaveGameData bad_cloth_verts = valid_tick15_save;
+            for (auto& se : bad_cloth_verts.entities) {
+                if (se.cloth && !se.cloth->positions.empty()) {
+                    se.cloth->positions.pop_back();
+                    se.cloth->prev_positions.pop_back();
+                    se.cloth->velocities.pop_back();
+                    se.cloth->inv_masses.pop_back();
+                }
+            }
+            auto r = rt.apply_save_data(bad_cloth_verts);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ValidationError);
+            assert_zero_partial_mutation();
+        }
+        {
+            scene::SaveGameData bad_cloth_stretch = valid_tick15_save;
+            for (auto& se : bad_cloth_stretch.entities) {
+                if (se.cloth && se.cloth->stretch_active.size() > 3u) {
+                    se.cloth->stretch_active.resize(3u);
+                }
+            }
+            auto r = rt.apply_save_data(bad_cloth_stretch);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ValidationError);
+            assert_zero_partial_mutation();
+        }
+        {
+            scene::SaveGameData bad_hair_pts = valid_tick15_save;
+            for (auto& se : bad_hair_pts.entities) {
+                if (se.hair && !se.hair->positions.empty()) {
+                    se.hair->positions.pop_back();
+                    se.hair->prev_positions.pop_back();
+                    se.hair->prev_frame_positions.pop_back();
+                    se.hair->velocities.pop_back();
+                }
+            }
+            auto r = rt.apply_save_data(bad_hair_pts);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ValidationError);
+            assert_zero_partial_mutation();
+        }
+
+        // --- Fault 5: Missing / corrupt .stseq sequence file or invalid sequence state in Phase 5 ---
+        {
+            scene::SaveGameData bad_missing_seq = valid_tick15_save;
+            STRATUM_EXPECT_TRUE(bad_missing_seq.meta.active_sequence.has_value());
+            bad_missing_seq.meta.active_sequence->sequence_uri = "../sequences/missing_seq.stseq";
+            auto r = rt.apply_save_data(bad_missing_seq);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::NotFound);
+            assert_zero_partial_mutation();
+        }
+        {
+            write_text(seq_path, "sequence \"Corrupt\" { invalid {{{");
+            auto r = rt.apply_save_data(valid_tick15_save);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            assert_zero_partial_mutation();
+            write_text(seq_path, valid_seq_text);
+        }
+        {
+            scene::SaveGameData bad_seq_time = valid_tick15_save;
+            bad_seq_time.meta.active_sequence->time_sec = 999.0f; // > 4.0s duration!
+            auto r = rt.apply_save_data(bad_seq_time);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(r.error().code, ErrorCode::ValidationError);
+            assert_zero_partial_mutation();
+        }
+
+        // --- Fault 6: .bak fallback transactional guarantees (double-corrupt preserves live world; valid .bak recovers!) ---
+        {
+            const fs::path bak_path = scene::save_backup_path(slot_path);
+            STRATUM_EXPECT_TRUE(fs::exists(bak_path));
+
+            // Save valid .bak bytes so we can restore them after double-corrupt test
+            std::vector<uint8_t> valid_bak_bytes;
+            {
+                std::ifstream ifs(bak_path, std::ios::binary);
+                valid_bak_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            }
+
+            // 6a. Semantic-bad primary (valid checksum, failing native script #3/5!) + semantic-bad .bak (bad .stseq)
+            scene::SaveGameData bad_primary = valid_tick15_save;
+            for (auto& se : bad_primary.entities) {
+                if (se.name == "Actor3" && se.script) {
+                    NativeWire bw{0xDEADBEEFu, 1u, 1.0f};
+                    se.script->native_state.resize(sizeof(NativeWire));
+                    std::memcpy(se.script->native_state.data(), &bw, sizeof(NativeWire));
+                }
+            }
+            scene::SaveGameData bad_bak = valid_tick15_save;
+            bad_bak.meta.active_sequence->sequence_uri = "../sequences/missing_bak_seq.stseq";
+            STRATUM_EXPECT_TRUE(scene::write_save_file(bak_path, bad_bak, scene::SaveFormat::Binary, false).has_value());
+            STRATUM_EXPECT_TRUE(scene::write_save_file(slot_path, bad_primary, scene::SaveFormat::Binary, false).has_value());
+
+            scene::SaveCustomBag untouched_bag{};
+            untouched_bag.set_int("sentinel", 42);
+            auto both_bad = rt.load_from_slot_with_fallback(slot_path, &untouched_bag);
+            STRATUM_EXPECT_FALSE(both_bad.has_value());
+            STRATUM_EXPECT_EQ(untouched_bag.get_int("sentinel"), std::optional<int64_t>(42));
+            assert_zero_partial_mutation();
+
+            // 6b. Restore valid tick-10 .bak while primary still fails mid-entity-loop -> MUST recover tick-10 cleanly!
+            {
+                std::ofstream ofs(bak_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(valid_bak_bytes.data()),
+                          static_cast<std::streamsize>(valid_bak_bytes.size()));
+            }
+            scene::SaveCustomBag recovered_bag{};
+            auto fb_ok = rt.load_from_slot_with_fallback(slot_path, &recovered_bag);
+            STRATUM_EXPECT_TRUE(fb_ok.has_value());
+            if (fb_ok) {
+                STRATUM_EXPECT_TRUE(fb_ok->used_backup);
+                STRATUM_EXPECT_EQ(recovered_bag.get_int("stage"), std::optional<int64_t>(10));
+                STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 10ULL);
+                STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), tick10_hash);
+            }
+        }
+
+        // --- Fault 7: Cross-scene valid SceneB with bad sequence rejected cleanly with 0 mutation ---
+        {
+            const uint64_t hash_before_cross = compute_simulation_state_hash(rt.world(), rt.physics());
+            scene::SaveGameData cross_bad = valid_tick15_save;
+            cross_bad.meta.scene_uri = scene_b_path.generic_string();
+            cross_bad.meta.active_sequence->sequence_uri = "../sequences/missing_cross.stseq";
+            auto r = rt.apply_save_data(cross_bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("Rank3SceneA"));
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), hash_before_cross);
+        }
+
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_transactional_audit_regressions_all_6_defects) {
+    TempDir tmp("stratum_rank3_audit_fixes");
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    const fs::path guardian_glb = repo_root / "samples" / "stratum_demo" / "assets" / "guardian.glb";
+    const fs::path guardian_stanim = repo_root / "samples" / "stratum_demo" / "animations" / "guardian.stanim";
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_glb));
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_stanim));
+
+    const fs::path scenes_dir = tmp.path / "scenes";
+    const fs::path cells_dir = tmp.path / "cells";
+    const fs::path seq_dir = tmp.path / "sequences";
+    fs::create_directories(scenes_dir);
+    fs::create_directories(cells_dir);
+    fs::create_directories(seq_dir);
+
+    struct AuditNativeInst {
+        uint64_t entity = 0u;
+        uint32_t counter = 0u;
+        float energy = 1.0f;
+    };
+    struct AuditNativeWire {
+        uint32_t magic = 0xA0D17001u;
+        uint32_t counter = 0u;
+        float energy = 1.0f;
+    };
+
+    static StratumScriptModuleDesc kAuditNativeMod{};
+    kAuditNativeMod.abi_version = STRATUM_SCRIPT_ABI_VERSION;
+    kAuditNativeMod.module_name = "rank3_audit_native_mod";
+    kAuditNativeMod.create_instance = [](const StratumScriptHostApi*, void*, uint64_t entity_id) -> void* {
+        auto* inst = new AuditNativeInst{};
+        inst->entity = entity_id;
+        return inst;
+    };
+    kAuditNativeMod.destroy_instance = [](void* ptr) {
+        delete static_cast<AuditNativeInst*>(ptr);
+    };
+    kAuditNativeMod.on_update = [](void* ptr, float dt) {
+        auto* inst = static_cast<AuditNativeInst*>(ptr);
+        ++inst->counter;
+        inst->energy += dt * 3.0f;
+    };
+    kAuditNativeMod.serialize_state = [](void* ptr, void* out_buf, size_t cap) -> size_t {
+        if (!ptr) return 0u;
+        if (!out_buf || cap < sizeof(AuditNativeWire)) return sizeof(AuditNativeWire);
+        const auto* inst = static_cast<const AuditNativeInst*>(ptr);
+        AuditNativeWire w{};
+        w.magic = 0xA0D17001u;
+        w.counter = inst->counter;
+        w.energy = inst->energy;
+        std::memcpy(out_buf, &w, sizeof(w));
+        return sizeof(w);
+    };
+    kAuditNativeMod.deserialize_state = [](void* ptr, const void* data, size_t size) -> bool {
+        if (!ptr || !data || size != sizeof(AuditNativeWire)) return false;
+        AuditNativeWire w{};
+        std::memcpy(&w, data, sizeof(w));
+        if (w.magic != 0xA0D17001u) return false;
+        auto* inst = static_cast<AuditNativeInst*>(ptr);
+        inst->counter = w.counter;
+        inst->energy = w.energy;
+        return true;
+    };
+
+    const fs::path cell0_path = cells_dir / "cell_0_0.stscene";
+    const fs::path cell1_path = cells_dir / "cell_1_0.stscene";
+    write_text(cell0_path, R"stscene(
+scene "AuditCell00" {
+  version: 2
+  entity "Crate00" {
+    pos: [8, 1, 16]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.5, 0.25, 1.0], roughness: 0.4, metallic: 0.1 }
+  }
+}
+)stscene");
+    write_text(cell1_path, R"stscene(
+scene "AuditCell10" {
+  version: 2
+  entity "Crate10" {
+    pos: [44, 1, 16]
+    mesh: "proc://cube"
+    material: { albedo: [0.3, 0.6, 0.9, 1.0], roughness: 0.5, metallic: 0.2 }
+  }
+}
+)stscene");
+
+    // Camera-rail sequence that overrides MainCam from (0,4,12) FOV 60 to (5,6,8.5) FOV 72
+    const fs::path rail_seq_path = seq_dir / "cam_rail.stseq";
+    write_text(rail_seq_path, R"stseq(
+sequence "AuditCamRail" {
+  version: 1
+  duration: 4.0
+  loop: false
+
+  camera_rail {
+    key { time: 0.0, pos: [5.0, 6.0, 8.5], look_at: [0.0, 1.0, 0.0], fov: 72.0 }
+    key { time: 4.0, pos: [5.0, 6.0, 8.5], look_at: [0.0, 1.0, 0.0], fov: 72.0 }
+  }
+}
+)stseq");
+
+    const std::string glb_uri = guardian_glb.generic_string();
+    const std::string stanim_uri = guardian_stanim.generic_string();
+
+    const fs::path scene_a_path = scenes_dir / "audit_scene_a.stscene";
+    write_text(scene_a_path,
+        "scene \"AuditSceneA\" {\n"
+        "  version: 2\n"
+        "  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.12] }\n"
+        "  camera \"MainCam\" { pos: [0, 4, 12], look_at: [0, 1, 0], fov: 60 }\n"
+        "  light \"Sun\" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 2.5 }\n"
+        "  entity \"Guard0\" {\n"
+        "    pos: [-2, 0, 0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    skeleton: { uri: \"" + glb_uri + "\", anim_graph: \"" + stanim_uri + "\" }\n"
+        "  }\n"
+        "  entity \"GuardLayered\" {\n"
+        "    pos: [-4, 0, 0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    skeleton: { uri: \"" + glb_uri + "\" }\n"
+        "  }\n"
+        "  entity \"Actor0\" {\n"
+        "    pos: [0, 2, 0]\n"
+        "    mesh: \"proc://sphere\"\n"
+        "    material: { albedo: [0.9, 0.4, 0.2, 1.0], roughness: 0.4, metallic: 0.1 }\n"
+        "    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }\n"
+        "    audio: { uri: \"audio://sine/440\", volume: 0.5, looping: true, spatial: false, playing: true, streamed: false }\n"
+        "  }\n"
+        "  entity \"Actor1\" {\n"
+        "    pos: [2, 2, 0]\n"
+        "    mesh: \"proc://sphere\"\n"
+        "    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }\n"
+        "  }\n"
+        "}\n");
+
+    const fs::path scene_b_path = scenes_dir / "audit_scene_b.stscene";
+    write_text(scene_b_path,
+        "scene \"AuditSceneB\" {\n"
+        "  version: 2\n"
+        "  camera \"MainCam\" { pos: [0, 4, 12], look_at: [0, 1, 0], fov: 60 }\n"
+        "  entity \"GuardB\" {\n"
+        "    pos: [0, 0, 0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    skeleton: { uri: \"" + glb_uri + "\", anim_graph: \"" + stanim_uri + "\" }\n"
+        "  }\n"
+        "  entity \"ActorB\" {\n"
+        "    pos: [3, 2, 0]\n"
+        "    mesh: \"proc://sphere\"\n"
+        "  }\n"
+        "}\n");
+
+    // Capture a valid SceneB save first so we can inject targeted SceneB faults!
+    scene::SaveGameData base_scene_b_save{};
+    uint64_t scene_b_mod_sid = 0u;
+    {
+        EngineRuntime rt_b;
+        RuntimeConfig cfg_b{};
+        cfg_b.headless = true;
+        cfg_b.enable_renderer = false;
+        cfg_b.enable_animation = true;
+        cfg_b.enable_scripts = true;
+        cfg_b.enable_ui = false;
+        cfg_b.scene_path = scene_b_path;
+        STRATUM_EXPECT_TRUE(rt_b.init(cfg_b).has_value());
+        auto mres = rt_b.ensure_scripts().register_module("rank3_scene_b_fail_mod", &kAuditNativeMod);
+        STRATUM_EXPECT_TRUE(mres.has_value());
+        scene_b_mod_sid = *mres;
+        const ecs::Entity actor_b = rt_b.entity_map().entities.at("ActorB");
+        STRATUM_EXPECT_TRUE(rt_b.scripts()->bind_entity(rt_b.world(), actor_b, scene_b_mod_sid).has_value());
+        STRATUM_EXPECT_TRUE(rt_b.step_frame(1.0f / 60.0f).has_value());
+        auto cap_b = rt_b.capture_save_data({});
+        STRATUM_EXPECT_TRUE(cap_b.has_value());
+        base_scene_b_save = *cap_b;
+        rt_b.shutdown();
+    }
+
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_animation = true;
+        cfg.enable_audio = true;
+        cfg.enable_scripts = true;
+        cfg.enable_particles = true;
+        cfg.enable_ui = false;
+        cfg.input_buffer_window_sec = 0.5f;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.scene_path = scene_a_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        const ecs::Entity guard0 = rt.entity_map().entities.at("Guard0");
+        const ecs::Entity guard_layered = rt.entity_map().entities.at("GuardLayered");
+        const ecs::Entity actor0 = rt.entity_map().entities.at("Actor0");
+        const ecs::Entity actor1 = rt.entity_map().entities.at("Actor1");
+        const ecs::Entity main_cam = rt.entity_map().cameras.at("MainCam");
+
+        // Setup Defect #2: Guard0 has AnimGraph; GuardLayered has 2 explicit AnimLayers
+        STRATUM_EXPECT_TRUE(rt.animation() != nullptr);
+        STRATUM_EXPECT_TRUE(rt.animation()->get_anim_graph(guard0) != nullptr);
+        animation::AnimLayer lyr0{};
+        lyr0.clip_index = 0u;
+        lyr0.weight = 1.0f;
+        lyr0.playing = true;
+        lyr0.looping = true;
+        animation::AnimLayer lyr1{};
+        lyr1.clip_index = 0u;
+        lyr1.weight = 0.5f;
+        lyr1.playing = true;
+        lyr1.looping = true;
+        (void)rt.animation()->add_layer(guard_layered, lyr0);
+        (void)rt.animation()->add_layer(guard_layered, lyr1);
+        STRATUM_EXPECT_EQ(rt.animation()->layer_count(guard_layered), 2u);
+
+        // Setup programmatic in-memory native script module on Actor0 & Actor1
+        auto mod_a_res = rt.ensure_scripts().register_module("rank3_audit_native_mod", &kAuditNativeMod);
+        STRATUM_EXPECT_TRUE(mod_a_res.has_value());
+        const uint64_t mod_a_sid = *mod_a_res;
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), actor0, mod_a_sid).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), actor1, mod_a_sid).has_value());
+
+        // Setup Defect #4: WorldStreamer with cell (0,0) loaded & dynamic volume "DynVolA"
+        scene::WorldPartitionManifest man{};
+        man.name = "AuditPart";
+        man.grid.cell_size_m = 32.0f;
+        man.grid.load_radius_m = 20.0f;
+        man.grid.unload_radius_m = 28.0f;
+        man.grid.hlod_radius_m = 80.0f;
+        scene::WorldCellDesc c0{};
+        c0.coord = scene::GridCoord{0, 0};
+        c0.scene_path = "cells/cell_0_0.stscene";
+        c0.world_bounds = AABB{Vec3(0.0f, 0.0f, 0.0f), Vec3(32.0f, 10.0f, 32.0f)};
+        man.cells.push_back(c0);
+        scene::WorldCellDesc c1{};
+        c1.coord = scene::GridCoord{1, 0};
+        c1.scene_path = "cells/cell_1_0.stscene";
+        c1.world_bounds = AABB{Vec3(32.0f, 0.0f, 0.0f), Vec3(64.0f, 10.0f, 32.0f)};
+        man.cells.push_back(c1);
+        WorldStreamerConfig scfg{};
+        scfg.deterministic_sync = true;
+        STRATUM_EXPECT_TRUE(rt.attach_world_partition(man, tmp.path, scfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.world_streamer()->update(Vec3(4.0f, 1.0f, 16.0f)).has_value());
+        STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(scene::GridCoord{0, 0}), CellStreamState::Loaded);
+        scene::StreamingVolume dyn_vol{};
+        dyn_vol.name = "DynVolA";
+        dyn_vol.bounds = AABB{Vec3(0.0f, -5.0f, 0.0f), Vec3(10.0f, 10.0f, 10.0f)};
+        dyn_vol.always_loaded = false;
+        dyn_vol.enabled = true;
+        rt.world_streamer()->add_volume(dyn_vol);
+
+        // Runtime-edit Crate00 MaterialComponent base_color.x = 0.123f (Defect #4)
+        const ecs::Entity crate00_orig = rt.entity_map().entities.at("Crate00");
+        STRATUM_EXPECT_TRUE(rt.world().is_alive(crate00_orig));
+        rt.world().get<ecs::MaterialComponent>(crate00_orig)->base_color.x = 0.123f;
+
+        // Runtime-edit Actor0 MaterialComponent base_color.x = 0.20f (Defect #3)
+        rt.world().get<ecs::MaterialComponent>(actor0)->base_color.x = 0.20f;
+
+        // Start camera-rail sequence (Defect #1) -> overrides MainCam to (5,6,8.5) FOV 72!
+        STRATUM_EXPECT_TRUE(rt.load_sequence(rail_seq_path, "../sequences/cam_rail.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+
+        // Step 6 frames so audio starts playing, animations advance, native scripts tick!
+        for (int i = 0; i < 6; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        // Verify live audio voice is playing on Actor0 (Defect #5)
+        const auto* au0_pre = rt.world().get<ecs::AudioSourceComponent>(actor0);
+        STRATUM_EXPECT_TRUE(au0_pre != nullptr);
+        const audio::VoiceHandle pre_voice = au0_pre->voice_handle;
+        STRATUM_EXPECT_NE(pre_voice, audio::kInvalidVoice);
+        STRATUM_EXPECT_TRUE(rt.audio()->is_voice_active(pre_voice));
+
+        // Verify camera-rail pose is active on MainCam (Defect #1)
+        const auto* cam_tf_pre = rt.world().get<ecs::TransformComponent>(main_cam);
+        const auto* cam_comp_pre = rt.world().get<ecs::CameraComponent>(main_cam);
+        STRATUM_EXPECT_NEAR(cam_tf_pre->position.x, 5.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(cam_tf_pre->position.y, 6.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(cam_tf_pre->position.z, 8.5f, 1e-4f);
+        STRATUM_EXPECT_NEAR(cam_comp_pre->fov_y_deg, 72.0f, 1e-4f);
+
+        // Capture a clean same-scene baseline save to mutate for Phase 4 fault injection
+        auto clean_save_res = rt.capture_save_data({});
+        STRATUM_EXPECT_TRUE(clean_save_res.has_value());
+        const scene::SaveGameData clean_save = *clean_save_res;
+
+        // Buffer a Jump press in input_buffer_ & apply pending frame force on Actor0 (Defects #3c, #6)
+        rt.input().inject_action(platform::ActionId::Jump, true);
+        rt.input_buffer().latch_frame(rt.input(), 1.0f / 60.0f);
+        STRATUM_EXPECT_TRUE(rt.input_buffer().has_buffered_press(platform::ActionId::Jump));
+
+        const physics::BodyHandle actor0_body = rt.world().get<ecs::RigidBodyDescComponent>(actor0)->body_handle;
+        rt.physics().apply_force(actor0_body, Vec3(120.0f, 0.0f, 0.0f));
+        STRATUM_EXPECT_NEAR(rt.physics().capture_body_forces(actor0_body).frame_force.x, 120.0f, 1e-5f);
+
+        // Snapshot exact pre-fault state across ALL subsystems!
+        const uint64_t pre_sim_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        const uint64_t pre_seq_hash = rt.sequence_player().compute_state_hash();
+        const std::vector<Mat4> pre_guard0_skin(
+            rt.animation()->entity_skin_matrices(guard0).begin(),
+            rt.animation()->entity_skin_matrices(guard0).end());
+        const std::vector<Mat4> pre_layered_skin(
+            rt.animation()->entity_skin_matrices(guard_layered).begin(),
+            rt.animation()->entity_skin_matrices(guard_layered).end());
+        STRATUM_EXPECT_FALSE(pre_guard0_skin.empty());
+        STRATUM_EXPECT_FALSE(pre_layered_skin.empty());
+
+        auto corrupt_actor1_native = [](scene::SaveGameData& s) {
+            bool found = false;
+            for (auto& se : s.entities) {
+                if (se.name == "Actor1" && se.script) {
+                    AuditNativeWire bad_w{};
+                    bad_w.magic = 0xBAD00000u;
+                    se.script->native_state.resize(sizeof(bad_w));
+                    std::memcpy(se.script->native_state.data(), &bad_w, sizeof(bad_w));
+                    found = true;
+                }
+            }
+            STRATUM_EXPECT_TRUE(found);
+        };
+
+        auto read_actor0_counter = [&]() -> uint32_t {
+            const ecs::Entity a0 = rt.entity_map().entities.at("Actor0");
+            scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+            auto cr = rt.scripts()->capture_entity_script_state(rt.world(), a0, snap);
+            STRATUM_EXPECT_TRUE(cr.has_value() && *cr);
+            AuditNativeWire w{};
+            if (snap.native_state.size() == sizeof(w)) {
+                std::memcpy(&w, snap.native_state.data(), sizeof(w));
+            }
+            return w.counter;
+        };
+        const uint32_t pre_actor0_counter = read_actor0_counter();
+        STRATUM_EXPECT_EQ(pre_actor0_counter, 6u);
+
+        // --- Regression 1 + 2 + 5 + 6: Same-scene Phase 4 failure (omits skinned_mesh on Guard0/GuardLayered
+        //     AND omits audio_source on Actor0, then fails Actor1 native deserialize_state!) ---
+        {
+            scene::SaveGameData bad = clean_save;
+            for (auto& se : bad.entities) {
+                if (se.name == "Guard0" || se.name == "GuardLayered") {
+                    se.skinned_mesh.reset();
+                }
+                if (se.name == "Actor0") {
+                    se.audio_source.reset();
+                }
+            }
+            corrupt_actor1_native(bad);
+
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+
+            // Defect #1: MainCam rail pose & FOV + sim_hash + SequencePlayer hash bit-exact!
+            const auto* cam_tf = rt.world().get<ecs::TransformComponent>(main_cam);
+            const auto* cam_c = rt.world().get<ecs::CameraComponent>(main_cam);
+            STRATUM_EXPECT_NEAR(cam_tf->position.x, 5.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(cam_tf->position.y, 6.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(cam_tf->position.z, 8.5f, 1e-4f);
+            STRATUM_EXPECT_NEAR(cam_c->fov_y_deg, 72.0f, 1e-4f);
+            STRATUM_EXPECT_TRUE(rt.sequence_player().camera_overridden());
+            STRATUM_EXPECT_EQ(rt.sequence_player().compute_state_hash(), pre_seq_hash);
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+
+            // Defect #2: Guard0 AnimGraph & GuardLayered 2 AnimLayers + skin matrices 100% preserved!
+            STRATUM_EXPECT_TRUE(rt.world().has<ecs::SkinnedMeshComponent>(guard0));
+            STRATUM_EXPECT_TRUE(rt.animation()->get_anim_graph(guard0) != nullptr);
+            STRATUM_EXPECT_EQ(rt.animation()->layer_count(guard_layered), 2u);
+            const auto post_g0_skin = rt.animation()->entity_skin_matrices(guard0);
+            const auto post_gl_skin = rt.animation()->entity_skin_matrices(guard_layered);
+            STRATUM_EXPECT_EQ(post_g0_skin.size(), pre_guard0_skin.size());
+            STRATUM_EXPECT_EQ(post_gl_skin.size(), pre_layered_skin.size());
+            for (size_t i = 0u; i < pre_guard0_skin.size(); ++i) {
+                STRATUM_EXPECT_EQ(std::memcmp(&post_g0_skin[i], &pre_guard0_skin[i], sizeof(Mat4)), 0);
+            }
+            for (size_t i = 0u; i < pre_layered_skin.size(); ++i) {
+                STRATUM_EXPECT_EQ(std::memcmp(&post_gl_skin[i], &pre_layered_skin[i], sizeof(Mat4)), 0);
+            }
+
+            // Defect #5: Live playing audio voice on Actor0 NOT stopped!
+            const auto* au0_post = rt.world().get<ecs::AudioSourceComponent>(actor0);
+            STRATUM_EXPECT_TRUE(au0_post != nullptr);
+            STRATUM_EXPECT_EQ(au0_post->voice_handle, pre_voice);
+            STRATUM_EXPECT_TRUE(au0_post->playing);
+            STRATUM_EXPECT_TRUE(rt.audio()->is_voice_active(pre_voice));
+
+            // Defect #6: Pending frame force on Actor0 preserved!
+            const physics::BodyHandle post_body = rt.world().get<ecs::RigidBodyDescComponent>(actor0)->body_handle;
+            STRATUM_EXPECT_NEAR(rt.physics().capture_body_forces(post_body).frame_force.x, 120.0f, 1e-5f);
+        }
+
+        // Also verify Defect #5 when failing save KEEPS audio_source on Actor0 before Actor1 fails
+        {
+            scene::SaveGameData bad = clean_save;
+            corrupt_actor1_native(bad);
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            const auto* au0_post = rt.world().get<ecs::AudioSourceComponent>(actor0);
+            STRATUM_EXPECT_EQ(au0_post->voice_handle, pre_voice);
+            STRATUM_EXPECT_TRUE(rt.audio()->is_voice_active(pre_voice));
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+        }
+
+        // --- Regression 4: Phase 2 WorldStreamer cell swap (0,0)->(1,0) + Phase 4 failure preserves
+        //     Crate00 runtime MaterialComponent (base_color.x == 0.123f) & dynamic volume "DynVolA" ---
+        {
+            scene::SaveGameData bad = clean_save;
+            bad.meta.has_streaming_source = true;
+            bad.meta.streaming_source_pos = Float3{44.0f, 1.0f, 16.0f};
+            bad.meta.loaded_stream_cells = {scene::GridCoord{1, 0}};
+            corrupt_actor1_native(bad);
+
+            auto r = rt.apply_save_data(bad);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(rt.world_streamer()->cell_state(scene::GridCoord{0, 0}), CellStreamState::Loaded);
+            STRATUM_EXPECT_NE(rt.world_streamer()->cell_state(scene::GridCoord{1, 0}), CellStreamState::Loaded);
+            const ecs::Entity crate00_post = rt.entity_map().entities.at("Crate00");
+            STRATUM_EXPECT_TRUE(rt.world().is_alive(crate00_post));
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::MaterialComponent>(crate00_post)->base_color.x, 0.123f, 1e-5f);
+            STRATUM_EXPECT_EQ(rt.world_streamer()->dynamic_volumes().size(), 1u);
+            STRATUM_EXPECT_EQ(rt.world_streamer()->dynamic_volumes().front().name, std::string("DynVolA"));
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+        }
+
+        // --- Regression 3a: Cross-scene Stage 1 pre-validation rejects out-of-range AnimGraph layer/param
+        //     index on SceneB with ZERO live mutation (never triggers ReplaceWorld!) ---
+        {
+            scene::SaveGameData bad_ag_layer = base_scene_b_save;
+            for (auto& se : bad_ag_layer.entities) {
+                if (se.name == "GuardB" && se.skinned_mesh) {
+                    scene::SaveAnimLayerState bad_lyr{};
+                    bad_lyr.layer_index = 0x41471000u + 99u;
+                    se.skinned_mesh->layers.push_back(bad_lyr);
+                }
+            }
+            auto r1 = rt.apply_save_data(bad_ag_layer);
+            STRATUM_EXPECT_FALSE(r1.has_value());
+            STRATUM_EXPECT_EQ(r1.error().code, ErrorCode::ValidationError);
+            STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("AuditSceneA"));
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+            STRATUM_EXPECT_EQ(rt.world().get<ecs::AudioSourceComponent>(actor0)->voice_handle, pre_voice);
+
+            scene::SaveGameData bad_ag_param = base_scene_b_save;
+            for (auto& se : bad_ag_param.entities) {
+                if (se.name == "GuardB" && se.skinned_mesh) {
+                    scene::SaveAnimLayerState bad_prm{};
+                    bad_prm.layer_index = 0x41472000u + 99u;
+                    se.skinned_mesh->layers.push_back(bad_prm);
+                }
+            }
+            auto r2 = rt.apply_save_data(bad_ag_param);
+            STRATUM_EXPECT_FALSE(r2.has_value());
+            STRATUM_EXPECT_EQ(r2.error().code, ErrorCode::ValidationError);
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_sim_hash);
+        }
+
+        // --- Regression 3b: REAL Cross-Scene (`world_replaced == true`) Phase 4 failure on SceneB! ---
+        // Stop rail sequence first and set custom MainCam pos (9,8,7) FOV 77 to match exact audit repro
+        rt.stop_sequence();
+        {
+            auto* ctf = rt.world().get<ecs::TransformComponent>(main_cam);
+            auto* cc = rt.world().get<ecs::CameraComponent>(main_cam);
+            STRATUM_EXPECT_NEAR(ctf->position.x, 0.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(cc->fov_y_deg, 60.0f, 1e-4f);
+            ctf->position = Float3{9.0f, 8.0f, 7.0f};
+            ctf->dirty = true;
+            cc->fov_y_deg = 77.0f;
+            ecs::propagate_transforms(rt.world());
+        }
+        const uint64_t pre_cross_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+
+        uint32_t scene_b_loaded_count = 0u;
+        RuntimeHooks cross_hooks{};
+        cross_hooks.on_scene_loaded = [&](EngineRuntime& self) {
+            if (self.scene_doc().name == "AuditSceneB") {
+                ++scene_b_loaded_count;
+                // Register SceneB's native module so Phase 4 calls its deserialize_state (which fails on bad magic!)
+                (void)self.ensure_scripts().register_module("rank3_scene_b_fail_mod", &kAuditNativeMod);
+            }
+        };
+        rt.set_hooks(cross_hooks);
+
+        {
+            scene::SaveGameData bad_scene_b_p4 = base_scene_b_save;
+            for (auto& se : bad_scene_b_p4.entities) {
+                if (se.name == "ActorB" && se.script) {
+                    AuditNativeWire bad_w{};
+                    bad_w.magic = 0xDEAD0001u;
+                    se.script->native_state.resize(sizeof(bad_w));
+                    std::memcpy(se.script->native_state.data(), &bad_w, sizeof(bad_w));
+                }
+            }
+            auto r = rt.apply_save_data(bad_scene_b_p4);
+            STRATUM_EXPECT_FALSE(r.has_value());
+            STRATUM_EXPECT_EQ(scene_b_loaded_count, 1u); // Proves ReplaceWorld REALLY ran!
+
+            // Assert COMPLETE SceneA restoration across world_replaced == true rollback!
+            STRATUM_EXPECT_EQ(rt.scene_doc().name, std::string("AuditSceneA"));
+            STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), pre_cross_hash);
+
+            const ecs::Entity cam_after = rt.entity_map().cameras.at("MainCam");
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(cam_after)->position.x, 9.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(cam_after)->position.y, 8.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::TransformComponent>(cam_after)->position.z, 7.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::CameraComponent>(cam_after)->fov_y_deg, 77.0f, 1e-4f);
+
+            const ecs::Entity a0_after = rt.entity_map().entities.at("Actor0");
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::MaterialComponent>(a0_after)->base_color.x, 0.20f, 1e-5f);
+
+            // Programmatic in-memory script module & valid instance handle + native state preserved!
+            STRATUM_EXPECT_TRUE(rt.scripts() != nullptr);
+            STRATUM_EXPECT_TRUE(rt.scripts()->get_module_host(mod_a_sid) != nullptr);
+            const auto* sc0_after = rt.world().get<ecs::ScriptComponent>(a0_after);
+            STRATUM_EXPECT_TRUE(sc0_after != nullptr);
+            STRATUM_EXPECT_NE(sc0_after->instance_handle, UINT32_MAX);
+            STRATUM_EXPECT_EQ(read_actor0_counter(), pre_actor0_counter);
+
+            // Guard0 AnimGraph & GuardLayered 2 layers preserved across ReplaceWorld rollback!
+            const ecs::Entity g0_after = rt.entity_map().entities.at("Guard0");
+            const ecs::Entity gl_after = rt.entity_map().entities.at("GuardLayered");
+            STRATUM_EXPECT_TRUE(rt.animation()->get_anim_graph(g0_after) != nullptr);
+            STRATUM_EXPECT_EQ(rt.animation()->layer_count(gl_after), 2u);
+
+            // Streamed Crate00 material & dynamic volume + input_buffer_ preserved!
+            const ecs::Entity crate_after = rt.entity_map().entities.at("Crate00");
+            STRATUM_EXPECT_NEAR(rt.world().get<ecs::MaterialComponent>(crate_after)->base_color.x, 0.123f, 1e-5f);
+            STRATUM_EXPECT_EQ(rt.world_streamer()->dynamic_volumes().size(), 1u);
+            STRATUM_EXPECT_EQ(rt.world_streamer()->dynamic_volumes().front().name, std::string("DynVolA"));
+            STRATUM_EXPECT_TRUE(rt.input_buffer().has_buffered_press(platform::ActionId::Jump));
+        }
+
+        // --- Regression 6b: Missing base entity recreation rollback leaves ZERO dead entries in EntityMap bindings ---
+        {
+            rt.set_hooks({});
+            const ecs::Entity g0_del = rt.entity_map().entities.at("Guard0");
+            const auto* g0_pid_comp = rt.world().get<ecs::PersistentIdComponent>(g0_del);
+            const scene::EntityId g0_pid{g0_pid_comp->hi, g0_pid_comp->lo};
+            rt.animation()->unbind_entity(g0_del);
+            rt.world().destroy_entity(g0_del);
+            rt.entity_map().by_id.erase(g0_pid);
+            rt.entity_map().entities.erase("Guard0");
+            std::erase_if(rt.entity_map().skeleton_bindings,
+                          [g0_del](const scene::SceneResourceBinding& b) noexcept { return b.entity == g0_del; });
+            std::erase_if(rt.entity_map().anim_graph_bindings,
+                          [g0_del](const scene::SceneResourceBinding& b) noexcept { return b.entity == g0_del; });
+
+            const size_t sk_before = rt.entity_map().skeleton_bindings.size();
+            const size_t ag_before = rt.entity_map().anim_graph_bindings.size();
+
+            // clean_save still contains Guard0 -> Phase 1 recreates Guard0 -> Phase 4 fails on Actor1!
+            scene::SaveGameData bad_recreate = clean_save;
+            corrupt_actor1_native(bad_recreate);
+            auto r = rt.apply_save_data(bad_recreate);
+            STRATUM_EXPECT_FALSE(r.has_value());
+
+            STRATUM_EXPECT_EQ(rt.entity_map().skeleton_bindings.size(), sk_before);
+            STRATUM_EXPECT_EQ(rt.entity_map().anim_graph_bindings.size(), ag_before);
+            for (const auto& b : rt.entity_map().skeleton_bindings) {
+                STRATUM_EXPECT_TRUE(rt.world().is_alive(b.entity));
+            }
+            for (const auto& b : rt.entity_map().anim_graph_bindings) {
+                STRATUM_EXPECT_TRUE(rt.world().is_alive(b.entity));
+            }
         }
 
         rt.shutdown();

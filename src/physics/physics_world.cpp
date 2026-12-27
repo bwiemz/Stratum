@@ -967,6 +967,34 @@ void PhysicsWorld::restore_body_state(BodyHandle handle,
     }
 }
 
+PhysicsWorld::PendingBodyForceSnapshot PhysicsWorld::capture_body_forces(BodyHandle handle) const noexcept {
+    PendingBodyForceSnapshot out{};
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return out;
+    }
+    const Body& b = slots_[static_cast<uint32_t>(idx)].body;
+    out.step_force = b.step_force;
+    out.step_torque = b.step_torque;
+    out.frame_force = b.frame_force;
+    out.frame_torque = b.frame_torque;
+    out.has_frame_force = b.has_frame_force;
+    return out;
+}
+
+void PhysicsWorld::restore_body_forces(BodyHandle handle, const PendingBodyForceSnapshot& forces) noexcept {
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return;
+    }
+    Body& b = slots_[static_cast<uint32_t>(idx)].body;
+    b.step_force = forces.step_force;
+    b.step_torque = forces.step_torque;
+    b.frame_force = forces.frame_force;
+    b.frame_torque = forces.frame_torque;
+    b.has_frame_force = forces.has_frame_force;
+}
+
 void PhysicsWorld::export_warm_start_cache(std::vector<WarmStartManifoldSnapshot>& out) const {
     out.clear();
     if (cache_prev_.count == 0 || cache_prev_.occ.empty()) {

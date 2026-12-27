@@ -83,7 +83,8 @@ public:
     [[nodiscard]] Status restore_save_state(const scene::SaveSequenceState& state,
                                             scene::SequenceDocument doc,
                                             ecs::World& world,
-                                            const scene::EntityMap& entity_map);
+                                            const scene::EntityMap& entity_map,
+                                            bool re_apply_tracks = true);
 
     // Deterministic FNV-1a state hash for replay & save/reload verification
     [[nodiscard]] uint64_t compute_state_hash() const noexcept;

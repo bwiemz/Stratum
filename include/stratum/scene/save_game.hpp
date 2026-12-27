@@ -568,20 +568,20 @@ struct SaveRestoreHooks {
     std::function<Status(ecs::Entity, const SaveScriptState&)> restore_script_state;
 
     // Optional: restore AnimationSystem layer weights/times/blendspace phases.
-    std::function<void(ecs::Entity, const SaveSkinnedState&)> restore_animation_state;
+    std::function<Status(ecs::Entity, const SaveSkinnedState&)> restore_animation_state;
 
     // Optional: sync AudioSystem voice state after restoring AudioSourceComponent.
-    std::function<void(ecs::Entity, const SaveAudioState&)> restore_audio_state;
+    std::function<Status(ecs::Entity, const SaveAudioState&)> restore_audio_state;
 
     // Optional: restore AiSystem Blackboard, BT memory, and perception memories (called after all entities exist).
-    std::function<void(ecs::Entity, const SaveAiAgentState&)> restore_ai_state;
+    std::function<Status(ecs::Entity, const SaveAiAgentState&)> restore_ai_state;
 
     // Optional: restore deterministic ClothSim / HairSim particle state.
-    std::function<void(ecs::Entity, const SaveClothState&)> restore_cloth_state;
-    std::function<void(ecs::Entity, const SaveHairState&)> restore_hair_state;
+    std::function<Status(ecs::Entity, const SaveClothState&)> restore_cloth_state;
+    std::function<Status(ecs::Entity, const SaveHairState&)> restore_hair_state;
 
     // Optional: restore physics solver warm-start contact manifolds after all bodies are synced.
-    std::function<void(std::span<const SavePhysicsManifold>)> restore_physics_manifolds;
+    std::function<Status(std::span<const SavePhysicsManifold>)> restore_physics_manifolds;
 };
 
 struct SaveRestoreResult {

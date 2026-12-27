@@ -189,6 +189,14 @@ public:
         std::array<WarmStartPointSnapshot, kMaxManifoldPoints> points{};
     };
 
+    struct PendingBodyForceSnapshot {
+        Vec3 step_force{0.0f, 0.0f, 0.0f};
+        Vec3 step_torque{0.0f, 0.0f, 0.0f};
+        Vec3 frame_force{0.0f, 0.0f, 0.0f};
+        Vec3 frame_torque{0.0f, 0.0f, 0.0f};
+        bool has_frame_force = false;
+    };
+
     void set_body_sleep_state(BodyHandle handle, bool sleeping, float sleep_timer = 0.0f) noexcept;
     void restore_body_state(BodyHandle handle,
                             Vec3 position,
@@ -197,6 +205,8 @@ public:
                             Vec3 angular_velocity,
                             bool sleeping,
                             float sleep_timer) noexcept;
+    [[nodiscard]] PendingBodyForceSnapshot capture_body_forces(BodyHandle handle) const noexcept;
+    void restore_body_forces(BodyHandle handle, const PendingBodyForceSnapshot& forces) noexcept;
     void export_warm_start_cache(std::vector<WarmStartManifoldSnapshot>& out) const;
     void import_warm_start_cache(std::span<const WarmStartManifoldSnapshot> manifolds);
     void clear_contact_cache() noexcept;

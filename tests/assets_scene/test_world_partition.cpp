@@ -743,6 +743,111 @@ STRATUM_TEST(world_streamer_entity_map_bindings_pruned_across_reload_cycles) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank3_world_streamer_restore_cell_states_transactional_fault_injection) {
+    TempDirGuard tmp("rank3_tx");
+    const std::filesystem::path cells_dir = tmp.path / "cells";
+    std::filesystem::create_directories(cells_dir);
+
+    auto write_text_file = [](const std::filesystem::path& p, std::string_view text) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    const std::filesystem::path cell0_path = cells_dir / "cell_0_0.stscene";
+    const std::filesystem::path cell1_path = cells_dir / "cell_1_0.stscene";
+    write_text_file(cell0_path, R"stscene(
+scene "Cell00" {
+  version: 2
+  entity "Tower00" {
+    pos: [10, 1, 10]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+    write_text_file(cell1_path, R"stscene(
+scene "Cell10" {
+  version: 2
+  entity "Tower10" {
+    pos: [42, 1, 10]
+    mesh: "proc://sphere"
+  }
+}
+)stscene");
+
+    {
+        scene::WorldPartitionManifest man{};
+        man.name = "Rank3TxPartition";
+        man.grid.cell_size_m = 32.0f;
+        man.grid.load_radius_m = 20.0f;
+        man.grid.unload_radius_m = 28.0f;
+        man.grid.hlod_radius_m = 80.0f;
+
+        scene::WorldCellDesc c0{};
+        c0.coord = scene::GridCoord{0, 0};
+        c0.scene_path = "cells/cell_0_0.stscene";
+        c0.world_bounds = AABB{Vec3(0.0f, 0.0f, 0.0f), Vec3(32.0f, 10.0f, 32.0f)};
+        man.cells.push_back(c0);
+
+        scene::WorldCellDesc c1{};
+        c1.coord = scene::GridCoord{1, 0};
+        c1.scene_path = "cells/cell_1_0.stscene";
+        c1.world_bounds = AABB{Vec3(32.0f, 0.0f, 0.0f), Vec3(64.0f, 10.0f, 32.0f)};
+        man.cells.push_back(c1);
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        physics::PhysicsWorld physics;
+        scene::EntityMap emap;
+        JobSystem jobs(2u);
+        runtime::WorldStreamerConfig scfg{};
+        scfg.deterministic_sync = true;
+
+        runtime::WorldStreamer streamer;
+        STRATUM_EXPECT_TRUE(streamer.init(man, tmp.path, world, assets, &physics, &emap, &jobs, {}, scfg).has_value());
+
+        // Stream in cell (0,0) only (x=4 is 28m from cell (1,0) > load_radius_m=20m)
+        const Vec3 init_src(4.0f, 1.0f, 16.0f);
+        STRATUM_EXPECT_TRUE(streamer.update(init_src).has_value());
+        STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{0, 0}), runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_NE(streamer.cell_state(scene::GridCoord{1, 0}), runtime::CellStreamState::Loaded);
+        const ecs::Entity tower00_ent = emap.entities.at("Tower00");
+        const size_t alive_before = world.alive_count();
+
+        // 1. Unknown cell coordinate (9, 9) must fail without unloading (0, 0) or altering source!
+        const std::vector<scene::GridCoord> unknown_cells = {scene::GridCoord{9, 9}};
+        auto r_unknown = streamer.restore_cell_states(Vec3(300.0f, 0.0f, 300.0f), unknown_cells);
+        STRATUM_EXPECT_FALSE(r_unknown.has_value());
+        STRATUM_EXPECT_EQ(r_unknown.error().code, ErrorCode::NotFound);
+        STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{0, 0}), runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(world.is_alive(tower00_ent));
+        STRATUM_EXPECT_EQ(world.alive_count(), alive_before);
+        STRATUM_EXPECT_NEAR(streamer.sources().front().position.x, init_src.x, 1e-6f);
+
+        // 2. Corrupt cell (1, 0) on disk -> requesting only (1, 0) must NOT unload live cell (0, 0)!
+        write_text_file(cell1_path, "scene \"Broken\" { invalid syntax {{{");
+        const std::vector<scene::GridCoord> bad_cells = {scene::GridCoord{1, 0}};
+        auto r_corrupt = streamer.restore_cell_states(Vec3(48.0f, 1.0f, 16.0f), bad_cells);
+        STRATUM_EXPECT_FALSE(r_corrupt.has_value());
+        STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{0, 0}), runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(world.is_alive(tower00_ent));
+        STRATUM_EXPECT_EQ(world.alive_count(), alive_before);
+        STRATUM_EXPECT_NEAR(streamer.sources().front().position.x, init_src.x, 1e-6f);
+
+        // 3. Delete cell (1, 0) on disk -> must fail with NotFound and preserve cell (0, 0)!
+        std::filesystem::remove(cell1_path);
+        auto r_missing = streamer.restore_cell_states(Vec3(48.0f, 1.0f, 16.0f), bad_cells);
+        STRATUM_EXPECT_FALSE(r_missing.has_value());
+        STRATUM_EXPECT_EQ(r_missing.error().code, ErrorCode::NotFound);
+        STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{0, 0}), runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(world.is_alive(tower00_ent));
+        STRATUM_EXPECT_EQ(world.alive_count(), alive_before);
+        STRATUM_EXPECT_NEAR(streamer.sources().front().position.x, init_src.x, 1e-6f);
+
+        streamer.shutdown();
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

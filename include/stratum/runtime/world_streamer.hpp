@@ -114,6 +114,7 @@ public:
     [[nodiscard]] const scene::WorldPartitionManifest& manifest() const noexcept { return manifest_; }
     [[nodiscard]] const scene::WorldPartitionGrid& grid() const noexcept { return grid_; }
     [[nodiscard]] const std::filesystem::path& base_dir() const noexcept { return base_dir_; }
+    [[nodiscard]] const WorldStreamerConfig& config() const noexcept { return config_; }
 
     void set_deterministic_sync(bool enable) noexcept { config_.deterministic_sync = enable; }
     [[nodiscard]] bool deterministic_sync() const noexcept { return config_.deterministic_sync; }
@@ -128,6 +129,12 @@ public:
     void add_volume(scene::StreamingVolume volume);
     bool set_volume_enabled(std::string_view name, bool enabled) noexcept;
     void clear_dynamic_volumes() noexcept { dynamic_volumes_.clear(); }
+    [[nodiscard]] const std::vector<scene::StreamingVolume>& dynamic_volumes() const noexcept {
+        return dynamic_volumes_;
+    }
+    void set_dynamic_volumes(std::span<const scene::StreamingVolume> volumes) {
+        dynamic_volumes_.assign(volumes.begin(), volumes.end());
+    }
 
     // Main-thread per-frame update:
     //   1. Migrates moving cell-owned entities into loaded neighbor cells.
@@ -159,8 +166,20 @@ public:
     [[nodiscard]] WorldStreamerStats stats() const noexcept;
     [[nodiscard]] std::string last_error() const { return last_error_; }
 
-    // Rank 19 Save-Game restoration: deterministically restores primary source and exact loaded/HLOD cell states,
-    // replenishing any missing streamed entities and keeping ownership tables pruned after despawns.
+    // Rank 19 Save-Game restoration (Rank 3 transactional): pre-stages and validates EVERY cell
+    // referenced in `loaded_cells` with zero live mutation before committing cell transitions,
+    // replenishing missing streamed entities and keeping ownership tables pruned after despawns.
+    struct StagedCellRestoreImpl;
+    struct StagedCellRestore {
+        std::shared_ptr<StagedCellRestoreImpl> impl;
+        [[nodiscard]] bool valid() const noexcept { return impl != nullptr; }
+    };
+
+    [[nodiscard]] Result<StagedCellRestore> stage_restore_cell_states(
+        Vec3 primary_source,
+        std::span<const scene::GridCoord> loaded_cells,
+        std::span<const scene::EntityId> missing_saved_ids = {}) const;
+    [[nodiscard]] Status commit_staged_cell_states(StagedCellRestore&& staged);
     [[nodiscard]] Status restore_cell_states(Vec3 primary_source,
                                              std::span<const scene::GridCoord> loaded_cells,
                                              std::span<const scene::EntityId> missing_saved_ids = {});
@@ -182,6 +201,11 @@ private:
         float last_distance = 1e30f;
         bool load_failed = false;
     };
+
+    [[nodiscard]] static Result<AsyncCellPayload> load_cell_payload_from_disk(
+        const std::filesystem::path& abs_scene_path,
+        const std::filesystem::path& cell_base_dir,
+        const std::atomic<bool>* cancel_flag);
 
     void migrate_moving_entities();
     [[nodiscard]] bool is_cell_volume_forced(const scene::WorldCellDesc& cell) const noexcept;

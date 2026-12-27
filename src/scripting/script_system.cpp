@@ -819,6 +819,37 @@ void ScriptSystem::cleanup_orphaned_instances(ecs::World& world) noexcept {
     host_ctx_.world = prev_world;
 }
 
+void ScriptSystem::destroy_all_instances() noexcept {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(vm_instances_.size()); ++i) {
+        VmInstanceSlot& slot = vm_instances_[i];
+        if (!slot.alive) {
+            continue;
+        }
+        slot.alive = false;
+        slot.script_id = 0;
+        slot.entity_packed = STRATUM_SCRIPT_NULL_ENTITY;
+        ++slot.generation;
+        if (slot.generation == 0) {
+            slot.generation = 1;
+        }
+        free_vm_indices_.push_back(i);
+    }
+
+    ecs::World* prev_world = host_ctx_.world;
+    host_ctx_.world = nullptr;
+    for (auto& [script_id, host] : modules_) {
+        (void)script_id;
+        if (!host) {
+            continue;
+        }
+        host->destroy_instances_if_not([](uint64_t, uint32_t) noexcept -> bool {
+            return false;
+        });
+    }
+    host_ctx_.world = prev_world;
+    pending_custom_events_.clear();
+}
+
 void ScriptSystem::prune_unused_scripts(std::span<const uint64_t> keep_ids) noexcept {
     auto is_kept = [&](uint64_t id) noexcept {
         for (uint64_t kid : keep_ids) {
@@ -1395,6 +1426,37 @@ Status ScriptSystem::restore_entity_script_state(ecs::World& world,
 
     const bool has_mod = modules_.contains(sid);
     const bool has_vm = vm_scripts_.contains(sid);
+    if (has_mod && !snap.is_native_module) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Script kind mismatch during restore: registered native module but save contains VM state"));
+    }
+    if (has_vm && snap.is_native_module) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Script kind mismatch during restore: registered VM script but save contains native module state"));
+    }
+    if (has_vm) {
+        if (snap.vm_registers.size() > ScriptVmInstance::kMaxRegisters) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Saved VM register array exceeds ScriptVmInstance::kMaxRegisters"));
+        }
+        for (float rv : snap.vm_registers) {
+            if (!std::isfinite(rv)) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Saved VM register contains non-finite value"));
+            }
+        }
+        for (const VmVarSnapshot& sv : snap.vm_vars) {
+            if (sv.reg_idx >= ScriptVmInstance::kMaxRegisters || !std::isfinite(sv.value)) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Saved VM variable has invalid register index or non-finite value"));
+            }
+        }
+    }
     if (!has_mod && !has_vm) {
         ecs::ScriptComponent sc{};
         sc.script_id = sid;

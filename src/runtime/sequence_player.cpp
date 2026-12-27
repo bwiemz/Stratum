@@ -613,12 +613,58 @@ std::optional<scene::SaveSequenceState> SequencePlayer::capture_save_state() con
 Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
                                           scene::SequenceDocument doc,
                                           ecs::World& world,
-                                          const scene::EntityMap& entity_map) {
+                                          const scene::EntityMap& entity_map,
+                                          bool re_apply_tracks) {
     if (auto vst = scene::validate_sequence(doc); !vst) {
         return vst;
     }
-    if (camera_backup_captured_) {
-        restore_camera_backup(world);
+    if (!std::isfinite(state.time_sec) || state.time_sec < 0.0f ||
+        state.time_sec > doc.duration_sec + 1e-3f) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Saved sequence time_sec is out of range for sequence duration"));
+    }
+    if (!std::isfinite(state.playback_rate) || state.playback_rate < 0.0f || state.playback_rate > 16.0f) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Saved sequence playback_rate is invalid"));
+    }
+    if (!state.sequence_name.empty() && !doc.name.empty() && state.sequence_name != doc.name) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Saved sequence_name '" + state.sequence_name + "' does not match document '" + doc.name + "'"));
+    }
+    for (const scene::SaveSequenceCameraBackup& cb : state.camera_backups) {
+        const float qlen2 = cb.rotation.x * cb.rotation.x + cb.rotation.y * cb.rotation.y +
+                            cb.rotation.z * cb.rotation.z + cb.rotation.w * cb.rotation.w;
+        if (!std::isfinite(cb.position.x) || !std::isfinite(cb.position.y) || !std::isfinite(cb.position.z) ||
+            !std::isfinite(qlen2) || qlen2 <= 1e-12f ||
+            !std::isfinite(cb.scale.x) || !std::isfinite(cb.scale.y) || !std::isfinite(cb.scale.z) ||
+            !std::isfinite(cb.fov_y_deg) || cb.fov_y_deg < 1.0f || cb.fov_y_deg > 179.0f ||
+            !std::isfinite(cb.near_z) || cb.near_z <= 0.0f ||
+            !std::isfinite(cb.far_z) || cb.far_z <= cb.near_z) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Saved sequence camera backup contains invalid values"));
+        }
+    }
+
+    if (re_apply_tracks) {
+        if (camera_backup_captured_) {
+            restore_camera_backup(world);
+        }
+    } else {
+        // Transactional rollback: ECS camera/transform components are restored directly from
+        // the pre-restore checkpoint. Do NOT overwrite live cameras with camera_backup_!
+        const bool keep_owned = state.camera_overridden && state.camera_backups.empty();
+        if (!keep_owned && owned_rail_camera_.is_valid() && world.is_alive(owned_rail_camera_)) {
+            world.destroy_entity(owned_rail_camera_);
+        }
+        camera_backup_.clear();
+        rail_camera_entity_ = ecs::Entity::null();
+        owned_rail_camera_ = ecs::Entity::null();
+        camera_backup_captured_ = false;
+        camera_overridden_ = false;
     }
 
     doc_ = std::move(doc);
@@ -658,13 +704,22 @@ Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
             camera_backup_.push_back(std::move(sc));
         }
         camera_backup_captured_ = camera_overridden_;
+    } else if (camera_overridden_) {
+        const ecs::Entity synth = resolve_entity(world, entity_map, "__SequenceRailCamera__");
+        if (synth.is_valid() && world.is_alive(synth)) {
+            rail_camera_entity_ = synth;
+            owned_rail_camera_ = synth;
+            camera_backup_captured_ = true;
+        }
     }
 
-    if (camera_overridden_) {
-        // Re-apply camera and tracks deterministically at the saved timestamp (no cue double-fire)
-        apply_tracks_at(world, entity_map, time_sec_, true);
-    } else if (playing_ || paused_) {
-        apply_tracks_at(world, entity_map, time_sec_, false);
+    if (re_apply_tracks) {
+        if (camera_overridden_) {
+            // Re-apply camera and tracks deterministically at the saved timestamp (no cue double-fire)
+            apply_tracks_at(world, entity_map, time_sec_, true);
+        } else if (playing_ || paused_) {
+            apply_tracks_at(world, entity_map, time_sec_, false);
+        }
     }
     return {};
 }

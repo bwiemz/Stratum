@@ -1384,12 +1384,43 @@ ClothSimSnapshot ClothSim::capture_snapshot() const {
 }
 
 bool ClothSim::restore_snapshot(const ClothSimSnapshot& snap) {
-    if (snap.positions.size() != positions_.size() ||
+    if (positions_.empty() ||
+        snap.positions.size() != positions_.size() ||
         snap.prev_positions.size() != prev_positions_.size() ||
         snap.velocities.size() != velocities_.size() ||
         snap.inv_masses.size() != inv_masses_.size()) {
         return false;
     }
+    if (!snap.stretch_active.empty() && snap.stretch_active.size() != stretch_constraints_.size()) {
+        return false;
+    }
+    if (!snap.bend_active.empty() && snap.bend_active.size() != bend_constraints_.size()) {
+        return false;
+    }
+    if (!snap.tri_torn.empty() && snap.tri_torn.size() != triangles_.size()) {
+        return false;
+    }
+    if (!std::isfinite(snap.sim_time) || snap.sim_time < 0.0f) {
+        return false;
+    }
+    auto finite_f3 = [](const Float3& v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    for (size_t i = 0u; i < positions_.size(); ++i) {
+        if (!finite_f3(snap.positions[i]) ||
+            !finite_f3(snap.prev_positions[i]) ||
+            !finite_f3(snap.velocities[i]) ||
+            !std::isfinite(snap.inv_masses[i]) ||
+            snap.inv_masses[i] < 0.0f) {
+            return false;
+        }
+    }
+    for (const ClothBonePin& bp : snap.bone_pins) {
+        if (bp.vertex_index >= positions_.size() || !finite_f3(bp.local_offset)) {
+            return false;
+        }
+    }
+
     for (size_t i = 0u; i < positions_.size(); ++i) {
         positions_[i] = snap.positions[i];
         prev_positions_[i] = snap.prev_positions[i];
@@ -1417,9 +1448,7 @@ bool ClothSim::restore_snapshot(const ClothSimSnapshot& snap) {
     bone_pins_.clear();
     bone_pins_.reserve(snap.bone_pins.size());
     for (const ClothBonePin& bp : snap.bone_pins) {
-        if (bp.vertex_index < positions_.size()) {
-            bone_pins_.push_back(bp);
-        }
+        bone_pins_.push_back(bp);
     }
     sim_time_ = snap.sim_time;
     step_count_ = snap.step_count;

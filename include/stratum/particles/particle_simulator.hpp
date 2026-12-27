@@ -101,6 +101,24 @@ struct ParticleRenderData {
     }
 };
 
+struct ParticleSystemSnapshot {
+    struct SavedEmitter {
+        EmitterRuntime runtime{};
+        uint64_t pid_hi = 0u;
+        uint64_t pid_lo = 0u;
+    };
+    struct SavedEntityBurst {
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0u;
+        uint64_t pid_lo = 0u;
+        PendingBurst burst{};
+    };
+
+    ParticleVec<SavedEmitter> emitters;
+    ParticleVec<SavedEntityBurst> pre_sync_entity_bursts;
+    ParticleVec<std::pair<std::string, PendingBurst>> pre_sync_name_bursts;
+};
+
 // Pure-CPU deterministic particle & ribbon simulator (zero SDL3 / Vulkan deps,
 // tracked under MemoryTag::Particles). Runs identical PCG32 + integration + curve
 // math to shaders/particles.comp.
@@ -115,6 +133,10 @@ public:
     ParticleSystemCpu& operator=(ParticleSystemCpu&&) noexcept = default;
 
     void clear() noexcept;
+
+    // Lossless in-memory snapshot & restoration (used by transactional save-game rollback).
+    [[nodiscard]] ParticleSystemSnapshot capture_snapshot(const ecs::World& world) const;
+    void restore_snapshot(const ParticleSystemSnapshot& snap, const ecs::World& world);
 
     // Synchronizes emitter runtimes with ECS ParticleEmitterComponent + TransformComponent.
     void sync_from_ecs(const ecs::World& world);

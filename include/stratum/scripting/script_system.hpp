@@ -75,6 +75,10 @@ public:
     // ScriptComponent, or switched script_id/instance_handle.
     void cleanup_orphaned_instances(ecs::World& world) noexcept;
 
+    // Destroys all live native module and VM instances while keeping registered modules,
+    // VM programs, names, hooks, and debugger bindings intact (for transactional rollback).
+    void destroy_all_instances() noexcept;
+
     // Unloads any native module or VM script not in `keep_ids` that has zero live instances.
     void prune_unused_scripts(std::span<const uint64_t> keep_ids) noexcept;
 

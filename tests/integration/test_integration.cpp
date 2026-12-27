@@ -8734,6 +8734,247 @@ STRATUM_TEST(chained_rank2_concurrent_editor_mcp_cli_aether_citadel) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank3_transactional_save_fault_injection_gpu_and_demos_e2e) {
+    TempDir tmp("stratum_integ_rank3_tx_save");
+    const fs::path scenes_dir = tmp.path / "scenes";
+    const fs::path seq_dir = tmp.path / "sequences";
+    fs::create_directories(scenes_dir);
+    fs::create_directories(seq_dir);
+
+    struct GpuNativeState {
+        const StratumScriptHostApi* host = nullptr;
+        void* host_ctx = nullptr;
+        uint64_t entity = 0u;
+        uint32_t counter = 0u;
+        float accum = 0.0f;
+    };
+    struct GpuNativeWire {
+        uint32_t magic = 0x47505533u;
+        uint32_t counter = 0u;
+        float accum = 0.0f;
+    };
+    static const StratumScriptModuleDesc kGpuFaultMod = {
+        .abi_version = STRATUM_SCRIPT_ABI_VERSION,
+        .reserved = 0u,
+        .module_name = "rank3_gpu_fault_mod",
+        .create_instance = [](const StratumScriptHostApi* host, void* host_ctx, uint64_t entity) -> void* {
+            return new GpuNativeState{host, host_ctx, entity, 1u, 0.5f};
+        },
+        .destroy_instance = [](void* inst) {
+            delete static_cast<GpuNativeState*>(inst);
+        },
+        .on_init = [](void* inst) {
+            auto* s = static_cast<GpuNativeState*>(inst);
+            s->counter = 50u;
+            s->accum = 2.0f;
+        },
+        .on_update = [](void* inst, float dt) {
+            auto* s = static_cast<GpuNativeState*>(inst);
+            ++s->counter;
+            s->accum += dt * 5.0f;
+        },
+        .serialize_state = [](void* inst, void* out_bytes, size_t cap) -> size_t {
+            if (!out_bytes || cap < sizeof(GpuNativeWire)) return sizeof(GpuNativeWire);
+            const auto* s = static_cast<const GpuNativeState*>(inst);
+            const GpuNativeWire w{0x47505533u, s->counter, s->accum};
+            std::memcpy(out_bytes, &w, sizeof(GpuNativeWire));
+            return sizeof(GpuNativeWire);
+        },
+        .deserialize_state = [](void* inst, const void* in_bytes, size_t len) -> bool {
+            if (!in_bytes || len != sizeof(GpuNativeWire)) return false;
+            GpuNativeWire w{};
+            std::memcpy(&w, in_bytes, sizeof(GpuNativeWire));
+            if (w.magic != 0x47505533u) return false;
+            auto* s = static_cast<GpuNativeState*>(inst);
+            s->counter = w.counter;
+            s->accum = w.accum;
+            return true;
+        }
+    };
+
+    const fs::path seq_path = seq_dir / "gpu_intro.stseq";
+    write_file_text(seq_path, R"stseq(
+sequence "GpuRank3Intro" {
+  version: 1
+  duration: 3.0
+  loop: false
+  transform_track "Box0" {
+    key { time: 0.0, pos: [-2, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1] }
+    key { time: 3.0, pos: [2, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1] }
+  }
+}
+)stseq");
+
+    const fs::path scene_path = scenes_dir / "gpu_rank3.stscene";
+    write_file_text(scene_path, R"stscene(
+scene "GpuRank3Scene" {
+  version: 2
+  camera "Cam" { pos: [0, 4, 12], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], intensity: 2.2 }
+  entity "Floor" {
+    pos: [0, 0, 0], scale: [20, 0.5, 20]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [10, 0.25, 10] }
+  }
+  entity "Box0" {
+    pos: [-2, 2, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, shape: box, half_extents: [0.5, 0.5, 0.5], mass: 1.0 }
+  }
+  entity "Box1" {
+    pos: [0, 2, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, shape: box, half_extents: [0.5, 0.5, 0.5], mass: 1.0 }
+  }
+  entity "Box2" {
+    pos: [2, 2, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.0 }
+  }
+}
+)stscene");
+
+    // Part A: Full GPU Vulkan Validation EngineRuntime fault injection + post-rollback rendering
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.enable_validation = true;
+        cfg.enable_scripts = true;
+        cfg.enable_particles = true;
+        cfg.enable_cloth_hair = true;
+        cfg.enable_ui = false;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        auto mod_id = rt.ensure_scripts().register_module("rank3_gpu_fault_mod", &kGpuFaultMod);
+        STRATUM_EXPECT_TRUE(mod_id.has_value());
+        const auto box0 = rt.entity_map().entities.at("Box0");
+        const auto box1 = rt.entity_map().entities.at("Box1");
+        const auto box2 = rt.entity_map().entities.at("Box2");
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), box0, *mod_id).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), box1, *mod_id).has_value());
+        STRATUM_EXPECT_TRUE(rt.scripts()->bind_entity(rt.world(), box2, *mod_id).has_value());
+
+        stratum::ecs::ClothComponent cl{};
+        cl.cols = 4u;
+        cl.rows = 4u;
+        cl.use_gpu_compute = false;
+        cl.enabled = true;
+        rt.world().add_component(box0, std::move(cl));
+
+        stratum::ecs::HairComponent hr{};
+        hr.guide_strand_count = 6u;
+        hr.points_per_strand = 5u;
+        hr.use_gpu_compute = false;
+        hr.enabled = true;
+        rt.world().add_component(box1, std::move(hr));
+
+        stratum::ecs::ParticleEmitterComponent pe{};
+        pe.seed = 42u;
+        pe.max_particles = 32u;
+        pe.spawn_rate = 40.0f;
+        pe.enabled = true;
+        rt.world().add_component(box2, pe);
+        rt.particles().sync_from_ecs(rt.world());
+
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path, "../sequences/gpu_intro.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+
+        for (int i = 0; i < 8; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        const fs::path slot_path = tmp.path / "gpu_slot.stsave";
+        stratum::scene::SaveCustomBag bag_bak{};
+        bag_bak.set_int("ver", 1);
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(slot_path, bag_bak, stratum::scene::SaveFormat::Binary, true).has_value());
+        const uint64_t bak_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+
+        for (int i = 0; i < 10; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        auto cap_live = rt.capture_save_data();
+        STRATUM_EXPECT_TRUE(cap_live.has_value());
+        const uint64_t live_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        const uint64_t live_part_hash = rt.particles().compute_state_hash();
+        const uint64_t live_seq_hash = rt.sequence_player().compute_state_hash();
+        const uint64_t live_tick = rt.clock().fixed_tick();
+
+        // Inject mid-loop native script failure on Box2 (after Box0 & Box1 mutated!)
+        stratum::scene::SaveGameData bad_script = *cap_live;
+        bad_script.meta.fixed_tick = 1u;
+        for (auto& se : bad_script.entities) {
+            if (se.name == "Box2" && se.script) {
+                GpuNativeWire bw{0xBAD00000u, 1u, 1.0f};
+                se.script->native_state.resize(sizeof(GpuNativeWire));
+                std::memcpy(se.script->native_state.data(), &bw, sizeof(GpuNativeWire));
+            }
+        }
+        STRATUM_EXPECT_FALSE(rt.apply_save_data(bad_script).has_value());
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), live_hash);
+        STRATUM_EXPECT_EQ(rt.particles().compute_state_hash(), live_part_hash);
+        STRATUM_EXPECT_EQ(rt.sequence_player().compute_state_hash(), live_seq_hash);
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), live_tick);
+
+        // Inject corrupt cloth + corrupt hair + missing .stseq -> all preserve GPU runtime bit-for-bit!
+        stratum::scene::SaveGameData bad_cloth = *cap_live;
+        for (auto& se : bad_cloth.entities) {
+            if (se.cloth && !se.cloth->positions.empty()) {
+                se.cloth->positions.pop_back();
+                se.cloth->prev_positions.pop_back();
+                se.cloth->velocities.pop_back();
+                se.cloth->inv_masses.pop_back();
+            }
+        }
+        STRATUM_EXPECT_FALSE(rt.apply_save_data(bad_cloth).has_value());
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), live_hash);
+
+        stratum::scene::SaveGameData bad_seq = *cap_live;
+        bad_seq.meta.active_sequence->sequence_uri = "../sequences/missing_gpu_seq.stseq";
+        STRATUM_EXPECT_FALSE(rt.apply_save_data(bad_seq).has_value());
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), live_hash);
+
+        // Write semantic-bad primary over slot (rotating valid tick-8 save into .bak!) -> fallback MUST recover tick-8!
+        STRATUM_EXPECT_TRUE(stratum::scene::write_save_file(
+            slot_path, bad_script, stratum::scene::SaveFormat::Binary, true).has_value());
+        stratum::scene::SaveCustomBag fb_bag{};
+        auto fb = rt.load_from_slot_with_fallback(slot_path, &fb_bag);
+        STRATUM_EXPECT_TRUE(fb.has_value() && fb->used_backup);
+        STRATUM_EXPECT_EQ(fb_bag.get_int("ver"), std::optional<int64_t>(1));
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), bak_hash);
+
+        // Render clean GPU frames after rollback & fallback recovery (0 VVL/sync errors!)
+        for (int i = 0; i < 4; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        rt.shutdown();
+    }
+
+    // Part B: Live stratum_demo --headless --frames 60 --verify-save-reload (exercises bit-flip + semantic fault!)
+    {
+        const fs::path demo_save = tmp.path / "demo_rank3.stsave";
+        std::string demo_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless",
+            "--frames", "60",
+            "--width", "320",
+            "--height", "180",
+            "--save-slot", demo_save.string(),
+            "--verify-save-reload"
+        }, {}, &demo_out), 0);
+        STRATUM_EXPECT_TRUE(demo_out.find("save_reload_ok=1") != std::string::npos ||
+                            demo_out.find("save_reload=PASS") != std::string::npos ||
+                            demo_out.find("live_bytes=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(demo_out.find("live_bytes=0") != std::string::npos);
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

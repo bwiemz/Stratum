@@ -1001,6 +1001,324 @@ STRATUM_TEST(save_game_hierarchy_detach_siblings_stale_components_and_symmetric_
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank3_transactional_restore_save_state_mid_loop_rollback_all_hooks) {
+    {
+        ecs::World world;
+        EntityMap entity_map{};
+
+        const std::array<EntityId, 5> ids = {
+            EntityId{0x1001ULL, 1ULL},
+            EntityId{0x1001ULL, 2ULL},
+            EntityId{0x1001ULL, 3ULL},
+            EntityId{0x1001ULL, 4ULL},
+            EntityId{0x1001ULL, 5ULL}
+        };
+        const EntityId extra_live_id{0x2002ULL, 99ULL};
+        const EntityId respawn_id{0x3003ULL, 77ULL};
+
+        auto spawn_actor = [&](EntityId eid, std::string_view name, Float3 pos, uint64_t sid) {
+            const ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::PersistentIdComponent{eid.hi, eid.lo});
+            ecs::NameComponent nc{};
+            nc.set_name(name);
+            world.add_component(e, nc);
+            world.add_component(e, ecs::TransformComponent{pos, Quat::identity(), Float3{1.0f, 1.0f, 1.0f}});
+            ecs::ScriptComponent sc{};
+            sc.script_id = sid;
+            sc.enabled = true;
+            world.add_component(e, sc);
+            ecs::SkinnedMeshComponent sk{};
+            sk.skeleton_asset_id = 0x555ULL;
+            sk.time_sec = 0.25f;
+            world.add_component(e, sk);
+            ecs::AudioSourceComponent au{};
+            au.clip_id = 0x666ULL;
+            au.volume = 0.7f;
+            world.add_component(e, au);
+            ecs::AiAgentComponent ai{};
+            ai.bt_asset_id = 0x777ULL;
+            ai.sight_range = 12.0f;
+            world.add_component(e, ai);
+            ecs::ClothComponent cl{};
+            cl.cols = 4u;
+            cl.rows = 4u;
+            world.add_component(e, std::move(cl));
+            ecs::HairComponent hr{};
+            hr.guide_strand_count = 8u;
+            hr.points_per_strand = 6u;
+            world.add_component(e, std::move(hr));
+            entity_map.by_id[eid] = e;
+            entity_map.entities[std::string(name)] = e;
+            return e;
+        };
+
+        std::array<ecs::Entity, 5> ents{};
+        for (size_t i = 0u; i < 5u; ++i) {
+            ents[i] = spawn_actor(
+                ids[i],
+                "Actor" + std::to_string(i),
+                Float3{static_cast<float>(i) * 2.0f, 1.0f, -static_cast<float>(i)},
+                0xA000ULL + static_cast<uint64_t>(i));
+        }
+        // Build parent-child links: Actor1 & Actor2 parented under Actor0
+        ecs::attach_child(world, ents[1], ents[0]);
+        ecs::attach_child(world, ents[2], ents[0]);
+
+        // Extra entity alive in current world that target save wants to despawn
+        const ecs::Entity extra_live = world.create_entity();
+        world.add_component(extra_live, ecs::PersistentIdComponent{extra_live_id.hi, extra_live_id.lo});
+        {
+            ecs::NameComponent nc{};
+            nc.set_name("ExtraPostSave");
+            world.add_component(extra_live, nc);
+        }
+        world.add_component(extra_live, ecs::TransformComponent{Float3{99.0f, 2.0f, 3.0f}});
+        entity_map.by_id[extra_live_id] = extra_live;
+        entity_map.entities["ExtraPostSave"] = extra_live;
+
+        ecs::propagate_transforms(world);
+
+        // Build target save that mutates ALL 5 actors, reparents Actor1 to root,
+        // adds a RigidBodyDescComponent onto Actor0 (which didn't have one!),
+        // despawns ExtraPostSave, and spawns missing RespawnedEntity!
+        SaveGameData target{};
+        std::memcpy(target.header.magic, kSaveMagic, 4u);
+        target.header.version = kCurrentSaveVersion;
+        target.meta.scene_uri = "transactional_test.stscene";
+        target.meta.fixed_tick = 42u;
+        target.despawned_entities.push_back(extra_live_id);
+
+        for (size_t i = 0u; i < 5u; ++i) {
+            SaveEntitySnapshot se{};
+            se.id = ids[i];
+            se.name = "MutatedActor" + std::to_string(i);
+            se.transform = SaveTransformState{
+                Float3{100.0f + static_cast<float>(i), 50.0f, 25.0f},
+                Quat::identity(),
+                Float3{2.0f, 2.0f, 2.0f}
+            };
+            if (i == 0u) {
+                se.rigid_body = SaveRigidBodyState{};
+                se.collider = SaveColliderState{};
+            }
+            SaveScriptState sc{};
+            sc.script_id = 0xB000ULL + static_cast<uint64_t>(i);
+            sc.script_uri = "mut.stscript";
+            sc.enabled = true;
+            se.script = std::move(sc);
+            SaveSkinnedState sk{};
+            sk.skeleton_asset_id = 0x555ULL;
+            sk.time_sec = 3.5f;
+            se.skinned_mesh = std::move(sk);
+            SaveAudioState au{};
+            au.clip_id = 0x666ULL;
+            au.volume = 0.2f;
+            se.audio_source = au;
+            SaveAiAgentState ai{};
+            ai.bt_asset_id = 0x777ULL;
+            ai.sight_range = 30.0f;
+            se.ai_agent = std::move(ai);
+            SaveClothState cl{};
+            cl.cols = 4u;
+            cl.rows = 4u;
+            se.cloth = std::move(cl);
+            SaveHairState hr{};
+            hr.guide_strand_count = 8u;
+            hr.points_per_strand = 6u;
+            se.hair = std::move(hr);
+            target.entities.push_back(std::move(se));
+        }
+        {
+            SaveEntitySnapshot respawn{};
+            respawn.id = respawn_id;
+            respawn.name = "RespawnedEntity";
+            respawn.spawned_dynamically = true;
+            respawn.transform = SaveTransformState{Float3{-7.0f, 3.0f, 1.0f}};
+            target.entities.push_back(std::move(respawn));
+        }
+        SavePhysicsManifold man{};
+        man.entity_a = ids[0];
+        man.entity_b = ids[1];
+        man.point_count = 1u;
+        target.physics_manifolds.push_back(man);
+
+        // Snapshot exact pre-call live state for bit-for-bit verification
+        const size_t pre_alive = world.alive_count();
+        const EntityMap pre_map = entity_map;
+        std::array<Float3, 5> pre_pos{};
+        std::array<Float3, 5> pre_world_pos{};
+        for (size_t i = 0u; i < 5u; ++i) {
+            const auto* tf = world.get<ecs::TransformComponent>(ents[i]);
+            pre_pos[i] = tf->position;
+            pre_world_pos[i] = tf->world_matrix.cols[3].xyz().to_float3();
+        }
+        auto collect_children = [&](ecs::Entity p) {
+            std::vector<ecs::Entity> out;
+            if (const auto* hc = world.get<ecs::HierarchyComponent>(p)) {
+                ecs::Entity cur = hc->first_child;
+                while (cur.is_valid()) {
+                    out.push_back(cur);
+                    const auto* ch = world.get<ecs::HierarchyComponent>(cur);
+                    cur = ch ? ch->next_sibling : ecs::Entity::null();
+                }
+            }
+            return out;
+        };
+        const std::vector<ecs::Entity> pre_children_0 = collect_children(ents[0]);
+
+        auto verify_bit_exact_unchanged = [&]() {
+            STRATUM_EXPECT_EQ(world.alive_count(), pre_alive);
+            STRATUM_EXPECT_TRUE(world.is_alive(extra_live));
+            STRATUM_EXPECT_NEAR(world.get<ecs::TransformComponent>(extra_live)->position.x, 99.0f, 1e-6f);
+            STRATUM_EXPECT_EQ(entity_map.by_id, pre_map.by_id);
+            STRATUM_EXPECT_EQ(entity_map.entities, pre_map.entities);
+            STRATUM_EXPECT_FALSE(entity_map.by_id.contains(respawn_id));
+            for (size_t i = 0u; i < 5u; ++i) {
+                STRATUM_EXPECT_TRUE(world.is_alive(ents[i]));
+                STRATUM_EXPECT_EQ(entity_map.by_id.at(ids[i]), ents[i]);
+                STRATUM_EXPECT_EQ(world.get<ecs::NameComponent>(ents[i])->view(),
+                                  "Actor" + std::to_string(i));
+                const auto* tf = world.get<ecs::TransformComponent>(ents[i]);
+                STRATUM_EXPECT_NEAR(tf->position.x, pre_pos[i].x, 1e-6f);
+                STRATUM_EXPECT_NEAR(tf->position.y, pre_pos[i].y, 1e-6f);
+                STRATUM_EXPECT_NEAR(tf->position.z, pre_pos[i].z, 1e-6f);
+                STRATUM_EXPECT_NEAR(tf->world_matrix.cols[3].x, pre_world_pos[i].x, 1e-5f);
+                STRATUM_EXPECT_NEAR(tf->world_matrix.cols[3].y, pre_world_pos[i].y, 1e-5f);
+                STRATUM_EXPECT_NEAR(tf->world_matrix.cols[3].z, pre_world_pos[i].z, 1e-5f);
+                STRATUM_EXPECT_EQ(world.get<ecs::ScriptComponent>(ents[i])->script_id,
+                                  0xA000ULL + static_cast<uint64_t>(i));
+                STRATUM_EXPECT_NEAR(world.get<ecs::SkinnedMeshComponent>(ents[i])->time_sec, 0.25f, 1e-6f);
+                STRATUM_EXPECT_NEAR(world.get<ecs::AudioSourceComponent>(ents[i])->volume, 0.7f, 1e-6f);
+                STRATUM_EXPECT_NEAR(world.get<ecs::AiAgentComponent>(ents[i])->sight_range, 12.0f, 1e-6f);
+                STRATUM_EXPECT_FALSE(world.has<ecs::RigidBodyDescComponent>(ents[i]));
+                STRATUM_EXPECT_FALSE(world.has<ecs::ColliderDescComponent>(ents[i]));
+            }
+            STRATUM_EXPECT_EQ(world.get<ecs::HierarchyComponent>(ents[1])->parent, ents[0]);
+            STRATUM_EXPECT_EQ(world.get<ecs::HierarchyComponent>(ents[2])->parent, ents[0]);
+            STRATUM_EXPECT_EQ(collect_children(ents[0]), pre_children_0);
+        };
+
+        // Test EVERY fallible restore hook failing mid-loop on entity #3 of 5!
+        enum class FailHook : uint8_t {
+            Script = 0, Anim = 1, Audio = 2, Ai = 3, Cloth = 4, Hair = 5, Manifolds = 6
+        };
+        for (uint8_t mode_u = 0u; mode_u <= 6u; ++mode_u) {
+            const auto mode = static_cast<FailHook>(mode_u);
+            uint32_t call_count = 0u;
+            bool extra_despawned = false;
+            bool cleaned_added_rb_on_rollback = false;
+
+            SaveRestoreHooks hooks{};
+            hooks.on_entity_despawning = [&](ecs::Entity e) {
+                if (e == extra_live) extra_despawned = true;
+            };
+            hooks.on_cleaning_stale_components = [&](ecs::Entity e, const SaveEntitySnapshot& se) {
+                if (e == ents[0] && !se.rigid_body && world.has<ecs::RigidBodyDescComponent>(e)) {
+                    cleaned_added_rb_on_rollback = true;
+                }
+            };
+            hooks.restore_script_state = [&](ecs::Entity e, const SaveScriptState& sc) -> Status {
+                if (mode == FailHook::Script && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ScriptError, "Injected script fault #3/5"));
+                }
+                ecs::ScriptComponent comp{};
+                comp.script_id = sc.script_id;
+                comp.enabled = sc.enabled;
+                world.add_component(e, comp);
+                return {};
+            };
+            hooks.restore_animation_state = [&](ecs::Entity, const SaveSkinnedState&) -> Status {
+                if (mode == FailHook::Anim && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected anim fault #3/5"));
+                }
+                return {};
+            };
+            hooks.restore_audio_state = [&](ecs::Entity, const SaveAudioState&) -> Status {
+                if (mode == FailHook::Audio && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected audio fault #3/5"));
+                }
+                return {};
+            };
+            hooks.restore_ai_state = [&](ecs::Entity, const SaveAiAgentState&) -> Status {
+                if (mode == FailHook::Ai && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected AI fault #3/5"));
+                }
+                return {};
+            };
+            hooks.restore_cloth_state = [&](ecs::Entity, const SaveClothState&) -> Status {
+                if (mode == FailHook::Cloth && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected cloth fault #3/5"));
+                }
+                return {};
+            };
+            hooks.restore_hair_state = [&](ecs::Entity, const SaveHairState&) -> Status {
+                if (mode == FailHook::Hair && ++call_count == 3u) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected hair fault #3/5"));
+                }
+                return {};
+            };
+            hooks.restore_physics_manifolds = [&](std::span<const SavePhysicsManifold>) -> Status {
+                if (mode == FailHook::Manifolds) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Injected manifold fault"));
+                }
+                return {};
+            };
+
+            auto res = restore_save_state(target, world, &entity_map, hooks);
+            STRATUM_EXPECT_FALSE(res.has_value());
+            STRATUM_EXPECT_FALSE(extra_despawned);
+            STRATUM_EXPECT_TRUE(cleaned_added_rb_on_rollback);
+            verify_bit_exact_unchanged();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank3_corrupt_primary_and_corrupt_bak_fallback_rejection) {
+    TempDirGuard tmp("double_corrupt_bak");
+    const std::filesystem::path slot = tmp.path / "slot.stsave";
+    const std::filesystem::path bak = save_backup_path(slot);
+
+    {
+        SaveGameData d1 = make_rich_sample_save();
+        d1.meta.fixed_tick = 111u;
+        SaveGameData d2 = make_rich_sample_save();
+        d2.meta.fixed_tick = 222u;
+
+        STRATUM_EXPECT_TRUE(write_save_file(slot, d1, SaveFormat::Binary, true).has_value());
+        STRATUM_EXPECT_TRUE(write_save_file(slot, d2, SaveFormat::Binary, true).has_value());
+        STRATUM_EXPECT_TRUE(std::filesystem::exists(bak));
+
+        auto corrupt_file = [](const std::filesystem::path& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            bytes[bytes.size() / 2u] ^= 0xFFu;
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+
+        // 1. Corrupt primary only -> valid .bak succeeds
+        corrupt_file(slot);
+        auto fb_ok = load_save_file_with_fallback(slot);
+        STRATUM_EXPECT_TRUE(fb_ok.has_value());
+        if (fb_ok) {
+            STRATUM_EXPECT_TRUE(fb_ok->used_backup);
+            STRATUM_EXPECT_EQ(fb_ok->data.meta.fixed_tick, 111u);
+        }
+
+        // 2. Corrupt BOTH primary AND .bak -> fails cleanly with combined error
+        corrupt_file(bak);
+        auto fb_both_bad = load_save_file_with_fallback(slot);
+        STRATUM_EXPECT_FALSE(fb_both_bad.has_value());
+        if (!fb_both_bad) {
+            STRATUM_EXPECT_EQ(fb_both_bad.error().code, ErrorCode::ParseError);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

@@ -268,6 +268,76 @@ void AnimationSystem::unbind_entity(ecs::Entity entity) noexcept {
     entities_.erase(it);
 }
 
+std::vector<AnimationSystem::EntityAnimSnapshot> AnimationSystem::capture_all_entity_snapshots() const {
+    std::vector<EntityAnimSnapshot> out;
+    out.reserve(entities_.size());
+    for (const auto& [packed, inst] : entities_) {
+        EntityAnimSnapshot s{};
+        s.entity = ecs::Entity{
+            static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(packed >> 32u)
+        };
+        s.asset_id = inst.asset_id;
+        s.use_state_machine = inst.use_state_machine;
+        s.state_machine = inst.state_machine;
+        s.anim_graph = inst.anim_graph;
+        s.layers = inst.layers;
+        s.two_bone_iks = inst.two_bone_iks;
+        s.two_bone_ik_results = inst.two_bone_ik_results;
+        s.fabrik_iks = inst.fabrik_iks;
+        s.fabrik_ik_results = inst.fabrik_ik_results;
+        s.root_motion_cfg = inst.root_motion_cfg;
+        s.last_root_motion = inst.last_root_motion;
+        s.pending_root_motion = inst.pending_root_motion;
+        s.base_pose = inst.base_pose;
+        s.local_pose = inst.local_pose;
+        s.skin_matrices = inst.skin_matrices;
+        s.morph_weights = inst.morph_weights;
+        s.morph_overrides = inst.morph_overrides;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+std::vector<AnimationSystem::SkinnedAssetSnapshot> AnimationSystem::capture_all_skinned_assets() const {
+    std::vector<SkinnedAssetSnapshot> out;
+    out.reserve(assets_.size());
+    for (const auto& [id, entry] : assets_) {
+        out.push_back(SkinnedAssetSnapshot{id, entry.uri, entry.asset});
+    }
+    return out;
+}
+
+void AnimationSystem::restore_entity_snapshot(ecs::Entity target, const EntityAnimSnapshot& snap) {
+    if (!target.is_valid()) {
+        return;
+    }
+    unbind_entity(target);
+    EntityAnimState& inst = entities_[target.packed()];
+    inst.asset_id = snap.asset_id;
+    inst.use_state_machine = snap.use_state_machine;
+    inst.state_machine = snap.state_machine;
+    inst.anim_graph = snap.anim_graph;
+    inst.layers = snap.layers;
+    inst.two_bone_iks = snap.two_bone_iks;
+    inst.two_bone_ik_results = snap.two_bone_ik_results;
+    inst.fabrik_iks = snap.fabrik_iks;
+    inst.fabrik_ik_results = snap.fabrik_ik_results;
+    inst.root_motion_cfg = snap.root_motion_cfg;
+    inst.last_root_motion = snap.last_root_motion;
+    inst.pending_root_motion = snap.pending_root_motion;
+    inst.base_pose = snap.base_pose;
+    inst.local_pose = snap.local_pose;
+    inst.skin_matrices = snap.skin_matrices;
+    inst.morph_weights = snap.morph_weights;
+    inst.morph_overrides = snap.morph_overrides;
+    inst.tracked_bytes = 0u;
+    if (const SkinnedMeshAsset* asset = get_skinned_asset(inst.asset_id)) {
+        inst.state_machine.bind(&asset->skeleton, asset->clips);
+    }
+    update_entity_tracked_bytes(inst);
+}
+
 void AnimationSystem::reclaim_orphaned_entities(const ecs::World& world) noexcept {
     for (auto it = entities_.begin(); it != entities_.end();) {
         const uint64_t packed = it->first;

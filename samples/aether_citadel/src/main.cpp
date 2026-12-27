@@ -1678,6 +1678,35 @@ int main(int argc, char** argv) {
                 return false;
             }
 
+            // 2b. Rank 3 Transactional Fault-Injection: valid-checksum save with missing .stseq
+            //     must reject cleanly and preserve live world/AI/sequence/particles/clock bit-for-bit!
+            if (auto cap_fault = rt.capture_save_data(bag2); cap_fault) {
+                scene::SaveGameData fault_save = std::move(*cap_fault);
+                scene::SaveSequenceState bad_seq{};
+                bad_seq.sequence_uri = "nonexistent_rank3_fault.stseq";
+                bad_seq.sequence_name = "FaultSeq";
+                bad_seq.time_sec = 0.25f;
+                bad_seq.playback_rate = 1.0f;
+                bad_seq.playing = true;
+                fault_save.meta.active_sequence = std::move(bad_seq);
+                const uint64_t pre_part_hash = rt.particles().compute_state_hash();
+                scene::SaveCustomBag fault_bag{};
+                auto fault_res = rt.apply_save_data(fault_save, &fault_bag);
+                if (fault_res.has_value()) {
+                    core::log_error("AetherCitadel", "Fault-injected missing .stseq save was not rejected");
+                    return false;
+                }
+                if (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) != saved_world_hash ||
+                    rt.clock().fixed_tick() != saved_tick ||
+                    (rt.ai() && rt.ai()->compute_state_hash() != saved_ai_hash) ||
+                    rt.sequence_player().compute_state_hash() != saved_seq_hash ||
+                    rt.particles().compute_state_hash() != pre_part_hash ||
+                    !fault_bag.empty()) {
+                    core::log_error("AetherCitadel", "Fault-injected save mutated live world state");
+                    return false;
+                }
+            }
+
             // 3. Test load_from_slot_with_fallback on corrupted primary -> must recover cleanly from .bak!
             scene::SaveCustomBag fb_bag{};
             auto fb_res = rt.load_from_slot_with_fallback(slot_path, &fb_bag);
