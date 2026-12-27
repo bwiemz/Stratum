@@ -3257,6 +3257,334 @@ STRATUM_TEST(rank23_foliage_gpu_indirect_cull_distance_and_wind_sway) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank26_voxel_card_ddgi_bounce_occlusion_and_moving_blocker) {
+    TempDirGuard tmp("rank26_ddgi");
+    const auto ppm_off = tmp.path / "ddgi_off.ppm";
+    const auto ppm_on = tmp.path / "ddgi_on.ppm";
+    const auto ppm_occluded = tmp.path / "ddgi_occluded.ppm";
+    const auto ppm_non_emissive_lit = tmp.path / "ddgi_non_emissive_lit.ppm";
+    const auto ppm_non_emissive_dark = tmp.path / "ddgi_non_emissive_dark.ppm";
+    const auto ppm_csm_lit = tmp.path / "ddgi_csm_lit.ppm";
+    const auto ppm_csm_shadowed = tmp.path / "ddgi_csm_shadowed.ppm";
+
+    struct RgbMean {
+        double r = 0.0;
+        double g = 0.0;
+        double b = 0.0;
+    };
+    auto read_roi_rgb = [](const std::filesystem::path& p,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> RgbMean {
+        std::ifstream ifs(p, std::ios::binary);
+        std::string magic;
+        uint32_t w = 0u, h = 0u, mv = 0u;
+        ifs >> magic >> w >> h >> mv;
+        ifs.get();
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3u);
+        ifs.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        RgbMean m{};
+        uint64_t cnt = 0u;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                m.r += rgb[idx + 0u];
+                m.g += rgb[idx + 1u];
+                m.b += rgb[idx + 2u];
+                ++cnt;
+            }
+        }
+        if (cnt > 0u) {
+            m.r /= static_cast<double>(cnt);
+            m.g /= static_cast<double>(cnt);
+            m.b /= static_cast<double>(cnt);
+        }
+        return m;
+    };
+
+    {
+        assets::AssetRegistry assets;
+        auto cube_id = assets.load_mesh("proc://cube");
+        auto grass_id = assets.load_mesh("proc://grass_tuft");
+        STRATUM_EXPECT_TRUE(cube_id.has_value() && grass_id.has_value());
+
+        ecs::World world;
+        // Camera looking straight down -Z into the dual-chamber Cornell rig
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 2.2f, 5.5f},
+            .rotation = make_look_at_quat({0.0f, 2.2f, 5.5f}, {0.0f, 2.2f, -3.5f})
+        });
+        world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 80.0f, true});
+
+        // Rank 11 CSM Directional Sun (shining down onto canopy; shadowed inside both chambers)
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {0.0f, -1.0f, 0.0f},
+            .color = {1.0f, 1.0f, 1.0f},
+            .intensity = 2.5f,
+            .cast_shadows = true
+        });
+
+        // Environment with ibl_intensity = 0 so 100% of indirect illumination comes from DDGI
+        const ecs::Entity env = world.create_entity();
+        world.add_component(env, ecs::EnvironmentComponent{
+            .sky_hdr_uri = "",
+            .ibl_intensity = 0.0f,
+            .fog_density = 0.0f
+        });
+
+        // Short-range clustered red point light hugging the red left wall in Chamber A
+        // (illuminates the red wall without directly reaching the back wall sample ROI)
+        const ecs::Entity red_pt = world.create_entity();
+        world.add_component(red_pt, ecs::TransformComponent{.position = {-3.8f, 2.2f, -1.0f}});
+        world.add_component(red_pt, ecs::PointLightComponent{
+            .color = {1.0f, 0.15f, 0.10f},
+            .intensity = 14.0f,
+            .range = 2.2f,
+            .cast_shadows = false
+        });
+
+        auto add_box = [&](Float3 pos, Float3 scale, Float3 albedo, float emissive = 0.0f) -> ecs::Entity {
+            const ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{.position = pos, .scale = scale});
+            world.add_component(e, ecs::MeshRendererComponent{
+                .mesh_asset_id = *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = {0.5f, 0.5f, 0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {albedo.x, albedo.y, albedo.z, 1.0f},
+                .metallic = 0.0f,
+                .roughness = 0.85f,
+                .emissive = emissive
+            });
+            return e;
+        };
+
+        // Neutral matte back wall spanning both Chamber A (left) and Chamber B (right)
+        (void)add_box({0.0f, 2.2f, -3.8f}, {9.6f, 4.4f, 0.4f}, {0.88f, 0.88f, 0.88f});
+        // Opaque central divider wall at x = 0 separating Chamber A & Chamber B
+        (void)add_box({0.0f, 2.2f, -1.8f}, {0.6f, 4.6f, 4.2f}, {0.82f, 0.82f, 0.82f});
+        // Vivid red emissive + point-lit left wall in Chamber A
+        const ecs::Entity red_wall = add_box({-4.5f, 2.2f, -1.8f}, {0.6f, 4.4f, 4.0f}, {0.98f, 0.06f, 0.05f}, 5.5f);
+        // Unlit neutral right wall in Chamber B
+        (void)add_box({4.5f, 2.2f, -1.8f}, {0.6f, 4.4f, 4.0f}, {0.75f, 0.75f, 0.75f});
+        // Opaque canopy roof blocking overhead sun from directly illuminating the back wall
+        const ecs::Entity canopy = add_box({0.0f, 4.5f, -1.8f}, {10.0f, 0.5f, 4.4f}, {0.80f, 0.80f, 0.80f});
+        // Neutral floor
+        (void)add_box({0.0f, -0.15f, -1.8f}, {10.0f, 0.3f, 4.4f}, {0.80f, 0.80f, 0.80f});
+        // Moving opaque occluder (initially parked outside DDGI volume)
+        const ecs::Entity mover = add_box({0.0f, 20.0f, 0.0f}, {0.5f, 4.2f, 3.8f}, {0.04f, 0.04f, 0.04f});
+
+        ecs::propagate_transforms(world);
+
+        DdgiVolumeConfig dcfg{};
+        dcfg.volume_min = {-6.0f, -0.5f, -5.0f};
+        dcfg.volume_max = {6.0f, 5.5f, 3.0f};
+        dcfg.probe_count_x = 12u;
+        dcfg.probe_count_y = 6u;
+        dcfg.probe_count_z = 8u;
+        dcfg.hysteresis = 0.72f;
+        dcfg.irradiance_intensity = 1.25f;
+        dcfg.sky_intensity = 0.0f;
+        dcfg.normal_bias = 0.18f;
+        dcfg.view_bias = 0.10f;
+        dcfg.visibility_sharpness = 32.0f;
+        dcfg.enable_relocation = true;
+        dcfg.enable_multi_bounce = true;
+
+        RendererConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.width = 256;
+        rcfg.height = 144;
+        rcfg.enable_validation = true;
+        rcfg.ambient_color = {0.0f, 0.0f, 0.0f};
+        rcfg.enable_advanced_lighting = true;
+        rcfg.enable_ddgi = false;
+        rcfg.ddgi_config = dcfg;
+
+        Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+        // 1. Baseline with DDGI OFF: shadowed neutral Chamber A & B back walls are dark
+        for (uint32_t f = 0u; f < 2u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_off).has_value());
+        const RgbMean off_a = read_roi_rgb(ppm_off, 88u, 60u, 110u, 84u);
+        STRATUM_EXPECT_TRUE(off_a.r < 6.0);
+
+        // 2. Enable DDGI at runtime and converge 12 frames
+        rcfg.enable_ddgi = true;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        for (uint32_t f = 0u; f < 12u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        FrameStats fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().active);
+        STRATUM_EXPECT_EQ(renderer.ddgi_gpu_stats().probe_count, 12u * 6u * 8u);
+        STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().voxelized_triangles > 0u);
+        STRATUM_EXPECT_TRUE(fs.ddgi_ms >= 0.0f);
+
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_on).has_value());
+        const RgbMean on_a = read_roi_rgb(ppm_on, 88u, 60u, 110u, 84u);
+        const RgbMean on_b = read_roi_rgb(ppm_on, 146u, 60u, 168u, 84u);
+
+        // Verify strong measurable red indirect bounce on Chamber A neutral wall
+        STRATUM_EXPECT_TRUE(on_a.r > off_a.r + 25.0);
+        STRATUM_EXPECT_TRUE(on_a.r > on_a.g + 20.0);
+        STRATUM_EXPECT_TRUE(on_a.r > on_a.b + 20.0);
+
+        // Verify zero light leak behind opaque central divider into Chamber B
+        STRATUM_EXPECT_TRUE(on_b.r < on_a.r * 0.15);
+        STRATUM_EXPECT_TRUE(on_b.r < 12.0);
+
+        // 3. Slide moving opaque occluder directly in front of the red emissive wall ->
+        //    indirect shadow shifts measurably within 8 frames!
+        if (auto* mtf = world.get<ecs::TransformComponent>(mover)) {
+            mtf->position = {-3.2f, 2.2f, -1.8f};
+            mtf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+
+        for (uint32_t f = 0u; f < 8u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_occluded).has_value());
+        const RgbMean occ_a = read_roi_rgb(ppm_occluded, 88u, 60u, 110u, 84u);
+        STRATUM_EXPECT_TRUE(occ_a.r < on_a.r * 0.55);
+
+        // 3b. Non-emissive (emissive == 0.0f) live clustered local light bounce test:
+        //     verifies gi_voxelize.comp::evaluate_surface_radiance() injects live local lights!
+        if (auto* mtf = world.get<ecs::TransformComponent>(mover)) {
+            mtf->position = {0.0f, 20.0f, 0.0f};
+            mtf->dirty = true;
+        }
+        if (auto* rmat = world.get<ecs::MaterialComponent>(red_wall)) {
+            rmat->emissive = 0.0f; // strictly non-emissive red diffuser
+        }
+        if (auto* pl = world.get<ecs::PointLightComponent>(red_pt)) {
+            pl->color = {1.0f, 0.95f, 0.95f};
+            pl->intensity = 42.0f;
+            pl->range = 2.2f; // reaches red_wall at dist 0.4m, zero direct reach to back wall ROI (dist 3.28m)
+        }
+        ecs::propagate_transforms(world);
+        renderer.reset_ddgi();
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_non_emissive_lit).has_value());
+        const RgbMean ne_lit_a = read_roi_rgb(ppm_non_emissive_lit, 88u, 60u, 110u, 84u);
+        const RgbMean ne_lit_b = read_roi_rgb(ppm_non_emissive_lit, 146u, 60u, 168u, 84u);
+        STRATUM_EXPECT_TRUE(ne_lit_a.r > off_a.r + 18.0);
+        STRATUM_EXPECT_TRUE(ne_lit_a.r > ne_lit_a.g + 12.0);
+        STRATUM_EXPECT_TRUE(ne_lit_a.r > ne_lit_a.b + 12.0);
+        STRATUM_EXPECT_TRUE(ne_lit_b.r < ne_lit_a.r * 0.15);
+
+        // Extinguish clustered light & sun while emissive == 0 -> indirect bounce collapses to dark
+        if (auto* pl = world.get<ecs::PointLightComponent>(red_pt)) {
+            pl->intensity = 0.0f;
+        }
+        if (auto* dl = world.get<ecs::DirectionalLightComponent>(sun)) {
+            dl->intensity = 0.0f;
+        }
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_non_emissive_dark).has_value());
+        const RgbMean ne_dark_a = read_roi_rgb(ppm_non_emissive_dark, 88u, 60u, 110u, 84u);
+        STRATUM_EXPECT_TRUE(ne_dark_a.r < ne_lit_a.r * 0.25);
+
+        // 3c. Non-emissive live CSM sun bounce & CSM shadow occlusion test:
+        //     Angle sun toward the +X face of red_wall (back wall normal +Z faces AWAY from sun L=(-0.8,0.6,0)
+        //     -> 0 direct sun on back wall!). Compare unshadowed vs canopy-shadowed red wall!
+        if (auto* dl = world.get<ecs::DirectionalLightComponent>(sun)) {
+            dl->direction = {-0.84f, -0.52f, 0.15f}; // L_sun=(+0.84,+0.52,-0.15): hits red_wall +X, 0 direct on back wall (+Z)
+            dl->color = {1.0f, 1.0f, 1.0f};
+            dl->intensity = 8.0f;
+            dl->cast_shadows = true;
+        }
+        if (auto* ctf = world.get<ecs::TransformComponent>(canopy)) {
+            ctf->position = {0.0f, 20.0f, 0.0f}; // open sky above red_wall -> unshadowed sun bounce!
+            ctf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+        renderer.reset_ddgi();
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_csm_lit).has_value());
+        const RgbMean csm_lit_a = read_roi_rgb(ppm_csm_lit, 88u, 60u, 110u, 84u);
+        STRATUM_EXPECT_TRUE(csm_lit_a.r > ne_dark_a.r + 15.0);
+        STRATUM_EXPECT_TRUE(csm_lit_a.r > csm_lit_a.g + 10.0);
+
+        // Now move canopy back over red_wall + extend west to cast a live CSM shadow across red_wall!
+        if (auto* ctf = world.get<ecs::TransformComponent>(canopy)) {
+            ctf->position = {-2.0f, 4.5f, -1.8f};
+            ctf->scale = {14.0f, 0.5f, 6.0f};
+            ctf->dirty = true;
+        }
+        ecs::propagate_transforms(world);
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        }
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_csm_shadowed).has_value());
+        const RgbMean csm_sh_a = read_roi_rgb(ppm_csm_shadowed, 88u, 60u, 110u, 84u);
+        STRATUM_EXPECT_TRUE(csm_sh_a.r < csm_lit_a.r * 0.65);
+
+        // 4. Chain with Terrain + Foliage + runtime DDGI toggle OFF/ON -> 0 validation errors!
+        const ecs::Entity t_ent = world.create_entity();
+        auto td = std::make_shared<terrain::TerrainData>();
+        STRATUM_EXPECT_TRUE(td->generate_procedural(17u, 17u, 16.0f, 16.0f, 2.0f).has_value());
+        ecs::TerrainComponent tc{};
+        tc.terrain_data = td;
+        tc.visible = true;
+        tc.cast_shadows = false;
+        world.add_component(t_ent, ecs::TransformComponent{.position = {0.0f, -2.5f, -4.0f}});
+        world.add_component(t_ent, std::move(tc));
+
+        const ecs::Entity f_ent = world.create_entity();
+        auto fd = std::make_shared<terrain::FoliageData>();
+        terrain::FoliageLayerDesc fl{};
+        fl.name = "DdgiGrass";
+        fl.mesh_asset_id = *grass_id;
+        fl.albedo = {0.25f, 0.65f, 0.20f, 1.0f};
+        fl.cull_distance_m = 40.0f;
+        fl.double_sided = true;
+        auto& fl_ref = fd->add_layer(fl);
+        terrain::FoliageInstance fi{};
+        fi.position = {-1.8f, 0.0f, -2.2f};
+        fi.scale = 1.0f;
+        fi.layer_index = 0u;
+        fi.instance_uid = 1u;
+        fl_ref.instances.push_back(fi);
+        ecs::FoliageComponent fc{};
+        fc.visible = true;
+        fc.cast_shadows = false;
+        fc.foliage_data = fd;
+        world.add_component(f_ent, std::move(fc));
+        ecs::propagate_transforms(world);
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        rcfg.enable_ddgi = false;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        rcfg.enable_ddgi = true;
+        STRATUM_EXPECT_TRUE(renderer.set_config(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs).has_value());
+        STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

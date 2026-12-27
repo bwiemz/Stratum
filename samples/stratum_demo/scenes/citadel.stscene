@@ -126,6 +126,38 @@ scene "StratumDemoCitadel" {
     physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 2.5, 0.6] }
   }
 
+  # Rank 26 Citadel Radiance Archway (Dual-Bay Cornell Showcase: Crimson Left Bay | Opaque Divider | Emerald Right Bay)
+  entity "GiArch_CrimsonWall" {
+    pos: [-5.6, 2.1, -6.8], scale: [0.6, 4.2, 3.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.96, 0.10, 0.08, 1.0], metallic: 0.0, roughness: 0.72, emissive: 2.6 }
+  }
+  entity "GiArch_EmeraldWall" {
+    pos: [5.6, 2.1, -6.8], scale: [0.6, 4.2, 3.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.08, 0.94, 0.36, 1.0], metallic: 0.0, roughness: 0.72, emissive: 2.4 }
+  }
+  entity "GiArch_CenterDivider" {
+    pos: [0.0, 2.1, -6.8], scale: [0.6, 4.2, 3.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.84, 0.84, 0.86, 1.0], metallic: 0.0, roughness: 0.82 }
+  }
+  entity "GiArch_CanopyRoof" {
+    pos: [0.0, 4.35, -6.8], scale: [12.0, 0.5, 3.8]
+    mesh: "proc://cube"
+    material: { albedo: [0.84, 0.84, 0.86, 1.0], metallic: 0.0, roughness: 0.80 }
+  }
+  entity "GiArch_LeftBackdrop" {
+    pos: [-2.8, 2.1, -8.35], scale: [5.0, 4.0, 0.3]
+    mesh: "proc://cube"
+    material: { albedo: [0.88, 0.88, 0.88, 1.0], metallic: 0.0, roughness: 0.86 }
+  }
+  entity "GiArch_RightBackdrop" {
+    pos: [2.8, 2.1, -8.35], scale: [5.0, 4.0, 0.3]
+    mesh: "proc://cube"
+    material: { albedo: [0.88, 0.88, 0.88, 1.0], metallic: 0.0, roughness: 0.86 }
+  }
+
   # Playable Character (Rank 7 CharacterController + Rank 12 Rigged/Morphed Guardian) + Checkpoint + Dynamic Clearcoat Orb
   entity "Player" {
     pos: [-3.5, 1.05, 1.5]

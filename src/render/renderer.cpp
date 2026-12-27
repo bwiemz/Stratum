@@ -303,6 +303,13 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    if (config_.enable_ddgi) {
+        if (auto st = sync_ddgi_renderer_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -338,6 +345,107 @@ Status Renderer::create_default_textures() {
     if (auto st = make_1x1(default_normal_img_, VK_FORMAT_R8G8B8A8_UNORM, flat_n); !st) return st;
     if (auto st = make_1x1(default_orm_img_, VK_FORMAT_R8G8B8A8_UNORM, def_orm); !st) return st;
     if (auto st = make_1x1(default_black_img_, VK_FORMAT_R8G8B8A8_SRGB, black); !st) return st;
+
+    // 1x1 typed fallback views (3D, 2DArray, Cube) cleared to deterministic black/white so Set 0
+    // descriptors remain valid with initialized VRAM even on baseline PBR renders.
+    auto r3d = ctx_.create_image_ex(
+        1u, 1u, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_3D);
+    if (!r3d) return std::unexpected(r3d.error());
+    default_black_3d_img_ = *r3d;
+
+    auto r2da = ctx_.create_image_ex(
+        1u, 1u, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, kMaxCascades, 0u);
+    if (!r2da) return std::unexpected(r2da.error());
+    default_white_2d_array_img_ = *r2da;
+
+    auto rcube = ctx_.create_image_ex(
+        1u, 1u, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_CUBE,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 6u, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    if (!rcube) return std::unexpected(rcube.error());
+    default_black_cube_img_ = *rcube;
+
+    Status tst = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        const auto& vk = ctx_.vk();
+        const VkImageSubresourceRange rng3d{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        const VkImageSubresourceRange rng2da{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, kMaxCascades};
+        const VkImageSubresourceRange rngcube{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 6u};
+
+        VkImageMemoryBarrier2 to_dst[3]{};
+        for (int i = 0; i < 3; ++i) {
+            to_dst[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_dst[i].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            to_dst[i].srcAccessMask = VK_ACCESS_2_NONE;
+            to_dst[i].dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            to_dst[i].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_dst[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            to_dst[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_dst[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
+        to_dst[0].image = default_black_3d_img_.image;
+        to_dst[0].subresourceRange = rng3d;
+        to_dst[1].image = default_white_2d_array_img_.image;
+        to_dst[1].subresourceRange = rng2da;
+        to_dst[2].image = default_black_cube_img_.image;
+        to_dst[2].subresourceRange = rngcube;
+        VkDependencyInfo dep0{};
+        dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep0.imageMemoryBarrierCount = 3u;
+        dep0.pImageMemoryBarriers = to_dst;
+        vk.cmd_pipeline_barrier2(cmd, &dep0);
+
+        VkClearColorValue clear_black{};
+        clear_black.float32[0] = 0.0f;
+        clear_black.float32[1] = 0.0f;
+        clear_black.float32[2] = 0.0f;
+        clear_black.float32[3] = 1.0f;
+        VkClearColorValue clear_white{};
+        clear_white.float32[0] = 1.0f;
+        clear_white.float32[1] = 1.0f;
+        clear_white.float32[2] = 1.0f;
+        clear_white.float32[3] = 1.0f;
+        vk.cmd_clear_color_image(cmd, default_black_3d_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear_black, 1u, &rng3d);
+        vk.cmd_clear_color_image(cmd, default_white_2d_array_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear_white, 1u, &rng2da);
+        vk.cmd_clear_color_image(cmd, default_black_cube_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear_black, 1u, &rngcube);
+
+        VkImageMemoryBarrier2 to_ro[3]{};
+        for (int i = 0; i < 3; ++i) {
+            to_ro[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_ro[i].srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            to_ro[i].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_ro[i].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            to_ro[i].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_ro[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_ro[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_ro[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_ro[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
+        to_ro[0].image = default_black_3d_img_.image;
+        to_ro[0].subresourceRange = rng3d;
+        to_ro[1].image = default_white_2d_array_img_.image;
+        to_ro[1].subresourceRange = rng2da;
+        to_ro[2].image = default_black_cube_img_.image;
+        to_ro[2].subresourceRange = rngcube;
+        VkDependencyInfo dep1{};
+        dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep1.imageMemoryBarrierCount = 3u;
+        dep1.pImageMemoryBarriers = to_ro;
+        vk.cmd_pipeline_barrier2(cmd, &dep1);
+    });
+    if (!tst) return tst;
+    default_black_3d_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    default_white_2d_array_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    default_black_cube_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return {};
 }
 
@@ -354,6 +462,9 @@ void Renderer::destroy_textures() noexcept {
     asset_to_bindless_slot_.clear();
     next_bindless_slot_ = 4;
 
+    ctx_.destroy_image(default_black_cube_img_);
+    ctx_.destroy_image(default_white_2d_array_img_);
+    ctx_.destroy_image(default_black_3d_img_);
     ctx_.destroy_image(default_black_img_);
     ctx_.destroy_image(default_orm_img_);
     ctx_.destroy_image(default_normal_img_);
@@ -1094,9 +1205,9 @@ Status Renderer::create_pipelines() {
 
     // Descriptor Pool
     const VkDescriptorPoolSize pool_sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 96},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ctx_.has_bindless_textures() ? 1536u : 512u},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ctx_.has_bindless_textures() ? 1600u : 576u},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
     };
     VkDescriptorPoolCreateInfo dpci{};
@@ -1179,7 +1290,7 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b, 5, pbr_set_layout_); !st) return st;
     }
 
-    // 5. Next-Gen PBR Set 0 Layout (bindings 0..15) & Bindless Set 1 Layout (binding 0)
+    // 5. Next-Gen PBR Set 0 Layout (bindings 0..19) & Bindless Set 1 Layout (binding 0)
     {
         const VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -1198,14 +1309,18 @@ Status Renderer::create_pipelines() {
             {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {16, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 16, pbr_nextgen_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 20, pbr_nextgen_set_layout_); !st) return st;
 
         VkDescriptorSetLayoutBinding bindless_b{};
         bindless_b.binding = 0;
         bindless_b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindless_b.descriptorCount = max_tex_slots_;
-        bindless_b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindless_b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
         const VkDescriptorBindingFlags bind_flags =
             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
@@ -1903,6 +2018,18 @@ Status Renderer::create_frame_resources() {
     const auto& vk = ctx_.vk();
     VkDevice dev = ctx_.device();
 
+    {
+        auto dummy_res = ctx_.create_buffer(
+            sizeof(GpuDdgiUniforms),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!dummy_res) return std::unexpected(dummy_res.error());
+        dummy_ddgi_ubo_buf_ = *dummy_res;
+        const GpuDdgiUniforms disabled_ddgi{};
+        std::memcpy(dummy_ddgi_ubo_buf_.alloc.mapped, &disabled_ddgi, sizeof(disabled_ddgi));
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         FrameResources& fr = frames_[i];
         fr.slot_index = i;
@@ -2079,6 +2206,8 @@ void Renderer::destroy_frame_resources() noexcept {
     }
     const auto& vk = ctx_.vk();
     VkDevice dev = ctx_.device();
+
+    ctx_.destroy_buffer(dummy_ddgi_ubo_buf_);
 
     for (FrameResources& fr : frames_) {
         fr.graph.reset(&ctx_);
@@ -2273,7 +2402,7 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
     const VkDescriptorBufferInfo allcnt_info{fr.count_buf.buffer, 0, 32};
     const VkDescriptorBufferInfo sind_info{fr.shadow_indirect_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo svis_info{fr.shadow_visible_buf.buffer, 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo scnt_info{fr.count_buf.buffer, 4, 4};
+    const VkDescriptorBufferInfo scnt_info{fr.count_buf.buffer, 0, 8};
 
     const VkDescriptorImageInfo shadow_img_info{
         shadow_sampler_, shadow_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -2287,18 +2416,44 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         linear_sampler_, default_white_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo gi_samp_info{
         linear_sampler_,
-        gi_probe_imgs_[slot].is_valid() ? gi_probe_imgs_[slot].view : default_white_img_.view,
+        gi_probe_imgs_[slot].is_valid() ? gi_probe_imgs_[slot].view : default_black_3d_img_.view,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo csm_img_info{
-        shadow_sampler_, csm_shadow_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        shadow_sampler_,
+        csm_shadow_img_.is_valid() ? csm_shadow_img_.view : default_white_2d_array_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo atlas_img_info{
-        shadow_sampler_, local_shadow_atlas_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        shadow_sampler_,
+        local_shadow_atlas_img_.is_valid() ? local_shadow_atlas_img_.view : default_white_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo ibl_irr_info{
-        ibl_sampler_, ibl_irradiance_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        ibl_sampler_,
+        ibl_irradiance_img_.is_valid() ? ibl_irradiance_img_.view : default_black_cube_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo ibl_pref_info{
-        ibl_sampler_, ibl_prefilter_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        ibl_sampler_,
+        ibl_prefilter_img_.is_valid() ? ibl_prefilter_img_.view : default_black_cube_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo ibl_brdf_info{
-        linear_sampler_, ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        linear_sampler_,
+        ibl_brdf_lut_img_.is_valid() ? ibl_brdf_lut_img_.view : default_black_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const bool ddgi_bound = config_.enable_ddgi && ddgi_renderer_.is_initialized();
+    const VkDescriptorBufferInfo ddgi_ubo_info{
+        ddgi_bound ? ddgi_renderer_.ddgi_ubo_buffer(slot) : dummy_ddgi_ubo_buf_.buffer,
+        0, sizeof(GpuDdgiUniforms)};
+    const VkDescriptorImageInfo ddgi_irr_info{
+        linear_sampler_,
+        ddgi_bound ? ddgi_renderer_.irradiance_atlas().view : default_black_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ddgi_vis_info{
+        linear_sampler_,
+        ddgi_bound ? ddgi_renderer_.visibility_atlas().view : default_black_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ddgi_pd_info{
+        depth_sampler_,
+        ddgi_bound ? ddgi_renderer_.probe_data_image().view : default_black_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
     auto make_buf_write = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type,
                              const VkDescriptorBufferInfo* info) {
@@ -2368,28 +2523,22 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &mvis_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &mat_info));
     writes.push_back(make_img_write(fr.pbr_nextgen_set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shadow_img_info));
-    if (gi_probe_imgs_[slot].is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gi_samp_info));
-    }
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gi_samp_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &prev_inst_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lubo_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &lbuf_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ch_info));
     writes.push_back(make_buf_write(fr.pbr_nextgen_set, 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &ci_info));
-    if (csm_shadow_img_.is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csm_img_info));
-    }
-    if (local_shadow_atlas_img_.is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &atlas_img_info));
-    }
-    if (ibl_irradiance_img_.is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_irr_info));
-    }
-    if (ibl_prefilter_img_.is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_pref_info));
-    }
-    if (ibl_brdf_lut_img_.is_valid()) {
-        writes.push_back(make_img_write(fr.pbr_nextgen_set, 15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_brdf_info));
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csm_img_info));
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &atlas_img_info));
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_irr_info));
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_pref_info));
+    writes.push_back(make_img_write(fr.pbr_nextgen_set, 15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ibl_brdf_info));
+    if (ddgi_ubo_info.buffer != VK_NULL_HANDLE) {
+        writes.push_back(make_buf_write(fr.pbr_nextgen_set, 16, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ddgi_ubo_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_irr_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_vis_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_pd_info));
     }
 
     // Light Cluster compute
@@ -2409,6 +2558,18 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
     }
 
     ctx_.vk().update_descriptor_sets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    if (ddgi_renderer_.is_initialized()) {
+        ddgi_renderer_.update_scene_descriptors(
+            slot,
+            vertex_buf_.buffer,
+            index_buf_.buffer,
+            fr.material_buf.buffer,
+            shadow_img_.view,
+            csm_shadow_img_.is_valid() ? csm_shadow_img_.view : VK_NULL_HANDLE,
+            local_shadow_atlas_img_.is_valid() ? local_shadow_atlas_img_.view : VK_NULL_HANDLE,
+            ibl_irradiance_img_.is_valid() ? ibl_irradiance_img_.view : VK_NULL_HANDLE);
+    }
 }
 
 void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
@@ -2474,6 +2635,29 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     if (ibl_brdf_lut_img_.is_valid()) {
         add_img(fr.pbr_nextgen_set, 15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
                 ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    const bool ddgi_bound = config_.enable_ddgi && ddgi_renderer_.is_initialized();
+    const VkDescriptorBufferInfo ddgi_ubo_info{
+        ddgi_bound ? ddgi_renderer_.ddgi_ubo_buffer(slot) : dummy_ddgi_ubo_buf_.buffer,
+        0, sizeof(GpuDdgiUniforms)};
+    if (ddgi_ubo_info.buffer != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet dw{};
+        dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        dw.dstSet = fr.pbr_nextgen_set;
+        dw.dstBinding = 16;
+        dw.descriptorCount = 1;
+        dw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        dw.pBufferInfo = &ddgi_ubo_info;
+        writes.push_back(dw);
+        add_img(fr.pbr_nextgen_set, 17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
+                ddgi_bound ? ddgi_renderer_.irradiance_atlas().view : default_black_img_.view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        add_img(fr.pbr_nextgen_set, 18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
+                ddgi_bound ? ddgi_renderer_.visibility_atlas().view : default_black_img_.view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        add_img(fr.pbr_nextgen_set, 19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, depth_sampler_,
+                ddgi_bound ? ddgi_renderer_.probe_data_image().view : default_black_img_.view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     if (config_.enable_ssao) {
@@ -2576,6 +2760,18 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     }
 
     ctx_.vk().update_descriptor_sets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    if (ddgi_renderer_.is_initialized()) {
+        ddgi_renderer_.update_scene_descriptors(
+            slot,
+            vertex_buf_.buffer,
+            index_buf_.buffer,
+            fr.material_buf.buffer,
+            shadow_img_.view,
+            csm_shadow_img_.is_valid() ? csm_shadow_img_.view : VK_NULL_HANDLE,
+            local_shadow_atlas_img_.is_valid() ? local_shadow_atlas_img_.view : VK_NULL_HANDLE,
+            ibl_irradiance_img_.is_valid() ? ibl_irradiance_img_.view : VK_NULL_HANDLE);
+    }
 }
 
 uint64_t Renderer::compute_graph_signature() const noexcept {
@@ -2594,8 +2790,14 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_taa ? 64ULL : 0ULL) |
         (config_.enable_advanced_lighting ? 128ULL : 0ULL) |
         (config_.enable_particles ? 256ULL : 0ULL) |
-        (!custom_material_pipelines_.empty() ? 512ULL : 0ULL);
+        (!custom_material_pipelines_.empty() ? 512ULL : 0ULL) |
+        (config_.enable_ddgi ? 1024ULL : 0ULL);
     h = hash_combine(h, flags);
+    if (config_.enable_ddgi) {
+        h = hash_combine(h, config_.ddgi_config.probe_count_x);
+        h = hash_combine(h, config_.ddgi_config.probe_count_y);
+        h = hash_combine(h, config_.ddgi_config.probe_count_z);
+    }
     return h;
 }
 
@@ -2607,6 +2809,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                               light_cluster_pipeline_ != VK_NULL_HANDLE &&
                               shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
                               pbr_transparent_pipeline_ != VK_NULL_HANDLE;
+    const bool ddgi_active = nextgen_pbr && config_.enable_ddgi && ddgi_renderer_.is_initialized();
     const bool ssr_active = config_.enable_ssr || config_.enable_gi;
 
     if (nextgen_pbr || config_.enable_bloom) {
@@ -2666,6 +2869,27 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             "LocalShadowAtlas", local_shadow_atlas_img_.image, local_shadow_atlas_img_.view,
             local_shadow_atlas_img_.width, local_shadow_atlas_img_.height, local_shadow_atlas_img_.format,
             VK_IMAGE_ASPECT_DEPTH_BIT, local_shadow_atlas_state_.layout);
+        if (ddgi_active) {
+            const rhi::GpuImage& irr = ddgi_renderer_.irradiance_atlas();
+            const rhi::GpuImage& vis = ddgi_renderer_.visibility_atlas();
+            const rhi::GpuImage& pd = ddgi_renderer_.probe_data_image();
+            fr.rg_ddgi_irradiance = fr.graph.import_image(
+                "DdgiIrradiance", irr.image, irr.view,
+                irr.width, irr.height, irr.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, ddgi_irradiance_state_.layout);
+            fr.rg_ddgi_visibility = fr.graph.import_image(
+                "DdgiVisibility", vis.image, vis.view,
+                vis.width, vis.height, vis.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, ddgi_visibility_state_.layout);
+            fr.rg_ddgi_probe_data = fr.graph.import_image(
+                "DdgiProbeData", pd.image, pd.view,
+                pd.width, pd.height, pd.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, ddgi_probe_data_state_.layout);
+        } else {
+            fr.rg_ddgi_irradiance = {};
+            fr.rg_ddgi_visibility = {};
+            fr.rg_ddgi_probe_data = {};
+        }
     }
 
     fr.rg_main_ind = fr.graph.import_buffer(
@@ -2771,8 +2995,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_fill_buffer(cmd, fr.count_buf.buffer, 0, 20, 0);
         });
 
-    // Optional Pass: GI Probe Update
-    if (config_.enable_gi && nextgen_pbr) {
+    // Optional Pass: Legacy GI Probe Update (only when enable_gi && !enable_ddgi)
+    if (config_.enable_gi && !ddgi_active && nextgen_pbr) {
         fr.graph.add_compute_pass(
             "GiProbe",
             [&](RGPassBuilder& b) {
@@ -3060,6 +3284,28 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
+    // Optional Pass: Rank 26 Geometry-Aware Voxel-Card DDGI (after shadows, before PBR)
+    if (ddgi_active) {
+        fr.graph.add_compute_pass(
+            "DDGI",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_shadow, RGUsage::ShaderRead);
+                if (adv_lighting) {
+                    b.read(fr.rg_csm_shadow, RGUsage::ShaderRead);
+                    b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
+                }
+                b.write(fr.rg_ddgi_irradiance, RGUsage::StorageWrite);
+                b.write(fr.rg_ddgi_visibility, RGUsage::StorageWrite);
+                b.write(fr.rg_ddgi_probe_data, RGUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 16);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 32u);
+                ddgi_renderer_.record_update(cmd, fr.slot_index);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 33u);
+            });
+    }
+
     // Pass 3: Main PBR (Baseline or Next-Gen)
     fr.graph.add_graphics_pass(
         "PBR",
@@ -3068,8 +3314,13 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             b.read(rg_main_vis, RGUsage::StorageRead);
             b.read(rg_counts, RGUsage::IndirectRead);
             b.read(fr.rg_shadow, RGUsage::ShaderRead);
-            if (nextgen_pbr && config_.enable_gi) {
+            if (nextgen_pbr && config_.enable_gi && !ddgi_active) {
                 b.read(fr.rg_gi_probes, RGUsage::ShaderRead);
+            }
+            if (ddgi_active) {
+                b.read(fr.rg_ddgi_irradiance, RGUsage::ShaderRead);
+                b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
+                b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
             }
             if (adv_lighting) {
                 b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
@@ -3553,7 +3804,7 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
         ctx_.destroy_buffer(index_buf_);
         auto res = ctx_.create_buffer(
             new_cap * sizeof(uint32_t),
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (!res) return std::unexpected(res.error());
@@ -4163,6 +4414,8 @@ Status Renderer::set_config(const RendererConfig& config) {
         }
     }
 
+    if (auto st = sync_ddgi_renderer_state(); !st) return st;
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
             if (auto st = rebuild_frame_graph(frames_[i], i); !st) return st;
@@ -4300,6 +4553,95 @@ void Renderer::reset_foliage() noexcept {
     }
 }
 
+Status Renderer::sync_ddgi_renderer_state() {
+    const RenderGraph::RGImageState init_ro{
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    };
+
+    if (config_.enable_ddgi) {
+        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+            return st;
+        }
+        if (!ddgi_renderer_.is_initialized()) {
+            DdgiRendererInit dinit{};
+            dinit.ctx = &ctx_;
+            dinit.bindless_set_layout = bindless_set_layout_;
+            dinit.bindless_tex_set = bindless_tex_set_;
+            dinit.linear_sampler = linear_sampler_;
+            dinit.shadow_sampler = shadow_sampler_;
+            dinit.ibl_sampler = ibl_sampler_;
+            dinit.scene_ubo_buffers = {frames_[0].ubo_buf.buffer, frames_[1].ubo_buf.buffer};
+            dinit.scene_ubo_size = sizeof(GpuSceneUniforms);
+            dinit.lighting_ubo_buffers = {frames_[0].lighting_ubo_buf.buffer, frames_[1].lighting_ubo_buf.buffer};
+            dinit.lighting_ubo_size = sizeof(GpuLightingUniforms);
+            dinit.light_buffers = {frames_[0].light_buf.buffer, frames_[1].light_buf.buffer};
+            dinit.default_black_view = default_black_img_.view;
+            dinit.volume_config = config_.ddgi_config;
+            if (auto st = ddgi_renderer_.init(dinit); !st) {
+                return st;
+            }
+            ddgi_irradiance_state_ = init_ro;
+            ddgi_visibility_state_ = init_ro;
+            ddgi_probe_data_state_ = init_ro;
+            for (FrameResources& fr : frames_) {
+                write_frame_descriptors(fr);
+                fr.graph_signature = 0u;
+            }
+        } else {
+            bool atlases_recreated = false;
+            if (auto st = ddgi_renderer_.set_config(config_.ddgi_config, atlases_recreated); !st) {
+                return st;
+            }
+            if (atlases_recreated) {
+                ddgi_irradiance_state_ = init_ro;
+                ddgi_visibility_state_ = init_ro;
+                ddgi_probe_data_state_ = init_ro;
+                for (FrameResources& fr : frames_) {
+                    write_frame_descriptors(fr);
+                    fr.graph_signature = 0u;
+                }
+            }
+        }
+    } else if (ddgi_renderer_.is_initialized()) {
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
+        ddgi_renderer_.shutdown();
+        ddgi_irradiance_state_ = RenderGraph::RGImageState{};
+        ddgi_visibility_state_ = RenderGraph::RGImageState{};
+        ddgi_probe_data_state_ = RenderGraph::RGImageState{};
+    }
+    return {};
+}
+
+Status Renderer::set_ddgi_config(const DdgiVolumeConfig& cfg) {
+    config_.ddgi_config = cfg;
+    if (!initialized_ || !config_.enable_ddgi) {
+        return {};
+    }
+    ctx_.vk().device_wait_idle(ctx_.device());
+    if (auto st = sync_ddgi_renderer_state(); !st) {
+        return st;
+    }
+    for (uint32_t i = 0u; i < kMaxFramesInFlight; ++i) {
+        if (frames_[i].graph_signature != compute_graph_signature()) {
+            if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
+                return st;
+            }
+        }
+    }
+    return {};
+}
+
+void Renderer::reset_ddgi() noexcept {
+    if (ddgi_renderer_.is_initialized()) {
+        ddgi_renderer_.reset_history();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -4312,14 +4654,15 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    bool pair_ok[16]{};
+    static constexpr uint32_t kNumTrackedPasses = 17u;
+    bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
         const char* name;
         uint32_t bit;
         uint32_t q_start;
     };
-    static constexpr PassDesc kPasses[16] = {
+    static constexpr PassDesc kPasses[kNumTrackedPasses] = {
         {"Cull", 0u, 0u},
         {"Shadow", 1u, 2u},
         {"PBR", 2u, 4u},
@@ -4336,10 +4679,11 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"Particles", 13u, 26u},
         {"SSR", 14u, 28u},
         {"UI", 15u, 30u},
+        {"DDGI", 16u, 32u},
     };
 
-    for (uint32_t p = 0u; p < 16u; ++p) {
-        if ((fr.submitted_pass_ts_mask & (1u << kPasses[p].bit)) == 0u) {
+    for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
+        if ((fr.submitted_pass_ts_mask & (1ULL << kPasses[p].bit)) == 0ULL) {
             continue;
         }
         uint64_t pair[2]{};
@@ -4368,19 +4712,20 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
             : 0.0f;
     }
     last_stats_.gi_ms = pair_ms(4u);
+    last_stats_.ddgi_ms = pair_ms(16u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
 
     if (core::Profiler::is_enabled()) {
         uint64_t min_ticks = UINT64_MAX;
-        for (uint32_t p = 0u; p < 16u; ++p) {
+        for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
             if (pair_ok[p] && ts[kPasses[p].q_start] < min_ticks) {
                 min_ticks = ts[kPasses[p].q_start];
             }
         }
         if (min_ticks != UINT64_MAX) {
-            for (uint32_t p = 0u; p < 16u; ++p) {
+            for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
                 if (!pair_ok[p]) continue;
                 const uint64_t a = ts[kPasses[p].q_start];
                 const uint64_t b = ts[kPasses[p].q_start + 1u];
@@ -4545,8 +4890,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             bmbs[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             bmbs[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             bmbs[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            bmbs[0].dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-            bmbs[0].dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+            bmbs[0].dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            bmbs[0].dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
             bmbs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bmbs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bmbs[0].buffer = vertex_buf_.buffer;
@@ -5079,6 +5424,30 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
+    // Prepare Rank 26 Geometry-Aware Voxel-Card DDGI voxel instance list & uniforms
+    const bool ddgi_active = nextgen_pbr && config_.enable_ddgi && ddgi_renderer_.is_initialized();
+    if (ddgi_active) {
+        std::span<const GpuMeshDesc> skinned_descs{};
+        if (fr.skinned_desc_staging_buf.alloc.mapped && active_skinning_desc_cursor_ > 0u) {
+            skinned_descs = std::span<const GpuMeshDesc>(
+                static_cast<const GpuMeshDesc*>(fr.skinned_desc_staging_buf.alloc.mapped),
+                active_skinning_desc_cursor_);
+        }
+        const uint32_t skinned_base =
+            static_cast<uint32_t>(cpu_mesh_descs_.size()) + slot * fr.skinned_desc_capacity;
+        if (auto dst = ddgi_renderer_.prepare_frame(
+                slot,
+                static_cast<uint32_t>(frame_index_),
+                cpu_instances_,
+                cpu_mesh_descs_,
+                skinned_descs,
+                skinned_base,
+                opaque_count,
+                static_cast<uint32_t>(fr.submitted_custom_opaque_draws.size())); !dst) {
+            return std::unexpected(dst.error());
+        }
+    }
+
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
     fr.graph.set_image_state(fr.rg_shadow, shadow_state_);
@@ -5093,6 +5462,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         fr.graph.set_image_state(fr.rg_taa_history_write, taa_history_states_[slot]);
         fr.graph.set_image_state(fr.rg_csm_shadow, csm_shadow_state_);
         fr.graph.set_image_state(fr.rg_local_shadow_atlas, local_shadow_atlas_state_);
+        if (ddgi_active) {
+            fr.graph.set_image_state(fr.rg_ddgi_irradiance, ddgi_irradiance_state_);
+            fr.graph.set_image_state(fr.rg_ddgi_visibility, ddgi_visibility_state_);
+            fr.graph.set_image_state(fr.rg_ddgi_probe_data, ddgi_probe_data_state_);
+        }
     }
 
     {
@@ -5124,6 +5498,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         taa_history_imgs_[slot].layout = taa_history_states_[slot].layout;
         csm_shadow_img_.layout = csm_shadow_state_.layout;
         local_shadow_atlas_img_.layout = local_shadow_atlas_state_.layout;
+        if (ddgi_active) {
+            ddgi_irradiance_state_ = fr.graph.get_image_state(fr.rg_ddgi_irradiance);
+            ddgi_visibility_state_ = fr.graph.get_image_state(fr.rg_ddgi_visibility);
+            ddgi_probe_data_state_ = fr.graph.get_image_state(fr.rg_ddgi_probe_data);
+        }
     }
 
     // M3 / Rank 9 Overlay Hooks + Windowed Blit
@@ -5841,6 +6220,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    ddgi_renderer_.shutdown();
     foliage_renderer_.shutdown();
     terrain_renderer_.shutdown();
     particle_renderer_.shutdown();

@@ -5,7 +5,9 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/render/ddgi_renderer.hpp"
 #include "stratum/render/foliage_renderer.hpp"
+#include "stratum/render/gi_core.hpp"
 #include "stratum/render/lighting.hpp"
 #include "stratum/render/particles.hpp"
 #include "stratum/render/render_graph.hpp"
@@ -126,6 +128,10 @@ struct RendererConfig {
     bool enable_advanced_lighting = false;
     bool enable_particles = true;
 
+    // Phase 3 opt-in feature toggles (default false for zero regression on P1/P2 baselines)
+    bool enable_ddgi = false;
+    DdgiVolumeConfig ddgi_config{};
+
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
         enable_meshlets = true;
@@ -143,6 +149,17 @@ struct RendererConfig {
         cfg.enable_nextgen_defaults();
         return cfg;
     }
+
+    void enable_p3_defaults() noexcept {
+        enable_nextgen_defaults();
+        enable_ddgi = true;
+    }
+
+    [[nodiscard]] static RendererConfig p3_defaults() noexcept {
+        RendererConfig cfg{};
+        cfg.enable_p3_defaults();
+        return cfg;
+    }
 };
 
 struct FrameStats {
@@ -158,6 +175,7 @@ struct FrameStats {
     float pbr_ms = 0.0f;
     float ssao_ms = 0.0f;
     float gi_ms = 0.0f;
+    float ddgi_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -241,6 +259,13 @@ public:
         return foliage_renderer_.gpu_stats();
     }
 
+    // Rank 26 Geometry-Aware Dynamic Diffuse GI (Voxel-Card DDGI) hooks
+    [[nodiscard]] Status set_ddgi_config(const DdgiVolumeConfig& cfg);
+    void reset_ddgi() noexcept;
+    [[nodiscard]] const DdgiGpuStats& ddgi_gpu_stats() const noexcept {
+        return ddgi_renderer_.gpu_stats();
+    }
+
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
     void set_shader_time(float time_sec) noexcept {
         shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
@@ -319,7 +344,7 @@ private:
     };
 
     struct FrameResources {
-        static constexpr uint32_t kMaxTimestampQueries = 32u;
+        static constexpr uint32_t kMaxTimestampQueries = 64u;
         VkCommandPool cmd_pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence in_flight_fence = VK_NULL_HANDLE;
@@ -329,7 +354,7 @@ private:
         uint32_t slot_index = 0;
         bool query_submitted = false;
         bool timestamps_read_back = false;
-        uint32_t submitted_pass_ts_mask = 0u;
+        uint64_t submitted_pass_ts_mask = 0ULL;
         uint64_t submitted_cpu_start_ns = 0u;
         uint64_t submitted_frame_index = 0u;
         uint32_t submitted_instances = 0;
@@ -394,6 +419,9 @@ private:
         RGImageHandle rg_velocity{};
         RGImageHandle rg_normal_roughness{};
         RGImageHandle rg_gi_probes{};
+        RGImageHandle rg_ddgi_irradiance{};
+        RGImageHandle rg_ddgi_visibility{};
+        RGImageHandle rg_ddgi_probe_data{};
         RGImageHandle rg_taa_history_read{};
         RGImageHandle rg_taa_history_write{};
         RGImageHandle rg_ssao_raw{};
@@ -413,10 +441,12 @@ private:
     };
 
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
-        return config_.enable_bindless_textures || config_.enable_gi ||
+        return config_.enable_bindless_textures || config_.enable_gi || config_.enable_ddgi ||
                config_.enable_ssr || config_.enable_ssao || config_.enable_taa ||
                config_.enable_advanced_lighting || !custom_material_pipelines_.empty();
     }
+
+    [[nodiscard]] Status sync_ddgi_renderer_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -511,6 +541,9 @@ private:
     rhi::GpuImage default_normal_img_{};
     rhi::GpuImage default_orm_img_{};
     rhi::GpuImage default_black_img_{};
+    rhi::GpuImage default_black_3d_img_{};
+    rhi::GpuImage default_white_2d_array_img_{};
+    rhi::GpuImage default_black_cube_img_{};
     std::vector<BindlessTextureSlot> bindless_slots_;
     std::vector<uint32_t> free_bindless_slots_;
     std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
@@ -638,6 +671,11 @@ private:
     ParticleRenderer particle_renderer_{};
     TerrainRenderer terrain_renderer_{};
     FoliageRenderer foliage_renderer_{};
+    DdgiRenderer ddgi_renderer_{};
+    rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
+    RenderGraph::RGImageState ddgi_irradiance_state_{};
+    RenderGraph::RGImageState ddgi_visibility_state_{};
+    RenderGraph::RGImageState ddgi_probe_data_state_{};
     bool has_explicit_particle_step_ = false;
     uint32_t particle_step_ticks_ = 1u;
     float particle_step_dt_ = 1.0f / 60.0f;

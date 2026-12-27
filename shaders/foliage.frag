@@ -105,11 +105,124 @@ layout(set = 0, binding = 13) uniform samplerCube ibl_irradiance;
 layout(set = 0, binding = 14) uniform samplerCube ibl_prefilter;
 layout(set = 0, binding = 15) uniform sampler2D ibl_brdf_lut;
 
+layout(std140, set = 0, binding = 16) uniform DdgiUBO {
+    vec4 grid_origin_enabled;
+    vec4 probe_spacing_intensity;
+    vec4 voxel_min_bias;
+    vec4 voxel_size_view_bias;
+    vec4 params0;
+    vec4 params1;
+    vec4 ray_rotation_quat;
+    uvec4 probe_counts;
+    uvec4 voxel_dims;
+    uvec4 atlas_dims;
+    uvec4 flags_and_counts;
+} ddgi;
+
+layout(set = 0, binding = 17) uniform sampler2D ddgi_irradiance_atlas;
+layout(set = 0, binding = 18) uniform sampler2D ddgi_visibility_atlas;
+layout(set = 0, binding = 19) uniform sampler2D ddgi_probe_data;
+
 layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
 
 layout(std430, set = 2, binding = 1) readonly buffer FoliageLayerBuffer {
     GpuFoliageLayer layers[];
 };
+
+vec2 ddgi_sign_not_zero(vec2 v) {
+    return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 ddgi_oct_encode(vec3 v) {
+    float l1 = abs(v.x) + abs(v.y) + abs(v.z);
+    vec2 p = v.xy * (1.0 / max(l1, 1e-8));
+    if (v.z < 0.0) {
+        p = (1.0 - abs(p.yx)) * ddgi_sign_not_zero(p);
+    }
+    return clamp(p, vec2(-1.0), vec2(1.0));
+}
+
+vec2 ddgi_probe_oct_uv(uvec3 pcoord, vec3 dir, uint interior_res, vec2 inv_atlas_dims) {
+    uint tile = interior_res + 2u;
+    uint tx = pcoord.x + pcoord.y * ddgi.probe_counts.x;
+    uint ty = pcoord.z;
+    vec2 oct01 = ddgi_oct_encode(dir) * 0.5 + 0.5;
+    vec2 px = vec2(float(tx * tile), float(ty * tile)) + vec2(1.0) + oct01 * float(interior_res);
+    return px * inv_atlas_dims;
+}
+
+vec4 sample_ddgi_irradiance(vec3 world_pos, vec3 N, vec3 V) {
+    vec3 vmin = ddgi.voxel_min_bias.xyz;
+    vec3 vmax = vmin + ddgi.voxel_size_view_bias.xyz;
+    vec3 dist_out = max(vmin - world_pos, world_pos - vmax);
+    vec3 fade_v = clamp(1.0 - max(dist_out, vec3(0.0)) / max(ddgi.probe_spacing_intensity.xyz, vec3(0.5)), vec3(0.0), vec3(1.0));
+    float vol_w = fade_v.x * fade_v.y * fade_v.z;
+    if (vol_w <= 1e-4) {
+        return vec4(0.0);
+    }
+
+    vec3 spacing = max(ddgi.probe_spacing_intensity.xyz, vec3(1e-3));
+    vec3 biased_pos = world_pos + N * ddgi.voxel_min_bias.w + V * ddgi.voxel_size_view_bias.w;
+    vec3 grid_f = (biased_pos - ddgi.grid_origin_enabled.xyz) / spacing;
+    ivec3 max_base = max(ivec3(ddgi.probe_counts.xyz) - ivec3(2), ivec3(0));
+    ivec3 base_grid = clamp(ivec3(floor(grid_f)), ivec3(0), max_base);
+    vec3 alpha = clamp(grid_f - vec3(base_grid), vec3(0.0), vec3(1.0));
+
+    vec2 inv_irr = 1.0 / max(vec2(ddgi.atlas_dims.xy), vec2(1.0));
+    vec2 inv_vis = 1.0 / max(vec2(ddgi.atlas_dims.zw), vec2(1.0));
+
+    vec3 sum_irrad = vec3(0.0);
+    float sum_w = 0.0;
+
+    for (uint i = 0u; i < 8u; ++i) {
+        ivec3 offset_g = ivec3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        uvec3 pcoord = uvec3(clamp(base_grid + offset_g, ivec3(0), ivec3(ddgi.probe_counts.xyz) - ivec3(1)));
+
+        vec4 pdata = texelFetch(ddgi_probe_data, ivec2(int(pcoord.x + pcoord.y * ddgi.probe_counts.x), int(pcoord.z)), 0);
+        if (pdata.w < 0.5) {
+            continue;
+        }
+
+        vec3 probe_pos = ddgi.grid_origin_enabled.xyz + vec3(pcoord) * spacing + pdata.xyz;
+        vec3 trilin = mix(vec3(1.0) - alpha, alpha, vec3(offset_g));
+        float weight = max(trilin.x * trilin.y * trilin.z, 1e-4);
+
+        vec3 to_probe_true = probe_pos - world_pos;
+        float true_len = length(to_probe_true);
+        vec3 true_dir = (true_len > 1e-5) ? (to_probe_true / true_len) : N;
+        float bf = (dot(true_dir, N) + 1.0) * 0.5;
+        weight *= (bf * bf) + 0.05;
+
+        vec3 biased_to_probe = probe_pos - biased_pos;
+        float dist = length(biased_to_probe);
+        vec3 probe_to_biased = (dist > 1e-5) ? (-biased_to_probe / dist) : (-N);
+        vec2 vis_uv = ddgi_probe_oct_uv(pcoord, probe_to_biased, 16u, inv_vis);
+        vec2 moments = texture(ddgi_visibility_atlas, vis_uv).rg;
+        float cheb = 1.0;
+        if (dist > moments.x) {
+            float variance = max(moments.y - moments.x * moments.x, 1e-4);
+            float diff = dist - moments.x;
+            float p = variance / (variance + diff * diff);
+            cheb = max(p * p * p, 0.0);
+        }
+        weight *= max(cheb, 1e-4);
+
+        const float kCrush = 0.2;
+        if (weight < kCrush) {
+            weight *= (weight * weight) / (kCrush * kCrush);
+        }
+
+        vec2 irr_uv = ddgi_probe_oct_uv(pcoord, N, 8u, inv_irr);
+        vec3 enc = texture(ddgi_irradiance_atlas, irr_uv).rgb;
+        vec3 irrad = enc * enc;
+
+        sum_irrad += irrad * weight;
+        sum_w += weight;
+    }
+
+    vec3 out_irrad = (sum_w > 1e-6) ? ((sum_irrad / sum_w) * ddgi.probe_spacing_intensity.w) : vec3(0.0);
+    return vec4(out_irrad, vol_w);
+}
 
 float distribution_ggx(vec3 N, vec3 H, float roughness) {
     float a = roughness * roughness;
@@ -403,7 +516,7 @@ void main() {
         }
     }
 
-    // 3. Ambient / Split-Sum IBL + Optional GI Probes
+    // 3. Ambient / Split-Sum IBL + Optional DDGI / Legacy GI Probes
     vec3 ambient = vec3(0.0);
     if (lgt.ibl_enabled != 0u && lgt.fog_params.w > 0.0) {
         float NdotV = max(dot(N, V), 0.001);
@@ -411,17 +524,26 @@ void main() {
         vec3 F_ibl = fresnel_schlick_roughness(NdotV, F0, roughness);
         vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
         vec3 irradiance = texture(ibl_irradiance, N).rgb;
-        if ((ubo.nextgen_flags & 4u) != 0u) {
+        vec3 diffuse_env = irradiance * lgt.fog_params.w;
+        if (ddgi.flags_and_counts.x != 0u) {
+            vec4 ddgi_s = sample_ddgi_irradiance(in_world_pos, N, V);
+            diffuse_env = mix(diffuse_env, ddgi_s.rgb, ddgi_s.a);
+        } else if ((ubo.nextgen_flags & 4u) != 0u) {
             vec3 gi_uvw = clamp((in_world_pos - ubo.gi_origin.xyz) / max(ubo.gi_extent.xyz, vec3(1e-3)), vec3(0.0), vec3(1.0));
             vec3 gi_irrad = texture(gi_probes, gi_uvw).rgb;
             irradiance = mix(irradiance, gi_irrad, 0.45);
+            diffuse_env = irradiance * lgt.fog_params.w;
         }
         vec3 prefiltered = textureLod(ibl_prefilter, R, roughness * 4.0).rgb;
         vec2 brdf = texture(ibl_brdf_lut, vec2(NdotV, roughness)).rg;
-        ambient = (kD_ibl * irradiance * albedo + prefiltered * (F_ibl * brdf.x + brdf.y)) * lgt.fog_params.w;
+        ambient = kD_ibl * diffuse_env * albedo + prefiltered * (F_ibl * brdf.x + brdf.y) * lgt.fog_params.w;
     } else {
         float hemi = 0.5 * N.y + 0.5;
         vec3 ambient_light = mix(ubo.ambient_color.rgb * 0.45, ubo.ambient_color.rgb * 1.45, hemi);
+        if (ddgi.flags_and_counts.x != 0u) {
+            vec4 ddgi_s = sample_ddgi_irradiance(in_world_pos, N, V);
+            ambient_light = mix(ambient_light, ddgi_s.rgb, ddgi_s.a);
+        }
         ambient = ambient_light * albedo * (1.0 - metallic * 0.5);
     }
 

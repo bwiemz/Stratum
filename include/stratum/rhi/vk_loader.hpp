@@ -127,6 +127,7 @@ struct VkDispatchTable {
     PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
     PFN_vkCmdBlitImage cmd_blit_image = nullptr;
     PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
+    PFN_vkCmdClearColorImage cmd_clear_color_image = nullptr;
     PFN_vkCmdResetQueryPool cmd_reset_query_pool = nullptr;
     PFN_vkCmdWriteTimestamp cmd_write_timestamp = nullptr;
 

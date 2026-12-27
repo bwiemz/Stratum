@@ -564,6 +564,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_bindless_textures = false;
         bool has_dyn_sampled_array = false;
         bool has_texture_compression_bc = false;
+        bool has_demote_to_helper = false;
         int32_t score = -1;
     };
 
@@ -665,6 +666,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                 bindless_ok,
                 f2.features.shaderSampledImageArrayDynamicIndexing != 0,
                 f2.features.textureCompressionBC != 0,
+                f13.shaderDemoteToHelperInvocation != 0,
                 score
             };
         }
@@ -725,6 +727,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     en13.synchronization2 = VK_TRUE;
     en13.dynamicRendering = VK_TRUE;
+    en13.shaderDemoteToHelperInvocation = best.has_demote_to_helper ? VK_TRUE : VK_FALSE;
     en12.pNext = &en13;
 
     VkPhysicalDeviceFeatures2 en2{};

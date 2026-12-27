@@ -42,6 +42,7 @@ using namespace stratum;
 struct DemoOptions {
     bool headless = false;
     bool nextgen = false;
+    bool enable_gi = false;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -79,6 +80,8 @@ void print_usage(const char* argv0) {
                  "  --save-slot <path>    Save Rank 19 .stsave / .stsave.json checkpoint slot\n"
                  "  --verify-save-reload  Run mid-run save, corrupt rejection, mutation, and exact reload test\n"
                  "  --nextgen             Enable full Next-Gen post-processing stack (SSAO/SSR/Bloom/TAA)\n"
+                 "  --gi                  Enable Rank 26 Geometry-Aware Dynamic Diffuse GI (Voxel-Card DDGI)\n"
+                 "  --no-gi               Disable Rank 26 Dynamic Diffuse GI for A/B comparison\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -115,6 +118,10 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.headless = true;
         } else if (arg == "--nextgen") {
             opts.nextgen = true;
+        } else if (arg == "--gi") {
+            opts.enable_gi = true;
+        } else if (arg == "--no-gi") {
+            opts.enable_gi = false;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -298,6 +305,9 @@ int main(int argc, char** argv) {
     size_t plugins_loaded = 0u;
     uint64_t plugin_ticks = 0ULL;
     uint64_t plugin_bt_calls = 0ULL;
+    bool ddgi_on = false;
+    uint32_t ddgi_probes = 0u;
+    float ddgi_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -331,6 +341,7 @@ int main(int argc, char** argv) {
         cfg.height = opts.height;
         cfg.title = "Stratum Citadel Demo";
         cfg.nextgen = opts.nextgen;
+        cfg.enable_ddgi = opts.enable_gi;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -1298,6 +1309,9 @@ int main(int argc, char** argv) {
             foliage_visible = fstats.visible_instances;
             custom_mats = rt.renderer().custom_material_count();
             custom_mat_draws = rt.last_frame_stats().custom_material_draws;
+            ddgi_on = rt.renderer().config().enable_ddgi;
+            ddgi_probes = rt.renderer().ddgi_gpu_stats().probe_count;
+            ddgi_ms = final_fs.ddgi_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1348,7 +1362,8 @@ int main(int argc, char** argv) {
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
         "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
-        "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | live_bytes=%llu\n",
+        "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
+        "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1395,6 +1410,9 @@ int main(int argc, char** argv) {
         plugins_loaded,
         static_cast<unsigned long long>(plugin_ticks),
         static_cast<unsigned long long>(plugin_bt_calls),
+        ddgi_on ? "true" : "false",
+        ddgi_probes,
+        static_cast<double>(ddgi_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

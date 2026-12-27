@@ -1,0 +1,622 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint kMaxCascades = 4u;
+const uint kMaxLocalShadowSlots = 16u;
+const uint kVoxelDimX = 64u;
+const uint kVoxelDimY = 32u;
+const uint kVoxelDimZ = 64u;
+const uint kVoxelCount = kVoxelDimX * kVoxelDimY * kVoxelDimZ;
+const uint kVoxelFaces = 6u;
+const float PI = 3.14159265359;
+const float kFpScale = 256.0;
+
+struct GpuMaterialData {
+    vec4 base_color;
+    float metallic;
+    float roughness;
+    float emissive;
+    uint flags;
+    uint albedo_tex_idx;
+    uint normal_tex_idx;
+    uint orm_tex_idx;
+    uint emissive_tex_idx;
+    float clearcoat;
+    float clearcoat_roughness;
+    float sheen;
+    float subsurface;
+    vec4 sheen_color_cutoff;
+    vec4 subsurface_color_mode;
+};
+
+struct GpuLightData {
+    vec4 pos_range;
+    vec4 dir_type;
+    vec4 color_intensity;
+    vec4 spot_area_params;
+    vec4 area_right;
+    vec4 area_up;
+};
+
+struct GpuDdgiVoxelInstance {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    uint index_offset;
+    uint tri_count;
+    int vertex_offset;
+    uint material_id;
+    uint tri_prefix_end;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+layout(push_constant) uniform VoxelizePush {
+    uint mode; // 0 = rasterize triangles -> accum, 1 = resolve accum -> 3D images
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std140, set = 0, binding = 1) uniform LightingUBO {
+    mat4 csm_view_proj[kMaxCascades];
+    vec4 csm_splits;
+    mat4 local_shadow_vp[kMaxLocalShadowSlots];
+    vec4 local_shadow_uv[kMaxLocalShadowSlots];
+    vec4 fog_params;
+    vec4 fog_color;
+    vec4 cluster_params;
+    uint cluster_z;
+    uint light_count;
+    uint csm_enabled;
+    uint ibl_enabled;
+    uint local_shadow_count;
+    uint csm_shadow_res;
+    uint atlas_shadow_res;
+    uint pad;
+} lgt;
+
+layout(std140, set = 0, binding = 2) uniform DdgiUBO {
+    vec4 grid_origin_enabled;
+    vec4 probe_spacing_intensity;
+    vec4 voxel_min_bias;
+    vec4 voxel_size_view_bias;
+    vec4 params0; // x=hysteresis, y=vis_sharp, z=sky_int, w=multi_bounce
+    vec4 params1; // x=max_vis_dist, y=max_reloc_frac, z=reloc_on, w=reset_flag
+    vec4 ray_rotation_quat;
+    uvec4 probe_counts;
+    uvec4 voxel_dims;
+    uvec4 atlas_dims;
+    uvec4 flags_and_counts; // x=enabled, y=frame_idx, z=rays_per_probe, w=inst_count
+} ddgi;
+
+layout(std430, set = 0, binding = 3) readonly buffer LightBuffer {
+    GpuLightData lights[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer MaterialBuffer {
+    GpuMaterialData materials[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer VertexBuffer {
+    uint vertex_words[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer IndexBuffer {
+    uint indices[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer VoxelInstanceBuffer {
+    GpuDdgiVoxelInstance voxel_instances[];
+};
+
+layout(std430, set = 0, binding = 8) buffer VoxelAccumBuffer {
+    uint voxel_accum[];
+};
+
+layout(std430, set = 0, binding = 9) buffer VoxelOccBuffer {
+    uint voxel_occ[];
+};
+
+layout(set = 0, binding = 10) uniform sampler2D shadow_map;
+layout(set = 0, binding = 11) uniform sampler2DArray csm_shadow_map;
+layout(set = 0, binding = 12) uniform sampler2D local_shadow_atlas;
+layout(set = 0, binding = 13, rgba16f) uniform writeonly image3D out_voxel_cards;
+layout(set = 0, binding = 14, r8) uniform writeonly image3D out_voxel_occ;
+layout(set = 0, binding = 15, rgba16f) uniform readonly image2D prev_ddgi_irradiance;
+
+layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
+
+const vec3 kCardDirs[6] = vec3[6](
+    vec3( 1.0,  0.0,  0.0),
+    vec3(-1.0,  0.0,  0.0),
+    vec3( 0.0,  1.0,  0.0),
+    vec3( 0.0, -1.0,  0.0),
+    vec3( 0.0,  0.0,  1.0),
+    vec3( 0.0,  0.0, -1.0)
+);
+
+vec2 sign_not_zero(vec2 v) {
+    return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 oct_encode(vec3 v) {
+    float l1 = abs(v.x) + abs(v.y) + abs(v.z);
+    vec2 p = v.xy * (1.0 / max(l1, 1e-8));
+    if (v.z < 0.0) {
+        p = (1.0 - abs(p.yx)) * sign_not_zero(p);
+    }
+    return clamp(p, vec2(-1.0), vec2(1.0));
+}
+
+vec3 fetch_vertex_pos(uint vidx) {
+    uint base = vidx * 6u;
+    return vec3(
+        uintBitsToFloat(vertex_words[base + 0u]),
+        uintBitsToFloat(vertex_words[base + 1u]),
+        uintBitsToFloat(vertex_words[base + 2u]));
+}
+
+vec2 fetch_vertex_uv(uint vidx) {
+    uint base = vidx * 6u;
+    return unpackHalf2x16(vertex_words[base + 5u]);
+}
+
+vec3 xform_point(GpuDdgiVoxelInstance inst, vec3 p) {
+    return vec3(
+        dot(inst.row0.xyz, p) + inst.row0.w,
+        dot(inst.row1.xyz, p) + inst.row1.w,
+        dot(inst.row2.xyz, p) + inst.row2.w);
+}
+
+vec3 closest_point_on_triangle(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 ab = b - a;
+    vec3 ac = c - a;
+    vec3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return a;
+
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return b;
+
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float v = d1 / max(d1 - d3, 1e-12);
+        return a + ab * v;
+    }
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return c;
+
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float w = d2 / max(d2 - d6, 1e-12);
+        return a + ac * w;
+    }
+
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float w = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-12);
+        return b + (c - b) * w;
+    }
+
+    float denom = 1.0 / max(va + vb + vc, 1e-12);
+    float v = vb * denom;
+    float w = vc * denom;
+    return a + ab * v + ac * w;
+}
+
+float sample_voxel_sun_shadow(vec3 world_pos, vec3 N, vec3 L) {
+    if (lgt.csm_enabled == 2u) {
+        return 1.0;
+    }
+    vec3 sp = world_pos + N * 0.06;
+    if (lgt.csm_enabled == 1u) {
+        for (uint c = 0u; c < kMaxCascades; ++c) {
+            vec4 clip = lgt.csm_view_proj[c] * vec4(sp, 1.0);
+            if (clip.w <= 0.0) continue;
+            vec3 ndc = clip.xyz / clip.w;
+            vec2 uv = ndc.xy * 0.5 + 0.5;
+            if (uv.x >= 0.02 && uv.x <= 0.98 && uv.y >= 0.02 && uv.y <= 0.98 &&
+                ndc.z >= 0.0 && ndc.z <= 1.0) {
+                float base_bias = ubo.sun_color.w * (1.2 + float(c) * 0.5);
+                float bias = max(base_bias * (1.0 - max(dot(N, L), 0.0)), base_bias * 0.35);
+                float d = textureLod(csm_shadow_map, vec3(uv, float(c)), 0.0).r;
+                return (ndc.z - bias <= d) ? 1.0 : 0.0;
+            }
+        }
+    }
+    vec4 lclip = ubo.light_view_proj * vec4(sp, 1.0);
+    if (lclip.w <= 0.0) return 1.0;
+    vec3 ndc = lclip.xyz / lclip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    float bias = max(ubo.sun_color.w * 1.5, 0.002);
+    float d = textureLod(shadow_map, uv, 0.0).r;
+    return (ndc.z - bias <= d) ? 1.0 : 0.0;
+}
+
+float sample_voxel_local_shadow(uint slot, vec3 world_pos, vec3 N, vec3 L, float base_bias) {
+    if (slot >= kMaxLocalShadowSlots || slot >= lgt.local_shadow_count) {
+        return 1.0;
+    }
+    vec3 sp = world_pos + N * 0.05;
+    vec4 clip = lgt.local_shadow_vp[slot] * vec4(sp, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    vec4 rect = lgt.local_shadow_uv[slot];
+    vec2 texel = vec2(1.0 / float(max(lgt.atlas_shadow_res, 1u)));
+    vec2 atlas_uv = clamp(rect.xy + uv * rect.zw, rect.xy + texel, rect.xy + rect.zw - texel);
+    float bias = max(base_bias * (1.2 - max(dot(N, L), 0.0)), base_bias * 0.35);
+    float d = textureLod(local_shadow_atlas, atlas_uv, 0.0).r;
+    return (ndc.z - bias <= d) ? 1.0 : 0.0;
+}
+
+uint select_point_shadow_face(vec3 light_to_frag) {
+    vec3 a = abs(light_to_frag);
+    if (a.x >= a.y && a.x >= a.z) return light_to_frag.x >= 0.0 ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return light_to_frag.y >= 0.0 ? 2u : 3u;
+    return light_to_frag.z >= 0.0 ? 4u : 5u;
+}
+
+float smooth_dist_atten(float dist, float range) {
+    if (range <= 1e-5 || dist >= range) return 0.0;
+    float r = dist / range;
+    float r2 = r * r;
+    float w = max(1.0 - r2 * r2, 0.0);
+    return (w * w) / (dist * dist + 1.0);
+}
+
+vec3 sample_prev_multibounce(vec3 world_pos, vec3 N) {
+    if (ddgi.params0.w <= 1e-4 || ddgi.params1.w > 0.5) {
+        return vec3(0.0);
+    }
+    vec3 grid_f = (world_pos + N * ddgi.voxel_min_bias.w - ddgi.grid_origin_enabled.xyz) /
+                  max(ddgi.probe_spacing_intensity.xyz, vec3(1e-3));
+    ivec3 pc_i = clamp(ivec3(round(grid_f)), ivec3(0), ivec3(ddgi.probe_counts.xyz) - ivec3(1));
+    uint tile_x = uint(pc_i.x) + uint(pc_i.y) * ddgi.probe_counts.x;
+    uint tile_y = uint(pc_i.z);
+    vec2 oct01 = oct_encode(N) * 0.5 + 0.5;
+    ivec2 local_px = clamp(ivec2(floor(oct01 * 8.0)), ivec2(0), ivec2(7));
+    ivec2 texel = ivec2(int(tile_x * 10u) + 1 + local_px.x, int(tile_y * 10u) + 1 + local_px.y);
+    vec3 enc = imageLoad(prev_ddgi_irradiance, texel).rgb;
+    return (enc * enc) * ddgi.params0.w;
+}
+
+vec3 evaluate_surface_radiance(vec3 surf_pos, vec3 N, vec3 albedo, float metallic, vec3 emissive) {
+    vec3 diffuse_brdf = albedo * ((1.0 - metallic * 0.5) / PI);
+
+    // 1. Directional Sun + Live CSM / Shadow Map
+    vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+    float ndl_sun = max(dot(N, L_sun), 0.0);
+    vec3 direct = vec3(0.0);
+    if (ndl_sun > 0.0 && ubo.sun_dir.w > 0.0) {
+        float sun_vis = sample_voxel_sun_shadow(surf_pos, N, L_sun);
+        direct += diffuse_brdf * ubo.sun_color.rgb * (ubo.sun_dir.w * ndl_sun * sun_vis);
+    }
+
+    // 2. Live Local Lights (Point, Spot, Rectangular Area) + Local Shadow Atlas
+    uint light_cnt = min(lgt.light_count, 256u);
+    for (uint i = 0u; i < light_cnt; ++i) {
+        GpuLightData ld = lights[i];
+        vec3 to_l = ld.pos_range.xyz - surf_pos;
+        float dist_sq = dot(to_l, to_l);
+        float range = ld.pos_range.w;
+        if (dist_sq >= range * range || range <= 1e-5) continue;
+
+        uint ltype = uint(ld.dir_type.w + 0.5);
+        vec3 light_col = ld.color_intensity.rgb * ld.color_intensity.w;
+        int shadow_slot = int(floor(ld.area_right.w + 0.5));
+
+        if (ltype == 0u) {
+            float dist = sqrt(dist_sq);
+            vec3 L = to_l / max(dist, 1e-5);
+            float ndl = max(dot(N, L), 0.0);
+            if (ndl > 0.0) {
+                float atten = smooth_dist_atten(dist, range);
+                float vis = 1.0;
+                if (shadow_slot >= 0) {
+                    uint face = select_point_shadow_face(surf_pos - ld.pos_range.xyz);
+                    vis = sample_voxel_local_shadow(uint(shadow_slot) + face, surf_pos, N, L, ld.area_up.w);
+                }
+                direct += diffuse_brdf * light_col * (atten * vis * ndl);
+            }
+        } else if (ltype == 1u) {
+            float dist = sqrt(dist_sq);
+            vec3 L = to_l / max(dist, 1e-5);
+            float ndl = max(dot(N, L), 0.0);
+            if (ndl > 0.0) {
+                float cd = dot(-L, normalize(ld.dir_type.xyz));
+                float cos_outer = ld.spot_area_params.y;
+                float cos_inner = max(ld.spot_area_params.x, cos_outer + 1e-4);
+                float cone_t = clamp((cd - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+                float cone = cone_t * cone_t * (3.0 - 2.0 * cone_t);
+                if (cone > 1e-5) {
+                    float atten = smooth_dist_atten(dist, range);
+                    float vis = 1.0;
+                    if (shadow_slot >= 0) {
+                        vis = sample_voxel_local_shadow(uint(shadow_slot), surf_pos, N, L, ld.area_up.w);
+                    }
+                    direct += diffuse_brdf * light_col * (atten * cone * vis * ndl);
+                }
+            }
+        } else {
+            vec3 ln = normalize(ld.dir_type.xyz);
+            vec3 lr = normalize(ld.area_right.xyz);
+            vec3 lu = normalize(ld.area_up.xyz);
+            float hw = max(ld.spot_area_params.x * 0.5, 0.01);
+            float hh = max(ld.spot_area_params.y * 0.5, 0.01);
+            vec3 local_pt = surf_pos - ld.pos_range.xyz;
+            vec3 rep_pt = ld.pos_range.xyz +
+                          lr * clamp(dot(local_pt, lr), -hw, hw) +
+                          lu * clamp(dot(local_pt, lu), -hh, hh);
+            vec3 to_rep = rep_pt - surf_pos;
+            float dist = length(to_rep);
+            vec3 L = to_rep / max(dist, 1e-5);
+            float ndl = max(dot(N, L), 0.0);
+            if (ndl > 0.0) {
+                float emit_facing = max(dot(ln, -L), 0.15);
+                float area_scale = clamp(ld.spot_area_params.x * ld.spot_area_params.y * 0.35, 0.25, 4.0);
+                float atten = smooth_dist_atten(dist, range) * emit_facing * area_scale;
+                direct += diffuse_brdf * light_col * (atten * ndl);
+            }
+        }
+    }
+
+    // 3. Damped multi-bounce feedback from previous-frame DDGI irradiance
+    vec3 multi = albedo * (1.0 - metallic * 0.5) * sample_prev_multibounce(surf_pos, N);
+
+    return clamp(direct + emissive + multi, vec3(0.0), vec3(64.0));
+}
+
+void stamp_voxel(ivec3 vcoord, vec3 v0, vec3 v1, vec3 v2, vec3 face_N,
+                 vec3 albedo, float metallic, vec3 emissive,
+                 vec3 vmin, vec3 vsize, vec3 half_ext) {
+    if (vcoord.x < 0 || vcoord.y < 0 || vcoord.z < 0 ||
+        vcoord.x >= int(kVoxelDimX) || vcoord.y >= int(kVoxelDimY) || vcoord.z >= int(kVoxelDimZ)) {
+        return;
+    }
+    vec3 vc = vmin + (vec3(vcoord) + 0.5) * vsize;
+    vec3 cp = closest_point_on_triangle(vc, v0, v1, v2);
+    vec3 diff = abs(cp - vc);
+    if (diff.x > half_ext.x || diff.y > half_ext.y || diff.z > half_ext.z) {
+        return;
+    }
+
+    vec3 rad = evaluate_surface_radiance(cp, face_N, albedo, metallic, emissive);
+
+    uint vidx = uint(vcoord.x) + uint(vcoord.y) * kVoxelDimX + uint(vcoord.z) * (kVoxelDimX * kVoxelDimY);
+    atomicAdd(voxel_occ[vidx], 1u);
+
+    uint base_card = vidx * kVoxelFaces;
+    for (uint f = 0u; f < kVoxelFaces; ++f) {
+        float wd = dot(face_N, kCardDirs[f]);
+        if (wd > 0.05) {
+            uint w_fp = max(uint(round(wd * kFpScale)), 1u);
+            uint r_fp = uint(round(rad.r * wd * kFpScale));
+            uint g_fp = uint(round(rad.g * wd * kFpScale));
+            uint b_fp = uint(round(rad.b * wd * kFpScale));
+            uint slot = (base_card + f) * 4u;
+            atomicAdd(voxel_accum[slot + 0u], r_fp);
+            atomicAdd(voxel_accum[slot + 1u], g_fp);
+            atomicAdd(voxel_accum[slot + 2u], b_fp);
+            atomicAdd(voxel_accum[slot + 3u], w_fp);
+        }
+    }
+}
+
+void run_rasterize() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint total_tris = ddgi.voxel_dims.w;
+    uint inst_count = ddgi.flags_and_counts.w;
+    if (tid >= total_tris || inst_count == 0u) {
+        return;
+    }
+
+    // Binary search instance owning triangle `tid`
+    uint lo = 0u;
+    uint hi = inst_count - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (voxel_instances[mid].tri_prefix_end <= tid) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    GpuDdgiVoxelInstance inst = voxel_instances[lo];
+    uint prev_end = (lo > 0u) ? voxel_instances[lo - 1u].tri_prefix_end : 0u;
+    uint local_tri = tid - prev_end;
+    if (local_tri >= inst.tri_count) {
+        return;
+    }
+
+    uint base_i = inst.index_offset + local_tri * 3u;
+    int i0 = int(indices[base_i + 0u]) + inst.vertex_offset;
+    int i1 = int(indices[base_i + 1u]) + inst.vertex_offset;
+    int i2 = int(indices[base_i + 2u]) + inst.vertex_offset;
+    if (i0 < 0 || i1 < 0 || i2 < 0) {
+        return;
+    }
+
+    vec3 v0 = xform_point(inst, fetch_vertex_pos(uint(i0)));
+    vec3 v1 = xform_point(inst, fetch_vertex_pos(uint(i1)));
+    vec3 v2 = xform_point(inst, fetch_vertex_pos(uint(i2)));
+
+    vec3 cross_n = cross(v1 - v0, v2 - v0);
+    float len_sq = dot(cross_n, cross_n);
+    if (len_sq <= 1e-12) {
+        return;
+    }
+    vec3 face_N = cross_n * inversesqrt(len_sq);
+
+    vec3 vmin = ddgi.voxel_min_bias.xyz;
+    vec3 vextent = ddgi.voxel_size_view_bias.xyz;
+    vec3 vmax = vmin + vextent;
+
+    vec3 tmin = min(v0, min(v1, v2));
+    vec3 tmax = max(v0, max(v1, v2));
+    if (tmax.x < vmin.x || tmin.x > vmax.x ||
+        tmax.y < vmin.y || tmin.y > vmax.y ||
+        tmax.z < vmin.z || tmin.z > vmax.z) {
+        return;
+    }
+
+    GpuMaterialData mat = materials[inst.material_id];
+    vec3 albedo = mat.base_color.rgb;
+    vec3 emissive = albedo * mat.emissive;
+
+    if ((ubo.nextgen_flags & 1u) != 0u) {
+        vec2 uv_c = (fetch_vertex_uv(uint(i0)) + fetch_vertex_uv(uint(i1)) + fetch_vertex_uv(uint(i2))) * (1.0 / 3.0);
+        if (mat.albedo_tex_idx != 0u) {
+            albedo *= textureLod(bindless_textures[nonuniformEXT(mat.albedo_tex_idx)], uv_c, 3.0).rgb;
+        }
+        if (mat.emissive_tex_idx != 3u) {
+            vec3 em_tex = textureLod(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], uv_c, 3.0).rgb;
+            emissive = em_tex * max(mat.emissive, 1.0) + albedo * mat.emissive;
+        } else {
+            emissive = albedo * mat.emissive;
+        }
+    }
+
+    vec3 vsize = vextent / vec3(float(kVoxelDimX), float(kVoxelDimY), float(kVoxelDimZ));
+    vec3 half_ext = vsize * 0.55;
+
+    ivec3 iv0 = clamp(ivec3(floor((tmin - vsize * 0.25 - vmin) / vsize)), ivec3(0), ivec3(int(kVoxelDimX) - 1, int(kVoxelDimY) - 1, int(kVoxelDimZ) - 1));
+    ivec3 iv1 = clamp(ivec3(floor((tmax + vsize * 0.25 - vmin) / vsize)), ivec3(0), ivec3(int(kVoxelDimX) - 1, int(kVoxelDimY) - 1, int(kVoxelDimZ) - 1));
+
+    // Dominant-axis 2D sweep keeps voxelization O(N^2) even on huge walls/floors
+    vec3 an = abs(face_N);
+    if (an.y >= an.x && an.y >= an.z) {
+        float inv_ny = 1.0 / face_N.y;
+        for (int vz = iv0.z; vz <= iv1.z; ++vz) {
+            float wz = vmin.z + (float(vz) + 0.5) * vsize.z;
+            for (int vx = iv0.x; vx <= iv1.x; ++vx) {
+                float wx = vmin.x + (float(vx) + 0.5) * vsize.x;
+                float wy = v0.y - (face_N.x * (wx - v0.x) + face_N.z * (wz - v0.z)) * inv_ny;
+                int cy = clamp(int(floor((wy - vmin.y) / vsize.y)), 0, int(kVoxelDimY) - 1);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int vy = cy + dy;
+                    if (vy >= iv0.y && vy <= iv1.y) {
+                        stamp_voxel(ivec3(vx, vy, vz), v0, v1, v2, face_N,
+                                    albedo, mat.metallic, emissive, vmin, vsize, half_ext);
+                    }
+                }
+            }
+        }
+    } else if (an.x >= an.y && an.x >= an.z) {
+        float inv_nx = 1.0 / face_N.x;
+        for (int vz = iv0.z; vz <= iv1.z; ++vz) {
+            float wz = vmin.z + (float(vz) + 0.5) * vsize.z;
+            for (int vy = iv0.y; vy <= iv1.y; ++vy) {
+                float wy = vmin.y + (float(vy) + 0.5) * vsize.y;
+                float wx = v0.x - (face_N.y * (wy - v0.y) + face_N.z * (wz - v0.z)) * inv_nx;
+                int cx = clamp(int(floor((wx - vmin.x) / vsize.x)), 0, int(kVoxelDimX) - 1);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int vx = cx + dx;
+                    if (vx >= iv0.x && vx <= iv1.x) {
+                        stamp_voxel(ivec3(vx, vy, vz), v0, v1, v2, face_N,
+                                    albedo, mat.metallic, emissive, vmin, vsize, half_ext);
+                    }
+                }
+            }
+        }
+    } else {
+        float inv_nz = 1.0 / face_N.z;
+        for (int vy = iv0.y; vy <= iv1.y; ++vy) {
+            float wy = vmin.y + (float(vy) + 0.5) * vsize.y;
+            for (int vx = iv0.x; vx <= iv1.x; ++vx) {
+                float wx = vmin.x + (float(vx) + 0.5) * vsize.x;
+                float wz = v0.z - (face_N.x * (wx - v0.x) + face_N.y * (wy - v0.y)) * inv_nz;
+                int cz = clamp(int(floor((wz - vmin.z) / vsize.z)), 0, int(kVoxelDimZ) - 1);
+                for (int dz = -1; dz <= 1; ++dz) {
+                    int vz = cz + dz;
+                    if (vz >= iv0.z && vz <= iv1.z) {
+                        stamp_voxel(ivec3(vx, vy, vz), v0, v1, v2, face_N,
+                                    albedo, mat.metallic, emissive, vmin, vsize, half_ext);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void run_resolve() {
+    uint vidx = gl_GlobalInvocationID.x;
+    if (vidx >= kVoxelCount) {
+        return;
+    }
+    int vx = int(vidx & 63u);
+    int vy = int((vidx >> 6u) & 31u);
+    int vz = int(vidx >> 11u);
+
+    uint occ = voxel_occ[vidx];
+    imageStore(out_voxel_occ, ivec3(vx, vy, vz), vec4(occ > 0u ? 1.0 : 0.0, 0.0, 0.0, 0.0));
+
+    uint base_card = vidx * kVoxelFaces;
+    for (uint f = 0u; f < kVoxelFaces; ++f) {
+        uint slot = (base_card + f) * 4u;
+        uint w_fp = voxel_accum[slot + 3u];
+        vec4 card = vec4(0.0);
+        if (w_fp > 0u) {
+            float inv_w = 1.0 / float(w_fp);
+            card = vec4(
+                float(voxel_accum[slot + 0u]) * inv_w,
+                float(voxel_accum[slot + 1u]) * inv_w,
+                float(voxel_accum[slot + 2u]) * inv_w,
+                1.0);
+        }
+        imageStore(out_voxel_cards, ivec3(vx, vy + int(f * kVoxelDimY), vz), card);
+    }
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        run_rasterize();
+    } else {
+        run_resolve();
+    }
+}

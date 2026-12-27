@@ -1,5 +1,6 @@
 add_library(stratum_lighting_core STATIC
     lighting.cpp
+    gi_core.cpp
 )
 
 add_library(Stratum::stratum_lighting_core ALIAS stratum_lighting_core)
@@ -25,6 +26,7 @@ if(NOT STRATUM_NO_VULKAN)
         particles.cpp
         terrain_renderer.cpp
         foliage_renderer.cpp
+        ddgi_renderer.cpp
         renderer.cpp
     )
 
@@ -121,6 +123,15 @@ if(NOT STRATUM_NO_VULKAN)
     string(REPLACE "nonuniformEXT(" "min(63u, " _foliage_base_fb "${_foliage_base_fb}")
     file(WRITE "${_foliage_base_fallback_frag}" "${_foliage_base_fb}")
 
+    set(_gi_vox_comp "${CMAKE_SOURCE_DIR}/shaders/gi_voxelize.comp")
+    set(_gi_vox_fallback_comp "${CMAKE_CURRENT_BINARY_DIR}/generated/gi_voxelize_fallback.comp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gi_vox_comp}")
+    file(READ "${_gi_vox_comp}" _gi_vox_src)
+    string(REPLACE "#extension GL_EXT_nonuniform_qualifier : require" "// non-bindless fallback" _gi_vox_src "${_gi_vox_src}")
+    string(REPLACE "sampler2D bindless_textures[1024];" "sampler2D bindless_textures[64];" _gi_vox_src "${_gi_vox_src}")
+    string(REPLACE "nonuniformEXT(" "min(63u, " _gi_vox_src "${_gi_vox_src}")
+    file(WRITE "${_gi_vox_fallback_comp}" "${_gi_vox_src}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -157,6 +168,10 @@ if(NOT STRATUM_NO_VULKAN)
             "${_foliage_base_fallback_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/foliage_shadow.vert"
             "${CMAKE_SOURCE_DIR}/shaders/gi_probe.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/gi_voxelize.comp"
+            "${_gi_vox_fallback_comp}"
+            "${CMAKE_SOURCE_DIR}/shaders/gi_trace_probes.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/gi_probe_update.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao_blur.comp"

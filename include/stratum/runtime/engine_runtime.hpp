@@ -50,6 +50,7 @@ struct RuntimeConfig {
     bool resizable = true;
     bool enable_validation = false;
     bool nextgen = false;
+    bool enable_ddgi = false;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

@@ -223,6 +223,7 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext) {
         resolve_device_fn(get_device_proc_addr, device, "vkCmdCopyImageToBuffer", cmd_copy_image_to_buffer, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdBlitImage", cmd_blit_image, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdFillBuffer", cmd_fill_buffer, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCmdClearColorImage", cmd_clear_color_image, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdResetQueryPool", cmd_reset_query_pool, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCmdWriteTimestamp", cmd_write_timestamp, true, &missing);
 

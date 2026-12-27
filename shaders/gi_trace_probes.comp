@@ -1,0 +1,240 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint kMaxCascades = 4u;
+const uint kMaxLocalShadowSlots = 16u;
+const uint kVoxelDimX = 64u;
+const uint kVoxelDimY = 32u;
+const uint kVoxelDimZ = 64u;
+const float TWO_PI = 6.28318530718;
+
+layout(std140, set = 0, binding = 0) uniform SceneUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    mat4 light_view_proj;
+    vec4 cam_frustum[6];
+    vec4 light_frustum[6];
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 ambient_color;
+    uint instance_count;
+    uint width;
+    uint height;
+    uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
+} ubo;
+
+layout(std140, set = 0, binding = 1) uniform LightingUBO {
+    mat4 csm_view_proj[kMaxCascades];
+    vec4 csm_splits;
+    mat4 local_shadow_vp[kMaxLocalShadowSlots];
+    vec4 local_shadow_uv[kMaxLocalShadowSlots];
+    vec4 fog_params;
+    vec4 fog_color;
+    vec4 cluster_params;
+    uint cluster_z;
+    uint light_count;
+    uint csm_enabled;
+    uint ibl_enabled;
+    uint local_shadow_count;
+    uint csm_shadow_res;
+    uint atlas_shadow_res;
+    uint pad;
+} lgt;
+
+layout(std140, set = 0, binding = 2) uniform DdgiUBO {
+    vec4 grid_origin_enabled;
+    vec4 probe_spacing_intensity;
+    vec4 voxel_min_bias;
+    vec4 voxel_size_view_bias;
+    vec4 params0; // x=hysteresis, y=vis_sharp, z=sky_int, w=multi_bounce
+    vec4 params1; // x=max_vis_dist, y=max_reloc_frac, z=reloc_on, w=reset_flag
+    vec4 ray_rotation_quat;
+    uvec4 probe_counts;
+    uvec4 voxel_dims;
+    uvec4 atlas_dims;
+    uvec4 flags_and_counts; // x=enabled, y=frame_idx, z=rays_per_probe, w=inst_count
+} ddgi;
+
+layout(set = 0, binding = 3, rgba16f) uniform readonly image3D voxel_cards;
+layout(set = 0, binding = 4, r8) uniform readonly image3D voxel_occ;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D probe_data_img;
+layout(set = 0, binding = 6) uniform samplerCube ibl_irradiance;
+
+layout(std430, set = 0, binding = 7) writeonly buffer RayBuffer {
+    vec4 rays[]; // rgb = radiance, w = hit_dist (< 0 encodes backface hit)
+};
+
+vec3 fibonacci_sphere_dir(uint index, uint count) {
+    float fi = float(index);
+    const float kGoldenRatio = 1.6180339887498948482;
+    float theta = TWO_PI * fract(fi / kGoldenRatio);
+    float cos_phi = clamp(1.0 - (2.0 * fi + 1.0) / float(count), -1.0, 1.0);
+    float sin_phi = sqrt(max(0.0, 1.0 - cos_phi * cos_phi));
+    return vec3(cos(theta) * sin_phi, sin(theta) * sin_phi, cos_phi);
+}
+
+vec3 rotate_by_quat(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 eval_sky_radiance(vec3 ray_dir) {
+    float sky_scale = ddgi.params0.z;
+    if (sky_scale <= 1e-5) {
+        return vec3(0.0);
+    }
+    if (lgt.ibl_enabled != 0u && lgt.fog_params.w > 0.0) {
+        return textureLod(ibl_irradiance, ray_dir, 0.0).rgb * (lgt.fog_params.w * sky_scale);
+    }
+    float hemi = 0.5 * ray_dir.y + 0.5;
+    vec3 amb = mix(ubo.ambient_color.rgb * 0.45, ubo.ambient_color.rgb * 1.45, hemi);
+    return amb * sky_scale;
+}
+
+void main() {
+    uint probe_idx = gl_WorkGroupID.x;
+    uint ray_idx = gl_LocalInvocationID.x;
+    uint total_probes = ddgi.probe_counts.w;
+    uint rays_per_probe = ddgi.flags_and_counts.z;
+    if (probe_idx >= total_probes || ray_idx >= rays_per_probe) {
+        return;
+    }
+
+    uint cx = ddgi.probe_counts.x;
+    uint cy = ddgi.probe_counts.y;
+    uint px = probe_idx % cx;
+    uint py = (probe_idx / cx) % cy;
+    uint pz = probe_idx / (cx * cy);
+
+    ivec2 pdata_coord = ivec2(int(px + py * cx), int(pz));
+    vec3 offset = (ddgi.params1.w > 0.5) ? vec3(0.0) : imageLoad(probe_data_img, pdata_coord).xyz;
+    vec3 probe_pos = ddgi.grid_origin_enabled.xyz +
+                     vec3(float(px), float(py), float(pz)) * ddgi.probe_spacing_intensity.xyz +
+                     offset;
+
+    vec3 ray_dir = normalize(rotate_by_quat(ddgi.ray_rotation_quat, fibonacci_sphere_dir(ray_idx, rays_per_probe)));
+
+    vec3 vmin = ddgi.voxel_min_bias.xyz;
+    vec3 vextent = ddgi.voxel_size_view_bias.xyz;
+    vec3 vmax = vmin + vextent;
+    vec3 vsize = vextent / vec3(float(kVoxelDimX), float(kVoxelDimY), float(kVoxelDimZ));
+    float max_trace_dist = length(vextent);
+
+    // Ray-AABB intersection with voxel grid
+    float t_enter = 0.0;
+    float t_exit = max_trace_dist;
+    bool inside = true;
+    for (int axis = 0; axis < 3; ++axis) {
+        float da = ray_dir[axis];
+        float oa = probe_pos[axis];
+        if (abs(da) < 1e-7) {
+            if (oa < vmin[axis] || oa > vmax[axis]) {
+                inside = false;
+                break;
+            }
+        } else {
+            float inv_d = 1.0 / da;
+            float t0 = (vmin[axis] - oa) * inv_d;
+            float t1 = (vmax[axis] - oa) * inv_d;
+            float tmin_a = min(t0, t1);
+            float tmax_a = max(t0, t1);
+            t_enter = max(t_enter, tmin_a);
+            t_exit = min(t_exit, tmax_a);
+            if (t_enter > t_exit) {
+                inside = false;
+                break;
+            }
+        }
+    }
+
+    vec4 result = vec4(eval_sky_radiance(ray_dir), max_trace_dist);
+
+    if (inside) {
+        vec3 start_p = probe_pos + ray_dir * (t_enter + 1e-4);
+        ivec3 v = clamp(ivec3(floor((start_p - vmin) / vsize)),
+                        ivec3(0), ivec3(int(kVoxelDimX) - 1, int(kVoxelDimY) - 1, int(kVoxelDimZ) - 1));
+
+        ivec3 step_v = ivec3(ray_dir.x >= 0.0 ? 1 : -1,
+                             ray_dir.y >= 0.0 ? 1 : -1,
+                             ray_dir.z >= 0.0 ? 1 : -1);
+
+        vec3 t_delta = vec3(
+            abs(ray_dir.x) > 1e-7 ? (vsize.x / abs(ray_dir.x)) : 1e30,
+            abs(ray_dir.y) > 1e-7 ? (vsize.y / abs(ray_dir.y)) : 1e30,
+            abs(ray_dir.z) > 1e-7 ? (vsize.z / abs(ray_dir.z)) : 1e30);
+
+        vec3 next_b = vmin + vec3(v + ivec3(step_v.x > 0 ? 1 : 0,
+                                            step_v.y > 0 ? 1 : 0,
+                                            step_v.z > 0 ? 1 : 0)) * vsize;
+
+        vec3 t_max = vec3(
+            abs(ray_dir.x) > 1e-7 ? (t_enter + (next_b.x - start_p.x) / ray_dir.x) : 1e30,
+            abs(ray_dir.y) > 1e-7 ? (t_enter + (next_b.y - start_p.y) / ray_dir.y) : 1e30,
+            abs(ray_dir.z) > 1e-7 ? (t_enter + (next_b.z - start_p.z) / ray_dir.z) : 1e30);
+
+        // Facing card indices correspond to -ray_dir (surfaces facing back toward the probe)
+        int fx = (-ray_dir.x >= 0.0) ? 0 : 1;
+        int fy = (-ray_dir.y >= 0.0) ? 2 : 3;
+        int fz = (-ray_dir.z >= 0.0) ? 4 : 5;
+        vec3 w2 = ray_dir * ray_dir;
+
+        float t_curr = t_enter;
+        const uint kMaxSteps = kVoxelDimX + kVoxelDimY + kVoxelDimZ + 4u;
+
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+            if (v.x < 0 || v.y < 0 || v.z < 0 ||
+                v.x >= int(kVoxelDimX) || v.y >= int(kVoxelDimY) || v.z >= int(kVoxelDimZ)) {
+                break;
+            }
+            if (imageLoad(voxel_occ, v).r > 0.5) {
+                vec4 c_x = imageLoad(voxel_cards, ivec3(v.x, v.y + fx * int(kVoxelDimY), v.z));
+                vec4 c_y = imageLoad(voxel_cards, ivec3(v.x, v.y + fy * int(kVoxelDimY), v.z));
+                vec4 c_z = imageLoad(voxel_cards, ivec3(v.x, v.y + fz * int(kVoxelDimY), v.z));
+                float tw = w2.x * c_x.a + w2.y * c_y.a + w2.z * c_z.a;
+                if (tw <= 1e-4) {
+                    // Backface hit: zero radiance + negative distance signals probe relocation
+                    result = vec4(0.0, 0.0, 0.0, -max(t_curr, 1e-4));
+                } else {
+                    vec3 hit_rad = (w2.x * c_x.rgb * c_x.a +
+                                    w2.y * c_y.rgb * c_y.a +
+                                    w2.z * c_z.rgb * c_z.a) / tw;
+                    result = vec4(hit_rad, max(t_curr, 0.0));
+                }
+                break;
+            }
+
+            if (t_max.x <= t_max.y && t_max.x <= t_max.z) {
+                t_curr = t_max.x;
+                t_max.x += t_delta.x;
+                v.x += step_v.x;
+            } else if (t_max.y <= t_max.z) {
+                t_curr = t_max.y;
+                t_max.y += t_delta.y;
+                v.y += step_v.y;
+            } else {
+                t_curr = t_max.z;
+                t_max.z += t_delta.z;
+                v.z += step_v.z;
+            }
+            if (t_curr > t_exit) {
+                break;
+            }
+        }
+    }
+
+    rays[probe_idx * rays_per_probe + ray_idx] = result;
+}
