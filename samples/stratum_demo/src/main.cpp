@@ -4,6 +4,7 @@
 #include "stratum/animation/ik.hpp"
 #include "stratum/animation/layers.hpp"
 #include "stratum/animation/root_motion.hpp"
+#include "stratum/assets/virtual_texture.hpp"
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/audio/audio_types.hpp"
 #include "stratum/core/job_system.hpp"
@@ -45,6 +46,7 @@ struct DemoOptions {
     bool enable_gi = false;
     bool enable_vgeo = false;
     bool no_mesh_shader = false;
+    bool enable_vt = false;
     bool sun_only = false;
     bool no_morph = false;
     bool no_particles = false;
@@ -87,6 +89,8 @@ void print_usage(const char* argv0) {
                  "  --vgeo                Enable Rank 27 Virtualized Geometry (Cluster DAG + Mesh Shaders + Hi-Z)\n"
                  "  --no-vgeo             Disable Rank 27 Virtualized Geometry\n"
                  "  --no-mesh-shader      Force universal indirect fallback path when --vgeo is active\n"
+                 "  --vt                  Enable Rank 28 Virtual Texturing (8K Sparse-Page VT inside <= 16 MiB)\n"
+                 "  --no-vt               Disable Rank 28 Virtual Texturing for A/B comparison\n"
                  "  --sun-only            Disable Rank 11 advanced lighting/fog/local lights for comparison\n"
                  "  --no-morph            Force morph target weights to 0.0 for blendshape comparison\n"
                  "  --no-particles        Disable Rank 15 particle emitters & ribbon trails for A/B comparison\n"
@@ -133,6 +137,10 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.enable_vgeo = false;
         } else if (arg == "--no-mesh-shader") {
             opts.no_mesh_shader = true;
+        } else if (arg == "--vt") {
+            opts.enable_vt = true;
+        } else if (arg == "--no-vt") {
+            opts.enable_vt = false;
         } else if (arg == "--sun-only") {
             opts.sun_only = true;
         } else if (arg == "--no-morph") {
@@ -325,6 +333,13 @@ int main(int argc, char** argv) {
     uint32_t vgeo_culled = 0u;
     uint32_t vgeo_tris = 0u;
     float vgeo_ms = 0.0f;
+    bool vt_on = false;
+    uint32_t vt_resident = 0u;
+    uint64_t vt_streamed = 0ULL;
+    uint64_t vt_evicted = 0ULL;
+    double vt_vram_mb = 0.0;
+    uint32_t vt_finest_mip = 255u;
+    float vt_ms = 0.0f;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -361,6 +376,7 @@ int main(int argc, char** argv) {
         cfg.enable_ddgi = opts.enable_gi;
         cfg.enable_virtual_geometry = opts.enable_vgeo;
         cfg.prefer_mesh_shaders = !opts.no_mesh_shader;
+        cfg.enable_virtual_texturing = opts.enable_vt;
         cfg.scene_path = scene_path;
         if (!opts.no_plugin) {
             const std::filesystem::path plugin_path = resolve_demo_sample_plugin(argv[0]);
@@ -434,6 +450,47 @@ int main(int argc, char** argv) {
                 render::RendererConfig rcfg = r.renderer().config();
                 rcfg.enable_advanced_lighting = false;
                 (void)r.renderer().set_config(rcfg);
+            }
+
+            // Rank 28 Virtual Texturing showcase: 8K (8192x8192 = 256 MiB virtual) Citadel stonework/rune floor
+            // & 8K geological mountain terrain detail streamed dynamically inside a strict <= 16 MiB VRAM cache!
+            if (opts.enable_vt && r.renderer().is_initialized()) {
+                const uint64_t vt_floor_id = assets::AssetRegistry::compute_asset_id("vt://citadel_stone_runes_8k");
+                const uint64_t vt_land_id = assets::AssetRegistry::compute_asset_id("vt://citadel_terrain_8k");
+
+                assets::ProceduralVirtualTextureSource floor_src{};
+                floor_src.virtual_width = 8192u;
+                floor_src.virtual_height = 8192u;
+                floor_src.pattern = assets::ProceduralVtPattern::CitadelStoneRunes;
+                floor_src.wrap_mode = assets::VirtualTextureWrapMode::Repeat;
+                if (r.renderer().register_procedural_virtual_texture(vt_floor_id, floor_src, 1.0f).has_value()) {
+                    if (auto fit = r.entity_map().entities.find("CourtyardFloor");
+                        fit != r.entity_map().entities.end()) {
+                        if (auto* fmat = r.world().get<ecs::MaterialComponent>(fit->second)) {
+                            fmat->virtual_tex_id = vt_floor_id;
+                            fmat->base_color = {0.94f, 0.94f, 0.94f, 1.0f};
+                            fmat->roughness = 0.56f;
+                        }
+                    }
+                    for (const char* ename : {"Pillar_West", "Pillar_East"}) {
+                        if (auto pit = r.entity_map().entities.find(ename);
+                            pit != r.entity_map().entities.end()) {
+                            if (auto* pmat = r.world().get<ecs::MaterialComponent>(pit->second)) {
+                                pmat->virtual_tex_id = vt_floor_id;
+                                pmat->base_color = {0.88f, 0.88f, 0.90f, 1.0f};
+                            }
+                        }
+                    }
+                }
+
+                assets::ProceduralVirtualTextureSource land_src{};
+                land_src.virtual_width = 8192u;
+                land_src.virtual_height = 8192u;
+                land_src.pattern = assets::ProceduralVtPattern::TerrainBiomeDetail;
+                land_src.wrap_mode = assets::VirtualTextureWrapMode::Repeat;
+                if (r.renderer().register_procedural_virtual_texture(vt_land_id, land_src, 2.0f).has_value()) {
+                    r.renderer().set_terrain_virtual_texture(vt_land_id, 2.0f, 0.52f);
+                }
             }
 
             // Rank 27 Virtualized Geometry showcase: 3 high-poly (51.5k-tri each) sculpted monoliths
@@ -1379,6 +1436,14 @@ int main(int argc, char** argv) {
             vgeo_culled = vstats.hiz_occluded_clusters;
             vgeo_tris = vstats.drawn_triangles;
             vgeo_ms = final_fs.vgeo_ms;
+            vt_on = rt.renderer().config().enable_virtual_texturing;
+            const render::VtGpuStats& vtstats = rt.renderer().vt_gpu_stats();
+            vt_resident = vtstats.resident_tiles;
+            vt_streamed = vtstats.total_streamed_tiles;
+            vt_evicted = vtstats.total_evicted_tiles;
+            vt_vram_mb = static_cast<double>(vtstats.total_vt_vram_bytes) / (1024.0 * 1024.0);
+            vt_finest_mip = vtstats.finest_resident_mip;
+            vt_ms = final_fs.vt_ms;
         }
         if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
             const runtime::WorldStreamerStats sstats = rt.world_streamer()->stats();
@@ -1431,7 +1496,8 @@ int main(int argc, char** argv) {
         "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
         "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
         "ddgi=%s | ddgi_probes=%u | ddgi_ms=%.3f | "
-        "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | live_bytes=%llu\n",
+        "vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | vgeo_culled=%u | vgeo_tris=%u | vgeo_ms=%.3f | "
+        "vt=%s | vt_res=%u | vt_stream=%llu | vt_evict=%llu | vt_vram=%.2fMiB | vt_mip=%u | vt_ms=%.3f | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1487,6 +1553,13 @@ int main(int argc, char** argv) {
         vgeo_culled,
         vgeo_tris,
         static_cast<double>(vgeo_ms),
+        vt_on ? "true" : "false",
+        vt_resident,
+        static_cast<unsigned long long>(vt_streamed),
+        static_cast<unsigned long long>(vt_evicted),
+        vt_vram_mb,
+        vt_finest_mip,
+        static_cast<double>(vt_ms),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

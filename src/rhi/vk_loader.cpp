@@ -156,6 +156,7 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext, bo
         resolve_device_fn(get_device_proc_addr, device, "vkGetDeviceQueue", get_device_queue, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkDeviceWaitIdle", device_wait_idle, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkQueueSubmit", queue_submit, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkQueueBindSparse", queue_bind_sparse, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkQueueWaitIdle", queue_wait_idle, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkAllocateMemory", allocate_memory, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkFreeMemory", free_memory, true, &missing) &&
@@ -169,6 +170,7 @@ Status VkDispatchTable::load_device(VkDevice device, bool load_swapchain_ext, bo
         resolve_device_fn(get_device_proc_addr, device, "vkCreateImage", create_image, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkDestroyImage", destroy_image, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkGetImageMemoryRequirements", get_image_memory_requirements, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetImageSparseMemoryRequirements", get_image_sparse_memory_requirements, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkBindImageMemory", bind_image_memory, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCreateImageView", create_image_view, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkDestroyImageView", destroy_image_view, true, &missing) &&

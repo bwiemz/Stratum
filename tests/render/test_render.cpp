@@ -3,6 +3,7 @@
 #include "stratum/assets/meshlet.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
+#include "stratum/assets/virtual_texture.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -3884,6 +3885,478 @@ STRATUM_TEST(rank27_virtualized_geometry_mesh_shader_parity_hiz_and_ddgi) {
         STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_dis).has_value());
         STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
         renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank28_virtual_texturing_8k_budget_seams_and_streaming) {
+    using namespace stratum::render;
+    using namespace stratum::assets;
+    using namespace stratum::rhi;
+
+    struct TempDir {
+        std::filesystem::path path;
+        TempDir() {
+            path = std::filesystem::temp_directory_path() / "stratum_test_rank28_vt";
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            std::filesystem::create_directories(path, ec);
+        }
+        ~TempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } tmp;
+
+    const auto ppm_cold = tmp.path / "vt_cold_frame0.ppm";
+    const auto ppm_warm = tmp.path / "vt_warm_seam.ppm";
+    const auto ppm_cut_b = tmp.path / "vt_cut_b.ppm";
+    const auto ppm_chained = tmp.path / "vt_chained_p3.ppm";
+
+    auto load_ppm_rgb = [](const std::filesystem::path& p, uint32_t& out_w, uint32_t& out_h) {
+        std::ifstream ifs(p, std::ios::binary);
+        std::string magic;
+        uint32_t mv = 0u;
+        ifs >> magic >> out_w >> out_h >> mv;
+        ifs.get();
+        std::vector<uint8_t> rgb(static_cast<size_t>(out_w) * out_h * 3u);
+        ifs.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        return rgb;
+    };
+
+    auto roi_mean_luma = [&](const std::filesystem::path& p, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        uint32_t w = 0u, h = 0u;
+        const auto rgb = load_ppm_rgb(p, w, h);
+        double sum = 0.0;
+        uint64_t cnt = 0u;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 3u;
+                sum += 0.2126 * rgb[off] + 0.7152 * rgb[off + 1u] + 0.0722 * rgb[off + 2u];
+                ++cnt;
+            }
+        }
+        return cnt > 0u ? (sum / static_cast<double>(cnt)) : 0.0;
+    };
+
+    {
+        AssetRegistry assets;
+        auto plane_id = assets.load_mesh("proc://plane");
+        auto mono_id = assets.load_mesh("proc://monolith");
+        STRATUM_EXPECT_TRUE(plane_id.has_value());
+        STRATUM_EXPECT_TRUE(mono_id.has_value());
+
+        const uint64_t vt_seam_id = AssetRegistry::compute_asset_id("vt://precision_8k_seam");
+        const uint64_t vt_stone_id = AssetRegistry::compute_asset_id("vt://citadel_stone_8k");
+        const uint64_t vt_terrain_id = AssetRegistry::compute_asset_id("vt://terrain_biome_8k");
+
+        // 1. Measure baseline VRAM with VT OFF vs VT ON (8K = 256 MiB virtual inside strict <= 16 MiB budget!)
+        uint64_t baseline_used_bytes = 0ULL;
+        {
+            Renderer base_r;
+            RendererConfig bcfg{};
+            bcfg.headless = true;
+            bcfg.width = 320u;
+            bcfg.height = 180u;
+            bcfg.enable_validation = true;
+            bcfg.enable_bindless_textures = true;
+            bcfg.enable_advanced_lighting = true;
+            bcfg.enable_virtual_texturing = false;
+            STRATUM_EXPECT_TRUE(base_r.init(bcfg).has_value());
+            baseline_used_bytes = base_r.vram_stats().tracked_used_bytes;
+            base_r.shutdown();
+        }
+
+        // 2. 8K Seam Continuity + Cold-to-Warm High-Res Mip Streaming Verification
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            // Overhead close-up centered directly over UV u = 0.5 (exact tile seam between tile 31 & tile 32!)
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 1.35f, 0.001f},
+                .rotation = make_look_at_quat({0.0f, 1.35f, 0.001f}, {0.0f, 0.0f, 0.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{52.0f, 0.05f, 100.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {0.0f, -1.0f, -0.05f},
+                .color = {1.0f, 1.0f, 1.0f},
+                .intensity = 2.6f,
+                .cast_shadows = false
+            });
+
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {24.0f, 1.0f, 24.0f},
+                .dirty = true
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            fmat.roughness = 0.90f;
+            fmat.metallic = 0.0f;
+            fmat.virtual_tex_id = vt_seam_id;
+            world.add_component(floor_ent, fmat);
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_bindless_textures = true;
+            cfg.enable_advanced_lighting = true;
+            cfg.enable_virtual_texturing = true;
+            cfg.vt_max_physical_vram_bytes = 16ULL * 1024ULL * 1024ULL;
+            cfg.vt_max_uploads_per_frame = 12u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            ProceduralVirtualTextureSource seam_src{};
+            seam_src.virtual_width = 8192u;
+            seam_src.virtual_height = 8192u;
+            seam_src.pattern = ProceduralVtPattern::PrecisionSeamGrid;
+            seam_src.wrap_mode = VirtualTextureWrapMode::Repeat;
+            auto slot_res = renderer.register_procedural_virtual_texture(vt_seam_id, seam_src, 1.0f);
+            STRATUM_EXPECT_TRUE(slot_res.has_value());
+
+            const VtGpuStats st_init = renderer.vt_gpu_stats();
+            STRATUM_EXPECT_EQ(st_init.virtual_footprint_bytes, 256ULL * 1024ULL * 1024ULL);
+            STRATUM_EXPECT_TRUE(st_init.physical_atlas_bytes <= 16ULL * 1024ULL * 1024ULL);
+            STRATUM_EXPECT_TRUE(st_init.total_vt_vram_bytes <= 16ULL * 1024ULL * 1024ULL);
+            if (renderer.context().has_sparse_residency_image2d()) {
+                STRATUM_EXPECT_TRUE(st_init.sparse_hardware_verified);
+                STRATUM_EXPECT_TRUE(st_init.sparse_granularity_x > 0u);
+                STRATUM_EXPECT_TRUE(st_init.sparse_granularity_y > 0u);
+            }
+            const uint64_t vt_used_bytes = renderer.vram_stats().tracked_used_bytes;
+            const uint64_t vt_delta_bytes =
+                (vt_used_bytes > baseline_used_bytes) ? (vt_used_bytes - baseline_used_bytes) : 0ULL;
+            STRATUM_EXPECT_TRUE(vt_delta_bytes <= 16ULL * 1024ULL * 1024ULL);
+
+            // Frame 0 (cold): coarsest mip 6 fallback MUST render cleanly (non-black!)
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_cold).has_value());
+            STRATUM_EXPECT_TRUE(roi_mean_luma(ppm_cold, 40u, 30u, 280u, 150u) > 35.0);
+
+            // Warm up 14 frames so 1/16 rotating feedback streams high-res mip 0/1 tiles across the seam!
+            for (uint32_t f = 0u; f < 14u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_warm{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_warm).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_warm).has_value());
+
+            const VtGpuStats st_warm = renderer.vt_gpu_stats();
+            // Calling flush_and_readback_stats() repeatedly MUST NOT double-count total_feedback_tiles!
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_warm).has_value());
+            STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().total_feedback_tiles, st_warm.total_feedback_tiles);
+            std::printf("  [Rank28] 8K VT (256 MiB virtual): atlas=%.2f MiB, total_vt=%.2f MiB, vram_delta=%.2f MiB, "
+                        "resident=%u/%u, streamed=%llu, finest_mip=%u, sparse_hw=%s (%ux%u)\n",
+                        static_cast<double>(st_warm.physical_atlas_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(st_warm.total_vt_vram_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(vt_delta_bytes) / (1024.0 * 1024.0),
+                        st_warm.resident_tiles, st_warm.max_physical_tiles,
+                        static_cast<unsigned long long>(st_warm.total_streamed_tiles),
+                        st_warm.finest_resident_mip,
+                        st_warm.sparse_hardware_verified ? "verified" : "fallback",
+                        st_warm.sparse_granularity_x, st_warm.sparse_granularity_y);
+            STRATUM_EXPECT_TRUE(st_warm.total_feedback_tiles > 0u);
+            STRATUM_EXPECT_TRUE(st_warm.total_streamed_tiles >= 5u);
+            STRATUM_EXPECT_TRUE(st_warm.finest_resident_mip <= 2u);
+            STRATUM_EXPECT_TRUE(st_warm.resident_tiles <= st_warm.max_physical_tiles);
+
+            // Verify zero seam discontinuity right across the vertical tile boundary x = W/2 (u = 0.5)!
+            uint32_t w = 0u, h = 0u;
+            const auto rgb = load_ppm_rgb(ppm_warm, w, h);
+            double seam_diff_sum = 0.0;
+            double interior_diff_sum = 0.0;
+            uint32_t rows = 0u;
+            const uint32_t cx = w / 2u;
+            for (uint32_t y = 40u; y < h - 40u; ++y) {
+                auto col_diff = [&](uint32_t x_a, uint32_t x_b) {
+                    const size_t oa = (static_cast<size_t>(y) * w + x_a) * 3u;
+                    const size_t ob = (static_cast<size_t>(y) * w + x_b) * 3u;
+                    return (std::abs(static_cast<int>(rgb[oa]) - static_cast<int>(rgb[ob])) +
+                            std::abs(static_cast<int>(rgb[oa + 1u]) - static_cast<int>(rgb[ob + 1u])) +
+                            std::abs(static_cast<int>(rgb[oa + 2u]) - static_cast<int>(rgb[ob + 2u]))) / 3.0;
+                };
+                seam_diff_sum += col_diff(cx - 1u, cx);
+                interior_diff_sum += 0.5 * (col_diff(cx - 5u, cx - 4u) + col_diff(cx + 4u, cx + 5u));
+                ++rows;
+            }
+            const double mean_seam_diff = seam_diff_sum / static_cast<double>(std::max(1u, rows));
+            const double mean_int_diff = interior_diff_sum / static_cast<double>(std::max(1u, rows));
+            std::printf("  [Rank28] Tile Seam Continuity at u=0.5: seam_diff=%.2f, interior_diff=%.2f\n",
+                        mean_seam_diff, mean_int_diff);
+            STRATUM_EXPECT_TRUE(mean_seam_diff <= mean_int_diff * 2.5 + 4.0);
+
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 3. Tight Budget (2 MiB) Camera-Cut Streaming & LRU Eviction Test
+        {
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {-6.0f, 1.2f, -6.0f},
+                .rotation = make_look_at_quat({-6.0f, 1.2f, -6.0f}, {-6.0f, 0.0f, -6.01f})
+            });
+            world.add_component(cam, ecs::CameraComponent{58.0f, 0.05f, 100.0f, true});
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.2f, -1.0f, -0.2f},
+                .color = {1.0f, 0.98f, 0.94f},
+                .intensity = 2.8f,
+                .cast_shadows = false
+            });
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {28.0f, 1.0f, 28.0f},
+                .dirty = true
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            fmat.roughness = 0.72f;
+            fmat.virtual_tex_id = vt_stone_id;
+            world.add_component(floor_ent, fmat);
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_bindless_textures = true;
+            cfg.enable_advanced_lighting = true;
+            cfg.enable_virtual_texturing = true;
+            cfg.vt_max_physical_vram_bytes = 2ULL * 1024ULL * 1024ULL; // tight 2 MiB budget forces LRU eviction!
+            cfg.vt_max_uploads_per_frame = 6u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            ProceduralVirtualTextureSource stone_src{};
+            stone_src.virtual_width = 8192u;
+            stone_src.virtual_height = 8192u;
+            stone_src.pattern = ProceduralVtPattern::CitadelStoneRunes;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value());
+
+            // View A: stream tiles in region (-6, -6)
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+
+            // Camera Cut to View B (+6, +6) and pan across surface to force full cache turnover & LRU eviction!
+            for (uint32_t f = 0u; f < 18u; ++f) {
+                const float ox = 4.0f + static_cast<float>(f) * 0.45f;
+                const float oz = 4.0f + static_cast<float>(f % 5u) * 0.65f;
+                if (auto* ctf = world.get<ecs::TransformComponent>(cam)) {
+                    ctf->position = {ox, 1.15f, oz};
+                    ctf->rotation = make_look_at_quat({ox, 1.15f, oz}, {ox, 0.0f, oz - 0.01f});
+                    ctf->dirty = true;
+                }
+                ecs::propagate_transforms(world);
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_cut{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_cut).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_cut_b).has_value());
+
+            const VtGpuStats st_cut = renderer.vt_gpu_stats();
+            std::printf("  [Rank28] Tight-Budget Camera Cut: resident=%u/%u, streamed=%llu, evicted=%llu, luma=%.1f\n",
+                        st_cut.resident_tiles, st_cut.max_physical_tiles,
+                        static_cast<unsigned long long>(st_cut.total_streamed_tiles),
+                        static_cast<unsigned long long>(st_cut.total_evicted_tiles),
+                        roi_mean_luma(ppm_cut_b, 40u, 30u, 280u, 150u));
+            STRATUM_EXPECT_TRUE(st_cut.resident_tiles <= st_cut.max_physical_tiles);
+            STRATUM_EXPECT_TRUE(st_cut.total_evicted_tiles > 0u);
+            STRATUM_EXPECT_TRUE(st_cut.total_streamed_tiles > st_cut.max_physical_tiles);
+            STRATUM_EXPECT_TRUE(roi_mean_luma(ppm_cut_b, 40u, 30u, 280u, 150u) > 25.0);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            renderer.shutdown();
+        }
+
+        // 4. Full Chained P3 Scene: Rank 28 VT (8K Floor + 8K Terrain + 8K VGeo Monolith)
+        //    + Rank 27 VGeo + Rank 26 DDGI + Rank 17 Terrain + Rank 11 CSM/Lights + Runtime Toggle!
+        {
+            auto td = std::make_shared<terrain::TerrainData>();
+            terrain::TerrainProceduralParams tparams{};
+            tparams.flat_center_radius = 6.0f;
+            tparams.flat_center_blend = 4.0f;
+            tparams.flat_center_height = -0.15f;
+            STRATUM_EXPECT_TRUE(td->generate_procedural(33u, 33u, 48.0f, 48.0f, 5.0f, tparams).has_value());
+
+            ecs::World world;
+            const ecs::Entity cam = world.create_entity();
+            world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 3.4f, 8.2f},
+                .rotation = make_look_at_quat({0.0f, 3.4f, 8.2f}, {0.0f, 1.2f, -2.0f})
+            });
+            world.add_component(cam, ecs::CameraComponent{54.0f, 0.1f, 200.0f, true});
+
+            const ecs::Entity sun = world.create_entity();
+            world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.45f, -0.95f, -0.35f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 3.0f,
+                .cast_shadows = true
+            });
+
+            const ecs::Entity land = world.create_entity();
+            world.add_component(land, ecs::TransformComponent{.position = {0.0f, 0.0f, -4.0f}});
+            ecs::TerrainComponent tc{};
+            tc.terrain_data = td;
+            world.add_component(land, tc);
+
+            const ecs::Entity floor_ent = world.create_entity();
+            world.add_component(floor_ent, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, 0.0f},
+                .scale = {12.0f, 1.0f, 12.0f}
+            });
+            world.add_component(floor_ent, ecs::MeshRendererComponent{
+                .mesh_asset_id = *plane_id,
+                .bounds_min = {-0.5f, -0.05f, -0.5f},
+                .bounds_max = { 0.5f,  0.05f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            ecs::MaterialComponent fmat{};
+            fmat.base_color = {0.95f, 0.95f, 0.95f, 1.0f};
+            fmat.roughness = 0.65f;
+            fmat.virtual_tex_id = vt_stone_id;
+            world.add_component(floor_ent, fmat);
+
+            const ecs::Entity mono = world.create_entity();
+            world.add_component(mono, ecs::TransformComponent{
+                .position = {0.0f, 0.0f, -1.5f},
+                .scale = {0.85f, 0.85f, 0.85f}
+            });
+            world.add_component(mono, ecs::MeshRendererComponent{
+                .mesh_asset_id = *mono_id,
+                .bounds_min = {-1.0f, 0.0f, -1.0f},
+                .bounds_max = { 1.0f, 4.4f,  1.0f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            ecs::MaterialComponent mmat{};
+            mmat.base_color = {0.92f, 0.92f, 0.94f, 1.0f};
+            mmat.roughness = 0.50f;
+            mmat.virtual_tex_id = vt_stone_id;
+            world.add_component(mono, mmat);
+            ecs::propagate_transforms(world);
+
+            Renderer renderer;
+            RendererConfig cfg = RendererConfig::p3_defaults();
+            cfg.headless = true;
+            cfg.width = 320u;
+            cfg.height = 180u;
+            cfg.enable_validation = true;
+            cfg.enable_taa = false;
+            cfg.enable_ssao = false;
+            cfg.enable_ssr = false;
+            cfg.enable_bloom = false;
+            cfg.ddgi_config.probe_count_x = 6u;
+            cfg.ddgi_config.probe_count_y = 4u;
+            cfg.ddgi_config.probe_count_z = 6u;
+            STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+            ProceduralVirtualTextureSource stone_src{};
+            stone_src.virtual_width = 8192u;
+            stone_src.virtual_height = 8192u;
+            stone_src.pattern = ProceduralVtPattern::CitadelStoneRunes;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value());
+
+            ProceduralVirtualTextureSource terrain_src{};
+            terrain_src.virtual_width = 8192u;
+            terrain_src.virtual_height = 8192u;
+            terrain_src.pattern = ProceduralVtPattern::TerrainBiomeDetail;
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_terrain_id, terrain_src, 2.0f).has_value());
+            renderer.set_terrain_virtual_texture(vt_terrain_id, 2.0f, 0.75f);
+
+            for (uint32_t f = 0u; f < 8u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            FrameStats fs_chain{};
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_chained).has_value());
+
+            const VtGpuStats st_chain = renderer.vt_gpu_stats();
+            STRATUM_EXPECT_EQ(st_chain.registered_textures, 2u);
+            STRATUM_EXPECT_TRUE(st_chain.total_vt_vram_bytes <= 16ULL * 1024ULL * 1024ULL);
+            STRATUM_EXPECT_TRUE(st_chain.total_streamed_tiles >= 4u);
+            STRATUM_EXPECT_TRUE(renderer.vgeo_gpu_stats().drawn_clusters > 0u);
+            STRATUM_EXPECT_TRUE(renderer.ddgi_gpu_stats().probe_count > 0u);
+            STRATUM_EXPECT_TRUE(renderer.terrain_gpu_stats().active_chunks > 0u);
+
+            // Runtime toggle VT OFF -> ON must NOT disrupt VGeo or DDGI!
+            const uint32_t vgeo_meshes_before = renderer.vgeo_gpu_stats().registered_meshes;
+            const uint32_t ddgi_probes_before = renderer.ddgi_gpu_stats().probe_count;
+            cfg.enable_virtual_texturing = false;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_EQ(renderer.vgeo_gpu_stats().registered_meshes, vgeo_meshes_before);
+            STRATUM_EXPECT_EQ(renderer.ddgi_gpu_stats().probe_count, ddgi_probes_before);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+            cfg.enable_virtual_texturing = true;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(vt_stone_id, stone_src, 1.0f).has_value());
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+
+            // 5. Dynamic set_config() VT budget & upload-cap reconfiguration (16 MiB -> 4 MiB -> 16 MiB)
+            //    + 5 simultaneous 16384x16384 VTs verifying per-slot page-table staging finishes with ZERO livelock!
+            const uint32_t tiles_at_16m = renderer.vt_gpu_stats().max_physical_tiles;
+            cfg.vt_max_physical_vram_bytes = 4ULL * 1024ULL * 1024ULL;
+            cfg.vt_max_uploads_per_frame = 4u;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().max_physical_tiles < tiles_at_16m);
+            STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().registered_textures, 1u);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+
+            cfg.vt_max_physical_vram_bytes = 16ULL * 1024ULL * 1024ULL;
+            cfg.vt_max_uploads_per_frame = 14u;
+            STRATUM_EXPECT_TRUE(renderer.set_config(cfg).has_value());
+            STRATUM_EXPECT_TRUE(renderer.vt_gpu_stats().max_physical_tiles > 100u);
+            STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().registered_textures, 1u);
+
+            // Register 5 simultaneous 16384x16384 VTs (5 * 87.38 KiB = 437 KiB > 256 KiB per-frame PT staging)
+            for (uint64_t k = 0u; k < 5u; ++k) {
+                ProceduralVirtualTextureSource vt16k{};
+                vt16k.virtual_width = 16384u;
+                vt16k.virtual_height = 16384u;
+                vt16k.pattern = ProceduralVtPattern::PrecisionSeamGrid;
+                vt16k.seed = static_cast<uint32_t>(100u + k);
+                STRATUM_EXPECT_TRUE(renderer.register_procedural_virtual_texture(
+                    0x2800A000ULL + k, vt16k, 1.0f).has_value());
+            }
+            STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().registered_textures, 6u);
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            }
+            STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(fs_chain).has_value());
+            STRATUM_EXPECT_EQ(renderer.vt_gpu_stats().dirty_page_tables, 0u);
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+
+            renderer.shutdown();
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

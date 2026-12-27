@@ -136,7 +136,99 @@ layout(set = 0, binding = 17) uniform sampler2D ddgi_irradiance_atlas;
 layout(set = 0, binding = 18) uniform sampler2D ddgi_visibility_atlas;
 layout(set = 0, binding = 19) uniform sampler2D ddgi_probe_data;
 
+// Rank 28 Virtual Texturing (Feedback-Driven Sparse-Page VT)
+struct GpuVtSlotInfo {
+    vec4 dims_mips_scale; // x = virtual_width, y = virtual_height, z = mip_levels, w = uv_scale
+    vec4 tiles_and_layer; // x = tiles_x_mip0, y = tiles_y_mip0, z = page_table_layer, w = wrap_mode
+};
+
+layout(std140, set = 0, binding = 20) uniform VtUBO {
+    uvec4 enabled_fb_dims; // x = enabled, y = fb_w, z = fb_h, w = frame_index
+    vec4 atlas_params;     // x = atlas_w, y = atlas_h, z = tile_size (128), w = gutter (4)
+    vec4 terrain_vt_params;// x = terrain_vt_slot, y = terrain_uv_scale, z = terrain_blend, w = mip_bias
+    GpuVtSlotInfo slots[16];
+} vt;
+
+layout(set = 0, binding = 21) uniform usampler2DArray vt_page_table;
+layout(set = 0, binding = 22) uniform sampler2D vt_physical_atlas;
+layout(set = 0, binding = 23, r32ui) uniform writeonly uimage2D vt_feedback_img;
+
 layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
+
+vec4 sample_virtual_texture(uint vt_slot, vec2 uv) {
+    uint slot_idx = vt_slot - 1u;
+    if (vt.enabled_fb_dims.x == 0u || vt_slot == 0u || slot_idx >= 16u) {
+        return vec4(1.0);
+    }
+    GpuVtSlotInfo info = vt.slots[slot_idx];
+    vec2 vdims = info.dims_mips_scale.xy;
+    uint mip_count = uint(info.dims_mips_scale.z + 0.5);
+    if (mip_count == 0u || vdims.x < 1.0 || vdims.y < 1.0) {
+        return vec4(1.0);
+    }
+
+    vec2 scaled_uv = uv * max(info.dims_mips_scale.w, 1e-4);
+    vec2 dx_texels = dFdx(scaled_uv) * vdims;
+    vec2 dy_texels = dFdy(scaled_uv) * vdims;
+    float d2x = dot(dx_texels, dx_texels);
+    float d2y = dot(dy_texels, dy_texels);
+    float max_grad_sq = max(d2x, d2y);
+    float min_grad_sq = min(d2x, d2y);
+    // Area-preserving anisotropic-aware LOD (clamped 4:1 ratio) avoids over-blurring grazing floors
+    float eff_grad_sq = sqrt(max(max_grad_sq, 1e-8) * max(min_grad_sq, max_grad_sq * 0.0625));
+    float lod = 0.5 * log2(max(eff_grad_sq, 1e-6)) + vt.terrain_vt_params.w;
+    uint desired_mip = uint(clamp(floor(max(lod, 0.0)), 0.0, float(mip_count - 1u)));
+
+    uint wrap_mode = uint(info.tiles_and_layer.w + 0.5);
+    vec2 wuv = (wrap_mode == 0u) ? fract(scaled_uv) : clamp(scaled_uv, vec2(0.0), vec2(0.999999));
+
+    uint tiles_x0 = max(uint(info.tiles_and_layer.x + 0.5), 1u);
+    uint tiles_y0 = max(uint(info.tiles_and_layer.y + 0.5), 1u);
+    uint pt_layer = uint(info.tiles_and_layer.z + 0.5);
+
+    uint des_tx_cnt = max(1u, tiles_x0 >> desired_mip);
+    uint des_ty_cnt = max(1u, tiles_y0 >> desired_mip);
+    uint des_tx = min(uint(wuv.x * float(des_tx_cnt)), des_tx_cnt - 1u);
+    uint des_ty = min(uint(wuv.y * float(des_ty_cnt)), des_ty_cnt - 1u);
+
+    // 1/16 rotating pixel cadence feedback write (4x4 block -> 1 texel in 1/4x1/4 feedback target)
+    uint px = uint(gl_FragCoord.x);
+    uint py = uint(gl_FragCoord.y);
+    uint phase = vt.enabled_fb_dims.w & 15u;
+    if ((px & 3u) == (phase & 3u) && (py & 3u) == ((phase >> 2u) & 3u)) {
+        ivec2 fb_coord = ivec2(int(px >> 2u), int(py >> 2u));
+        if (fb_coord.x < int(vt.enabled_fb_dims.y) && fb_coord.y < int(vt.enabled_fb_dims.z)) {
+            uint packed_req = (1u << 31u) |
+                              ((vt_slot & 0x1Fu) << 26u) |
+                              ((desired_mip & 0xFu) << 22u) |
+                              ((des_ty & 0x7FFu) << 11u) |
+                              (des_tx & 0x7FFu);
+            imageStore(vt_feedback_img, fb_coord, uvec4(packed_req, 0u, 0u, 0u));
+        }
+    }
+
+    // O(1) Page-Table indirection lookup -> always yields finest resident ancestor mip
+    uvec2 pt_entry = texelFetch(vt_page_table, ivec3(int(des_tx), int(des_ty), int(pt_layer)), int(desired_mip)).rg;
+    uint phys_x = pt_entry.x & 0xFFu;
+    uint phys_y = (pt_entry.x >> 8u) & 0xFFu;
+    uint res_mip = min(pt_entry.y, mip_count - 1u);
+
+    uint res_tx_cnt = max(1u, tiles_x0 >> res_mip);
+    uint res_ty_cnt = max(1u, tiles_y0 >> res_mip);
+    uint mip_shift = (res_mip >= desired_mip) ? (res_mip - desired_mip) : 0u;
+    uint res_tx = min(des_tx >> mip_shift, res_tx_cnt - 1u);
+    uint res_ty = min(des_ty >> mip_shift, res_ty_cnt - 1u);
+    vec2 tile_coord = wuv * vec2(float(res_tx_cnt), float(res_ty_cnt));
+    vec2 frac_in_tile = clamp(tile_coord - vec2(float(res_tx), float(res_ty)), vec2(0.0), vec2(1.0));
+
+    float tile_sz = vt.atlas_params.z;
+    float gutter = vt.atlas_params.w;
+    float phys_tile_sz = tile_sz + 2.0 * gutter;
+    vec2 px_in_atlas = vec2(float(phys_x), float(phys_y)) * phys_tile_sz +
+                       vec2(gutter) + frac_in_tile * tile_sz;
+    vec2 atlas_uv = px_in_atlas / max(vt.atlas_params.xy, vec2(1.0));
+    return textureLod(vt_physical_atlas, atlas_uv, 0.0);
+}
 
 vec2 ddgi_sign_not_zero(vec2 v) {
     return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
@@ -485,6 +577,13 @@ void main() {
         normal_ts = vec3(n_xy, n_z);
         orm_tex = texture(bindless_textures[nonuniformEXT(mat.orm_tex_idx)], in_uv).rgb;
         emissive_tex = texture(bindless_textures[nonuniformEXT(mat.emissive_tex_idx)], in_uv).rgb;
+    }
+
+    if (vt.enabled_fb_dims.x != 0u) {
+        uint vt_slot = (mat.flags >> 16u) & 0xFFu;
+        if (vt_slot > 0u) {
+            albedo_sample = sample_virtual_texture(vt_slot, in_uv);
+        }
     }
 
     uint alpha_mode = uint(mat.subsurface_color_mode.w + 0.5);

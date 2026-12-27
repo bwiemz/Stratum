@@ -568,6 +568,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_demote_to_helper = false;
         bool has_maintenance4 = false;
         bool has_mesh_shader = false;
+        bool has_fragment_stores_and_atomics = false;
+        bool has_sparse_binding = false;
+        bool has_sparse_residency_image2d = false;
         int32_t score = -1;
     };
 
@@ -681,6 +684,10 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         if (bindless_ok) score += 25;
         if (mesh_shader_ok) score += 25;
 
+        const bool queue_supports_sparse = (qfs[chosen_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+        const bool sparse_binding_ok = queue_supports_sparse && (f2.features.sparseBinding != 0);
+        const bool sparse_residency_2d_ok = sparse_binding_ok && (f2.features.sparseResidencyImage2D != 0);
+
         if (score > best.score) {
             best = Candidate{
                 pd, props, mesh_props, chosen_qf, has_mem_budget, has_swapchain,
@@ -690,6 +697,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                 f13.shaderDemoteToHelperInvocation != 0,
                 f13.maintenance4 != 0,
                 mesh_shader_ok,
+                f2.features.fragmentStoresAndAtomics != 0,
+                sparse_binding_ok,
+                sparse_residency_2d_ok,
                 score
             };
         }
@@ -709,6 +719,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_bindless_textures_ = best.has_bindless_textures;
     has_texture_compression_bc_ = best.has_texture_compression_bc;
     has_mesh_shader_ = best.has_mesh_shader;
+    has_fragment_stores_and_atomics_ = best.has_fragment_stores_and_atomics;
+    has_sparse_binding_ = best.has_sparse_binding;
+    has_sparse_residency_image2d_ = best.has_sparse_residency_image2d;
 
     if (!has_memory_budget_) {
         core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
@@ -774,6 +787,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en2.features.drawIndirectFirstInstance = VK_TRUE;
     en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
     en2.features.textureCompressionBC = has_texture_compression_bc_ ? VK_TRUE : VK_FALSE;
+    en2.features.fragmentStoresAndAtomics = has_fragment_stores_and_atomics_ ? VK_TRUE : VK_FALSE;
+    en2.features.sparseBinding = has_sparse_binding_ ? VK_TRUE : VK_FALSE;
+    en2.features.sparseResidencyImage2D = has_sparse_residency_image2d_ ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -814,9 +830,11 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
                     config_.initial_slab_bytes, config_.slab_bytes);
 
-    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={})",
+    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={}, frag_stores={}, sparse_2d={})",
                    device_props_.deviceName, device_props_.limits.timestampPeriod,
-                   has_mesh_shader_ ? "yes" : "no");
+                   has_mesh_shader_ ? "yes" : "no",
+                   has_fragment_stores_and_atomics_ ? "yes" : "no",
+                   has_sparse_residency_image2d_ ? "yes" : "no");
     return {};
 }
 
@@ -865,6 +883,9 @@ void VkContext::shutdown() noexcept {
     has_bindless_textures_ = false;
     has_texture_compression_bc_ = false;
     has_mesh_shader_ = false;
+    has_fragment_stores_and_atomics_ = false;
+    has_sparse_binding_ = false;
+    has_sparse_residency_image2d_ = false;
     mesh_shader_props_ = {};
 }
 

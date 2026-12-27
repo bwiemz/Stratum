@@ -27,6 +27,7 @@ struct ResolvedEntityAssets {
     uint64_t normal_tex_id = 0;
     uint64_t orm_tex_id = 0;
     uint64_t emissive_tex_id = 0;
+    uint64_t virtual_tex_id = 0;
     uint64_t particle_tex_id = 0;
     uint64_t custom_material_id = 0;
     std::optional<SceneMaterial> baked_material_graph{};

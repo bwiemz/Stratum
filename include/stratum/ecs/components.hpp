@@ -86,6 +86,8 @@ struct MaterialComponent {
     float alpha_cutoff = 0.5f;
     // Rank 20 Visual Material Graph custom shader pipeline ID (0 = standard PBR pipeline)
     uint64_t custom_material_id = 0u;
+    // Rank 28 Virtual Texturing asset ID (0 = standard texture path)
+    uint64_t virtual_tex_id = 0u;
 };
 
 struct MeshRendererComponent {

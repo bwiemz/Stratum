@@ -77,6 +77,8 @@ struct SceneMaterial {
     std::string normal_tex;
     std::string orm_tex;
     std::string emissive_tex;
+    // Rank 28 Virtual Texture URI (.stvt or vt://...)
+    std::string virtual_tex;
     // Rank 11 PBR material extensions
     float clearcoat = 0.0f;
     float clearcoat_roughness = 0.1f;

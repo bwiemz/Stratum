@@ -218,6 +218,9 @@ public:
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
     [[nodiscard]] bool has_mesh_shader() const noexcept { return has_mesh_shader_; }
+    [[nodiscard]] bool has_fragment_stores_and_atomics() const noexcept { return has_fragment_stores_and_atomics_; }
+    [[nodiscard]] bool has_sparse_binding() const noexcept { return has_sparse_binding_; }
+    [[nodiscard]] bool has_sparse_residency_image2d() const noexcept { return has_sparse_residency_image2d_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_properties() const noexcept {
         return mesh_shader_props_;
     }
@@ -260,6 +263,9 @@ private:
     bool has_bindless_textures_ = false;
     bool has_texture_compression_bc_ = false;
     bool has_mesh_shader_ = false;
+    bool has_fragment_stores_and_atomics_ = false;
+    bool has_sparse_binding_ = false;
+    bool has_sparse_residency_image2d_ = false;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
     std::atomic<uint64_t> validation_error_count_{0};

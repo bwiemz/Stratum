@@ -42,6 +42,7 @@ struct VkDispatchTable {
     PFN_vkGetDeviceQueue get_device_queue = nullptr;
     PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
     PFN_vkQueueSubmit queue_submit = nullptr;
+    PFN_vkQueueBindSparse queue_bind_sparse = nullptr;
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
 
     PFN_vkAllocateMemory allocate_memory = nullptr;
@@ -58,6 +59,7 @@ struct VkDispatchTable {
     PFN_vkCreateImage create_image = nullptr;
     PFN_vkDestroyImage destroy_image = nullptr;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
+    PFN_vkGetImageSparseMemoryRequirements get_image_sparse_memory_requirements = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;
     PFN_vkCreateImageView create_image_view = nullptr;
     PFN_vkDestroyImageView destroy_image_view = nullptr;

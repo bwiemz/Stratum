@@ -741,6 +741,10 @@ private:
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 mat.emissive_tex = std::move(*v);
+            } else if (key == "virtual_tex") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                mat.virtual_tex = std::move(*v);
             } else if (key == "clearcoat") {
                 auto v = parse_float();
                 if (!v) return std::unexpected(v.error());
@@ -2468,6 +2472,9 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         if (!m.emissive_tex.empty()) {
             out << ", emissive_tex: " << escape_st_string(m.emissive_tex);
         }
+        if (!m.virtual_tex.empty()) {
+            out << ", virtual_tex: " << escape_st_string(m.virtual_tex);
+        }
         if (m.clearcoat > 0.0f) {
             out << ", clearcoat: " << format_float(m.clearcoat);
         }
@@ -3104,6 +3111,7 @@ JsonValue entity_to_json(const SceneEntity& e) {
         if (!e.material->normal_tex.empty()) mj.set("normal_tex", e.material->normal_tex);
         if (!e.material->orm_tex.empty()) mj.set("orm_tex", e.material->orm_tex);
         if (!e.material->emissive_tex.empty()) mj.set("emissive_tex", e.material->emissive_tex);
+        if (!e.material->virtual_tex.empty()) mj.set("virtual_tex", e.material->virtual_tex);
         if (e.material->clearcoat > 0.0f) mj.set("clearcoat", e.material->clearcoat);
         if (std::abs(e.material->clearcoat_roughness - 0.1f) > 1e-6f) mj.set("clearcoat_roughness", e.material->clearcoat_roughness);
         if (e.material->sheen > 0.0f) mj.set("sheen", e.material->sheen);
@@ -3475,6 +3483,7 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = mj->find("normal_tex"); v && v->is_string()) m.normal_tex = v->string_val;
         if (const auto* v = mj->find("orm_tex"); v && v->is_string()) m.orm_tex = v->string_val;
         if (const auto* v = mj->find("emissive_tex"); v && v->is_string()) m.emissive_tex = v->string_val;
+        if (const auto* v = mj->find("virtual_tex"); v && v->is_string()) m.virtual_tex = v->string_val;
         if (const auto* v = mj->find("clearcoat"); v) {
             auto r = json_to_f1(v, "material.clearcoat");
             if (!r) return std::unexpected(r.error());
@@ -4717,6 +4726,14 @@ Status validate_scene(const SceneDocument& doc) {
                     }
                     return {};
                 }
+                if (uri.starts_with("vt://")) {
+                    if (uri.size() <= 5u) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Invalid vt:// virtual texture URI '" + std::string(uri) + "' in " +
+                            std::string(slot) + " on entity " + e.name));
+                    }
+                    return {};
+                }
                 if (uri.starts_with("asset://")) {
                     if (auto u = assets::AssetUuid::parse(uri); !u) {
                         return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -4738,6 +4755,7 @@ Status validate_scene(const SceneDocument& doc) {
             if (auto st = validate_tex_uri(m.normal_tex, "normal_tex"); !st) return st;
             if (auto st = validate_tex_uri(m.orm_tex, "orm_tex"); !st) return st;
             if (auto st = validate_tex_uri(m.emissive_tex, "emissive_tex"); !st) return st;
+            if (auto st = validate_tex_uri(m.virtual_tex, "virtual_tex"); !st) return st;
         }
         if (e.skeleton) {
             const SceneSkeleton& sk = *e.skeleton;
@@ -5239,7 +5257,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
     std::unordered_set<std::string> seen;
     auto add_dep = [&](std::string_view uri) {
         if (uri.empty() || uri.starts_with("proc://") || uri.starts_with("tex://") ||
-            uri.starts_with("audio://") || uri.starts_with("data:")) {
+            uri.starts_with("vt://") || uri.starts_with("audio://") || uri.starts_with("data:")) {
             return;
         }
         if (seen.emplace(uri).second) {
@@ -5258,6 +5276,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             add_dep(e.material->normal_tex);
             add_dep(e.material->orm_tex);
             add_dep(e.material->emissive_tex);
+            add_dep(e.material->virtual_tex);
         }
         if (e.skeleton) {
             add_dep(e.skeleton->uri);
@@ -5299,6 +5318,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                  ov.field_path == "material.normal_tex" ||
                  ov.field_path == "material.orm_tex" ||
                  ov.field_path == "material.emissive_tex" ||
+                 ov.field_path == "material.virtual_tex" ||
                  ov.field_path == "audio.uri" ||
                  ov.field_path == "script.uri" ||
                  ov.field_path == "skeleton.uri" ||
@@ -5313,6 +5333,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                 if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("emissive_tex"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("virtual_tex"); u && u->is_string()) add_dep(u->string_val);
             }
         }
     }

@@ -104,3 +104,14 @@ target_link_libraries(test_virtual_geometry_cpu
 )
 
 add_test(NAME test_virtual_geometry_cpu COMMAND test_virtual_geometry_cpu)
+
+add_executable(test_virtual_texture_cpu
+    test_virtual_texture_cpu.cpp
+)
+
+target_link_libraries(test_virtual_texture_cpu
+    PRIVATE
+        stratum_assets
+)
+
+add_test(NAME test_virtual_texture_cpu COMMAND test_virtual_texture_cpu)

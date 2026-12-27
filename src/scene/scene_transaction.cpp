@@ -344,6 +344,9 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         if (auto st = load_tex(se.material->emissive_tex, true, base_dir, resolved.emissive_tex_id); !st) {
             return std::unexpected(st.error());
         }
+        if (!se.material->virtual_tex.empty()) {
+            resolved.virtual_tex_id = assets::AssetRegistry::compute_asset_id(se.material->virtual_tex);
+        }
     }
 
     if (!se.material_graph_uri.empty()) {
@@ -791,6 +794,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.normal_tex_id = resolved.normal_tex_id;
         mc.orm_tex_id = resolved.orm_tex_id;
         mc.emissive_tex_id = resolved.emissive_tex_id;
+        mc.virtual_tex_id = resolved.virtual_tex_id;
         mc.clearcoat = bm.clearcoat;
         mc.clearcoat_roughness = bm.clearcoat_roughness;
         mc.sheen = bm.sheen;
@@ -825,6 +829,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.normal_tex_id = resolved.normal_tex_id;
         mc.orm_tex_id = resolved.orm_tex_id;
         mc.emissive_tex_id = resolved.emissive_tex_id;
+        mc.virtual_tex_id = resolved.virtual_tex_id;
         mc.clearcoat = se.material->clearcoat;
         mc.clearcoat_roughness = se.material->clearcoat_roughness;
         mc.sheen = se.material->sheen;

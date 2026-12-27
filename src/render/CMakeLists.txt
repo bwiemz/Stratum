@@ -28,6 +28,7 @@ if(NOT STRATUM_NO_VULKAN)
         foliage_renderer.cpp
         ddgi_renderer.cpp
         virtual_geometry_renderer.cpp
+        virtual_texture_renderer.cpp
         renderer.cpp
     )
 
@@ -178,6 +179,7 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/vgeo.task"
             "${CMAKE_SOURCE_DIR}/shaders/vgeo.mesh"
             "${CMAKE_SOURCE_DIR}/shaders/vgeo_indirect.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/vt_feedback_resolve.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssr.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao.comp"
             "${CMAKE_SOURCE_DIR}/shaders/ssao_blur.comp"

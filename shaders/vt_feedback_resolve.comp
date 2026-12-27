@@ -1,0 +1,39 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D vt_feedback_img;
+
+// Open-addressed hash table storing (packed_tile_id, screen_pixel_hit_count) per bucket
+layout(std430, set = 0, binding = 1) buffer FeedbackHashTable {
+    uvec2 buckets[];
+};
+
+layout(push_constant) uniform ResolvePush {
+    uvec4 dims; // x = fb_w, y = fb_h, z = hash_cap (power of 2), w = unused
+} pc;
+
+void main() {
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    if (coord.x >= pc.dims.x || coord.y >= pc.dims.y) {
+        return;
+    }
+
+    uint req = imageLoad(vt_feedback_img, ivec2(coord)).r;
+    if ((req & 0x80000000u) == 0u) {
+        return;
+    }
+
+    uint mask = pc.dims.z - 1u;
+    uint h = (req ^ (req >> 16u)) * 0x45d9f3bu;
+    h = (h ^ (h >> 16u)) & mask;
+
+    for (uint probe = 0u; probe < 32u; ++probe) {
+        uint slot = (h + probe) & mask;
+        uint prev = atomicCompSwap(buckets[slot].x, 0u, req);
+        if (prev == 0u || prev == req) {
+            atomicAdd(buckets[slot].y, 1u);
+            return;
+        }
+    }
+}

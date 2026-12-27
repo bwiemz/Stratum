@@ -13,6 +13,7 @@
 #include "stratum/render/render_graph.hpp"
 #include "stratum/render/terrain_renderer.hpp"
 #include "stratum/render/virtual_geometry_renderer.hpp"
+#include "stratum/render/virtual_texture_renderer.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -136,6 +137,10 @@ struct RendererConfig {
     bool prefer_mesh_shaders = true;
     float vgeo_error_threshold_px = 1.5f;
     uint32_t vgeo_min_mesh_triangles = 256u;
+    bool enable_virtual_texturing = false;
+    uint64_t vt_max_physical_vram_bytes = 16ULL * 1024ULL * 1024ULL;
+    uint32_t vt_max_uploads_per_frame = 12u;
+    float vt_mip_bias = 0.0f;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -159,6 +164,7 @@ struct RendererConfig {
         enable_nextgen_defaults();
         enable_ddgi = true;
         enable_virtual_geometry = true;
+        enable_virtual_texturing = true;
     }
 
     [[nodiscard]] static RendererConfig p3_defaults() noexcept {
@@ -183,6 +189,7 @@ struct FrameStats {
     float gi_ms = 0.0f;
     float ddgi_ms = 0.0f;
     float vgeo_ms = 0.0f;
+    float vt_ms = 0.0f;
     float bloom_ms = 0.0f;
     float taa_ms = 0.0f;
     float tonemap_ms = 0.0f;
@@ -191,6 +198,9 @@ struct FrameStats {
     uint32_t vgeo_visible_clusters = 0u;
     uint32_t vgeo_culled_clusters = 0u;
     bool vgeo_mesh_shader_active = false;
+    uint32_t vt_resident_tiles = 0u;
+    uint32_t vt_streamed_tiles = 0u;
+    uint32_t vt_evicted_tiles = 0u;
 };
 
 // M2 Skinning Hook
@@ -280,6 +290,23 @@ public:
     void reset_virtual_geometry() noexcept;
     [[nodiscard]] const VGeoGpuStats& vgeo_gpu_stats() const noexcept {
         return vgeo_renderer_.gpu_stats();
+    }
+
+    // Rank 28 Virtual Texturing (Feedback-Driven Sparse-Page VT) hooks
+    [[nodiscard]] Result<uint32_t> register_procedural_virtual_texture(
+        uint64_t asset_id,
+        const assets::ProceduralVirtualTextureSource& source,
+        float uv_scale = 1.0f);
+    [[nodiscard]] Result<uint32_t> register_stvt_virtual_texture(
+        uint64_t asset_id,
+        assets::VirtualTextureAsset asset,
+        float uv_scale = 1.0f);
+    void set_terrain_virtual_texture(uint64_t asset_id,
+                                     float uv_scale = 1.0f,
+                                     float blend_weight = 0.85f) noexcept;
+    void reset_virtual_texturing() noexcept;
+    [[nodiscard]] const VtGpuStats& vt_gpu_stats() const noexcept {
+        return vt_renderer_.gpu_stats();
     }
 
     // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
@@ -441,6 +468,9 @@ private:
         RGImageHandle rg_ddgi_probe_data{};
         RGImageHandle rg_hiz{};
         RGBufferHandle rg_vgeo_counters{};
+        RGImageHandle rg_vt_atlas{};
+        RGImageHandle rg_vt_page_table{};
+        RGImageHandle rg_vt_feedback{};
         RGImageHandle rg_taa_history_read{};
         RGImageHandle rg_taa_history_write{};
         RGImageHandle rg_ssao_raw{};
@@ -461,13 +491,15 @@ private:
 
     [[nodiscard]] bool uses_nextgen_pbr() const noexcept {
         return config_.enable_bindless_textures || config_.enable_gi || config_.enable_ddgi ||
-               config_.enable_virtual_geometry || config_.enable_ssr || config_.enable_ssao ||
+               config_.enable_virtual_geometry || config_.enable_virtual_texturing ||
+               config_.enable_ssr || config_.enable_ssao ||
                config_.enable_taa || config_.enable_advanced_lighting ||
                !custom_material_pipelines_.empty();
     }
 
     [[nodiscard]] Status sync_ddgi_renderer_state();
     [[nodiscard]] Status sync_vgeo_renderer_state();
+    [[nodiscard]] Status sync_vt_renderer_state();
 
     [[nodiscard]] uint64_t compute_graph_signature() const noexcept;
     [[nodiscard]] Status ensure_nextgen_targets(uint32_t width, uint32_t height);
@@ -565,6 +597,8 @@ private:
     rhi::GpuImage default_black_3d_img_{};
     rhi::GpuImage default_white_2d_array_img_{};
     rhi::GpuImage default_black_cube_img_{};
+    rhi::GpuImage default_vt_page_table_img_{};
+    rhi::GpuImage default_vt_feedback_img_{};
     std::vector<BindlessTextureSlot> bindless_slots_;
     std::vector<uint32_t> free_bindless_slots_;
     std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
@@ -694,11 +728,16 @@ private:
     FoliageRenderer foliage_renderer_{};
     DdgiRenderer ddgi_renderer_{};
     VirtualGeometryRenderer vgeo_renderer_{};
+    VirtualTextureRenderer vt_renderer_{};
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
+    rhi::GpuBuffer dummy_vt_ubo_buf_{};
     RenderGraph::RGImageState ddgi_irradiance_state_{};
     RenderGraph::RGImageState ddgi_visibility_state_{};
     RenderGraph::RGImageState ddgi_probe_data_state_{};
     RenderGraph::RGImageState hiz_state_{};
+    RenderGraph::RGImageState vt_atlas_state_{};
+    RenderGraph::RGImageState vt_page_table_state_{};
+    RenderGraph::RGImageState vt_feedback_state_{};
     std::vector<VGeoSubmittedInstance> cpu_vgeo_submitted_;
     bool has_explicit_particle_step_ = false;
     uint32_t particle_step_ticks_ = 1u;

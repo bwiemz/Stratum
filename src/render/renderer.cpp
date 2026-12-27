@@ -317,6 +317,13 @@ Status Renderer::init(const RendererConfig& config) {
         }
     }
 
+    if (config_.enable_virtual_texturing) {
+        if (auto st = sync_vt_renderer_state(); !st) {
+            shutdown();
+            return st;
+        }
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
             shutdown();
@@ -378,14 +385,30 @@ Status Renderer::create_default_textures() {
     if (!rcube) return std::unexpected(rcube.error());
     default_black_cube_img_ = *rcube;
 
+    auto rvtpt = ctx_.create_image_ex(
+        1u, 1u, 1u, 1u, VK_FORMAT_R16G16_UINT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1u, 0u);
+    if (!rvtpt) return std::unexpected(rvtpt.error());
+    default_vt_page_table_img_ = *rvtpt;
+
+    auto rvtfb = ctx_.create_image_ex(
+        1u, 1u, 1u, 1u, VK_FORMAT_R32_UINT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D);
+    if (!rvtfb) return std::unexpected(rvtfb.error());
+    default_vt_feedback_img_ = *rvtfb;
+
     Status tst = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
         const auto& vk = ctx_.vk();
         const VkImageSubresourceRange rng3d{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         const VkImageSubresourceRange rng2da{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, kMaxCascades};
         const VkImageSubresourceRange rngcube{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 6u};
+        const VkImageSubresourceRange rngvt{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
 
-        VkImageMemoryBarrier2 to_dst[3]{};
-        for (int i = 0; i < 3; ++i) {
+        VkImageMemoryBarrier2 to_dst[5]{};
+        for (int i = 0; i < 5; ++i) {
             to_dst[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
             to_dst[i].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
             to_dst[i].srcAccessMask = VK_ACCESS_2_NONE;
@@ -402,9 +425,13 @@ Status Renderer::create_default_textures() {
         to_dst[1].subresourceRange = rng2da;
         to_dst[2].image = default_black_cube_img_.image;
         to_dst[2].subresourceRange = rngcube;
+        to_dst[3].image = default_vt_page_table_img_.image;
+        to_dst[3].subresourceRange = rngvt;
+        to_dst[4].image = default_vt_feedback_img_.image;
+        to_dst[4].subresourceRange = rngvt;
         VkDependencyInfo dep0{};
         dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep0.imageMemoryBarrierCount = 3u;
+        dep0.imageMemoryBarrierCount = 5u;
         dep0.pImageMemoryBarriers = to_dst;
         vk.cmd_pipeline_barrier2(cmd, &dep0);
 
@@ -418,15 +445,20 @@ Status Renderer::create_default_textures() {
         clear_white.float32[1] = 1.0f;
         clear_white.float32[2] = 1.0f;
         clear_white.float32[3] = 1.0f;
+        VkClearColorValue clear_zero_u{};
         vk.cmd_clear_color_image(cmd, default_black_3d_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &clear_black, 1u, &rng3d);
         vk.cmd_clear_color_image(cmd, default_white_2d_array_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &clear_white, 1u, &rng2da);
         vk.cmd_clear_color_image(cmd, default_black_cube_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &clear_black, 1u, &rngcube);
+        vk.cmd_clear_color_image(cmd, default_vt_page_table_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear_zero_u, 1u, &rngvt);
+        vk.cmd_clear_color_image(cmd, default_vt_feedback_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear_zero_u, 1u, &rngvt);
 
-        VkImageMemoryBarrier2 to_ro[3]{};
-        for (int i = 0; i < 3; ++i) {
+        VkImageMemoryBarrier2 to_ro[5]{};
+        for (int i = 0; i < 5; ++i) {
             to_ro[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
             to_ro[i].srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
             to_ro[i].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -443,9 +475,15 @@ Status Renderer::create_default_textures() {
         to_ro[1].subresourceRange = rng2da;
         to_ro[2].image = default_black_cube_img_.image;
         to_ro[2].subresourceRange = rngcube;
+        to_ro[3].image = default_vt_page_table_img_.image;
+        to_ro[3].subresourceRange = rngvt;
+        to_ro[4].image = default_vt_feedback_img_.image;
+        to_ro[4].subresourceRange = rngvt;
+        to_ro[4].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        to_ro[4].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         VkDependencyInfo dep1{};
         dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep1.imageMemoryBarrierCount = 3u;
+        dep1.imageMemoryBarrierCount = 5u;
         dep1.pImageMemoryBarriers = to_ro;
         vk.cmd_pipeline_barrier2(cmd, &dep1);
     });
@@ -453,6 +491,8 @@ Status Renderer::create_default_textures() {
     default_black_3d_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     default_white_2d_array_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     default_black_cube_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    default_vt_page_table_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    default_vt_feedback_img_.layout = VK_IMAGE_LAYOUT_GENERAL;
     return {};
 }
 
@@ -469,6 +509,8 @@ void Renderer::destroy_textures() noexcept {
     asset_to_bindless_slot_.clear();
     next_bindless_slot_ = 4;
 
+    ctx_.destroy_image(default_vt_feedback_img_);
+    ctx_.destroy_image(default_vt_page_table_img_);
     ctx_.destroy_image(default_black_cube_img_);
     ctx_.destroy_image(default_white_2d_array_img_);
     ctx_.destroy_image(default_black_3d_img_);
@@ -1325,8 +1367,12 @@ Status Renderer::create_pipelines() {
             {17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {20, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 20, pbr_nextgen_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 24, pbr_nextgen_set_layout_); !st) return st;
 
         VkDescriptorSetLayoutBinding bindless_b{};
         bindless_b.binding = 0;
@@ -2042,6 +2088,18 @@ Status Renderer::create_frame_resources() {
         std::memcpy(dummy_ddgi_ubo_buf_.alloc.mapped, &disabled_ddgi, sizeof(disabled_ddgi));
     }
 
+    {
+        auto dummy_vt_res = ctx_.create_buffer(
+            sizeof(GpuVtUniforms),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!dummy_vt_res) return std::unexpected(dummy_vt_res.error());
+        dummy_vt_ubo_buf_ = *dummy_vt_res;
+        const GpuVtUniforms disabled_vt{};
+        std::memcpy(dummy_vt_ubo_buf_.alloc.mapped, &disabled_vt, sizeof(disabled_vt));
+    }
+
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         FrameResources& fr = frames_[i];
         fr.slot_index = i;
@@ -2220,6 +2278,7 @@ void Renderer::destroy_frame_resources() noexcept {
     VkDevice dev = ctx_.device();
 
     ctx_.destroy_buffer(dummy_ddgi_ubo_buf_);
+    ctx_.destroy_buffer(dummy_vt_ubo_buf_);
 
     for (FrameResources& fr : frames_) {
         fr.graph.reset(&ctx_);
@@ -2467,6 +2526,23 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         ddgi_bound ? ddgi_renderer_.probe_data_image().view : default_black_img_.view,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
+    const bool vt_bound = config_.enable_virtual_texturing && vt_renderer_.is_initialized();
+    const VkDescriptorBufferInfo vt_ubo_info{
+        vt_bound ? vt_renderer_.vt_ubo_buffer(slot) : dummy_vt_ubo_buf_.buffer,
+        0, sizeof(GpuVtUniforms)};
+    const VkDescriptorImageInfo vt_pt_info{
+        vt_bound ? vt_renderer_.nearest_sampler() : depth_sampler_,
+        vt_bound ? vt_renderer_.page_table_image().view : default_vt_page_table_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo vt_atlas_info{
+        vt_bound ? vt_renderer_.atlas_sampler() : linear_sampler_,
+        vt_bound ? vt_renderer_.physical_atlas_image().view : default_white_img_.view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo vt_fb_info{
+        VK_NULL_HANDLE,
+        vt_bound ? vt_renderer_.feedback_image().view : default_vt_feedback_img_.view,
+        VK_IMAGE_LAYOUT_GENERAL};
+
     auto make_buf_write = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type,
                              const VkDescriptorBufferInfo* info) {
         VkWriteDescriptorSet w{};
@@ -2551,6 +2627,12 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         writes.push_back(make_img_write(fr.pbr_nextgen_set, 17, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_irr_info));
         writes.push_back(make_img_write(fr.pbr_nextgen_set, 18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_vis_info));
         writes.push_back(make_img_write(fr.pbr_nextgen_set, 19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ddgi_pd_info));
+    }
+    if (vt_ubo_info.buffer != VK_NULL_HANDLE) {
+        writes.push_back(make_buf_write(fr.pbr_nextgen_set, 20, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &vt_ubo_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &vt_pt_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &vt_atlas_info));
+        writes.push_back(make_img_write(fr.pbr_nextgen_set, 23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &vt_fb_info));
     }
 
     // Light Cluster compute
@@ -2807,7 +2889,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_particles ? 256ULL : 0ULL) |
         (!custom_material_pipelines_.empty() ? 512ULL : 0ULL) |
         (config_.enable_ddgi ? 1024ULL : 0ULL) |
-        (config_.enable_virtual_geometry ? 2048ULL : 0ULL);
+        (config_.enable_virtual_geometry ? 2048ULL : 0ULL) |
+        (config_.enable_virtual_texturing ? 4096ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -2827,6 +2910,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                               pbr_transparent_pipeline_ != VK_NULL_HANDLE;
     const bool ddgi_active = nextgen_pbr && config_.enable_ddgi && ddgi_renderer_.is_initialized();
     const bool vgeo_active = nextgen_pbr && config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
+    const bool vt_active = nextgen_pbr && config_.enable_virtual_texturing && vt_renderer_.is_initialized();
     const bool ssr_active = config_.enable_ssr || config_.enable_gi;
 
     if (nextgen_pbr || config_.enable_bloom) {
@@ -2919,6 +3003,28 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         } else {
             fr.rg_hiz = {};
             fr.rg_vgeo_counters = {};
+        }
+        if (vt_active) {
+            const rhi::GpuImage& vta = vt_renderer_.physical_atlas_image();
+            const rhi::GpuImage& vtp = vt_renderer_.page_table_image();
+            const rhi::GpuImage& vtf = vt_renderer_.feedback_image();
+            fr.rg_vt_atlas = fr.graph.import_image(
+                "VtPhysicalAtlas", vta.image, vta.view,
+                vta.width, vta.height, vta.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, vt_atlas_state_.layout);
+            fr.rg_vt_page_table = fr.graph.import_image(
+                "VtPageTable", vtp.image, vtp.view,
+                vtp.width, vtp.height, vtp.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, vt_page_table_state_.layout,
+                vtp.mip_levels, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1u, vtp.array_layers);
+            fr.rg_vt_feedback = fr.graph.import_image(
+                "VtFeedback", vtf.image, vtf.view,
+                vtf.width, vtf.height, vtf.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, vt_feedback_state_.layout);
+        } else {
+            fr.rg_vt_atlas = {};
+            fr.rg_vt_page_table = {};
+            fr.rg_vt_feedback = {};
         }
     }
 
@@ -3342,6 +3448,24 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
+    // Optional Pass: Rank 28 Virtual Texture Prepare (clear feedback + upload staged physical tiles & page table)
+    if (vt_active) {
+        fr.graph.add_compute_pass(
+            "VtPrepare",
+            [&](RGPassBuilder& b) {
+                b.write(fr.rg_vt_atlas, RGUsage::TransferDst);
+                b.write(fr.rg_vt_page_table, RGUsage::TransferDst);
+                b.write(fr.rg_vt_feedback, RGUsage::TransferDst);
+                b.set_side_effect(true);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 19);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 38u);
+                vt_renderer_.record_prepare(cmd, fr.slot_index);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 39u);
+            });
+    }
+
     // Pass 3: Main PBR (Baseline or Next-Gen)
     fr.graph.add_graphics_pass(
         "PBR",
@@ -3357,6 +3481,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.read(fr.rg_ddgi_irradiance, RGUsage::ShaderRead);
                 b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
                 b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
+            }
+            if (vt_active) {
+                b.read(fr.rg_vt_atlas, RGUsage::ShaderRead);
+                b.read(fr.rg_vt_page_table, RGUsage::ShaderRead);
+                b.write(fr.rg_vt_feedback, RGUsage::StorageWrite);
             }
             if (adv_lighting) {
                 b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
@@ -3515,6 +3644,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
                     b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
                 }
+                if (vt_active) {
+                    b.read(fr.rg_vt_atlas, RGUsage::ShaderRead);
+                    b.read(fr.rg_vt_page_table, RGUsage::ShaderRead);
+                    b.write(fr.rg_vt_feedback, RGUsage::StorageWrite);
+                }
                 if (adv_lighting) {
                     b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
                     b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
@@ -3566,6 +3700,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     b.read(fr.rg_ddgi_visibility, RGUsage::ShaderRead);
                     b.read(fr.rg_ddgi_probe_data, RGUsage::ShaderRead);
                 }
+                if (vt_active) {
+                    b.read(fr.rg_vt_atlas, RGUsage::ShaderRead);
+                    b.read(fr.rg_vt_page_table, RGUsage::ShaderRead);
+                    b.write(fr.rg_vt_feedback, RGUsage::StorageWrite);
+                }
                 if (adv_lighting) {
                     b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
                     b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
@@ -3595,6 +3734,22 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 vgeo_renderer_.record_hiz_build(cmd, true);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 37u);
+            });
+    }
+
+    // Optional Pass: Rank 28 Virtual Texture Feedback Resolve (deduplicates 1/16 feedback into readback buffer)
+    if (vt_active) {
+        fr.graph.add_compute_pass(
+            "VtFeedbackResolve",
+            [&](RGPassBuilder& b) {
+                b.read(fr.rg_vt_feedback, RGUsage::StorageRead);
+                b.set_side_effect(true);
+            },
+            [&](VkCommandBuffer cmd, const RenderGraph&) {
+                fr.submitted_pass_ts_mask |= (1ULL << 20);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 40u);
+                vt_renderer_.record_feedback_resolve(cmd, fr.slot_index);
+                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 41u);
             });
     }
 
@@ -4574,6 +4729,14 @@ Status Renderer::set_config(const RendererConfig& config) {
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
             };
         }
+        if (vt_renderer_.is_initialized()) {
+            if (auto st = vt_renderer_.resize(config_.width, config_.height); !st) return st;
+            vt_feedback_state_ = RenderGraph::RGImageState{
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            };
+        }
         if (!config_.headless) {
             if (auto st = create_swapchain(config_.width, config_.height); !st) return st;
         }
@@ -4585,6 +4748,7 @@ Status Renderer::set_config(const RendererConfig& config) {
 
     if (auto st = sync_ddgi_renderer_state(); !st) return st;
     if (auto st = sync_vgeo_renderer_state(); !st) return st;
+    if (auto st = sync_vt_renderer_state(); !st) return st;
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (frames_[i].graph_signature != compute_graph_signature()) {
@@ -4866,6 +5030,130 @@ void Renderer::reset_virtual_geometry() noexcept {
     }
 }
 
+Status Renderer::sync_vt_renderer_state() {
+    const RenderGraph::RGImageState init_ro{
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    };
+    const RenderGraph::RGImageState init_gen{
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    };
+
+    if (config_.enable_virtual_texturing) {
+        if (auto st = ensure_nextgen_targets(config_.width, config_.height); !st) {
+            return st;
+        }
+        const uint64_t req_vram = std::max<uint64_t>(config_.vt_max_physical_vram_bytes, 1024ULL * 1024ULL);
+        uint32_t req_uploads = std::clamp(config_.vt_max_uploads_per_frame, 1u, 16u);
+        if (req_vram <= 4ULL * 1024ULL * 1024ULL) {
+            req_uploads = std::min(req_uploads, 6u);
+        }
+
+        if (!vt_renderer_.is_initialized()) {
+            VirtualTextureRendererInit vtinit{};
+            vtinit.ctx = &ctx_;
+            vtinit.width = config_.width;
+            vtinit.height = config_.height;
+            vtinit.max_physical_vram_bytes = config_.vt_max_physical_vram_bytes;
+            vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
+            vtinit.mip_bias = config_.vt_mip_bias;
+            if (auto st = vt_renderer_.init(vtinit); !st) {
+                return st;
+            }
+            vt_atlas_state_ = init_ro;
+            vt_page_table_state_ = init_ro;
+            vt_feedback_state_ = init_gen;
+            for (FrameResources& fr : frames_) {
+                write_frame_descriptors(fr);
+                fr.graph_signature = 0u;
+            }
+        } else if (req_vram != vt_renderer_.max_vram_bytes() ||
+                   req_uploads > vt_renderer_.max_allocated_uploads()) {
+            VirtualTextureRendererInit vtinit{};
+            vtinit.ctx = &ctx_;
+            vtinit.width = config_.width;
+            vtinit.height = config_.height;
+            vtinit.max_physical_vram_bytes = config_.vt_max_physical_vram_bytes;
+            vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
+            vtinit.mip_bias = config_.vt_mip_bias;
+            if (auto st = vt_renderer_.reconfigure(vtinit); !st) {
+                vt_atlas_state_ = RenderGraph::RGImageState{};
+                vt_page_table_state_ = RenderGraph::RGImageState{};
+                vt_feedback_state_ = RenderGraph::RGImageState{};
+                for (FrameResources& fr : frames_) {
+                    write_frame_descriptors(fr);
+                    fr.graph_signature = 0u;
+                }
+                return st;
+            }
+            vt_atlas_state_ = init_ro;
+            vt_page_table_state_ = init_ro;
+            vt_feedback_state_ = init_gen;
+            for (FrameResources& fr : frames_) {
+                write_frame_descriptors(fr);
+                fr.graph_signature = 0u;
+            }
+        } else {
+            vt_renderer_.set_options(config_.vt_mip_bias, config_.vt_max_uploads_per_frame);
+        }
+    } else if (vt_renderer_.is_initialized()) {
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
+        vt_renderer_.shutdown();
+        vt_atlas_state_ = RenderGraph::RGImageState{};
+        vt_page_table_state_ = RenderGraph::RGImageState{};
+        vt_feedback_state_ = RenderGraph::RGImageState{};
+    }
+    return {};
+}
+
+Result<uint32_t> Renderer::register_procedural_virtual_texture(
+    uint64_t asset_id,
+    const assets::ProceduralVirtualTextureSource& source,
+    float uv_scale) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (!vt_renderer_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Virtual Texturing is not enabled on Renderer"));
+    }
+    return vt_renderer_.register_procedural_vt(asset_id, source, uv_scale);
+}
+
+Result<uint32_t> Renderer::register_stvt_virtual_texture(
+    uint64_t asset_id,
+    assets::VirtualTextureAsset asset,
+    float uv_scale) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (!vt_renderer_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Virtual Texturing is not enabled on Renderer"));
+    }
+    return vt_renderer_.register_stvt_asset(asset_id, std::move(asset), uv_scale);
+}
+
+void Renderer::set_terrain_virtual_texture(uint64_t asset_id,
+                                           float uv_scale,
+                                           float blend_weight) noexcept {
+    if (vt_renderer_.is_initialized()) {
+        vt_renderer_.set_terrain_virtual_texture(asset_id, uv_scale, blend_weight);
+    }
+}
+
+void Renderer::reset_virtual_texturing() noexcept {
+    if (vt_renderer_.is_initialized()) {
+        vt_renderer_.reset_streaming_cache();
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
@@ -4878,7 +5166,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     const double ns_to_ms = period_ns * 1e-6;
 
     uint64_t ts[FrameResources::kMaxTimestampQueries]{};
-    static constexpr uint32_t kNumTrackedPasses = 19u;
+    static constexpr uint32_t kNumTrackedPasses = 21u;
     bool pair_ok[kNumTrackedPasses]{};
 
     struct PassDesc {
@@ -4906,6 +5194,8 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"DDGI", 16u, 32u},
         {"VGeoCull1", 17u, 34u},
         {"VGeoMain", 18u, 36u},
+        {"VtPrepare", 19u, 38u},
+        {"VtResolve", 20u, 40u},
     };
 
     for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
@@ -4940,6 +5230,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
     last_stats_.gi_ms = pair_ms(4u);
     last_stats_.ddgi_ms = pair_ms(16u);
     last_stats_.vgeo_ms = pair_ms(17u) + pair_ms(18u);
+    last_stats_.vt_ms = pair_ms(19u) + pair_ms(20u);
     last_stats_.ssao_ms = pair_ms(5u);
     last_stats_.bloom_ms = pair_ms(6u);
     last_stats_.taa_ms = pair_ms(7u);
@@ -5011,6 +5302,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                };
+            }
+            if (vt_renderer_.is_initialized()) {
+                if (auto st = vt_renderer_.resize(nw, nh); !st) return std::unexpected(st.error());
+                vt_feedback_state_ = RenderGraph::RGImageState{
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
                 };
             }
             if (auto st = create_swapchain(nw, nh); !st) return std::unexpected(st.error());
@@ -5267,6 +5566,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cpu_vgeo_submitted_.clear();
 
     const bool vgeo_active = nextgen_pbr && config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
+    const bool vt_active = nextgen_pbr && config_.enable_virtual_texturing && vt_renderer_.is_initialized();
 
     struct PendingDirectDraw {
         GpuInstanceData inst{};
@@ -5320,7 +5620,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 gm.metallic = mc->metallic;
                 gm.roughness = mc->roughness;
                 gm.emissive = mc->emissive;
-                gm.flags = mc->flags;
+                gm.flags = mc->flags & 0xFF00FFFFu;
+                if (vt_active && mc->virtual_tex_id != 0u) {
+                    const uint32_t vt_slot = vt_renderer_.lookup_vt_slot(mc->virtual_tex_id);
+                    gm.flags |= ((vt_slot & 0xFFu) << 16u);
+                }
                 gm.albedo_tex_idx = resolve_tex_slot(mc->albedo_tex_id, 0u);
                 gm.normal_tex_idx = resolve_tex_slot(mc->normal_tex_id, 1u);
                 gm.orm_tex_idx = resolve_tex_slot(mc->orm_tex_id, 2u);
@@ -5740,6 +6044,17 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
+    // Prepare Rank 28 Virtual Texturing (decode previous feedback, LRU stream tiles, rebuild page table)
+    if (vt_active) {
+        if (auto vtst = vt_renderer_.process_feedback_and_prepare(slot, frame_index_); !vtst) {
+            return std::unexpected(vtst.error());
+        }
+        const VtGpuStats& vts = vt_renderer_.gpu_stats();
+        last_stats_.vt_resident_tiles = vts.resident_tiles;
+        last_stats_.vt_streamed_tiles = vts.streamed_tiles_last_frame;
+        last_stats_.vt_evicted_tiles = vts.evicted_tiles_last_frame;
+    }
+
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
     fr.graph.set_image_state(fr.rg_shadow, shadow_state_);
@@ -5761,6 +6076,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
         if (vgeo_active) {
             fr.graph.set_image_state(fr.rg_hiz, hiz_state_);
+        }
+        if (vt_active) {
+            fr.graph.set_image_state(fr.rg_vt_atlas, vt_atlas_state_);
+            fr.graph.set_image_state(fr.rg_vt_page_table, vt_page_table_state_);
+            fr.graph.set_image_state(fr.rg_vt_feedback, vt_feedback_state_);
         }
     }
 
@@ -5800,6 +6120,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
         if (vgeo_active) {
             hiz_state_ = fr.graph.get_image_state(fr.rg_hiz);
+        }
+        if (vt_active) {
+            vt_atlas_state_ = fr.graph.get_image_state(fr.rg_vt_atlas);
+            vt_page_table_state_ = fr.graph.get_image_state(fr.rg_vt_page_table);
+            vt_feedback_state_ = fr.graph.get_image_state(fr.rg_vt_feedback);
         }
     }
 
@@ -6169,6 +6494,13 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         last_stats_.vgeo_culled_clusters = vs.hiz_occluded_clusters;
         last_stats_.vgeo_mesh_shader_active = vs.using_mesh_shaders;
     }
+    if (vt_renderer_.is_initialized()) {
+        vt_renderer_.readback_slot_feedback_stats(last_submitted_slot_);
+        const VtGpuStats& vts = vt_renderer_.gpu_stats();
+        last_stats_.vt_resident_tiles = vts.resident_tiles;
+        last_stats_.vt_streamed_tiles = vts.streamed_tiles_last_frame;
+        last_stats_.vt_evicted_tiles = vts.evicted_tiles_last_frame;
+    }
 
     out_stats = last_stats_;
     if (ctx_.validation_required()) {
@@ -6525,6 +6857,7 @@ void Renderer::shutdown() noexcept {
         ctx_.vk().device_wait_idle(ctx_.device());
     }
 
+    vt_renderer_.shutdown();
     vgeo_renderer_.shutdown();
     ddgi_renderer_.shutdown();
     foliage_renderer_.shutdown();

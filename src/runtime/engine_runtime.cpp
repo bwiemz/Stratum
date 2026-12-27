@@ -861,6 +861,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_ddgi = config_.enable_ddgi;
         rcfg.enable_virtual_geometry = config_.enable_virtual_geometry;
         rcfg.prefer_mesh_shaders = config_.prefer_mesh_shaders;
+        rcfg.enable_virtual_texturing = config_.enable_virtual_texturing;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
