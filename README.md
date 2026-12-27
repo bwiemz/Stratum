@@ -20,6 +20,21 @@
 
 ---
 
+## Same-Host Head-to-Head vs. Base Unreal Engine 5.9
+
+Measured on identical hardware (**AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell**, Vulkan SM6, `1280x720`, 60 warmup + 300 timed frames, isolated `/proc/self/status` RSS & external `nvidia-smi` VRAM) against base **Unreal Engine `5.9.0-preview-2`** (`UnrealEditor -game -vulkan -RenderOffScreen`, warm shader cache; Lumen/VSM/TSR disabled on baseline scenes for fair PBR parity). Full methodology, caveats, and literature UE6 targets in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+| Workload (`1280x720` Vulkan) | Stratum Avg (FPS) | UE 5.9 Avg (FPS) | Speedup | Stratum RSS | UE 5.9 RSS | Stratum VRAM (`nvidia-smi`) | UE 5.9 VRAM (`nvidia-smi`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`empty`** (Matched Baseline PBR) | **0.043 ms** (`23,359`) | 0.870 ms (`1,149`) | **20.33x** | **156.8 MB** | 3,319.3 MB | **55.3 MiB** | 678.0 MiB |
+| **`empty`** (UE 5.9 Default Lumen+VSM+TSR) | **0.043 ms** (`23,359`) | 1.206 ms (`829`) | **28.17x** | **156.8 MB** | 3,532.4 MB | **55.3 MiB** | 1,278.3 MiB |
+| **`dense`** (`10,081` Individual Components) | **0.687 ms** (`1,456`) | 13.497 ms (`74`) | **19.65x** | **197.0 MB** | 3,608.5 MB | **56.3 MiB** | 750.0 MiB |
+| **`dense`** (UE 5.9 Best-Case Batched ISM) | **0.687 ms** (`1,456`) | 1.273 ms (`786`) | **1.85x** | **197.0 MB** | 3,312.8 MB | **56.3 MiB** | 742.0 MiB |
+| **`physics`** (`2,048` Chaos Bodies, 60 Hz) | **2.784 ms** (`359`) | 9.333 ms (`107`) | **3.35x** | **165.2 MB** | 3,460.5 MB | **56.7 MiB** | 742.7 MiB |
+| **`nextgen`** (Full Stack + Lumen/VSM/TSR) | **0.404 ms** (`2,478`) | 1.701 ms (`588`) | **4.21x** | **161.2 MB** | 3,387.7 MB | **144.2 MiB** | 1,273.0 MiB |
+
+---
+
 ## Quick Start
 
 ### Build & Run Tests
@@ -87,7 +102,7 @@ cmake --build build-aether -j
 - [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) — Versioned C11/C++23 Plugin & Extension SDK (`Stratum::PluginAPI`), hot-reload, and all 8 extension points.
 - [`docs/SCENE_SCHEMA.md`](docs/SCENE_SCHEMA.md) — `.stscene`, `.stprefab`, `.stmat`, `.stanim`, `.stbt`, `.stseq`, and `.stmesh` format reference.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into Stratum's C++23 & Vulkan 1.3/1.4 subsystem architecture.
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Reproducible benchmark methodology and cited UE 5.9 / projected UE6 comparisons.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Reproducible benchmark methodology, measured same-host head-to-head vs. base Unreal Engine 5.9, and projected UE6 targets.
 - [`docs/USABILITY_RUBRIC.md`](docs/USABILITY_RUBRIC.md) — Structured usability checklist comparing Stratum vs. Unreal Engine 5.9.
 
 ---
