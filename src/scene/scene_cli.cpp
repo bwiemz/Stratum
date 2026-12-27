@@ -941,6 +941,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, PackedAssetInfo> packed_scripts;
     std::unordered_map<std::string, PackedAssetInfo> packed_terrain;
     std::unordered_map<std::string, PackedAssetInfo> packed_materials;
+    std::unordered_map<std::string, PackedAssetInfo> packed_anim_graphs;
     std::unordered_map<std::string, PackedAssetInfo> packed_prefabs;
     std::vector<PackedAssetInfo> packed_list;
 
@@ -1460,6 +1461,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         if (e.skeleton && !e.skeleton->uri.empty()) {
             if (auto st = pack_skeleton_uri(e.skeleton->uri, cur_base_dir, strip_assets_prefix); !st) return st;
         }
+        if (e.skeleton && !e.skeleton->anim_graph_uri.empty()) {
+            if (auto st = pack_copied_dep(e.skeleton->anim_graph_uri, "anim_graph", packed_anim_graphs, cur_base_dir, strip_assets_prefix); !st) return st;
+        }
         if (e.audio && !e.audio->uri.empty() && !e.audio->uri.starts_with("audio://")) {
             if (auto st = pack_copied_dep(e.audio->uri, "audio", packed_audio, cur_base_dir, strip_assets_prefix); !st) return st;
         }
@@ -1499,6 +1503,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             if (ov.field_path == "skeleton.uri") {
                 return pack_skeleton_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);
             }
+            if (ov.field_path == "skeleton.anim_graph") {
+                return pack_copied_dep(ov.value.string_val, "anim_graph", packed_anim_graphs, cur_base_dir, strip_assets_prefix);
+            }
             if (ov.field_path == "audio.uri" && !ov.value.string_val.starts_with("audio://")) {
                 return pack_copied_dep(ov.value.string_val, "audio", packed_audio, cur_base_dir, strip_assets_prefix);
             }
@@ -1522,6 +1529,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             } else if (ov.field_path == "skeleton") {
                 if (auto* u = ov.value.find("uri"); u && u->is_string() && !u->string_val.empty()) {
                     if (auto st = pack_skeleton_uri(u->string_val, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+                if (auto* ag = ov.value.find("anim_graph"); ag && ag->is_string() && !ag->string_val.empty()) {
+                    if (auto st = pack_copied_dep(ag->string_val, "anim_graph", packed_anim_graphs, cur_base_dir, strip_assets_prefix); !st) return st;
                 }
             } else if (ov.field_path == "audio") {
                 if (auto* u = ov.value.find("uri"); u && u->is_string() && !u->string_val.empty() &&

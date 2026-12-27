@@ -239,6 +239,11 @@ Status verify_entity_external_deps(const SceneEntity& se,
         if (auto st = verify_readable_file(se.skeleton->uri, base_dir, "skeleton", db); !st) {
             return st;
         }
+        if (!se.skeleton->anim_graph_uri.empty()) {
+            if (auto st = verify_readable_file(se.skeleton->anim_graph_uri, base_dir, "anim_graph", db); !st) {
+                return st;
+            }
+        }
     }
 
     if (se.audio) {
@@ -727,6 +732,15 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
                 se.skeleton->speed,
                 se.skeleton->playing
             });
+            if (!se.skeleton->anim_graph_uri.empty()) {
+                out_bindings->anim_graph_bindings.push_back(SceneResourceBinding{
+                    target,
+                    se.skeleton->anim_graph_uri,
+                    se.skeleton->uri,
+                    se.skeleton->speed,
+                    se.skeleton->playing
+                });
+            }
         }
     } else if (world.has<ecs::SkinnedMeshComponent>(target)) {
         world.remove_component<ecs::SkinnedMeshComponent>(target);
@@ -1338,6 +1352,7 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
     entity_map.audio_bindings.clear();
     entity_map.script_bindings.clear();
     entity_map.material_graph_bindings.clear();
+    entity_map.anim_graph_bindings.clear();
 
     for (size_t i = 0; i < n_incoming; ++i) {
         const SceneEntity& se = expanded_doc_.entities[i];

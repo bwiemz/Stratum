@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/animation/anim_graph.hpp"
 #include "stratum/animation/animation_system.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_registry.hpp"
@@ -224,6 +225,11 @@ public:
     [[nodiscard]] Result<scene::CompiledMaterialGraph> compile_and_register_material_graph(
         const scene::MaterialGraph& graph,
         std::string_view debug_name = "live_material.frag");
+
+    // Rank 21 Visual Animation Graph live compilation & hot-reload
+    [[nodiscard]] Result<animation::CompiledAnimGraph> compile_and_bind_anim_graph(
+        ecs::Entity entity,
+        const animation::AnimGraph& graph);
 
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }

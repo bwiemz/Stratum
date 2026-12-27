@@ -1171,4 +1171,58 @@ bool ModifyMaterialGraphCommand::try_merge(const IEditorCommand& next) {
     return true;
 }
 
+// --- ModifyAnimGraphCommand ---
+
+ModifyAnimGraphCommand::ModifyAnimGraphCommand(animation::AnimGraph* target_graph,
+                                               animation::AnimGraph before,
+                                               animation::AnimGraph after,
+                                               std::string action_label,
+                                               uint64_t merge_token,
+                                               ApplyCallback on_apply)
+    : target_graph_(target_graph),
+      before_(std::move(before)),
+      after_(std::move(after)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token),
+      on_apply_(std::move(on_apply)) {}
+
+Status ModifyAnimGraphCommand::apply_graph(const animation::AnimGraph& candidate) const {
+    if (!target_graph_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "ModifyAnimGraphCommand has null target graph"));
+    }
+    if (auto vst = animation::validate_anim_graph(candidate); !vst) {
+        return vst;
+    }
+    animation::AnimGraph previous = *target_graph_;
+    *target_graph_ = candidate;
+    if (on_apply_) {
+        if (auto st = on_apply_(*target_graph_); !st) {
+            *target_graph_ = std::move(previous);
+            return st;
+        }
+    }
+    return {};
+}
+
+Status ModifyAnimGraphCommand::execute(EditorCommandContext& /*ctx*/) {
+    return apply_graph(after_);
+}
+
+Status ModifyAnimGraphCommand::undo(EditorCommandContext& /*ctx*/) {
+    return apply_graph(before_);
+}
+
+bool ModifyAnimGraphCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const ModifyAnimGraphCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->target_graph_ != target_graph_) {
+        return false;
+    }
+    after_ = other->after_;
+    return true;
+}
+
 } // namespace stratum::editor

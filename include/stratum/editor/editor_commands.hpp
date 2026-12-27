@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/animation/anim_graph.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
@@ -405,6 +406,37 @@ private:
     scene::MaterialGraph* target_graph_ = nullptr;
     scene::MaterialGraph before_{};
     scene::MaterialGraph after_{};
+    std::string label_;
+    uint64_t merge_token_ = 0u;
+    ApplyCallback on_apply_;
+};
+
+// Rank 21 Visual Animation Graph undoable command (pure-CPU testable in stratum_editor_core).
+// Validates the target AnimGraph (pose-DAG cycles, transitions, params, OutputPose) before mutating.
+class ModifyAnimGraphCommand final : public IEditorCommand {
+public:
+    using ApplyCallback = std::function<Status(const animation::AnimGraph&)>;
+
+    ModifyAnimGraphCommand(animation::AnimGraph* target_graph,
+                           animation::AnimGraph before,
+                           animation::AnimGraph after,
+                           std::string action_label = "Edit Anim Graph",
+                           uint64_t merge_token = 0u,
+                           ApplyCallback on_apply = {});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const animation::AnimGraph& before() const noexcept { return before_; }
+    [[nodiscard]] const animation::AnimGraph& after() const noexcept { return after_; }
+
+private:
+    [[nodiscard]] Status apply_graph(const animation::AnimGraph& candidate) const;
+
+    animation::AnimGraph* target_graph_ = nullptr;
+    animation::AnimGraph before_{};
+    animation::AnimGraph after_{};
     std::string label_;
     uint64_t merge_token_ = 0u;
     ApplyCallback on_apply_;

@@ -51,6 +51,7 @@ enum class AssetType : uint8_t {
     Buffer = 7,
     Prefab = 8,
     Material = 9,
+    AnimGraph = 10,
 };
 
 enum class TextureCompression : uint8_t {

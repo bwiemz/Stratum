@@ -829,6 +829,97 @@ scene "McpMatScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(mcp_anim_graph_query_patch_and_diff) {
+    TempDir tmp("mcp_anim_graph");
+    const fs::path skel_path = tmp.path / "assets" / "dummy.glb";
+    const fs::path ag_path = tmp.path / "animations" / "guard.stanim";
+    const fs::path scene_path = tmp.path / "scenes" / "anim_mcp.stscene";
+    fs::create_directories(skel_path.parent_path());
+    fs::create_directories(ag_path.parent_path());
+    fs::create_directories(scene_path.parent_path());
+
+    {
+        std::ofstream gfs(skel_path, std::ios::binary | std::ios::trunc);
+        gfs << "DUMMY_GLB";
+        std::ofstream afs(ag_path, std::ios::binary | std::ios::trunc);
+        afs << R"stanim(
+anim_graph "McpGuard" {
+  version: 1
+  node 1 "IdleClip" { kind: ClipSample, pos: [20, 40], clip: "Idle" }
+  node 2 "Idle" { kind: State, pos: [220, 40], entry: true }
+  node 3 "Out" { kind: OutputPose, pos: [420, 40] }
+  link 1.pose -> 2.pose
+  link 2.pose -> 3.pose
+}
+)stanim";
+        std::ofstream sfs(scene_path, std::ios::binary | std::ios::trunc);
+        sfs << R"stscene(
+scene "McpAnimScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 2, 6], look_at: [0, 1, 0] }
+  entity "Guard" {
+    pos: [0, 0, 0]
+    skeleton: { uri: "../assets/dummy.glb", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+}
+)stscene";
+    }
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // Patch skeleton.anim_graph onto Guard via scene.patch
+        JsonValue patch_args = JsonValue::make_object();
+        JsonValue ops = JsonValue::make_array();
+        JsonValue op = JsonValue::make_object();
+        op.set("op", "set");
+        op.set("entity", "Guard");
+        op.set("field", "skeleton.anim_graph");
+        op.set("value", "../animations/guard.stanim");
+        ops.push_back(std::move(op));
+        patch_args.set("ops", std::move(ops));
+        auto pres = sess.call_tool("scene.patch", patch_args);
+        STRATUM_EXPECT_TRUE(pres.has_value());
+
+        // scene.query filters by component: "anim_graph" and exposes skeleton.anim_graph
+        JsonValue qargs = JsonValue::make_object();
+        qargs.set("component", "anim_graph");
+        auto qres = sess.call_tool("scene.query", qargs);
+        STRATUM_EXPECT_TRUE(qres.has_value());
+        if (qres) {
+            const auto* ents = qres->find("entities");
+            STRATUM_EXPECT_TRUE(ents != nullptr && ents->is_array() && ents->array_val.size() == 1u);
+            if (ents && ents->array_val.size() == 1u) {
+                const auto* sk = ents->array_val[0].find("skeleton");
+                STRATUM_EXPECT_TRUE(sk != nullptr && sk->is_object());
+                if (sk) {
+                    const auto* ag = sk->find("anim_graph");
+                    STRATUM_EXPECT_TRUE(ag != nullptr && ag->is_string() && ag->string_val == "../animations/guard.stanim");
+                }
+            }
+        }
+
+        // scene.diff reports skeleton changed
+        JsonValue dargs = JsonValue::make_object();
+        dargs.set("against", "disk");
+        auto dres = sess.call_tool("scene.diff", dargs);
+        STRATUM_EXPECT_TRUE(dres.has_value());
+        if (dres) {
+            const std::string dumped = scene::dump_json(*dres);
+            STRATUM_EXPECT_TRUE(dumped.find("skeleton") != std::string::npos);
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

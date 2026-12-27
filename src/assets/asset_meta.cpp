@@ -467,8 +467,9 @@ std::string_view asset_type_to_string(AssetType type) noexcept {
         case AssetType::Script:   return "script";
         case AssetType::Scene:    return "scene";
         case AssetType::Buffer:   return "buffer";
-        case AssetType::Prefab:   return "prefab";
-        case AssetType::Material: return "material";
+        case AssetType::Prefab:    return "prefab";
+        case AssetType::Material:  return "material";
+        case AssetType::AnimGraph: return "anim_graph";
         case AssetType::Unknown:
         default:                  return "unknown";
     }
@@ -483,8 +484,9 @@ AssetType parse_asset_type(std::string_view text) noexcept {
     if (lower == "script")   return AssetType::Script;
     if (lower == "scene")    return AssetType::Scene;
     if (lower == "buffer")   return AssetType::Buffer;
-    if (lower == "prefab")   return AssetType::Prefab;
-    if (lower == "material") return AssetType::Material;
+    if (lower == "prefab")     return AssetType::Prefab;
+    if (lower == "material")   return AssetType::Material;
+    if (lower == "anim_graph") return AssetType::AnimGraph;
     return AssetType::Unknown;
 }
 
@@ -498,6 +500,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".stscene") return AssetType::Scene;
     if (ext == ".stprefab") return AssetType::Prefab;
     if (ext == ".stmat") return AssetType::Material;
+    if (ext == ".stanim") return AssetType::AnimGraph;
     if (ext == ".bin") return AssetType::Buffer;
     return AssetType::Unknown;
 }

@@ -798,6 +798,10 @@ private:
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 sk.uri = std::move(*v);
+            } else if (key == "anim_graph") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                sk.anim_graph_uri = std::move(*v);
             } else if (key == "clip") {
                 auto v = parse_number();
                 if (!v) return std::unexpected(v.error());
@@ -2443,8 +2447,11 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
     }
     if (e.skeleton) {
         const SceneSkeleton& sk = *e.skeleton;
-        out << inner << "skeleton: { uri: " << escape_st_string(sk.uri)
-            << ", clip: " << sk.clip
+        out << inner << "skeleton: { uri: " << escape_st_string(sk.uri);
+        if (!sk.anim_graph_uri.empty()) {
+            out << ", anim_graph: " << escape_st_string(sk.anim_graph_uri);
+        }
+        out << ", clip: " << sk.clip
             << ", speed: " << format_float(sk.speed)
             << ", playing: " << (sk.playing ? "true" : "false")
             << ", looping: " << (sk.looping ? "true" : "false")
@@ -2888,6 +2895,9 @@ JsonValue entity_to_json(const SceneEntity& e) {
     if (e.skeleton) {
         JsonValue skj = JsonValue::make_object();
         skj.set("uri", e.skeleton->uri);
+        if (!e.skeleton->anim_graph_uri.empty()) {
+            skj.set("anim_graph", e.skeleton->anim_graph_uri);
+        }
         skj.set("clip", e.skeleton->clip);
         skj.set("speed", e.skeleton->speed);
         skj.set("playing", e.skeleton->playing);
@@ -3416,6 +3426,7 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             e.skeleton = std::move(sk);
         } else if (skj->is_object()) {
             if (const auto* v = skj->find("uri"); v && v->is_string()) sk.uri = v->string_val;
+            if (const auto* v = skj->find("anim_graph"); v && v->is_string()) sk.anim_graph_uri = v->string_val;
             if (const auto* v = skj->find("clip"); v && v->is_number()) sk.clip = static_cast<uint32_t>(std::max(0.0, v->number_val));
             if (const auto* v = skj->find("speed"); v) {
                 auto r = json_to_f1(v, "skeleton.speed");
@@ -4089,6 +4100,19 @@ Status validate_scene(const SceneDocument& doc) {
                         "Unsupported skeleton URI scheme '" + sk.uri + "' on entity " + e.name));
                 }
             }
+            if (!sk.anim_graph_uri.empty()) {
+                if (sk.anim_graph_uri.starts_with("asset://")) {
+                    if (auto u = assets::AssetUuid::parse(sk.anim_graph_uri); !u) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Invalid asset:// anim_graph URI '" + sk.anim_graph_uri + "' on entity " + e.name));
+                    }
+                } else if (const size_t scheme = sk.anim_graph_uri.find("://"); scheme != std::string_view::npos) {
+                    if (sk.anim_graph_uri.substr(0, scheme) != "file" || sk.anim_graph_uri.size() <= scheme + 3) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                            "Unsupported anim_graph URI scheme '" + sk.anim_graph_uri + "' on entity " + e.name));
+                    }
+                }
+            }
             if (!std::isfinite(sk.speed) || sk.speed < 0.0f) {
                 return std::unexpected(make_error(ErrorCode::ValidationError,
                     "Skeleton playback speed must be finite and >= 0 on entity: " + e.name));
@@ -4495,6 +4519,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
         }
         if (e.skeleton) {
             add_dep(e.skeleton->uri);
+            add_dep(e.skeleton->anim_graph_uri);
         }
         if (e.audio) {
             add_dep(e.audio->uri);
@@ -4525,10 +4550,12 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                  ov.field_path == "material.emissive_tex" ||
                  ov.field_path == "audio.uri" ||
                  ov.field_path == "script.uri" ||
-                 ov.field_path == "skeleton.uri")) {
+                 ov.field_path == "skeleton.uri" ||
+                 ov.field_path == "skeleton.anim_graph")) {
                 add_dep(ov.value.string_val);
             } else if (ov.value.is_object()) {
                 if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);

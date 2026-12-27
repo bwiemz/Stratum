@@ -218,6 +218,16 @@ AnimationStateMachine& AnimationSystem::bind_entity(ecs::Entity entity, uint64_t
     inst.asset_id = asset_id;
     inst.use_state_machine = true;
     inst.state_machine = AnimationStateMachine{};
+    inst.anim_graph.reset();
+    inst.layers.clear();
+    inst.two_bone_iks.clear();
+    inst.two_bone_ik_results.clear();
+    inst.fabrik_iks.clear();
+    inst.fabrik_ik_results.clear();
+    inst.morph_overrides.clear();
+    inst.root_motion_cfg = RootMotionConfig{};
+    inst.last_root_motion = RootMotionDelta::identity();
+    inst.pending_root_motion = RootMotionDelta::identity();
 
     if (const SkinnedMeshAsset* asset = get_skinned_asset(asset_id)) {
         const uint32_t jcount = asset->skeleton.joint_count();
@@ -272,6 +282,7 @@ void AnimationSystem::reclaim_orphaned_entities(const ecs::World& world) noexcep
 
 size_t AnimationSystem::add_layer(ecs::Entity entity, AnimLayer layer) {
     EntityAnimState& inst = entities_[entity.packed()];
+    inst.anim_graph.reset();
     const size_t idx = inst.layers.size();
     inst.layers.push_back(std::move(layer));
     return idx;
@@ -302,7 +313,171 @@ void AnimationSystem::clear_layers(ecs::Entity entity) noexcept {
     auto it = entities_.find(entity.packed());
     if (it != entities_.end()) {
         it->second.layers.clear();
+        it->second.anim_graph.reset();
     }
+}
+
+Status AnimationSystem::bind_anim_graph(ecs::Entity entity, const AnimGraph& graph) {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Entity is not bound to a skeleton asset"));
+    }
+    const SkinnedMeshAsset* asset = get_skinned_asset(it->second.asset_id);
+    if (!asset || asset->skeleton.joints.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Bound skeleton asset not found"));
+    }
+    auto compiled = compile_anim_graph(graph, asset->skeleton, asset->clips);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    bind_compiled_anim_graph(entity, std::move(*compiled));
+    return {};
+}
+
+void AnimationSystem::bind_compiled_anim_graph(ecs::Entity entity, CompiledAnimGraph compiled) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.root_motion_cfg = compiled.root_motion_cfg;
+    inst.last_root_motion = RootMotionDelta::identity();
+    inst.pending_root_motion = RootMotionDelta::identity();
+    inst.anim_graph.emplace(std::move(compiled));
+}
+
+void AnimationSystem::clear_anim_graph(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end() && it->second.anim_graph.has_value()) {
+        it->second.anim_graph.reset();
+        it->second.root_motion_cfg = RootMotionConfig{};
+        it->second.last_root_motion = RootMotionDelta::identity();
+        it->second.pending_root_motion = RootMotionDelta::identity();
+    }
+}
+
+AnimGraphInstance* AnimationSystem::get_anim_graph(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.anim_graph || !it->second.anim_graph->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.anim_graph);
+}
+
+const AnimGraphInstance* AnimationSystem::get_anim_graph(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.anim_graph || !it->second.anim_graph->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.anim_graph);
+}
+
+bool AnimationSystem::has_anim_graph(ecs::Entity entity) const noexcept {
+    return get_anim_graph(entity) != nullptr;
+}
+
+size_t AnimationSystem::anim_graph_count() const noexcept {
+    size_t count = 0u;
+    for (const auto& [eid, inst] : entities_) {
+        (void)eid;
+        if (inst.anim_graph && inst.anim_graph->is_valid()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool AnimationSystem::scrub_anim_graph(ecs::Entity entity, float time_sec, ecs::World& world) {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.anim_graph || !it->second.anim_graph->is_valid()) {
+        return false;
+    }
+    auto* sm = world.get<ecs::SkinnedMeshComponent>(entity);
+    const uint64_t aid = sm ? sm->skeleton_asset_id : it->second.asset_id;
+    const SkinnedMeshAsset* asset = get_skinned_asset(aid);
+    if (!asset || asset->skeleton.joints.empty()) {
+        return false;
+    }
+    const uint32_t jcount = asset->skeleton.joint_count();
+    const uint32_t mcount = asset->morph_targets.target_count;
+    EntityAnimState& inst = it->second;
+    if (inst.base_pose.size() != jcount || inst.morph_weights.size() != mcount) {
+        inst.asset_id = aid;
+        inst.base_pose.resize(jcount);
+        inst.local_pose.resize(jcount);
+        inst.skin_matrices.assign(jcount, Mat4::identity());
+        inst.morph_weights.assign(mcount, 0.0f);
+        update_entity_tracked_bytes(inst);
+    }
+    inst.anim_graph->scrub_to(
+        time_sec,
+        asset->skeleton,
+        asset->clips,
+        asset->morph_targets.empty() ? nullptr : &asset->morph_targets,
+        inst.local_pose,
+        inst.morph_weights,
+        inst.base_pose);
+    for (const auto& [tidx, wval] : inst.morph_overrides) {
+        if (tidx < inst.morph_weights.size()) {
+            inst.morph_weights[tidx] = wval;
+        }
+    }
+    for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
+        inst.two_bone_ik_results[i] = solve_two_bone_ik(asset->skeleton, inst.local_pose, inst.two_bone_iks[i]);
+    }
+    for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
+        inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+    }
+    compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
+    if (sm) {
+        sm->time_sec = inst.anim_graph->state_time_sec();
+        sm->bone_count = jcount;
+    }
+    return true;
+}
+
+bool AnimationSystem::evaluate_anim_graph_pose(ecs::Entity entity, ecs::World& world) {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.anim_graph || !it->second.anim_graph->is_valid()) {
+        return false;
+    }
+    auto* sm = world.get<ecs::SkinnedMeshComponent>(entity);
+    const uint64_t aid = sm ? sm->skeleton_asset_id : it->second.asset_id;
+    const SkinnedMeshAsset* asset = get_skinned_asset(aid);
+    if (!asset || asset->skeleton.joints.empty()) {
+        return false;
+    }
+    const uint32_t jcount = asset->skeleton.joint_count();
+    const uint32_t mcount = asset->morph_targets.target_count;
+    EntityAnimState& inst = it->second;
+    if (inst.base_pose.size() != jcount || inst.morph_weights.size() != mcount) {
+        inst.asset_id = aid;
+        inst.base_pose.resize(jcount);
+        inst.local_pose.resize(jcount);
+        inst.skin_matrices.assign(jcount, Mat4::identity());
+        inst.morph_weights.assign(mcount, 0.0f);
+        update_entity_tracked_bytes(inst);
+    }
+    inst.anim_graph->evaluate_current_pose(
+        asset->skeleton,
+        asset->clips,
+        asset->morph_targets.empty() ? nullptr : &asset->morph_targets,
+        inst.local_pose,
+        inst.morph_weights,
+        inst.base_pose);
+    for (const auto& [tidx, wval] : inst.morph_overrides) {
+        if (tidx < inst.morph_weights.size()) {
+            inst.morph_weights[tidx] = wval;
+        }
+    }
+    for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
+        inst.two_bone_ik_results[i] = solve_two_bone_ik(asset->skeleton, inst.local_pose, inst.two_bone_iks[i]);
+    }
+    for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
+        inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+    }
+    compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
+    if (sm) {
+        sm->time_sec = inst.anim_graph->state_time_sec();
+        sm->bone_count = jcount;
+    }
+    return true;
 }
 
 size_t AnimationSystem::add_two_bone_ik(ecs::Entity entity, TwoBoneIkParams params) {
@@ -324,10 +499,16 @@ bool AnimationSystem::set_two_bone_ik(ecs::Entity entity, size_t idx, const TwoB
 
 TwoBoneIkResult AnimationSystem::last_two_bone_ik_result(ecs::Entity entity, size_t idx) const noexcept {
     auto it = entities_.find(entity.packed());
-    if (it == entities_.end() || idx >= it->second.two_bone_ik_results.size()) {
+    if (it == entities_.end()) {
         return {};
     }
-    return it->second.two_bone_ik_results[idx];
+    if (idx < it->second.two_bone_ik_results.size()) {
+        return it->second.two_bone_ik_results[idx];
+    }
+    if (it->second.anim_graph && it->second.anim_graph->is_valid()) {
+        return it->second.anim_graph->last_two_bone_ik_result(idx);
+    }
+    return {};
 }
 
 size_t AnimationSystem::add_fabrik_ik(ecs::Entity entity, FabrikIkParams params) {
@@ -349,10 +530,16 @@ bool AnimationSystem::set_fabrik_ik(ecs::Entity entity, size_t idx, const Fabrik
 
 FabrikIkResult AnimationSystem::last_fabrik_ik_result(ecs::Entity entity, size_t idx) const noexcept {
     auto it = entities_.find(entity.packed());
-    if (it == entities_.end() || idx >= it->second.fabrik_ik_results.size()) {
+    if (it == entities_.end()) {
         return {};
     }
-    return it->second.fabrik_ik_results[idx];
+    if (idx < it->second.fabrik_ik_results.size()) {
+        return it->second.fabrik_ik_results[idx];
+    }
+    if (it->second.anim_graph && it->second.anim_graph->is_valid()) {
+        return it->second.anim_graph->last_fabrik_ik_result(idx);
+    }
+    return {};
 }
 
 void AnimationSystem::clear_ik(ecs::Entity entity) noexcept {
@@ -380,7 +567,8 @@ RootMotionConfig AnimationSystem::root_motion_config(ecs::Entity entity) const n
 bool AnimationSystem::has_root_motion_entities() const noexcept {
     for (const auto& [eid, inst] : entities_) {
         (void)eid;
-        if (inst.root_motion_cfg.enabled) {
+        if (inst.root_motion_cfg.enabled ||
+            (inst.anim_graph && inst.anim_graph->is_valid() && inst.anim_graph->root_motion_config().enabled)) {
             return true;
         }
     }
@@ -476,6 +664,39 @@ void AnimationSystem::update(ecs::World& world, float dt) {
 
             const float eff_dt = sm.playing ? (dt * sm.speed) : 0.0f;
             RootMotionDelta step_rm = RootMotionDelta::identity();
+
+            if (inst.anim_graph && inst.anim_graph->is_valid()) {
+                inst.anim_graph->step(
+                    eff_dt,
+                    asset->skeleton,
+                    asset->clips,
+                    asset->morph_targets.empty() ? nullptr : &asset->morph_targets,
+                    inst.local_pose,
+                    inst.morph_weights,
+                    step_rm,
+                    &last_events_,
+                    e,
+                    inst.base_pose);
+                sm.time_sec = inst.anim_graph->state_time_sec();
+
+                for (const auto& [tidx, wval] : inst.morph_overrides) {
+                    if (tidx < inst.morph_weights.size()) {
+                        inst.morph_weights[tidx] = wval;
+                    }
+                }
+                if (inst.anim_graph->root_motion_config().enabled || inst.root_motion_cfg.enabled) {
+                    inst.last_root_motion = step_rm;
+                    inst.pending_root_motion = compose_root_motion(inst.pending_root_motion, step_rm);
+                }
+                for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
+                    inst.two_bone_ik_results[i] = solve_two_bone_ik(asset->skeleton, inst.local_pose, inst.two_bone_iks[i]);
+                }
+                for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
+                    inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+                }
+                compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
+                return;
+            }
 
             if (!inst.layers.empty()) {
                 evaluate_anim_layers(
@@ -576,6 +797,17 @@ void AnimationSystem::refresh_ik_and_skin_matrices(ecs::World& world) {
                 if (tidx < inst.morph_weights.size()) {
                     inst.morph_weights[tidx] = wval;
                 }
+            }
+            if (inst.anim_graph && inst.anim_graph->is_valid()) {
+                inst.anim_graph->solve_ik_only(asset->skeleton, inst.base_pose, inst.local_pose);
+                for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
+                    inst.two_bone_ik_results[i] = solve_two_bone_ik(asset->skeleton, inst.local_pose, inst.two_bone_iks[i]);
+                }
+                for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
+                    inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+                }
+                compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
+                return;
             }
             solve_entity_ik_and_skin(asset->skeleton, inst);
         });

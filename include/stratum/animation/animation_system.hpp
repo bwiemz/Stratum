@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/animation/anim_graph.hpp"
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/animation/ik.hpp"
 #include "stratum/animation/layers.hpp"
@@ -14,6 +15,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -62,6 +64,19 @@ public:
     [[nodiscard]] const AnimLayer* get_layer(ecs::Entity entity, size_t layer_index) const noexcept;
     [[nodiscard]] size_t layer_count(ecs::Entity entity) const noexcept;
     void clear_layers(ecs::Entity entity) noexcept;
+
+    // --- Rank 21 Visual Animation Graph (.stanim) ---
+    [[nodiscard]] Status bind_anim_graph(ecs::Entity entity, const AnimGraph& graph);
+    void bind_compiled_anim_graph(ecs::Entity entity, CompiledAnimGraph compiled);
+    void clear_anim_graph(ecs::Entity entity) noexcept;
+    [[nodiscard]] AnimGraphInstance* get_anim_graph(ecs::Entity entity) noexcept;
+    [[nodiscard]] const AnimGraphInstance* get_anim_graph(ecs::Entity entity) const noexcept;
+    [[nodiscard]] bool has_anim_graph(ecs::Entity entity) const noexcept;
+    [[nodiscard]] size_t anim_graph_count() const noexcept;
+    bool scrub_anim_graph(ecs::Entity entity, float time_sec, ecs::World& world);
+    // Re-evaluates the bound AnimGraph at its current snapshot timestamps/params without advancing
+    // time, firing events, or triggering transitions, updating base_pose, local_pose, morphs, and skin matrices.
+    bool evaluate_anim_graph_pose(ecs::Entity entity, ecs::World& world);
 
     // --- Rank 12 Inverse Kinematics (2-Bone & FABRIK) ---
     size_t add_two_bone_ik(ecs::Entity entity, TwoBoneIkParams params);
@@ -128,6 +143,7 @@ private:
         uint64_t asset_id = 0;
         bool use_state_machine = false;
         AnimationStateMachine state_machine;
+        std::optional<AnimGraphInstance> anim_graph;
         std::vector<AnimLayer> layers;
         std::vector<TwoBoneIkParams> two_bone_iks;
         std::vector<TwoBoneIkResult> two_bone_ik_results;

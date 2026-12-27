@@ -108,11 +108,18 @@ struct EngineRuntime::StagedSubsystems {
         std::vector<uint32_t> spv_words;
     };
 
+    struct StagedAnimGraph {
+        std::string skeleton_uri;
+        std::string anim_graph_uri;
+        animation::CompiledAnimGraph compiled{};
+    };
+
     std::vector<StagedSkeleton> skeletons;
     std::vector<StagedAudioClip> audio_clips;
     std::vector<StagedAudioStream> audio_streams;
     std::vector<StagedScript> scripts;
     std::vector<StagedMaterialGraph> custom_materials;
+    std::vector<StagedAnimGraph> anim_graphs;
     bool need_audio = false;
 
     std::unique_ptr<animation::AnimationSystem> pending_anim;
@@ -160,6 +167,7 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     std::unordered_set<std::string> seen_audio;
     std::unordered_map<std::string, bool> seen_scripts;
     std::unordered_set<std::string> seen_materials;
+    std::unordered_set<std::string> seen_anim_graphs;
 
     bool has_audio_binding = false;
     bool has_script_binding = false;
@@ -234,6 +242,38 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                     se.skeleton->uri,
                     std::move(*sk_res)
                 });
+            }
+            if (!se.skeleton->anim_graph_uri.empty()) {
+                const std::string ag_key = se.skeleton->uri + "|" + se.skeleton->anim_graph_uri;
+                if (seen_anim_graphs.insert(ag_key).second) {
+                    const std::filesystem::path ag_path = resolve_uri_path(
+                        se.skeleton->anim_graph_uri, base_dir, assets_.asset_database());
+                    auto ag_res = animation::load_stanim(ag_path);
+                    if (!ag_res) {
+                        return std::unexpected(ag_res.error());
+                    }
+                    const animation::SkinnedMeshAsset* sk_asset = nullptr;
+                    for (const auto& sk : staged.skeletons) {
+                        if (sk.uri == se.skeleton->uri) {
+                            sk_asset = &sk.asset;
+                            break;
+                        }
+                    }
+                    if (!sk_asset) {
+                        return std::unexpected(make_error(
+                            ErrorCode::NotFound,
+                            "Missing staged skeleton for anim_graph: " + se.skeleton->anim_graph_uri));
+                    }
+                    auto comp_ag = animation::compile_anim_graph(*ag_res, sk_asset->skeleton, sk_asset->clips);
+                    if (!comp_ag) {
+                        return std::unexpected(comp_ag.error());
+                    }
+                    staged.anim_graphs.push_back(StagedSubsystems::StagedAnimGraph{
+                        se.skeleton->uri,
+                        se.skeleton->anim_graph_uri,
+                        std::move(*comp_ag)
+                    });
+                }
             }
         }
 
@@ -400,6 +440,15 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                 }
             }
             (void)anim_->bind_entity(b.entity, sk_id);
+        }
+
+        for (const auto& ab : entity_map_.anim_graph_bindings) {
+            for (const auto& sag : staged.anim_graphs) {
+                if (sag.anim_graph_uri == ab.uri && sag.skeleton_uri == ab.extra) {
+                    anim_->bind_compiled_anim_graph(ab.entity, sag.compiled);
+                    break;
+                }
+            }
         }
 
         if (mode == SceneTransitionMode::ReconcileInPlace) {
@@ -1025,6 +1074,16 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
                             }
                         }
                         (void)anim_->bind_entity(b.entity, sk_id);
+                        for (const auto& ab : entity_map_.anim_graph_bindings) {
+                            if (ab.entity == b.entity && !ab.uri.empty()) {
+                                const std::filesystem::path agp = resolve_uri_path(
+                                    ab.uri, cell_base_dir, assets_.asset_database());
+                                if (auto ag = animation::load_stanim(agp)) {
+                                    (void)anim_->bind_anim_graph(b.entity, *ag);
+                                }
+                                break;
+                            }
+                        }
                         bound_any = true;
                     }
                     if (bound_any && renderer_.is_initialized()) {
@@ -1280,8 +1339,44 @@ Result<scene::SaveWriteResult> EngineRuntime::save_to_slot(
         if (!anim_) {
             return;
         }
-        const size_t n_layers = anim_->layer_count(e);
         io_state.layers.clear();
+        if (const animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
+            const animation::AnimGraphRuntimeSnapshot snap = ag->capture_snapshot();
+            scene::SaveAnimLayerState hdr{};
+            hdr.layer_index = 0x41470000u;
+            hdr.clip_index = (snap.current_state & 0xFFFFu) | ((snap.next_state & 0xFFFFu) << 16u);
+            hdr.time_sec = snap.current_time_sec;
+            hdr.blend_phase = snap.current_phase;
+            hdr.param_1d = snap.next_time_sec;
+            hdr.speed = snap.next_phase;
+            hdr.param_2d = Float2{snap.transition_elapsed, snap.transition_duration};
+            hdr.playing = snap.in_transition;
+            hdr.looping = true;
+            hdr.weight = 1.0f;
+            io_state.layers.push_back(hdr);
+
+            for (size_t li = 0; li < snap.layers.size() && io_state.layers.size() < scene::kMaxSaveAnimLayers; ++li) {
+                scene::SaveAnimLayerState ls{};
+                ls.layer_index = 0x41471000u + static_cast<uint32_t>(li);
+                ls.clip_index = static_cast<uint32_t>(li);
+                ls.time_sec = snap.layers[li].time_sec;
+                ls.blend_phase = snap.layers[li].phase;
+                ls.weight = std::clamp(snap.layers[li].weight, 0.0f, 1.0f);
+                io_state.layers.push_back(ls);
+            }
+            for (size_t pi = 0; pi < snap.params.size() && io_state.layers.size() < scene::kMaxSaveAnimLayers; ++pi) {
+                scene::SaveAnimLayerState ps{};
+                ps.layer_index = 0x41472000u + static_cast<uint32_t>(pi);
+                ps.clip_index = static_cast<uint32_t>(snap.params[pi].int_val);
+                ps.param_1d = snap.params[pi].float_val;
+                ps.playing = snap.params[pi].bool_val;
+                ps.looping = snap.params[pi].trigger_pending;
+                ps.weight = 1.0f;
+                io_state.layers.push_back(ps);
+            }
+            return;
+        }
+        const size_t n_layers = anim_->layer_count(e);
         io_state.layers.reserve(n_layers);
         for (size_t li = 0; li < n_layers; ++li) {
             const animation::AnimLayer* lyr = anim_->get_layer(e, li);
@@ -1475,6 +1570,13 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                         }
                     }
                     (void)anim_->bind_entity(recreated, sk_id);
+                    if (!se.skeleton->anim_graph_uri.empty()) {
+                        const std::filesystem::path ag_path = resolve_uri_path(
+                            se.skeleton->anim_graph_uri, scene_base_dir_, assets_.asset_database());
+                        if (auto ag_res = animation::load_stanim(ag_path)) {
+                            (void)anim_->bind_anim_graph(recreated, *ag_res);
+                        }
+                    }
                     rebound_any_skeleton = true;
                 }
             }
@@ -1631,6 +1733,45 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
 
     hooks.restore_animation_state = [this](ecs::Entity e, const scene::SaveSkinnedState& sk) {
         if (!anim_) return;
+        if (animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
+            bool has_hdr = false;
+            animation::AnimGraphRuntimeSnapshot snap = ag->capture_snapshot();
+            for (const scene::SaveAnimLayerState& ls : sk.layers) {
+                if (ls.layer_index == 0x41470000u) {
+                    has_hdr = true;
+                    snap.current_state = ls.clip_index & 0xFFFFu;
+                    snap.next_state = (ls.clip_index >> 16u) & 0xFFFFu;
+                    snap.current_time_sec = ls.time_sec;
+                    snap.current_phase = ls.blend_phase;
+                    snap.next_time_sec = ls.param_1d;
+                    snap.next_phase = ls.speed;
+                    snap.transition_elapsed = ls.param_2d.x;
+                    snap.transition_duration = ls.param_2d.y;
+                    snap.in_transition = ls.playing;
+                } else if (ls.layer_index >= 0x41471000u && ls.layer_index < 0x41472000u) {
+                    const size_t li = static_cast<size_t>(ls.layer_index - 0x41471000u);
+                    if (li < snap.layers.size()) {
+                        snap.layers[li].time_sec = ls.time_sec;
+                        snap.layers[li].phase = ls.blend_phase;
+                        snap.layers[li].weight = ls.weight;
+                    }
+                } else if (ls.layer_index >= 0x41472000u && ls.layer_index < 0x41473000u) {
+                    const size_t pi = static_cast<size_t>(ls.layer_index - 0x41472000u);
+                    if (pi < snap.params.size()) {
+                        snap.params[pi].int_val = static_cast<int32_t>(ls.clip_index);
+                        snap.params[pi].float_val = ls.param_1d;
+                        snap.params[pi].bool_val = ls.playing;
+                        snap.params[pi].trigger_pending = ls.looping;
+                    }
+                }
+            }
+            if (has_hdr) {
+                ag->restore_snapshot(snap);
+            }
+            anim_->reset_pending_root_motion(e);
+            (void)anim_->evaluate_anim_graph_pose(e, world_);
+            return;
+        }
         for (const scene::SaveAnimLayerState& ls : sk.layers) {
             if (auto* lyr = anim_->get_layer(e, ls.layer_index)) {
                 lyr->clip_index = ls.clip_index;
@@ -2306,6 +2447,28 @@ Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_materia
             return std::unexpected(st.error());
         }
     }
+    return compiled;
+}
+
+Result<animation::CompiledAnimGraph> EngineRuntime::compile_and_bind_anim_graph(
+    ecs::Entity entity,
+    const animation::AnimGraph& graph) {
+    if (!anim_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "AnimationSystem not active"));
+    }
+    const auto* sm = world_.get<ecs::SkinnedMeshComponent>(entity);
+    if (!sm) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Target entity has no SkinnedMeshComponent"));
+    }
+    const animation::SkinnedMeshAsset* asset = anim_->get_skinned_asset(sm->skeleton_asset_id);
+    if (!asset || asset->skeleton.joints.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Skeleton asset not loaded for entity"));
+    }
+    auto compiled = animation::compile_anim_graph(graph, asset->skeleton, asset->clips);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    anim_->bind_compiled_anim_graph(entity, *compiled);
     return compiled;
 }
 

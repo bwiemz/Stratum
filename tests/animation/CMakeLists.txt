@@ -12,6 +12,21 @@ target_link_libraries(test_animation_cpu
 
 add_test(NAME test_animation_cpu COMMAND test_animation_cpu)
 
+add_executable(test_anim_graph
+    test_anim_graph.cpp
+)
+
+target_compile_features(test_anim_graph PRIVATE cxx_std_23)
+
+target_link_libraries(test_anim_graph
+    PRIVATE
+        stratum_animation_core
+        stratum_scene_cli
+        stratum_editor_core
+)
+
+add_test(NAME test_anim_graph COMMAND test_anim_graph)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_animation
         test_animation.cpp

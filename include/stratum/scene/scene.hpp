@@ -89,11 +89,12 @@ struct SceneMaterial {
 };
 
 struct SceneSkeleton {
-    std::string uri;
+    std::string uri{};
     uint32_t clip = 0;
     float speed = 1.0f;
     bool playing = true;
     bool looping = true;
+    std::string anim_graph_uri{};
 
     bool operator==(const SceneSkeleton&) const = default;
 };
@@ -378,6 +379,7 @@ struct EntityMap {
     std::vector<SceneResourceBinding> audio_bindings;
     std::vector<SceneResourceBinding> script_bindings;
     std::vector<SceneResourceBinding> material_graph_bindings;
+    std::vector<SceneResourceBinding> anim_graph_bindings;
 };
 
 [[nodiscard]] Result<SceneDocument> parse_stscene(std::string_view src);

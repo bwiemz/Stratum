@@ -245,6 +245,8 @@ int main(int argc, char** argv) {
     size_t save_bytes = 0u;
     size_t custom_mats = 0u;
     uint32_t custom_mat_draws = 0u;
+    size_t anim_graphs = 0u;
+    std::string anim_graph_state = "none";
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -377,9 +379,8 @@ int main(int argc, char** argv) {
                 chime_clip_id = r.audio()->register_clip("proc://checkpoint_chime", make_synth_tone(660.0f, 0.25f, 10.0f));
             }
 
-            // Configure Rank 12 Advanced Animation stack on Player:
-            //   - Layer 0: 2D BlendSpace (Idle / WalkForward / RunForward / StrafeLeft) + Root Motion
-            //   - Layer 1: Upper-body masked additive SaluteAdditive + VisorFlare morph boost
+            // Configure Rank 21 Visual Animation Graph (guardian.stanim) or fallback Rank 12 stack on Player:
+            //   - Idle <-> Patrol 2D BlendSpace (speed, strafe) + Root Motion + UpperBodySalute additive layer
             //   - 2-Bone IK (right arm -> PhysicsOrb) + 4-joint FABRIK IK (left arm -> ForgeBrazier)
             //   - Deterministic footstep AnimEvents firing 3D AudioSystem voices
             if (r.animation() && player_ent.is_valid()) {
@@ -395,85 +396,86 @@ int main(int argc, char** argv) {
                         j_el_l = skel.find_joint("ElbowL");
                         j_hd_l = skel.find_joint("HandL");
 
-                        // Attach footstep events to locomotion clips (1=Walk, 2=Run, 3=Strafe)
-                        for (uint32_t ci : {1u, 2u, 3u}) {
-                            if (ci < asset->clips.size()) {
-                                const float dur = asset->clips[ci].duration_sec;
-                                r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.25f, "footstep_l", 1.0f});
-                                r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.75f, "footstep_r", 1.0f});
+                        if (r.animation()->has_anim_graph(player_ent)) {
+                            const auto* ag = r.animation()->get_anim_graph(player_ent);
+                            if (ag->two_bone_ik_count() > 0u) ik2_idx = 0u;
+                            if (ag->fabrik_ik_count() > 0u) fabrik_idx = 0u;
+                        } else {
+                            // Legacy fallback when running custom scenes without an authored .stanim graph
+                            for (uint32_t ci : {1u, 2u, 3u}) {
+                                if (ci < asset->clips.size()) {
+                                    const float dur = asset->clips[ci].duration_sec;
+                                    r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.25f, "footstep_l", 1.0f});
+                                    r.animation()->add_clip_event(aid, ci, animation::AnimEvent{dur * 0.75f, "footstep_r", 1.0f});
+                                }
                             }
-                        }
 
-                        r.animation()->clear_layers(player_ent);
+                            r.animation()->clear_layers(player_ent);
 
-                        // Layer 0: 2D locomotion blendspace over (speed, strafe)
-                        animation::AnimLayer loco{};
-                        loco.name = "Locomotion2D";
-                        loco.source = animation::AnimLayerSource::BlendSpace2D;
-                        loco.looping = true;
-                        loco.playing = true;
-                        loco.weight = 1.0f;
-                        loco.mask = animation::BoneMask::all(1.0f);
-                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.0f, 0.0f}, 0u, 1.0f});   // Idle
-                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.45f, 0.0f}, 1u, 1.0f});  // WalkForward
-                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{1.0f, 0.0f}, 2u, 1.0f});   // RunForward
-                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, -1.0f}, 3u, 1.0f}); // StrafeLeft
-                        loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, 1.0f}, 3u, 1.0f});  // StrafeRight
-                        loco.param_2d = {0.85f, 0.0f};
-                        r.animation()->add_layer(player_ent, std::move(loco));
+                            animation::AnimLayer loco{};
+                            loco.name = "Locomotion2D";
+                            loco.source = animation::AnimLayerSource::BlendSpace2D;
+                            loco.looping = true;
+                            loco.playing = true;
+                            loco.weight = 1.0f;
+                            loco.mask = animation::BoneMask::all(1.0f);
+                            loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.0f, 0.0f}, 0u, 1.0f});
+                            loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.45f, 0.0f}, 1u, 1.0f});
+                            loco.blend_space_2d.add_sample(animation::BlendSample2D{{1.0f, 0.0f}, 2u, 1.0f});
+                            loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, -1.0f}, 3u, 1.0f});
+                            loco.blend_space_2d.add_sample(animation::BlendSample2D{{0.25f, 1.0f}, 3u, 1.0f});
+                            loco.param_2d = {0.85f, 0.0f};
+                            r.animation()->add_layer(player_ent, std::move(loco));
 
-                        // Layer 1: Upper-body masked additive layer
-                        if (j_spine >= 0 && asset->clips.size() > 4u) {
-                            animation::AnimLayer upper{};
-                            upper.name = "UpperBodySaluteAdditive";
-                            upper.source = animation::AnimLayerSource::Clip;
-                            upper.clip_index = 4u;
-                            upper.looping = true;
-                            upper.playing = true;
-                            upper.additive = true;
-                            upper.weight = 0.25f;
-                            upper.mask = animation::BoneMask::from_subtree(skel, static_cast<uint32_t>(j_spine), 1.0f);
-                            r.animation()->add_layer(player_ent, std::move(upper));
-                        }
+                            if (j_spine >= 0 && asset->clips.size() > 4u) {
+                                animation::AnimLayer upper{};
+                                upper.name = "UpperBodySaluteAdditive";
+                                upper.source = animation::AnimLayerSource::Clip;
+                                upper.clip_index = 4u;
+                                upper.looping = true;
+                                upper.playing = true;
+                                upper.additive = true;
+                                upper.weight = 0.25f;
+                                upper.mask = animation::BoneMask::from_subtree(skel, static_cast<uint32_t>(j_spine), 1.0f);
+                                r.animation()->add_layer(player_ent, std::move(upper));
+                            }
 
-                        // Enable wrap-safe root motion extraction on Root joint (index 0)
-                        r.animation()->set_root_motion_config(player_ent, animation::RootMotionConfig{
-                            .enabled = true,
-                            .root_joint_index = 0u,
-                            .extract_xz = true,
-                            .extract_y = false,
-                            .extract_yaw = true,
-                            .zero_extracted_in_pose = true
-                        });
-
-                        // Configure 2-Bone IK on right arm (ShoulderR -> ElbowR -> HandR)
-                        if (j_sh_r >= 0 && j_el_r >= 0 && j_hd_r >= 0) {
-                            ik2_idx = r.animation()->add_two_bone_ik(player_ent, animation::TwoBoneIkParams{
-                                .root_joint = static_cast<uint32_t>(j_sh_r),
-                                .mid_joint = static_cast<uint32_t>(j_el_r),
-                                .end_joint = static_cast<uint32_t>(j_hd_r),
-                                .target_pos = Vec3(0.95f, 0.72f, 0.20f),
-                                .pole_target = Vec3(0.60f, 0.55f, -0.80f),
-                                .use_pole_target = true,
-                                .weight = 1.0f
+                            r.animation()->set_root_motion_config(player_ent, animation::RootMotionConfig{
+                                .enabled = true,
+                                .root_joint_index = 0u,
+                                .extract_xz = true,
+                                .extract_y = false,
+                                .extract_yaw = true,
+                                .zero_extracted_in_pose = true
                             });
-                        }
 
-                        // Configure 4-joint FABRIK IK with cone limits on left arm chain
-                        if (j_spine >= 0 && j_sh_l >= 0 && j_el_l >= 0 && j_hd_l >= 0) {
-                            animation::FabrikIkParams fparams{};
-                            fparams.chain_joints = {
-                                static_cast<uint32_t>(j_spine),
-                                static_cast<uint32_t>(j_sh_l),
-                                static_cast<uint32_t>(j_el_l),
-                                static_cast<uint32_t>(j_hd_l)
-                            };
-                            fparams.target_pos = Vec3(-0.92f, 0.65f, 0.25f);
-                            fparams.tolerance = 1e-4f;
-                            fparams.max_iterations = 24u;
-                            fparams.weight = 0.85f;
-                            fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
-                            fabrik_idx = r.animation()->add_fabrik_ik(player_ent, std::move(fparams));
+                            if (j_sh_r >= 0 && j_el_r >= 0 && j_hd_r >= 0) {
+                                ik2_idx = r.animation()->add_two_bone_ik(player_ent, animation::TwoBoneIkParams{
+                                    .root_joint = static_cast<uint32_t>(j_sh_r),
+                                    .mid_joint = static_cast<uint32_t>(j_el_r),
+                                    .end_joint = static_cast<uint32_t>(j_hd_r),
+                                    .target_pos = Vec3(0.95f, 0.72f, 0.20f),
+                                    .pole_target = Vec3(0.60f, 0.55f, -0.80f),
+                                    .use_pole_target = true,
+                                    .weight = 1.0f
+                                });
+                            }
+
+                            if (j_spine >= 0 && j_sh_l >= 0 && j_el_l >= 0 && j_hd_l >= 0) {
+                                animation::FabrikIkParams fparams{};
+                                fparams.chain_joints = {
+                                    static_cast<uint32_t>(j_spine),
+                                    static_cast<uint32_t>(j_sh_l),
+                                    static_cast<uint32_t>(j_el_l),
+                                    static_cast<uint32_t>(j_hd_l)
+                                };
+                                fparams.target_pos = Vec3(-0.92f, 0.65f, 0.25f);
+                                fparams.tolerance = 1e-4f;
+                                fparams.max_iterations = 24u;
+                                fparams.weight = 0.85f;
+                                fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
+                                fabrik_idx = r.animation()->add_fabrik_ik(player_ent, std::move(fparams));
+                            }
                         }
 
                         // Subscribe animation events -> spatial 3D AudioSystem footsteps
@@ -648,7 +650,11 @@ int main(int argc, char** argv) {
 
             Vec3 move_vel(0.0f, -6.0f, 0.0f);
             if (r.animation() && player_ent.is_valid()) {
-                if (auto* loco = r.animation()->get_layer(player_ent, 0u)) {
+                if (auto* ag = r.animation()->get_anim_graph(player_ent)) {
+                    (void)ag->set_float("speed", desired_speed);
+                    (void)ag->set_float("strafe", desired_strafe);
+                    (void)ag->set_float("alert", checkpoint_reached ? 0.95f : 0.25f);
+                } else if (auto* loco = r.animation()->get_layer(player_ent, 0u)) {
                     loco->param_2d = {desired_speed, desired_strafe};
                 }
                 // Consume wrap-safe root motion delta extracted by AnimationSystem in this fixed tick!
@@ -696,7 +702,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (r.animation()) {
-                        if (auto* upper = r.animation()->get_layer(player_ent, 1u)) {
+                        if (auto* ag = r.animation()->get_anim_graph(player_ent)) {
+                            (void)ag->set_float("alert", 0.95f);
+                            (void)ag->set_trigger("salute");
+                        } else if (auto* upper = r.animation()->get_layer(player_ent, 1u)) {
                             upper->weight = 0.95f;
                         }
                     }
@@ -723,15 +732,20 @@ int main(int argc, char** argv) {
                             const Vec3 dir = (d > 1e-4f) ? (to_orb * (1.0f / d)) : Vec3(1.0f, 0.0f, 0.0f);
                             // Reach along exact vector toward orb inside arm envelope (max reach 0.84m -> clamp 0.72m)
                             const Vec3 target_local = sh_origin + dir * std::min(d, 0.72f);
-                            (void)r.animation()->set_two_bone_ik(player_ent, ik2_idx, animation::TwoBoneIkParams{
-                                .root_joint = static_cast<uint32_t>(j_sh_r),
-                                .mid_joint = static_cast<uint32_t>(j_el_r),
-                                .end_joint = static_cast<uint32_t>(j_hd_r),
-                                .target_pos = target_local,
-                                .pole_target = Vec3(0.50f, 0.50f, -0.90f),
-                                .use_pole_target = true,
-                                .weight = 1.0f
-                            });
+                            if (auto* ag = r.animation()->get_anim_graph(player_ent)) {
+                                (void)ag->set_two_bone_ik_target(
+                                    ik2_idx, target_local, Vec3(0.50f, 0.50f, -0.90f), 1.0f);
+                            } else {
+                                (void)r.animation()->set_two_bone_ik(player_ent, ik2_idx, animation::TwoBoneIkParams{
+                                    .root_joint = static_cast<uint32_t>(j_sh_r),
+                                    .mid_joint = static_cast<uint32_t>(j_el_r),
+                                    .end_joint = static_cast<uint32_t>(j_hd_r),
+                                    .target_pos = target_local,
+                                    .pole_target = Vec3(0.50f, 0.50f, -0.90f),
+                                    .use_pole_target = true,
+                                    .weight = 1.0f
+                                });
+                            }
                         }
                     }
                     if (fabrik_idx != SIZE_MAX && brazier_ent.is_valid()) {
@@ -742,19 +756,23 @@ int main(int argc, char** argv) {
                             const float d = length(to_br);
                             const Vec3 dir = (d > 1e-4f) ? (to_br * (1.0f / d)) : Vec3(-1.0f, 0.4f, 0.0f);
                             const Vec3 target_local = sp_origin + dir * std::min(d, 0.95f);
-                            animation::FabrikIkParams fparams{};
-                            fparams.chain_joints = {
-                                static_cast<uint32_t>(j_spine),
-                                static_cast<uint32_t>(j_sh_l),
-                                static_cast<uint32_t>(j_el_l),
-                                static_cast<uint32_t>(j_hd_l)
-                            };
-                            fparams.target_pos = target_local;
-                            fparams.tolerance = 1e-4f;
-                            fparams.max_iterations = 24u;
-                            fparams.weight = 0.85f;
-                            fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
-                            (void)r.animation()->set_fabrik_ik(player_ent, fabrik_idx, fparams);
+                            if (auto* ag = r.animation()->get_anim_graph(player_ent)) {
+                                (void)ag->set_fabrik_ik_target(fabrik_idx, target_local, 0.85f);
+                            } else {
+                                animation::FabrikIkParams fparams{};
+                                fparams.chain_joints = {
+                                    static_cast<uint32_t>(j_spine),
+                                    static_cast<uint32_t>(j_sh_l),
+                                    static_cast<uint32_t>(j_el_l),
+                                    static_cast<uint32_t>(j_hd_l)
+                                };
+                                fparams.target_pos = target_local;
+                                fparams.tolerance = 1e-4f;
+                                fparams.max_iterations = 24u;
+                                fparams.weight = 0.85f;
+                                fparams.max_cone_angles_deg = {45.0f, 75.0f, 95.0f};
+                                (void)r.animation()->set_fabrik_ik(player_ent, fabrik_idx, fparams);
+                            }
                         }
                     }
                     if (opts.no_morph) {
@@ -1133,6 +1151,10 @@ int main(int argc, char** argv) {
         }
 
         if (rt.animation() && player_ent.is_valid()) {
+            anim_graphs = rt.animation()->anim_graph_count();
+            if (const auto* ag = rt.animation()->get_anim_graph(player_ent)) {
+                anim_graph_state = std::string(ag->active_state_name());
+            }
             if (ik2_idx != SIZE_MAX) {
                 last_ik2_err = rt.animation()->last_two_bone_ik_result(player_ent, ik2_idx).final_error;
             }
@@ -1182,7 +1204,8 @@ int main(int argc, char** argv) {
         "ribbon_verts=%u | prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | "
         "terrain_chunks=%u | terrain_lods=%u | terrain_height=%.2f | "
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
-        "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | live_bytes=%llu\n",
+        "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
+        "anim_graphs=%zu | anim_graph_state=%s | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1216,6 +1239,8 @@ int main(int argc, char** argv) {
         save_bytes,
         custom_mats,
         custom_mat_draws,
+        anim_graphs,
+        anim_graph_state.c_str(),
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

@@ -1,4 +1,5 @@
 add_library(stratum_animation_core STATIC
+    anim_graph.cpp
     skeleton.cpp
     clip.cpp
     blending.cpp
@@ -24,6 +25,7 @@ target_link_libraries(stratum_animation_core
         stratum_core
         stratum_ecs
         stratum_assets
+        stratum_scene
 )
 
 if(NOT STRATUM_NO_VULKAN)

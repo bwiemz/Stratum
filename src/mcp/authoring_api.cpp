@@ -1100,6 +1100,35 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         wrap.set(field.substr(8), val);
         return parse_terrain_patch(*e.terrain, wrap);
     }
+    if (field.starts_with("skeleton.")) {
+        if (!e.skeleton) e.skeleton = scene::SceneSkeleton{};
+        const std::string_view sub = field.substr(9);
+        if (sub == "uri") {
+            if (!try_get_str(&val, e.skeleton->uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.uri"));
+            return {};
+        }
+        if (sub == "anim_graph") {
+            if (!try_get_str(&val, e.skeleton->anim_graph_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.anim_graph"));
+            return {};
+        }
+        if (sub == "clip") {
+            if (!try_get_u32(&val, e.skeleton->clip)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.clip"));
+            return {};
+        }
+        if (sub == "speed") {
+            if (!try_get_f32(&val, e.skeleton->speed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.speed"));
+            return {};
+        }
+        if (sub == "playing") {
+            if (!try_get_bool(&val, e.skeleton->playing)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.playing"));
+            return {};
+        }
+        if (sub == "looping") {
+            if (!try_get_bool(&val, e.skeleton->looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.looping"));
+            return {};
+        }
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unsupported skeleton field: " + std::string(field)));
+    }
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unsupported set field: " + std::string(field)));
 }
@@ -1115,6 +1144,7 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "particle_emitter") return e.particle_emitter.has_value();
     if (comp == "terrain") return e.terrain.has_value();
     if (comp == "skeleton") return e.skeleton.has_value();
+    if (comp == "anim_graph") return e.skeleton.has_value() && !e.skeleton->anim_graph_uri.empty();
     if (comp == "audio") return e.audio.has_value();
     if (comp == "script") return e.script.has_value();
     if (comp == "network") return e.network.has_value();
@@ -1133,7 +1163,10 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.nav_obstacle) arr.push_back("nav_obstacle");
     if (e.particle_emitter) arr.push_back("particle_emitter");
     if (e.terrain) arr.push_back("terrain");
-    if (e.skeleton) arr.push_back("skeleton");
+    if (e.skeleton) {
+        arr.push_back("skeleton");
+        if (!e.skeleton->anim_graph_uri.empty()) arr.push_back("anim_graph");
+    }
     if (e.audio) arr.push_back("audio");
     if (e.script) arr.push_back("script");
     if (e.network) arr.push_back("network");
@@ -1851,6 +1884,11 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
                     if (!try_get_str(u, sk.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.uri"));
                 } else if (const auto* u2 = opj.find("uri")) {
                     if (!try_get_str(u2, sk.uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.uri"));
+                }
+                if (const auto* ag = data.find("anim_graph")) {
+                    if (!try_get_str(ag, sk.anim_graph_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.anim_graph"));
+                } else if (const auto* ag2 = opj.find("anim_graph")) {
+                    if (!try_get_str(ag2, sk.anim_graph_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.anim_graph"));
                 }
                 if (const auto* v = data.find("clip")) {
                     if (!try_get_u32(v, sk.clip)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid skeleton.clip"));

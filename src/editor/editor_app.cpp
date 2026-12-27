@@ -579,6 +579,11 @@ Status EditorApp::enter_play_mode() {
     play_snapshot_.material_graph_path = material_graph_path_;
     play_snapshot_.material_preview_entity = material_preview_entity_;
     play_snapshot_.material_graph_loaded = material_graph_loaded_;
+    play_snapshot_.anim_graph = anim_graph_;
+    play_snapshot_.anim_graph_path = anim_graph_path_;
+    play_snapshot_.anim_preview_entity = anim_preview_entity_;
+    play_snapshot_.anim_graph_loaded = anim_graph_loaded_;
+    play_snapshot_.anim_scrub_time_sec = anim_scrub_time_sec_;
     play_snapshot_.vp_target = viewport_.target;
     play_snapshot_.vp_yaw = viewport_.yaw;
     play_snapshot_.vp_pitch = viewport_.pitch;
@@ -685,6 +690,15 @@ Status EditorApp::stop_play_mode() {
         material_graph_loaded_ = snap.material_graph_loaded;
         if (material_graph_loaded_) {
             (void)compile_and_preview_material_graph(material_graph_);
+        }
+
+        anim_graph_ = std::move(snap.anim_graph);
+        anim_graph_path_ = std::move(snap.anim_graph_path);
+        anim_preview_entity_ = std::move(snap.anim_preview_entity);
+        anim_graph_loaded_ = snap.anim_graph_loaded;
+        anim_scrub_time_sec_ = snap.anim_scrub_time_sec;
+        if (anim_graph_loaded_) {
+            (void)compile_and_preview_anim_graph(anim_graph_);
         }
     }
 
@@ -1309,6 +1323,15 @@ Status EditorApp::assign_selected_asset_to_entity() {
         case assets::AssetType::Material:
             after.material_graph_uri = assigned_uri;
             break;
+        case assets::AssetType::AnimGraph: {
+            if (!after.skeleton) {
+                status_message_ = "Entity needs a Skeleton before assigning AnimGraph";
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Target entity has no skeleton component for AnimGraph"));
+            }
+            after.skeleton->anim_graph_uri = assigned_uri;
+            break;
+        }
         default:
             status_message_ = "Cannot assign this asset type";
             return std::unexpected(make_error(ErrorCode::Unsupported,
@@ -1491,6 +1514,10 @@ void EditorApp::build_toolbar_ui() {
         set_material_editor_visible(!material_editor_visible_);
     }
     x += 78.0f;
+    if (ui_.button("tb_anim", "AnimGraph", x, 4.0f, 82.0f, 24.0f, anim_graph_editor_visible_)) {
+        set_anim_graph_editor_visible(!anim_graph_editor_visible_);
+    }
+    x += 88.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -2240,6 +2267,7 @@ void EditorApp::build_ui() {
     build_inspector_ui();
     build_asset_browser_ui();
     build_material_graph_ui();
+    build_anim_graph_ui();
     build_profiler_overlay_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
@@ -2630,6 +2658,15 @@ void EditorApp::shutdown() noexcept {
     active_material_graph_id_ = 0u;
     material_graph_canvas_.reset_view();
     material_drag_merge_token_ = 0u;
+    anim_graph_editor_visible_ = false;
+    anim_graph_loaded_ = false;
+    anim_graph_ = animation::AnimGraph{};
+    anim_graph_path_.clear();
+    anim_preview_entity_.clear();
+    active_anim_graph_id_ = 0u;
+    anim_scrub_time_sec_ = 0.0f;
+    anim_graph_canvas_.reset_view();
+    anim_drag_merge_token_ = 0u;
     initialized_ = false;
 }
 
@@ -3122,6 +3159,602 @@ void EditorApp::build_material_graph_ui() {
             scene::MaterialGraph next = material_graph_;
             next.links.erase(next.links.begin() + static_cast<ptrdiff_t>(inter.deleted_link_id - 1u));
             (void)apply_material_graph_edit(next, "Disconnect Material Wire");
+        }
+    }
+
+    ui_.end_panel();
+}
+
+void EditorApp::set_anim_graph_editor_visible(bool visible) noexcept {
+    anim_graph_editor_visible_ = visible;
+    if (visible && !anim_graph_loaded_) {
+        (void)open_anim_graph_from_selected();
+    }
+}
+
+ecs::Entity EditorApp::resolve_anim_preview_entity() const noexcept {
+    const std::string& target = anim_preview_entity_.empty() ? selected_entity_name_ : anim_preview_entity_;
+    if (!target.empty()) {
+        auto it = runtime_.entity_map().entities.find(target);
+        if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+            return it->second;
+        }
+    }
+    for (const auto& b : runtime_.entity_map().skeleton_bindings) {
+        if (runtime_.world().is_alive(b.entity)) {
+            return b.entity;
+        }
+    }
+    return ecs::Entity::null();
+}
+
+Status EditorApp::compile_and_preview_anim_graph(const animation::AnimGraph& graph) {
+    if (auto vst = animation::validate_anim_graph(graph); !vst) {
+        status_message_ = "AnimGraph invalid: " + vst.error().message;
+        return vst;
+    }
+    uint64_t next_hash = animation::compute_anim_graph_hash(graph);
+
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (ent.is_valid() && runtime_.animation()) {
+        auto compiled = runtime_.compile_and_bind_anim_graph(ent, graph);
+        if (!compiled) {
+            status_message_ = "AnimGraph compile failed: " + compiled.error().message;
+            return std::unexpected(compiled.error());
+        }
+        next_hash = compiled->graph_hash;
+        (void)runtime_.animation()->scrub_anim_graph(ent, anim_scrub_time_sec_, runtime_.world());
+    }
+    active_anim_graph_id_ = next_hash;
+    return {};
+}
+
+Status EditorApp::open_anim_graph(const std::filesystem::path& stanim_path,
+                                  std::string_view preview_entity) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    auto loaded = animation::load_stanim(stanim_path);
+    if (!loaded) {
+        status_message_ = "Failed opening .stanim: " + loaded.error().message;
+        return std::unexpected(loaded.error());
+    }
+
+    std::string next_preview_entity = preview_entity.empty() ? selected_entity_name_ : std::string(preview_entity);
+    uint64_t next_hash = animation::compute_anim_graph_hash(*loaded);
+
+    // Resolve candidate preview entity & compile/bind atomically BEFORE mutating any editor state
+    ecs::Entity ent = ecs::Entity::null();
+    if (!next_preview_entity.empty()) {
+        auto it = runtime_.entity_map().entities.find(next_preview_entity);
+        if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+            ent = it->second;
+        }
+    }
+    if (!ent.is_valid()) {
+        for (const auto& b : runtime_.entity_map().skeleton_bindings) {
+            if (runtime_.world().is_alive(b.entity)) {
+                ent = b.entity;
+                break;
+            }
+        }
+    }
+    if (ent.is_valid() && runtime_.animation()) {
+        auto compiled = runtime_.compile_and_bind_anim_graph(ent, *loaded);
+        if (!compiled) {
+            status_message_ = "AnimGraph compile failed: " + compiled.error().message;
+            return std::unexpected(compiled.error());
+        }
+        next_hash = compiled->graph_hash;
+        (void)runtime_.animation()->scrub_anim_graph(ent, 0.0f, runtime_.world());
+    }
+
+    anim_graph_ = std::move(*loaded);
+    anim_graph_path_ = stanim_path;
+    anim_preview_entity_ = std::move(next_preview_entity);
+    anim_graph_loaded_ = true;
+    anim_scrub_time_sec_ = 0.0f;
+    active_anim_graph_id_ = next_hash;
+    anim_graph_canvas_.reset_view();
+    status_message_ = "Opened anim graph: " + anim_graph_.name;
+    return {};
+}
+
+Status EditorApp::open_anim_graph_from_selected() {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    auto try_open_entity = [&](const scene::SceneEntity& se) -> std::optional<Status> {
+        if (se.skeleton && !se.skeleton->anim_graph_uri.empty()) {
+            std::filesystem::path resolved;
+            if (se.skeleton->anim_graph_uri.starts_with("asset://")) {
+                if (auto r = asset_db_.resolve_uri(se.skeleton->anim_graph_uri, scene_base_dir())) {
+                    resolved = *r;
+                }
+            } else {
+                std::string_view raw = se.skeleton->anim_graph_uri;
+                if (raw.starts_with("file://")) raw.remove_prefix(7);
+                resolved = std::filesystem::path(raw);
+                if (resolved.is_relative() && !scene_base_dir().empty()) {
+                    resolved = (scene_base_dir() / resolved).lexically_normal();
+                }
+            }
+            if (!resolved.empty()) {
+                return open_anim_graph(resolved, se.name);
+            }
+        }
+        return std::nullopt;
+    };
+
+    if (!selected_entity_name_.empty()) {
+        if (const scene::SceneEntity* se = find_doc_entity(selected_entity_name_)) {
+            if (auto st = try_open_entity(*se)) {
+                return *st;
+            }
+        }
+    }
+    for (const scene::SceneEntity& se : runtime_.scene_doc().entities) {
+        if (auto st = try_open_entity(se)) {
+            return *st;
+        }
+    }
+
+    std::string default_clip = "Idle";
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (ent.is_valid() && runtime_.animation()) {
+        if (const auto* sm = runtime_.world().get<ecs::SkinnedMeshComponent>(ent)) {
+            if (const auto* sk = runtime_.animation()->get_skinned_asset(sm->skeleton_asset_id);
+                sk && !sk->clips.empty() && !sk->clips[0].name.empty()) {
+                default_clip = sk->clips[0].name;
+            }
+        }
+    }
+
+    animation::AnimGraph candidate = animation::make_default_anim_graph(
+        selected_entity_name_.empty() ? "DefaultAnimGraph" : (selected_entity_name_ + "_Anim"),
+        default_clip);
+    uint64_t next_hash = animation::compute_anim_graph_hash(candidate);
+    if (ent.is_valid() && runtime_.animation()) {
+        auto compiled = runtime_.compile_and_bind_anim_graph(ent, candidate);
+        if (!compiled) {
+            status_message_ = "AnimGraph compile failed: " + compiled.error().message;
+            return std::unexpected(compiled.error());
+        }
+        next_hash = compiled->graph_hash;
+        (void)runtime_.animation()->scrub_anim_graph(ent, 0.0f, runtime_.world());
+    }
+
+    anim_graph_ = std::move(candidate);
+    anim_graph_path_.clear();
+    anim_preview_entity_ = selected_entity_name_;
+    anim_graph_loaded_ = true;
+    anim_scrub_time_sec_ = 0.0f;
+    active_anim_graph_id_ = next_hash;
+    anim_graph_canvas_.reset_view();
+    status_message_ = "Anim graph ready: " + anim_graph_.name;
+    return {};
+}
+
+Status EditorApp::apply_anim_graph_edit(const animation::AnimGraph& next_graph,
+                                        std::string_view label,
+                                        uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot edit anim graph during Play mode"));
+    }
+    if (auto vst = animation::validate_anim_graph(next_graph); !vst) {
+        status_message_ = "AnimGraph rejected: " + vst.error().message;
+        return vst;
+    }
+    const bool prev_loaded = anim_graph_loaded_;
+    const animation::AnimGraph prev_graph = prev_loaded ? anim_graph_ : animation::make_default_anim_graph();
+
+    auto cmd = std::make_unique<ModifyAnimGraphCommand>(
+        &anim_graph_,
+        prev_graph,
+        next_graph,
+        std::string(label),
+        merge_token,
+        [this](const animation::AnimGraph& applied) -> Status {
+            return compile_and_preview_anim_graph(applied);
+        });
+
+    auto ctx = make_command_context();
+    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+        if (!prev_loaded) {
+            anim_graph_ = animation::AnimGraph{};
+            anim_graph_loaded_ = false;
+        }
+        status_message_ = "AnimGraph edit failed: " + st.error().message;
+        return st;
+    }
+    anim_graph_loaded_ = true;
+    status_message_ = std::string(label);
+    return {};
+}
+
+Status EditorApp::save_anim_graph(const std::filesystem::path& out_path) {
+    if (!initialized_ || !anim_graph_loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No active anim graph loaded"));
+    }
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot save anim graph during Play mode"));
+    }
+    const std::filesystem::path dst = out_path.empty() ? anim_graph_path_ : out_path;
+    if (dst.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No target .stanim path specified"));
+    }
+    if (auto st = animation::save_stanim(dst, anim_graph_); !st) {
+        status_message_ = "AnimGraph save failed: " + st.error().message;
+        return st;
+    }
+    anim_graph_path_ = dst;
+    status_message_ = "Saved " + dst.filename().string();
+    return {};
+}
+
+bool EditorApp::set_anim_graph_float_param(std::string_view name, float value) noexcept {
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (!ent.is_valid() || !runtime_.animation()) return false;
+    auto* ag = runtime_.animation()->get_anim_graph(ent);
+    if (!ag || !ag->set_float(name, value)) return false;
+    if (!is_in_play_mode()) {
+        runtime_.animation()->update(runtime_.world(), 1.0f / 60.0f);
+    }
+    return true;
+}
+
+bool EditorApp::set_anim_graph_bool_param(std::string_view name, bool value) noexcept {
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (!ent.is_valid() || !runtime_.animation()) return false;
+    auto* ag = runtime_.animation()->get_anim_graph(ent);
+    if (!ag || !ag->set_bool(name, value)) return false;
+    if (!is_in_play_mode()) {
+        runtime_.animation()->update(runtime_.world(), 1.0f / 60.0f);
+    }
+    return true;
+}
+
+bool EditorApp::set_anim_graph_int_param(std::string_view name, int32_t value) noexcept {
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (!ent.is_valid() || !runtime_.animation()) return false;
+    auto* ag = runtime_.animation()->get_anim_graph(ent);
+    if (!ag || !ag->set_int(name, value)) return false;
+    if (!is_in_play_mode()) {
+        runtime_.animation()->update(runtime_.world(), 1.0f / 60.0f);
+    }
+    return true;
+}
+
+bool EditorApp::trigger_anim_graph_param(std::string_view name) noexcept {
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (!ent.is_valid() || !runtime_.animation()) return false;
+    auto* ag = runtime_.animation()->get_anim_graph(ent);
+    if (!ag || !ag->set_trigger(name)) return false;
+    if (!is_in_play_mode()) {
+        runtime_.animation()->update(runtime_.world(), 1.0f / 60.0f);
+    }
+    return true;
+}
+
+bool EditorApp::scrub_anim_graph_time(float time_sec) {
+    if (!std::isfinite(time_sec)) return false;
+    anim_scrub_time_sec_ = std::max(0.0f, time_sec);
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (!ent.is_valid() || !runtime_.animation()) return false;
+    return runtime_.animation()->scrub_anim_graph(ent, anim_scrub_time_sec_, runtime_.world());
+}
+
+std::string EditorApp::active_anim_graph_state() const {
+    const ecs::Entity ent = resolve_anim_preview_entity();
+    if (ent.is_valid() && runtime_.animation()) {
+        if (const auto* ag = runtime_.animation()->get_anim_graph(ent)) {
+            return std::string(ag->active_state_name());
+        }
+    }
+    return {};
+}
+
+void EditorApp::build_anim_graph_ui() {
+    if (!anim_graph_editor_visible_) {
+        return;
+    }
+    if (!anim_graph_loaded_) {
+        (void)open_anim_graph_from_selected();
+    }
+
+    const ecs::Entity preview_ent = resolve_anim_preview_entity();
+    animation::AnimGraphInstance* live_inst =
+        (preview_ent.is_valid() && runtime_.animation())
+            ? runtime_.animation()->get_anim_graph(preview_ent)
+            : nullptr;
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::max(320.0f, vp.w - 16.0f);
+    const float ph = std::max(210.0f, vp.h * 0.58f);
+    const float px = vp.x + 8.0f;
+    const float py = vp.y + vp.h - ph - 8.0f;
+
+    const std::string cur_state = live_inst ? std::string(live_inst->active_state_name()) : std::string("None");
+    const std::string title = std::format(
+        "Anim Graph: {} | State: {} ({}N / {}L / {}T)",
+        anim_graph_.name, cur_state,
+        anim_graph_.nodes.size(), anim_graph_.links.size(), anim_graph_.transitions.size());
+    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(20, 24, 32, 244));
+
+    const float bar_y = py + 26.0f;
+    float bx = px + 8.0f;
+    const bool locked = is_in_play_mode();
+
+    auto next_node_id = [&]() -> uint32_t {
+        uint32_t mx = 0u;
+        for (const animation::AnimGraphNode& n : anim_graph_.nodes) {
+            mx = std::max(mx, n.id);
+        }
+        return mx + 1u;
+    };
+
+    auto add_quick_node = [&](const char* id, const char* lbl, animation::AnimGraphNodeKind kind) {
+        if (ui_.button(id, lbl, bx, bar_y, 62.0f, 20.0f) && !locked) {
+            animation::AnimGraph next = anim_graph_;
+            animation::AnimGraphNode nn{};
+            nn.id = next_node_id();
+            nn.kind = kind;
+            nn.name = std::string(animation::anim_node_kind_name(kind)) + "_" + std::to_string(nn.id);
+            nn.pos = Float2{110.0f + static_cast<float>((nn.id % 5u) * 40u),
+                            70.0f + static_cast<float>((nn.id % 4u) * 35u)};
+            nn.clip_index = 0u;
+            next.nodes.push_back(std::move(nn));
+            (void)apply_anim_graph_edit(next, std::string("Add ") + lbl);
+        }
+        bx += 66.0f;
+    };
+
+    add_quick_node("ag_add_st", "+State", animation::AnimGraphNodeKind::State);
+    add_quick_node("ag_add_cl", "+Clip", animation::AnimGraphNodeKind::ClipSample);
+    add_quick_node("ag_add_mk", "+Mask", animation::AnimGraphNodeKind::LayeredMask);
+    add_quick_node("ag_add_ad", "+Add", animation::AnimGraphNodeKind::AdditiveBlend);
+    add_quick_node("ag_add_ev", "+Event", animation::AnimGraphNodeKind::EventEmit);
+    add_quick_node("ag_add_rm", "+RootM", animation::AnimGraphNodeKind::RootMotion);
+
+    if (ui_.button("ag_del_node", "-Del", bx, bar_y, 46.0f, 20.0f) && !locked &&
+        !anim_graph_canvas_.selected_nodes().empty()) {
+        animation::AnimGraph next = anim_graph_;
+        std::unordered_set<uint32_t> removed_ids;
+        for (uint32_t sid : anim_graph_canvas_.selected_nodes()) {
+            for (const animation::AnimGraphNode& n : next.nodes) {
+                if (n.id == sid && n.kind != animation::AnimGraphNodeKind::OutputPose) {
+                    removed_ids.insert(sid);
+                    break;
+                }
+            }
+        }
+        if (!removed_ids.empty()) {
+            std::erase_if(next.nodes, [&](const animation::AnimGraphNode& n) {
+                return removed_ids.contains(n.id);
+            });
+            std::erase_if(next.links, [&](const animation::AnimGraphLink& l) {
+                return removed_ids.contains(l.from_node) || removed_ids.contains(l.to_node);
+            });
+            std::erase_if(next.transitions, [&](const animation::AnimGraphTransition& t) {
+                return removed_ids.contains(t.from_state_node) || removed_ids.contains(t.to_state_node);
+            });
+            anim_graph_canvas_.clear_selection();
+            (void)apply_anim_graph_edit(next, "Delete Anim Node");
+        }
+    }
+
+    if (!anim_graph_path_.empty() && ui_.button("ag_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
+        (void)save_anim_graph();
+    }
+    if (ui_.button("ag_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
+        anim_graph_editor_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+
+    // Live parameter sliders, checkboxes, int steppers, trigger buttons & timeline scrubber
+    const float controls_h = 26.0f;
+    const float param_y = bar_y + 24.0f;
+    float sx = px + 8.0f;
+    if (live_inst) {
+        for (size_t i = 0; i < anim_graph_.params.size() && sx + 120.0f < px + pw - 210.0f; ++i) {
+            const animation::AnimGraphParam& p = anim_graph_.params[i];
+            const std::string wid = std::format("ag_param_{}", i);
+            if (p.type == animation::AnimGraphParamType::Float) {
+                float v = live_inst->get_float(p.name, p.float_val);
+                if (ui_.slider_float(wid, p.name, sx, param_y, 126.0f, 20.0f, v, -1.0f, 2.0f)) {
+                    (void)set_anim_graph_float_param(p.name, v);
+                }
+                sx += 132.0f;
+            } else if (p.type == animation::AnimGraphParamType::Bool) {
+                bool b = live_inst->get_bool(p.name, p.bool_val);
+                if (ui_.checkbox(wid, p.name, sx, param_y, 92.0f, 20.0f, b)) {
+                    (void)set_anim_graph_bool_param(p.name, b);
+                }
+                sx += 98.0f;
+            } else if (p.type == animation::AnimGraphParamType::Int) {
+                const int32_t iv = live_inst->get_int(p.name, p.int_val);
+                if (ui_.button(wid, std::format("{}:{}", p.name, iv), sx, param_y, 84.0f, 20.0f)) {
+                    (void)set_anim_graph_int_param(p.name, (iv + 1) % 4);
+                }
+                sx += 90.0f;
+            } else if (p.type == animation::AnimGraphParamType::Trigger) {
+                if (ui_.button(wid, p.name, sx, param_y, 76.0f, 20.0f, live_inst->is_trigger_pending(p.name))) {
+                    (void)trigger_anim_graph_param(p.name);
+                }
+                sx += 82.0f;
+            }
+        }
+    }
+
+    // Live timeline scrubber slider on the right of the control bar
+    float scrub_t = live_inst ? live_inst->state_time_sec() : anim_scrub_time_sec_;
+    float scrub_max = 2.0f;
+    if (live_inst && preview_ent.is_valid() && runtime_.animation()) {
+        if (const auto* sm = runtime_.world().get<ecs::SkinnedMeshComponent>(preview_ent)) {
+            if (const auto* sk = runtime_.animation()->get_skinned_asset(sm->skeleton_asset_id)) {
+                scrub_max = std::max(0.25f, live_inst->state_duration_sec(sk->clips));
+            }
+        }
+    }
+    if (ui_.slider_float("ag_scrub", "Scrub", px + pw - 204.0f, param_y, 196.0f, 20.0f, scrub_t, 0.0f, scrub_max)) {
+        (void)scrub_anim_graph_time(scrub_t);
+    }
+
+    const uint32_t active_state_nid = live_inst ? live_inst->active_state_node_id() : 0u;
+    const uint32_t next_state_nid = live_inst ? live_inst->next_state_node_id() : 0u;
+
+    auto header_color = [&](const animation::AnimGraphNode& n) -> uint32_t {
+        if (n.id == active_state_nid && n.kind == animation::AnimGraphNodeKind::State) {
+            return pack_rgba(44, 168, 92, 255); // Active state highlight
+        }
+        if (n.id == next_state_nid && n.kind == animation::AnimGraphNodeKind::State) {
+            return pack_rgba(198, 148, 42, 255); // Crossfading target highlight
+        }
+        switch (n.kind) {
+            case animation::AnimGraphNodeKind::OutputPose:    return pack_rgba(150, 56, 68, 255);
+            case animation::AnimGraphNodeKind::State:         return pack_rgba(62, 108, 168, 255);
+            case animation::AnimGraphNodeKind::BlendSpace1D:
+            case animation::AnimGraphNodeKind::BlendSpace2D:  return pack_rgba(52, 128, 132, 255);
+            case animation::AnimGraphNodeKind::TwoBoneIK:
+            case animation::AnimGraphNodeKind::FabrikIK:      return pack_rgba(138, 84, 156, 255);
+            case animation::AnimGraphNodeKind::LayeredMask:
+            case animation::AnimGraphNodeKind::AdditiveBlend: return pack_rgba(156, 102, 46, 255);
+            default:                                          return pack_rgba(68, 86, 118, 255);
+        }
+    };
+
+    std::vector<NodeGraphNodeView> node_views;
+    node_views.reserve(anim_graph_.nodes.size());
+    for (const animation::AnimGraphNode& n : anim_graph_.nodes) {
+        NodeGraphNodeView nv{};
+        nv.id = n.id;
+        nv.title = n.name;
+        nv.subtitle = std::string(animation::anim_node_kind_name(n.kind));
+        nv.pos = n.pos;
+        nv.header_color = header_color(n);
+        const auto pins = animation::describe_anim_node_pins(n.kind);
+        for (const animation::AnimGraphPinDesc& p : pins) {
+            NodeGraphPinView pv{};
+            pv.name = std::string(p.name);
+            pv.label = std::string(p.name);
+            pv.type_id = 0u;
+            pv.color = pack_rgba(135, 205, 255, 255);
+            pv.is_output = p.is_output;
+            if (p.is_output) nv.outputs.push_back(std::move(pv));
+            else nv.inputs.push_back(std::move(pv));
+        }
+        if (n.kind == animation::AnimGraphNodeKind::State) {
+            nv.inputs.push_back(NodeGraphPinView{"trans", "trans", 1u, pack_rgba(245, 195, 95, 255), false});
+            nv.outputs.push_back(NodeGraphPinView{"trans", "trans", 1u, pack_rgba(245, 195, 95, 255), true});
+        }
+        node_views.push_back(std::move(nv));
+    }
+
+    std::vector<NodeGraphLinkView> link_views;
+    link_views.reserve(anim_graph_.links.size() + anim_graph_.transitions.size());
+    const uint32_t link_count = static_cast<uint32_t>(anim_graph_.links.size());
+    for (size_t i = 0; i < anim_graph_.links.size(); ++i) {
+        const animation::AnimGraphLink& lk = anim_graph_.links[i];
+        link_views.push_back(NodeGraphLinkView{
+            static_cast<uint32_t>(i + 1u),
+            lk.from_node, lk.from_pin,
+            lk.to_node, lk.to_pin,
+            pack_rgba(135, 205, 255, 235)
+        });
+    }
+    for (size_t i = 0; i < anim_graph_.transitions.size(); ++i) {
+        const animation::AnimGraphTransition& tr = anim_graph_.transitions[i];
+        const bool is_live_tr = (tr.from_state_node == active_state_nid && tr.to_state_node == next_state_nid);
+        link_views.push_back(NodeGraphLinkView{
+            link_count + static_cast<uint32_t>(i + 1u),
+            tr.from_state_node, "trans",
+            tr.to_state_node, "trans",
+            is_live_tr ? pack_rgba(105, 245, 150, 255) : pack_rgba(245, 195, 95, 220)
+        });
+    }
+
+    NodeGraphCallbacks cbs{};
+    cbs.can_connect = [this](uint32_t from_n, std::string_view from_p,
+                             uint32_t to_n, std::string_view to_p) -> bool {
+        if (from_p == "trans" || to_p == "trans") {
+            if (from_p != "trans" || to_p != "trans" || from_n == to_n) return false;
+            animation::AnimGraph cand = anim_graph_;
+            cand.transitions.push_back(animation::AnimGraphTransition{from_n, to_n, 0.2f, true, 1.0f, {}});
+            return static_cast<bool>(animation::validate_anim_graph(cand));
+        }
+        if (animation::would_create_anim_cycle(anim_graph_, from_n, to_n)) {
+            return false;
+        }
+        animation::AnimGraph cand = anim_graph_;
+        std::erase_if(cand.links, [&](const animation::AnimGraphLink& l) {
+            return l.to_node == to_n && l.to_pin == to_p;
+        });
+        cand.links.push_back(animation::AnimGraphLink{from_n, std::string(from_p), to_n, std::string(to_p)});
+        return static_cast<bool>(animation::validate_anim_graph(cand));
+    };
+
+    const UiRect canvas_rect{px + 6.0f, bar_y + 26.0f + controls_h, pw - 12.0f, std::max(80.0f, ph - 58.0f - controls_h)};
+    const NodeGraphInteraction inter = anim_graph_canvas_.draw_and_update(
+        ui_, runtime_.input(), canvas_rect, node_views, link_views, cbs, locked);
+
+    if (!locked) {
+        if (inter.nodes_moved && !inter.moved_nodes.empty()) {
+            if (anim_drag_merge_token_ == 0u) {
+                anim_drag_merge_token_ = undo_stack_.begin_merge_group();
+            }
+            animation::AnimGraph next = anim_graph_;
+            for (const auto& [nid, new_pos] : inter.moved_nodes) {
+                for (animation::AnimGraphNode& n : next.nodes) {
+                    if (n.id == nid) {
+                        n.pos = new_pos;
+                        break;
+                    }
+                }
+            }
+            (void)apply_anim_graph_edit(next, "Move Anim Node", anim_drag_merge_token_);
+        }
+        if (inter.drag_finished) {
+            anim_drag_merge_token_ = 0u;
+            undo_stack_.end_merge_group();
+        }
+        if (inter.link_created) {
+            animation::AnimGraph next = anim_graph_;
+            if (inter.new_link_from_pin == "trans" && inter.new_link_to_pin == "trans") {
+                next.transitions.push_back(animation::AnimGraphTransition{
+                    inter.new_link_from_node, inter.new_link_to_node, 0.2f, true, 1.0f, {}
+                });
+                (void)apply_anim_graph_edit(next, "Add Anim Transition");
+            } else {
+                std::erase_if(next.links, [&](const animation::AnimGraphLink& l) {
+                    return l.to_node == inter.new_link_to_node && l.to_pin == inter.new_link_to_pin;
+                });
+                next.links.push_back(animation::AnimGraphLink{
+                    inter.new_link_from_node, inter.new_link_from_pin,
+                    inter.new_link_to_node, inter.new_link_to_pin
+                });
+                (void)apply_anim_graph_edit(next, "Connect Anim Wire");
+            }
+        } else if (inter.link_rejected) {
+            status_message_ = "Anim wire rejected (cycle or pin mismatch)";
+        } else if (inter.link_deleted && inter.deleted_link_id >= 1u) {
+            animation::AnimGraph next = anim_graph_;
+            if (inter.deleted_link_id <= link_count) {
+                next.links.erase(next.links.begin() + static_cast<ptrdiff_t>(inter.deleted_link_id - 1u));
+                (void)apply_anim_graph_edit(next, "Disconnect Anim Wire");
+            } else {
+                const uint32_t tidx = inter.deleted_link_id - link_count - 1u;
+                if (tidx < next.transitions.size()) {
+                    next.transitions.erase(next.transitions.begin() + static_cast<ptrdiff_t>(tidx));
+                    (void)apply_anim_graph_edit(next, "Remove Anim Transition");
+                }
+            }
         }
     }
 

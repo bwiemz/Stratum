@@ -6832,6 +6832,172 @@ STRATUM_TEST(chained_rank20_visual_material_citadel_demo_and_relocatable_build) 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank21_anim_graph_citadel_demo_and_relocatable_build) {
+    TempDir tmp("stratum_integ_rank21");
+
+    // 1. Live `stratum_demo` Citadel driving Guardian via `guardian.stanim` alongside Ranks 1-20!
+    const fs::path save_path = tmp.path / "citadel_r21.stsave";
+    const fs::path trace_path = tmp.path / "citadel_r21_trace.json";
+    const fs::path replay_path = tmp.path / "citadel_r21.streplay";
+    const fs::path ppm_rec = tmp.path / "citadel_r21_rec.ppm";
+    const fs::path ppm_play = tmp.path / "citadel_r21_play.ppm";
+
+    std::string out_full;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "60",
+        "--width", "640", "--height", "360",
+        "--verify-save-reload",
+        "--save-slot", save_path.string(),
+        "--profile-trace", trace_path.string()
+    }, {}, &out_full), 0);
+
+    STRATUM_EXPECT_TRUE(out_full.find("anim_graphs=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("anim_graph_state=Patrol") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("custom_mats=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("checkpoint=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("save_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("replay_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_full.find("live_bytes=0") != std::string::npos);
+    STRATUM_EXPECT_TRUE(fs::exists(save_path));
+    STRATUM_EXPECT_TRUE(fs::exists(trace_path));
+
+    // 2. Bit-exact deterministic replay check with Rank 21 guardian.stanim active
+    std::string out_rec, out_play;
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "45",
+        "--width", "640", "--height", "360",
+        "--replay-out", replay_path.string(),
+        "--dump-ppm", ppm_rec.string()
+    }, {}, &out_rec), 0);
+    STRATUM_EXPECT_EQ(run_process({
+        STRATUM_DEMO_BIN,
+        "--headless", "--frames", "45",
+        "--width", "640", "--height", "360",
+        "--replay-in", replay_path.string(),
+        "--dump-ppm", ppm_play.string()
+    }, {}, &out_play), 0);
+    STRATUM_EXPECT_TRUE(out_play.find("anim_graphs=1") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_play.find("replay_ok=true") != std::string::npos);
+    STRATUM_EXPECT_TRUE(out_play.find("live_bytes=0") != std::string::npos);
+
+    auto cmp_rep = stratum::test::compare_ppm(ppm_rec, ppm_play);
+    STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+    if (cmp_rep) {
+        STRATUM_EXPECT_NEAR(cmp_rep->ssim, 1.0, 1e-9);
+        STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+    }
+
+    // 3. Relocatable `stratum build` of Citadel packages `guardian.stanim` + `guardian.glb`,
+    //    boots cleanly in EngineRuntime from relocated dir, and drives state transition + root motion!
+    const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+    const fs::path dist_dir = tmp.path / "citadel_r21_dist";
+    const fs::path relocated_dir = tmp.path / "citadel_r21_reloc";
+    stratum::cli::BuildOptions bopts{};
+    bopts.out_dir = dist_dir;
+    bopts.cache_dir = tmp.path / "build_cache";
+    STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(demo_scene, bopts).has_value());
+
+    std::error_code ec;
+    fs::rename(dist_dir, relocated_dir, ec);
+    STRATUM_EXPECT_FALSE(ec);
+
+    bool found_stanim = false;
+    for (const auto& entry : fs::directory_iterator(relocated_dir / "assets")) {
+        if (entry.path().filename().string().ends_with(".stanim")) found_stanim = true;
+    }
+    STRATUM_EXPECT_TRUE(found_stanim);
+
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.enable_animation = true;
+        rcfg.enable_particles = true;
+        rcfg.enable_ui = false;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.scene_path = relocated_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.animation() != nullptr);
+        if (rt.animation()) {
+            STRATUM_EXPECT_EQ(rt.animation()->anim_graph_count(), 1u);
+            const stratum::ecs::Entity player = rt.entity_map().entities.at("Player");
+            auto* ag = rt.animation()->get_anim_graph(player);
+            STRATUM_EXPECT_TRUE(ag != nullptr);
+            if (ag) {
+                STRATUM_EXPECT_EQ(ag->active_state_name(), "Idle");
+                (void)ag->set_float("speed", 0.90f);
+                (void)ag->set_float("alert", 0.95f);
+                for (int f = 0; f < 16; ++f) {
+                    STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+                }
+                STRATUM_EXPECT_EQ(ag->active_state_name(), "Patrol");
+
+                // Regression #3: Save/reload MUST immediately restore AnimGraph skin matrices & morph weights before any step_frame
+                const auto saved_mats_span = rt.animation()->entity_skin_matrices(player);
+                const auto saved_morphs_span = rt.animation()->entity_morph_weights(player);
+                const std::vector<stratum::Mat4> saved_mats(saved_mats_span.begin(), saved_mats_span.end());
+                const std::vector<float> saved_morphs(saved_morphs_span.begin(), saved_morphs_span.end());
+                STRATUM_EXPECT_TRUE(!saved_mats.empty());
+                STRATUM_EXPECT_TRUE(!saved_morphs.empty());
+
+                const fs::path pose_save_path = tmp.path / "r21_pose_save.stsave";
+                STRATUM_EXPECT_TRUE(rt.save_to_slot(pose_save_path).has_value());
+
+                // Mutate to Idle with alert=0 so skin matrices and morph weights diverge significantly
+                (void)ag->set_float("speed", 0.0f);
+                (void)ag->set_float("alert", 0.0f);
+                for (int f = 0; f < 24; ++f) {
+                    STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+                }
+                STRATUM_EXPECT_EQ(ag->active_state_name(), "Idle");
+
+                // Reload save slot and check IMMEDIATELY (before step_frame!)
+                STRATUM_EXPECT_TRUE(rt.load_from_slot(pose_save_path).has_value());
+                const auto restored_mats = rt.animation()->entity_skin_matrices(player);
+                const auto restored_morphs = rt.animation()->entity_morph_weights(player);
+                STRATUM_EXPECT_EQ(restored_mats.size(), saved_mats.size());
+                STRATUM_EXPECT_EQ(restored_morphs.size(), saved_morphs.size());
+                float max_mat_diff = 0.0f;
+                for (size_t mi = 0; mi < saved_mats.size(); ++mi) {
+                    for (int c = 0; c < 4; ++c) {
+                        for (int r = 0; r < 4; ++r) {
+                            max_mat_diff = std::max(max_mat_diff, std::abs(restored_mats[mi].cols[c][r] - saved_mats[mi].cols[c][r]));
+                        }
+                    }
+                }
+                STRATUM_EXPECT_TRUE(max_mat_diff < 1e-4f);
+                for (size_t wi = 0; wi < saved_morphs.size(); ++wi) {
+                    STRATUM_EXPECT_NEAR(restored_morphs[wi], saved_morphs[wi], 1e-4f);
+                }
+            }
+
+            // Regression #2: ReconcileInPlace removing skeleton.anim_graph MUST clear stale AnimGraph & root motion config
+            stratum::scene::SceneDocument no_ag_doc = rt.scene_doc();
+            for (auto& se : no_ag_doc.entities) {
+                if (se.name == "Player" && se.skeleton) {
+                    se.skeleton->anim_graph_uri.clear();
+                }
+            }
+            const fs::path no_ag_scene = relocated_dir / "main_no_ag.stscene";
+            STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(no_ag_scene, no_ag_doc).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_transactional(
+                no_ag_scene, stratum::runtime::SceneTransitionMode::ReconcileInPlace).has_value());
+            const stratum::ecs::Entity player_after = rt.entity_map().entities.at("Player");
+            STRATUM_EXPECT_FALSE(rt.animation()->has_anim_graph(player_after));
+            STRATUM_EXPECT_EQ(rt.animation()->anim_graph_count(), 0u);
+            STRATUM_EXPECT_FALSE(rt.animation()->root_motion_config(player_after).enabled);
+        }
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

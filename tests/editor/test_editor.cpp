@@ -2881,6 +2881,165 @@ STRATUM_TEST(rank20_node_graph_canvas_interactive_wiring_box_select_and_pan_zoom
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank21_editor_anim_graph_panel_params_scrub_undo_redo_play_isolation) {
+    TempDirGuard tmp("editor_rank21_anim_graph");
+    const fs::path src_demo = fs::path(STRATUM_SOURCE_DIR) / "samples" / "stratum_demo";
+    const fs::path dst_glb = tmp.path / "assets" / "guardian.glb";
+    const fs::path dst_ag = tmp.path / "animations" / "guardian.stanim";
+    const fs::path scene_path = tmp.path / "scenes" / "anim_editor.stscene";
+    const fs::path ppm_t0 = tmp.path / "scrub_t0.ppm";
+    const fs::path ppm_t1 = tmp.path / "scrub_t1.ppm";
+
+    fs::create_directories(dst_glb.parent_path());
+    fs::create_directories(dst_ag.parent_path());
+    fs::create_directories(scene_path.parent_path());
+    fs::copy_file(src_demo / "assets" / "guardian.glb", dst_glb, fs::copy_options::overwrite_existing);
+    fs::copy_file(src_demo / "animations" / "guardian.stanim", dst_ag, fs::copy_options::overwrite_existing);
+
+    write_text(scene_path, R"stscene(
+scene "Rank21AnimEditor" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.20, 0.22, 0.26] }
+  camera "MainCam" { pos: [0, 1.4, 3.8], look_at: [0, 1.0, 0] }
+  light "Sun" { type: directional, dir: [-0.35, -0.95, -0.25], intensity: 2.8 }
+  entity "Guardian" {
+    pos: [0.0, 0.0, 0.0]
+    skeleton: { uri: "../assets/guardian.glb", anim_graph: "../animations/guardian.stanim", clip: 0, speed: 1.0, playing: true, looping: true }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 540;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.viewport().yaw = 0.0f;
+        app.viewport().pitch = 0.12f;
+        app.viewport().distance = 3.8f;
+        app.viewport().target = Vec3(0.0f, 1.0f, 0.0f);
+        app.select_entity("Guardian");
+
+        // 1. Open AnimGraph panel (reusing NodeGraphCanvas)
+        app.set_anim_graph_editor_visible(true);
+        STRATUM_EXPECT_TRUE(app.is_anim_graph_editor_visible());
+        STRATUM_EXPECT_TRUE(app.has_anim_graph());
+        STRATUM_EXPECT_EQ(app.anim_graph().name, "GuardianLocomotion");
+        const uint64_t hash_init = app.active_anim_graph_id();
+        STRATUM_EXPECT_TRUE(hash_init != 0ULL);
+
+        // 2. Drive live parameters & verify active state transition Idle -> Patrol -> Idle
+        STRATUM_EXPECT_EQ(app.active_anim_graph_state(), "Idle");
+        STRATUM_EXPECT_TRUE(app.set_anim_graph_float_param("speed", 0.90f));
+        for (int i = 0; i < 6; ++i) {
+            STRATUM_EXPECT_TRUE(app.set_anim_graph_float_param("speed", 0.90f));
+        }
+        STRATUM_EXPECT_EQ(app.active_anim_graph_state(), "Patrol");
+        STRATUM_EXPECT_TRUE(app.trigger_anim_graph_param("salute"));
+
+        // 3. Live timeline scrubbing updates pose & rendered viewport + panel UI
+        STRATUM_EXPECT_TRUE(app.scrub_anim_graph_time(0.0f));
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_t0).has_value());
+
+        STRATUM_EXPECT_TRUE(app.scrub_anim_graph_time(0.45f));
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_t1).has_value());
+
+        auto cmp_scrub = stratum::test::compare_ppm(ppm_t0, ppm_t1);
+        STRATUM_EXPECT_TRUE(cmp_scrub.has_value());
+        if (cmp_scrub) {
+            STRATUM_EXPECT_TRUE(cmp_scrub->ssim < 0.9999);
+        }
+
+        // 4. Graph edit via ModifyAnimGraphCommand + cyclic rejection + Play/Stop isolation + Undo/Redo
+        animation::AnimGraph edited = app.anim_graph();
+        animation::AnimGraphNode extra_st{};
+        extra_st.id = 20u;
+        extra_st.kind = animation::AnimGraphNodeKind::State;
+        extra_st.name = "Victory";
+        extra_st.pos = {240.0f, 480.0f};
+        extra_st.clip_name = "SaluteAdditive";
+        edited.nodes.push_back(extra_st);
+        STRATUM_EXPECT_TRUE(app.apply_anim_graph_edit(edited, "Add Victory State").has_value());
+        const uint64_t hash_edited = app.active_anim_graph_id();
+        STRATUM_EXPECT_TRUE(hash_edited != hash_init);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Cyclic pose link rejected cleanly
+        animation::AnimGraph bad_cyc = app.anim_graph();
+        bad_cyc.links.push_back({10u, "pose", 6u, "base"});
+        STRATUM_EXPECT_FALSE(app.apply_anim_graph_edit(bad_cyc, "Bad Cycle").has_value());
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Regression #4a: Compile-time rejected edit (unknown bone) preserves BOTH anim_graph() and active_anim_graph_id()
+        animation::AnimGraph bad_bone_edit = app.anim_graph();
+        for (auto& n : bad_bone_edit.nodes) {
+            if (n.kind == animation::AnimGraphNodeKind::TwoBoneIK) {
+                n.end_bone = "DragonTail";
+                break;
+            }
+        }
+        STRATUM_EXPECT_FALSE(app.apply_anim_graph_edit(bad_bone_edit, "Bad Bone").has_value());
+        STRATUM_EXPECT_EQ(app.anim_graph(), edited);
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+
+        // Regression #4b: open_anim_graph failing compile (valid .stanim with unknown bone) leaves prior editor state untouched
+        animation::AnimGraph bad_bone_file = app.anim_graph();
+        bad_bone_file.name = "BadBoneGraph";
+        for (auto& n : bad_bone_file.nodes) {
+            if (n.kind == animation::AnimGraphNodeKind::TwoBoneIK) {
+                n.end_bone = "DragonTail";
+                break;
+            }
+        }
+        const fs::path bad_bone_path = tmp.path / "animations" / "bad_bone.stanim";
+        STRATUM_EXPECT_TRUE(animation::save_stanim(bad_bone_path, bad_bone_file).has_value());
+        const fs::path prev_path = app.anim_graph_path();
+        STRATUM_EXPECT_FALSE(app.open_anim_graph(bad_bone_path, "Player").has_value());
+        STRATUM_EXPECT_EQ(app.anim_graph().name, "GuardianLocomotion");
+        STRATUM_EXPECT_EQ(app.anim_graph(), edited);
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.anim_graph_path(), prev_path);
+        STRATUM_EXPECT_EQ(app.anim_graph_path().lexically_normal(), dst_ag.lexically_normal());
+
+        // Play/Stop isolation
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_anim_graph_edit(edited, "Blocked").has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_edited);
+
+        // Undo / Redo exact restore
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_init);
+        STRATUM_EXPECT_EQ(app.anim_graph().nodes.size(), 11u);
+
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(app.active_anim_graph_id(), hash_edited);
+        STRATUM_EXPECT_EQ(app.anim_graph().nodes.size(), 12u);
+
+        // Save .stanim atomically & verify disk roundtrip
+        STRATUM_EXPECT_TRUE(app.save_anim_graph().has_value());
+        auto on_disk = animation::load_stanim(dst_ag);
+        STRATUM_EXPECT_TRUE(on_disk.has_value());
+        if (on_disk) {
+            STRATUM_EXPECT_EQ(*on_disk, app.anim_graph());
+        }
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

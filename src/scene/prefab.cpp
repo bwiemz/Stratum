@@ -77,6 +77,7 @@ void rebase_entity_uris(SceneEntity& e,
     }
     if (e.skeleton) {
         e.skeleton->uri = rebase_relative_uri(e.skeleton->uri, from_dir, to_dir);
+        e.skeleton->anim_graph_uri = rebase_relative_uri(e.skeleton->anim_graph_uri, from_dir, to_dir);
     }
     if (e.audio) {
         e.audio->uri = rebase_relative_uri(e.audio->uri, from_dir, to_dir);
@@ -820,10 +821,12 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
              ov.field_path == "audio.uri" ||
              ov.field_path == "script.uri" ||
              ov.field_path == "skeleton.uri" ||
+             ov.field_path == "skeleton.anim_graph" ||
              ov.field_path == "particle_emitter.texture_uri")) {
             add_dep(ov.value.string_val);
         } else if (ov.value.is_object()) {
             if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -894,6 +897,10 @@ Status apply_prefab_override(SceneEntity& entity,
         }
         if (fp == "skeleton") {
             entity.skeleton.reset();
+            return {};
+        }
+        if (fp == "skeleton.anim_graph") {
+            if (entity.skeleton) entity.skeleton->anim_graph_uri.clear();
             return {};
         }
         if (fp == "network") {
@@ -1469,6 +1476,11 @@ Status apply_prefab_override(SceneEntity& entity,
         if (sub == "uri") {
             if (!ov.value.is_string()) return std::unexpected(make_error(ErrorCode::ValidationError, "Expected string skeleton.uri"));
             entity.skeleton->uri = maybe_rebase(ov.value.string_val);
+            return {};
+        }
+        if (sub == "anim_graph") {
+            if (!ov.value.is_string()) return std::unexpected(make_error(ErrorCode::ValidationError, "Expected string skeleton.anim_graph"));
+            entity.skeleton->anim_graph_uri = maybe_rebase(ov.value.string_val);
             return {};
         }
         if (sub == "clip" && ov.value.is_number()) {

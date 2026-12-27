@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/animation/anim_graph.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
@@ -237,6 +238,35 @@ public:
     [[nodiscard]] NodeGraphCanvas& material_graph_canvas() noexcept { return material_graph_canvas_; }
     [[nodiscard]] const NodeGraphCanvas& material_graph_canvas() const noexcept { return material_graph_canvas_; }
 
+    // Rank 21 Visual Animation Graph Editor Panel (reusing NodeGraphCanvas; toggleable via [AnimGraph] or API)
+    void set_anim_graph_editor_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_anim_graph_editor_visible() const noexcept { return anim_graph_editor_visible_; }
+    [[nodiscard]] Status open_anim_graph(const std::filesystem::path& stanim_path,
+                                         std::string_view preview_entity = {});
+    [[nodiscard]] Status open_anim_graph_from_selected();
+    [[nodiscard]] Status apply_anim_graph_edit(const animation::AnimGraph& next_graph,
+                                               std::string_view label = "Edit Anim Graph",
+                                               uint64_t merge_token = 0u);
+    [[nodiscard]] Status save_anim_graph(const std::filesystem::path& out_path = {});
+    bool set_anim_graph_float_param(std::string_view name, float value) noexcept;
+    bool set_anim_graph_bool_param(std::string_view name, bool value) noexcept;
+    bool set_anim_graph_int_param(std::string_view name, int32_t value) noexcept;
+    bool trigger_anim_graph_param(std::string_view name) noexcept;
+    bool scrub_anim_graph_time(float time_sec);
+    [[nodiscard]] const animation::AnimGraph& anim_graph() const noexcept { return anim_graph_; }
+    [[nodiscard]] bool has_anim_graph() const noexcept { return anim_graph_loaded_; }
+    [[nodiscard]] uint64_t active_anim_graph_id() const noexcept { return active_anim_graph_id_; }
+    [[nodiscard]] std::string active_anim_graph_state() const;
+    [[nodiscard]] const std::filesystem::path& anim_graph_path() const noexcept {
+        return anim_graph_path_;
+    }
+    [[nodiscard]] const std::string& anim_preview_entity_name() const noexcept {
+        return anim_preview_entity_;
+    }
+    [[nodiscard]] float anim_scrub_time_sec() const noexcept { return anim_scrub_time_sec_; }
+    [[nodiscard]] NodeGraphCanvas& anim_graph_canvas() noexcept { return anim_graph_canvas_; }
+    [[nodiscard]] const NodeGraphCanvas& anim_graph_canvas() const noexcept { return anim_graph_canvas_; }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -245,6 +275,11 @@ private:
         std::filesystem::path material_graph_path;
         std::string material_preview_entity;
         bool material_graph_loaded = false;
+        animation::AnimGraph anim_graph{};
+        std::filesystem::path anim_graph_path;
+        std::string anim_preview_entity;
+        bool anim_graph_loaded = false;
+        float anim_scrub_time_sec = 0.0f;
         std::vector<std::string> selected_names;
         std::string primary_selected;
         Vec3 vp_target{0.0f, 0.0f, 0.0f};
@@ -284,6 +319,9 @@ private:
     void build_profiler_overlay_ui();
     void build_material_graph_ui();
     [[nodiscard]] Status compile_and_preview_material_graph(const scene::MaterialGraph& graph);
+    void build_anim_graph_ui();
+    [[nodiscard]] Status compile_and_preview_anim_graph(const animation::AnimGraph& graph);
+    [[nodiscard]] ecs::Entity resolve_anim_preview_entity() const noexcept;
     void handle_shortcuts();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
@@ -359,6 +397,17 @@ private:
     uint64_t active_material_graph_id_ = 0u;
     NodeGraphCanvas material_graph_canvas_{};
     uint64_t material_drag_merge_token_ = 0u;
+
+    // Rank 21 Visual Animation Graph Editor state (reuses NodeGraphCanvas)
+    bool anim_graph_editor_visible_ = false;
+    bool anim_graph_loaded_ = false;
+    animation::AnimGraph anim_graph_{};
+    std::filesystem::path anim_graph_path_;
+    std::string anim_preview_entity_;
+    uint64_t active_anim_graph_id_ = 0u;
+    float anim_scrub_time_sec_ = 0.0f;
+    NodeGraphCanvas anim_graph_canvas_{};
+    uint64_t anim_drag_merge_token_ = 0u;
 
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;

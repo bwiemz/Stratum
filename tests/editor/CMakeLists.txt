@@ -21,5 +21,10 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_editor
     )
 
+    target_compile_definitions(test_editor
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+
     add_test(NAME test_editor COMMAND test_editor)
 endif()

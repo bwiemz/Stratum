@@ -14,6 +14,7 @@ target_compile_features(stratum_editor_core PUBLIC cxx_std_23)
 target_link_libraries(stratum_editor_core
     PUBLIC
         stratum_scene
+        stratum_animation_core
 )
 
 if(NOT STRATUM_NO_VULKAN)

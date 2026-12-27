@@ -1,0 +1,12 @@
+{
+  "meta_version": 1,
+  "uuid": "bb53ba24-f5d8-4933-a6bc-10c6159852e6",
+  "source_path": "animations/guardian.stanim",
+  "asset_type": "anim_graph",
+  "content_hash": "e875068a6115a437",
+  "settings_hash": "af63c74c8601c8dd",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": []
+}

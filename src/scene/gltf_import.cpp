@@ -579,7 +579,8 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
                             .clip = 0u,
                             .speed = 1.0f,
                             .playing = true,
-                            .looping = true
+                            .looping = true,
+                            .anim_graph_uri = {}
                         };
                     }
                     entities.push_back(std::move(ent));
@@ -608,7 +609,8 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
                                 .clip = 0u,
                                 .speed = 1.0f,
                                 .playing = true,
-                                .looping = true
+                                .looping = true,
+                                .anim_graph_uri = {}
                             };
                         }
                         entities.push_back(std::move(sub));
