@@ -53,6 +53,7 @@ enum class AssetType : uint8_t {
     Material = 9,
     AnimGraph = 10,
     BehaviorTree = 11,
+    Sequence = 12,
 };
 
 enum class TextureCompression : uint8_t {

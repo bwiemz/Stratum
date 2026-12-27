@@ -1288,4 +1288,58 @@ bool ModifyAnimGraphCommand::try_merge(const IEditorCommand& next) {
     return true;
 }
 
+// --- ModifySequenceCommand ---
+
+ModifySequenceCommand::ModifySequenceCommand(scene::SequenceDocument* target_seq,
+                                             scene::SequenceDocument before,
+                                             scene::SequenceDocument after,
+                                             std::string action_label,
+                                             uint64_t merge_token,
+                                             ApplyCallback on_apply)
+    : target_seq_(target_seq),
+      before_(std::move(before)),
+      after_(std::move(after)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token),
+      on_apply_(std::move(on_apply)) {}
+
+Status ModifySequenceCommand::apply_sequence(const scene::SequenceDocument& candidate) const {
+    if (!target_seq_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "ModifySequenceCommand has null target sequence"));
+    }
+    if (auto vst = scene::validate_sequence(candidate); !vst) {
+        return vst;
+    }
+    scene::SequenceDocument previous = *target_seq_;
+    *target_seq_ = candidate;
+    if (on_apply_) {
+        if (auto st = on_apply_(*target_seq_); !st) {
+            *target_seq_ = std::move(previous);
+            return st;
+        }
+    }
+    return {};
+}
+
+Status ModifySequenceCommand::execute(EditorCommandContext& /*ctx*/) {
+    return apply_sequence(after_);
+}
+
+Status ModifySequenceCommand::undo(EditorCommandContext& /*ctx*/) {
+    return apply_sequence(before_);
+}
+
+bool ModifySequenceCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const ModifySequenceCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_ || other->target_seq_ != target_seq_) {
+        return false;
+    }
+    after_ = other->after_;
+    return true;
+}
+
 } // namespace stratum::editor

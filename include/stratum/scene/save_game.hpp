@@ -43,6 +43,7 @@ inline constexpr uint32_t kMaxSaveStreamCells = 65536u;
 inline constexpr uint32_t kMaxSaveBlackboardEntries = 1024u;
 inline constexpr uint32_t kMaxSaveBtMemory = 1024u;
 inline constexpr uint32_t kMaxSaveAiMemories = 256u;
+inline constexpr uint32_t kMaxSaveSequenceCameras = 64u;
 
 enum class SaveFormat : uint8_t {
     Binary = 0, // Compact binary `.stsave`
@@ -341,6 +342,36 @@ struct SaveEntitySnapshot {
     bool operator==(const SaveEntitySnapshot&) const = default;
 };
 
+struct SaveSequenceCameraBackup {
+    std::string name;
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{Quat::identity()};
+    Float3 scale{1.0f, 1.0f, 1.0f};
+    float fov_y_deg = 60.0f;
+    float near_z = 0.1f;
+    float far_z = 500.0f;
+    bool primary = false;
+
+    bool operator==(const SaveSequenceCameraBackup&) const = default;
+};
+
+struct SaveSequenceState {
+    std::string sequence_uri;
+    std::string sequence_name;
+    float time_sec = 0.0f;
+    float playback_rate = 1.0f;
+    bool playing = false;
+    bool paused = false;
+    bool loop = false;
+    bool start_cues_fired = false;
+    bool camera_overridden = false;
+    bool camera_restored = false;
+    uint32_t cues_fired_total = 0u;
+    std::vector<SaveSequenceCameraBackup> camera_backups;
+
+    bool operator==(const SaveSequenceState&) const = default;
+};
+
 struct SaveWorldMeta {
     std::string scene_uri;
     uint32_t scene_schema_version = kCurrentSceneSchemaVersion;
@@ -356,6 +387,7 @@ struct SaveWorldMeta {
     bool has_streaming_source = false;
     Float3 streaming_source_pos{0.0f, 0.0f, 0.0f};
     std::vector<GridCoord> loaded_stream_cells;
+    std::optional<SaveSequenceState> active_sequence;
 
     bool operator==(const SaveWorldMeta&) const = default;
 };
@@ -425,6 +457,7 @@ struct SaveCaptureContext {
     bool has_streaming_source = false;
     Float3 streaming_source_pos{0.0f, 0.0f, 0.0f};
     std::vector<GridCoord> loaded_stream_cells;
+    std::optional<SaveSequenceState> active_sequence;
     const std::vector<EntityId>* base_scene_entity_ids = nullptr;
     SaveCustomBag custom_bag{};
 };

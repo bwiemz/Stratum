@@ -279,6 +279,29 @@ public:
     [[nodiscard]] NodeGraphCanvas& anim_graph_canvas() noexcept { return anim_graph_canvas_; }
     [[nodiscard]] const NodeGraphCanvas& anim_graph_canvas() const noexcept { return anim_graph_canvas_; }
 
+    // Rank 24 Cinematic Timeline Scrubber Panel (toggleable via [Timeline] toolbar button or API)
+    void set_timeline_editor_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_timeline_editor_visible() const noexcept { return timeline_editor_visible_; }
+    [[nodiscard]] Status open_sequence(const std::filesystem::path& stseq_path);
+    [[nodiscard]] Status open_sequence_from_scene();
+    [[nodiscard]] Status apply_sequence_edit(const scene::SequenceDocument& next_seq,
+                                             std::string_view label = "Edit Sequence",
+                                             uint64_t merge_token = 0u);
+    [[nodiscard]] Status save_sequence(const std::filesystem::path& out_path = {});
+    [[nodiscard]] Status scrub_sequence_time(float time_sec);
+    [[nodiscard]] Status play_sequence(bool restart_from_zero = false);
+    void pause_sequence() noexcept;
+    void stop_sequence() noexcept;
+    [[nodiscard]] const scene::SequenceDocument& timeline_sequence() const noexcept {
+        return timeline_sequence_;
+    }
+    [[nodiscard]] bool has_timeline_sequence() const noexcept { return timeline_loaded_; }
+    [[nodiscard]] const std::filesystem::path& timeline_sequence_path() const noexcept {
+        return timeline_path_;
+    }
+    [[nodiscard]] float timeline_scrub_time_sec() const noexcept { return timeline_scrub_time_sec_; }
+    [[nodiscard]] bool is_timeline_playing() const noexcept { return timeline_preview_playing_; }
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -293,6 +316,10 @@ private:
         std::string anim_preview_entity;
         bool anim_graph_loaded = false;
         float anim_scrub_time_sec = 0.0f;
+        scene::SequenceDocument timeline_sequence{};
+        std::filesystem::path timeline_path;
+        bool timeline_loaded = false;
+        float timeline_scrub_time_sec = 0.0f;
         std::vector<std::string> selected_names;
         std::string primary_selected;
         Vec3 vp_target{0.0f, 0.0f, 0.0f};
@@ -335,6 +362,8 @@ private:
     void build_anim_graph_ui();
     [[nodiscard]] Status compile_and_preview_anim_graph(const animation::AnimGraph& graph);
     [[nodiscard]] ecs::Entity resolve_anim_preview_entity() const noexcept;
+    void build_timeline_ui();
+    [[nodiscard]] Status sync_timeline_to_runtime(bool preserve_scrub_pose);
     void handle_shortcuts();
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
@@ -422,6 +451,14 @@ private:
     float anim_scrub_time_sec_ = 0.0f;
     NodeGraphCanvas anim_graph_canvas_{};
     uint64_t anim_drag_merge_token_ = 0u;
+
+    // Rank 24 Cinematic Timeline Scrubber Panel state
+    bool timeline_editor_visible_ = false;
+    bool timeline_loaded_ = false;
+    bool timeline_preview_playing_ = false;
+    scene::SequenceDocument timeline_sequence_{};
+    std::filesystem::path timeline_path_;
+    float timeline_scrub_time_sec_ = 0.0f;
 
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;

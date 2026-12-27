@@ -8,6 +8,7 @@ add_library(stratum_scene STATIC
     scene_builder.cpp
     scene_migration.cpp
     scene_transaction.cpp
+    sequence.cpp
     world_partition.cpp
 )
 

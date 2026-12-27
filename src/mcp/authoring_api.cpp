@@ -4073,6 +4073,39 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         out.set("streaming", std::move(sj));
     }
 
+    {
+        JsonValue qj = JsonValue::make_object();
+        const bool qloaded = (sequence_player_ != nullptr && sequence_player_->is_loaded());
+        qj.set("loaded", qloaded);
+        qj.set("active", qloaded && sequence_player_->is_active());
+        if (qloaded) {
+            qj.set("name", sequence_player_->document().name);
+            qj.set("uri", sequence_player_->source_uri());
+            qj.set("time_sec", static_cast<double>(sequence_player_->time_sec()));
+            qj.set("duration_sec", static_cast<double>(sequence_player_->duration_sec()));
+            qj.set("playing", sequence_player_->is_playing());
+            qj.set("paused", sequence_player_->is_paused());
+            qj.set("loop", sequence_player_->loop());
+            qj.set("playback_rate", static_cast<double>(sequence_player_->playback_rate()));
+            qj.set("camera_overridden", sequence_player_->camera_overridden());
+            qj.set("camera_restored", sequence_player_->camera_restored());
+            qj.set("cues_fired", sequence_player_->cues_fired_total());
+        } else {
+            qj.set("name", std::string());
+            qj.set("uri", std::string());
+            qj.set("time_sec", 0.0);
+            qj.set("duration_sec", 0.0);
+            qj.set("playing", false);
+            qj.set("paused", false);
+            qj.set("loop", false);
+            qj.set("playback_rate", 1.0);
+            qj.set("camera_overridden", false);
+            qj.set("camera_restored", false);
+            qj.set("cues_fired", uint32_t{0u});
+        }
+        out.set("sequence", std::move(qj));
+    }
+
     return out;
 }
 

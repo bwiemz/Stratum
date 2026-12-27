@@ -18,11 +18,13 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/sequence_player.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
+#include "stratum/scene/sequence.hpp"
 #include "stratum/scene/world_partition.hpp"
 #include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
@@ -234,6 +236,22 @@ public:
         ecs::Entity entity,
         const animation::AnimGraph& graph);
 
+    // Rank 24 Cinematic Timeline & Sequencing (.stseq)
+    [[nodiscard]] Status load_sequence(const std::filesystem::path& seq_path,
+                                       std::string source_uri = {});
+    [[nodiscard]] Status load_sequence_document(const scene::SequenceDocument& doc,
+                                                std::string source_uri = {});
+    [[nodiscard]] Status play_sequence(bool restart_from_zero = true);
+    void pause_sequence() noexcept { sequence_player_.pause(); }
+    void resume_sequence() noexcept { sequence_player_.resume(); }
+    void stop_sequence() noexcept;
+    [[nodiscard]] Status seek_sequence(float time_sec, bool fire_cues = false);
+    void set_sequence_event_callback(std::function<void(const scene::EventCueKey&)> cb) noexcept {
+        sequence_event_callback_ = std::move(cb);
+    }
+    [[nodiscard]] SequencePlayer& sequence_player() noexcept { return sequence_player_; }
+    [[nodiscard]] const SequencePlayer& sequence_player() const noexcept { return sequence_player_; }
+
     [[nodiscard]] animation::AnimationSystem* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystem* animation() const noexcept { return anim_.get(); }
     [[nodiscard]] ai::AiSystem* ai() noexcept { return ai_.get(); }
@@ -288,6 +306,7 @@ private:
     [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
         const scene::SaveGameData& save,
         scene::SaveCustomBag* out_custom_bag);
+    void wire_sequence_callbacks();
 
     RuntimeConfig config_{};
     RuntimeHooks hooks_{};
@@ -318,6 +337,8 @@ private:
     std::unique_ptr<ui::UiContext> ui_;
     std::unique_ptr<ui::UiRenderer> ui_renderer_;
     std::unique_ptr<WorldStreamer> streamer_;
+    SequencePlayer sequence_player_{};
+    std::function<void(const scene::EventCueKey&)> sequence_event_callback_;
     uint32_t ui_overlay_handle_ = 0u;
 
     scene::SceneDocument scene_doc_{};
@@ -325,6 +346,7 @@ private:
     std::vector<scene::EntityId> base_scene_entity_ids_;
     std::filesystem::path scene_path_;
     std::filesystem::path scene_base_dir_;
+    std::filesystem::path sequence_base_dir_;
     PendingSceneTransition pending_transition_{};
     uint64_t rng_seed_ = 0;
 

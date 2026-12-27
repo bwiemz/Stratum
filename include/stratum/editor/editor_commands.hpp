@@ -7,6 +7,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/sequence.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_brush.hpp"
 
@@ -461,6 +462,37 @@ private:
     animation::AnimGraph* target_graph_ = nullptr;
     animation::AnimGraph before_{};
     animation::AnimGraph after_{};
+    std::string label_;
+    uint64_t merge_token_ = 0u;
+    ApplyCallback on_apply_;
+};
+
+// Rank 24 Cinematic Timeline Sequence undoable command (pure-CPU testable in stratum_editor_core).
+// Validates the target SequenceDocument (monotonic non-negative times, finite bounds) before mutating.
+class ModifySequenceCommand final : public IEditorCommand {
+public:
+    using ApplyCallback = std::function<Status(const scene::SequenceDocument&)>;
+
+    ModifySequenceCommand(scene::SequenceDocument* target_seq,
+                          scene::SequenceDocument before,
+                          scene::SequenceDocument after,
+                          std::string action_label = "Edit Sequence",
+                          uint64_t merge_token = 0u,
+                          ApplyCallback on_apply = {});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const scene::SequenceDocument& before() const noexcept { return before_; }
+    [[nodiscard]] const scene::SequenceDocument& after() const noexcept { return after_; }
+
+private:
+    [[nodiscard]] Status apply_sequence(const scene::SequenceDocument& candidate) const;
+
+    scene::SequenceDocument* target_seq_ = nullptr;
+    scene::SequenceDocument before_{};
+    scene::SequenceDocument after_{};
     std::string label_;
     uint64_t merge_token_ = 0u;
     ApplyCallback on_apply_;

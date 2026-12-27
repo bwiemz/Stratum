@@ -49,6 +49,7 @@ struct DemoOptions {
     bool no_foliage = false;
     bool no_streaming = false;
     bool no_custom_mat = false;
+    bool no_intro = false;
     bool verify_save_reload = false;
     bool frames_specified = false;
     uint32_t frames = 0;
@@ -84,6 +85,7 @@ void print_usage(const char* argv0) {
                  "  --no-foliage          Disable Rank 23 procedural instanced foliage for A/B comparison\n"
                  "  --no-streaming        Disable Rank 18 outer Citadel outpost world streaming for A/B comparison\n"
                  "  --no-custom-mat       Disable Rank 20 custom .stmat shader pipelines for A/B comparison\n"
+                 "  --no-intro            Disable Rank 24 Citadel intro cinematic sequence for A/B comparison\n"
                  "  --help                Show this help text\n",
                  argv0);
 }
@@ -125,6 +127,8 @@ bool parse_cli(int argc, char** argv, DemoOptions& opts, bool& help_requested) {
             opts.no_streaming = true;
         } else if (arg == "--no-custom-mat") {
             opts.no_custom_mat = true;
+        } else if (arg == "--no-intro") {
+            opts.no_intro = true;
         } else if (arg == "--verify-save-reload") {
             opts.verify_save_reload = true;
         } else if (arg == "--frames" && i + 1 < argc) {
@@ -257,6 +261,8 @@ int main(int argc, char** argv) {
     size_t ai_agents = 0u;
     size_t ai_alerts = 0u;
     uint64_t ai_stimuli = 0u;
+    uint32_t seq_cues = 0u;
+    bool seq_cam_restored = false;
     int64_t relic_score = 0;
     double hero_hp = 100.0;
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -389,10 +395,11 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Register procedural spatial 3D footstep + checkpoint audio clips
+            // Register procedural spatial 3D footstep + checkpoint + intro horn audio clips
             if (r.audio() && r.audio()->is_initialized()) {
                 footstep_clip_id = r.audio()->register_clip("proc://footstep_armored", make_synth_tone(125.0f, 0.12f, 24.0f));
                 chime_clip_id = r.audio()->register_clip("proc://checkpoint_chime", make_synth_tone(660.0f, 0.25f, 10.0f));
+                (void)r.audio()->register_clip("proc://intro_horn", make_synth_tone(220.0f, 0.32f, 5.5f));
             }
 
             // Configure Rank 21 Visual Animation Graph (guardian.stanim) or fallback Rank 12 stack on Player:
@@ -649,6 +656,39 @@ int main(int argc, char** argv) {
                     n->style.fill_color = ui::UiColor::from_rgba8(60, 220, 140, 255);
                 }
             }
+
+            // Rank 24 Citadel Intro Cinematic Sequence (catmull-rom overlook -> Guardian cut -> cues -> camera handoff)
+            if (!opts.no_intro && !r.scene_doc().settings.intro_sequence.empty()) {
+                std::error_code sqec;
+                std::filesystem::path seq_path = scene_path.parent_path() / r.scene_doc().settings.intro_sequence;
+                if (!std::filesystem::exists(seq_path, sqec)) {
+                    seq_path = std::filesystem::path(r.scene_doc().settings.intro_sequence);
+                }
+#ifdef STRATUM_DEMO_ROOT_DIR
+                if (!std::filesystem::exists(seq_path, sqec)) {
+                    seq_path = std::filesystem::path(STRATUM_DEMO_ROOT_DIR) /
+                               "sequences" / "citadel_intro.stseq";
+                }
+#endif
+                if (std::filesystem::exists(seq_path, sqec)) {
+                    r.set_sequence_event_callback([&](const scene::EventCueKey& ev) {
+                        if (r.ui_context() != nullptr && !checkpoint_reached) {
+                            if (auto* lbl = r.ui().tree().get(status_label)) {
+                                if (ev.event_name == "citadel_intro_start") {
+                                    lbl->text = "INTRO: CITADEL OVERLOOK";
+                                } else if (ev.event_name == "citadel_intro_guardian_cut") {
+                                    lbl->text = "INTRO: GUARDIAN SALUTE";
+                                } else if (ev.event_name == "citadel_intro_complete") {
+                                    lbl->text = "COURTYARD: ACTIVE";
+                                }
+                            }
+                        }
+                    });
+                    if (auto lst = r.load_sequence(seq_path, r.scene_doc().settings.intro_sequence); lst) {
+                        (void)r.play_sequence(true);
+                    }
+                }
+            }
         };
 
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
@@ -677,7 +717,9 @@ int main(int argc, char** argv) {
                 if (auto* ag = r.animation()->get_anim_graph(player_ent)) {
                     (void)ag->set_float("speed", desired_speed);
                     (void)ag->set_float("strafe", desired_strafe);
-                    (void)ag->set_float("alert", checkpoint_reached ? 0.95f : 0.25f);
+                    const bool intro_salute_window =
+                        r.sequence_player().is_active() && r.sequence_player().time_sec() >= 0.35f;
+                    (void)ag->set_float("alert", (checkpoint_reached || intro_salute_window) ? 0.95f : 0.25f);
                 } else if (auto* loco = r.animation()->get_layer(player_ent, 0u)) {
                     loco->param_2d = {desired_speed, desired_strafe};
                 }
@@ -940,6 +982,7 @@ int main(int argc, char** argv) {
                 const scene::SaveCustomBag bag = make_demo_custom_bag();
                 const uint64_t saved_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
                 const uint64_t saved_ai_hash = rt.ai() ? rt.ai()->compute_state_hash() : 0ULL;
+                const uint64_t saved_seq_hash = rt.sequence_player().compute_state_hash();
                 const uint64_t saved_tick = rt.clock().fixed_tick();
                 const double saved_sim_time = rt.clock().sim_time();
                 const float saved_elapsed_sim = elapsed_sim;
@@ -1027,11 +1070,12 @@ int main(int argc, char** argv) {
                     (std::abs(rt.clock().sim_time() - saved_sim_time) <= 1e-12);
                 const bool world_ok = (restored_hash == saved_hash);
                 const bool ai_ok = (!rt.ai() || rt.ai()->compute_state_hash() == saved_ai_hash);
+                const bool seq_ok = (rt.sequence_player().compute_state_hash() == saved_seq_hash);
 
-                if (!bag_ok || !clock_ok || !world_ok || !ai_ok) {
+                if (!bag_ok || !clock_ok || !world_ok || !ai_ok || !seq_ok) {
                     core::log_error("StratumDemo",
-                                    "Save reload mismatch (bag_ok={}, clock_ok={}, world_ok={}, ai_ok={})",
-                                    bag_ok, clock_ok, world_ok, ai_ok);
+                                    "Save reload mismatch (bag_ok={}, clock_ok={}, world_ok={}, ai_ok={}, seq_ok={})",
+                                    bag_ok, clock_ok, world_ok, ai_ok, seq_ok);
                     return false;
                 }
 
@@ -1228,6 +1272,8 @@ int main(int argc, char** argv) {
             ai_alerts = ast.alerted_agents;
             ai_stimuli = ast.stimuli_processed;
         }
+        seq_cues = rt.sequence_player().cues_fired_total();
+        seq_cam_restored = rt.sequence_player().camera_restored();
 
         disp = length(last_pos - start_pos);
         adv_on = rt.renderer().config().enable_advanced_lighting;
@@ -1249,7 +1295,8 @@ int main(int argc, char** argv) {
         "foliage_layers=%u | foliage_instances=%u | foliage_visible=%u | "
         "stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | stream_evicted=%llu | "
         "save_ok=%s | save_bytes=%zu | custom_mats=%zu | custom_mat_draws=%u | "
-        "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | live_bytes=%llu\n",
+        "anim_graphs=%zu | anim_graph_state=%s | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
+        "seq_cues=%u | seq_cam_restored=%s | live_bytes=%llu\n",
         adv_on ? "true" : "false",
         local_light_count,
         disp,
@@ -1291,6 +1338,8 @@ int main(int argc, char** argv) {
         ai_agents,
         ai_alerts,
         static_cast<unsigned long long>(ai_stimuli),
+        seq_cues,
+        seq_cam_restored ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
     const bool save_requested = opts.verify_save_reload || !opts.save_slot_path.empty();
     if (live_bytes != 0ULL || !replay_verified || (save_requested && !save_ok)) {

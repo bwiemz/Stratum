@@ -1,0 +1,668 @@
+#include "stratum/runtime/sequence_player.hpp"
+
+#include "stratum/core/hash.hpp"
+#include "stratum/ecs/components.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+
+namespace stratum::runtime {
+
+namespace {
+
+constexpr uint32_t kMaxLoopsPerStep = 16u;
+
+[[nodiscard]] float canonical_f32(float v) noexcept {
+    return (v == 0.0f) ? 0.0f : v;
+}
+
+[[nodiscard]] uint64_t hash_u64(uint64_t h, uint64_t v) noexcept {
+    return hash_combine(h, v);
+}
+
+[[nodiscard]] uint64_t hash_f32(uint64_t h, float v) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(canonical_f32(v));
+    return hash_u64(h, static_cast<uint64_t>(bits));
+}
+
+} // namespace
+
+Status SequencePlayer::load(scene::SequenceDocument doc,
+                            std::string source_uri,
+                            ecs::World* world_to_restore) {
+    if (auto vst = scene::validate_sequence(doc); !vst) {
+        return vst;
+    }
+    if (world_to_restore != nullptr && camera_backup_captured_) {
+        restore_camera_backup(*world_to_restore);
+    } else if (camera_backup_captured_) {
+        camera_backup_.clear();
+        rail_camera_entity_ = ecs::Entity::null();
+        owned_rail_camera_ = ecs::Entity::null();
+        camera_backup_captured_ = false;
+        camera_overridden_ = false;
+    }
+
+    doc_ = std::move(doc);
+    source_uri_ = std::move(source_uri);
+    loaded_ = true;
+    playing_ = false;
+    paused_ = false;
+    loop_ = doc_.loop;
+    start_cues_fired_ = false;
+    time_sec_ = 0.0f;
+    cues_fired_total_ = 0u;
+    camera_restored_ = false;
+    return {};
+}
+
+void SequencePlayer::unload(ecs::World* world) noexcept {
+    if (world != nullptr) {
+        restore_camera_backup(*world);
+    } else {
+        camera_backup_.clear();
+        rail_camera_entity_ = ecs::Entity::null();
+        owned_rail_camera_ = ecs::Entity::null();
+        camera_backup_captured_ = false;
+        camera_overridden_ = false;
+    }
+    doc_ = scene::SequenceDocument{};
+    source_uri_.clear();
+    loaded_ = false;
+    playing_ = false;
+    paused_ = false;
+    loop_ = false;
+    start_cues_fired_ = false;
+    time_sec_ = 0.0f;
+    cues_fired_total_ = 0u;
+    camera_restored_ = false;
+}
+
+void SequencePlayer::set_playback_rate(float rate) noexcept {
+    if (!std::isfinite(rate)) {
+        return;
+    }
+    playback_rate_ = std::clamp(rate, 0.0f, 16.0f);
+}
+
+ecs::Entity SequencePlayer::resolve_entity(const ecs::World& world,
+                                           const scene::EntityMap& entity_map,
+                                           std::string_view name) const noexcept {
+    if (name.empty()) {
+        return ecs::Entity::null();
+    }
+    const std::string key(name);
+    if (auto it = entity_map.entities.find(key);
+        it != entity_map.entities.end() && world.is_alive(it->second)) {
+        return it->second;
+    }
+    if (auto it = entity_map.cameras.find(key);
+        it != entity_map.cameras.end() && world.is_alive(it->second)) {
+        return it->second;
+    }
+    if (auto it = entity_map.lights.find(key);
+        it != entity_map.lights.end() && world.is_alive(it->second)) {
+        return it->second;
+    }
+    ecs::Entity found = ecs::Entity::null();
+    world.each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+        if (!found.is_valid() && nc.view() == name) {
+            found = e;
+        }
+    });
+    return found;
+}
+
+void SequencePlayer::capture_camera_backup(ecs::World& world) {
+    if (camera_backup_captured_) {
+        return;
+    }
+    camera_backup_.clear();
+    rail_camera_entity_ = ecs::Entity::null();
+
+    world.each<ecs::CameraComponent, ecs::TransformComponent>(
+        [&](ecs::Entity e, const ecs::CameraComponent& cc, const ecs::TransformComponent& tf) {
+            SavedCameraState sc{};
+            sc.entity = e;
+            if (const auto* nc = world.get<ecs::NameComponent>(e)) {
+                sc.name = std::string(nc->view());
+            }
+            sc.position = tf.position;
+            sc.rotation = tf.rotation;
+            sc.scale = tf.scale;
+            sc.fov_y_deg = cc.fov_y_deg;
+            sc.near_z = cc.near_z;
+            sc.far_z = cc.far_z;
+            sc.primary = cc.primary;
+            if (cc.primary && !rail_camera_entity_.is_valid()) {
+                rail_camera_entity_ = e;
+            }
+            camera_backup_.push_back(std::move(sc));
+        });
+
+    std::sort(camera_backup_.begin(), camera_backup_.end(),
+              [](const SavedCameraState& a, const SavedCameraState& b) noexcept {
+                  if (a.name != b.name) return a.name < b.name;
+                  return a.entity.packed() < b.entity.packed();
+              });
+
+    if (!rail_camera_entity_.is_valid()) {
+        if (!camera_backup_.empty()) {
+            rail_camera_entity_ = camera_backup_.front().entity;
+        } else {
+            owned_rail_camera_ = world.create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name("__SequenceRailCamera__");
+            world.add_component(owned_rail_camera_, nc);
+            world.add_component(owned_rail_camera_, ecs::TransformComponent{});
+            ecs::CameraComponent cc{};
+            cc.primary = true;
+            world.add_component(owned_rail_camera_, cc);
+            rail_camera_entity_ = owned_rail_camera_;
+        }
+    }
+
+    camera_backup_captured_ = true;
+    camera_overridden_ = true;
+    camera_restored_ = false;
+}
+
+void SequencePlayer::restore_camera_backup(ecs::World& world) noexcept {
+    if (!camera_backup_captured_) {
+        return;
+    }
+
+    for (SavedCameraState& sc : camera_backup_) {
+        ecs::Entity target = sc.entity;
+        if (!target.is_valid() || !world.is_alive(target)) {
+            target = ecs::Entity::null();
+            if (!sc.name.empty()) {
+                world.each<ecs::CameraComponent, ecs::NameComponent>(
+                    [&](ecs::Entity e, const ecs::CameraComponent&, const ecs::NameComponent& nc) {
+                        if (!target.is_valid() && nc.view() == sc.name) {
+                            target = e;
+                        }
+                    });
+            }
+        }
+        if (target.is_valid() && world.is_alive(target)) {
+            if (auto* tf = world.get<ecs::TransformComponent>(target)) {
+                tf->position = sc.position;
+                tf->rotation = sc.rotation;
+                tf->scale = sc.scale;
+                tf->dirty = true;
+            }
+            if (auto* cc = world.get<ecs::CameraComponent>(target)) {
+                cc->fov_y_deg = sc.fov_y_deg;
+                cc->near_z = sc.near_z;
+                cc->far_z = sc.far_z;
+                cc->primary = sc.primary;
+            }
+        }
+    }
+
+    if (owned_rail_camera_.is_valid() && world.is_alive(owned_rail_camera_)) {
+        world.destroy_entity(owned_rail_camera_);
+    }
+
+    camera_backup_.clear();
+    rail_camera_entity_ = ecs::Entity::null();
+    owned_rail_camera_ = ecs::Entity::null();
+    camera_backup_captured_ = false;
+    camera_overridden_ = false;
+    camera_restored_ = true;
+}
+
+void SequencePlayer::apply_camera_at(ecs::World& world,
+                                     const scene::EntityMap& entity_map,
+                                     float time_sec) {
+    const scene::EvaluatedCamera cam = scene::evaluate_sequence_camera(doc_, time_sec);
+    if (cam.mode == scene::EvaluatedCameraMode::None) {
+        return;
+    }
+
+    capture_camera_backup(world);
+    camera_overridden_ = true;
+
+    if (cam.mode == scene::EvaluatedCameraMode::Cut) {
+        const ecs::Entity target = resolve_entity(world, entity_map, cam.cut_camera_entity);
+        if (target.is_valid() && world.is_alive(target) &&
+            world.get<ecs::CameraComponent>(target) != nullptr) {
+            // Restore backed-up pose of any previously rail-driven camera other than target
+            for (const SavedCameraState& sc : camera_backup_) {
+                if (sc.entity.is_valid() && sc.entity != target && world.is_alive(sc.entity)) {
+                    if (auto* tf = world.get<ecs::TransformComponent>(sc.entity)) {
+                        tf->position = sc.position;
+                        tf->rotation = sc.rotation;
+                        tf->scale = sc.scale;
+                        tf->dirty = true;
+                    }
+                    if (auto* cc = world.get<ecs::CameraComponent>(sc.entity)) {
+                        cc->fov_y_deg = sc.fov_y_deg;
+                        cc->near_z = sc.near_z;
+                        cc->far_z = sc.far_z;
+                    }
+                }
+            }
+            world.each<ecs::CameraComponent>([&](ecs::Entity e, ecs::CameraComponent& cc) {
+                cc.primary = (e == target);
+            });
+        }
+        return;
+    }
+
+    // Rail mode: drive rail_camera_entity_ smoothly along centripetal Catmull-Rom spline
+    if (!rail_camera_entity_.is_valid() || !world.is_alive(rail_camera_entity_)) {
+        for (const SavedCameraState& sc : camera_backup_) {
+            if (sc.primary && sc.entity.is_valid() && world.is_alive(sc.entity)) {
+                rail_camera_entity_ = sc.entity;
+                break;
+            }
+        }
+        if ((!rail_camera_entity_.is_valid() || !world.is_alive(rail_camera_entity_)) &&
+            !camera_backup_.empty()) {
+            const std::string& first_name = camera_backup_.front().name;
+            if (!first_name.empty()) {
+                rail_camera_entity_ = resolve_entity(world, entity_map, first_name);
+            }
+        }
+    }
+    if (!rail_camera_entity_.is_valid() || !world.is_alive(rail_camera_entity_)) {
+        return;
+    }
+
+    world.each<ecs::CameraComponent>([&](ecs::Entity e, ecs::CameraComponent& cc) {
+        cc.primary = (e == rail_camera_entity_);
+    });
+    if (auto* tf = world.get<ecs::TransformComponent>(rail_camera_entity_)) {
+        tf->position = cam.pos;
+        tf->rotation = cam.rotation;
+        tf->dirty = true;
+    }
+    if (auto* cc = world.get<ecs::CameraComponent>(rail_camera_entity_)) {
+        cc->fov_y_deg = cam.fov_deg;
+        cc->primary = true;
+    }
+}
+
+void SequencePlayer::apply_tracks_at(ecs::World& world,
+                                     const scene::EntityMap& entity_map,
+                                     float time_sec,
+                                     bool apply_camera) {
+    for (const scene::TransformTrack& tr : doc_.transform_tracks) {
+        auto ev = scene::evaluate_transform_track(tr, time_sec);
+        if (!ev) continue;
+        const ecs::Entity ent = resolve_entity(world, entity_map, tr.target_entity);
+        if (!ent.is_valid() || !world.is_alive(ent)) continue;
+        if (auto* tf = world.get<ecs::TransformComponent>(ent)) {
+            tf->position = ev->pos;
+            tf->rotation = ev->rotation;
+            tf->scale = ev->scale;
+            tf->dirty = true;
+        }
+        if (auto* mr = world.get<ecs::MeshRendererComponent>(ent)) {
+            mr->visible = ev->visible;
+        }
+    }
+
+    for (const scene::MaterialTrack& tr : doc_.material_tracks) {
+        auto ev = scene::evaluate_material_track(tr, time_sec);
+        if (!ev) continue;
+        const ecs::Entity ent = resolve_entity(world, entity_map, tr.target_entity);
+        if (!ent.is_valid() || !world.is_alive(ent)) continue;
+        if (auto* mat = world.get<ecs::MaterialComponent>(ent)) {
+            mat->base_color = ev->albedo;
+            mat->emissive = ev->emissive;
+            mat->roughness = ev->roughness;
+            mat->metallic = ev->metallic;
+        }
+    }
+
+    if (apply_camera && doc_.has_camera_control()) {
+        apply_camera_at(world, entity_map, time_sec);
+    }
+}
+
+void SequencePlayer::fire_cues(const ecs::World& world,
+                               const scene::EntityMap& entity_map,
+                               const scene::CollectedCues& cues) {
+    for (size_t idx : cues.anim_indices) {
+        const scene::AnimCueKey& c = doc_.anim_cues[idx];
+        const ecs::Entity target = resolve_entity(world, entity_map, c.target_entity);
+        ++cues_fired_total_;
+        if (callbacks_.on_anim_cue) {
+            callbacks_.on_anim_cue(c, target);
+        }
+    }
+    for (size_t idx : cues.audio_indices) {
+        const scene::AudioCueKey& c = doc_.audio_cues[idx];
+        const ecs::Entity target = resolve_entity(world, entity_map, c.target_entity);
+        Vec3 pos(c.pos);
+        if (target.is_valid() && world.is_alive(target)) {
+            if (const auto* tf = world.get<ecs::TransformComponent>(target)) {
+                pos = Vec3(tf->position);
+            }
+        }
+        ++cues_fired_total_;
+        if (callbacks_.on_audio_cue) {
+            callbacks_.on_audio_cue(c, target, pos);
+        }
+    }
+    for (size_t idx : cues.particle_indices) {
+        const scene::ParticleCueKey& c = doc_.particle_cues[idx];
+        const ecs::Entity target = resolve_entity(world, entity_map, c.target_entity);
+        ++cues_fired_total_;
+        if (callbacks_.on_particle_cue) {
+            callbacks_.on_particle_cue(c, target);
+        }
+    }
+    for (size_t idx : cues.event_indices) {
+        const scene::EventCueKey& c = doc_.event_cues[idx];
+        ++cues_fired_total_;
+        if (callbacks_.on_event_cue) {
+            callbacks_.on_event_cue(c);
+        }
+    }
+}
+
+Status SequencePlayer::play(ecs::World& world,
+                            const scene::EntityMap& entity_map,
+                            bool restart_from_zero) {
+    if (!loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No sequence loaded in SequencePlayer"));
+    }
+    if (restart_from_zero) {
+        time_sec_ = 0.0f;
+        start_cues_fired_ = false;
+        cues_fired_total_ = 0u;
+    }
+    playing_ = true;
+    paused_ = false;
+    camera_restored_ = false;
+
+    if (doc_.has_camera_control()) {
+        capture_camera_backup(world);
+    }
+    apply_tracks_at(world, entity_map, time_sec_, true);
+
+    if (!start_cues_fired_ && time_sec_ <= 0.0f) {
+        const scene::CollectedCues c0 = scene::collect_sequence_cues_in_interval(doc_, 0.0f, 0.0f, true);
+        start_cues_fired_ = true;
+        fire_cues(world, entity_map, c0);
+    }
+
+    if (doc_.duration_sec <= 0.0f && !loop_) {
+        playing_ = false;
+        paused_ = false;
+        restore_camera_backup(world);
+    }
+    return {};
+}
+
+void SequencePlayer::pause() noexcept {
+    if (playing_) {
+        paused_ = true;
+    }
+}
+
+void SequencePlayer::resume() noexcept {
+    if (playing_) {
+        paused_ = false;
+    }
+}
+
+void SequencePlayer::stop(ecs::World& world) noexcept {
+    playing_ = false;
+    paused_ = false;
+    time_sec_ = 0.0f;
+    start_cues_fired_ = false;
+    restore_camera_backup(world);
+}
+
+Status SequencePlayer::seek(float time_sec,
+                            ecs::World& world,
+                            const scene::EntityMap& entity_map,
+                            bool fire_cues_flag,
+                            bool apply_camera) {
+    if (!loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No sequence loaded in SequencePlayer"));
+    }
+    if (!std::isfinite(time_sec)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Sequence seek time must be finite"));
+    }
+    const float prev_t = time_sec_;
+    const float clamped = std::clamp(time_sec, 0.0f, doc_.duration_sec);
+    time_sec_ = clamped;
+    if (clamped <= 0.0f) {
+        start_cues_fired_ = false;
+    }
+
+    apply_tracks_at(world, entity_map, time_sec_, apply_camera);
+
+    if (fire_cues_flag) {
+        if (clamped <= 0.0f) {
+            const scene::CollectedCues c0 = scene::collect_sequence_cues_in_interval(doc_, 0.0f, 0.0f, true);
+            start_cues_fired_ = true;
+            fire_cues(world, entity_map, c0);
+        } else if (clamped >= prev_t) {
+            const bool inc_zero = (!start_cues_fired_ && prev_t <= 0.0f);
+            const scene::CollectedCues cues = scene::collect_sequence_cues_in_interval(doc_, prev_t, clamped, inc_zero);
+            if (inc_zero) start_cues_fired_ = true;
+            fire_cues(world, entity_map, cues);
+        }
+    }
+    return {};
+}
+
+void SequencePlayer::step(float dt,
+                          ecs::World& world,
+                          const scene::EntityMap& entity_map,
+                          bool clock_paused,
+                          float clock_time_scale) {
+    if (!loaded_ || !playing_ || paused_ || clock_paused) {
+        return;
+    }
+    if (!std::isfinite(dt) || dt <= 0.0f ||
+        !std::isfinite(clock_time_scale) || clock_time_scale <= 0.0f ||
+        !std::isfinite(playback_rate_) || playback_rate_ <= 0.0f) {
+        return;
+    }
+
+    if (!start_cues_fired_ && time_sec_ <= 0.0f) {
+        const scene::CollectedCues c0 = scene::collect_sequence_cues_in_interval(doc_, 0.0f, 0.0f, true);
+        start_cues_fired_ = true;
+        fire_cues(world, entity_map, c0);
+    }
+
+    if (doc_.duration_sec <= 0.0f) {
+        apply_tracks_at(world, entity_map, 0.0f, !(!loop_));
+        if (!loop_) {
+            playing_ = false;
+            paused_ = false;
+            restore_camera_backup(world);
+        }
+        return;
+    }
+
+    const float scaled_dt = dt * playback_rate_ * clock_time_scale;
+    if (!std::isfinite(scaled_dt) || scaled_dt <= 0.0f) {
+        return;
+    }
+
+    float prev_t = time_sec_;
+    float next_t = prev_t + scaled_dt;
+
+    if (!loop_) {
+        if (next_t >= doc_.duration_sec) {
+            const scene::CollectedCues cues = scene::collect_sequence_cues_in_interval(
+                doc_, prev_t, doc_.duration_sec, false);
+            fire_cues(world, entity_map, cues);
+            // Apply final keyframe state of transform/material tracks before restoring camera
+            apply_tracks_at(world, entity_map, doc_.duration_sec, false);
+            time_sec_ = doc_.duration_sec;
+            playing_ = false;
+            paused_ = false;
+            restore_camera_backup(world);
+            return;
+        }
+        const scene::CollectedCues cues = scene::collect_sequence_cues_in_interval(
+            doc_, prev_t, next_t, false);
+        fire_cues(world, entity_map, cues);
+        time_sec_ = next_t;
+        apply_tracks_at(world, entity_map, time_sec_, true);
+        return;
+    }
+
+    // Looping playback with bounded loop-wrap handling
+    uint32_t wraps = 0u;
+    while (next_t >= doc_.duration_sec && wraps < kMaxLoopsPerStep) {
+        const scene::CollectedCues tail_cues = scene::collect_sequence_cues_in_interval(
+            doc_, prev_t, doc_.duration_sec, false);
+        fire_cues(world, entity_map, tail_cues);
+
+        next_t -= doc_.duration_sec;
+        prev_t = 0.0f;
+        const scene::CollectedCues zero_cues = scene::collect_sequence_cues_in_interval(
+            doc_, 0.0f, 0.0f, true);
+        start_cues_fired_ = true;
+        fire_cues(world, entity_map, zero_cues);
+        ++wraps;
+    }
+    if (next_t >= doc_.duration_sec) {
+        next_t = std::fmod(next_t, doc_.duration_sec);
+        if (!std::isfinite(next_t) || next_t < 0.0f) {
+            next_t = 0.0f;
+        }
+    }
+    if (next_t > prev_t) {
+        const scene::CollectedCues rem_cues = scene::collect_sequence_cues_in_interval(
+            doc_, prev_t, next_t, false);
+        fire_cues(world, entity_map, rem_cues);
+    }
+    time_sec_ = next_t;
+    apply_tracks_at(world, entity_map, time_sec_, true);
+}
+
+std::optional<scene::SaveSequenceState> SequencePlayer::capture_save_state() const {
+    if (!loaded_) {
+        return std::nullopt;
+    }
+    scene::SaveSequenceState out{};
+    out.sequence_uri = source_uri_;
+    out.sequence_name = doc_.name;
+    out.time_sec = canonical_f32(time_sec_);
+    out.playback_rate = canonical_f32(playback_rate_);
+    out.playing = playing_;
+    out.paused = paused_;
+    out.loop = loop_;
+    out.start_cues_fired = start_cues_fired_;
+    out.camera_overridden = camera_overridden_;
+    out.camera_restored = camera_restored_;
+    out.cues_fired_total = cues_fired_total_;
+    out.camera_backups.reserve(camera_backup_.size());
+    for (const SavedCameraState& sc : camera_backup_) {
+        scene::SaveSequenceCameraBackup cb{};
+        cb.name = sc.name;
+        cb.position = sc.position;
+        cb.rotation = sc.rotation;
+        cb.scale = sc.scale;
+        cb.fov_y_deg = sc.fov_y_deg;
+        cb.near_z = sc.near_z;
+        cb.far_z = sc.far_z;
+        cb.primary = sc.primary;
+        out.camera_backups.push_back(std::move(cb));
+    }
+    return out;
+}
+
+Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
+                                          scene::SequenceDocument doc,
+                                          ecs::World& world,
+                                          const scene::EntityMap& entity_map) {
+    if (auto vst = scene::validate_sequence(doc); !vst) {
+        return vst;
+    }
+    if (camera_backup_captured_) {
+        restore_camera_backup(world);
+    }
+
+    doc_ = std::move(doc);
+    source_uri_ = state.sequence_uri;
+    loaded_ = true;
+    time_sec_ = std::clamp(state.time_sec, 0.0f, doc_.duration_sec);
+    playback_rate_ = std::clamp(state.playback_rate, 0.0f, 16.0f);
+    playing_ = state.playing;
+    paused_ = state.paused;
+    loop_ = state.loop;
+    start_cues_fired_ = state.start_cues_fired;
+    cues_fired_total_ = state.cues_fired_total;
+    camera_overridden_ = state.camera_overridden;
+    camera_restored_ = state.camera_restored;
+
+    camera_backup_.clear();
+    rail_camera_entity_ = ecs::Entity::null();
+    owned_rail_camera_ = ecs::Entity::null();
+    camera_backup_captured_ = false;
+
+    if (!state.camera_backups.empty()) {
+        camera_backup_.reserve(state.camera_backups.size());
+        for (const scene::SaveSequenceCameraBackup& cb : state.camera_backups) {
+            SavedCameraState sc{};
+            sc.name = cb.name;
+            sc.entity = resolve_entity(world, entity_map, cb.name);
+            sc.position = cb.position;
+            sc.rotation = cb.rotation;
+            sc.scale = cb.scale;
+            sc.fov_y_deg = cb.fov_y_deg;
+            sc.near_z = cb.near_z;
+            sc.far_z = cb.far_z;
+            sc.primary = cb.primary;
+            if (sc.primary && sc.entity.is_valid() && !rail_camera_entity_.is_valid()) {
+                rail_camera_entity_ = sc.entity;
+            }
+            camera_backup_.push_back(std::move(sc));
+        }
+        camera_backup_captured_ = camera_overridden_;
+    }
+
+    if (camera_overridden_) {
+        // Re-apply camera and tracks deterministically at the saved timestamp (no cue double-fire)
+        apply_tracks_at(world, entity_map, time_sec_, true);
+    } else if (playing_ || paused_) {
+        apply_tracks_at(world, entity_map, time_sec_, false);
+    }
+    return {};
+}
+
+uint64_t SequencePlayer::compute_state_hash() const noexcept {
+    uint64_t h = kFnv1a64OffsetBasis;
+    h = hash_u64(h, loaded_ ? 1ULL : 0ULL);
+    h = hash_u64(h, playing_ ? 1ULL : 0ULL);
+    h = hash_u64(h, paused_ ? 1ULL : 0ULL);
+    h = hash_u64(h, loop_ ? 1ULL : 0ULL);
+    h = hash_u64(h, start_cues_fired_ ? 1ULL : 0ULL);
+    h = hash_u64(h, camera_overridden_ ? 1ULL : 0ULL);
+    h = hash_u64(h, camera_restored_ ? 1ULL : 0ULL);
+    h = hash_u64(h, static_cast<uint64_t>(cues_fired_total_));
+    h = hash_f32(h, time_sec_);
+    h = hash_f32(h, playback_rate_);
+    h = hash_u64(h, fnv1a_64(source_uri_));
+    h = hash_u64(h, fnv1a_64(doc_.name));
+    h = hash_u64(h, static_cast<uint64_t>(camera_backup_.size()));
+    for (const SavedCameraState& sc : camera_backup_) {
+        h = hash_u64(h, fnv1a_64(sc.name));
+        h = hash_f32(h, sc.position.x);
+        h = hash_f32(h, sc.position.y);
+        h = hash_f32(h, sc.position.z);
+        h = hash_f32(h, sc.rotation.x);
+        h = hash_f32(h, sc.rotation.y);
+        h = hash_f32(h, sc.rotation.z);
+        h = hash_f32(h, sc.rotation.w);
+        h = hash_f32(h, sc.fov_y_deg);
+        h = hash_u64(h, sc.primary ? 1ULL : 0ULL);
+    }
+    return h;
+}
+
+} // namespace stratum::runtime

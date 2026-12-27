@@ -471,6 +471,7 @@ std::string_view asset_type_to_string(AssetType type) noexcept {
         case AssetType::Material:  return "material";
         case AssetType::AnimGraph: return "anim_graph";
         case AssetType::BehaviorTree: return "behavior_tree";
+        case AssetType::Sequence:  return "sequence";
         case AssetType::Unknown:
         default:                  return "unknown";
     }
@@ -489,6 +490,7 @@ AssetType parse_asset_type(std::string_view text) noexcept {
     if (lower == "material")   return AssetType::Material;
     if (lower == "anim_graph") return AssetType::AnimGraph;
     if (lower == "behavior_tree") return AssetType::BehaviorTree;
+    if (lower == "sequence")   return AssetType::Sequence;
     return AssetType::Unknown;
 }
 
@@ -504,6 +506,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".stmat") return AssetType::Material;
     if (ext == ".stanim") return AssetType::AnimGraph;
     if (ext == ".stbt") return AssetType::BehaviorTree;
+    if (ext == ".stseq") return AssetType::Sequence;
     if (ext == ".bin") return AssetType::Buffer;
     return AssetType::Unknown;
 }

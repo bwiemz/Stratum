@@ -104,10 +104,11 @@ uint64_t compute_asset_cook_key(const AssetDatabase& db,
     h = hash_u64(h, rec.meta.content_hash);
     h = hash_u64(h, effective_settings_hash);
 
-    // Include dependency content hashes for compound assets (e.g., .gltf -> .bin, .stprefab -> base/nested, .stmat -> textures, .stanim, .stbt)
+    // Include dependency content hashes for compound assets (e.g., .gltf -> .bin, .stprefab -> base/nested, .stmat -> textures, .stanim, .stbt, .stseq)
     if (rec.type == AssetType::Mesh || rec.type == AssetType::Skeleton ||
         rec.type == AssetType::Prefab || rec.type == AssetType::Material ||
-        rec.type == AssetType::AnimGraph || rec.type == AssetType::BehaviorTree) {
+        rec.type == AssetType::AnimGraph || rec.type == AssetType::BehaviorTree ||
+        rec.type == AssetType::Sequence) {
         std::vector<AssetUuid> deps = db.dependencies_of(rec.uuid, true);
         std::sort(deps.begin(), deps.end());
         for (const AssetUuid& dep_id : deps) {

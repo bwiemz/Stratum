@@ -1,0 +1,48 @@
+sequence "CitadelIntro" {
+  version: 1
+  duration: 0.6
+  loop: false
+
+  camera_rail {
+    key { time: 0, pos: [-12.5, 8.2, 14.5], look_at: [0, 1.8, -2.5], fov: 58 }
+    key { time: 0.12, pos: [-4.5, 6.4, 12.6], look_at: [0, 1.7, -1.5], fov: 55 }
+    key { time: 0.24, pos: [6.2, 5.2, 10.4], look_at: [-1.2, 1.5, 0.5], fov: 51 }
+    key { time: 0.36, pos: [4.0, 3.6, 7.2], look_at: [-2.2, 1.4, 1.2], fov: 48 }
+  }
+
+  camera_cuts {
+    cut { time: 0.36, camera: "GuardianCam" }
+  }
+
+  transform_track "VelvetBanner" {
+    key { time: 0, pos: [-1.4, 1.4, -2.5], rot: [0, 0, 0], scale: [1.5, 1.5, 1.5], visible: true, easing: "ease_in_out_cubic" }
+    key { time: 0.36, pos: [-1.4, 2.05, -2.5], rot: [0, 90, 0], scale: [1.75, 1.75, 1.75], visible: true, easing: "smoothstep" }
+    key { time: 0.6, pos: [-1.4, 1.4, -2.5], rot: [0, 0, 0], scale: [1.5, 1.5, 1.5], visible: true, easing: "linear" }
+  }
+
+  material_track "VelvetBanner" {
+    key { time: 0, albedo: [0.24, 0.12, 0.48, 1], emissive: 0, roughness: 0.85, metallic: 0, easing: "ease_out_quad" }
+    key { time: 0.36, albedo: [0.95, 0.36, 1, 1], emissive: 4.2, roughness: 0.28, metallic: 0.25, easing: "ease_in_out_cubic" }
+    key { time: 0.6, albedo: [0.24, 0.12, 0.48, 1], emissive: 0, roughness: 0.85, metallic: 0, easing: "linear" }
+  }
+
+  anim_cues {
+    cue { time: 0.36, target: "Player", param: "alert", value: 0.95 }
+    cue { time: 0.38, target: "Player", trigger: "salute" }
+  }
+
+  audio_cues {
+    cue { time: 0.08, clip: "proc://intro_horn", pos: [0, 3.2, -1], volume: 0.85, pitch: 1, min_distance: 1, max_distance: 50, spatial: true }
+    cue { time: 0.38, clip: "proc://checkpoint_chime", target: "Player", pos: [0, 1.5, 1.5], volume: 0.75, pitch: 1.15, min_distance: 1, max_distance: 40, spatial: true }
+  }
+
+  particle_cues {
+    cue { time: 0.4, target: "CrystalBeaconVfx", burst: 48 }
+  }
+
+  event_cues {
+    cue { time: 0, name: "citadel_intro_start", payload: "overlook_rail" }
+    cue { time: 0.36, name: "citadel_intro_guardian_cut", payload: "salute" }
+    cue { time: 0.58, name: "citadel_intro_complete", payload: "handoff" }
+  }
+}

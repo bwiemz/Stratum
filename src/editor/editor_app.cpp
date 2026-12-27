@@ -125,7 +125,9 @@ Status EditorApp::init(const EditorConfig& config) {
         build_ui();
         handle_shortcuts();
         handle_viewport_interaction(raw_dt);
-        viewport_.sync_to_camera_entity(rt.world(), editor_camera_entity_);
+        if (!rt.sequence_player().camera_overridden()) {
+            viewport_.sync_to_camera_entity(rt.world(), editor_camera_entity_);
+        }
     };
     hooks.on_variable_update = [this](runtime::EngineRuntime& rt, float /*raw_dt*/, float /*alpha*/) {
         // Strict Play/Stop isolation: NEVER copy simulated ECS transforms back into
@@ -552,6 +554,9 @@ Status EditorApp::enter_play_mode() {
     }
 
     // Transition Edit -> Playing: snapshot exact authoring state before starting simulation
+    if (timeline_preview_playing_ || runtime_.sequence_player().camera_overridden()) {
+        stop_sequence();
+    }
     cancel_active_gizmo_drag();
     inspector_active_widget_ = 0;
     inspector_merge_token_ = 0;
@@ -590,6 +595,10 @@ Status EditorApp::enter_play_mode() {
     play_snapshot_.anim_preview_entity = anim_preview_entity_;
     play_snapshot_.anim_graph_loaded = anim_graph_loaded_;
     play_snapshot_.anim_scrub_time_sec = anim_scrub_time_sec_;
+    play_snapshot_.timeline_sequence = timeline_sequence_;
+    play_snapshot_.timeline_path = timeline_path_;
+    play_snapshot_.timeline_loaded = timeline_loaded_;
+    play_snapshot_.timeline_scrub_time_sec = timeline_scrub_time_sec_;
     play_snapshot_.vp_target = viewport_.target;
     play_snapshot_.vp_yaw = viewport_.yaw;
     play_snapshot_.vp_pitch = viewport_.pitch;
@@ -716,6 +725,15 @@ Status EditorApp::stop_play_mode() {
         anim_scrub_time_sec_ = snap.anim_scrub_time_sec;
         if (anim_graph_loaded_) {
             (void)compile_and_preview_anim_graph(anim_graph_);
+        }
+
+        timeline_preview_playing_ = false;
+        timeline_sequence_ = std::move(snap.timeline_sequence);
+        timeline_path_ = std::move(snap.timeline_path);
+        timeline_loaded_ = snap.timeline_loaded;
+        timeline_scrub_time_sec_ = snap.timeline_scrub_time_sec;
+        if (timeline_loaded_) {
+            (void)sync_timeline_to_runtime(false);
         }
     }
 
@@ -1535,6 +1553,10 @@ void EditorApp::build_toolbar_ui() {
         set_anim_graph_editor_visible(!anim_graph_editor_visible_);
     }
     x += 88.0f;
+    if (ui_.button("tb_timeline", "Timeline", x, 4.0f, 72.0f, 24.0f, timeline_editor_visible_)) {
+        set_timeline_editor_visible(!timeline_editor_visible_);
+    }
+    x += 78.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -2357,6 +2379,7 @@ void EditorApp::build_ui() {
     build_asset_browser_ui();
     build_material_graph_ui();
     build_anim_graph_ui();
+    build_timeline_ui();
     build_profiler_overlay_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
@@ -2580,6 +2603,17 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
         (void)poll_disk_changes();
     }
 
+    if (!is_in_play_mode() && timeline_preview_playing_ && runtime_.sequence_player().is_active()) {
+        runtime_.sequence_player().step(dt, runtime_.world(), runtime_.entity_map(), false, 1.0f);
+        timeline_scrub_time_sec_ = runtime_.sequence_player().time_sec();
+        ecs::propagate_transforms(runtime_.world());
+        if (!runtime_.sequence_player().is_playing()) {
+            timeline_preview_playing_ = false;
+            ensure_editor_camera();
+            viewport_.sync_to_camera_entity(runtime_.world(), editor_camera_entity_);
+        }
+    }
+
     auto rres = runtime_.step_frame(dt);
     if (!rres) {
         return std::unexpected(rres.error());
@@ -2756,6 +2790,12 @@ void EditorApp::shutdown() noexcept {
     anim_scrub_time_sec_ = 0.0f;
     anim_graph_canvas_.reset_view();
     anim_drag_merge_token_ = 0u;
+    timeline_editor_visible_ = false;
+    timeline_loaded_ = false;
+    timeline_preview_playing_ = false;
+    timeline_sequence_ = scene::SequenceDocument{};
+    timeline_path_.clear();
+    timeline_scrub_time_sec_ = 0.0f;
     initialized_ = false;
 }
 
@@ -3846,6 +3886,374 @@ void EditorApp::build_anim_graph_ui() {
             }
         }
     }
+
+    ui_.end_panel();
+}
+
+void EditorApp::set_timeline_editor_visible(bool visible) noexcept {
+    timeline_editor_visible_ = visible;
+    if (visible && !timeline_loaded_) {
+        (void)open_sequence_from_scene();
+    }
+}
+
+Status EditorApp::sync_timeline_to_runtime(bool preserve_scrub_pose) {
+    if (!initialized_ || !timeline_loaded_) {
+        return {};
+    }
+    const bool was_overridden = runtime_.sequence_player().camera_overridden();
+    const float prev_t = std::clamp(timeline_scrub_time_sec_, 0.0f, timeline_sequence_.duration_sec);
+    if (auto st = runtime_.load_sequence_document(timeline_sequence_, timeline_path_.generic_string()); !st) {
+        return st;
+    }
+    timeline_scrub_time_sec_ = prev_t;
+    if (preserve_scrub_pose && was_overridden) {
+        if (auto st = runtime_.seek_sequence(prev_t, false); !st) {
+            return st;
+        }
+    }
+    return {};
+}
+
+Status EditorApp::open_sequence(const std::filesystem::path& stseq_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    auto res = scene::load_stseq(stseq_path);
+    if (!res) {
+        status_message_ = "Sequence load failed: " + res.error().message;
+        return std::unexpected(res.error());
+    }
+    stop_sequence();
+    timeline_sequence_ = std::move(*res);
+    timeline_path_ = stseq_path;
+    timeline_loaded_ = true;
+    timeline_scrub_time_sec_ = 0.0f;
+    if (auto st = sync_timeline_to_runtime(false); !st) {
+        return st;
+    }
+    status_message_ = "Opened sequence: " + timeline_sequence_.name;
+    return {};
+}
+
+Status EditorApp::open_sequence_from_scene() {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (!runtime_.scene_doc().settings.intro_sequence.empty()) {
+        std::filesystem::path p(runtime_.scene_doc().settings.intro_sequence);
+        if (p.is_relative() && !scene_base_dir().empty()) {
+            p = scene_base_dir() / p;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec)) {
+            return open_sequence(p);
+        }
+    }
+    // Create a clean default editable sequence if scene has no authored intro_sequence
+    stop_sequence();
+    scene::SequenceDocument def{};
+    def.name = runtime_.scene_doc().name.empty() ? "EditorSequence" : (runtime_.scene_doc().name + "_Seq");
+    def.duration_sec = 2.0f;
+    def.loop = false;
+    def.camera_rail = {
+        scene::CameraRailKey{0.0f, Float3{-6.0f, 4.5f, 10.0f}, Float3{0.0f, 1.0f, 0.0f}, 56.0f},
+        scene::CameraRailKey{2.0f, Float3{6.0f, 4.5f, 10.0f}, Float3{0.0f, 1.0f, 0.0f}, 56.0f}
+    };
+    timeline_sequence_ = std::move(def);
+    timeline_path_.clear();
+    timeline_loaded_ = true;
+    timeline_scrub_time_sec_ = 0.0f;
+    if (auto st = sync_timeline_to_runtime(false); !st) {
+        return st;
+    }
+    status_message_ = "Created timeline sequence: " + timeline_sequence_.name;
+    return {};
+}
+
+Status EditorApp::apply_sequence_edit(const scene::SequenceDocument& next_seq,
+                                      std::string_view label,
+                                      uint64_t merge_token) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Cannot edit timeline sequence during Play mode"));
+    }
+    if (!timeline_loaded_) {
+        if (auto st = open_sequence_from_scene(); !st) {
+            return st;
+        }
+    }
+    auto cmd = std::make_unique<ModifySequenceCommand>(
+        &timeline_sequence_,
+        timeline_sequence_,
+        next_seq,
+        std::string(label),
+        merge_token,
+        [this](const scene::SequenceDocument&) -> Status {
+            return sync_timeline_to_runtime(true);
+        });
+    return execute_undoable(std::move(cmd), label);
+}
+
+Status EditorApp::save_sequence(const std::filesystem::path& out_path) {
+    if (!initialized_ || !timeline_loaded_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "No timeline sequence loaded"));
+    }
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError,
+                                          "Stop Play mode before saving sequence"));
+    }
+    const std::filesystem::path dst = out_path.empty() ? timeline_path_ : out_path;
+    if (dst.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No sequence file path specified"));
+    }
+    Status st = scene::save_stseq(dst, timeline_sequence_);
+    if (st) {
+        timeline_path_ = dst;
+        status_message_ = "Saved sequence: " + dst.filename().string();
+    } else {
+        status_message_ = "Sequence save failed: " + st.error().message;
+    }
+    return st;
+}
+
+Status EditorApp::scrub_sequence_time(float time_sec) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (!timeline_loaded_) {
+        if (auto st = open_sequence_from_scene(); !st) {
+            return st;
+        }
+    }
+    if (!std::isfinite(time_sec)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Scrub time must be finite"));
+    }
+    timeline_preview_playing_ = false;
+    runtime_.pause_sequence();
+    timeline_scrub_time_sec_ = std::clamp(time_sec, 0.0f, timeline_sequence_.duration_sec);
+    if (!runtime_.sequence_player().is_loaded()) {
+        if (auto st = sync_timeline_to_runtime(false); !st) {
+            return st;
+        }
+    }
+    return runtime_.seek_sequence(timeline_scrub_time_sec_, false);
+}
+
+Status EditorApp::play_sequence(bool restart_from_zero) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    if (!timeline_loaded_) {
+        if (auto st = open_sequence_from_scene(); !st) {
+            return st;
+        }
+    }
+    if (!runtime_.sequence_player().is_loaded()) {
+        if (auto st = sync_timeline_to_runtime(false); !st) {
+            return st;
+        }
+    }
+    if (!restart_from_zero && timeline_scrub_time_sec_ > 0.0f &&
+        timeline_scrub_time_sec_ < timeline_sequence_.duration_sec) {
+        (void)runtime_.seek_sequence(timeline_scrub_time_sec_, false);
+    }
+    if (auto st = runtime_.play_sequence(restart_from_zero); !st) {
+        return st;
+    }
+    timeline_preview_playing_ = runtime_.sequence_player().is_playing();
+    timeline_scrub_time_sec_ = runtime_.sequence_player().time_sec();
+    status_message_ = "Playing timeline preview";
+    return {};
+}
+
+void EditorApp::pause_sequence() noexcept {
+    timeline_preview_playing_ = false;
+    runtime_.pause_sequence();
+    status_message_ = "Paused timeline preview";
+}
+
+void EditorApp::stop_sequence() noexcept {
+    timeline_preview_playing_ = false;
+    timeline_scrub_time_sec_ = 0.0f;
+    if (initialized_) {
+        runtime_.stop_sequence();
+        ensure_editor_camera();
+        viewport_.sync_to_camera_entity(runtime_.world(), editor_camera_entity_);
+    }
+    status_message_ = "Stopped timeline preview";
+}
+
+void EditorApp::build_timeline_ui() {
+    if (!timeline_editor_visible_) {
+        return;
+    }
+    if (!timeline_loaded_) {
+        (void)open_sequence_from_scene();
+    }
+
+    const UiRect vp = viewport_rect();
+    const float pw = std::max(340.0f, vp.w - 16.0f);
+    const float ph = std::max(180.0f, std::min(250.0f, vp.h * 0.44f));
+    const float px = vp.x + 8.0f;
+    const float py = vp.y + vp.h - ph - 8.0f;
+
+    const float cur_t = runtime_.sequence_player().is_loaded()
+        ? runtime_.sequence_player().time_sec()
+        : timeline_scrub_time_sec_;
+    const std::string title = std::format(
+        "Timeline: {} | {:.2f}s / {:.2f}s ({}R / {}C / {}T / {}M)",
+        timeline_sequence_.name,
+        cur_t,
+        timeline_sequence_.duration_sec,
+        timeline_sequence_.camera_rail.size(),
+        timeline_sequence_.camera_cuts.size(),
+        timeline_sequence_.transform_tracks.size(),
+        timeline_sequence_.material_tracks.size());
+    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(18, 22, 30, 246));
+
+    const float bar_y = py + 26.0f;
+    float bx = px + 8.0f;
+    const bool locked = is_in_play_mode();
+
+    if (ui_.button("tl_play", "Play", bx, bar_y, 48.0f, 20.0f, timeline_preview_playing_)) {
+        (void)play_sequence(false);
+    }
+    bx += 52.0f;
+    if (ui_.button("tl_pause", "Pause", bx, bar_y, 52.0f, 20.0f, runtime_.sequence_player().is_paused())) {
+        pause_sequence();
+    }
+    bx += 56.0f;
+    if (ui_.button("tl_stop", "Stop", bx, bar_y, 48.0f, 20.0f)) {
+        stop_sequence();
+    }
+    bx += 58.0f;
+
+    if (ui_.button("tl_add_rail", "+RailKey", bx, bar_y, 68.0f, 20.0f) && !locked) {
+        scene::SequenceDocument next = timeline_sequence_;
+        const float kt = std::clamp(cur_t, 0.0f, next.duration_sec);
+        const scene::EvaluatedCamera cur_cam = scene::evaluate_sequence_camera(next, kt);
+        scene::CameraRailKey nk{};
+        nk.time_sec = kt;
+        nk.pos = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.pos : Float3{0.0f, 4.0f, 10.0f};
+        nk.look_at = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.look_at : Float3{0.0f, 1.0f, 0.0f};
+        nk.fov_deg = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.fov_deg : 56.0f;
+        auto it = std::upper_bound(next.camera_rail.begin(), next.camera_rail.end(), kt,
+                                   [](float val, const scene::CameraRailKey& k) { return val < k.time_sec; });
+        next.camera_rail.insert(it, nk);
+        (void)apply_sequence_edit(next, "Add Camera Rail Key");
+    }
+    bx += 72.0f;
+
+    if (ui_.button("tl_add_ev", "+Event", bx, bar_y, 58.0f, 20.0f) && !locked) {
+        scene::SequenceDocument next = timeline_sequence_;
+        const float kt = std::clamp(cur_t, 0.0f, next.duration_sec);
+        scene::EventCueKey ev{kt, std::format("marker_{}", next.event_cues.size() + 1u), "editor"};
+        auto it = std::upper_bound(next.event_cues.begin(), next.event_cues.end(), kt,
+                                   [](float val, const scene::EventCueKey& k) { return val < k.time_sec; });
+        next.event_cues.insert(it, std::move(ev));
+        (void)apply_sequence_edit(next, "Add Event Cue");
+    }
+    bx += 62.0f;
+
+    if (ui_.button("tl_del_key", "-Del", bx, bar_y, 46.0f, 20.0f) && !locked) {
+        scene::SequenceDocument next = timeline_sequence_;
+        if (!next.event_cues.empty()) {
+            next.event_cues.pop_back();
+            (void)apply_sequence_edit(next, "Delete Event Cue");
+        } else if (next.camera_rail.size() > 1u) {
+            next.camera_rail.pop_back();
+            (void)apply_sequence_edit(next, "Delete Rail Key");
+        }
+    }
+
+    if (!timeline_path_.empty() && ui_.button("tl_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
+        (void)save_sequence();
+    }
+    if (ui_.button("tl_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
+        stop_sequence();
+        timeline_editor_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+
+    // Playhead scrubber slider
+    const float scrub_y = bar_y + 24.0f;
+    float scrub_t = cur_t;
+    const float dur = std::max(0.05f, timeline_sequence_.duration_sec);
+    if (ui_.slider_float("tl_scrub", "Time", px + 8.0f, scrub_y, pw - 16.0f, 20.0f, scrub_t, 0.0f, dur)) {
+        (void)scrub_sequence_time(scrub_t);
+    }
+
+    // Track lanes & keyframe markers
+    const float lanes_y = scrub_y + 26.0f;
+    const float label_w = 112.0f;
+    const float track_x = px + 8.0f + label_w;
+    const float track_w = std::max(80.0f, pw - 16.0f - label_w);
+    const float lane_h = 18.0f;
+
+    auto draw_lane = [&](float ly, std::string_view lane_name, uint32_t marker_col,
+                         const std::vector<float>& key_times) {
+        if (ly + lane_h > py + ph - 6.0f) return;
+        ui_.add_rect_filled(px + 8.0f, ly, pw - 16.0f, lane_h - 2.0f, pack_rgba(26, 32, 44, 220));
+        ui_.add_text(px + 12.0f, ly + 4.0f, lane_name, pack_rgba(195, 210, 230, 255), 0.9f);
+        for (float kt : key_times) {
+            const float u = std::clamp(kt / dur, 0.0f, 1.0f);
+            const float mx = track_x + u * (track_w - 6.0f);
+            ui_.add_rect_filled(mx, ly + 3.0f, 6.0f, lane_h - 8.0f, marker_col);
+        }
+    };
+
+    float cur_ly = lanes_y;
+    {
+        std::vector<float> times;
+        times.reserve(timeline_sequence_.camera_rail.size());
+        for (const auto& k : timeline_sequence_.camera_rail) times.push_back(k.time_sec);
+        draw_lane(cur_ly, "Cam Rail", pack_rgba(95, 205, 255, 255), times);
+        cur_ly += lane_h;
+    }
+    {
+        std::vector<float> times;
+        times.reserve(timeline_sequence_.camera_cuts.size());
+        for (const auto& k : timeline_sequence_.camera_cuts) times.push_back(k.time_sec);
+        draw_lane(cur_ly, "Cam Cuts", pack_rgba(255, 185, 85, 255), times);
+        cur_ly += lane_h;
+    }
+    {
+        std::vector<float> times;
+        for (const auto& tr : timeline_sequence_.transform_tracks) {
+            for (const auto& k : tr.keys) times.push_back(k.time_sec);
+        }
+        draw_lane(cur_ly, "Transforms", pack_rgba(110, 235, 145, 255), times);
+        cur_ly += lane_h;
+    }
+    {
+        std::vector<float> times;
+        for (const auto& tr : timeline_sequence_.material_tracks) {
+            for (const auto& k : tr.keys) times.push_back(k.time_sec);
+        }
+        draw_lane(cur_ly, "Materials", pack_rgba(215, 130, 255, 255), times);
+        cur_ly += lane_h;
+    }
+    {
+        std::vector<float> times;
+        for (const auto& c : timeline_sequence_.anim_cues) times.push_back(c.time_sec);
+        for (const auto& c : timeline_sequence_.audio_cues) times.push_back(c.time_sec);
+        for (const auto& c : timeline_sequence_.particle_cues) times.push_back(c.time_sec);
+        for (const auto& c : timeline_sequence_.event_cues) times.push_back(c.time_sec);
+        draw_lane(cur_ly, "Cues", pack_rgba(255, 110, 110, 255), times);
+        cur_ly += lane_h;
+    }
+
+    // Playhead vertical hairline across all lanes
+    const float ph_u = std::clamp(cur_t / dur, 0.0f, 1.0f);
+    const float ph_x = track_x + ph_u * (track_w - 2.0f);
+    ui_.add_rect_filled(ph_x, lanes_y - 2.0f, 2.0f, std::max(10.0f, cur_ly - lanes_y + 2.0f),
+                        pack_rgba(255, 72, 72, 255));
 
     ui_.end_panel();
 }

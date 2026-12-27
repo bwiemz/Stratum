@@ -7313,6 +7313,282 @@ STRATUM_TEST(chained_rank23_foliage_citadel_demo_wind_ab_and_relocatable_build) 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_rank24_stratum_demo_cinematic_timeline_and_packaging) {
+    TempDir tmp("rank24_timeline_e2e");
+
+    // 1. Mid-intro A/B visual checks (Catmull-Rom spline overlook at frame 15 + Guardian camera cut at frame 26 vs --no-intro)
+    {
+        const fs::path ppm_rail = tmp.path / "intro_rail_f15.ppm";
+        const fs::path ppm_nointro_15 = tmp.path / "nointro_f15.ppm";
+        const fs::path ppm_cut = tmp.path / "intro_cut_f26.ppm";
+        const fs::path ppm_nointro_26 = tmp.path / "nointro_f26.ppm";
+
+        std::string out_rail, out_ni15, out_cut, out_ni26;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--frames", "15",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_rail.string()
+        }, tmp.path, &out_rail), 0);
+        STRATUM_EXPECT_TRUE(out_rail.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--no-intro", "--frames", "15",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_nointro_15.string()
+        }, tmp.path, &out_ni15), 0);
+        STRATUM_EXPECT_TRUE(out_ni15.find("seq_cues=0") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_ni15.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_rail = stratum::test::compare_ppm(ppm_rail, ppm_nointro_15);
+        STRATUM_EXPECT_TRUE(cmp_rail.has_value());
+        if (cmp_rail) {
+            STRATUM_EXPECT_TRUE(cmp_rail->ssim < 0.92);
+            STRATUM_EXPECT_TRUE(cmp_rail->max_channel_diff > 30u);
+        }
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--frames", "26",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_cut.string()
+        }, tmp.path, &out_cut), 0);
+        STRATUM_EXPECT_TRUE(out_cut.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--no-intro", "--frames", "26",
+            "--width", "480", "--height", "270",
+            "--dump-ppm", ppm_nointro_26.string()
+        }, tmp.path, &out_ni26), 0);
+        STRATUM_EXPECT_TRUE(out_ni26.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_cut = stratum::test::compare_ppm(ppm_cut, ppm_nointro_26);
+        STRATUM_EXPECT_TRUE(cmp_cut.has_value());
+        if (cmp_cut) {
+            STRATUM_EXPECT_TRUE(cmp_cut->ssim < 0.92);
+            STRATUM_EXPECT_TRUE(cmp_cut->max_channel_diff > 30u);
+        }
+    }
+
+    // 2. Full 60-frame Citadel run: intro finishes & restores primary camera, mid-sequence --verify-save-reload,
+    //    Chrome Trace profiling, and bit-exact --replay-out/--replay-in PPM parity!
+    {
+        const fs::path ppm_full = tmp.path / "citadel_r24_full.ppm";
+        const fs::path ppm_replay = tmp.path / "citadel_r24_replay.ppm";
+        const fs::path rep_path = tmp.path / "citadel_r24.strep";
+        const fs::path trace_path = tmp.path / "citadel_r24_trace.json";
+
+        std::string out_full, out_rec, out_rep;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--verify-save-reload",
+            "--profile-trace", trace_path.string()
+        }, tmp.path, &out_full), 0);
+
+        STRATUM_EXPECT_TRUE(out_full.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("save_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("checkpoint=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("ai_agents=4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("foliage_layers=3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_full.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--replay-out", rep_path.string(),
+            "--dump-ppm", ppm_full.string()
+        }, tmp.path, &out_rec), 0);
+        STRATUM_EXPECT_TRUE(out_rec.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rec.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rec.find("live_bytes=0") != std::string::npos);
+
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "480", "--height", "270",
+            "--replay-in", rep_path.string(),
+            "--dump-ppm", ppm_replay.string()
+        }, tmp.path, &out_rep), 0);
+
+        STRATUM_EXPECT_TRUE(out_rep.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_rep.find("live_bytes=0") != std::string::npos);
+
+        auto cmp_rep = stratum::test::compare_ppm(ppm_full, ppm_replay);
+        STRATUM_EXPECT_TRUE(cmp_rep.has_value());
+        if (cmp_rep) {
+            STRATUM_EXPECT_EQ(cmp_rep->max_channel_diff, 0u);
+        }
+    }
+
+    // 3. Relocatable `stratum build` bundles citadel_intro.stseq and runs live from moved standalone bundle!
+    {
+        const fs::path demo_scene = fs::path(STRATUM_SOURCE_DIR) /
+                                    "samples" / "stratum_demo" / "scenes" / "citadel.stscene";
+        const fs::path dist_dir = tmp.path / "citadel_r24_dist";
+        const fs::path reloc_dir = tmp.path / "citadel_r24_reloc";
+        stratum::cli::BuildOptions bopts{};
+        bopts.out_dir = dist_dir;
+        bopts.cache_dir = tmp.path / "build_cache";
+        STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(demo_scene, bopts).has_value());
+
+        std::error_code ec;
+        fs::rename(dist_dir, reloc_dir, ec);
+        STRATUM_EXPECT_FALSE(ec);
+
+        bool found_packed_seq = false;
+        for (const auto& entry : fs::directory_iterator(reloc_dir / "assets")) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.find("citadel_intro_") != std::string::npos && fn.ends_with(".stseq")) {
+                found_packed_seq = true;
+            }
+        }
+        STRATUM_EXPECT_TRUE(found_packed_seq);
+
+        std::string out_reloc;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN,
+            "--headless", "--frames", "60",
+            "--width", "320", "--height", "180",
+            "--scene", (reloc_dir / "main.stscene").string()
+        }, tmp.path, &out_reloc), 0);
+        STRATUM_EXPECT_TRUE(out_reloc.find("seq_cues=8") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_reloc.find("seq_cam_restored=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_reloc.find("live_bytes=0") != std::string::npos);
+    }
+
+    // 4. Relocated `stratum build` bundle with external .wav audio cue plays live AudioSystem voice
+    //    after original source directory is completely deleted!
+    {
+        const fs::path wav_proj = tmp.path / "wav_seq_src";
+        const fs::path wav_path = wav_proj / "audio" / "fanfare.wav";
+        const fs::path seq_path = wav_proj / "sequences" / "wav_intro.stseq";
+        const fs::path scn_path = wav_proj / "scenes" / "wav_stage.stscene";
+        const fs::path dist_dir = tmp.path / "wav_dist";
+        const fs::path reloc_dir = tmp.path / "wav_reloc";
+
+        std::error_code ec;
+        fs::create_directories(wav_path.parent_path(), ec);
+        // Write valid 16-bit mono PCM WAV (0.5s @ 48kHz)
+        {
+            const uint32_t sample_rate = 48000u;
+            const uint32_t num_samples = 24000u;
+            const uint32_t data_bytes = num_samples * 2u;
+            const uint32_t riff_size = 36u + data_bytes;
+            std::ofstream ofs(wav_path, std::ios::binary | std::ios::trunc);
+            auto put_u16 = [&](uint16_t v) {
+                const char b[2] = {static_cast<char>(v & 0xFFu), static_cast<char>((v >> 8u) & 0xFFu)};
+                ofs.write(b, 2);
+            };
+            auto put_u32 = [&](uint32_t v) {
+                const char b[4] = {
+                    static_cast<char>(v & 0xFFu), static_cast<char>((v >> 8u) & 0xFFu),
+                    static_cast<char>((v >> 16u) & 0xFFu), static_cast<char>((v >> 24u) & 0xFFu)
+                };
+                ofs.write(b, 4);
+            };
+            ofs.write("RIFF", 4); put_u32(riff_size); ofs.write("WAVE", 4);
+            ofs.write("fmt ", 4); put_u32(16u); put_u16(1u); put_u16(1u);
+            put_u32(sample_rate); put_u32(sample_rate * 2u); put_u16(2u); put_u16(16u);
+            ofs.write("data", 4); put_u32(data_bytes);
+            for (uint32_t i = 0u; i < num_samples; ++i) {
+                const float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f *
+                                                static_cast<float>(i) / static_cast<float>(sample_rate));
+                const int16_t pcm = static_cast<int16_t>(s * 30000.0f);
+                put_u16(static_cast<uint16_t>(pcm));
+            }
+        }
+
+        stratum::scene::SequenceDocument wseq{};
+        wseq.name = "WavRelocSeq";
+        wseq.duration_sec = 0.4f;
+        wseq.audio_cues.push_back(stratum::scene::AudioCueKey{
+            0.05f, "../audio/fanfare.wav", "", stratum::Float3{0.0f, 1.0f, 0.0f},
+            0.85f, 1.0f, 1.0f, 40.0f, true
+        });
+        STRATUM_EXPECT_TRUE(stratum::scene::save_stseq(seq_path, wseq).has_value());
+
+        stratum::scene::SceneDocument sdoc{};
+        sdoc.name = "WavStage";
+        sdoc.settings.intro_sequence = "../sequences/wav_intro.stseq";
+        sdoc.cameras.push_back(stratum::scene::SceneCamera{
+            "MainCamera", {0.0f, 3.0f, 8.0f}, {0.0f, 1.0f, 0.0f}, 56.0f, 0.1f, 200.0f, true
+        });
+        sdoc.lights.push_back(stratum::scene::SceneLight{
+            "Sun", "directional", {-0.4f, -1.0f, -0.3f}, {0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, 3.0f
+        });
+        stratum::scene::SceneEntity ground{};
+        ground.name = "Ground";
+        ground.scale = {8.0f, 1.0f, 8.0f};
+        ground.mesh = "proc://plane";
+        ground.material = stratum::scene::SceneMaterial{};
+        sdoc.entities.push_back(std::move(ground));
+        STRATUM_EXPECT_TRUE(stratum::scene::save_stscene(scn_path, sdoc).has_value());
+
+        stratum::cli::BuildOptions bopts{};
+        bopts.out_dir = dist_dir;
+        bopts.cache_dir = tmp.path / "wav_build_cache";
+        STRATUM_EXPECT_TRUE(stratum::cli::cmd_build(scn_path, bopts).has_value());
+        fs::rename(dist_dir, reloc_dir, ec);
+        STRATUM_EXPECT_FALSE(ec);
+        fs::remove_all(wav_proj, ec); // Delete original source project completely!
+
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = false;
+        rcfg.enable_audio = true;
+        rcfg.enable_animation = false;
+        rcfg.enable_ai = false;
+        rcfg.enable_particles = false;
+        rcfg.enable_ui = false;
+        rcfg.scene_path = reloc_dir / "main.stscene";
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+
+        const fs::path packed_seq_path = reloc_dir / rt.scene_doc().settings.intro_sequence;
+        STRATUM_EXPECT_TRUE(rt.load_sequence(packed_seq_path, rt.scene_doc().settings.intro_sequence).has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+
+        // Step 1 frame (t=0.0167s, BEFORE 0.05s WAV cue) and save to slot to test apply_save_data path too
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(rt.sequence_player().cues_fired_total(), 0u);
+        const fs::path reloc_save_path = tmp.path / "wav_reloc_mid.stsave";
+        STRATUM_EXPECT_TRUE(rt.save_to_slot(reloc_save_path).has_value());
+
+        uint32_t max_active_voices = 0u;
+        for (uint32_t f = 0u; f < 15u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            if (rt.audio()) {
+                max_active_voices = std::max(max_active_voices, rt.audio()->stats().active_voices);
+            }
+        }
+        STRATUM_EXPECT_EQ(rt.sequence_player().cues_fired_total(), 1u);
+        STRATUM_EXPECT_TRUE(max_active_voices >= 1u);
+        rt.shutdown();
+
+        // Fresh EngineRuntime loads mid-sequence save slot directly (apply_save_data sets sequence_base_dir_)
+        // and plays the relocated external WAV cue when stepping past 0.05s!
+        stratum::runtime::EngineRuntime rt_reload;
+        STRATUM_EXPECT_TRUE(rt_reload.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt_reload.load_from_slot(reloc_save_path).has_value());
+        uint32_t reload_max_voices = 0u;
+        for (uint32_t f = 0u; f < 15u; ++f) {
+            STRATUM_EXPECT_TRUE(rt_reload.step_frame(1.0f / 60.0f).has_value());
+            if (rt_reload.audio()) {
+                reload_max_voices = std::max(reload_max_voices, rt_reload.audio()->stats().active_voices);
+            }
+        }
+        STRATUM_EXPECT_EQ(rt_reload.sequence_player().cues_fired_total(), 1u);
+        STRATUM_EXPECT_TRUE(reload_max_voices >= 1u);
+        rt_reload.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

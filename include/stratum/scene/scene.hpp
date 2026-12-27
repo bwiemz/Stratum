@@ -31,6 +31,8 @@ struct SceneSettings {
     float fog_height_falloff = 0.15f;
     float fog_start = 0.0f;
     Float3 fog_color{0.55f, 0.65f, 0.78f};
+    // Rank 24 optional intro cinematic sequence URI (.stseq)
+    std::string intro_sequence;
 
     bool operator==(const SceneSettings&) const = default;
 };

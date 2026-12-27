@@ -81,6 +81,7 @@ constexpr uint8_t kCustomTagInt64  = 1u;
 constexpr uint8_t kCustomTagDouble = 2u;
 constexpr uint8_t kCustomTagString = 3u;
 constexpr uint8_t kCustomTagVec3   = 4u;
+constexpr uint32_t kSequenceSectionTag = 0x31514553u; // "SEQ1"
 
 constexpr double kMinValidFixedDt = 1e-4;
 constexpr double kMaxValidFixedDt = 1.0;
@@ -348,6 +349,24 @@ void canonicalize_save_copy(SaveGameData& data) {
     data.meta.loaded_stream_cells.erase(
         std::unique(data.meta.loaded_stream_cells.begin(), data.meta.loaded_stream_cells.end()),
         data.meta.loaded_stream_cells.end());
+    if (data.meta.active_sequence) {
+        auto& sq = *data.meta.active_sequence;
+        sq.time_sec = canonical_f32(sq.time_sec);
+        sq.playback_rate = canonical_f32(sq.playback_rate);
+        std::sort(sq.camera_backups.begin(), sq.camera_backups.end(),
+                  [](const SaveSequenceCameraBackup& a, const SaveSequenceCameraBackup& b) noexcept {
+                      return a.name < b.name;
+                  });
+        for (SaveSequenceCameraBackup& cb : sq.camera_backups) {
+            cb.position = Float3{canonical_f32(cb.position.x), canonical_f32(cb.position.y), canonical_f32(cb.position.z)};
+            cb.rotation = Quat{canonical_f32(cb.rotation.x), canonical_f32(cb.rotation.y),
+                               canonical_f32(cb.rotation.z), canonical_f32(cb.rotation.w)};
+            cb.scale = Float3{canonical_f32(cb.scale.x), canonical_f32(cb.scale.y), canonical_f32(cb.scale.z)};
+            cb.fov_y_deg = canonical_f32(cb.fov_y_deg);
+            cb.near_z = canonical_f32(cb.near_z);
+            cb.far_z = canonical_f32(cb.far_z);
+        }
+    }
 
     std::sort(data.entities.begin(), data.entities.end(),
               [](const SaveEntitySnapshot& a, const SaveEntitySnapshot& b) noexcept {
@@ -675,6 +694,34 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             write_f32_le(out, pt.normal_impulse);
             write_f32_le(out, pt.tangent_impulse_0);
             write_f32_le(out, pt.tangent_impulse_1);
+        }
+    }
+
+    // 6. Optional active cinematic sequence state (backward-compatible tagged trailing block)
+    if (data.meta.active_sequence) {
+        const SaveSequenceState& sq = *data.meta.active_sequence;
+        write_u32_le(out, kSequenceSectionTag);
+        write_string_le(out, sq.sequence_uri);
+        write_string_le(out, sq.sequence_name);
+        write_f32_le(out, sq.time_sec);
+        write_f32_le(out, sq.playback_rate);
+        write_u8(out, sq.playing ? 1u : 0u);
+        write_u8(out, sq.paused ? 1u : 0u);
+        write_u8(out, sq.loop ? 1u : 0u);
+        write_u8(out, sq.start_cues_fired ? 1u : 0u);
+        write_u8(out, sq.camera_overridden ? 1u : 0u);
+        write_u8(out, sq.camera_restored ? 1u : 0u);
+        write_u32_le(out, sq.cues_fired_total);
+        write_u32_le(out, static_cast<uint32_t>(sq.camera_backups.size()));
+        for (const SaveSequenceCameraBackup& cb : sq.camera_backups) {
+            write_string_le(out, cb.name);
+            write_f3_le(out, cb.position);
+            write_quat_le(out, cb.rotation);
+            write_f3_le(out, cb.scale);
+            write_f32_le(out, cb.fov_y_deg);
+            write_f32_le(out, cb.near_z);
+            write_f32_le(out, cb.far_z);
+            write_u8(out, cb.primary ? 1u : 0u);
         }
     }
 
@@ -1121,6 +1168,49 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
             }
         }
         out.physics_manifolds.push_back(m);
+    }
+
+    // 6. Optional active cinematic sequence state (backward-compatible tagged trailing block)
+    if (r.remaining() >= 4u) {
+        const size_t saved_pos = r.pos;
+        uint32_t tag = 0u;
+        if (r.read_u32_le(tag) && tag == kSequenceSectionTag) {
+            SaveSequenceState sq{};
+            uint32_t cam_count = 0u;
+            if (!r.read_string_le(sq.sequence_uri) ||
+                !r.read_string_le(sq.sequence_name) ||
+                !r.read_f32_le(sq.time_sec) ||
+                !r.read_f32_le(sq.playback_rate) ||
+                !r.read_bool(sq.playing) ||
+                !r.read_bool(sq.paused) ||
+                !r.read_bool(sq.loop) ||
+                !r.read_bool(sq.start_cues_fired) ||
+                !r.read_bool(sq.camera_overridden) ||
+                !r.read_bool(sq.camera_restored) ||
+                !r.read_u32_le(sq.cues_fired_total) ||
+                !r.read_u32_le(cam_count) ||
+                cam_count > kMaxSaveSequenceCameras ||
+                !r.has_at_least(cam_count, 57u)) {
+                return fail("Corrupt sequence state section in save payload");
+            }
+            sq.camera_backups.resize(cam_count);
+            for (uint32_t ci = 0u; ci < cam_count; ++ci) {
+                SaveSequenceCameraBackup& cb = sq.camera_backups[ci];
+                if (!r.read_string_le(cb.name) ||
+                    !r.read_f3_le(cb.position) ||
+                    !r.read_quat_le(cb.rotation) ||
+                    !r.read_f3_le(cb.scale) ||
+                    !r.read_f32_le(cb.fov_y_deg) ||
+                    !r.read_f32_le(cb.near_z) ||
+                    !r.read_f32_le(cb.far_z) ||
+                    !r.read_bool(cb.primary)) {
+                    return fail("Corrupt sequence camera backup entry in save payload");
+                }
+            }
+            out.meta.active_sequence = std::move(sq);
+        } else {
+            r.pos = saved_pos;
+        }
     }
 
     if (r.pos != payload.size()) {
@@ -1715,6 +1805,33 @@ Status validate_save_data(const SaveGameData& data) {
     if (data.meta.loaded_stream_cells.size() > kMaxSaveStreamCells) {
         return fail("loaded_stream_cells exceeds maximum limit");
     }
+    if (data.meta.active_sequence) {
+        const SaveSequenceState& sq = *data.meta.active_sequence;
+        if (sq.sequence_uri.size() > kMaxSaveStringBytes ||
+            sq.sequence_name.size() > kMaxSaveStringBytes) {
+            return fail("Sequence string exceeds maximum length in save metadata");
+        }
+        if (!is_finite_f(sq.time_sec) || sq.time_sec < 0.0f || sq.time_sec > 86400.0f) {
+            return fail("Invalid sequence time_sec in save metadata");
+        }
+        if (!is_finite_f(sq.playback_rate) || sq.playback_rate < 0.0f || sq.playback_rate > 16.0f) {
+            return fail("Invalid sequence playback_rate in save metadata");
+        }
+        if (sq.camera_backups.size() > kMaxSaveSequenceCameras) {
+            return fail("Sequence camera_backups exceeds maximum limit");
+        }
+        for (const SaveSequenceCameraBackup& cb : sq.camera_backups) {
+            if (cb.name.size() > kMaxSaveStringBytes ||
+                !is_finite_f3(cb.position) ||
+                !is_valid_quat(cb.rotation) ||
+                !is_finite_f3(cb.scale) ||
+                !is_finite_f(cb.fov_y_deg) || cb.fov_y_deg < 1.0f || cb.fov_y_deg > 179.0f ||
+                !is_finite_f(cb.near_z) || cb.near_z <= 0.0f ||
+                !is_finite_f(cb.far_z) || cb.far_z <= cb.near_z) {
+                return fail("Invalid sequence camera backup in save metadata");
+            }
+        }
+    }
 
     if (data.custom_bag.size() > kMaxSaveCustomEntries) {
         return fail("SaveCustomBag exceeds maximum entry limit");
@@ -2163,6 +2280,36 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
         jcells.push_back(std::move(pair));
     }
     jmeta.set("loaded_stream_cells", std::move(jcells));
+    if (data.meta.active_sequence) {
+        const SaveSequenceState& sq = *data.meta.active_sequence;
+        JsonValue jseq = JsonValue::make_object();
+        jseq.set("sequence_uri", sq.sequence_uri);
+        jseq.set("sequence_name", sq.sequence_name);
+        jseq.set("time_sec", static_cast<double>(canonical_f32(sq.time_sec)));
+        jseq.set("playback_rate", static_cast<double>(canonical_f32(sq.playback_rate)));
+        jseq.set("playing", sq.playing);
+        jseq.set("paused", sq.paused);
+        jseq.set("loop", sq.loop);
+        jseq.set("start_cues_fired", sq.start_cues_fired);
+        jseq.set("camera_overridden", sq.camera_overridden);
+        jseq.set("camera_restored", sq.camera_restored);
+        jseq.set("cues_fired_total", sq.cues_fired_total);
+        JsonValue jcams = JsonValue::make_array();
+        for (const SaveSequenceCameraBackup& cb : sq.camera_backups) {
+            JsonValue jc = JsonValue::make_object();
+            jc.set("name", cb.name);
+            jc.set("position", f3_to_json(cb.position));
+            jc.set("rotation", quat_to_json(cb.rotation));
+            jc.set("scale", f3_to_json(cb.scale));
+            jc.set("fov_y_deg", static_cast<double>(canonical_f32(cb.fov_y_deg)));
+            jc.set("near_z", static_cast<double>(canonical_f32(cb.near_z)));
+            jc.set("far_z", static_cast<double>(canonical_f32(cb.far_z)));
+            jc.set("primary", cb.primary);
+            jcams.push_back(std::move(jc));
+        }
+        jseq.set("camera_backups", std::move(jcams));
+        jmeta.set("active_sequence", std::move(jseq));
+    }
     root.set("meta", std::move(jmeta));
 
     // CustomBag
@@ -2544,6 +2691,49 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
             }
             out.meta.loaded_stream_cells.push_back(gc);
         }
+    }
+    if (const JsonValue* jseq = jmeta->find("active_sequence")) {
+        if (!jseq->is_object()) {
+            return fail("Invalid active_sequence object in JSON save");
+        }
+        SaveSequenceState sq{};
+        if (!json_to_str(jseq->find("sequence_uri"), sq.sequence_uri) ||
+            !json_to_str(jseq->find("sequence_name"), sq.sequence_name) ||
+            !json_to_f32(jseq->find("time_sec"), sq.time_sec) ||
+            !json_to_f32(jseq->find("playback_rate"), sq.playback_rate) ||
+            !json_to_bool(jseq->find("playing"), sq.playing) ||
+            !json_to_bool(jseq->find("paused"), sq.paused) ||
+            !json_to_bool(jseq->find("loop"), sq.loop) ||
+            !json_to_bool(jseq->find("start_cues_fired"), sq.start_cues_fired) ||
+            !json_to_bool(jseq->find("camera_overridden"), sq.camera_overridden) ||
+            !json_to_bool(jseq->find("camera_restored"), sq.camera_restored) ||
+            !json_to_u32(jseq->find("cues_fired_total"), sq.cues_fired_total)) {
+            return fail("Invalid active_sequence fields in JSON save");
+        }
+        if (const JsonValue* jcams = jseq->find("camera_backups")) {
+            if (!jcams->is_array() || jcams->array_val.size() > kMaxSaveSequenceCameras) {
+                return fail("Invalid active_sequence camera_backups in JSON save");
+            }
+            sq.camera_backups.reserve(jcams->array_val.size());
+            for (const JsonValue& jc : jcams->array_val) {
+                if (!jc.is_object()) {
+                    return fail("Invalid sequence camera backup object in JSON save");
+                }
+                SaveSequenceCameraBackup cb{};
+                if (!json_to_str(jc.find("name"), cb.name) ||
+                    !json_to_f3(jc.find("position"), cb.position) ||
+                    !json_to_quat(jc.find("rotation"), cb.rotation) ||
+                    !json_to_f3(jc.find("scale"), cb.scale) ||
+                    !json_to_f32(jc.find("fov_y_deg"), cb.fov_y_deg) ||
+                    !json_to_f32(jc.find("near_z"), cb.near_z) ||
+                    !json_to_f32(jc.find("far_z"), cb.far_z) ||
+                    !json_to_bool(jc.find("primary"), cb.primary)) {
+                    return fail("Invalid sequence camera backup entry in JSON save");
+                }
+                sq.camera_backups.push_back(std::move(cb));
+            }
+        }
+        out.meta.active_sequence = std::move(sq);
     }
 
     // CustomBag
@@ -3009,6 +3199,7 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
     save.meta.has_streaming_source = ctx.has_streaming_source;
     save.meta.streaming_source_pos = ctx.streaming_source_pos;
     save.meta.loaded_stream_cells = ctx.loaded_stream_cells;
+    save.meta.active_sequence = ctx.active_sequence;
     save.custom_bag = ctx.custom_bag;
 
     std::unordered_set<EntityId> base_id_set;

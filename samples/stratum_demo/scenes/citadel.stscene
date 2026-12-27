@@ -8,10 +8,12 @@ scene "StratumDemoCitadel" {
     fog_density: 0.032,
     fog_height_falloff: 0.16,
     fog_start: 2.5,
-    fog_color: [0.48, 0.60, 0.78]
+    fog_color: [0.48, 0.60, 0.78],
+    intro_sequence: "../sequences/citadel_intro.stseq"
   }
 
   camera "MainCamera" { pos: [0, 4.2, 11.5], look_at: [0, 1.4, -1.0], fov: 56, near: 0.1, far: 260, primary: true }
+  camera "GuardianCam" { pos: [-4.6, 2.5, 4.6], look_at: [-0.8, 1.4, 0.2], fov: 46, near: 0.1, far: 260, primary: false }
 
   # Rank 11 Multi-Light Rig: 4-Cascade CSM Sun + Shadow Point + Fill Point + Shadow Spot + Rectangular Area
   light "Sun" { type: directional, dir: [-0.42, -1.0, -0.35], color: [1.0, 0.96, 0.90], intensity: 2.8, cast_shadows: true }

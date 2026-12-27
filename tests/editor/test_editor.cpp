@@ -3168,6 +3168,129 @@ scene "Rank23FoliageEditor" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank24_editor_timeline_scrubber_undo_redo_camera_restore_and_play_isolation) {
+    TempDirGuard tmp("editor_rank24_timeline");
+    const fs::path seq_path = tmp.path / "sequences" / "intro.stseq";
+    const fs::path scene_path = tmp.path / "scenes" / "stage.stscene";
+    const fs::path ppm_default = tmp.path / "timeline_default.ppm";
+    const fs::path ppm_scrub = tmp.path / "timeline_scrub.ppm";
+    const fs::path ppm_restored = tmp.path / "timeline_restored.ppm";
+
+    scene::SequenceDocument init_seq{};
+    init_seq.name = "EditorIntro";
+    init_seq.duration_sec = 1.0f;
+    init_seq.loop = false;
+    init_seq.camera_rail = {
+        scene::CameraRailKey{0.0f, Float3{-8.0f, 5.0f, 9.0f}, Float3{0.0f, 1.0f, 0.0f}, 58.0f},
+        scene::CameraRailKey{0.5f, Float3{8.0f, 4.0f, 9.0f}, Float3{0.0f, 1.0f, 0.0f}, 52.0f},
+    };
+    init_seq.camera_cuts = {
+        scene::CameraCutKey{0.6f, "CloseCam"}
+    };
+    init_seq.event_cues = {
+        scene::EventCueKey{0.0f, "start", "a"}
+    };
+    STRATUM_EXPECT_TRUE(scene::save_stseq(seq_path, init_seq).has_value());
+
+    auto doc_res = scene::SceneBuilder("TimelineStage")
+        .camera("MainCamera", {0.0f, 4.0f, 12.0f}, {0.0f, 1.0f, 0.0f}, 58.0f, 0.1f, 200.0f, true)
+        .camera("CloseCam", {1.5f, 2.0f, 4.5f}, {0.0f, 1.0f, 0.0f}, 45.0f, 0.1f, 200.0f, false)
+        .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.9f}, 3.0f)
+        .entity("Ground").pos(0.0f, 0.0f, 0.0f).scale(14.0f, 1.0f, 14.0f).mesh("proc://plane").pbr({0.3f, 0.35f, 0.4f}, 0.7f, 0.0f)
+        .entity("Pillar").pos(0.0f, 1.5f, 0.0f).scale(1.5f, 3.0f, 1.5f).mesh("proc://cube").pbr({0.85f, 0.35f, 0.2f}, 0.4f, 0.1f)
+        .build();
+    STRATUM_EXPECT_TRUE(doc_res.has_value());
+    scene::SceneDocument doc = std::move(*doc_res);
+    doc.settings.intro_sequence = "../sequences/intro.stseq";
+    STRATUM_EXPECT_TRUE(scene::save_stscene(scene_path, doc).has_value());
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        cfg.width = 480;
+        cfg.height = 270;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_default).has_value());
+
+        const Vec3 orig_vp_cam = app.viewport().camera_position();
+
+        // 1. Open Timeline Scrubber panel (auto-loads scene's intro_sequence)
+        app.set_timeline_editor_visible(true);
+        STRATUM_EXPECT_TRUE(app.is_timeline_editor_visible());
+        STRATUM_EXPECT_TRUE(app.has_timeline_sequence());
+        STRATUM_EXPECT_EQ(app.timeline_sequence().name, std::string("EditorIntro"));
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        // 2. Edit sequence via UndoStack (add rail key + event cue) -> Undo -> Redo -> Save
+        scene::SequenceDocument edited = app.timeline_sequence();
+        edited.camera_rail.push_back(
+            scene::CameraRailKey{0.9f, Float3{0.0f, 7.0f, 11.0f}, Float3{0.0f, 1.0f, 0.0f}, 60.0f});
+        edited.event_cues.push_back(scene::EventCueKey{0.5f, "mid_beat", "editor"});
+        STRATUM_EXPECT_TRUE(app.apply_sequence_edit(edited, "Add Timeline Keys").has_value());
+        STRATUM_EXPECT_EQ(app.timeline_sequence().camera_rail.size(), 3u);
+        STRATUM_EXPECT_EQ(app.timeline_sequence().event_cues.size(), 2u);
+
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_EQ(app.timeline_sequence().camera_rail.size(), 2u);
+        STRATUM_EXPECT_EQ(app.timeline_sequence().event_cues.size(), 1u);
+
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_EQ(app.timeline_sequence().camera_rail.size(), 3u);
+        STRATUM_EXPECT_TRUE(app.save_sequence().has_value());
+
+        auto disk_seq = scene::load_stseq(seq_path);
+        STRATUM_EXPECT_TRUE(disk_seq.has_value());
+        STRATUM_EXPECT_EQ(disk_seq->camera_rail.size(), 3u);
+
+        // 3. Live viewport scrubbing: scrub along rail -> cut to CloseCam -> Stop restores exact EditorCamera!
+        STRATUM_EXPECT_TRUE(app.scrub_sequence_time(0.25f).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_scrub).has_value());
+
+        STRATUM_EXPECT_TRUE(app.scrub_sequence_time(0.70f).has_value());
+        const ecs::Entity close_cam = app.entity_map().cameras.at("CloseCam");
+        STRATUM_EXPECT_TRUE(app.world().get<ecs::CameraComponent>(close_cam)->primary);
+
+        app.stop_sequence();
+        STRATUM_EXPECT_FALSE(app.world().get<ecs::CameraComponent>(close_cam)->primary);
+        STRATUM_EXPECT_NEAR(length(app.viewport().camera_position() - orig_vp_cam), 0.0f, 1e-5f);
+        app.set_timeline_editor_visible(false);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_restored).has_value());
+
+        // 4. Play preview + Play/Stop isolation
+        STRATUM_EXPECT_TRUE(app.play_sequence(true).has_value());
+        STRATUM_EXPECT_TRUE(app.is_timeline_playing());
+        STRATUM_EXPECT_TRUE(app.step_frame(0.1f).has_value());
+        STRATUM_EXPECT_TRUE(app.timeline_scrub_time_sec() > 0.05f);
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.apply_sequence_edit(init_seq, "BlockedInPlay").has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_EQ(app.timeline_sequence().camera_rail.size(), 3u);
+
+        app.shutdown();
+    }
+
+    auto cmp_scrub = stratum::test::compare_ppm(ppm_default, ppm_scrub);
+    STRATUM_EXPECT_TRUE(cmp_scrub.has_value());
+    if (cmp_scrub) {
+        STRATUM_EXPECT_TRUE(cmp_scrub->ssim < 0.97);
+    }
+    auto cmp_restored = stratum::test::compare_ppm(ppm_default, ppm_restored);
+    STRATUM_EXPECT_TRUE(cmp_restored.has_value());
+    if (cmp_restored) {
+        STRATUM_EXPECT_EQ(cmp_restored->max_channel_diff, 0u);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

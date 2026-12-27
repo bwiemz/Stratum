@@ -955,6 +955,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 }
 
 void EngineRuntime::unload_active_scene() noexcept {
+    sequence_player_.unload(&world_);
+    sequence_base_dir_.clear();
     detach_world_partition();
 
     if (has_scene_ && hooks_.on_scene_unloading) {
@@ -1433,6 +1435,7 @@ Result<scene::SaveWriteResult> EngineRuntime::save_to_slot(
             ctx.streaming_source_pos = streamer_->sources().front().position.to_float3();
         }
     }
+    ctx.active_sequence = sequence_player_.capture_save_state();
     ctx.base_scene_entity_ids = base_scene_entity_ids_.empty() ? nullptr : &base_scene_entity_ids_;
     ctx.custom_bag = custom_bag;
 
@@ -2126,6 +2129,44 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         save.meta.paused);
     rng_seed_ = save.meta.rng_seed;
 
+    // Restore Rank 24 cinematic sequence state (if saved) or cleanly clear active override
+    if (save.meta.active_sequence) {
+        const scene::SaveSequenceState& sq = *save.meta.active_sequence;
+        std::optional<scene::SequenceDocument> doc_to_restore;
+        std::filesystem::path next_seq_base_dir = sequence_base_dir_;
+        if (sequence_player_.is_loaded() &&
+            (sequence_player_.source_uri() == sq.sequence_uri ||
+             (sq.sequence_uri.empty() && sequence_player_.document().name == sq.sequence_name))) {
+            doc_to_restore = sequence_player_.document();
+            if (next_seq_base_dir.empty() && !sq.sequence_uri.empty()) {
+                const std::filesystem::path sp = resolve_uri_path(
+                    sq.sequence_uri, scene_base_dir_, assets_.asset_database());
+                next_seq_base_dir = sp.has_parent_path() ? sp.parent_path() : scene_base_dir_;
+            }
+        } else if (!sq.sequence_uri.empty()) {
+            const std::filesystem::path sp = resolve_uri_path(
+                sq.sequence_uri, scene_base_dir_, assets_.asset_database());
+            if (auto loaded_seq = scene::load_stseq(sp)) {
+                doc_to_restore = std::move(*loaded_seq);
+                next_seq_base_dir = sp.parent_path();
+            } else {
+                return std::unexpected(loaded_seq.error());
+            }
+        }
+        if (doc_to_restore) {
+            wire_sequence_callbacks();
+            if (auto rst = sequence_player_.restore_save_state(
+                    sq, std::move(*doc_to_restore), world_, entity_map_); !rst) {
+                return std::unexpected(rst.error());
+            }
+            sequence_base_dir_ = std::move(next_seq_base_dir);
+            ecs::propagate_transforms(world_);
+        }
+    } else if (sequence_player_.is_loaded()) {
+        sequence_player_.stop(world_);
+        ecs::propagate_transforms(world_);
+    }
+
     if (out_custom_bag) {
         *out_custom_bag = save.custom_bag;
     }
@@ -2435,6 +2476,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         }
 
         physics_.step_fixed_with_callback(fixed_dt, [&](float step_dt) {
+            if (sequence_player_.is_active()) {
+                sequence_player_.step(step_dt, world_, entity_map_, false, 1.0f);
+            }
             if (anim_ && anim_->has_root_motion_entities()) {
                 anim_->update(world_, step_dt);
                 anim_stepped_in_fixed = true;
@@ -2761,6 +2805,9 @@ void EngineRuntime::shutdown() noexcept {
         renderer_.shutdown();
     }
 
+    sequence_player_.unload(&world_);
+    sequence_event_callback_ = nullptr;
+    sequence_base_dir_.clear();
     particles_.clear();
     physics_.clear();
     world_.clear();
@@ -2792,6 +2839,161 @@ void EngineRuntime::shutdown() noexcept {
     has_scene_ = false;
     quit_requested_ = false;
     initialized_ = false;
+}
+
+void EngineRuntime::wire_sequence_callbacks() {
+    SequenceCueCallbacks cbs{};
+
+    cbs.on_anim_cue = [this](const scene::AnimCueKey& cue, ecs::Entity target) {
+        if (!anim_ || !target.is_valid() || !world_.is_alive(target)) {
+            return;
+        }
+        if (auto* ag = anim_->get_anim_graph(target)) {
+            if (!cue.state_name.empty()) {
+                (void)ag->set_active_state(cue.state_name);
+            }
+            if (cue.trigger_param && !cue.param_name.empty()) {
+                (void)ag->set_trigger(cue.param_name);
+            } else if (cue.has_param && !cue.param_name.empty()) {
+                (void)ag->set_float(cue.param_name, cue.param_value);
+            }
+        }
+        if (cue.has_clip) {
+            if (auto* sm = world_.get<ecs::SkinnedMeshComponent>(target)) {
+                sm->active_clip_index = cue.clip_index;
+                sm->time_sec = 0.0f;
+                sm->playing = true;
+            }
+            if (auto* lyr = anim_->get_layer(target, 0u)) {
+                lyr->clip_index = cue.clip_index;
+                lyr->time_sec = 0.0f;
+                lyr->playing = true;
+            }
+        }
+    };
+
+    cbs.on_audio_cue = [this](const scene::AudioCueKey& cue, ecs::Entity /*target*/, Vec3 resolved_pos) {
+        if (!audio_ || !audio_->is_initialized() || cue.clip_uri.empty()) {
+            return;
+        }
+        audio::ClipId cid = 0u;
+        if (auto existing = audio_->find_clip_id(cue.clip_uri)) {
+            cid = *existing;
+        } else if (!cue.clip_uri.starts_with("proc://")) {
+            std::filesystem::path p;
+            std::error_code ec;
+            if (!sequence_base_dir_.empty()) {
+                const std::filesystem::path seq_rel = resolve_uri_path(
+                    cue.clip_uri, sequence_base_dir_, assets_.asset_database());
+                if (std::filesystem::exists(seq_rel, ec) && !ec) {
+                    p = seq_rel;
+                }
+            }
+            if (p.empty()) {
+                p = resolve_uri_path(cue.clip_uri, scene_base_dir_, assets_.asset_database());
+            }
+            if (auto clip_res = audio::load_audio_clip(p.string())) {
+                cid = audio_->register_clip(cue.clip_uri, std::move(*clip_res));
+            }
+        }
+        if (cid != 0u) {
+            (void)audio_->play_clip(
+                cid, cue.volume, cue.pitch, false, cue.spatial,
+                resolved_pos, Vec3::zero(), cue.min_distance, cue.max_distance);
+        }
+    };
+
+    cbs.on_particle_cue = [this](const scene::ParticleCueKey& cue, ecs::Entity target) {
+        if (!config_.enable_particles || !target.is_valid() || !world_.is_alive(target)) {
+            return;
+        }
+        if (cue.set_enabled) {
+            if (auto* pe = world_.get<ecs::ParticleEmitterComponent>(target)) {
+                pe->enabled = cue.enabled_value;
+            }
+        }
+        if (cue.burst_count > 0u) {
+            trigger_particle_burst(target, cue.burst_count);
+        }
+    };
+
+    cbs.on_event_cue = [this](const scene::EventCueKey& cue) {
+        if (sequence_event_callback_) {
+            sequence_event_callback_(cue);
+        }
+    };
+
+    sequence_player_.set_callbacks(std::move(cbs));
+}
+
+Status EngineRuntime::load_sequence(const std::filesystem::path& seq_path,
+                                    std::string source_uri) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    auto doc_res = scene::load_stseq(seq_path);
+    if (!doc_res) {
+        return std::unexpected(doc_res.error());
+    }
+    if (source_uri.empty()) {
+        source_uri = seq_path.generic_string();
+    }
+    Status st = sequence_player_.load(*doc_res, std::move(source_uri), &world_);
+    if (!st) {
+        return st;
+    }
+    sequence_base_dir_ = seq_path.parent_path();
+    wire_sequence_callbacks();
+    return {};
+}
+
+Status EngineRuntime::load_sequence_document(const scene::SequenceDocument& doc,
+                                             std::string source_uri) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    std::filesystem::path next_base_dir = scene_base_dir_;
+    if (!source_uri.empty()) {
+        const std::filesystem::path resolved = resolve_uri_path(
+            source_uri, scene_base_dir_, assets_.asset_database());
+        next_base_dir = resolved.has_parent_path() ? resolved.parent_path() : scene_base_dir_;
+    }
+    Status st = sequence_player_.load(doc, std::move(source_uri), &world_);
+    if (!st) {
+        return st;
+    }
+    sequence_base_dir_ = std::move(next_base_dir);
+    wire_sequence_callbacks();
+    return {};
+}
+
+Status EngineRuntime::play_sequence(bool restart_from_zero) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    wire_sequence_callbacks();
+    Status st = sequence_player_.play(world_, entity_map_, restart_from_zero);
+    if (st) {
+        ecs::propagate_transforms(world_);
+    }
+    return st;
+}
+
+void EngineRuntime::stop_sequence() noexcept {
+    sequence_player_.stop(world_);
+    ecs::propagate_transforms(world_);
+}
+
+Status EngineRuntime::seek_sequence(float time_sec, bool fire_cues) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    wire_sequence_callbacks();
+    Status st = sequence_player_.seek(time_sec, world_, entity_map_, fire_cues, true);
+    if (st) {
+        ecs::propagate_transforms(world_);
+    }
+    return st;
 }
 
 } // namespace stratum::runtime

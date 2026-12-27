@@ -117,7 +117,8 @@ std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::pat
     const std::string& src = *text_res;
     static constexpr std::string_view kKeys[] = {
         "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base",
-        "material_graph", "anim_graph", "behavior_tree", "texture", "texture_uri"
+        "material_graph", "anim_graph", "behavior_tree", "texture", "texture_uri",
+        "clip", "clip_uri", "intro_sequence", "intro_sequence_uri"
     };
 
     size_t i = 0;
@@ -340,6 +341,8 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
             } else {
                 discovered_deps = extract_stscene_deps_builtin(abs_p);
             }
+        } else if (ext == ".stseq") {
+            discovered_deps = extract_stscene_deps_builtin(abs_p);
         }
 
         AssetMeta meta{};

@@ -587,6 +587,10 @@ private:
                 auto v = parse_float3();
                 if (!v) return std::unexpected(v.error());
                 settings.fog_color = *v;
+            } else if (key == "intro_sequence" || key == "intro_sequence_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                settings.intro_sequence = std::move(*v);
             } else {
                 return fail("Unknown settings field: " + key);
             }
@@ -2982,6 +2986,9 @@ std::string format_stscene(const SceneDocument& doc) {
     if (doc.settings.fog_color != Float3{0.55f, 0.65f, 0.78f}) {
         out << ", fog_color: " << format_f3(doc.settings.fog_color);
     }
+    if (!doc.settings.intro_sequence.empty()) {
+        out << ", intro_sequence: " << escape_st_string(doc.settings.intro_sequence);
+    }
     out << " }\n";
 
     for (const SceneCamera& cam : doc.cameras) {
@@ -4254,6 +4261,9 @@ JsonValue scene_to_json(const SceneDocument& doc) {
     settings_j.set("fog_height_falloff", doc.settings.fog_height_falloff);
     settings_j.set("fog_start", doc.settings.fog_start);
     settings_j.set("fog_color", f3_to_json(doc.settings.fog_color));
+    if (!doc.settings.intro_sequence.empty()) {
+        settings_j.set("intro_sequence", doc.settings.intro_sequence);
+    }
     root.set("settings", std::move(settings_j));
 
     JsonValue cams_j = JsonValue::make_array();
@@ -4366,6 +4376,11 @@ Result<SceneDocument> scene_from_json(const JsonValue& json) {
             doc.settings.sky_hdr = sh->string_val;
         } else if (const auto* sh2 = st->find("sky_hdr_uri"); sh2 && sh2->is_string()) {
             doc.settings.sky_hdr = sh2->string_val;
+        }
+        if (const auto* iseq = st->find("intro_sequence"); iseq && iseq->is_string()) {
+            doc.settings.intro_sequence = iseq->string_val;
+        } else if (const auto* iseq2 = st->find("intro_sequence_uri"); iseq2 && iseq2->is_string()) {
+            doc.settings.intro_sequence = iseq2->string_val;
         }
         if (const auto* v = st->find("ibl_intensity")) {
             auto r = json_to_f1(v, "settings.ibl_intensity");
@@ -4544,6 +4559,23 @@ Status validate_scene(const SceneDocument& doc) {
         !std::isfinite(doc.settings.fog_height_falloff) || doc.settings.fog_height_falloff < 0.0f ||
         !std::isfinite(doc.settings.fog_start) || doc.settings.fog_start < 0.0f) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Scene settings must contain valid finite values"));
+    }
+    if (!doc.settings.intro_sequence.empty()) {
+        if (doc.settings.intro_sequence.starts_with("asset://")) {
+            if (auto u = assets::AssetUuid::parse(doc.settings.intro_sequence); !u) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Invalid asset:// intro_sequence URI '" + doc.settings.intro_sequence + "'"));
+            }
+        } else if (const size_t scheme = doc.settings.intro_sequence.find("://");
+                   scheme != std::string_view::npos) {
+            if (doc.settings.intro_sequence.substr(0, scheme) != "file" ||
+                doc.settings.intro_sequence.size() <= scheme + 3) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Unsupported intro_sequence URI scheme '" + doc.settings.intro_sequence + "'"));
+            }
+        }
     }
 
     std::unordered_set<std::string> cam_names;
@@ -5216,6 +5248,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
     };
 
     add_dep(doc.settings.sky_hdr);
+    add_dep(doc.settings.intro_sequence);
 
     for (const SceneEntity& e : doc.entities) {
         add_dep(e.mesh);

@@ -13,6 +13,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scene/sequence.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -943,6 +944,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, PackedAssetInfo> packed_materials;
     std::unordered_map<std::string, PackedAssetInfo> packed_anim_graphs;
     std::unordered_map<std::string, PackedAssetInfo> packed_behavior_trees;
+    std::unordered_map<std::string, PackedAssetInfo> packed_sequences;
     std::unordered_map<std::string, PackedAssetInfo> packed_prefabs;
     std::vector<PackedAssetInfo> packed_list;
 
@@ -1658,6 +1660,70 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         prefab_uri = format_packed_uri(it->second.packed_rel_path, strip_assets_prefix);
         return {};
     };
+
+    auto pack_sequence_uri = [&](std::string& seq_uri,
+                                 const std::filesystem::path& cur_base_dir,
+                                 bool strip_assets_prefix) -> Status {
+        if (seq_uri.empty()) return {};
+        auto src_res = resolve_scene_dep_path(seq_uri, cur_base_dir, &db);
+        if (!src_res) {
+            return std::unexpected(src_res.error());
+        }
+        const std::string canon = canonical_dep_key(*src_res);
+        auto it = packed_sequences.find(canon);
+        if (it == packed_sequences.end()) {
+            auto seq_res = scene::load_stseq(*src_res);
+            if (!seq_res) {
+                return std::unexpected(seq_res.error());
+            }
+            scene::SequenceDocument packed_seq = std::move(*seq_res);
+            const std::filesystem::path seq_base_dir = src_res->parent_path();
+
+            // Pack any external audio files referenced by audio_cues (skipping proc:// URIs)
+            for (scene::AudioCueKey& ac : packed_seq.audio_cues) {
+                if (!ac.clip_uri.empty() && !ac.clip_uri.starts_with("proc://")) {
+                    if (auto st = pack_copied_dep(ac.clip_uri, "audio", packed_audio, seq_base_dir, true); !st) {
+                        return st;
+                    }
+                }
+            }
+
+            const assets::AssetRecord* db_rec = db.find_by_path(*src_res);
+            const uint64_t seq_id = fnv1a_64("sequence:" + canon);
+            const std::string safe_stem = sanitize_filename(src_res->stem().string());
+            const std::string filename = std::format("{}_{:016x}.stseq", safe_stem, seq_id);
+            const std::string rel_path = "assets/" + filename;
+
+            const std::filesystem::path packed_seq_path = assets_dir / filename;
+            if (auto st = scene::save_stseq(packed_seq_path, packed_seq); !st) {
+                return st;
+            }
+            std::error_code sz_ec;
+            const uint64_t seq_bytes = std::filesystem::file_size(packed_seq_path, sz_ec);
+
+            PackedAssetInfo info{};
+            info.id = seq_id;
+            info.uuid = db_rec ? db_rec->uuid.to_string() : std::string{};
+            info.type = "sequence";
+            info.source_uri = seq_uri;
+            info.packed_rel_path = rel_path;
+            info.content_hash = db_rec ? db_rec->meta.content_hash : scene::compute_sequence_hash(packed_seq);
+            info.format = "stseq";
+            info.dependencies = collect_dep_uuids(db_rec);
+            info.byte_size = sz_ec ? 0ULL : seq_bytes;
+            it = packed_sequences.emplace(canon, info).first;
+            packed_list.push_back(std::move(info));
+            ++build_cooked_count;
+        }
+        seq_uri = format_packed_uri(it->second.packed_rel_path, strip_assets_prefix);
+        return {};
+    };
+
+    if (!doc.settings.intro_sequence.empty()) {
+        if (auto st = pack_sequence_uri(doc.settings.intro_sequence, base_dir, false); !st) {
+            return st;
+        }
+    }
 
     for (scene::SceneEntity& e : doc.entities) {
         if (auto st = pack_entity_assets(e, base_dir, false); !st) {

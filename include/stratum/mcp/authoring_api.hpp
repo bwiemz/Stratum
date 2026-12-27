@@ -11,6 +11,7 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/sequence_player.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
@@ -205,6 +206,13 @@ public:
         return world_streamer_;
     }
 
+    void set_sequence_player(const runtime::SequencePlayer* player) noexcept {
+        sequence_player_ = player;
+    }
+    [[nodiscard]] const runtime::SequencePlayer* sequence_player() const noexcept {
+        return sequence_player_;
+    }
+
     [[nodiscard]] Status load_scene(const std::filesystem::path& path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
                                              const std::filesystem::path& base_dir = {});
@@ -317,6 +325,7 @@ private:
     PlaySession play_{};
     std::unique_ptr<IMcpGpuBackend> gpu_backend_;
     const runtime::WorldStreamer* world_streamer_ = nullptr;
+    const runtime::SequencePlayer* sequence_player_ = nullptr;
 };
 
 } // namespace stratum::mcp

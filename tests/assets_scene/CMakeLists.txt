@@ -79,3 +79,17 @@ target_link_libraries(test_material_graph
 )
 
 add_test(NAME test_material_graph COMMAND test_material_graph)
+
+add_executable(test_sequence
+    test_sequence.cpp
+)
+
+target_link_libraries(test_sequence
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_scene_cli
+        stratum_editor_core
+        stratum_mcp_core
+)
+
+add_test(NAME test_sequence COMMAND test_sequence)
