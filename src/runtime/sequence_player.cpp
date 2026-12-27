@@ -736,7 +736,7 @@ uint64_t SequencePlayer::compute_state_hash() const noexcept {
     h = hash_u64(h, static_cast<uint64_t>(cues_fired_total_));
     h = hash_f32(h, time_sec_);
     h = hash_f32(h, playback_rate_);
-    h = hash_u64(h, fnv1a_64(source_uri_));
+    h = hash_f32(h, doc_.duration_sec);
     h = hash_u64(h, fnv1a_64(doc_.name));
     h = hash_u64(h, static_cast<uint64_t>(camera_backup_.size()));
     for (const SavedCameraState& sc : camera_backup_) {

@@ -382,6 +382,7 @@ int main(int argc, char** argv) {
         cfg.enable_scripts = true;
         cfg.enable_particles = true;
         cfg.enable_job_system = true;
+        cfg.auto_step_character_controllers = false;
         cfg.defer_input_begin_frame = true;
         cfg.width = opts.width;
         cfg.height = opts.height;

@@ -1600,6 +1600,128 @@ scene "Rank4RollbackScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank6_mcp_play_executes_full_simulation_subsystems_and_reports_telemetry) {
+    TempDir tmp("mcp_r6_full_sim");
+    fs::create_directories(tmp.path / "scenes");
+    fs::create_directories(tmp.path / "scripts");
+    fs::create_directories(tmp.path / "ai");
+    fs::create_directories(tmp.path / "sequences");
+
+    {
+        std::ofstream sf(tmp.path / "scripts" / "mover.stscript", std::ios::binary | std::ios::trunc);
+        sf << "var steps = 0.0\non_update { steps = steps + 1.0; add_pos(1.0 * dt, 0.0, 0.0) }\n";
+    }
+    {
+        std::ofstream af(tmp.path / "ai" / "listener.stbt", std::ios::binary | std::ios::trunc);
+        af << R"(behavior_tree "Listener" {
+  version: 1
+  root: 1
+  node 1 "Root" { kind: Selector, children: [2, 4] }
+  node 2 "Heard" { kind: Condition, children: [3], key: "has_target", op: ==, value: Bool true }
+  node 3 "Alert" { kind: SetBlackboard, key: "mode", value: String "heard" }
+  node 4 "Idle" { kind: SetBlackboard, key: "mode", value: String "idle" }
+}
+)";
+    }
+    {
+        std::ofstream qf(tmp.path / "sequences" / "deck.stseq", std::ios::binary | std::ios::trunc);
+        qf << R"(sequence "DeckMove" {
+  version: 1
+  duration: 1.0
+  loop: false
+  transform_track "Deck" {
+    key { time: 0.0, pos: [0, 1, 0], rot: [0, 0, 0], scale: [1, 1, 1], visible: true, easing: "linear" }
+    key { time: 1.0, pos: [4, 1, 0], rot: [0, 0, 0], scale: [1, 1, 1], visible: true, easing: "linear" }
+  }
+  particle_cues { cue { time: 0.1, target: "Emitter", burst: 16 } }
+}
+)";
+    }
+    const fs::path scene_path = tmp.path / "scenes" / "r6_mcp.stscene";
+    {
+        std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+        ofs << R"stscene(
+scene "Rank6McpFullSim" {
+  version: 2
+  settings { gravity: [0, -9.81, 0] }
+  camera "MainCamera" { pos: [0, 4, 10], look_at: [0, 1, 0], primary: true }
+  entity "Mover" {
+    pos: [0, 1, 0], mesh: "proc://cube"
+    script: { uri: "../scripts/mover.stscript", kind: "vm", enabled: true }
+  }
+  entity "Deck" { pos: [0, 1, 0], mesh: "proc://cube" }
+  entity "Beacon" {
+    pos: [2, 1, 0], mesh: "proc://sphere"
+    audio: { uri: "audio://sine/440", volume: 0.9, looping: true, spatial: true, playing: true, min_distance: 1.0, max_distance: 20.0 }
+  }
+  entity "Listener" {
+    pos: [-2, 1, 0], mesh: "proc://capsule"
+    ai_agent: { behavior_tree: "../ai/listener.stbt", sight_range: 0.5, fov_deg: 60.0, hearing_range: 18.0, hearing_threshold: 0.05, memory_duration: 5.0 }
+  }
+  entity "Emitter" {
+    pos: [0, 1, 0]
+    particle_emitter: { seed: 77, max_particles: 64, spawn_rate: 30, lifetime_min: 0.4, lifetime_max: 0.8, shape: point, emit_direction: [0, 1, 0], speed_min: 1, speed_max: 2 }
+  }
+  entity "Flag" {
+    pos: [0, 3, -2]
+    cloth: { cols: 4, rows: 4, width: 1.0, height: 1.0, pin_mode: top_edge, wind_velocity: [2.0, 0.0, 0.0], use_gpu_compute: false }
+  }
+}
+)stscene";
+    }
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        auto pr = sess.call_tool("runtime.play", parse_ok(R"({
+            "sequence": "../sequences/deck.stseq",
+            "play_sequence": true
+        })"));
+        STRATUM_EXPECT_TRUE(pr.has_value());
+
+        auto sr = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 30})"));
+        STRATUM_EXPECT_TRUE(sr.has_value());
+        STRATUM_EXPECT_EQ(sr->find("fixed_tick")->number_val, 30.0);
+
+        auto ir = sess.call_tool("runtime.inspect", parse_ok(R"({"include_components": true})"));
+        STRATUM_EXPECT_TRUE(ir.has_value());
+        if (ir) {
+            STRATUM_EXPECT_EQ(ir->find("state_hash")->string_val, sr->find("state_hash")->string_val);
+            const auto* subs = ir->find("subsystems");
+            STRATUM_EXPECT_TRUE(subs != nullptr && subs->is_object());
+            if (subs) {
+                const auto* pj = subs->find("particles");
+                const auto* aij = subs->find("ai");
+                const auto* sj = subs->find("scripts");
+                const auto* audj = subs->find("audio");
+                STRATUM_EXPECT_TRUE(pj && pj->find("particles_alive") && pj->find("particles_alive")->number_val > 0.0);
+                STRATUM_EXPECT_TRUE(aij && aij->find("agent_count") && aij->find("agent_count")->number_val == 1.0);
+                STRATUM_EXPECT_TRUE(sj && sj->find("active") && sj->find("active")->bool_val);
+                STRATUM_EXPECT_TRUE(audj && audj->find("active") && audj->find("active")->bool_val);
+            }
+        }
+
+        // Verify Mover moved by script, Deck moved by sequence, Listener heard Beacon sound stimulus
+        STRATUM_EXPECT_TRUE(sess.play_session() != nullptr);
+        const auto& ps = *sess.play_session();
+        STRATUM_EXPECT_NEAR(ps.world().get<ecs::TransformComponent>(ps.entity_map().entities.at("Mover"))->position.x, 0.5f, 1e-3f);
+        STRATUM_EXPECT_NEAR(ps.world().get<ecs::TransformComponent>(ps.entity_map().entities.at("Deck"))->position.x, 2.0f, 1e-2f);
+        const auto* bb = ps.ai()->get_blackboard(ps.entity_map().entities.at("Listener"));
+        STRATUM_EXPECT_TRUE(bb != nullptr && bb->get_bool("has_target").value_or(false));
+        STRATUM_EXPECT_EQ(bb ? bb->get_string("mode").value_or("") : "", std::string("heard"));
+
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"stop": true})")).has_value());
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

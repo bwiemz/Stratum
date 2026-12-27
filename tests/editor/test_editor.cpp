@@ -3675,6 +3675,165 @@ STRATUM_TEST(rank2_editor_concurrent_sync_merge_and_conflict_banner) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank6_editor_play_runs_audio_ai_cloth_and_restores_camera_on_stop) {
+    TempDirGuard tmp("editor_r6_parity");
+    fs::create_directories(tmp.path / "ai");
+    write_text(tmp.path / "ai" / "ear.stbt", R"(behavior_tree "EarGuard" {
+  version: 1
+  root: 1
+  node 1 "Root" { kind: Selector, children: [2, 4] }
+  node 2 "Heard" { kind: Condition, children: [3], key: "has_target", op: ==, value: Bool true }
+  node 3 "SetHeard" { kind: SetBlackboard, key: "mode", value: String "heard" }
+  node 4 "SetIdle" { kind: SetBlackboard, key: "mode", value: String "idle" }
+}
+)");
+    const fs::path scene_path = tmp.path / "editor_r6.stscene";
+    write_text(scene_path, R"stscene(
+scene "EditorRank6Play" {
+  version: 2
+  settings { gravity: [0, -9.81, 0] }
+  camera "MainCamera" { pos: [0, 3, 10], look_at: [0, 1, 0], primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Beacon" {
+    pos: [2, 1, 0], mesh: "proc://sphere"
+    audio: { uri: "audio://sine/440", volume: 0.9, looping: true, spatial: true, playing: true, min_distance: 1.0, max_distance: 20.0 }
+  }
+  entity "Guard" {
+    pos: [-2, 1, 0], mesh: "proc://capsule"
+    ai_agent: { behavior_tree: "ai/ear.stbt", sight_range: 0.5, fov_deg: 60.0, hearing_range: 18.0, hearing_threshold: 0.05, memory_duration: 5.0 }
+  }
+  entity "Banner" {
+    pos: [0, 3, -2]
+    cloth: { cols: 4, rows: 4, width: 1.0, height: 1.0, pin_mode: top_edge, wind_velocity: [2.5, 0.0, 0.0], use_gpu_compute: false }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        // Orbit viewport in Edit mode (moves MainCamera away from authored pos [0,3,10])
+        app.viewport().yaw = 1.15f;
+        app.viewport().distance = 22.0f;
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        const ecs::Entity cam_e = app.entity_map().cameras.at("MainCamera");
+        STRATUM_EXPECT_TRUE(std::abs(app.world().get<ecs::TransformComponent>(cam_e)->position.x) > 1.0f);
+
+        // Entering Play mode MUST restore authored camera [0,3,10] and run headless audio -> AI hearing + cloth!
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(cam_e)->position.x, 0.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(cam_e)->position.y, 3.0f, 1e-4f);
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(cam_e)->position.z, 10.0f, 1e-4f);
+
+        for (int f = 0; f < 20; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        // Camera stayed at authored pose during Play (Edit orbit did not overwrite it!)
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(cam_e)->position.x, 0.0f, 1e-4f);
+        // Audio -> AI hearing stimulus fired identically to Standalone & MCP!
+        const ecs::Entity guard_e = app.entity_map().entities.at("Guard");
+        STRATUM_EXPECT_TRUE(app.runtime().audio() != nullptr && app.runtime().audio()->is_headless());
+        STRATUM_EXPECT_TRUE(app.runtime().ai() != nullptr);
+        if (app.runtime().ai()) {
+            const auto* bb = app.runtime().ai()->get_blackboard(guard_e);
+            STRATUM_EXPECT_TRUE(bb != nullptr && bb->get_bool("has_target").value_or(false));
+            STRATUM_EXPECT_EQ(bb ? bb->get_string("mode").value_or("") : "", std::string("heard"));
+        }
+
+        // Stopping Play mode restores Edit orbit camera cleanly!
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 1.15f, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.viewport().distance, 22.0f, 1e-4f);
+        app.shutdown();
+    }
+
+    // Verify bit-exact 3-way hash parity: EditorApp Play mode == Standalone EngineRuntime == pure-CPU SimulationSession!
+    {
+        uint64_t h_ed = 0, h_rt = 0, h_sim = 0;
+        uint64_t ed_wp = 0, ed_p = 0, ed_ai = 0, ed_sc = 0, ed_an = 0, ed_sq = 0;
+        uint64_t rt_wp = 0, rt_p = 0, rt_ai = 0, rt_sc = 0, rt_an = 0, rt_sq = 0;
+        {
+            EditorApp app;
+            EditorConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 320;
+            cfg.height = 180;
+            cfg.scene_path = scene_path;
+            cfg.auto_save = false;
+            cfg.poll_disk = false;
+            STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+            app.viewport().yaw = 1.15f;
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+            for (int f = 0; f < 20; ++f) STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            h_ed = app.runtime().compute_simulation_state_hash();
+            ed_wp = runtime::compute_simulation_state_hash(app.world(), app.physics());
+            ed_p = app.runtime().particles().compute_state_hash();
+            ed_ai = app.runtime().ai() ? app.runtime().ai()->compute_state_hash() : 0ULL;
+            ed_sc = app.runtime().scripts() ? app.runtime().scripts()->compute_state_hash(&app.world()) : 0ULL;
+            ed_an = app.runtime().animation() ? app.runtime().animation()->compute_state_hash() : 0ULL;
+            ed_sq = app.runtime().sequence_player().compute_state_hash();
+            app.shutdown();
+        }
+        {
+            runtime::EngineRuntime rt;
+            runtime::RuntimeConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.enable_renderer = true;
+            rcfg.width = 320;
+            rcfg.height = 180;
+            rcfg.enable_audio = true;
+            rcfg.headless_audio = true;
+            rcfg.enable_cloth_hair = true;
+            rcfg.scene_path = scene_path;
+            STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+            for (int f = 0; f < 20; ++f) STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            h_rt = rt.compute_simulation_state_hash();
+            rt_wp = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+            rt_p = rt.particles().compute_state_hash();
+            rt_ai = rt.ai() ? rt.ai()->compute_state_hash() : 0ULL;
+            rt_sc = rt.scripts() ? rt.scripts()->compute_state_hash(&rt.world()) : 0ULL;
+            rt_an = rt.animation() ? rt.animation()->compute_state_hash() : 0ULL;
+            rt_sq = rt.sequence_player().compute_state_hash();
+            rt.shutdown();
+        }
+        {
+            runtime::SimulationSession sim;
+            runtime::SimulationSessionConfig scfg{};
+            scfg.headless_audio = true;
+            scfg.enable_ui = false;
+            scfg.scene_path = scene_path;
+            STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+            STRATUM_EXPECT_TRUE(sim.step_exact_ticks(20u).has_value());
+            h_sim = sim.compute_simulation_state_hash();
+            sim.shutdown();
+        }
+        if (h_ed != h_rt) {
+            std::fprintf(stderr,
+                "DIFF ed vs rt: wp=%llu/%llu p=%llu/%llu ai=%llu/%llu sc=%llu/%llu an=%llu/%llu sq=%llu/%llu\n",
+                (unsigned long long)ed_wp, (unsigned long long)rt_wp,
+                (unsigned long long)ed_p, (unsigned long long)rt_p,
+                (unsigned long long)ed_ai, (unsigned long long)rt_ai,
+                (unsigned long long)ed_sc, (unsigned long long)rt_sc,
+                (unsigned long long)ed_an, (unsigned long long)rt_an,
+                (unsigned long long)ed_sq, (unsigned long long)rt_sq);
+        }
+        STRATUM_EXPECT_EQ(h_ed, h_rt);
+        STRATUM_EXPECT_EQ(h_sim, h_rt);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

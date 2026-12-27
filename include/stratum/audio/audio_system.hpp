@@ -86,6 +86,7 @@ public:
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_headless() const noexcept { return headless_; }
     [[nodiscard]] bool is_hardware_device_active() const noexcept { return hardware_active_; }
+    [[nodiscard]] uint32_t sample_rate() const noexcept { return sample_rate_; }
     [[nodiscard]] AudioMixer& mixer() noexcept { return mixer_; }
     [[nodiscard]] const AudioMixer& mixer() const noexcept { return mixer_; }
 

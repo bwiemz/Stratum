@@ -14,6 +14,7 @@
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/sequence_player.hpp"
+#include "stratum/runtime/simulation_session.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
@@ -254,7 +255,15 @@ public:
     }
     [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
     [[nodiscard]] const editor::UndoStack& undo_stack() const noexcept { return undo_stack_; }
-    [[nodiscard]] const ui::UiContext& ui() const noexcept { return play_.active ? play_.ui : edit_ui_; }
+    [[nodiscard]] const ui::UiContext& ui() const noexcept {
+        return (play_.active && play_.session.ui_context() != nullptr) ? *play_.session.ui_context() : edit_ui_;
+    }
+    [[nodiscard]] runtime::SimulationSession* play_session() noexcept {
+        return play_.active ? &play_.session : nullptr;
+    }
+    [[nodiscard]] const runtime::SimulationSession* play_session() const noexcept {
+        return play_.active ? &play_.session : nullptr;
+    }
     [[nodiscard]] const ecs::World& edit_world() const noexcept { return edit_world_; }
     [[nodiscard]] const physics::PhysicsWorld& edit_physics() const noexcept { return edit_physics_; }
     [[nodiscard]] const std::vector<UiWidgetSpec>& ui_specs() const noexcept { return ui_specs_; }
@@ -289,16 +298,7 @@ private:
         bool paused = false;
         double time_scale = 1.0;
         scene::SceneDocument authoring_snapshot{};
-        ecs::World world{};
-        assets::AssetRegistry assets{};
-        scene::EntityMap entity_map{};
-        physics::PhysicsWorld physics{};
-        runtime::SimulationClock clock{};
-        platform::InputSystem input{};
-        runtime::FixedStepInputBuffer input_buffer{};
-        ui::UiContext ui{};
-        std::unordered_map<std::string, physics::CharacterController> controllers;
-        std::unordered_map<std::string, float> controller_vy;
+        runtime::SimulationSession session{};
         std::vector<RecordedPhysicsEvent> events;
         runtime::ReplayRecorder replay_recorder{};
         std::filesystem::path replay_path;

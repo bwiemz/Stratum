@@ -65,6 +65,56 @@ const char* component_kind_label(ComponentKind kind) noexcept {
     return "Component";
 }
 
+// Bit-exact match with scene::StagedScene camera instantiation so Editor Play mode
+// restores exact authored camera transforms when entering Play mode.
+Quat authored_camera_look_at_rotation(Float3 pos, Float3 target) noexcept {
+    Vec3 fwd = Vec3(target) - Vec3(pos);
+    if (length_sq(fwd) <= 1e-12f) {
+        return Quat::identity();
+    }
+    fwd = normalize(fwd);
+    Vec3 up(0.0f, 1.0f, 0.0f);
+    if (std::abs(dot(fwd, up)) > 0.999f) {
+        up = Vec3(0.0f, 0.0f, -1.0f);
+    }
+    const Vec3 right = normalize(cross(fwd, up));
+    const Vec3 cam_up = cross(right, fwd);
+    const Vec3 col0 = right;
+    const Vec3 col1 = cam_up;
+    const Vec3 col2 = -fwd;
+    const float m00 = col0.x, m01 = col1.x, m02 = col2.x;
+    const float m10 = col0.y, m11 = col1.y, m12 = col2.y;
+    const float m20 = col0.z, m21 = col1.z, m22 = col2.z;
+    const float trace = m00 + m11 + m22;
+    Quat q;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    return q.normalized();
+}
+
 } // namespace
 
 EditorApp::~EditorApp() {
@@ -112,9 +162,15 @@ Status EditorApp::init(const EditorConfig& config) {
     rcfg.resizable = true;
     rcfg.enable_validation = config_.enable_validation;
     rcfg.nextgen = config_.nextgen_rendering;
-    rcfg.enable_audio = false;
+    rcfg.enable_cloth_hair = config_.enable_cloth_hair;
+    // Enable headless audio mixer in Editor so AI hearing stimuli & voices match Standalone & MCP identically
+    rcfg.enable_audio = true;
+    rcfg.headless_audio = true;
     rcfg.enable_animation = true;
+    rcfg.enable_ai = true;
     rcfg.enable_scripts = true;
+    rcfg.enable_particles = true;
+    rcfg.auto_step_character_controllers = config_.auto_step_character_controllers;
     rcfg.start_paused = true;
     rcfg.defer_input_begin_frame = true;
     rcfg.quit_on_escape = false;
@@ -125,9 +181,11 @@ Status EditorApp::init(const EditorConfig& config) {
     hooks.on_frame_input = [this](runtime::EngineRuntime& rt, float raw_dt) {
         build_ui();
         handle_shortcuts();
-        handle_viewport_interaction(raw_dt);
-        if (!rt.sequence_player().camera_overridden()) {
-            viewport_.sync_to_camera_entity(rt.world(), editor_camera_entity_);
+        if (!is_in_play_mode()) {
+            handle_viewport_interaction(raw_dt);
+            if (!rt.sequence_player().camera_overridden()) {
+                viewport_.sync_to_camera_entity(rt.world(), editor_camera_entity_);
+            }
         }
     };
     hooks.on_variable_update = [this](runtime::EngineRuntime& rt, float /*raw_dt*/, float /*alpha*/) {
@@ -623,9 +681,27 @@ Status EditorApp::enter_play_mode() {
     }
 
     undo_stack_.set_locked(true);
+
+    // Restore authored camera transforms from SceneDocument so Editor Play mode starts with
+    // bit-identical camera ECS state as Standalone EngineRuntime and MCP (rather than orbit pose).
+    for (const scene::SceneCamera& cam : runtime_.scene_doc().cameras) {
+        if (auto it = runtime_.entity_map().cameras.find(cam.name);
+            it != runtime_.entity_map().cameras.end() && runtime_.world().is_alive(it->second)) {
+            if (auto* tf = runtime_.world().get<ecs::TransformComponent>(it->second)) {
+                tf->position = cam.pos;
+                tf->rotation = authored_camera_look_at_rotation(cam.pos, cam.look_at);
+                tf->scale = Float3{1.0f, 1.0f, 1.0f};
+                tf->dirty = true;
+            }
+        }
+    }
+    ecs::propagate_transforms(runtime_.world());
+
     runtime_.physics().reset_accumulator();
     runtime_.physics().sync_from_ecs(runtime_.world());
-    runtime_.clock().reset_accumulator();
+    runtime_.sim_session().reset_character_controllers_state();
+    runtime_.sim_session().wire_ai_and_audio_callbacks();
+    runtime_.clock().reset();
     runtime_.clock().set_paused(false);
     play_state_ = EditorPlayState::Playing;
     status_message_ = "Playing (isolated)";
@@ -4267,8 +4343,10 @@ void EditorApp::stop_sequence() noexcept {
     timeline_scrub_time_sec_ = 0.0f;
     if (initialized_) {
         runtime_.stop_sequence();
-        ensure_editor_camera();
-        viewport_.sync_to_camera_entity(runtime_.world(), editor_camera_entity_);
+        if (!is_in_play_mode()) {
+            ensure_editor_camera();
+            viewport_.sync_to_camera_entity(runtime_.world(), editor_camera_entity_);
+        }
     }
     status_message_ = "Stopped timeline preview";
 }

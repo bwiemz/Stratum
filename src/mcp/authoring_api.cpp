@@ -2525,16 +2525,10 @@ void AuthoringSession::PlaySession::reset() noexcept {
     }
     replay_recorder.clear();
     replay_path.clear();
-    controllers.clear();
-    controller_vy.clear();
     events.clear();
-    ui.shutdown();
-    physics.clear();
-    world.clear();
-    assets.clear();
-    entity_map = scene::EntityMap{};
-    input_buffer.clear();
-    clock.reset();
+    session.set_physics_event_observer(nullptr);
+    session.assets().set_asset_database(nullptr);
+    session.shutdown();
     authoring_snapshot = scene::SceneDocument{};
     paused = false;
     time_scale = 1.0;
@@ -2542,7 +2536,6 @@ void AuthoringSession::PlaySession::reset() noexcept {
 }
 
 void AuthoringSession::reset_session_state() noexcept {
-    play_.assets.set_asset_database(nullptr);
     play_.reset();
     edit_ui_.shutdown();
     ui_specs_.clear();
@@ -3068,8 +3061,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
 // ============================================================================
 
 Result<JsonValue> AuthoringSession::tool_scene_query(const JsonValue& args) {
-    const ecs::World* live_w = play_.active ? &play_.world : &edit_world_;
-    const scene::EntityMap* live_m = play_.active ? &play_.entity_map : &edit_entity_map_;
+    const ecs::World* live_w = play_.active ? &play_.session.world() : &edit_world_;
+    const scene::EntityMap* live_m = play_.active ? &play_.session.entity_map() : &edit_entity_map_;
     auto res = query_scene_document(doc_, args, live_w, live_m);
     if (!res) return res;
     res->set("scene_path", scene_path_.string());
@@ -3867,11 +3860,15 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         return out;
     }
 
-    double time_scale = play_.active ? static_cast<double>(play_.clock.time_scale()) : 1.0;
-    double fixed_dt = play_.active ? play_.clock.fixed_dt() : runtime::SimulationClock::kDefaultFixedDt;
-    bool paused = play_.active ? play_.clock.is_paused() : false;
+    double time_scale = play_.active ? static_cast<double>(play_.session.clock().time_scale()) : 1.0;
+    double fixed_dt = play_.active ? play_.session.clock().fixed_dt() : runtime::SimulationClock::kDefaultFixedDt;
+    bool paused = play_.active ? play_.session.clock().is_paused() : false;
     bool restart = false;
+    bool auto_step_cc = true;
+    bool play_seq = true;
+    uint64_t seed = 0ULL;
     std::string replay_path_str;
+    std::string sequence_path_str;
     if (const auto* v = args.find("time_scale")) {
         if (!try_get_f64(v, time_scale)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'time_scale' (expected finite number)"));
@@ -3892,9 +3889,29 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'restart' (expected boolean)"));
         }
     }
+    if (const auto* v = args.find("auto_step_character_controllers")) {
+        if (!try_get_bool(v, auto_step_cc)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'auto_step_character_controllers' (expected boolean)"));
+        }
+    }
+    if (const auto* v = args.find("seed")) {
+        if (!try_get_u64(v, seed)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'seed' (expected uint64)"));
+        }
+    }
     if (const auto* v = args.find("record_replay")) {
         if (!try_get_str(v, replay_path_str)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'record_replay' (expected string path)"));
+        }
+    }
+    if (const auto* v = args.find("sequence")) {
+        if (!try_get_str(v, sequence_path_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'sequence' (expected string path)"));
+        }
+    }
+    if (const auto* v = args.find("play_sequence")) {
+        if (!try_get_bool(v, play_seq)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'play_sequence' (expected boolean)"));
         }
     }
 
@@ -3911,107 +3928,116 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     }
 
     // If already in Play mode and caller is toggling pause/time_scale without restart, update in place!
-    if (play_.active && !restart && replay_path_str.empty()) {
-        if (args.find("fixed_dt") && std::abs(fixed_dt - play_.clock.fixed_dt()) > 1e-12) {
+    if (play_.active && !restart && replay_path_str.empty() && sequence_path_str.empty()) {
+        if (args.find("fixed_dt") && std::abs(fixed_dt - play_.session.clock().fixed_dt()) > 1e-12) {
             return std::unexpected(make_error(
                 ErrorCode::InvalidArgument,
                 "Cannot change 'fixed_dt' while Play mode is active without 'restart': true"));
         }
-        play_.clock.set_time_scale(static_cast<float>(time_scale));
-        play_.clock.set_paused(paused);
-        play_.time_scale = static_cast<double>(play_.clock.time_scale());
-        play_.paused = play_.clock.is_paused();
+        play_.session.clock().set_time_scale(static_cast<float>(time_scale));
+        play_.session.clock().set_paused(paused);
+        play_.time_scale = static_cast<double>(play_.session.clock().time_scale());
+        play_.paused = play_.session.clock().is_paused();
 
         JsonValue out = JsonValue::make_object();
         out.set("playing", true);
-        out.set("paused", play_.clock.is_paused());
-        out.set("time_scale", static_cast<double>(play_.clock.time_scale()));
-        out.set("fixed_dt", play_.clock.fixed_dt());
-        out.set("fixed_tick", play_.clock.fixed_tick());
-        out.set("sim_time", play_.clock.sim_time());
-        out.set("entity_count", static_cast<uint64_t>(play_.entity_map.entities.size()));
-        out.set("character_controller_count", static_cast<uint64_t>(play_.controllers.size()));
+        out.set("paused", play_.session.clock().is_paused());
+        out.set("time_scale", static_cast<double>(play_.session.clock().time_scale()));
+        out.set("fixed_dt", play_.session.clock().fixed_dt());
+        out.set("fixed_tick", play_.session.clock().fixed_tick());
+        out.set("sim_time", play_.session.clock().sim_time());
+        out.set("entity_count", static_cast<uint64_t>(play_.session.entity_map().entities.size()));
+        out.set("character_controller_count", static_cast<uint64_t>(play_.session.character_controllers().size()));
         out.set("authoring_preserved", true);
         return out;
     }
 
-    // Start fresh isolated Play session from authoring SceneDocument
-    play_.assets.set_asset_database(nullptr);
+    // Start fresh isolated Play session backed by canonical pure-CPU SimulationSession
     play_.reset();
     play_.authoring_snapshot = doc_;
     ensure_asset_database();
+
+    runtime::SimulationSessionConfig scfg{};
+    scfg.headless_audio = true;
+    scfg.enable_audio = true;
+    scfg.enable_animation = true;
+    scfg.enable_ai = true;
+    scfg.enable_scripts = true;
+    scfg.enable_particles = true;
+    scfg.enable_cloth_hair = true;
+    scfg.enable_ui = false; // Initialized below only when ui_specs_ is non-empty
+    scfg.auto_step_character_controllers = auto_step_cc;
+    scfg.start_paused = paused;
+    scfg.clock.fixed_dt = fixed_dt;
+    scfg.clock.max_frame_dt = std::max(0.1f, static_cast<float>(fixed_dt) * 2.0f);
+    scfg.clock.time_scale = static_cast<float>(time_scale);
+    scfg.rng_seed = seed;
+    scfg.ui_width = 640u;
+    scfg.ui_height = 480u;
+
+    play_.session.set_external_plugin_manager(plugin_manager_);
+    if (auto st = play_.session.init(scfg); !st) {
+        play_.reset();
+        return std::unexpected(st.error());
+    }
     if (edit_assets_.asset_database() != nullptr) {
-        play_.assets.set_asset_database(edit_assets_.asset_database());
+        play_.session.assets().set_asset_database(edit_assets_.asset_database());
     }
 
-    auto staged = scene::StagedScene::stage_document(doc_, play_.assets, resolve_base_dir(), edit_verify_external_deps_);
-    if (!staged) {
-        play_.reset();
-        return std::unexpected(staged.error());
-    }
-    auto emap = staged->commit_instantiate(play_.world);
-    if (!emap) {
-        play_.reset();
-        return std::unexpected(emap.error());
-    }
-    play_.entity_map = std::move(*emap);
-    ecs::propagate_transforms(play_.world);
-
-    play_.physics.set_gravity(Vec3(doc_.settings.gravity));
-    play_.physics.sync_from_ecs(play_.world);
-
-    // Record every physics collision & trigger event with resolved entity names
-    auto record_ev = [this](const physics::ContactEvent& ev) {
+    // Record every physics collision & trigger event (both rigid bodies and managed CharacterControllers)
+    play_.session.set_physics_event_observer([this](const physics::ContactEvent& ev) {
         RecordedPhysicsEvent rec{};
-        rec.tick = play_.clock.fixed_tick();
+        rec.tick = play_.session.clock().fixed_tick();
         rec.type = ev.type;
         rec.body_a = ev.body_a;
         rec.body_b = ev.body_b;
-        rec.entity_a = entity_name_for(play_.world, ev.entity_a);
-        rec.entity_b = entity_name_for(play_.world, ev.entity_b);
+        rec.entity_a = entity_name_for(play_.session.world(), ev.entity_a);
+        rec.entity_b = entity_name_for(play_.session.world(), ev.entity_b);
         rec.normal = ev.normal;
         rec.point = ev.point;
         rec.impulse = ev.impulse;
         rec.is_trigger = ev.is_trigger;
         play_.events.push_back(std::move(rec));
-    };
-    play_.physics.set_collision_callback(record_ev);
-    play_.physics.set_trigger_callback(record_ev);
+    });
 
-    // Instantiate CharacterController for every entity with CharacterControllerComponent
-    play_.world.each<ecs::CharacterControllerComponent>(
-        [&](ecs::Entity e, ecs::CharacterControllerComponent& ccc) {
-            const std::string ename = entity_name_for(play_.world, e);
-            physics::CharacterController cc(physics::CharacterControllerDesc::from_component(ccc, e));
-            if (const auto* tf = play_.world.get<ecs::TransformComponent>(e)) {
-                cc.set_position(Vec3(tf->position));
-            }
-            if (const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(e);
-                rb && rb->body_handle != physics::kInvalidBody) {
-                cc.set_proxy_body(rb->body_handle);
-            }
-            cc.set_trigger_callback(record_ev);
-            play_.controllers.emplace(ename, std::move(cc));
-            play_.controller_vy.emplace(ename, 0.0f);
-        });
+    if (auto st = play_.session.load_scene_document_transactional(
+            doc_, resolve_base_dir(), runtime::SceneTransitionMode::ReplaceWorld, {},
+            edit_verify_external_deps_, scene_path_); !st) {
+        play_.reset();
+        return std::unexpected(st.error());
+    }
 
-    runtime::SimulationClockConfig ccfg{};
-    ccfg.fixed_dt = fixed_dt;
-    ccfg.max_frame_dt = std::max(0.1f, static_cast<float>(fixed_dt) * 2.0f);
-    ccfg.time_scale = static_cast<float>(time_scale);
-    play_.clock.configure(ccfg);
-    play_.clock.set_paused(paused);
-    play_.paused = play_.clock.is_paused();
-    play_.time_scale = static_cast<double>(play_.clock.time_scale());
+    play_.paused = play_.session.clock().is_paused();
+    play_.time_scale = static_cast<double>(play_.session.clock().time_scale());
 
     if (!ui_specs_.empty()) {
-        rebuild_ui_context(play_.ui, play_.assets, ui_specs_);
+        play_.session.ui_storage() = std::make_unique<ui::UiContext>();
+        rebuild_ui_context(*play_.session.ui_context(), play_.session.assets(), ui_specs_);
+    }
+
+    if (!sequence_path_str.empty()) {
+        std::filesystem::path sp(sequence_path_str);
+        if (sp.is_relative()) {
+            sp = resolve_base_dir() / sp;
+        }
+        if (auto st = play_.session.load_sequence(sp, sequence_path_str); !st) {
+            play_.reset();
+            return std::unexpected(st.error());
+        }
+        if (play_seq) {
+            if (auto st = play_.session.play_sequence(true); !st) {
+                play_.reset();
+                return std::unexpected(st.error());
+            }
+        }
     }
 
     if (!replay_path_str.empty()) {
         play_.replay_path = replay_path_str;
-        const uint64_t scene_hash = runtime::compute_text_hash(scene::format_stscene(doc_));
-        play_.replay_recorder.begin(0ULL, play_.clock.fixed_dt(), scene_hash, 1u);
+        if (auto st = play_.session.start_replay_recording(&play_.replay_recorder, 1u); !st) {
+            play_.reset();
+            return std::unexpected(st.error());
+        }
     }
 
     play_.active = true;
@@ -4019,13 +4045,13 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
 
     JsonValue out = JsonValue::make_object();
     out.set("playing", true);
-    out.set("paused", play_.clock.is_paused());
-    out.set("time_scale", static_cast<double>(play_.clock.time_scale()));
-    out.set("fixed_dt", play_.clock.fixed_dt());
-    out.set("fixed_tick", play_.clock.fixed_tick());
-    out.set("sim_time", play_.clock.sim_time());
-    out.set("entity_count", static_cast<uint64_t>(play_.entity_map.entities.size()));
-    out.set("character_controller_count", static_cast<uint64_t>(play_.controllers.size()));
+    out.set("paused", play_.session.clock().is_paused());
+    out.set("time_scale", static_cast<double>(play_.session.clock().time_scale()));
+    out.set("fixed_dt", play_.session.clock().fixed_dt());
+    out.set("fixed_tick", play_.session.clock().fixed_tick());
+    out.set("sim_time", play_.session.clock().sim_time());
+    out.set("entity_count", static_cast<uint64_t>(play_.session.entity_map().entities.size()));
+    out.set("character_controller_count", static_cast<uint64_t>(play_.session.character_controllers().size()));
     out.set("authoring_preserved", true);
     if (!play_.replay_path.empty()) out.set("replay_path", play_.replay_path.string());
     return out;
@@ -4047,16 +4073,16 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 ErrorCode::InvalidArgument,
                 std::format("Invalid time_scale (must be in [0, {}])", runtime::SimulationClock::kMaxTimeScale)));
         }
-        play_.clock.set_time_scale(static_cast<float>(v));
-        play_.time_scale = static_cast<double>(play_.clock.time_scale());
+        play_.session.clock().set_time_scale(static_cast<float>(v));
+        play_.time_scale = static_cast<double>(play_.session.clock().time_scale());
     }
     if (const auto* pv = args.find("paused")) {
         bool p = false;
         if (!try_get_bool(pv, p)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid paused flag"));
         }
-        play_.clock.set_paused(p);
-        play_.paused = play_.clock.is_paused();
+        play_.session.clock().set_paused(p);
+        play_.paused = play_.session.clock().is_paused();
     }
 
     uint32_t ticks = 1u;
@@ -4073,19 +4099,10 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
         use_dt = true;
     }
 
-    // Parse optional synthetic inputs
-    struct EntityDrive {
-        std::string entity;
-        bool has_move_vel = false;
-        Float3 move_vel{0.0f, 0.0f, 0.0f};
-        bool has_force = false;
-        Float3 force{0.0f, 0.0f, 0.0f};
-        bool has_impulse = false;
-        Float3 impulse{0.0f, 0.0f, 0.0f};
-    };
-    std::vector<EntityDrive> drives;
+    // Parse optional synthetic inputs & entity drives
+    std::vector<runtime::SimulationEntityDrive> drives;
 
-    play_.input.begin_frame();
+    play_.session.input().begin_frame();
     if (const auto* in_arr = args.find("inputs")) {
         if (!in_arr->is_array()) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "'inputs' must be an array"));
@@ -4098,7 +4115,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 bool pressed = true;
                 (void)try_get_bool(item.find("pressed"), pressed);
                 if (try_get_str(act, aname) && parse_action_id(aname, aid)) {
-                    play_.input.inject_action(aid, pressed);
+                    play_.session.input().inject_action(aid, pressed);
                 }
             }
             if (const auto* key = item.find("key")) {
@@ -4106,7 +4123,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 bool pressed = true;
                 (void)try_get_bool(item.find("pressed"), pressed);
                 if (try_get_i32(key, sc) && sc >= 0 && sc < static_cast<int32_t>(platform::InputSystem::kMaxScancodes)) {
-                    play_.input.inject_key(sc, pressed);
+                    play_.session.input().inject_key(sc, pressed);
                 }
             }
             if (const auto* ax = item.find("axis")) {
@@ -4114,22 +4131,22 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 platform::AxisId axid{};
                 float aval = 0.0f;
                 if (try_get_str(ax, aname) && parse_axis_id(aname, axid) && try_get_f32(item.find("value"), aval)) {
-                    play_.input.inject_axis(axid, aval);
+                    play_.session.input().inject_axis(axid, aval);
                 }
             }
             float mx = 0.0f, my = 0.0f;
             if (try_get_f32(item.find("mouse_x"), mx) && try_get_f32(item.find("mouse_y"), my)) {
-                play_.input.inject_mouse_position(mx, my);
+                play_.session.input().inject_mouse_position(mx, my);
             }
             uint32_t mb = 0u;
             if (try_get_u32(item.find("mouse_button"), mb)) {
                 bool pressed = true;
                 (void)try_get_bool(item.find("pressed"), pressed);
-                play_.input.inject_mouse_button(static_cast<uint8_t>(mb), pressed);
+                play_.session.input().inject_mouse_button(static_cast<uint8_t>(mb), pressed);
             }
             std::string ename;
             if (try_get_str(item.find("entity"), ename) && !ename.empty()) {
-                EntityDrive d{};
+                runtime::SimulationEntityDrive d{};
                 d.entity = ename;
                 if (const auto* mv = item.find("move_vel"); mv && try_get_float3(mv, d.move_vel)) {
                     d.has_move_vel = true;
@@ -4149,126 +4166,59 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
 
     const size_t events_before = play_.events.size();
     uint32_t ticks_executed = 0u;
-    bool impulses_applied = false;
 
-    auto run_one_tick = [&](float fdt) {
-        play_.input_buffer.begin_fixed_step(fdt);
-        const uint64_t tick = play_.clock.fixed_tick();
-        if (play_.replay_recorder.is_recording()) {
-            play_.replay_recorder.record_tick_input(tick, play_.input_buffer);
-        }
-
-        play_.physics.step_fixed_with_callback(fdt, [&](float step_dt) {
-            // Apply forces & one-shot impulses strictly on the fixed simulation step (Item 0.1!)
-            for (const auto& d : drives) {
-                auto eit = play_.entity_map.entities.find(d.entity);
-                if (eit == play_.entity_map.entities.end()) continue;
-                const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(eit->second);
-                if (!rb || rb->body_handle == physics::kInvalidBody) continue;
-                if (d.has_force) {
-                    play_.physics.apply_force(rb->body_handle, Vec3(d.force));
-                }
-                if (d.has_impulse && !impulses_applied) {
-                    play_.physics.apply_impulse(rb->body_handle, Vec3(d.impulse));
-                }
-            }
-            impulses_applied = true;
-
-            // Step every CharacterController deterministically
-            std::vector<std::string> cc_names;
-            cc_names.reserve(play_.controllers.size());
-            for (const auto& [k, _] : play_.controllers) cc_names.push_back(k);
-            std::sort(cc_names.begin(), cc_names.end());
-
-            for (const std::string& cname : cc_names) {
-                auto& cc = play_.controllers.at(cname);
-                bool has_explicit_vel = false;
-                Vec3 desired_vel = Vec3::zero();
-                for (const auto& d : drives) {
-                    if (d.entity == cname && d.has_move_vel) {
-                        desired_vel = Vec3(d.move_vel);
-                        has_explicit_vel = true;
-                        break;
-                    }
-                }
-                if (!has_explicit_vel) {
-                    float& vy = play_.controller_vy[cname];
-                    if (cc.is_grounded() && vy < 0.0f) {
-                        vy = -0.5f; // gentle ground stick
-                    } else {
-                        vy += play_.physics.gravity().y * step_dt;
-                    }
-                    desired_vel = Vec3(0.0f, vy, 0.0f);
-                }
-
-                const auto mres = cc.move(play_.physics, desired_vel, step_dt);
-                if (!has_explicit_vel && mres.grounded) {
-                    play_.controller_vy[cname] = 0.0f;
-                }
-                if (auto eit = play_.entity_map.entities.find(cname); eit != play_.entity_map.entities.end()) {
-                    auto* tf = play_.world.get<ecs::TransformComponent>(eit->second);
-                    auto* ccc = play_.world.get<ecs::CharacterControllerComponent>(eit->second);
-                    if (tf && ccc) {
-                        cc.sync_to_ecs(*tf, *ccc);
-                    }
-                }
-            }
-
-            play_.physics.sync_from_ecs(play_.world);
-        });
-
-        play_.physics.sync_to_ecs(play_.world);
-        ecs::propagate_transforms(play_.world);
-
-        if (play_.replay_recorder.is_recording()) {
-            play_.replay_recorder.record_checkpoint_if_due(tick, play_.world, play_.physics);
-        }
-        play_.input_buffer.end_fixed_step();
-        ++ticks_executed;
-    };
-
-    const double raw_dt_total = use_dt
-        ? step_dt_sec
-        : (static_cast<double>(ticks) * play_.clock.fixed_dt());
+    play_.session.set_entity_drives(std::move(drives));
+    runtime::SimulationStepCallbacks scbs{};
+    scbs.ui_width = 640u;
+    scbs.ui_height = 480u;
 
     if (use_dt) {
-        const double max_raw_slice = std::max(0.005, static_cast<double>(play_.clock.max_frame_dt()) * 0.5);
+        const double max_raw_slice = std::max(0.005, static_cast<double>(play_.session.clock().max_frame_dt()) * 0.5);
         const double scale_cap = (play_.time_scale > 1.0)
-            ? std::max(0.001, (play_.clock.fixed_dt() * static_cast<double>(play_.clock.max_substeps()) * 0.5) / play_.time_scale)
+            ? std::max(0.001, (play_.session.clock().fixed_dt() *
+                               static_cast<double>(play_.session.clock().max_substeps()) * 0.5) / play_.time_scale)
             : max_raw_slice;
         const double slice_limit = std::min(max_raw_slice, scale_cap);
         double remaining = step_dt_sec;
         if (remaining == 0.0) {
-            play_.input_buffer.latch_frame(play_.input, 0.0f);
-            (void)play_.clock.step(0.0f, run_one_tick);
-            play_.physics.clear_pending_frame_forces();
+            auto sres = play_.session.step_frame_simulation(0.0f, scbs);
+            play_.session.clear_entity_drives();
+            if (!sres) return std::unexpected(sres.error());
+            ticks_executed += sres->fixed_ticks_executed;
         } else {
+            bool first_slice = true;
             while (remaining > 1e-9) {
+                if (!first_slice) {
+                    // Clear discrete press/release edges & look/zoom deltas after slice 1 while
+                    // keeping held actions pressed across the remaining multi-slice dt.
+                    play_.session.input().begin_frame();
+                }
                 const double slice = std::min(remaining, slice_limit);
                 remaining -= slice;
-                play_.input_buffer.latch_frame(play_.input, static_cast<float>(slice));
-                (void)play_.clock.step(static_cast<float>(slice), run_one_tick);
-                play_.physics.clear_pending_frame_forces();
+                scbs.run_variable_update = (remaining <= 1e-9);
+                auto sres = play_.session.step_frame_simulation(static_cast<float>(slice), scbs);
+                if (!sres) {
+                    play_.session.clear_entity_drives();
+                    return std::unexpected(sres.error());
+                }
+                ticks_executed += sres->fixed_ticks_executed;
+                if (first_slice) {
+                    auto next_drives = play_.session.entity_drives();
+                    for (auto& d : next_drives) d.has_impulse = false;
+                    play_.session.set_entity_drives(std::move(next_drives));
+                    first_slice = false;
+                }
             }
+            play_.session.clear_entity_drives();
         }
-    } else if (!play_.clock.is_paused() && play_.clock.time_scale() > 0.0f) {
-        const float fdt = play_.clock.fixed_dt_f32();
-        for (uint32_t i = 0; i < ticks; ++i) {
-            play_.input_buffer.latch_frame(play_.input, fdt);
-            (void)play_.clock.step_exact_ticks(1u, run_one_tick);
-            play_.physics.clear_pending_frame_forces();
-        }
+    } else {
+        auto sres = play_.session.step_exact_ticks(ticks, scbs);
+        play_.session.clear_entity_drives();
+        if (!sres) return std::unexpected(sres.error());
+        ticks_executed = sres->fixed_ticks_executed;
     }
 
-    if (play_.ui.is_initialized()) {
-        const float raw_f = static_cast<float>(raw_dt_total);
-        const float scaled_f = play_.clock.is_paused()
-            ? 0.0f
-            : static_cast<float>(raw_dt_total * static_cast<double>(play_.clock.time_scale()));
-        play_.ui.update(play_.input, 640u, 480u, scaled_f, raw_f);
-    }
-
-    const uint64_t hash = runtime::compute_simulation_state_hash(play_.world, play_.physics);
+    const uint64_t hash = play_.session.compute_simulation_state_hash();
 
     uint32_t new_contacts = 0u;
     uint32_t new_triggers = 0u;
@@ -4279,31 +4229,31 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
 
     JsonValue ents = JsonValue::make_array();
     std::vector<std::string> enames;
-    enames.reserve(play_.entity_map.entities.size());
-    for (const auto& [k, _] : play_.entity_map.entities) enames.push_back(k);
+    enames.reserve(play_.session.entity_map().entities.size());
+    for (const auto& [k, _] : play_.session.entity_map().entities) enames.push_back(k);
     std::sort(enames.begin(), enames.end());
     for (const std::string& ename : enames) {
-        const ecs::Entity e = play_.entity_map.entities.at(ename);
+        const ecs::Entity e = play_.session.entity_map().entities.at(ename);
         JsonValue ej = JsonValue::make_object();
         ej.set("name", ename);
-        if (const auto* tf = play_.world.get<ecs::TransformComponent>(e)) {
+        if (const auto* tf = play_.session.world().get<ecs::TransformComponent>(e)) {
             ej.set("pos", float3_to_json(tf->position));
         }
-        if (const auto* rb = play_.world.get<ecs::RigidBodyDescComponent>(e);
+        if (const auto* rb = play_.session.world().get<ecs::RigidBodyDescComponent>(e);
             rb && rb->body_handle != physics::kInvalidBody) {
-            ej.set("vel", vec3_to_json(play_.physics.body_linear_velocity(rb->body_handle)));
+            ej.set("vel", vec3_to_json(play_.session.physics().body_linear_velocity(rb->body_handle)));
         }
-        if (auto cit = play_.controllers.find(ename); cit != play_.controllers.end()) {
-            ej.set("grounded", cit->second.is_grounded());
-            ej.set("vel", vec3_to_json(cit->second.velocity()));
+        if (const auto* cc = play_.session.find_character_controller(ename)) {
+            ej.set("grounded", cc->is_grounded());
+            ej.set("vel", vec3_to_json(cc->velocity()));
         }
         ents.push_back(std::move(ej));
     }
 
     JsonValue out = JsonValue::make_object();
-    out.set("fixed_tick", play_.clock.fixed_tick());
+    out.set("fixed_tick", play_.session.clock().fixed_tick());
     out.set("ticks_executed", ticks_executed);
-    out.set("sim_time", play_.clock.sim_time());
+    out.set("sim_time", play_.session.clock().sim_time());
     out.set("state_hash", hex_u64(hash));
     out.set("contact_events_count", new_contacts);
     out.set("trigger_events_count", new_triggers);
@@ -4325,16 +4275,20 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
     (void)try_get_bool(args.find("include_ui"), include_ui);
     (void)try_get_bool(args.find("include_memory"), include_memory);
 
-    const ecs::World& w = play_.active ? play_.world : edit_world_;
-    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
-    const scene::EntityMap& emap = play_.active ? play_.entity_map : edit_entity_map_;
-    const ui::UiContext& uictx = play_.active ? play_.ui : edit_ui_;
+    const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.session.physics() : edit_physics_;
+    const scene::EntityMap& emap = play_.active ? play_.session.entity_map() : edit_entity_map_;
+    const ui::UiContext& uictx = ui();
+
+    const uint64_t cur_hash = play_.active
+        ? play_.session.compute_simulation_state_hash()
+        : runtime::compute_simulation_state_hash(w, phys);
 
     JsonValue out = JsonValue::make_object();
     out.set("mode", play_.active ? "play" : "edit");
-    out.set("fixed_tick", play_.active ? play_.clock.fixed_tick() : uint64_t{0});
-    out.set("sim_time", play_.active ? play_.clock.sim_time() : 0.0);
-    out.set("state_hash", hex_u64(runtime::compute_simulation_state_hash(w, phys)));
+    out.set("fixed_tick", play_.active ? play_.session.clock().fixed_tick() : uint64_t{0});
+    out.set("sim_time", play_.active ? play_.session.clock().sim_time() : 0.0);
+    out.set("state_hash", hex_u64(cur_hash));
 
     JsonValue ents = JsonValue::make_array();
     std::vector<std::string> enames;
@@ -4377,10 +4331,10 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             cj.set("velocity", float3_to_json(ccc->velocity));
             cj.set("ground_normal", float3_to_json(ccc->ground_normal));
             if (play_.active) {
-                if (auto cit = play_.controllers.find(ename); cit != play_.controllers.end()) {
-                    cj.set("grounded", cit->second.is_grounded());
-                    cj.set("stepped_up", cit->second.stepped_up());
-                    cj.set("velocity", vec3_to_json(cit->second.velocity()));
+                if (const auto* cc = play_.session.find_character_controller(ename)) {
+                    cj.set("grounded", cc->is_grounded());
+                    cj.set("stepped_up", cc->stepped_up());
+                    cj.set("velocity", vec3_to_json(cc->velocity()));
                 }
             }
             ej.set("character_controller", std::move(cj));
@@ -4563,10 +4517,14 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
 
     {
         JsonValue sj = JsonValue::make_object();
-        const bool sactive = (world_streamer_ != nullptr && world_streamer_->is_initialized());
+        const runtime::WorldStreamer* active_streamer =
+            (play_.active && play_.session.world_streamer() && play_.session.world_streamer()->is_initialized())
+                ? play_.session.world_streamer()
+                : world_streamer_;
+        const bool sactive = (active_streamer != nullptr && active_streamer->is_initialized());
         sj.set("active", sactive);
         if (sactive) {
-            const runtime::WorldStreamerStats ss = world_streamer_->stats();
+            const runtime::WorldStreamerStats ss = active_streamer->stats();
             sj.set("total_cells", ss.total_cells);
             sj.set("loaded_cells", ss.loaded_cells);
             sj.set("loading_cells", ss.loading_cells);
@@ -4594,21 +4552,25 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
 
     {
         JsonValue qj = JsonValue::make_object();
-        const bool qloaded = (sequence_player_ != nullptr && sequence_player_->is_loaded());
+        const runtime::SequencePlayer* active_seq =
+            (play_.active && play_.session.sequence_player().is_loaded())
+                ? &play_.session.sequence_player()
+                : sequence_player_;
+        const bool qloaded = (active_seq != nullptr && active_seq->is_loaded());
         qj.set("loaded", qloaded);
-        qj.set("active", qloaded && sequence_player_->is_active());
+        qj.set("active", qloaded && active_seq->is_active());
         if (qloaded) {
-            qj.set("name", sequence_player_->document().name);
-            qj.set("uri", sequence_player_->source_uri());
-            qj.set("time_sec", static_cast<double>(sequence_player_->time_sec()));
-            qj.set("duration_sec", static_cast<double>(sequence_player_->duration_sec()));
-            qj.set("playing", sequence_player_->is_playing());
-            qj.set("paused", sequence_player_->is_paused());
-            qj.set("loop", sequence_player_->loop());
-            qj.set("playback_rate", static_cast<double>(sequence_player_->playback_rate()));
-            qj.set("camera_overridden", sequence_player_->camera_overridden());
-            qj.set("camera_restored", sequence_player_->camera_restored());
-            qj.set("cues_fired", sequence_player_->cues_fired_total());
+            qj.set("name", active_seq->document().name);
+            qj.set("uri", active_seq->source_uri());
+            qj.set("time_sec", static_cast<double>(active_seq->time_sec()));
+            qj.set("duration_sec", static_cast<double>(active_seq->duration_sec()));
+            qj.set("playing", active_seq->is_playing());
+            qj.set("paused", active_seq->is_paused());
+            qj.set("loop", active_seq->loop());
+            qj.set("playback_rate", static_cast<double>(active_seq->playback_rate()));
+            qj.set("camera_overridden", active_seq->camera_overridden());
+            qj.set("camera_restored", active_seq->camera_restored());
+            qj.set("cues_fired", active_seq->cues_fired_total());
         } else {
             qj.set("name", std::string());
             qj.set("uri", std::string());
@@ -4623,6 +4585,42 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             qj.set("cues_fired", uint32_t{0u});
         }
         out.set("sequence", std::move(qj));
+    }
+
+    if (play_.active) {
+        JsonValue sub = JsonValue::make_object();
+        const auto pstats = play_.session.particles().stats();
+        JsonValue partj = JsonValue::make_object();
+        partj.set("particles_alive", pstats.particles_alive);
+        partj.set("emitter_count", pstats.emitter_count);
+        sub.set("particles", std::move(partj));
+
+        JsonValue animj = JsonValue::make_object();
+        animj.set("active", play_.session.animation() != nullptr);
+        animj.set("bound_entities", play_.session.animation()
+            ? static_cast<uint64_t>(play_.session.animation()->bound_entity_count()) : uint64_t{0});
+        animj.set("anim_graphs", play_.session.animation()
+            ? static_cast<uint64_t>(play_.session.animation()->anim_graph_count()) : uint64_t{0});
+        sub.set("animation", std::move(animj));
+
+        JsonValue aij = JsonValue::make_object();
+        aij.set("active", play_.session.ai() != nullptr);
+        aij.set("agent_count", play_.session.ai()
+            ? static_cast<uint64_t>(play_.session.ai()->agent_count()) : uint64_t{0});
+        sub.set("ai", std::move(aij));
+
+        JsonValue scrj = JsonValue::make_object();
+        scrj.set("active", play_.session.scripts() != nullptr);
+        sub.set("scripts", std::move(scrj));
+
+        JsonValue audj = JsonValue::make_object();
+        audj.set("active", play_.session.audio() != nullptr && play_.session.audio()->is_initialized());
+        audj.set("headless", play_.session.audio() ? play_.session.audio()->is_headless() : true);
+        audj.set("active_voices", (play_.session.audio() && play_.session.audio()->is_initialized())
+            ? play_.session.audio()->stats().active_voices : uint32_t{0u});
+        sub.set("audio", std::move(audj));
+
+        out.set("subsystems", std::move(sub));
     }
 
     {
@@ -4658,9 +4656,9 @@ Result<JsonValue> AuthoringSession::tool_runtime_assert(const JsonValue& args) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "runtime.assert requires 'assertions' array"));
     }
 
-    const ecs::World& w = play_.active ? play_.world : edit_world_;
-    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
-    const scene::EntityMap& emap = play_.active ? play_.entity_map : edit_entity_map_;
+    const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.session.physics() : edit_physics_;
+    const scene::EntityMap& emap = play_.active ? play_.session.entity_map() : edit_entity_map_;
 
     JsonValue results = JsonValue::make_array();
     uint32_t passed_cnt = 0u;
@@ -4741,9 +4739,11 @@ Result<JsonValue> AuthoringSession::tool_runtime_assert(const JsonValue& args) {
                     rb && rb->body_handle != physics::kInvalidBody && phys.is_valid_body(rb->body_handle)) {
                     act_v = phys.body_linear_velocity(rb->body_handle);
                     has_v = true;
-                } else if (play_.active && play_.controllers.contains(ename)) {
-                    act_v = play_.controllers.at(ename).velocity();
-                    has_v = true;
+                } else if (play_.active) {
+                    if (const auto* cc = play_.session.find_character_controller(ename)) {
+                        act_v = cc->velocity();
+                        has_v = true;
+                    }
                 }
                 if (!has_v) {
                     msg = "Entity has no velocity source: " + ename;
@@ -4762,8 +4762,8 @@ Result<JsonValue> AuthoringSession::tool_runtime_assert(const JsonValue& args) {
             (void)try_get_bool(a.find("expected"), exp);
             bool act = false;
             bool found = false;
-            if (play_.active && play_.controllers.contains(ename)) {
-                act = play_.controllers.at(ename).is_grounded();
+            if (play_.active && play_.session.find_character_controller(ename) != nullptr) {
+                act = play_.session.find_character_controller(ename)->is_grounded();
                 found = true;
             } else if (auto it = emap.entities.find(ename); it != emap.entities.end()) {
                 if (const auto* ccc = w.get<ecs::CharacterControllerComponent>(it->second)) {
@@ -4829,7 +4829,9 @@ Result<JsonValue> AuthoringSession::tool_runtime_assert(const JsonValue& args) {
             if (!try_get_u64(hv, exp_hash)) {
                 msg = "state_hash_eq requires hex/uint64 'hash' or 'expected'";
             } else {
-                const uint64_t act_hash = runtime::compute_simulation_state_hash(w, phys);
+                const uint64_t act_hash = play_.active
+                    ? play_.session.compute_simulation_state_hash()
+                    : runtime::compute_simulation_state_hash(w, phys);
                 ok = (act_hash == exp_hash);
                 msg = ok ? "OK" : std::format("hash {} != expected {}", hex_u64(act_hash), hex_u64(exp_hash));
                 r.set("actual", hex_u64(act_hash));
@@ -4904,9 +4906,10 @@ Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
     if (try_get_str(args.find("reference_path"), ref_str)) req.reference_path = ref_str;
     if (try_get_str(args.find("diff_out_path"), diff_str)) req.diff_out_path = diff_str;
 
-    ecs::World& w = play_.active ? play_.world : edit_world_;
-    assets::AssetRegistry& reg = play_.active ? play_.assets : edit_assets_;
-    ui::UiContext* uictx = play_.active ? &play_.ui : &edit_ui_;
+    ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+    ui::UiContext* uictx = (play_.active && play_.session.ui_context() != nullptr)
+        ? play_.session.ui_context() : &edit_ui_;
 
     auto cap = gpu_backend_->capture_render(doc_, w, reg, uictx, req);
     if (!cap) return std::unexpected(cap.error());
@@ -4943,8 +4946,8 @@ Result<JsonValue> AuthoringSession::tool_physics_debug(const JsonValue& args) {
     (void)try_get_bool(args.find("include_events"), include_events);
     (void)try_get_bool(args.find("include_controllers"), include_controllers);
 
-    const ecs::World& w = play_.active ? play_.world : edit_world_;
-    const physics::PhysicsWorld& phys = play_.active ? play_.physics : edit_physics_;
+    const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    const physics::PhysicsWorld& phys = play_.active ? play_.session.physics() : edit_physics_;
     const physics::PhysicsStats ps = phys.stats();
 
     JsonValue out = JsonValue::make_object();
@@ -5028,7 +5031,7 @@ Result<JsonValue> AuthoringSession::tool_physics_debug(const JsonValue& args) {
     if (include_controllers) {
         JsonValue carr = JsonValue::make_array();
         if (play_.active) {
-            for (const auto& [name, cc] : play_.controllers) {
+            for (const auto& [name, cc] : play_.session.character_controllers()) {
                 JsonValue cj = JsonValue::make_object();
                 cj.set("entity", name);
                 cj.set("pos", vec3_to_json(cc.position()));
@@ -5179,9 +5182,10 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     out.set("frames", frames);
 
     if (gpu_backend_ && include_gpu) {
-        ecs::World& w = play_.active ? play_.world : edit_world_;
-        assets::AssetRegistry& reg = play_.active ? play_.assets : edit_assets_;
-        ui::UiContext* uictx = play_.active ? &play_.ui : &edit_ui_;
+        ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+        assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+        ui::UiContext* uictx = (play_.active && play_.session.ui_context() != nullptr)
+            ? play_.session.ui_context() : &edit_ui_;
         auto gres = gpu_backend_->profile_frames(doc_, w, reg, uictx, frames, width, height, nextgen);
         if (!gres) return std::unexpected(gres.error());
 
@@ -5197,8 +5201,9 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     } else {
         // Pure-CPU profile over N UI/transform ticks without mutating play simulation state
         const auto t0 = std::chrono::steady_clock::now();
-        ecs::World& w = play_.active ? play_.world : edit_world_;
-        ui::UiContext& uictx = play_.active ? play_.ui : edit_ui_;
+        ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+        ui::UiContext& uictx = (play_.active && play_.session.ui_context() != nullptr)
+            ? *play_.session.ui_context() : edit_ui_;
         for (uint32_t i = 0; i < frames; ++i) {
             core::Profiler::begin_frame();
             {

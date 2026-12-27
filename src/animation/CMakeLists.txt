@@ -1,5 +1,6 @@
 add_library(stratum_animation_core STATIC
     anim_graph.cpp
+    animation_cpu.cpp
     skeleton.cpp
     clip.cpp
     blending.cpp

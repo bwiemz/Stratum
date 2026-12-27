@@ -58,6 +58,8 @@ struct EditorConfig {
     bool auto_save = true;
     bool poll_disk = true;
     bool nextgen_rendering = false;
+    bool enable_cloth_hair = false;
+    bool auto_step_character_controllers = true;
     std::vector<std::filesystem::path> plugin_paths;
 };
 

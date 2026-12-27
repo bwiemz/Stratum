@@ -3,6 +3,7 @@ add_library(stratum_runtime_cpu STATIC
     input_buffer.cpp
     replay.cpp
     sequence_player.cpp
+    simulation_session.cpp
     world_streamer.cpp
 )
 
@@ -20,13 +21,18 @@ target_link_libraries(stratum_runtime_cpu
         stratum_core
         stratum_ecs
         stratum_platform
+        stratum_assets
+        stratum_terrain_core
         stratum_physics
         stratum_scene
         stratum_particles_core
         stratum_nav
         stratum_animation_core
         stratum_ai
+        stratum_plugin
+        stratum_audio
         stratum_scripting
+        stratum_ui_core
 )
 
 if(NOT STRATUM_NO_VULKAN)

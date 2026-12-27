@@ -509,6 +509,7 @@ int main(int argc, char** argv) {
         cfg.enable_audio = true;
         cfg.enable_scripts = !opts.no_blueprint;
         cfg.enable_particles = !opts.no_particles;
+        cfg.auto_step_character_controllers = false;
         cfg.enable_job_system = true;
         cfg.width = opts.width;
         cfg.height = opts.height;

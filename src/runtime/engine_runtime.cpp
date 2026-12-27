@@ -69,42 +69,9 @@ std::filesystem::path resolve_runtime_asset_root(const std::filesystem::path& di
     return base;
 }
 
-bool is_native_script_module(std::string_view kind, const std::filesystem::path& path) noexcept {
-    if (kind == "vm" || kind == "script" || kind == "stscript" || kind == "blueprint" || kind == "stbp") {
-        return false;
-    }
-    if (path.extension() == ".stbp" || path.extension() == ".stscript") {
-        return false;
-    }
-    return kind == "module" || kind == "native" ||
-           core::os_is_shared_library_extension(path.extension().string());
-}
-
 } // namespace
 
 struct EngineRuntime::StagedSubsystems {
-    struct StagedSkeleton {
-        std::string uri;
-        animation::SkinnedMeshAsset asset;
-    };
-
-    struct StagedAudioClip {
-        std::string uri;
-        audio::AudioClip clip;
-    };
-
-    struct StagedAudioStream {
-        std::string uri;
-        std::filesystem::path resolved_path;
-    };
-
-    struct StagedScript {
-        std::string uri;
-        std::filesystem::path resolved_path;
-        bool is_module = false;
-        scripting::ScriptProgram program;
-    };
-
     struct StagedMaterialGraph {
         uint64_t material_id = 0;
         std::string uri;
@@ -113,60 +80,23 @@ struct EngineRuntime::StagedSubsystems {
         std::vector<uint32_t> spv_words;
     };
 
-    struct StagedAnimGraph {
-        std::string skeleton_uri;
-        std::string anim_graph_uri;
-        animation::CompiledAnimGraph compiled{};
-    };
-
-    struct StagedBehaviorTree {
-        std::string uri;
-        ai::BehaviorTreeAsset asset{};
-    };
-
-    std::vector<StagedSkeleton> skeletons;
-    std::vector<StagedAudioClip> audio_clips;
-    std::vector<StagedAudioStream> audio_streams;
-    std::vector<StagedScript> scripts;
+    StagedCpuSubsystems cpu{};
     std::vector<StagedMaterialGraph> custom_materials;
-    std::vector<StagedAnimGraph> anim_graphs;
-    std::vector<StagedBehaviorTree> behavior_trees;
-    bool need_audio = false;
-    bool need_ai = false;
-
-    std::unique_ptr<animation::AnimationSystem> pending_anim;
-    std::unique_ptr<audio::AudioSystem> pending_audio;
 };
+
+EngineRuntime::EngineRuntime() {
+    sim_.set_animation_factory([]() {
+        return std::make_unique<animation::AnimationSystem>();
+    });
+    sim_.set_particle_burst_observer([this](ecs::Entity e, uint32_t count, uint32_t substep_idx) {
+        if (renderer_.is_initialized()) {
+            renderer_.trigger_particle_burst(e, count, substep_idx);
+        }
+    });
+}
 
 EngineRuntime::~EngineRuntime() {
     shutdown();
-}
-
-void EngineRuntime::ensure_owned_asset_database(const std::filesystem::path& dir_or_file) {
-    if (assets_.asset_database() != nullptr && !using_owned_asset_db_) {
-        return; // External AssetDatabase explicitly attached by caller (e.g. EditorApp)
-    }
-    const std::filesystem::path root = resolve_runtime_asset_root(dir_or_file);
-    if (root.empty()) {
-        return;
-    }
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
-        return;
-    }
-    owned_asset_db_.set_scene_dependency_extractor([](const std::filesystem::path& sp) {
-        return scene::extract_scene_dependencies(sp);
-    });
-    owned_asset_db_.set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
-        return scene::extract_prefab_dependencies(pp);
-    });
-    owned_asset_db_.set_material_dependency_extractor([](const std::filesystem::path& mp) {
-        return scene::extract_material_dependencies(mp);
-    });
-    if (owned_asset_db_.scan(root, false)) {
-        assets_.set_asset_database(&owned_asset_db_);
-        using_owned_asset_db_ = true;
-    }
 }
 
 Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
@@ -175,21 +105,12 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     bool initialize_missing_systems) {
     StagedSubsystems staged{};
 
-    std::unordered_set<std::string> seen_skeletons;
-    std::unordered_set<std::string> seen_audio;
-    std::unordered_map<std::string, bool> seen_scripts;
+    // 1. Stage GPU custom MaterialGraphs (.stmat -> SPIR-V)
     std::unordered_set<std::string> seen_materials;
-    std::unordered_set<std::string> seen_anim_graphs;
-    std::unordered_set<std::string> seen_behavior_trees;
-
-    bool has_audio_binding = false;
-    bool has_script_binding = false;
-    bool has_ai_binding = false;
-
     for (const scene::SceneEntity& se : doc.entities) {
         if (!se.material_graph_uri.empty() && seen_materials.insert(se.material_graph_uri).second) {
             const std::filesystem::path mp = resolve_uri_path(
-                se.material_graph_uri, base_dir, assets_.asset_database());
+                se.material_graph_uri, base_dir, sim_.assets().asset_database());
             auto graph_res = scene::load_stmat(mp);
             if (!graph_res) {
                 return std::unexpected(graph_res.error());
@@ -244,168 +165,25 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                 std::move(spv_words)
             });
         }
-
-        if (config_.enable_animation && se.skeleton) {
-            if (seen_skeletons.insert(se.skeleton->uri).second) {
-                const std::filesystem::path p = resolve_uri_path(se.skeleton->uri, base_dir, assets_.asset_database());
-                auto sk_res = animation::load_gltf_skinned(p);
-                if (!sk_res) {
-                    return std::unexpected(sk_res.error());
-                }
-                staged.skeletons.push_back(StagedSubsystems::StagedSkeleton{
-                    se.skeleton->uri,
-                    std::move(*sk_res)
-                });
-            }
-            if (!se.skeleton->anim_graph_uri.empty()) {
-                const std::string ag_key = se.skeleton->uri + "|" + se.skeleton->anim_graph_uri;
-                if (seen_anim_graphs.insert(ag_key).second) {
-                    const std::filesystem::path ag_path = resolve_uri_path(
-                        se.skeleton->anim_graph_uri, base_dir, assets_.asset_database());
-                    auto ag_res = animation::load_stanim(ag_path);
-                    if (!ag_res) {
-                        return std::unexpected(ag_res.error());
-                    }
-                    const animation::SkinnedMeshAsset* sk_asset = nullptr;
-                    for (const auto& sk : staged.skeletons) {
-                        if (sk.uri == se.skeleton->uri) {
-                            sk_asset = &sk.asset;
-                            break;
-                        }
-                    }
-                    if (!sk_asset) {
-                        return std::unexpected(make_error(
-                            ErrorCode::NotFound,
-                            "Missing staged skeleton for anim_graph: " + se.skeleton->anim_graph_uri));
-                    }
-                    auto comp_ag = animation::compile_anim_graph(*ag_res, sk_asset->skeleton, sk_asset->clips);
-                    if (!comp_ag) {
-                        return std::unexpected(comp_ag.error());
-                    }
-                    staged.anim_graphs.push_back(StagedSubsystems::StagedAnimGraph{
-                        se.skeleton->uri,
-                        se.skeleton->anim_graph_uri,
-                        std::move(*comp_ag)
-                    });
-                }
-            }
-        }
-
-        if (se.audio) {
-            has_audio_binding = true;
-            const std::string key = (se.audio->streamed ? "S:" : "C:") + se.audio->uri;
-            if (seen_audio.insert(key).second) {
-                if (se.audio->streamed) {
-                    const std::filesystem::path p = resolve_uri_path(se.audio->uri, base_dir, assets_.asset_database());
-                    audio::StreamingAudioSource probe;
-                    if (auto st = probe.open(p); !st) {
-                        return std::unexpected(st.error());
-                    }
-                    probe.close();
-                    staged.audio_streams.push_back(StagedSubsystems::StagedAudioStream{
-                        se.audio->uri,
-                        p
-                    });
-                } else {
-                    const std::string resolved_audio_uri = se.audio->uri.starts_with("asset://")
-                        ? resolve_uri_path(se.audio->uri, base_dir, assets_.asset_database()).string()
-                        : se.audio->uri;
-                    auto clip_res = audio::load_audio_clip(resolved_audio_uri, base_dir);
-                    if (!clip_res) {
-                        return std::unexpected(clip_res.error());
-                    }
-                    staged.audio_clips.push_back(StagedSubsystems::StagedAudioClip{
-                        se.audio->uri,
-                        std::move(*clip_res)
-                    });
-                }
-            }
-        }
-
-        if (config_.enable_scripts && se.script) {
-            has_script_binding = true;
-            const std::filesystem::path p = resolve_uri_path(se.script->uri, base_dir, assets_.asset_database());
-            const bool is_mod = is_native_script_module(se.script->kind, p);
-            auto [it, inserted] = seen_scripts.emplace(se.script->uri, is_mod);
-            if (!inserted) {
-                if (it->second != is_mod) {
-                    return std::unexpected(make_error(
-                        ErrorCode::ValidationError,
-                        "Conflicting script kinds (vm vs module) for URI: " + se.script->uri));
-                }
-            } else {
-                if (is_mod) {
-                    StratumScriptHostApi probe_api{};
-                    probe_api.abi_version = STRATUM_SCRIPT_ABI_VERSION;
-                    scripting::ScriptModuleHost probe;
-                    if (auto st = probe.load(p, &probe_api, nullptr); !st) {
-                        return std::unexpected(st.error());
-                    }
-                    probe.unload();
-                    staged.scripts.push_back(StagedSubsystems::StagedScript{
-                        se.script->uri,
-                        p,
-                        true,
-                        scripting::ScriptProgram{}
-                    });
-                } else {
-                    auto prog_res = scripting::ScriptVm::compile_file(p);
-                    if (!prog_res) {
-                        return std::unexpected(prog_res.error());
-                    }
-                    staged.scripts.push_back(StagedSubsystems::StagedScript{
-                        se.script->uri,
-                        p,
-                        false,
-                        std::move(*prog_res)
-                    });
-                }
-            }
-        }
-        if (config_.enable_ai && se.ai_agent) {
-            has_ai_binding = true;
-            if (!se.ai_agent->behavior_tree_uri.empty() &&
-                seen_behavior_trees.insert(se.ai_agent->behavior_tree_uri).second) {
-                const std::filesystem::path btp = resolve_uri_path(
-                    se.ai_agent->behavior_tree_uri, base_dir, assets_.asset_database());
-                auto bt_res = ai::load_stbt(btp);
-                if (!bt_res) {
-                    return std::unexpected(bt_res.error());
-                }
-                staged.behavior_trees.push_back(StagedSubsystems::StagedBehaviorTree{
-                    se.ai_agent->behavior_tree_uri,
-                    std::move(*bt_res)
-                });
-            }
-        }
     }
 
-    staged.need_audio = config_.enable_audio || has_audio_binding || has_script_binding;
-    staged.need_ai = config_.enable_ai && has_ai_binding;
+    // 2. Delegate ALL pure-CPU subsystem staging (skeletons, AnimGraphs, audio, scripts, AI) to SimulationSession
+    auto cpu_res = sim_.stage_cpu_subsystems(doc, base_dir, initialize_missing_systems, true);
+    if (!cpu_res) {
+        return std::unexpected(cpu_res.error());
+    }
+    staged.cpu = std::move(*cpu_res);
 
-    if (initialize_missing_systems) {
-        if (!staged.skeletons.empty() && !anim_) {
-            auto next_anim = std::make_unique<animation::AnimationSystem>();
-            if (renderer_.is_initialized()) {
-                if (auto st = next_anim->init(renderer_); !st) {
-                    return std::unexpected(st.error());
-                }
+    if (initialize_missing_systems && staged.cpu.pending_anim && renderer_.is_initialized()) {
+        auto* gpu_anim = static_cast<animation::AnimationSystem*>(staged.cpu.pending_anim.get());
+        if (auto st = gpu_anim->init(renderer_); !st) {
+            staged.cpu.pending_anim->shutdown();
+            staged.cpu.pending_anim.reset();
+            if (staged.cpu.pending_audio) {
+                staged.cpu.pending_audio->shutdown();
+                staged.cpu.pending_audio.reset();
             }
-            staged.pending_anim = std::move(next_anim);
-        }
-
-        if (staged.need_audio && !audio_) {
-            auto next_audio = std::make_unique<audio::AudioSystem>();
-            audio::AudioConfig acfg{};
-            acfg.headless = config_.headless;
-            if (auto st = next_audio->init(acfg); !st) {
-                if (staged.pending_anim) {
-                    staged.pending_anim->shutdown();
-                    staged.pending_anim.reset();
-                }
-                return std::unexpected(st.error());
-            }
-            staged.pending_audio = std::move(next_audio);
+            return std::unexpected(st.error());
         }
     }
 
@@ -414,285 +192,57 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
 
 Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                                                SceneTransitionMode mode) {
-    physics_.set_gravity(Vec3(scene_doc_.settings.gravity));
-    physics_.sync_from_ecs(world_);
-    if (mode == SceneTransitionMode::ReplaceWorld) {
-        particles_.clear();
-        if (renderer_.is_initialized()) {
-            renderer_.reset_particles();
-            renderer_.reset_terrains();
-            renderer_.reset_foliage();
-            renderer_.reset_ddgi();
-            renderer_.reset_virtual_geometry();
-            renderer_.reset_virtual_texturing();
-            renderer_.reset_upscaler_history();
-            renderer_.reset_cloth_hair();
-            renderer_.reset_atmosphere_history();
-            renderer_.clear_custom_materials();
-        }
-    }
-    if (config_.enable_particles) {
-        particles_.sync_from_ecs(world_);
-    }
-    if (renderer_.is_initialized()) {
+    if (mode == SceneTransitionMode::ReplaceWorld && renderer_.is_initialized()) {
+        renderer_.reset_particles();
+        renderer_.reset_terrains();
+        renderer_.reset_foliage();
+        renderer_.reset_ddgi();
+        renderer_.reset_virtual_geometry();
+        renderer_.reset_virtual_texturing();
+        renderer_.reset_upscaler_history();
+        renderer_.reset_cloth_hair();
+        renderer_.reset_atmosphere_history();
+        renderer_.clear_custom_materials();
+    } else if (renderer_.is_initialized()) {
         renderer_.reset_cloth_hair();
     }
-    if (config_.enable_cloth_hair) {
-        sync_world_cloth_meshes();
-    }
 
-    // 1. Animation subsystem
-    if (!staged.skeletons.empty()) {
-        if (!anim_) {
-            if (staged.pending_anim) {
-                anim_ = std::move(staged.pending_anim);
-            } else {
-                anim_ = std::make_unique<animation::AnimationSystem>();
-                if (renderer_.is_initialized()) {
-                    if (auto st = anim_->init(renderer_); !st) {
-                        anim_.reset();
-                        return st;
-                    }
-                }
-            }
-        }
-
+    // Prepare GPU AnimationSystem before SimulationSession commits/registers skinned assets
+    if (!staged.cpu.skeletons.empty()) {
         if (mode == SceneTransitionMode::ReconcileInPlace &&
             renderer_.is_initialized() && renderer_.context().is_initialized() &&
             renderer_.context().vk().device_wait_idle) {
             renderer_.context().vk().device_wait_idle(renderer_.context().device());
         }
-
-        std::unordered_map<std::string, uint64_t> uri_to_id;
-        uri_to_id.reserve(staged.skeletons.size());
-        for (auto& sk : staged.skeletons) {
-            const uint64_t id = anim_->register_skinned_asset(sk.uri, std::move(sk.asset), &assets_);
-            uri_to_id.emplace(sk.uri, id);
-        }
-
-        for (const auto& b : entity_map_.skeleton_bindings) {
-            auto it = uri_to_id.find(b.uri);
-            if (it == uri_to_id.end()) {
-                continue;
-            }
-            const uint64_t sk_id = it->second;
-            if (auto* mr = world_.get<ecs::MeshRendererComponent>(b.entity)) {
-                mr->mesh_asset_id = sk_id;
-                if (const auto* md = assets_.get_mesh(sk_id)) {
-                    mr->bounds_min = md->aabb_min;
-                    mr->bounds_max = md->aabb_max;
-                }
-            }
-            (void)anim_->bind_entity(b.entity, sk_id);
-        }
-
-        for (const auto& ab : entity_map_.anim_graph_bindings) {
-            for (const auto& sag : staged.anim_graphs) {
-                if (sag.anim_graph_uri == ab.uri && sag.skeleton_uri == ab.extra) {
-                    anim_->bind_compiled_anim_graph(ab.entity, sag.compiled);
-                    break;
-                }
+        if (!sim_.animation()) {
+            if (staged.cpu.pending_anim) {
+                sim_.anim_storage() = std::move(staged.cpu.pending_anim);
+            } else {
+                sim_.anim_storage() = std::make_unique<animation::AnimationSystem>();
             }
         }
-
-        if (mode == SceneTransitionMode::ReconcileInPlace) {
-            anim_->reclaim_orphaned_entities(world_);
+        if (auto* gpu_anim = animation();
+            gpu_anim && renderer_.is_initialized() && !gpu_anim->gpu_skinning().is_initialized()) {
+            if (auto st = gpu_anim->init(renderer_); !st) {
+                sim_.anim_storage().reset();
+                return st;
+            }
         }
-
-        if (renderer_.is_initialized()) {
-            anim_->register_with_renderer(renderer_, &world_);
-        }
-    } else if (anim_) {
+    } else if (auto* gpu_anim = animation()) {
         if (renderer_.is_initialized() && renderer_.context().is_initialized() &&
             renderer_.context().vk().device_wait_idle) {
             renderer_.context().vk().device_wait_idle(renderer_.context().device());
         }
-        anim_->detach_renderer();
-        anim_->shutdown();
-        anim_.reset();
+        gpu_anim->detach_renderer();
     }
 
-    // 2. Audio subsystem
-    if (staged.need_audio) {
-        if (!audio_) {
-            if (staged.pending_audio) {
-                audio_ = std::move(staged.pending_audio);
-            } else {
-                audio_ = std::make_unique<audio::AudioSystem>();
-                audio::AudioConfig acfg{};
-                acfg.headless = config_.headless;
-                if (auto st = audio_->init(acfg); !st) {
-                    audio_.reset();
-                    return st;
-                }
-            }
-        }
-        for (auto& clip : staged.audio_clips) {
-            (void)audio_->register_clip(clip.uri, std::move(clip.clip));
-        }
-        for (const auto& stream : staged.audio_streams) {
-            if (auto st = audio_->register_stream_path(stream.uri, stream.resolved_path); !st) {
-                return std::unexpected(st.error());
-            }
-        }
-    } else if (audio_ && mode == SceneTransitionMode::ReplaceWorld) {
-        audio_->shutdown();
-        audio_.reset();
+    // Commit canonical pure-CPU subsystems (physics, particles, cloth meshes, animation, audio, scripts, AI, CCs)
+    if (auto st = sim_.commit_cpu_subsystems(staged.cpu, mode); !st) {
+        return st;
     }
 
-    // 3. Scripting subsystem (preserves VM variables via `preserve_from` on ReconcileInPlace)
-    if (config_.enable_scripts && !staged.scripts.empty()) {
-        (void)ensure_scripts();
-
-        if (mode == SceneTransitionMode::ReconcileInPlace) {
-            // Unload opposite script kind before load/register when a URI switches vm <-> module
-            for (const auto& sc : staged.scripts) {
-                const uint64_t sid = scripting::ScriptSystem::compute_script_id(sc.uri);
-                const bool was_vm = (scripts_->get_vm_program(sid) != nullptr);
-                const bool was_mod = (scripts_->get_module_host(sid) != nullptr);
-                if ((sc.is_module && was_vm) || (!sc.is_module && was_mod)) {
-                    world_.each<ecs::ScriptComponent>(
-                        [&](ecs::Entity, ecs::ScriptComponent& comp) {
-                            if (comp.script_id == sid) {
-                                comp.instance_handle = UINT32_MAX;
-                            }
-                        });
-                    if (was_vm) {
-                        scripts_->unload_script(sid);
-                    }
-                    if (was_mod) {
-                        scripts_->unload_module(sid);
-                    }
-                }
-            }
-
-            // Reclaim orphaned VM & native module instances BEFORE reload_module migrates state
-            scripts_->cleanup_orphaned_instances(world_);
-
-            std::vector<uint64_t> keep_ids;
-            keep_ids.reserve(staged.scripts.size());
-            for (const auto& sc : staged.scripts) {
-                keep_ids.push_back(scripting::ScriptSystem::compute_script_id(sc.uri));
-            }
-            scripts_->prune_unused_scripts(keep_ids);
-        }
-
-        std::unordered_map<std::string, uint64_t> uri_to_script_id;
-        uri_to_script_id.reserve(staged.scripts.size());
-
-        for (auto& sc : staged.scripts) {
-            if (sc.is_module) {
-                const uint64_t existing_id = scripting::ScriptSystem::compute_script_id(sc.uri);
-                if (mode == SceneTransitionMode::ReconcileInPlace &&
-                    scripts_->get_module_host(existing_id) != nullptr) {
-                    if (auto st = scripts_->reload_module(existing_id, sc.resolved_path); !st) {
-                        return st;
-                    }
-                    uri_to_script_id.emplace(sc.uri, existing_id);
-                } else {
-                    auto mres = scripts_->load_module(sc.uri, sc.resolved_path);
-                    if (!mres) {
-                        return std::unexpected(mres.error());
-                    }
-                    uri_to_script_id.emplace(sc.uri, *mres);
-                }
-            } else {
-                auto sres = scripts_->register_script(sc.uri, std::move(sc.program), sc.resolved_path);
-                if (!sres) {
-                    return std::unexpected(sres.error());
-                }
-                uri_to_script_id.emplace(sc.uri, *sres);
-            }
-        }
-
-        for (const auto& b : entity_map_.script_bindings) {
-            auto it = uri_to_script_id.find(b.uri);
-            if (it == uri_to_script_id.end()) {
-                continue;
-            }
-            const uint64_t sid = it->second;
-            auto* existing_sc = world_.get<ecs::ScriptComponent>(b.entity);
-            const bool already_bound_same_script =
-                (mode == SceneTransitionMode::ReconcileInPlace) &&
-                existing_sc != nullptr &&
-                existing_sc->script_id == sid &&
-                existing_sc->instance_handle != UINT32_MAX;
-
-            if (!already_bound_same_script) {
-                if (auto st = scripts_->bind_entity(world_, b.entity, sid); !st) {
-                    return st;
-                }
-            }
-            if (auto* sc = world_.get<ecs::ScriptComponent>(b.entity)) {
-                sc->enabled = b.flag;
-            }
-        }
-    } else if (scripts_) {
-        scripts_->clear();
-        scripts_.reset();
-    }
-
-    // 3b. AI subsystem (Rank 22 Behavior Trees & Perception)
-    if (staged.need_ai) {
-        if (!ai_) {
-            ai_ = std::make_unique<ai::AiSystem>();
-        }
-        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
-        for (auto& sbt : staged.behavior_trees) {
-            if (auto r = ai_->register_behavior_tree(sbt.uri, std::move(sbt.asset)); !r) {
-                return std::unexpected(r.error());
-            }
-        }
-        std::unordered_set<uint64_t> bound_ai_entities;
-        for (const auto& ab : entity_map_.ai_agent_bindings) {
-            if (!ab.uri.empty()) {
-                bound_ai_entities.insert(ab.entity.packed());
-                const uint64_t btid = assets::AssetRegistry::compute_asset_id(ab.uri);
-                if (auto st = ai_->bind_agent(ab.entity, btid); !st) {
-                    return st;
-                }
-            } else {
-                ai_->unbind_agent(ab.entity);
-            }
-        }
-        if (mode == SceneTransitionMode::ReconcileInPlace) {
-            ai_->reclaim_orphaned_entities(world_);
-            world_.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) {
-                if (!bound_ai_entities.contains(e.packed())) {
-                    ai_->unbind_agent(e);
-                }
-            });
-        }
-        ai_->set_anim_param_callback([this](ecs::Entity agent,
-                                            std::string_view pname,
-                                            animation::AnimGraphParamType ptype,
-                                            float fv,
-                                            int32_t iv,
-                                            bool bv) {
-            if (!anim_) return;
-            if (auto* ag = anim_->get_anim_graph(agent)) {
-                switch (ptype) {
-                    case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
-                    case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
-                    case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
-                    case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
-                }
-            }
-        });
-        if (audio_) {
-            audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
-                if (ai_) {
-                    (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
-                }
-            });
-        }
-    } else if (ai_) {
-        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
-        if (audio_) {
-            audio_->set_sound_stimulus_callback(nullptr);
-        }
-        ai_->shutdown();
-        ai_.reset();
+    if (auto* gpu_anim = animation(); gpu_anim && renderer_.is_initialized()) {
+        gpu_anim->register_with_renderer(renderer_, &sim_.world());
     }
 
     // 4. Renderer settings sync (ambient color, bindless textures & Rank 11 advanced lighting auto-enable)
@@ -748,15 +298,15 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
 
         render::RendererConfig rcfg = renderer_.config();
         bool changed = false;
-        if (rcfg.ambient_color != scene_doc_.settings.ambient) {
-            rcfg.ambient_color = scene_doc_.settings.ambient;
+        if (rcfg.ambient_color != sim_.scene_doc().settings.ambient) {
+            rcfg.ambient_color = sim_.scene_doc().settings.ambient;
             changed = true;
         }
-        if (assets_.texture_count() > 0 && !rcfg.enable_bindless_textures) {
+        if (sim_.assets().texture_count() > 0 && !rcfg.enable_bindless_textures) {
             rcfg.enable_bindless_textures = true;
             changed = true;
         }
-        if (!rcfg.enable_advanced_lighting && needs_advanced_lighting(scene_doc_, &world_)) {
+        if (!rcfg.enable_advanced_lighting && needs_advanced_lighting(sim_.scene_doc(), &sim_.world())) {
             rcfg.enable_advanced_lighting = true;
             changed = true;
         }
@@ -785,62 +335,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         }
     }
 
-    ecs::propagate_transforms(world_);
-    if (config_.enable_cloth_hair) {
-        sync_world_cloth_meshes();
-    }
     return {};
-}
-
-void EngineRuntime::sync_world_cloth_meshes() {
-    struct PendingMeshAdd {
-        ecs::Entity entity{};
-        ecs::MeshRendererComponent mr{};
-    };
-    std::vector<PendingMeshAdd> pending_adds;
-
-    world_.each<ecs::ClothComponent>([&](ecs::Entity e, ecs::ClothComponent& cc) {
-        if (!cc.enabled) return;
-        const auto* tf = world_.get<ecs::TransformComponent>(e);
-        const Mat4 wm = tf
-            ? (tf->dirty ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale)) : tf->world_matrix)
-            : Mat4::identity();
-        physics::ClothSim& sim = physics::ensure_cloth_sim(cc, wm);
-
-        auto* mr = world_.get<ecs::MeshRendererComponent>(e);
-        const bool needs_mesh = (mr == nullptr) || (mr->mesh_asset_id == 0u) ||
-                                (assets_.get_mesh(mr->mesh_asset_id) == nullptr);
-        if (needs_mesh && sim.is_initialized()) {
-            const std::string uri = "proc://cloth_" + std::to_string(e.packed()) + "_" +
-                                    std::to_string(cc.config_revision);
-            const assets::MeshData mesh = sim.build_render_mesh_data(wm.inverse());
-            const uint64_t mid = assets_.register_mesh(uri, mesh);
-            if (mr == nullptr) {
-                pending_adds.push_back(PendingMeshAdd{
-                    .entity = e,
-                    .mr = ecs::MeshRendererComponent{
-                        .mesh_asset_id = mid,
-                        .bounds_min = mesh.aabb_min,
-                        .bounds_max = mesh.aabb_max,
-                        .visible = cc.visible,
-                        .cast_shadows = cc.cast_shadows
-                    }
-                });
-            } else {
-                mr->mesh_asset_id = mid;
-                mr->bounds_min = mesh.aabb_min;
-                mr->bounds_max = mesh.aabb_max;
-                mr->visible = cc.visible;
-                mr->cast_shadows = cc.cast_shadows;
-            }
-        }
-    });
-
-    for (const PendingMeshAdd& pm : pending_adds) {
-        if (world_.is_alive(pm.entity)) {
-            world_.add_component(pm.entity, pm.mr);
-        }
-    }
 }
 
 Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
@@ -853,24 +348,32 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 
     config_ = config;
     hooks_ = std::move(hooks);
-    clock_.configure(config_.clock);
-    clock_.reset();
-    clock_.set_paused(config_.start_paused);
-    input_buffer_.set_buffer_window(config_.input_buffer_window_sec);
-    input_buffer_.clear();
     quit_requested_ = false;
 
-    if (config_.enable_job_system) {
-        job_system_ = std::make_unique<core::JobSystem>();
-    }
-
-    // Load configured Rank 25 plugins BEFORE scene staging/subsystems so plugin asset importers,
-    // custom material nodes, and BT leaves are immediately available on initial load.
-    for (const std::filesystem::path& ppath : config_.plugin_paths) {
-        if (auto pres = plugin_manager_.load_plugin(ppath); !pres) {
-            shutdown();
-            return std::unexpected(pres.error());
-        }
+    SimulationSessionConfig scfg{};
+    scfg.headless_audio = config_.headless || config_.headless_audio;
+    scfg.enable_audio = config_.enable_audio;
+    scfg.enable_animation = config_.enable_animation;
+    scfg.enable_ai = config_.enable_ai;
+    scfg.enable_scripts = config_.enable_scripts;
+    scfg.enable_particles = config_.enable_particles;
+    // Canonical pure-CPU cloth/hair stepping always active for 3-way MCP/Editor/Runtime parity
+    scfg.enable_cloth_hair = true;
+    scfg.enable_ui = config_.enable_ui;
+    scfg.enable_job_system = config_.enable_job_system;
+    scfg.auto_step_character_controllers = config_.auto_step_character_controllers;
+    scfg.auto_step_crowd = config_.auto_step_crowd;
+    scfg.start_paused = config_.start_paused;
+    scfg.clock = config_.clock;
+    scfg.input_buffer_window_sec = config_.input_buffer_window_sec;
+    scfg.ui_width = config_.width;
+    scfg.ui_height = config_.height;
+    scfg.plugin_paths = config_.plugin_paths;
+    // Note: keep scfg.scene_path empty during sim_.init() so EngineRuntime stages the initial
+    // scene (including GPU .stmat validation) BEFORE creating window / Vulkan device.
+    if (auto st = sim_.init(scfg); !st) {
+        shutdown();
+        return st;
     }
 
     // Phase 1: Stage initial scene & all external subsystem payloads before creating
@@ -879,8 +382,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     scene::StagedScene initial_staged;
     StagedSubsystems initial_subsystems;
     if (!config_.scene_path.empty()) {
-        ensure_owned_asset_database(config_.scene_path);
-        auto staged_res = scene::StagedScene::stage_file(config_.scene_path, assets_, true);
+        sim_.ensure_owned_asset_database(config_.scene_path);
+        auto staged_res = scene::StagedScene::stage_file(config_.scene_path, sim_.assets(), true);
         if (!staged_res) {
             shutdown();
             return std::unexpected(staged_res.error());
@@ -951,7 +454,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
             rcfg.enable_nextgen_defaults();
             rcfg.enable_particles = config_.enable_particles;
         } else {
-            if (assets_.texture_count() > 0) {
+            if (sim_.assets().texture_count() > 0) {
                 rcfg.enable_bindless_textures = true;
             }
             if (have_initial_scene) {
@@ -984,7 +487,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
             }
         }
 
-        renderer_.set_plugin_manager(&plugin_manager_);
+        renderer_.set_plugin_manager(&sim_.plugin_manager());
         if (auto st = renderer_.init(rcfg); !st) {
             initial_staged.rollback();
             shutdown();
@@ -992,17 +495,11 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         }
     }
 
-    if (config_.enable_ui) {
-        ui_ = std::make_unique<ui::UiContext>();
-        if (auto st = ui_->init(); !st) {
-            initial_staged.rollback();
-            shutdown();
-            return st;
-        }
+    if (config_.enable_ui && sim_.ui_context() != nullptr) {
         if (config_.enable_renderer && renderer_.is_initialized() && renderer_.context().is_initialized()) {
             ui_renderer_ = std::make_unique<ui::UiRenderer>();
             auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer_.context());
-            if (auto st = ui_renderer_->init(vk_ctx, ui_->font()); !st) {
+            if (auto st = ui_renderer_->init(vk_ctx, sim_.ui().font()); !st) {
                 initial_staged.rollback();
                 shutdown();
                 return st;
@@ -1013,26 +510,26 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     initialized_ = true;
 
     if (have_initial_scene) {
-        scene_doc_ = initial_staged.document();
-        scene_path_ = initial_staged.source_path();
-        scene_base_dir_ = initial_staged.base_dir();
-        base_scene_entity_ids_.clear();
-        base_scene_entity_ids_.reserve(initial_staged.expanded_document().entities.size());
+        sim_.scene_doc() = initial_staged.document();
+        sim_.scene_path_mut() = initial_staged.source_path();
+        sim_.scene_base_dir_mut() = initial_staged.base_dir();
+        sim_.base_scene_entity_ids().clear();
+        sim_.base_scene_entity_ids().reserve(initial_staged.expanded_document().entities.size());
         for (const scene::SceneEntity& se : initial_staged.expanded_document().entities) {
             if (se.id.is_valid()) {
-                base_scene_entity_ids_.push_back(se.id);
+                sim_.base_scene_entity_ids().push_back(se.id);
             }
         }
 
-        auto map_res = initial_staged.commit_instantiate(world_);
+        auto map_res = initial_staged.commit_instantiate(sim_.world());
         if (!map_res) {
             initial_staged.rollback();
             shutdown();
             return std::unexpected(map_res.error());
         }
-        entity_map_ = std::move(*map_res);
-        has_scene_ = true;
-        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
+        sim_.entity_map() = std::move(*map_res);
+        sim_.set_has_scene(true);
+        sim_.set_active_scene_hash(compute_text_hash(scene::format_stscene(sim_.scene_doc())));
 
         if (auto st = commit_staged_subsystems(initial_subsystems, SceneTransitionMode::ReplaceWorld); !st) {
             shutdown();
@@ -1041,25 +538,17 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         if (hooks_.on_scene_loaded) {
             hooks_.on_scene_loaded(*this);
         }
-    } else if (config_.enable_audio) {
-        audio_ = std::make_unique<audio::AudioSystem>();
-        audio::AudioConfig acfg{};
-        acfg.headless = config_.headless;
-        if (auto st = audio_->init(acfg); !st) {
-            shutdown();
-            return st;
-        }
     }
 
     return {};
 }
 
 void EngineRuntime::unload_active_scene() noexcept {
-    sequence_player_.unload(&world_);
-    sequence_base_dir_.clear();
+    sim_.sequence_player().unload(&sim_.world());
+    sim_.sequence_base_dir_mut().clear();
     detach_world_partition();
 
-    if (has_scene_ && hooks_.on_scene_unloading) {
+    if (sim_.has_scene() && hooks_.on_scene_unloading) {
         hooks_.on_scene_unloading(*this);
     }
 
@@ -1068,24 +557,8 @@ void EngineRuntime::unload_active_scene() noexcept {
         renderer_.context().vk().device_wait_idle(renderer_.context().device());
     }
 
-    if (scripts_) {
-        scripts_->clear();
-        scripts_.reset();
-    }
-    if (audio_) {
-        audio_->set_sound_stimulus_callback(nullptr);
-        audio_->shutdown();
-        audio_.reset();
-    }
-    if (ai_) {
-        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
-        ai_->shutdown();
-        ai_.reset();
-    }
-    if (anim_) {
-        anim_->detach_renderer();
-        anim_->shutdown();
-        anim_.reset();
+    if (auto* gpu_anim = animation()) {
+        gpu_anim->detach_renderer();
     }
     if (renderer_.is_initialized()) {
         renderer_.reset_particles();
@@ -1100,18 +573,7 @@ void EngineRuntime::unload_active_scene() noexcept {
         renderer_.clear_custom_materials();
     }
 
-    particles_.clear();
-    physics_.clear();
-    world_.clear();
-    entity_map_ = scene::EntityMap{};
-    base_scene_entity_ids_.clear();
-    scene_doc_ = scene::SceneDocument{};
-    scene_path_.clear();
-    scene_base_dir_.clear();
-    active_scene_hash_ = 0ULL;
-    clock_.reset_accumulator();
-    input_buffer_.clear();
-    has_scene_ = false;
+    sim_.unload_active_scene();
 }
 
 Status EngineRuntime::load_scene_transactional(const std::filesystem::path& scene_path,
@@ -1140,11 +602,11 @@ Status EngineRuntime::reload_scene_transactional(SceneTransitionMode mode,
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    if (scene_path_.empty()) {
+    if (sim_.scene_path().empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "No active scene_path to reload"));
     }
-    const std::filesystem::path path_copy = scene_path_;
+    const std::filesystem::path path_copy = sim_.scene_path();
     return load_scene_transactional(path_copy, mode, reconcile_opts);
 }
 
@@ -1175,17 +637,17 @@ Status EngineRuntime::load_world_partition(const std::filesystem::path& manifest
     } else {
         unload_active_scene();
         const std::unordered_set<uint64_t> empty_ids;
-        (void)assets_.evict_unused(empty_ids, empty_ids);
+        (void)sim_.assets().evict_unused(empty_ids, empty_ids);
         if (renderer_.is_initialized()) {
-            (void)renderer_.evict_unused_textures(assets_);
+            (void)renderer_.evict_unused_textures(sim_.assets());
         }
-        ensure_owned_asset_database(base_dir);
-        if (config_.enable_audio && !audio_) {
-            audio_ = std::make_unique<audio::AudioSystem>();
+        sim_.ensure_owned_asset_database(base_dir);
+        if (config_.enable_audio && !sim_.audio()) {
+            sim_.audio_storage() = std::make_unique<audio::AudioSystem>();
             audio::AudioConfig acfg{};
-            acfg.headless = config_.headless;
-            if (auto st = audio_->init(acfg); !st) {
-                audio_.reset();
+            acfg.headless = config_.headless || config_.headless_audio;
+            if (auto st = sim_.audio()->init(acfg); !st) {
+                sim_.audio_storage().reset();
                 return st;
             }
         }
@@ -1208,309 +670,37 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    detach_world_partition();
-    if (!job_system_) {
-        job_system_ = std::make_unique<JobSystem>();
-    }
-
-    WorldStreamerCallbacks cbs{};
-    cbs.on_cell_loaded = [this](scene::GridCoord,
-                                std::span<const ecs::Entity> entities,
-                                const scene::SceneDocument&,
-                                const std::filesystem::path& cell_base_dir) {
-        if (entities.empty()) return;
-
-        std::unordered_set<uint64_t> cell_entities;
-        cell_entities.reserve(entities.size());
-        for (ecs::Entity e : entities) {
-            cell_entities.insert(e.packed());
+    auto on_post_evict = [this](const assets::AssetRegistry& reg) {
+        if (renderer_.is_initialized()) {
+            (void)renderer_.evict_unused_textures(reg);
         }
-
-        if (config_.enable_particles) {
-            particles_.sync_from_ecs(world_);
-        }
-
-        // 1. Bind streamed Skeleton / SkinnedMesh entities
-        if (config_.enable_animation) {
-            std::vector<scene::SceneResourceBinding> skel_list;
-            for (const auto& b : entity_map_.skeleton_bindings) {
-                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
-                    skel_list.push_back(b);
-                }
-            }
-            if (!skel_list.empty()) {
-                if (!anim_) {
-                    anim_ = std::make_unique<animation::AnimationSystem>();
-                    if (renderer_.is_initialized()) {
-                        if (auto st = anim_->init(renderer_); !st) {
-                            core::log_warn("WorldStreamer",
-                                           "Failed to init AnimationSystem for streamed cell: {}",
-                                           st.error().message);
-                            anim_.reset();
-                        }
-                    }
-                }
-                if (anim_) {
-                    bool bound_any = false;
-                    for (const auto& b : skel_list) {
-                        const uint64_t sk_id = assets::AssetRegistry::compute_asset_id(b.uri);
-                        if (const auto* existing = anim_->get_skinned_asset(sk_id)) {
-                            if (!assets_.find_id(b.uri)) {
-                                (void)assets_.register_mesh(b.uri, existing->rest_mesh);
-                            }
-                        } else {
-                            const std::filesystem::path p = resolve_uri_path(
-                                b.uri, cell_base_dir, assets_.asset_database());
-                            auto sk_res = animation::load_gltf_skinned(p);
-                            if (!sk_res) {
-                                core::log_warn("WorldStreamer",
-                                               "Failed to load streamed skeleton '{}': {}",
-                                               b.uri, sk_res.error().message);
-                                continue;
-                            }
-                            (void)anim_->register_skinned_asset(b.uri, std::move(*sk_res), &assets_);
-                        }
-                        if (auto* mr = world_.get<ecs::MeshRendererComponent>(b.entity)) {
-                            mr->mesh_asset_id = sk_id;
-                            if (const auto* md = assets_.get_mesh(sk_id)) {
-                                mr->bounds_min = md->aabb_min;
-                                mr->bounds_max = md->aabb_max;
-                            }
-                        }
-                        (void)anim_->bind_entity(b.entity, sk_id);
-                        for (const auto& ab : entity_map_.anim_graph_bindings) {
-                            if (ab.entity == b.entity && !ab.uri.empty()) {
-                                const std::filesystem::path agp = resolve_uri_path(
-                                    ab.uri, cell_base_dir, assets_.asset_database());
-                                if (auto ag = animation::load_stanim(agp)) {
-                                    (void)anim_->bind_anim_graph(b.entity, *ag);
-                                }
-                                break;
-                            }
-                        }
-                        bound_any = true;
-                    }
-                    if (bound_any && renderer_.is_initialized()) {
-                        anim_->register_with_renderer(renderer_, &world_);
-                    }
-                }
-            }
-        }
-
-        // 2. Bind streamed Audio clips & streams (also lazy-init audio if cell scripts need host audio)
-        std::vector<scene::SceneResourceBinding> audio_list;
-        for (const auto& b : entity_map_.audio_bindings) {
-            if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
-                audio_list.push_back(b);
-            }
-        }
-        std::vector<scene::SceneResourceBinding> script_list;
-        if (config_.enable_scripts) {
-            for (const auto& b : entity_map_.script_bindings) {
-                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
-                    script_list.push_back(b);
-                }
-            }
-        }
-
-        if ((!audio_list.empty() || !script_list.empty()) && !audio_) {
-            audio_ = std::make_unique<audio::AudioSystem>();
-            audio::AudioConfig acfg{};
-            acfg.headless = config_.headless;
-            if (auto st = audio_->init(acfg); !st) {
-                core::log_warn("WorldStreamer",
-                               "Failed to init AudioSystem for streamed cell: {}",
-                               st.error().message);
-                audio_.reset();
-            }
-        }
-        if (audio_ && !audio_list.empty()) {
-            for (const auto& b : audio_list) {
-                const bool is_stream = (b.extra == "stream");
-                if (is_stream) {
-                    if (!audio_->find_clip_id(b.uri)) {
-                        const std::filesystem::path p = resolve_uri_path(
-                            b.uri, cell_base_dir, assets_.asset_database());
-                        if (auto st = audio_->register_stream_path(b.uri, p); !st) {
-                            core::log_warn("WorldStreamer",
-                                           "Failed to register streamed audio stream '{}': {}",
-                                           b.uri, st.error().message);
-                        }
-                    }
-                } else {
-                    if (!audio_->find_clip_id(b.uri)) {
-                        const std::string resolved_audio_uri = b.uri.starts_with("asset://")
-                            ? resolve_uri_path(b.uri, cell_base_dir, assets_.asset_database()).string()
-                            : b.uri;
-                        auto clip_res = audio::load_audio_clip(resolved_audio_uri, cell_base_dir);
-                        if (clip_res) {
-                            (void)audio_->register_clip(b.uri, std::move(*clip_res));
-                        } else {
-                            core::log_warn("WorldStreamer",
-                                           "Failed to load streamed audio clip '{}': {}",
-                                           b.uri, clip_res.error().message);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Bind streamed VM & native module scripts
-        if (config_.enable_scripts && !script_list.empty()) {
-            (void)ensure_scripts();
-            for (const auto& b : script_list) {
-                const uint64_t sid = scripting::ScriptSystem::compute_script_id(b.uri);
-                const std::filesystem::path p = resolve_uri_path(
-                    b.uri, cell_base_dir, assets_.asset_database());
-                const bool is_mod = is_native_script_module(b.extra, p);
-                bool ready = false;
-                if (is_mod) {
-                    if (scripts_->get_module_host(sid) != nullptr) {
-                        ready = true;
-                    } else if (auto mres = scripts_->load_module(b.uri, p); mres) {
-                        ready = true;
-                    } else {
+    };
+    auto on_cell_loaded_post = [this](bool bound_any_skeleton) {
+        if (bound_any_skeleton && renderer_.is_initialized()) {
+            if (auto* gpu_anim = animation()) {
+                if (!gpu_anim->gpu_skinning().is_initialized()) {
+                    if (auto st = gpu_anim->init(renderer_); !st) {
                         core::log_warn("WorldStreamer",
-                                       "Failed to load streamed script module '{}': {}",
-                                       b.uri, mres.error().message);
-                    }
-                } else {
-                    if (scripts_->get_vm_program(sid) != nullptr) {
-                        ready = true;
-                    } else if (auto prog_res = scripting::ScriptVm::compile_file(p); prog_res) {
-                        if (auto sres = scripts_->register_script(b.uri, std::move(*prog_res), p); sres) {
-                            ready = true;
-                        } else {
-                            core::log_warn("WorldStreamer",
-                                           "Failed to register streamed VM script '{}': {}",
-                                           b.uri, sres.error().message);
-                        }
-                    } else {
-                        core::log_warn("WorldStreamer",
-                                       "Failed to compile streamed VM script '{}': {}",
-                                       b.uri, prog_res.error().message);
+                                       "Failed to init GPU skinning for streamed cell: {}",
+                                       st.error().message);
                     }
                 }
-                if (ready) {
-                    if (auto st = scripts_->bind_entity(world_, b.entity, sid); !st) {
-                        core::log_warn("WorldStreamer",
-                                       "Failed to bind streamed script '{}' to entity: {}",
-                                       b.uri, st.error().message);
-                    } else if (auto* sc = world_.get<ecs::ScriptComponent>(b.entity)) {
-                        sc->enabled = b.flag;
-                    }
-                }
+                gpu_anim->register_with_renderer(renderer_, &sim_.world());
             }
         }
-
-        // 3b. Bind streamed AI Behavior Trees (Rank 22)
-        if (config_.enable_ai) {
-            std::vector<scene::SceneResourceBinding> ai_list;
-            for (const auto& b : entity_map_.ai_agent_bindings) {
-                if (cell_entities.contains(b.entity.packed()) && world_.is_alive(b.entity)) {
-                    ai_list.push_back(b);
-                }
-            }
-            if (!ai_list.empty()) {
-                if (!ai_) {
-                    ai_ = std::make_unique<ai::AiSystem>();
-                }
-                plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
-                for (const auto& b : ai_list) {
-                    if (b.uri.empty()) continue;
-                    const uint64_t btid = assets::AssetRegistry::compute_asset_id(b.uri);
-                    if (!ai_->has_behavior_tree(btid)) {
-                        const std::filesystem::path p = resolve_uri_path(
-                            b.uri, cell_base_dir, assets_.asset_database());
-                        if (auto lr = ai_->load_behavior_tree(b.uri, p); !lr) {
-                            core::log_warn("WorldStreamer",
-                                           "Failed to load streamed behavior tree '{}': {}",
-                                           b.uri, lr.error().message);
-                            continue;
-                        }
-                    }
-                    if (auto st = ai_->bind_agent(b.entity, btid); !st) {
-                        core::log_warn("WorldStreamer",
-                                       "Failed to bind streamed AI agent '{}': {}",
-                                       b.uri, st.error().message);
-                    }
-                }
-                ai_->set_anim_param_callback([this](ecs::Entity agent,
-                                                    std::string_view pname,
-                                                    animation::AnimGraphParamType ptype,
-                                                    float fv,
-                                                    int32_t iv,
-                                                    bool bv) {
-                    if (!anim_) return;
-                    if (auto* ag = anim_->get_anim_graph(agent)) {
-                        switch (ptype) {
-                            case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
-                            case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
-                            case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
-                            case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
-                        }
-                    }
-                });
-                if (audio_) {
-                    audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
-                        if (ai_) {
-                            (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
-                        }
-                    });
-                }
-            }
-        }
-
-        // 4. Enable bindless textures on renderer if streamed cell introduced the first texture
-        if (renderer_.is_initialized() && assets_.texture_count() > 0 &&
+        if (renderer_.is_initialized() && sim_.assets().texture_count() > 0 &&
             !renderer_.config().enable_bindless_textures) {
             render::RendererConfig rcfg = renderer_.config();
             rcfg.enable_bindless_textures = true;
             (void)renderer_.set_config(rcfg);
         }
     };
-    cbs.on_cell_unloading = [this](scene::GridCoord, std::span<const ecs::Entity> entities) {
-        for (ecs::Entity e : entities) {
-            if (!world_.is_alive(e)) continue;
-            if (audio_) {
-                if (auto* au = world_.get<ecs::AudioSourceComponent>(e);
-                    au && au->voice_handle != UINT32_MAX) {
-                    audio_->stop_voice(au->voice_handle);
-                    au->voice_handle = UINT32_MAX;
-                    au->playing = false;
-                }
-            }
-            if (anim_) {
-                anim_->unbind_entity(e);
-            }
-            if (ai_) {
-                ai_->unbind_agent(e);
-            }
-            if (scripts_) {
-                scripts_->unbind_entity(world_, e);
-            }
-        }
-    };
-    cbs.on_post_evict = [this](const assets::AssetRegistry& reg) {
-        if (renderer_.is_initialized()) {
-            (void)renderer_.evict_unused_textures(reg);
-        }
-    };
-
-    auto next = std::make_unique<WorldStreamer>();
-    if (auto st = next->init(manifest, base_dir, world_, assets_, &physics_,
-                             &entity_map_, job_system_.get(), std::move(cbs), config); !st) {
-        return st;
-    }
-    streamer_ = std::move(next);
-    return {};
+    return sim_.attach_world_partition(
+        manifest, base_dir, config, std::move(on_post_evict), std::move(on_cell_loaded_post));
 }
 
 void EngineRuntime::detach_world_partition() noexcept {
-    if (streamer_) {
-        streamer_->shutdown();
-        streamer_.reset();
-    }
+    sim_.detach_world_partition();
 }
 
 Result<scene::SaveGameData> EngineRuntime::capture_save_data(
@@ -1518,6 +708,20 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
+
+    const auto& world_ = sim_.world();
+    const auto& physics_ = sim_.physics();
+    const auto& scene_doc_ = sim_.scene_doc();
+    const auto& scene_path_ = sim_.scene_path();
+    const auto& base_scene_entity_ids_ = sim_.base_scene_entity_ids();
+    const auto& clock_ = sim_.clock();
+    const auto& sequence_player_ = sim_.sequence_player();
+    const auto* streamer_ = sim_.world_streamer();
+    const auto* scripts_ = sim_.scripts();
+    const auto* anim_ = animation();
+    const auto* ai_ = sim_.ai();
+    const bool has_scene_ = sim_.has_scene();
+    const uint64_t rng_seed_ = sim_.rng_seed();
 
     scene::SaveCaptureContext ctx{};
     ctx.scene_uri = !scene_path_.empty() ? scene_path_.generic_string() : scene_doc_.name;
@@ -1544,7 +748,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
     ctx.custom_bag = custom_bag;
 
     scene::SaveCaptureHooks hooks{};
-    hooks.query_physics_body = [this](ecs::Entity e,
+    hooks.query_physics_body = [&](ecs::Entity e,
                                       Float3& out_pos,
                                       Quat& out_rot,
                                       Float3& out_lin_vel,
@@ -1564,7 +768,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         return true;
     };
 
-    hooks.capture_script_state = [this](ecs::Entity e,
+    hooks.capture_script_state = [&](ecs::Entity e,
                                         const ecs::ScriptComponent& sc,
                                         scene::SaveScriptState& out_state) -> Status {
         out_state.script_id = sc.script_id;
@@ -1596,7 +800,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         return {};
     };
 
-    hooks.capture_animation_state = [this](ecs::Entity e, scene::SaveSkinnedState& io_state) {
+    hooks.capture_animation_state = [&](ecs::Entity e, scene::SaveSkinnedState& io_state) {
         if (!anim_) {
             return;
         }
@@ -1663,7 +867,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         }
     };
 
-    hooks.capture_physics_manifolds = [this](std::vector<scene::SavePhysicsManifold>& out_manifolds) {
+    hooks.capture_physics_manifolds = [&](std::vector<scene::SavePhysicsManifold>& out_manifolds) {
         out_manifolds.clear();
         std::vector<physics::PhysicsWorld::WarmStartManifoldSnapshot> raw;
         physics_.export_warm_start_cache(raw);
@@ -1697,9 +901,9 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         }
     };
 
-    hooks.capture_ai_state = [this](ecs::Entity e, scene::SaveAiAgentState& io_state) {
+    hooks.capture_ai_state = [&](ecs::Entity e, scene::SaveAiAgentState& io_state) {
         if (!ai_) return;
-        auto to_pid = [this](ecs::Entity ent) -> scene::EntityId {
+        auto to_pid = [&](ecs::Entity ent) -> scene::EntityId {
             if (!ent.is_valid() || !world_.is_alive(ent)) return scene::EntityId{};
             if (const auto* pid = world_.get<ecs::PersistentIdComponent>(ent)) {
                 return scene::EntityId{pid->hi, pid->lo};
@@ -1709,7 +913,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         ai_->capture_agent_save_state(e, io_state, to_pid);
     };
 
-    hooks.capture_cloth_state = [this](ecs::Entity e, scene::SaveClothState& io_state) {
+    hooks.capture_cloth_state = [&](ecs::Entity e, scene::SaveClothState& io_state) {
         if (const auto* cl = world_.get<ecs::ClothComponent>(e)) {
             if (const physics::ClothSim* sim = physics::get_cloth_sim(*cl); sim && sim->is_initialized()) {
                 const physics::ClothSimSnapshot snap = sim->capture_snapshot();
@@ -1735,7 +939,7 @@ Result<scene::SaveGameData> EngineRuntime::capture_save_data(
         }
     };
 
-    hooks.capture_hair_state = [this](ecs::Entity e, scene::SaveHairState& io_state) {
+    hooks.capture_hair_state = [&](ecs::Entity e, scene::SaveHairState& io_state) {
         if (const auto* hr = world_.get<ecs::HairComponent>(e)) {
             if (const physics::HairSim* sim = physics::get_hair_sim(*hr); sim && sim->is_initialized()) {
                 const physics::HairSimSnapshot snap = sim->capture_snapshot();
@@ -1771,6 +975,25 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
+    auto& world_ = sim_.world();
+    auto& physics_ = sim_.physics();
+    auto& particles_ = sim_.particles();
+    auto& assets_ = sim_.assets();
+    auto& entity_map_ = sim_.entity_map();
+    auto& scene_doc_ = sim_.scene_doc();
+    auto& scene_path_ = sim_.scene_path_mut();
+    auto& scene_base_dir_ = sim_.scene_base_dir_mut();
+    auto& sequence_base_dir_ = sim_.sequence_base_dir_mut();
+    auto& base_scene_entity_ids_ = sim_.base_scene_entity_ids();
+    auto& clock_ = sim_.clock();
+    auto& input_buffer_ = sim_.input_buffer();
+    auto& sequence_player_ = sim_.sequence_player();
+    auto& plugin_manager_ = sim_.plugin_manager();
+    auto& anim_ = sim_.anim_storage();
+    auto& ai_ = sim_.ai_storage();
+    auto& scripts_ = sim_.scripts_storage();
+    auto& audio_ = sim_.audio_storage();
+
     // =========================================================================
     // STAGE 1: Pre-Restore Validation & Staging Pass (ZERO Live Mutation!)
     // =========================================================================
@@ -1779,7 +1002,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     }
 
     auto is_same_scene = [&]() -> bool {
-        if (!has_scene_) {
+        if (!sim_.has_scene()) {
             return save.meta.scene_uri.empty();
         }
         if (save.meta.scene_uri.empty() || save.meta.scene_uri == scene_doc_.name) {
@@ -1869,7 +1092,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         }
         target_scene_doc = std::move(*doc_res);
 
-        const bool manage_owned_db = (assets_.asset_database() == nullptr || using_owned_asset_db_);
+        const bool manage_owned_db = (assets_.asset_database() == nullptr || sim_.using_owned_asset_db());
         if (manage_owned_db) {
             const std::filesystem::path next_root = resolve_runtime_asset_root(target_scene);
             std::error_code root_ec;
@@ -1907,13 +1130,13 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             dry_scene->rollback();
             return std::unexpected(dry_subs.error());
         }
-        for (const auto& sc : dry_subs->scripts) {
+        for (const auto& sc : dry_subs->cpu.scripts) {
             target_script_kinds.emplace(
                 scripting::ScriptSystem::compute_script_id(sc.uri), sc.is_module);
         }
         for (const scene::SceneEntity& dse : dry_scene->expanded_document().entities) {
             if (dse.skeleton && !dse.skeleton->anim_graph_uri.empty()) {
-                for (const auto& sag : dry_subs->anim_graphs) {
+                for (const auto& sag : dry_subs->cpu.anim_graphs) {
                     if (sag.skeleton_uri == dse.skeleton->uri &&
                         sag.anim_graph_uri == dse.skeleton->anim_graph_uri) {
                         const TargetAnimGraphBounds agb{
@@ -1943,7 +1166,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
 
     // 1b. Pre-stage and validate ALL streamed partition cells referenced in `save.meta.loaded_stream_cells`.
     WorldStreamer::StagedCellRestore staged_cells{};
-    if (same_scene && streamer_ && streamer_->is_initialized() &&
+    if (same_scene && sim_.world_streamer() && sim_.world_streamer()->is_initialized() &&
         (save.meta.has_streaming_source || !save.meta.loaded_stream_cells.empty())) {
         std::vector<scene::EntityId> missing_saved_ids;
         for (const scene::SaveEntitySnapshot& se : save.entities) {
@@ -1954,8 +1177,8 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         }
         const Vec3 src_pos = save.meta.has_streaming_source
             ? Vec3(save.meta.streaming_source_pos)
-            : (!streamer_->sources().empty() ? streamer_->sources().front().position : Vec3::zero());
-        auto cells_res = streamer_->stage_restore_cell_states(
+            : (!sim_.world_streamer()->sources().empty() ? sim_.world_streamer()->sources().front().position : Vec3::zero());
+        auto cells_res = sim_.world_streamer()->stage_restore_cell_states(
             src_pos, save.meta.loaded_stream_cells, missing_saved_ids);
         if (!cells_res) {
             return std::unexpected(cells_res.error());
@@ -2479,7 +1702,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         world_.each<ecs::MaterialComponent>([&](ecs::Entity e, const ecs::MaterialComponent&) { capture_aux(e); });
     }
 
-    ckpt.has_scene = has_scene_;
+    ckpt.has_scene = sim_.has_scene();
     ckpt.scene_doc = scene_doc_;
     ckpt.scene_path = scene_path_;
     ckpt.scene_base_dir = scene_base_dir_;
@@ -2494,7 +1717,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     ckpt.render_frame = clock_.render_frame();
     ckpt.clock_accumulator = clock_.accumulator();
     ckpt.paused = clock_.is_paused();
-    ckpt.rng_seed = rng_seed_;
+    ckpt.rng_seed = sim_.rng_seed();
     ckpt.input_buffer = input_buffer_;
 
     ckpt.seq_loaded = sequence_player_.is_loaded();
@@ -2504,19 +1727,19 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     }
     ckpt.sequence_base_dir = sequence_base_dir_;
 
-    if (streamer_ && streamer_->is_initialized()) {
+    if (sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
         ckpt.has_streamer = true;
-        ckpt.streamer_sources = streamer_->sources();
-        ckpt.streamer_dynamic_volumes = streamer_->dynamic_volumes();
-        ckpt.streamer_loaded_cells = streamer_->loaded_cell_coords();
-        ckpt.streamer_manifest = streamer_->manifest();
-        ckpt.streamer_base_dir = streamer_->base_dir();
-        ckpt.streamer_config = streamer_->config();
+        ckpt.streamer_sources = sim_.world_streamer()->sources();
+        ckpt.streamer_dynamic_volumes = sim_.world_streamer()->dynamic_volumes();
+        ckpt.streamer_loaded_cells = sim_.world_streamer()->loaded_cell_coords();
+        ckpt.streamer_manifest = sim_.world_streamer()->manifest();
+        ckpt.streamer_base_dir = sim_.world_streamer()->base_dir();
+        ckpt.streamer_config = sim_.world_streamer()->config();
     }
 
-    auto make_restore_hooks = [this]() -> scene::SaveRestoreHooks {
+    auto make_restore_hooks = [&]() -> scene::SaveRestoreHooks {
         scene::SaveRestoreHooks hooks{};
-        hooks.on_entity_despawning = [this](ecs::Entity e) {
+        hooks.on_entity_despawning = [&](ecs::Entity e) {
             if (anim_) {
                 anim_->unbind_entity(e);
             }
@@ -2531,15 +1754,15 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                 physics_.destroy_body(rb->body_handle);
                 rb->body_handle = physics::kInvalidBody;
             }
-            if (streamer_ && streamer_->is_initialized()) {
-                streamer_->notify_entity_destroyed(e);
+            if (sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
+                sim_.world_streamer()->notify_entity_destroyed(e);
             }
         };
 
         // Defer destructive subsystem unbinds (audio voice stops, AnimationSystem/AiSystem/ScriptSystem
         // orphan cleanup) to the infallible Atomic Commit point so any Phase 4/5 failure rolls back
         // with 0% loss of live audio voices, AnimGraphs/AnimLayers, AI bindings, or script instances!
-        hooks.on_cleaning_stale_components = [this](ecs::Entity e, const scene::SaveEntitySnapshot& se) {
+        hooks.on_cleaning_stale_components = [&](ecs::Entity e, const scene::SaveEntitySnapshot& se) {
             if (!se.rigid_body || !se.collider) {
                 if (auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
                     rb && physics_.is_valid_body(rb->body_handle)) {
@@ -2549,7 +1772,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             }
         };
 
-        hooks.apply_physics_body = [this](ecs::Entity e,
+        hooks.apply_physics_body = [&](ecs::Entity e,
                                           const scene::SaveTransformState* tf_snap,
                                           const scene::SaveRigidBodyState& rbs) {
             auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
@@ -2607,7 +1830,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             }
         };
 
-        hooks.restore_animation_state = [this](ecs::Entity e, const scene::SaveSkinnedState& sk) -> Status {
+        hooks.restore_animation_state = [&](ecs::Entity e, const scene::SaveSkinnedState& sk) -> Status {
             if (!anim_) return {};
             if (animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
                 bool has_hdr = false;
@@ -2693,7 +1916,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             return {};
         };
 
-        hooks.restore_script_state = [this](ecs::Entity e, const scene::SaveScriptState& sc) -> Status {
+        hooks.restore_script_state = [&](ecs::Entity e, const scene::SaveScriptState& sc) -> Status {
             if (!scripts_) {
                 ecs::ScriptComponent comp{};
                 comp.script_id = sc.script_id;
@@ -2719,11 +1942,11 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             return scripts_->restore_entity_script_state(world_, e, snap);
         };
 
-        hooks.restore_physics_manifolds = [this](std::span<const scene::SavePhysicsManifold> manifolds) -> Status {
+        hooks.restore_physics_manifolds = [&](std::span<const scene::SavePhysicsManifold> manifolds) -> Status {
             if (manifolds.empty()) {
                 return {};
             }
-            auto resolve_body_handle = [this](scene::EntityId eid) -> physics::BodyHandle {
+            auto resolve_body_handle = [&](scene::EntityId eid) -> physics::BodyHandle {
                 auto it = entity_map_.by_id.find(eid);
                 if (it == entity_map_.by_id.end() || !world_.is_alive(it->second)) {
                     return physics::kInvalidBody;
@@ -2767,13 +1990,13 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             return {};
         };
 
-        hooks.restore_ai_state = [this](ecs::Entity e, const scene::SaveAiAgentState& ais) -> Status {
+        hooks.restore_ai_state = [&](ecs::Entity e, const scene::SaveAiAgentState& ais) -> Status {
             if (!config_.enable_ai) return {};
             if (!ai_) {
                 ai_ = std::make_unique<ai::AiSystem>();
             }
             plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
-            auto from_pid = [this](scene::EntityId pid) -> ecs::Entity {
+            auto from_pid = [&](scene::EntityId pid) -> ecs::Entity {
                 if (!pid.is_valid()) return ecs::Entity::null();
                 auto it = entity_map_.by_id.find(pid);
                 return (it != entity_map_.by_id.end() && world_.is_alive(it->second)) ? it->second : ecs::Entity::null();
@@ -2781,7 +2004,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             return ai_->restore_agent_save_state(e, ais, from_pid);
         };
 
-        hooks.restore_cloth_state = [this](ecs::Entity e, const scene::SaveClothState& cls) -> Status {
+        hooks.restore_cloth_state = [&](ecs::Entity e, const scene::SaveClothState& cls) -> Status {
             auto* cl = world_.get<ecs::ClothComponent>(e);
             if (!cl || cls.positions.empty()) return {};
             const auto* tf = world_.get<ecs::TransformComponent>(e);
@@ -2817,16 +2040,16 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             return {};
         };
 
-        hooks.restore_hair_state = [this](ecs::Entity e, const scene::SaveHairState& hrs) -> Status {
+        hooks.restore_hair_state = [&](ecs::Entity e, const scene::SaveHairState& hrs) -> Status {
             auto* hr = world_.get<ecs::HairComponent>(e);
             if (!hr || hrs.positions.empty()) return {};
             physics::BoneMatrixLookupFn bone_lookup;
             physics::BoneIndexLookupFn bone_index_lookup;
             if (anim_) {
-                bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
+                bone_lookup = [&](ecs::Entity sk, std::vector<Mat4>& out_m) {
                     return anim_->compute_entity_joint_world_matrices(sk, world_, out_m);
                 };
-                bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
+                bone_index_lookup = [&](ecs::Entity sk, std::string_view jn) {
                     return anim_->find_entity_joint_index(sk, jn);
                 };
             }
@@ -2851,31 +2074,8 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         return hooks;
     };
 
-    auto wire_ai_callbacks = [this]() {
-        if (!ai_) return;
-        ai_->set_anim_param_callback([this](ecs::Entity agent,
-                                            std::string_view pname,
-                                            animation::AnimGraphParamType ptype,
-                                            float fv,
-                                            int32_t iv,
-                                            bool bv) {
-            if (!anim_) return;
-            if (auto* ag = anim_->get_anim_graph(agent)) {
-                switch (ptype) {
-                    case animation::AnimGraphParamType::Float:   (void)ag->set_float(pname, fv); break;
-                    case animation::AnimGraphParamType::Int:     (void)ag->set_int(pname, iv); break;
-                    case animation::AnimGraphParamType::Bool:    (void)ag->set_bool(pname, bv); break;
-                    case animation::AnimGraphParamType::Trigger: (void)ag->set_trigger(pname); break;
-                }
-            }
-        });
-        if (audio_) {
-            audio_->set_sound_stimulus_callback([this](Vec3 pos, float loudness, std::string_view tag) {
-                if (ai_) {
-                    (void)ai_->report_sound_stimulus(pos, loudness, ecs::Entity::null(), tag, 0u);
-                }
-            });
-        }
+    auto wire_ai_callbacks = [&]() {
+        sim_.wire_ai_and_audio_callbacks();
     };
 
     bool world_replaced = false;
@@ -2908,9 +2108,9 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                     const Vec3 src_pos = !ckpt.streamer_sources.empty()
                         ? ckpt.streamer_sources.front().position
                         : Vec3::zero();
-                    (void)streamer_->restore_cell_states(src_pos, ckpt.streamer_loaded_cells, {});
-                    streamer_->set_sources(ckpt.streamer_sources);
-                    streamer_->set_dynamic_volumes(ckpt.streamer_dynamic_volumes);
+                    (void)sim_.world_streamer()->restore_cell_states(src_pos, ckpt.streamer_loaded_cells, {});
+                    sim_.world_streamer()->set_sources(ckpt.streamer_sources);
+                    sim_.world_streamer()->set_dynamic_volumes(ckpt.streamer_dynamic_volumes);
                 }
             }
         } else {
@@ -2955,13 +2155,13 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             }
             recreated_base_entities.clear();
 
-            if (streamer_mutated && streamer_ && streamer_->is_initialized()) {
+            if (streamer_mutated && sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
                 const Vec3 src_pos = !ckpt.streamer_sources.empty()
                     ? ckpt.streamer_sources.front().position
                     : Vec3::zero();
-                (void)streamer_->restore_cell_states(src_pos, ckpt.streamer_loaded_cells, {});
-                streamer_->set_sources(ckpt.streamer_sources);
-                streamer_->set_dynamic_volumes(ckpt.streamer_dynamic_volumes);
+                (void)sim_.world_streamer()->restore_cell_states(src_pos, ckpt.streamer_loaded_cells, {});
+                sim_.world_streamer()->set_sources(ckpt.streamer_sources);
+                sim_.world_streamer()->set_dynamic_volumes(ckpt.streamer_dynamic_volumes);
             }
         }
 
@@ -3031,7 +2231,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             if (!anim_) {
                 anim_ = std::make_unique<animation::AnimationSystem>();
                 if (renderer_.is_initialized()) {
-                    (void)anim_->init(renderer_);
+                    (void)animation()->init(renderer_);
                 }
             }
             for (const auto& aa : ckpt.anim_assets) {
@@ -3060,7 +2260,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                 }
             }
             if (world_replaced && renderer_.is_initialized()) {
-                anim_->register_with_renderer(renderer_, &world_);
+                animation()->register_with_renderer(renderer_, &world_);
             }
         }
 
@@ -3177,7 +2377,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         // Restore/unload SequencePlayer BEFORE re-applying aux_entities component values so
         // camera-rail/camera-cut overrides and MainCam transforms are never clobbered!
         if (ckpt.seq_loaded && ckpt.seq_state) {
-            wire_sequence_callbacks();
+            sim_.wire_sequence_callbacks();
             (void)sequence_player_.restore_save_state(
                 *ckpt.seq_state, ckpt.seq_doc, world_, entity_map_, false);
         } else if (sequence_player_.is_loaded()) {
@@ -3211,7 +2411,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
             ckpt.render_frame,
             ckpt.clock_accumulator,
             ckpt.paused);
-        rng_seed_ = ckpt.rng_seed;
+        sim_.set_rng_seed(ckpt.rng_seed);
         input_buffer_ = ckpt.input_buffer;
 
         ecs::propagate_transforms(world_);
@@ -3227,9 +2427,10 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         if (ai_) {
             ai_->reclaim_orphaned_entities(world_);
         }
-        if (streamer_ && streamer_->is_initialized()) {
-            streamer_->prune_dead_entities();
+        if (sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
+            sim_.world_streamer()->prune_dead_entities();
         }
+        sim_.reset_character_controllers_state();
         wire_ai_callbacks();
     };
 
@@ -3280,7 +2481,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
                 if (!anim_) {
                     anim_ = std::make_unique<animation::AnimationSystem>();
                     if (renderer_.is_initialized()) {
-                        if (auto ast = anim_->init(renderer_); !ast) {
+                        if (auto ast = animation()->init(renderer_); !ast) {
                             rollback_to_checkpoint();
                             return std::unexpected(ast.error());
                         }
@@ -3358,15 +2559,15 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         }
         staged_base_scene->mark_committed();
         if (rebound_any_skeleton && anim_ && renderer_.is_initialized()) {
-            anim_->register_with_renderer(renderer_, &world_);
+            animation()->register_with_renderer(renderer_, &world_);
         }
         physics_.sync_from_ecs(world_);
     }
 
     // Phase 2: Commit pre-staged WorldStreamer cell states.
-    if (staged_cells.valid() && streamer_ && streamer_->is_initialized()) {
+    if (staged_cells.valid() && sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
         streamer_mutated = true;
-        if (auto sst = streamer_->commit_staged_cell_states(std::move(staged_cells)); !sst) {
+        if (auto sst = sim_.world_streamer()->commit_staged_cell_states(std::move(staged_cells)); !sst) {
             rollback_to_checkpoint();
             return std::unexpected(sst.error());
         }
@@ -3388,7 +2589,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
 
     // Phase 5: Restore pre-validated Rank 24 cinematic sequence state (or clear active override).
     if (save.meta.active_sequence && staged_seq_doc) {
-        wire_sequence_callbacks();
+        sim_.wire_sequence_callbacks();
         if (auto rst = sequence_player_.restore_save_state(
                 *save.meta.active_sequence, std::move(*staged_seq_doc), world_, entity_map_); !rst) {
             rollback_to_checkpoint();
@@ -3437,8 +2638,8 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
     if (scripts_) {
         scripts_->cleanup_orphaned_instances(world_);
     }
-    if (streamer_ && streamer_->is_initialized()) {
-        streamer_->prune_dead_entities();
+    if (sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
+        sim_.world_streamer()->prune_dead_entities();
     }
     if (config_.enable_particles) {
         particles_.clear();
@@ -3451,9 +2652,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         renderer_.reset_cloth_hair();
         renderer_.reset_atmosphere_history();
     }
-    if (config_.enable_cloth_hair) {
-        sync_world_cloth_meshes();
-    }
+    sim_.sync_world_cloth_meshes();
     if (anim_) {
         anim_->reclaim_orphaned_entities(world_);
         anim_->refresh_ik_and_skin_matrices(world_);
@@ -3463,6 +2662,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         ai_->reclaim_orphaned_entities(world_);
         wire_ai_callbacks();
     }
+    sim_.reset_character_controllers_state();
 
     clock_.restore_state(
         save.meta.sim_time,
@@ -3472,7 +2672,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         save.meta.render_frame,
         save.meta.clock_accumulator,
         save.meta.paused);
-    rng_seed_ = save.meta.rng_seed;
+    sim_.set_rng_seed(save.meta.rng_seed);
 
     if (out_custom_bag) {
         *out_custom_bag = save.custom_bag;
@@ -3561,10 +2761,15 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
+    auto& assets_ = sim_.assets();
+    auto& world_ = sim_.world();
+    auto& entity_map_ = sim_.entity_map();
+    auto& scene_doc_ = sim_.scene_doc();
+
     // If no external AssetDatabase is bound, dry-scan the incoming scene's project root into
     // a candidate AssetDatabase so `asset://<uuid>` URIs resolve without mutating the active
     // scene's database if Phase 1 staging fails.
-    const bool manage_owned_db = (assets_.asset_database() == nullptr || using_owned_asset_db_);
+    const bool manage_owned_db = (assets_.asset_database() == nullptr || sim_.using_owned_asset_db());
     std::unique_ptr<assets::AssetDatabase> candidate_db;
     const assets::AssetDatabase* prev_db = assets_.asset_database();
     struct DbRestoreGuard {
@@ -3591,6 +2796,9 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             candidate_db->set_prefab_dependency_extractor([](const std::filesystem::path& pp) {
                 return scene::extract_prefab_dependencies(pp);
             });
+            candidate_db->set_material_dependency_extractor([](const std::filesystem::path& mp) {
+                return scene::extract_material_dependencies(mp);
+            });
             if (candidate_db->scan(next_root, false)) {
                 assets_.set_asset_database(candidate_db.get());
                 db_restore.armed = true;
@@ -3601,9 +2809,8 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
     }
 
     // Phase 1 (Stage): Validate document, resolve all meshes & 4 PBR textures under RAII
-    // asset rollback, and dry-stage ALL subsystem payloads (skeletons, audio clips/streams,
-    // compiled VM scripts / native modules, and subsystem initialization) BEFORE touching
-    // the active world, clock, entity handles, or active subsystems.
+    // asset rollback, and dry-stage ALL subsystem payloads (GPU materials + pure-CPU
+    // skeletons, audio clips/streams, scripts/Blueprints, AI BTs) BEFORE touching active state.
     auto staged_scene_res = scene::StagedScene::stage_document(doc, assets_, base_dir, true);
     if (!staged_scene_res) {
         return std::unexpected(staged_scene_res.error());
@@ -3616,7 +2823,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         return std::unexpected(staged_subs_res.error());
     }
 
-    const bool do_reconcile = (mode == SceneTransitionMode::ReconcileInPlace) && has_scene_;
+    const bool do_reconcile = (mode == SceneTransitionMode::ReconcileInPlace) && sim_.has_scene();
 
     // Phase 2 (Commit): Swap or reconcile active world + commit pre-staged subsystems.
     if (do_reconcile) {
@@ -3627,7 +2834,8 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             audio::VoiceHandle voice_handle = audio::kInvalidVoice;
         };
         std::vector<ActiveAudioSnapshot> prev_audio_voices;
-        if (audio_) {
+        if (auto* au = sim_.audio()) {
+            (void)au;
             world_.each<ecs::AudioSourceComponent>(
                 [&](ecs::Entity e, const ecs::AudioSourceComponent& ac) {
                     if (ac.voice_handle != audio::kInvalidVoice) {
@@ -3643,9 +2851,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             return st;
         }
 
-        // Stop any previously active voices whose entity died, lost AudioSourceComponent,
-        // changed clip_id/streamed, or stopped playing.
-        if (audio_) {
+        if (auto* au = sim_.audio()) {
             for (const ActiveAudioSnapshot& snap : prev_audio_voices) {
                 bool still_using_voice = false;
                 if (world_.is_alive(snap.entity)) {
@@ -3658,7 +2864,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
                     }
                 }
                 if (!still_using_voice) {
-                    audio_->stop_voice(snap.voice_handle);
+                    au->stop_voice(snap.voice_handle);
                     if (world_.is_alive(snap.entity)) {
                         if (auto* cur = world_.get<ecs::AudioSourceComponent>(snap.entity)) {
                             if (cur->voice_handle == snap.voice_handle) {
@@ -3671,25 +2877,23 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         }
 
         if (!source_path.empty()) {
-            scene_path_ = source_path;
+            sim_.scene_path_mut() = source_path;
         }
-        scene_base_dir_ = base_dir;
-        base_scene_entity_ids_.clear();
-        base_scene_entity_ids_.reserve(staged_scene_res->expanded_document().entities.size());
+        sim_.scene_base_dir_mut() = base_dir;
+        sim_.base_scene_entity_ids().clear();
+        sim_.base_scene_entity_ids().reserve(staged_scene_res->expanded_document().entities.size());
         for (const scene::SceneEntity& se : staged_scene_res->expanded_document().entities) {
             if (se.id.is_valid()) {
-                base_scene_entity_ids_.push_back(se.id);
+                sim_.base_scene_entity_ids().push_back(se.id);
             }
         }
-        has_scene_ = true;
-        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
+        sim_.set_has_scene(true);
+        sim_.set_active_scene_hash(compute_text_hash(scene::format_stscene(scene_doc_)));
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReconcileInPlace); !st) {
             return st;
         }
     } else {
-        // Instantiate into a fresh World before tearing down the old world so even any
-        // unexpected failure before swap never leaves a destroyed active world.
         ecs::World next_world;
         auto map_res = staged_scene_res->commit_instantiate(next_world);
         if (!map_res) {
@@ -3701,17 +2905,17 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         world_ = std::move(next_world);
         entity_map_ = std::move(*map_res);
         scene_doc_ = staged_scene_res->document();
-        scene_path_ = source_path;
-        scene_base_dir_ = base_dir;
-        base_scene_entity_ids_.clear();
-        base_scene_entity_ids_.reserve(staged_scene_res->expanded_document().entities.size());
+        sim_.scene_path_mut() = source_path;
+        sim_.scene_base_dir_mut() = base_dir;
+        sim_.base_scene_entity_ids().clear();
+        sim_.base_scene_entity_ids().reserve(staged_scene_res->expanded_document().entities.size());
         for (const scene::SceneEntity& se : staged_scene_res->expanded_document().entities) {
             if (se.id.is_valid()) {
-                base_scene_entity_ids_.push_back(se.id);
+                sim_.base_scene_entity_ids().push_back(se.id);
             }
         }
-        has_scene_ = true;
-        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
+        sim_.set_has_scene(true);
+        sim_.set_active_scene_hash(compute_text_hash(scene::format_stscene(scene_doc_)));
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReplaceWorld); !st) {
             unload_active_scene();
@@ -3720,9 +2924,9 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
     }
 
     if (candidate_db) {
-        owned_asset_db_ = std::move(*candidate_db);
-        assets_.set_asset_database(&owned_asset_db_);
-        using_owned_asset_db_ = true;
+        sim_.owned_asset_db() = std::move(*candidate_db);
+        assets_.set_asset_database(&sim_.owned_asset_db());
+        sim_.set_using_owned_asset_db(true);
         db_restore.armed = false;
     }
 
@@ -3757,34 +2961,12 @@ void EngineRuntime::request_scene_transition(scene::SceneDocument next_doc,
     pending_transition_.doc = std::move(next_doc);
 }
 
-SimulationStateHashContext EngineRuntime::simulation_state_hash_context() const noexcept {
-    SimulationStateHashContext ctx{};
-    ctx.world = &world_;
-    ctx.physics = &physics_;
-    ctx.particles = config_.enable_particles ? &particles_ : nullptr;
-    ctx.ai = ai_.get();
-    ctx.scripts = scripts_.get();
-    ctx.sequence_player = &sequence_player_;
-    ctx.crowd = crowd_;
-    ctx.set_anim(anim_.get());
-    return ctx;
-}
-
-uint64_t EngineRuntime::compute_simulation_state_hash() const noexcept {
-    return runtime::compute_simulation_state_hash(simulation_state_hash_context());
-}
-
 Status EngineRuntime::start_replay_recording(ReplayRecorder* recorder,
                                              uint32_t checkpoint_interval) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    if (recorder == nullptr) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "ReplayRecorder pointer is null"));
-    }
-    recorder->begin(rng_seed_, clock_.fixed_dt(), active_scene_hash_, checkpoint_interval);
-    replay_recorder_ = recorder;
-    return {};
+    return sim_.start_replay_recording(recorder, checkpoint_interval);
 }
 
 Status EngineRuntime::start_replay_playback(ReplayPlayer* player,
@@ -3793,30 +2975,14 @@ Status EngineRuntime::start_replay_playback(ReplayPlayer* player,
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    if (player == nullptr || !player->is_loaded()) {
-        return std::unexpected(make_error(ErrorCode::ValidationError,
-                                          "ReplayPlayer is null or has no loaded replay"));
-    }
-    const uint64_t scene_hash = expected_scene_hash.value_or(active_scene_hash_);
-    const uint64_t seed = expected_seed.value_or(rng_seed_);
-    if (auto st = player->validate_header(scene_hash, clock_.fixed_dt(), seed); !st) {
-        replay_player_ = nullptr;
-        replay_playback_active_ = false;
-        return st;
-    }
-    replay_player_ = player;
-    input_buffer_.clear();
-    replay_playback_active_ = true;
-    return {};
+    return sim_.start_replay_playback(player, expected_scene_hash, expected_seed);
 }
 
 Status EngineRuntime::verify_active_replay_complete(bool allow_empty_checkpoints) {
-    if (replay_player_ == nullptr || !replay_player_->is_loaded()) {
-        return std::unexpected(make_error(
-            ErrorCode::ValidationError,
-            "No active loaded ReplayPlayer attached to EngineRuntime"));
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    return replay_player_->finalize_verification(allow_empty_checkpoints);
+    return sim_.verify_active_replay_complete(allow_empty_checkpoints);
 }
 
 Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
@@ -3833,308 +2999,140 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     {
         STRATUM_PROFILE_CAT("EngineRuntime::step_frame", "runtime");
 
-    // 1. Deferred transactional scene transition boundary (never mid-substep)
-    if (pending_transition_.active) {
-        PendingSceneTransition tr = std::move(pending_transition_);
-        pending_transition_ = {};
-        Status st = tr.has_doc
-            ? load_scene_document_transactional(tr.doc, tr.base_dir, tr.mode, tr.reconcile_opts)
-            : load_scene_transactional(tr.scene_path, tr.mode, tr.reconcile_opts);
-        if (!st) {
-            if (profiling_frame) core::Profiler::end_frame();
-            return std::unexpected(st.error());
-        }
-    }
-
-    // 2. Platform & Input polling + input buffer latching
-    if (!config_.defer_input_begin_frame) {
-        input_.begin_frame();
-    }
-    if (config_.enable_renderer && !config_.headless && window_.is_initialized()) {
-        window_.poll_events(input_);
-    }
-    if (hooks_.on_frame_input) {
-        hooks_.on_frame_input(*this, raw_dt);
-    }
-    if (config_.quit_on_escape && input_.is_pressed(platform::ActionId::Quit)) {
-        quit_requested_ = true;
-    }
-
-    const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
-    if (replaying) {
-        if (!replay_playback_active_) {
-            if (!replay_player_->verify_result().header_validated) {
-                if (auto hst = replay_player_->validate_header(
-                        active_scene_hash_, clock_.fixed_dt(), rng_seed_); !hst) {
-                    if (profiling_frame) core::Profiler::end_frame();
-                    return std::unexpected(hst.error());
-                }
-            } else {
-                const auto& vr = replay_player_->verify_result();
-                if (!vr.scene_hash_matched || !vr.fixed_dt_matched || !vr.seed_matched) {
-                    if (profiling_frame) core::Profiler::end_frame();
-                    return std::unexpected(make_error(
-                        ErrorCode::ValidationError,
-                        vr.mismatch_reason.empty() ? "Replay header validation failed" : vr.mismatch_reason));
-                }
-            }
-            input_buffer_.clear();
-            replay_playback_active_ = true;
-        }
-    } else {
-        replay_playback_active_ = false;
-        input_buffer_.latch_frame(input_, raw_dt);
-    }
-
-    // 3. Deterministic fixed-step simulation substeps
-    bool anim_stepped_in_fixed = false;
-    uint32_t particle_ticks_this_frame = 0u;
-    uint32_t cloth_hair_ticks_this_frame = 0u;
-    active_fixed_substep_index_ = 0u;
-    std::optional<Error> replay_step_error;
-    physics::BoneMatrixLookupFn cloth_bone_lookup;
-    physics::BoneIndexLookupFn cloth_bone_index_lookup;
-    if (anim_) {
-        cloth_bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
-            return anim_->compute_entity_joint_world_matrices(sk, world_, out_m);
-        };
-        cloth_bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
-            return anim_->find_entity_joint_index(sk, jn);
-        };
-    }
-    (void)clock_.step(raw_dt, [&](float fixed_dt) {
-        if (replay_step_error.has_value()) {
-            return;
-        }
-        STRATUM_PROFILE_CAT("EngineRuntime::FixedStep", "runtime");
-        active_fixed_substep_index_ = particle_ticks_this_frame;
-        input_buffer_.begin_fixed_step(fixed_dt);
-        const uint64_t tick = clock_.fixed_tick();
-
-        if (replay_player_ && replay_player_->is_loaded()) {
-            (void)replay_player_->apply_tick_input(tick, input_buffer_);
-        } else if (replay_recorder_ && replay_recorder_->is_recording()) {
-            replay_recorder_->record_tick_input(tick, input_buffer_);
-        }
-
-        physics_.step_fixed_with_callback(fixed_dt, [&](float step_dt) {
-            if (sequence_player_.is_active()) {
-                sequence_player_.step(step_dt, world_, entity_map_, false, 1.0f);
-            }
-            if (anim_) {
-                anim_->update(world_, step_dt);
-                anim_stepped_in_fixed = true;
-            }
-            if (scripts_) {
-                scripts_->update(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), step_dt);
-            }
-            if (ai_) {
-                ai_->update(world_, &physics_, crowd_, step_dt);
-            }
-            if (plugin_manager_.plugin_count() > 0u) {
-                plugin_manager_.tick_systems(
-                    STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
-                    step_dt,
-                    clock_.sim_time(),
-                    tick,
-                    static_cast<uint32_t>(world_.alive_count()),
-                    this);
-            }
-            if (hooks_.on_fixed_update) {
-                hooks_.on_fixed_update(*this, step_dt);
-            }
-            physics_.sync_from_ecs(world_);
-        });
-
-        physics_.sync_to_ecs(world_);
-
-        if (scripts_) {
-            for (const physics::ContactEvent& ev : physics_.last_step_events()) {
-                if (ev.type != physics::ContactEventType::Enter) continue;
-                if (ev.is_trigger) {
-                    if (ev.entity_a.is_valid()) {
-                        scripts_->dispatch_trigger_enter(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_a, ev.entity_b, fixed_dt);
-                    }
-                    if (ev.entity_b.is_valid()) {
-                        scripts_->dispatch_trigger_enter(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_b, ev.entity_a, fixed_dt);
-                    }
-                } else {
-                    if (ev.entity_a.is_valid()) {
-                        scripts_->dispatch_collision(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_a, ev.entity_b, ev.impulse, fixed_dt);
-                    }
-                    if (ev.entity_b.is_valid()) {
-                        scripts_->dispatch_collision(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ev.entity_b, ev.entity_a, ev.impulse, fixed_dt);
-                    }
-                }
-            }
-        }
-
-        if (hooks_.on_post_physics) {
-            hooks_.on_post_physics(*this, fixed_dt);
-        }
-
-        ecs::propagate_transforms(world_);
-        if (config_.enable_particles) {
-            particles_.step(world_, fixed_dt, Vec3(scene_doc_.settings.gravity));
-            ++particle_ticks_this_frame;
-        }
-        if (config_.enable_cloth_hair) {
-            physics::step_world_cloth(world_, &physics_, fixed_dt, Vec3(scene_doc_.settings.gravity),
-                                      cloth_bone_lookup, cloth_bone_index_lookup);
-            physics::step_world_hair(world_, fixed_dt, Vec3(scene_doc_.settings.gravity),
-                                     cloth_bone_lookup, cloth_bone_index_lookup);
-            ++cloth_hair_ticks_this_frame;
-        }
-
-        if (replay_recorder_ && replay_recorder_->is_recording()) {
-            replay_recorder_->record_checkpoint_if_due(tick, simulation_state_hash_context());
-        }
-        if (replay_player_ && replay_player_->is_loaded()) {
-            if (!replay_player_->verify_checkpoint_if_present(tick, simulation_state_hash_context())) {
-                const auto& vr = replay_player_->verify_result();
-                std::string msg = vr.mismatch_reason.empty()
-                    ? ("Replay checkpoint verification failed at tick " + std::to_string(tick))
-                    : vr.mismatch_reason;
-                replay_step_error = make_error(ErrorCode::ValidationError, std::move(msg));
-                input_buffer_.end_fixed_step();
-                return;
-            }
-        }
-
-        input_buffer_.end_fixed_step();
-    });
-    active_fixed_substep_index_ = 0u;
-    physics_.clear_pending_frame_forces();
-
-    if (replay_step_error.has_value()) {
-        if (profiling_frame) {
-            core::Profiler::end_frame();
-        }
-        return std::unexpected(std::move(*replay_step_error));
-    }
-
-    // 4. Variable render update (once per rendered frame)
-    const float vis_dt = clock_.last_scaled_dt();
-    if (plugin_manager_.plugin_count() > 0u) {
-        plugin_manager_.tick_systems(
-            STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE,
-            raw_dt,
-            clock_.sim_time(),
-            clock_.fixed_tick(),
-            static_cast<uint32_t>(world_.alive_count()),
-            this);
-    }
-    if (hooks_.on_variable_update) {
-        hooks_.on_variable_update(*this, raw_dt, clock_.interpolation_alpha());
-    }
-    if (streamer_ && streamer_->is_initialized()) {
-        if (streamer_->sources().empty()) {
-            // Default to primary camera world position if caller hasn't supplied explicit StreamingSources
-            Vec3 cam_pos = Vec3::zero();
-            bool found_cam = false;
-            world_.each<ecs::TransformComponent, ecs::CameraComponent>(
-                [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::CameraComponent& cam) {
-                    if (!found_cam || cam.primary) {
-                        cam_pos = Vec3(tf.position);
-                        found_cam = true;
-                    }
-                });
-            if (found_cam) {
-                streamer_->set_primary_source(cam_pos);
-            }
-        }
-        if (auto sst = streamer_->update(); !sst) {
-            if (profiling_frame) core::Profiler::end_frame();
-            return std::unexpected(sst.error());
-        }
-    }
-    if (ui_ && ui_->is_initialized()) {
-        uint32_t ui_w = std::max(1u, config_.width);
-        uint32_t ui_h = std::max(1u, config_.height);
-        if (config_.enable_renderer && renderer_.is_initialized()) {
-            if (!config_.headless && window_.is_initialized() && window_.width() > 0u && window_.height() > 0u) {
-                ui_w = window_.width();
-                ui_h = window_.height();
-            } else {
-                ui_w = renderer_.config().width;
-                ui_h = renderer_.config().height;
-            }
-        }
-        ui_->update(input_, ui_w, ui_h, vis_dt, raw_dt);
-    }
-    if (anim_) {
-        (void)anim_stepped_in_fixed;
-        anim_->refresh_ik_and_skin_matrices(world_);
-    }
-    ecs::propagate_transforms(world_);
-    if (audio_ && vis_dt > 0.0f) {
-        audio_->update(world_, vis_dt);
-        if (config_.headless) {
-            float mix_scratch[512 * 2]{};
-            audio_->render_frames(mix_scratch, 512);
-        }
-    }
-
-    // 5. Render
-    if (config_.enable_renderer && renderer_.is_initialized()) {
-        const bool has_ui_draws = (ui_ && ui_renderer_ && ui_renderer_->is_initialized() && !ui_->draw_list().empty());
-        if (has_ui_draws) {
-            if (auto st = ui_renderer_->prepare_textures(ui_->draw_list(), &assets_); !st) {
+        // 1. Deferred transactional scene transition boundary (never mid-substep)
+        if (pending_transition_.active) {
+            PendingSceneTransition tr = std::move(pending_transition_);
+            pending_transition_ = {};
+            Status st = tr.has_doc
+                ? load_scene_document_transactional(tr.doc, tr.base_dir, tr.mode, tr.reconcile_opts)
+                : load_scene_transactional(tr.scene_path, tr.mode, tr.reconcile_opts);
+            if (!st) {
                 if (profiling_frame) core::Profiler::end_frame();
                 return std::unexpected(st.error());
             }
-            if (ui_overlay_handle_ == 0u) {
-                ui_overlay_handle_ = renderer_.add_overlay_callback(&EngineRuntime::ui_overlay_callback, this, 0);
+        }
+
+        // 2. Platform & Input polling
+        if (!config_.defer_input_begin_frame) {
+            sim_.input().begin_frame();
+        }
+        if (config_.enable_renderer && !config_.headless && window_.is_initialized()) {
+            window_.poll_events(sim_.input());
+        }
+        if (hooks_.on_frame_input) {
+            hooks_.on_frame_input(*this, raw_dt);
+        }
+        if (config_.quit_on_escape && sim_.input().is_pressed(platform::ActionId::Quit)) {
+            quit_requested_ = true;
+        }
+
+        // 3. Delegate ALL fixed-step & variable simulation directly to canonical SimulationSession
+        SimulationStepCallbacks scbs{};
+        scbs.plugin_host_ptr = this;
+        if (hooks_.on_fixed_update) {
+            scbs.on_fixed_update = [this](float step_dt) {
+                hooks_.on_fixed_update(*this, step_dt);
+            };
+        }
+        if (hooks_.on_post_physics) {
+            scbs.on_post_physics = [this](float fixed_dt) {
+                hooks_.on_post_physics(*this, fixed_dt);
+            };
+        }
+        if (hooks_.on_variable_update) {
+            scbs.on_variable_update = [this](float rdt, float alpha) {
+                hooks_.on_variable_update(*this, rdt, alpha);
+            };
+        }
+        scbs.ui_width = std::max(1u, config_.width);
+        scbs.ui_height = std::max(1u, config_.height);
+        if (config_.enable_renderer && renderer_.is_initialized()) {
+            if (!config_.headless && window_.is_initialized() && window_.width() > 0u && window_.height() > 0u) {
+                scbs.ui_width = window_.width();
+                scbs.ui_height = window_.height();
+            } else {
+                scbs.ui_width = renderer_.config().width;
+                scbs.ui_height = renderer_.config().height;
             }
-        } else if (ui_overlay_handle_ != 0u) {
-            renderer_.remove_overlay_callback(ui_overlay_handle_);
-            ui_overlay_handle_ = 0u;
         }
 
-        if (config_.enable_particles) {
-            renderer_.set_particle_step_params(
-                particle_ticks_this_frame,
-                clock_.fixed_dt_f32(),
-                Vec3(scene_doc_.settings.gravity),
-                &particles_);
-        } else {
-            renderer_.set_particle_step_params(0u, clock_.fixed_dt_f32(), Vec3(scene_doc_.settings.gravity), nullptr);
-        }
-
-        if (config_.enable_cloth_hair) {
-            sync_world_cloth_meshes();
-            render::ClothHairStepParams ch_params{};
-            ch_params.fixed_steps = cloth_hair_ticks_this_frame;
-            ch_params.fixed_dt = clock_.fixed_dt_f32();
-            ch_params.world_gravity = Vec3(scene_doc_.settings.gravity);
-            ch_params.physics_world = &physics_;
-            ch_params.bone_lookup = cloth_bone_lookup;
-            ch_params.bone_index_lookup = cloth_bone_index_lookup;
-            renderer_.set_cloth_hair_step_params(std::move(ch_params));
-        }
-
-        renderer_.set_shader_time(static_cast<float>(clock_.sim_time()));
-        auto rres = renderer_.render_world(world_, assets_);
-        if (config_.defer_input_begin_frame) {
-            input_.begin_frame();
-        }
-        if (!rres) {
+        auto sim_res = sim_.step_frame_simulation(raw_dt, scbs);
+        if (!sim_res) {
             if (profiling_frame) core::Profiler::end_frame();
-            return std::unexpected(rres.error());
+            return std::unexpected(sim_res.error());
         }
-        stats = *rres;
-    } else if (config_.defer_input_begin_frame) {
-        input_.begin_frame();
-    }
+        const SimulationStepStats sim_stats = *sim_res;
 
-    if (profiling_frame) {
-        core::Profiler::record_counter("fixed_ticks", static_cast<double>(particle_ticks_this_frame));
-        if (config_.enable_particles) {
-            core::Profiler::record_counter("particles_alive", static_cast<double>(particles_.stats().particles_alive));
+        // 4. GPU Render & UI overlay presentation
+        if (config_.enable_renderer && renderer_.is_initialized()) {
+            auto* ui_ctx = sim_.ui_context();
+            const bool has_ui_draws = (ui_ctx && ui_renderer_ && ui_renderer_->is_initialized() &&
+                                       !ui_ctx->draw_list().empty());
+            if (has_ui_draws) {
+                if (auto st = ui_renderer_->prepare_textures(ui_ctx->draw_list(), &sim_.assets()); !st) {
+                    if (profiling_frame) core::Profiler::end_frame();
+                    return std::unexpected(st.error());
+                }
+                if (ui_overlay_handle_ == 0u) {
+                    ui_overlay_handle_ = renderer_.add_overlay_callback(&EngineRuntime::ui_overlay_callback, this, 0);
+                }
+            } else if (ui_overlay_handle_ != 0u) {
+                renderer_.remove_overlay_callback(ui_overlay_handle_);
+                ui_overlay_handle_ = 0u;
+            }
+
+            if (config_.enable_particles) {
+                renderer_.set_particle_step_params(
+                    sim_stats.particle_ticks,
+                    sim_.clock().fixed_dt_f32(),
+                    Vec3(sim_.scene_doc().settings.gravity),
+                    &sim_.particles());
+            } else {
+                renderer_.set_particle_step_params(
+                    0u, sim_.clock().fixed_dt_f32(), Vec3(sim_.scene_doc().settings.gravity), nullptr);
+            }
+
+            if (config_.enable_cloth_hair) {
+                sim_.sync_world_cloth_meshes();
+                render::ClothHairStepParams ch_params{};
+                ch_params.fixed_steps = sim_stats.cloth_hair_ticks;
+                ch_params.fixed_dt = sim_.clock().fixed_dt_f32();
+                ch_params.world_gravity = Vec3(sim_.scene_doc().settings.gravity);
+                ch_params.physics_world = &sim_.physics();
+                if (auto* anim = sim_.animation()) {
+                    ch_params.bone_lookup = [this, anim](ecs::Entity sk, std::vector<Mat4>& out_m) {
+                        return anim->compute_entity_joint_world_matrices(sk, sim_.world(), out_m);
+                    };
+                    ch_params.bone_index_lookup = [anim](ecs::Entity sk, std::string_view jn) {
+                        return anim->find_entity_joint_index(sk, jn);
+                    };
+                }
+                renderer_.set_cloth_hair_step_params(std::move(ch_params));
+            }
+
+            renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
+            auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+            if (config_.defer_input_begin_frame) {
+                sim_.input().begin_frame();
+            }
+            if (!rres) {
+                if (profiling_frame) core::Profiler::end_frame();
+                return std::unexpected(rres.error());
+            }
+            stats = *rres;
+        } else if (config_.defer_input_begin_frame) {
+            sim_.input().begin_frame();
         }
-    }
 
-    last_stats_ = stats;
+        if (profiling_frame) {
+            core::Profiler::record_counter("fixed_ticks", static_cast<double>(sim_stats.fixed_ticks_executed));
+            if (config_.enable_particles) {
+                core::Profiler::record_counter("particles_alive",
+                                               static_cast<double>(sim_.particles().stats().particles_alive));
+            }
+        }
+
+        last_stats_ = stats;
     }
 
     if (profiling_frame) {
@@ -4148,7 +3146,7 @@ Status EngineRuntime::run() {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
 
-    const float fixed_dt = clock_.fixed_dt_f32();
+    const float fixed_dt = sim_.clock().fixed_dt_f32();
     const bool has_frame_limit = config_.max_frames > 0;
     uint32_t executed = 0;
     auto prev_tick = std::chrono::steady_clock::now();
@@ -4167,7 +3165,7 @@ Status EngineRuntime::run() {
             frame_dt = std::clamp(
                 std::chrono::duration<float>(now - prev_tick).count(),
                 0.0f,
-                clock_.max_frame_dt());
+                sim_.clock().max_frame_dt());
             prev_tick = now;
         }
 
@@ -4200,109 +3198,6 @@ Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
     return renderer_.dump_ppm(out_path);
 }
 
-scripting::ScriptSystem& EngineRuntime::ensure_scripts() {
-    if (!scripts_) {
-        scripts_ = std::make_unique<scripting::ScriptSystem>();
-        scripting::ScriptSystem::BlueprintRuntimeHooks bph{};
-        bph.on_particle_burst = [this](ecs::Entity target, std::string_view target_name, uint32_t count) -> bool {
-            ecs::Entity e = target;
-            if ((!e.is_valid() || !world_.is_alive(e)) && !target_name.empty()) {
-                if (auto it = entity_map_.entities.find(std::string(target_name)); it != entity_map_.entities.end()) {
-                    e = it->second;
-                }
-            }
-            if (!e.is_valid() || !world_.is_alive(e)) return false;
-            trigger_particle_burst(e, count);
-            return true;
-        };
-        bph.on_set_anim_param = [this](ecs::Entity target, std::string_view param_name, uint8_t param_type, float value) -> bool {
-            if (!anim_ || !target.is_valid() || !world_.is_alive(target)) return false;
-            auto* ag = anim_->get_anim_graph(target);
-            if (!ag) return false;
-            if (param_type == 1u) return ag->set_bool(param_name, value != 0.0f);
-            if (param_type == 2u) return ag->set_int(param_name, static_cast<int32_t>(std::llround(value)));
-            if (param_type == 3u) return ag->set_trigger(param_name);
-            return ag->set_float(param_name, value);
-        };
-        bph.on_spawn_prefab = [this](std::string_view uri, Float3 pos) -> ecs::Entity {
-            if (uri.empty()) return ecs::Entity::null();
-            const std::filesystem::path resolved_path = resolve_uri_path(
-                std::string(uri), scene_base_dir_, assets_.asset_database());
-            std::error_code ec;
-            if (std::filesystem::exists(resolved_path, ec) &&
-                std::filesystem::is_regular_file(resolved_path, ec) &&
-                resolved_path.extension() == ".stprefab") {
-                scene::SceneDocument tmp_doc{};
-                tmp_doc.name = "BlueprintPrefabSpawn";
-                scene::ScenePrefabInstance pinst{};
-                pinst.name = resolved_path.stem().string() + "_bp" + std::to_string(++prefab_spawn_seq_);
-                pinst.prefab_uri = resolved_path.string();
-                pinst.pos = pos;
-                tmp_doc.prefab_instances.push_back(std::move(pinst));
-
-                if (auto staged = scene::StagedScene::stage_document(
-                        tmp_doc, assets_, resolved_path.parent_path(), false); staged) {
-                    const auto& edoc = staged->expanded_document();
-                    const auto& res = staged->resolved_entities();
-                    std::unordered_map<std::string, ecs::Entity> spawned_map;
-                    spawned_map.reserve(edoc.entities.size());
-                    ecs::Entity root = ecs::Entity::null();
-
-                    for (size_t i = 0; i < edoc.entities.size(); ++i) {
-                        const scene::SceneEntity& se = edoc.entities[i];
-                        const ecs::Entity e = world_.create_entity();
-                        scene::StagedScene::apply_entity_components(se, res[i], world_, e, &entity_map_);
-                        spawned_map.emplace(se.name, e);
-                        if (!se.name.empty()) {
-                            entity_map_.entities[se.name] = e;
-                        }
-                        if (!root.is_valid() && se.parent.empty()) {
-                            root = e;
-                        }
-                    }
-                    if (!root.is_valid() && !edoc.entities.empty()) {
-                        root = spawned_map.at(edoc.entities.front().name);
-                    }
-                    for (const scene::SceneEntity& se : edoc.entities) {
-                        if (se.parent.empty()) continue;
-                        auto cit = spawned_map.find(se.name);
-                        auto pit = spawned_map.find(se.parent);
-                        if (cit != spawned_map.end() && pit != spawned_map.end()) {
-                            ecs::attach_child(world_, cit->second, pit->second);
-                        }
-                    }
-                    staged->mark_committed();
-                    ecs::propagate_transforms(world_);
-                    physics_.sync_from_ecs(world_);
-                    return root;
-                }
-            }
-            ecs::Entity e = world_.create_entity();
-            ecs::TransformComponent tf{};
-            tf.position = pos;
-            tf.world_matrix = Mat4::trs(Vec3(pos), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
-            tf.dirty = false;
-            world_.add_component<ecs::TransformComponent>(e, tf);
-            ecs::NameComponent nc{};
-            nc.set_name(uri);
-            world_.add_component<ecs::NameComponent>(e, nc);
-            return e;
-        };
-        scripts_->set_blueprint_hooks(std::move(bph));
-    }
-    return *scripts_;
-}
-
-void EngineRuntime::trigger_particle_burst(ecs::Entity entity, uint32_t count) {
-    if (!config_.enable_particles || count == 0u || !entity.is_valid()) {
-        return;
-    }
-    (void)particles_.trigger_burst(entity, count);
-    if (renderer_.is_initialized()) {
-        renderer_.trigger_particle_burst(entity, count, active_fixed_substep_index_);
-    }
-}
-
 Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_material_graph(
     const scene::MaterialGraph& graph,
     std::string_view debug_name) {
@@ -4329,44 +3224,23 @@ Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_materia
     return compiled;
 }
 
-Result<animation::CompiledAnimGraph> EngineRuntime::compile_and_bind_anim_graph(
-    ecs::Entity entity,
-    const animation::AnimGraph& graph) {
-    if (!anim_) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "AnimationSystem not active"));
-    }
-    const auto* sm = world_.get<ecs::SkinnedMeshComponent>(entity);
-    if (!sm) {
-        return std::unexpected(make_error(ErrorCode::NotFound, "Target entity has no SkinnedMeshComponent"));
-    }
-    const animation::SkinnedMeshAsset* asset = anim_->get_skinned_asset(sm->skeleton_asset_id);
-    if (!asset || asset->skeleton.joints.empty()) {
-        return std::unexpected(make_error(ErrorCode::NotFound, "Skeleton asset not loaded for entity"));
-    }
-    auto compiled = animation::compile_anim_graph(graph, asset->skeleton, asset->clips);
-    if (!compiled) {
-        return std::unexpected(compiled.error());
-    }
-    anim_->bind_compiled_anim_graph(entity, *compiled);
-    return compiled;
-}
-
 void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {
     auto* self = static_cast<EngineRuntime*>(user_data);
-    if (!self || !self->ui_ || !self->ui_renderer_ || !self->ui_renderer_->is_initialized()) {
+    if (!self || !self->sim_.ui_context() || !self->ui_renderer_ || !self->ui_renderer_->is_initialized()) {
         return;
     }
-    if (self->ui_->draw_list().empty()) {
+    const auto& dl = self->sim_.ui_context()->draw_list();
+    if (dl.empty()) {
         return;
     }
     const uint32_t slot = static_cast<uint32_t>(self->renderer_.frame_index() % ui::UiRenderer::kMaxFramesInFlight);
-    (void)self->ui_renderer_->render(ctx, self->ui_->draw_list(), slot);
+    (void)self->ui_renderer_->render(ctx, dl, slot);
 }
 
 void EngineRuntime::shutdown() noexcept {
     detach_world_partition();
 
-    if (has_scene_ && hooks_.on_scene_unloading) {
+    if (sim_.has_scene() && hooks_.on_scene_unloading) {
         hooks_.on_scene_unloading(*this);
     }
 
@@ -4383,156 +3257,29 @@ void EngineRuntime::shutdown() noexcept {
         ui_renderer_->shutdown();
         ui_renderer_.reset();
     }
-    if (ui_) {
-        ui_->shutdown();
-        ui_.reset();
-    }
 
-    if (scripts_) {
-        scripts_->clear();
-        scripts_.reset();
-    }
-    if (audio_) {
-        audio_->set_sound_stimulus_callback(nullptr);
-        audio_->shutdown();
-        audio_.reset();
-    }
-    if (ai_) {
-        plugin_manager_.detach_bt_registry(&ai_->leaf_registry());
-        ai_->shutdown();
-        ai_.reset();
-    }
-    plugin_manager_.unload_all();
-    if (anim_) {
-        anim_->detach_renderer();
-        anim_->shutdown();
-        anim_.reset();
+    // Destroy GPU-attached AnimationSystem buffers BEFORE tearing down Renderer / VkDevice!
+    if (auto* gpu_anim = animation()) {
+        gpu_anim->detach_renderer();
+        gpu_anim->shutdown();
+        sim_.anim_storage().reset();
     }
     if (renderer_.is_initialized()) {
         renderer_.clear_overlay_callbacks();
         renderer_.shutdown();
     }
 
-    sequence_player_.unload(&world_);
-    sequence_event_callback_ = nullptr;
-    sequence_base_dir_.clear();
-    particles_.clear();
-    physics_.clear();
-    world_.clear();
-    assets_.clear();
-    if (using_owned_asset_db_) {
-        assets_.set_asset_database(nullptr);
-        owned_asset_db_.clear();
-        using_owned_asset_db_ = false;
-    }
+    sim_.shutdown();
 
     if (window_.is_initialized()) {
         window_.shutdown();
     }
 
-    job_system_.reset();
-
-    scene_doc_ = scene::SceneDocument{};
-    entity_map_ = scene::EntityMap{};
-    scene_path_.clear();
-    scene_base_dir_.clear();
     pending_transition_ = PendingSceneTransition{};
-    active_scene_hash_ = 0ULL;
-    clock_.reset();
-    input_buffer_.clear();
-    replay_recorder_ = nullptr;
-    replay_player_ = nullptr;
-    replay_playback_active_ = false;
     last_stats_ = render::FrameStats{};
     hooks_ = RuntimeHooks{};
-    has_scene_ = false;
     quit_requested_ = false;
     initialized_ = false;
-}
-
-void EngineRuntime::wire_sequence_callbacks() {
-    SequenceCueCallbacks cbs{};
-
-    cbs.on_anim_cue = [this](const scene::AnimCueKey& cue, ecs::Entity target) {
-        if (!anim_ || !target.is_valid() || !world_.is_alive(target)) {
-            return;
-        }
-        if (auto* ag = anim_->get_anim_graph(target)) {
-            if (!cue.state_name.empty()) {
-                (void)ag->set_active_state(cue.state_name);
-            }
-            if (cue.trigger_param && !cue.param_name.empty()) {
-                (void)ag->set_trigger(cue.param_name);
-            } else if (cue.has_param && !cue.param_name.empty()) {
-                (void)ag->set_float(cue.param_name, cue.param_value);
-            }
-        }
-        if (cue.has_clip) {
-            if (auto* sm = world_.get<ecs::SkinnedMeshComponent>(target)) {
-                sm->active_clip_index = cue.clip_index;
-                sm->time_sec = 0.0f;
-                sm->playing = true;
-            }
-            if (auto* lyr = anim_->get_layer(target, 0u)) {
-                lyr->clip_index = cue.clip_index;
-                lyr->time_sec = 0.0f;
-                lyr->playing = true;
-            }
-        }
-    };
-
-    cbs.on_audio_cue = [this](const scene::AudioCueKey& cue, ecs::Entity /*target*/, Vec3 resolved_pos) {
-        if (!audio_ || !audio_->is_initialized() || cue.clip_uri.empty()) {
-            return;
-        }
-        audio::ClipId cid = 0u;
-        if (auto existing = audio_->find_clip_id(cue.clip_uri)) {
-            cid = *existing;
-        } else if (!cue.clip_uri.starts_with("proc://")) {
-            std::filesystem::path p;
-            std::error_code ec;
-            if (!sequence_base_dir_.empty()) {
-                const std::filesystem::path seq_rel = resolve_uri_path(
-                    cue.clip_uri, sequence_base_dir_, assets_.asset_database());
-                if (std::filesystem::exists(seq_rel, ec) && !ec) {
-                    p = seq_rel;
-                }
-            }
-            if (p.empty()) {
-                p = resolve_uri_path(cue.clip_uri, scene_base_dir_, assets_.asset_database());
-            }
-            if (auto clip_res = audio::load_audio_clip(p.string())) {
-                cid = audio_->register_clip(cue.clip_uri, std::move(*clip_res));
-            }
-        }
-        if (cid != 0u) {
-            (void)audio_->play_clip(
-                cid, cue.volume, cue.pitch, false, cue.spatial,
-                resolved_pos, Vec3::zero(), cue.min_distance, cue.max_distance);
-        }
-    };
-
-    cbs.on_particle_cue = [this](const scene::ParticleCueKey& cue, ecs::Entity target) {
-        if (!config_.enable_particles || !target.is_valid() || !world_.is_alive(target)) {
-            return;
-        }
-        if (cue.set_enabled) {
-            if (auto* pe = world_.get<ecs::ParticleEmitterComponent>(target)) {
-                pe->enabled = cue.enabled_value;
-            }
-        }
-        if (cue.burst_count > 0u) {
-            trigger_particle_burst(target, cue.burst_count);
-        }
-    };
-
-    cbs.on_event_cue = [this](const scene::EventCueKey& cue) {
-        if (sequence_event_callback_) {
-            sequence_event_callback_(cue);
-        }
-    };
-
-    sequence_player_.set_callbacks(std::move(cbs));
 }
 
 Status EngineRuntime::load_sequence(const std::filesystem::path& seq_path,
@@ -4540,20 +3287,7 @@ Status EngineRuntime::load_sequence(const std::filesystem::path& seq_path,
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    auto doc_res = scene::load_stseq(seq_path);
-    if (!doc_res) {
-        return std::unexpected(doc_res.error());
-    }
-    if (source_uri.empty()) {
-        source_uri = seq_path.generic_string();
-    }
-    Status st = sequence_player_.load(*doc_res, std::move(source_uri), &world_);
-    if (!st) {
-        return st;
-    }
-    sequence_base_dir_ = seq_path.parent_path();
-    wire_sequence_callbacks();
-    return {};
+    return sim_.load_sequence(seq_path, std::move(source_uri));
 }
 
 Status EngineRuntime::load_sequence_document(const scene::SequenceDocument& doc,
@@ -4561,70 +3295,21 @@ Status EngineRuntime::load_sequence_document(const scene::SequenceDocument& doc,
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    std::filesystem::path next_base_dir = scene_base_dir_;
-    if (!source_uri.empty()) {
-        const std::filesystem::path resolved = resolve_uri_path(
-            source_uri, scene_base_dir_, assets_.asset_database());
-        next_base_dir = resolved.has_parent_path() ? resolved.parent_path() : scene_base_dir_;
-    }
-    Status st = sequence_player_.load(doc, std::move(source_uri), &world_);
-    if (!st) {
-        return st;
-    }
-    sequence_base_dir_ = std::move(next_base_dir);
-    wire_sequence_callbacks();
-    return {};
+    return sim_.load_sequence_document(doc, std::move(source_uri));
 }
 
 Status EngineRuntime::play_sequence(bool restart_from_zero) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    wire_sequence_callbacks();
-    Status st = sequence_player_.play(world_, entity_map_, restart_from_zero);
-    if (st) {
-        ecs::propagate_transforms(world_);
-    }
-    return st;
-}
-
-void EngineRuntime::stop_sequence() noexcept {
-    sequence_player_.stop(world_);
-    ecs::propagate_transforms(world_);
+    return sim_.play_sequence(restart_from_zero);
 }
 
 Status EngineRuntime::seek_sequence(float time_sec, bool fire_cues) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
-    wire_sequence_callbacks();
-    Status st = sequence_player_.seek(time_sec, world_, entity_map_, fire_cues, true);
-    if (st) {
-        ecs::propagate_transforms(world_);
-    }
-    return st;
-}
-
-Result<plugin::LoadedPluginInfo> EngineRuntime::load_plugin(const std::filesystem::path& library_path) {
-    auto res = plugin_manager_.load_plugin(library_path);
-    if (res && ai_) {
-        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
-    }
-    return res;
-}
-
-Status EngineRuntime::unload_plugin(std::string_view plugin_name) {
-    return plugin_manager_.unload_plugin(plugin_name);
-}
-
-Result<plugin::LoadedPluginInfo> EngineRuntime::reload_plugin(
-    std::string_view plugin_name,
-    const std::filesystem::path& new_library_path) {
-    auto res = plugin_manager_.reload_plugin(plugin_name, new_library_path);
-    if (res && ai_) {
-        plugin_manager_.attach_bt_registry(&ai_->leaf_registry());
-    }
-    return res;
+    return sim_.seek_sequence(time_sec, fire_cues);
 }
 
 } // namespace stratum::runtime

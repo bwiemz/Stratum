@@ -17,6 +17,8 @@
 #include "stratum/nav/pathfinder.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/physics/character_controller.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/physics/narrowphase.hpp"
 #include "stratum/physics/physics_world.hpp"
@@ -42,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -3305,6 +3308,7 @@ scene "Rank7Arena" {
         stratum::runtime::RuntimeConfig cfg{};
         cfg.headless = true;
         cfg.enable_renderer = false;
+        cfg.auto_step_character_controllers = false;
         cfg.scene_path = scene_path;
 
         stratum::ecs::Entity player_ent = stratum::ecs::Entity::null();
@@ -4072,6 +4076,7 @@ scene "Rank9HudArena" {
         cfg.height = 480;
         cfg.scene_path = scene_path;
         cfg.defer_input_begin_frame = true;
+        cfg.auto_step_character_controllers = false;
 
         stratum::physics::CharacterController cc;
         stratum::ecs::Entity player_e = stratum::ecs::Entity::null();
@@ -4285,6 +4290,7 @@ scene "Rank9HudArena" {
         cfg.headless = true;
         cfg.enable_renderer = false;
         cfg.enable_ui = true;
+        cfg.auto_step_character_controllers = false;
         cfg.scene_path = scene_path;
 
         stratum::physics::CharacterController cc;
@@ -9114,6 +9120,801 @@ scene "GpuRank3Scene" {
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank6_three_way_simulation_parity_rich_scene_mcp_editor_runtime) {
+    using namespace stratum;
+    using namespace stratum::runtime;
+    using stratum::scene::JsonValue;
+
+    TempDir tmp("r6_3way_rich");
+    const fs::path scene_path = tmp.path / "scenes" / "rich_3way.stscene";
+    const fs::path seq_path = tmp.path / "sequences" / "opening.stseq";
+    fs::create_directories(tmp.path / "assets");
+    fs::create_directories(tmp.path / "animations");
+    fs::create_directories(tmp.path / "scripts");
+    fs::create_directories(tmp.path / "ai");
+    fs::create_directories(tmp.path / "sequences");
+    fs::create_directories(tmp.path / "scenes");
+
+    // Self-contained rigged 2-bone glTF 2.0 (Idle + Run clips with root translation & upper rotation)
+    auto build_rigged_gltf = []() -> std::string {
+        std::vector<uint8_t> bin;
+        auto append_bytes = [&](const void* ptr, size_t sz) -> size_t {
+            const size_t off = bin.size();
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            bin.insert(bin.end(), b, b + sz);
+            return off;
+        };
+        auto b64 = [](const std::vector<uint8_t>& data) -> std::string {
+            static constexpr char kChars[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            size_t i = 0;
+            while (i < data.size()) {
+                const uint32_t b0 = data[i++];
+                const bool has1 = i < data.size();
+                const uint32_t b1 = has1 ? data[i++] : 0u;
+                const bool has2 = i < data.size();
+                const uint32_t b2 = has2 ? data[i++] : 0u;
+                const uint32_t t = (b0 << 16) | (b1 << 8) | b2;
+                out.push_back(kChars[(t >> 18) & 0x3Fu]);
+                out.push_back(kChars[(t >> 12) & 0x3Fu]);
+                out.push_back(has1 ? kChars[(t >> 6) & 0x3Fu] : '=');
+                out.push_back(has2 ? kChars[t & 0x3Fu] : '=');
+            }
+            return out;
+        };
+        const float pos[12] = {-0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 2.0f, 0.0f, -0.5f, 2.0f, 0.0f};
+        const float norm[12] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+        const uint8_t j0[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
+        const float w0[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0.5f, 0.5f, 0, 0};
+        const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        const Mat4 ibm0 = Mat4::identity();
+        const Mat4 ibm1 = Mat4::trs(Vec3(0.0f, -1.0f, 0.0f), Quat::identity(), Vec3(1.0f, 1.0f, 1.0f));
+        float ibms[32]{};
+        std::memcpy(ibms, &ibm0.cols[0].x, 16 * sizeof(float));
+        std::memcpy(ibms + 16, &ibm1.cols[0].x, 16 * sizeof(float));
+        const float times[2] = {0.0f, 1.0f};
+        const Quat qid = Quat::identity();
+        const Quat q90 = Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), std::numbers::pi_v<float> * 0.5f);
+        const float idle_r[8] = {qid.x, qid.y, qid.z, qid.w, qid.x, qid.y, qid.z, qid.w};
+        const float run_r[8] = {qid.x, qid.y, qid.z, qid.w, q90.x, q90.y, q90.z, q90.w};
+        const float run_t[6] = {0.0f, 0.0f, 0.0f, 1.2f, 0.0f, 0.0f};
+        const size_t o_pos = append_bytes(pos, sizeof(pos));
+        const size_t o_nrm = append_bytes(norm, sizeof(norm));
+        const size_t o_j = append_bytes(j0, sizeof(j0));
+        const size_t o_w = append_bytes(w0, sizeof(w0));
+        const size_t o_i = append_bytes(idx, sizeof(idx));
+        while (bin.size() % 4u != 0u) bin.push_back(0u);
+        const size_t o_ibm = append_bytes(ibms, sizeof(ibms));
+        const size_t o_t = append_bytes(times, sizeof(times));
+        const size_t o_ir = append_bytes(idle_r, sizeof(idle_r));
+        const size_t o_rr = append_bytes(run_r, sizeof(run_r));
+        const size_t o_rt = append_bytes(run_t, sizeof(run_t));
+        const std::string uri = "data:application/octet-stream;base64," + b64(bin);
+        return std::string(R"({"asset":{"version":"2.0"},"buffers":[{"uri":")") + uri +
+            R"(","byteLength":)" + std::to_string(bin.size()) + R"(}],"bufferViews":[)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_pos) + R"(,"byteLength":48},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_nrm) + R"(,"byteLength":48},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_j) + R"(,"byteLength":16},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_w) + R"(,"byteLength":64},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_i) + R"(,"byteLength":12},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_ibm) + R"(,"byteLength":128},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_t) + R"(,"byteLength":8},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_ir) + R"(,"byteLength":32},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_rr) + R"(,"byteLength":32},)" +
+            R"({"buffer":0,"byteOffset":)" + std::to_string(o_rt) + R"(,"byteLength":24}],"accessors":[)" +
+            R"({"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},)" +
+            R"({"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},)" +
+            R"({"bufferView":2,"componentType":5121,"count":4,"type":"VEC4"},)" +
+            R"({"bufferView":3,"componentType":5126,"count":4,"type":"VEC4"},)" +
+            R"({"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"},)" +
+            R"({"bufferView":5,"componentType":5126,"count":2,"type":"MAT4"},)" +
+            R"({"bufferView":6,"componentType":5126,"count":2,"type":"SCALAR"},)" +
+            R"({"bufferView":7,"componentType":5126,"count":2,"type":"VEC4"},)" +
+            R"({"bufferView":8,"componentType":5126,"count":2,"type":"VEC4"},)" +
+            R"({"bufferView":9,"componentType":5126,"count":2,"type":"VEC3"}],"nodes":[)" +
+            R"({"name":"Root","children":[1]},{"name":"Upper","translation":[0,1,0]},{"name":"Mesh","mesh":0,"skin":0}],)" +
+            R"("skins":[{"name":"Rig","inverseBindMatrices":5,"joints":[0,1]}],)" +
+            R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3},"indices":4}]}],)" +
+            R"("animations":[{"name":"Idle","channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}],"samplers":[{"input":6,"interpolation":"LINEAR","output":7}]},)" +
+            R"({"name":"Run","channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}},{"sampler":1,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":6,"interpolation":"LINEAR","output":8},{"input":6,"interpolation":"LINEAR","output":9}]}]})";
+    };
+
+    write_file_text(tmp.path / "assets" / "hero.gltf", build_rigged_gltf());
+    write_file_text(tmp.path / "animations" / "hero.stanim", R"stanim(
+anim_graph "ParityHeroGraph3Way" {
+  version: 1
+  param "alert" Float = 0.0
+  node 1 "RunClip" { kind: ClipSample, pos: [20, 40], clip: "Run", speed: 1.0, looping: true }
+  node 2 "RunState" { kind: State, pos: [200, 40], entry: true }
+  node 3 "StepEvents" {
+    kind: EventEmit, pos: [380, 40]
+    event: ["Run", 0.25, true, "footstep_l", 1.0]
+    event: ["Run", 0.75, true, "footstep_r", 1.0]
+  }
+  node 4 "RootMotionNode" {
+    kind: RootMotion, pos: [560, 40]
+    root_bone: "Root", extract_xz: true, extract_y: false, extract_yaw: false, zero_extracted: true
+  }
+  node 5 "Out" { kind: OutputPose, pos: [740, 40] }
+  link 1.pose -> 2.pose
+  link 2.pose -> 3.pose
+  link 3.pose -> 4.pose
+  link 4.pose -> 5.pose
+}
+)stanim");
+    write_file_text(tmp.path / "scripts" / "mover.stscript", R"stscript(
+var ticks = 0.0
+var right_ticks = 0.0
+var jump_presses = 0.0
+on_update {
+  ticks = ticks + 1.0
+  add_pos(0.4 * dt, 0.0, 0.0)
+}
+on_action_held("MoveRight") {
+  right_ticks = right_ticks + 1.0
+  add_pos(1.8 * dt, 0.0, 0.0)
+}
+on_action("Jump") {
+  jump_presses = jump_presses + 1.0
+  add_pos(0.0, 1.0, 0.0)
+}
+)stscript");
+    write_file_text(tmp.path / "scripts" / "portal_pedestal.stbp", R"stbp(
+blueprint "ParityPortalPedestal3Way" version 1 {
+  var Float charge = 0
+  var Bool unlocked = false
+  var Float ticks = 0
+  node 1 OnUpdate @(20, 40) { title "On Update" }
+  node 2 Sequence @(200, 40) { title "Seq" }
+  node 3 GetVar @(20, 180) { title "Get ticks" str "ticks" }
+  node 4 FloatMath @(180, 180) { title "ticks+1" op "add" in b = Float(1) }
+  node 5 SetVar @(360, 60) { title "Set ticks" str "ticks" }
+  node 6 GetVar @(20, 260) { title "Get charge" str "charge" }
+  node 7 FloatMath @(180, 260) { title "dt*1.25" op "mul" in b = Float(1.25) }
+  node 8 FloatMath @(340, 260) { title "charge+d" op "add" }
+  node 9 Clamp @(500, 260) { title "Clamp" in min = Float(0) in max = Float(1) }
+  node 10 SetVar @(520, 60) { title "Set charge" str "charge" }
+  node 11 GetVar @(20, 360) { title "Read charge" str "charge" }
+  node 12 Lerp @(180, 360) { title "Y Lerp" in a = Float(0.8) in b = Float(2.0) }
+  node 13 MakeVec3 @(340, 360) { title "Pos" in x = Float(5.0) in z = Float(-2.0) }
+  node 14 SetPosition @(520, 180) { title "Elevate" }
+  node 15 Compare @(180, 460) { title "charge>=0.5" op "ge" in b = Float(0.5) }
+  node 16 Branch @(340, 460) { title "Charged?" }
+  node 17 DoOnce @(500, 460) { title "Once" }
+  node 18 SetVar @(660, 420) { title "Unlock" str "unlocked" in value = Bool(true) }
+  node 19 TriggerParticleBurst @(660, 520) { title "Burst" str "SparksVfx" int 24 }
+  exec 1.exec -> 2.exec
+  exec 2.then_0 -> 5.exec
+  exec 5.exec -> 10.exec
+  exec 2.then_1 -> 14.exec
+  exec 2.then_2 -> 16.exec
+  exec 16.true -> 17.exec
+  exec 17.completed -> 18.exec
+  exec 18.exec -> 19.exec
+  data 3.value -> 4.a
+  data 4.result -> 5.value
+  data 1.dt -> 7.a
+  data 6.value -> 8.a
+  data 7.result -> 8.b
+  data 8.result -> 9.value
+  data 9.result -> 10.value
+  data 11.value -> 12.alpha
+  data 12.result -> 13.y
+  data 13.vec -> 14.pos
+  data 11.value -> 15.a
+  data 15.result -> 16.cond
+}
+)stbp");
+    write_file_text(tmp.path / "ai" / "guard.stbt", R"stbt(
+behavior_tree "ParityGuardBt3Way" {
+  version: 1
+  root: 1
+  node 1 "Root" { kind: Selector, children: [2, 6] }
+  node 2 "HasHeard" { kind: Condition, children: [3], key: "has_target", op: ==, value: Bool true }
+  node 3 "Investigate" { kind: Sequence, children: [4, 5] }
+  node 4 "SetInvestigate" { kind: SetBlackboard, key: "mode", value: String "investigate" }
+  node 5 "MoveToSound" { kind: MoveTo, target_key: "target_pos", target_pos: [0.0, 0.0, 0.0], arrival_tolerance: 0.5, speed_scale: 1.0 }
+  node 6 "IdlePatrol" { kind: SetBlackboard, key: "mode", value: String "patrol" }
+}
+)stbt");
+    write_file_text(seq_path, R"stseq(
+sequence "RichParityOpening3Way" {
+  version: 1
+  duration: 1.5
+  loop: false
+  transform_track "MovingDeck" {
+    key { time: 0.0, pos: [0.0, 0.5, -4.0], rot: [0, 0, 0], scale: [2.0, 0.25, 2.0], visible: true, easing: "linear" }
+    key { time: 1.0, pos: [3.0, 1.5, -4.0], rot: [0, 45, 0], scale: [2.0, 0.25, 2.0], visible: true, easing: "smoothstep" }
+    key { time: 1.5, pos: [4.5, 1.5, -4.0], rot: [0, 90, 0], scale: [2.0, 0.25, 2.0], visible: true, easing: "linear" }
+  }
+  anim_cues { cue { time: 0.25, target: "Hero", param: "alert", value: 0.85 } }
+  particle_cues { cue { time: 0.20, target: "SparksVfx", burst: 16 } }
+  event_cues {
+    cue { time: 0.0, name: "seq_begin", payload: "start" }
+    cue { time: 0.5, name: "seq_mid", payload: "mid" }
+  }
+}
+)stseq");
+    write_file_text(scene_path, R"stscene(
+scene "Rank6Rich3WayScene" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.14, 0.16, 0.20],
+    intro_sequence: "../sequences/opening.stseq"
+  }
+  camera "MainCamera" { pos: [0.0, 5.0, 12.0], look_at: [0.0, 1.0, 0.0], fov: 56, near: 0.1, far: 200, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.90], intensity: 2.5 }
+  entity "Floor" {
+    pos: [0, 0, 0], scale: [30, 1, 30]
+    mesh: "proc://plane"
+    physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.2, friction: 0.8, collision_layer: 1, collision_mask: 15 }
+  }
+  entity "Crate" {
+    pos: [-2.0, 1.5, 1.5], scale: [0.8, 0.8, 0.8]
+    mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.5, shape: box, half_extents: [0.4, 0.4, 0.4], restitution: 0.25, friction: 0.35, collision_layer: 1, collision_mask: 15 }
+  }
+  entity "Orb" {
+    pos: [1.5, 3.0, 1.5], scale: [0.6, 0.6, 0.6]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.3, restitution: 0.55, friction: 0.2, collision_layer: 1, collision_mask: 15 }
+  }
+  entity "GoalGate" {
+    pos: [2.2, 1.0, 0.0], scale: [0.8, 2.0, 2.0]
+    mesh: "proc://cube"
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.4, 1.0, 1.0], collision_layer: 4, collision_mask: 2, is_trigger: true }
+  }
+  entity "Hero" {
+    pos: [-1.0, 0.92, 0.0]
+    character_controller: { radius: 0.35, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 5 }
+    skeleton: { uri: "../assets/hero.gltf", anim_graph: "../animations/hero.stanim", clip: 1, speed: 1.0, playing: true, looping: true }
+  }
+  entity "MovingDeck" {
+    pos: [0.0, 0.5, -4.0], scale: [2.0, 0.25, 2.0]
+    mesh: "proc://cube"
+    physics: { body: kinematic, mass: 0, shape: box, half_extents: [1.0, 0.125, 1.0] }
+  }
+  entity "MoverScript" {
+    pos: [0.0, 1.0, -1.5], scale: [0.5, 0.5, 0.5]
+    mesh: "proc://cube"
+    script: { uri: "../scripts/mover.stscript", kind: "vm", enabled: true }
+  }
+  entity "PortalPedestal" {
+    pos: [5.0, 0.8, -2.0], scale: [0.7, 1.2, 0.7]
+    mesh: "proc://cube"
+    script: { uri: "../scripts/portal_pedestal.stbp", kind: "blueprint", enabled: true }
+  }
+  entity "AlarmBeacon" {
+    pos: [4.0, 0.5, 3.0], scale: [0.4, 0.4, 0.4]
+    mesh: "proc://sphere"
+    audio: { uri: "audio://sine/440", volume: 0.9, looping: true, spatial: true, playing: true, min_distance: 1.0, max_distance: 25.0 }
+  }
+  entity "Guard" {
+    pos: [-3.0, 0.5, 3.0], scale: [0.7, 1.0, 0.7]
+    mesh: "proc://capsule"
+    nav_agent: { radius: 0.35, height: 1.8, max_speed: 3.5, max_acceleration: 14.0, target: [4.0, 0.0, 3.0] }
+    ai_agent: { behavior_tree: "../ai/guard.stbt", sight_range: 1.0, fov_deg: 90.0, eye_height: 0.8, hearing_range: 20.0, hearing_threshold: 0.05, memory_duration: 6.0, patrol_a: [-3.0, 0.0, 3.0], patrol_b: [0.0, 0.0, 3.0] }
+  }
+  entity "SparksVfx" {
+    pos: [0.0, 1.2, 0.0]
+    particle_emitter: {
+      seed: 1337, max_particles: 160, spawn_rate: 45,
+      lifetime_min: 0.35, lifetime_max: 0.70,
+      shape: sphere, shape_radius: 0.25, emit_direction: [0, 1, 0],
+      speed_min: 1.0, speed_max: 2.5, gravity_scale: 0.25, drag: 0.2,
+      space: world, blend_mode: additive
+    }
+  }
+  entity "BannerCloth" {
+    pos: [-4.0, 2.5, -2.5]
+    cloth: {
+      cols: 5, rows: 5, width: 1.0, height: 1.5, bottom_width: 1.0,
+      pin_mode: top_edge, wind_velocity: [3.2, 0.1, 0.4], wind_turbulence: 0.5,
+      enable_self_collision: false, enable_tearing: false, use_gpu_compute: false
+    }
+  }
+  entity "HeroHair" {
+    pos: [-4.0, 1.8, 0.5]
+    hair: {
+      guide_strand_count: 6, points_per_strand: 5, child_strands_per_guide: 2,
+      spline_subdivisions: 1, strand_length: 0.5, use_gpu_compute: false
+    }
+  }
+}
+)stscene");
+
+    constexpr std::array<uint32_t, 4> kCp = {10u, 30u, 60u, 120u};
+    std::array<uint64_t, 4> mcp_h{};
+    std::array<uint64_t, 4> editor_h{};
+    std::array<uint64_t, 4> rt60_h{};
+    std::array<uint64_t, 4> rt30_h{};
+
+    auto make_drives = [](bool impulse) -> std::vector<SimulationEntityDrive> {
+        SimulationEntityDrive hero{};
+        hero.entity = "Hero";
+        hero.has_move_vel = true;
+        hero.move_vel = Float3{2.4f, -0.5f, 0.0f};
+        SimulationEntityDrive crate{};
+        crate.entity = "Crate";
+        crate.has_force = true;
+        crate.force = Float3{15.0f, 0.0f, 0.0f};
+        if (impulse) {
+            crate.has_impulse = true;
+            crate.impulse = Float3{0.0f, 2.0f, 0.0f};
+        }
+        return {hero, crate};
+    };
+
+    // Surface 1: MCP AuthoringSession
+    {
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        JsonValue play_args = JsonValue::make_object();
+        play_args.set("sequence", "../sequences/opening.stseq");
+        play_args.set("play_sequence", true);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", play_args).has_value());
+
+        uint32_t prev = 0u;
+        for (size_t ci = 0; ci < kCp.size(); ++ci) {
+            const uint32_t delta = kCp[ci] - prev;
+            const bool hold_r = (kCp[ci] <= 60u);
+            auto pa = scene::parse_json(std::string(R"({"ticks":)") + std::to_string(delta) +
+                R"(,"inputs":[{"action":"MoveRight","pressed":)" + (hold_r ? "true" : "false") +
+                R"(},{"action":"Jump","pressed":)" + (hold_r ? "true" : "false") +
+                R"(},{"entity":"Hero","move_vel":[2.4,-0.5,0.0]},{"entity":"Crate","force":[15.0,0.0,0.0])" +
+                (ci == 0u ? R"(,"impulse":[0.0,2.0,0.0])" : "") + R"(}]})");
+            STRATUM_EXPECT_TRUE(pa.has_value());
+            auto sr = sess.call_tool("runtime.step", *pa);
+            STRATUM_EXPECT_TRUE(sr.has_value());
+            if (sr) {
+                mcp_h[ci] = std::stoull(sr->find("state_hash")->string_val, nullptr, 16);
+                STRATUM_EXPECT_NE(mcp_h[ci], 0ULL);
+            }
+            prev = kCp[ci];
+        }
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", *scene::parse_json(R"({"stop":true})")).has_value());
+        sess.shutdown();
+    }
+
+    // Surface 2: EditorApp Play mode (Vulkan renderer active; Edit orbit + pre-Play frames MUST NOT leak!)
+    {
+        editor::EditorApp app;
+        editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 320;
+        ecfg.height = 180;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        // Mutate Edit orbit camera & step Edit frames before Play to prove strict isolation!
+        app.viewport().yaw = 1.25f;
+        app.viewport().pitch = -0.45f;
+        app.viewport().distance = 19.0f;
+        for (int ef = 0; ef < 3; ++ef) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        const float pre_play_yaw = app.viewport().yaw;
+        const float pre_play_pitch = app.viewport().pitch;
+        const scene::SceneDocument pre_play_doc = app.scene_doc();
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.open_sequence_from_scene().has_value());
+        STRATUM_EXPECT_TRUE(app.play_sequence(true).has_value());
+
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < 120u; ++f) {
+            app.input().inject_action(platform::ActionId::MoveRight, f < 60u);
+            app.input().inject_action(platform::ActionId::Jump, f < 60u);
+            app.runtime().sim_session().set_entity_drives(make_drives(f == 0u));
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            app.runtime().sim_session().clear_entity_drives();
+            if (next_cp < kCp.size() && app.runtime().clock().fixed_tick() == kCp[next_cp]) {
+                editor_h[next_cp] = app.runtime().compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+
+        // Stop Play restores exact pre-Play scene, ECS positions, and Edit orbit camera!
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, pre_play_yaw, 1e-5f);
+        STRATUM_EXPECT_NEAR(app.viewport().pitch, pre_play_pitch, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        const ecs::Entity restored_crate = app.entity_map().entities.at("Crate");
+        STRATUM_EXPECT_NEAR(app.world().get<ecs::TransformComponent>(restored_crate)->position.x, -2.0f, 1e-4f);
+        app.shutdown();
+    }
+
+    // Surface 3: Standalone EngineRuntime (Vulkan renderer active, both 60 FPS and 30 FPS!)
+    auto run_standalone = [&](uint32_t fps, std::array<uint64_t, 4>& out_h) {
+        EngineRuntime rt;
+        RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.enable_audio = true;
+        rcfg.headless_audio = true;
+        rcfg.enable_cloth_hair = true;
+        rcfg.enable_particles = true;
+        rcfg.enable_animation = true;
+        rcfg.enable_ai = true;
+        rcfg.enable_scripts = true;
+        rcfg.defer_input_begin_frame = true;
+        rcfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path, "../sequences/opening.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+
+        const float raw_dt = 1.0f / static_cast<float>(fps);
+        const uint32_t total_frames = fps * 2u;
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < total_frames; ++f) {
+            const uint64_t cur_tick = rt.clock().fixed_tick();
+            rt.input().inject_action(platform::ActionId::MoveRight, cur_tick < 60ULL);
+            rt.input().inject_action(platform::ActionId::Jump, cur_tick < 60ULL);
+            rt.sim_session().set_entity_drives(make_drives(cur_tick == 0ULL));
+            STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            rt.sim_session().clear_entity_drives();
+            if (next_cp < kCp.size() && rt.clock().fixed_tick() == kCp[next_cp]) {
+                out_h[next_cp] = rt.compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 120ULL);
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        rt.shutdown();
+    };
+
+    run_standalone(60u, rt60_h);
+    run_standalone(30u, rt30_h);
+
+    for (size_t ci = 0; ci < kCp.size(); ++ci) {
+        STRATUM_EXPECT_EQ(editor_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt60_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt30_h[ci], mcp_h[ci]);
+    }
+    STRATUM_EXPECT_NE(mcp_h[0], mcp_h[1]);
+    STRATUM_EXPECT_NE(mcp_h[1], mcp_h[2]);
+    STRATUM_EXPECT_NE(mcp_h[2], mcp_h[3]);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank6_three_way_simulation_parity_citadel_scene) {
+    using namespace stratum;
+    using namespace stratum::runtime;
+    using stratum::scene::JsonValue;
+
+    const fs::path citadel_root = fs::path(STRATUM_SOURCE_DIR) / "samples" / "stratum_demo";
+    const fs::path scene_path = citadel_root / "scenes" / "citadel.stscene";
+    const fs::path seq_path = citadel_root / "sequences" / "citadel_intro.stseq";
+    STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+    STRATUM_EXPECT_TRUE(fs::exists(seq_path));
+
+    constexpr std::array<uint32_t, 4> kCp = {10u, 30u, 60u, 120u};
+    std::array<uint64_t, 4> mcp_h{};
+    std::array<uint64_t, 4> editor_h{};
+    std::array<uint64_t, 4> rt60_h{};
+    std::array<uint64_t, 4> rt30_h{};
+
+    auto make_drives = []() -> std::vector<SimulationEntityDrive> {
+        SimulationEntityDrive p{};
+        p.entity = "Player";
+        p.has_move_vel = true;
+        p.move_vel = Float3{1.8f, -0.5f, 0.0f};
+        SimulationEntityDrive orb{};
+        orb.entity = "PhysicsOrb";
+        orb.has_force = true;
+        orb.force = Float3{12.0f, 0.0f, 0.0f};
+        return {p, orb};
+    };
+
+    // Surface 1: MCP AuthoringSession
+    {
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig cfg{};
+        cfg.project_dir = citadel_root;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        JsonValue play_args = JsonValue::make_object();
+        play_args.set("sequence", "../sequences/citadel_intro.stseq");
+        play_args.set("play_sequence", true);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", play_args).has_value());
+
+        uint32_t prev = 0u;
+        for (size_t ci = 0; ci < kCp.size(); ++ci) {
+            const uint32_t delta = kCp[ci] - prev;
+            auto pa = scene::parse_json(std::string(R"({"ticks":)") + std::to_string(delta) +
+                R"(,"inputs":[{"entity":"Player","move_vel":[1.8,-0.5,0.0]},{"entity":"PhysicsOrb","force":[12.0,0.0,0.0]}]})");
+            STRATUM_EXPECT_TRUE(pa.has_value());
+            auto sr = sess.call_tool("runtime.step", *pa);
+            STRATUM_EXPECT_TRUE(sr.has_value());
+            if (sr) {
+                mcp_h[ci] = std::stoull(sr->find("state_hash")->string_val, nullptr, 16);
+                STRATUM_EXPECT_NE(mcp_h[ci], 0ULL);
+            }
+            prev = kCp[ci];
+        }
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", *scene::parse_json(R"({"stop":true})")).has_value());
+        sess.shutdown();
+    }
+
+    // Surface 2: EditorApp Play mode on real Citadel scene (Vulkan active)
+    {
+        editor::EditorApp app;
+        editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 320;
+        ecfg.height = 180;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        app.viewport().yaw = 0.9f;
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.open_sequence_from_scene().has_value());
+        STRATUM_EXPECT_TRUE(app.play_sequence(true).has_value());
+        app.runtime().sim_session().set_entity_drives(make_drives());
+
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < 120u; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            if (next_cp < kCp.size() && app.runtime().clock().fixed_tick() == kCp[next_cp]) {
+                editor_h[next_cp] = app.runtime().compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        app.runtime().sim_session().clear_entity_drives();
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.9f, 1e-5f);
+        app.shutdown();
+    }
+
+    // Surface 3: Standalone EngineRuntime on real Citadel scene (60 FPS & 30 FPS)
+    auto run_citadel_rt = [&](uint32_t fps, std::array<uint64_t, 4>& out_h) {
+        EngineRuntime rt;
+        RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.enable_audio = true;
+        rcfg.headless_audio = true;
+        rcfg.enable_cloth_hair = true;
+        rcfg.enable_particles = true;
+        rcfg.enable_animation = true;
+        rcfg.enable_ai = true;
+        rcfg.enable_scripts = true;
+        rcfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path, "../sequences/citadel_intro.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+        rt.sim_session().set_entity_drives(make_drives());
+
+        const float raw_dt = 1.0f / static_cast<float>(fps);
+        const uint32_t total_frames = fps * 2u;
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < total_frames; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            if (next_cp < kCp.size() && rt.clock().fixed_tick() == kCp[next_cp]) {
+                out_h[next_cp] = rt.compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 120ULL);
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        rt.sim_session().clear_entity_drives();
+        rt.shutdown();
+    };
+
+    run_citadel_rt(60u, rt60_h);
+    run_citadel_rt(30u, rt30_h);
+
+    for (size_t ci = 0; ci < kCp.size(); ++ci) {
+        STRATUM_EXPECT_EQ(editor_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt60_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt30_h[ci], mcp_h[ci]);
+    }
+    STRATUM_EXPECT_NE(mcp_h[0], mcp_h[1]);
+    STRATUM_EXPECT_NE(mcp_h[1], mcp_h[2]);
+    STRATUM_EXPECT_NE(mcp_h[2], mcp_h[3]);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank6_three_way_simulation_parity_aether_citadel_courtyard) {
+    using namespace stratum;
+    using namespace stratum::runtime;
+    using stratum::scene::JsonValue;
+
+    const fs::path citadel_root = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+    const fs::path scene_path = citadel_root / "scenes" / "level1_courtyard.stscene";
+    const fs::path seq_path = citadel_root / "sequences" / "citadel_opening.stseq";
+    STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+    STRATUM_EXPECT_TRUE(fs::exists(seq_path));
+
+    // Register Aether Citadel's custom material node ("AetherRelicGlow") for the test scope so
+    // MCP, EditorApp Play, and Standalone EngineRuntime all run unmodified level1_courtyard.stscene!
+    struct ScopedAetherRelicGlowNode {
+        bool owned = false;
+        ScopedAetherRelicGlowNode() {
+            auto& reg = scene::global_custom_material_node_registry();
+            if (!reg.has_node("AetherRelicGlow")) {
+                owned = reg.register_node(
+                    "AetherRelicGlow",
+                    [](const scene::CustomMaterialNodeEvalInput& in)
+                        -> Result<scene::CustomMaterialNodeEvalOutput> {
+                        scene::CustomMaterialNodeEvalOutput out{};
+                        out.output_type = scene::MaterialPinType::Vec3;
+                        out.glsl_expr = in.input_b_glsl.empty() ? "vec3(0.32, 0.98, 1.00)" : in.input_b_glsl;
+                        out.cpu_rgb = in.cpu_b;
+                        return out;
+                    });
+            }
+        }
+        ~ScopedAetherRelicGlowNode() {
+            if (owned) {
+                (void)scene::global_custom_material_node_registry().unregister_node("AetherRelicGlow");
+            }
+        }
+    } relic_glow_guard;
+
+    constexpr std::array<uint32_t, 4> kCp = {10u, 30u, 60u, 120u};
+    std::array<uint64_t, 4> mcp_h{};
+    std::array<uint64_t, 4> editor_h{};
+    std::array<uint64_t, 4> rt60_h{};
+    std::array<uint64_t, 4> rt30_h{};
+
+    auto make_drives = []() -> std::vector<SimulationEntityDrive> {
+        SimulationEntityDrive p{};
+        p.entity = "Player";
+        p.has_move_vel = true;
+        p.move_vel = Float3{1.5f, -0.5f, 0.0f};
+        SimulationEntityDrive orb{};
+        orb.entity = "CcdOrb";
+        orb.has_force = true;
+        orb.force = Float3{12.0f, 0.0f, 0.0f};
+        return {p, orb};
+    };
+
+    // Surface 1: MCP AuthoringSession on unmodified samples/aether_citadel/scenes/level1_courtyard.stscene
+    {
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig cfg{};
+        cfg.project_dir = citadel_root;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        JsonValue play_args = JsonValue::make_object();
+        play_args.set("sequence", "../sequences/citadel_opening.stseq");
+        play_args.set("play_sequence", true);
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", play_args).has_value());
+
+        uint32_t prev = 0u;
+        for (size_t ci = 0; ci < kCp.size(); ++ci) {
+            const uint32_t delta = kCp[ci] - prev;
+            auto pa = scene::parse_json(std::string(R"({"ticks":)") + std::to_string(delta) +
+                R"(,"inputs":[{"entity":"Player","move_vel":[1.5,-0.5,0.0]},{"entity":"CcdOrb","force":[12.0,0.0,0.0]}]})");
+            STRATUM_EXPECT_TRUE(pa.has_value());
+            auto sr = sess.call_tool("runtime.step", *pa);
+            STRATUM_EXPECT_TRUE(sr.has_value());
+            if (sr) {
+                mcp_h[ci] = std::stoull(sr->find("state_hash")->string_val, nullptr, 16);
+                STRATUM_EXPECT_NE(mcp_h[ci], 0ULL);
+            }
+            prev = kCp[ci];
+        }
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", *scene::parse_json(R"({"stop":true})")).has_value());
+        sess.shutdown();
+    }
+
+    // Surface 2: EditorApp Play mode on unmodified level1_courtyard.stscene (Vulkan active + Edit-orbit isolation)
+    {
+        editor::EditorApp app;
+        editor::EditorConfig ecfg{};
+        ecfg.headless = true;
+        ecfg.width = 320;
+        ecfg.height = 180;
+        ecfg.scene_path = scene_path;
+        ecfg.auto_save = false;
+        ecfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+        app.viewport().yaw = 0.85f;
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        const scene::SceneDocument pre_play_doc = app.scene_doc();
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.open_sequence_from_scene().has_value());
+        STRATUM_EXPECT_TRUE(app.play_sequence(true).has_value());
+        app.runtime().sim_session().set_entity_drives(make_drives());
+
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < 120u; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            if (next_cp < kCp.size() && app.runtime().clock().fixed_tick() == kCp[next_cp]) {
+                editor_h[next_cp] = app.runtime().compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        app.runtime().sim_session().clear_entity_drives();
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        STRATUM_EXPECT_NEAR(app.viewport().yaw, 0.85f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.scene_doc() == pre_play_doc);
+        app.shutdown();
+    }
+
+    // Surface 3: Standalone EngineRuntime on unmodified level1_courtyard.stscene (60 FPS & 30 FPS)
+    auto run_courtyard_rt = [&](uint32_t fps, std::array<uint64_t, 4>& out_h) {
+        EngineRuntime rt;
+        RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.enable_audio = true;
+        rcfg.headless_audio = true;
+        rcfg.enable_cloth_hair = true;
+        rcfg.enable_particles = true;
+        rcfg.enable_animation = true;
+        rcfg.enable_ai = true;
+        rcfg.enable_scripts = true;
+        rcfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path, "../sequences/citadel_opening.stseq").has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+        rt.sim_session().set_entity_drives(make_drives());
+
+        const float raw_dt = 1.0f / static_cast<float>(fps);
+        const uint32_t total_frames = fps * 2u;
+        size_t next_cp = 0u;
+        for (uint32_t f = 0u; f < total_frames; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(raw_dt).has_value());
+            if (next_cp < kCp.size() && rt.clock().fixed_tick() == kCp[next_cp]) {
+                out_h[next_cp] = rt.compute_simulation_state_hash();
+                ++next_cp;
+            }
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 120ULL);
+        STRATUM_EXPECT_EQ(next_cp, kCp.size());
+        rt.sim_session().clear_entity_drives();
+        rt.shutdown();
+    };
+
+    run_courtyard_rt(60u, rt60_h);
+    run_courtyard_rt(30u, rt30_h);
+
+    for (size_t ci = 0; ci < kCp.size(); ++ci) {
+        STRATUM_EXPECT_EQ(editor_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt60_h[ci], mcp_h[ci]);
+        STRATUM_EXPECT_EQ(rt30_h[ci], mcp_h[ci]);
+    }
+    STRATUM_EXPECT_NE(mcp_h[0], mcp_h[1]);
+    STRATUM_EXPECT_NE(mcp_h[1], mcp_h[2]);
+    STRATUM_EXPECT_NE(mcp_h[2], mcp_h[3]);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 int main() {
