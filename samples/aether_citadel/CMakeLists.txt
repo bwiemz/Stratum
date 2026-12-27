@@ -1,14 +1,20 @@
 cmake_minimum_required(VERSION 3.25)
-project(AetherCitadel VERSION 1.0.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(AetherCitadel VERSION 1.0.0 LANGUAGES CXX)
 
-# Real external standalone game built against an exported/installed Stratum Engine!
-find_package(Stratum CONFIG REQUIRED)
+    set(CMAKE_CXX_STANDARD 23)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(AETHER_WERROR "Treat compiler warnings as errors" ON)
+    # Real external standalone game built against an exported/installed Stratum Engine!
+    find_package(Stratum CONFIG REQUIRED)
+    set(_aether_standalone ON)
+    option(AETHER_WERROR "Treat compiler warnings as errors" ON)
+else()
+    set(_aether_standalone OFF)
+    set(AETHER_WERROR ${STRATUM_WERROR})
+endif()
 
 # Standalone external game plugin linking ONLY Stratum::PluginAPI (0 engine/SDL3/Vulkan deps!)
 add_library(aether_game_plugin SHARED
@@ -29,19 +35,27 @@ target_compile_definitions(aether_citadel
         AETHER_GAME_PLUGIN_NAME="$<TARGET_FILE_NAME:aether_game_plugin>"
 )
 
-if(MSVC)
-    target_compile_options(aether_game_plugin PRIVATE /W4 /permissive- /utf-8 /EHsc)
-    target_compile_options(aether_citadel PRIVATE /W4 /permissive- /utf-8 /EHsc)
-    if(AETHER_WERROR)
-        target_compile_options(aether_game_plugin PRIVATE /WX)
-        target_compile_options(aether_citadel PRIVATE /WX)
-    endif()
-else()
-    target_compile_options(aether_game_plugin PRIVATE -Wall -Wextra -Wpedantic)
-    target_compile_options(aether_citadel PRIVATE -Wall -Wextra -Wpedantic)
-    if(AETHER_WERROR)
-        target_compile_options(aether_game_plugin PRIVATE -Werror)
-        target_compile_options(aether_citadel PRIVATE -Werror)
+if(_aether_standalone)
+    if(MSVC)
+        target_compile_options(aether_game_plugin PRIVATE /W4 /wd4324 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
+        target_compile_options(aether_citadel PRIVATE /W4 /wd4324 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
+        target_compile_definitions(aether_game_plugin PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+        target_compile_definitions(aether_citadel PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+        if(AETHER_WERROR)
+            target_compile_options(aether_game_plugin PRIVATE /WX)
+            target_compile_options(aether_citadel PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(aether_game_plugin PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(aether_citadel PRIVATE -Wall -Wextra -Wpedantic)
+        if(WIN32)
+            target_compile_definitions(aether_game_plugin PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_compile_definitions(aether_citadel PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        if(AETHER_WERROR)
+            target_compile_options(aether_game_plugin PRIVATE -Werror)
+            target_compile_options(aether_citadel PRIVATE -Werror)
+        endif()
     endif()
 endif()
 
@@ -92,3 +106,48 @@ file(CHMOD "${CMAKE_CURRENT_BINARY_DIR}/run.sh"
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/run.bat"
     "@echo off\r\nsetlocal\r\nset \"SCRIPT_DIR=%~dp0\"\r\n\"%SCRIPT_DIR%aether_citadel.exe\" %*\r\n")
+
+# Rank 7 — Dedicated Automated Aether Citadel Completion CTests (ALL presets: CPU-only, Sanitizers, GPU, Windows MSVC!)
+if(NOT _aether_standalone)
+    if(STRATUM_NO_VULKAN)
+        add_test(
+            NAME aether_citadel_completion
+            COMMAND aether_citadel
+                --headless
+                --backend software
+                --width 320
+                --height 180
+                --sim-ticks 180
+                --verify-completion
+                --verify-save-reload
+                --verify-pause-menu
+                --multiplayer-test
+                --json-report "${CMAKE_CURRENT_BINARY_DIR}/aether_citadel_completion_report.json"
+                --dump-ppm "${CMAKE_CURRENT_BINARY_DIR}/aether_citadel_completion.ppm"
+        )
+    else()
+        add_test(
+            NAME aether_citadel_completion
+            COMMAND aether_citadel
+                --headless
+                --width 640
+                --height 360
+                --sim-ticks 180
+                --verify-completion
+                --verify-save-reload
+                --verify-pause-menu
+                --multiplayer-test
+                --json-report "${CMAKE_CURRENT_BINARY_DIR}/aether_citadel_completion_report.json"
+                --dump-ppm "${CMAKE_CURRENT_BINARY_DIR}/aether_citadel_completion.ppm"
+        )
+    endif()
+
+    add_test(
+        NAME aether_citadel_completion_negative
+        COMMAND "${CMAKE_COMMAND}"
+            "-DAETHER_EXE=$<TARGET_FILE:aether_citadel>"
+            "-DAETHER_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DAETHER_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/negative_completion_check"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/verify_negative_completion.cmake"
+    )
+endif()

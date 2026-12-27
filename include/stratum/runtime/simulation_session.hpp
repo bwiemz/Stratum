@@ -20,6 +20,7 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/sequence_player.hpp"
 #include "stratum/runtime/world_streamer.hpp"
+#include "stratum/scene/save_game.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scene/sequence.hpp"
@@ -148,6 +149,29 @@ struct StagedCpuSubsystems {
 
     std::unique_ptr<animation::AnimationSystemCpu> pending_anim;
     std::unique_ptr<audio::AudioSystem> pending_audio;
+};
+
+// Optional host extensions invoked during SimulationSession transactional save restoration
+// so GPU hosts (EngineRuntime) can stage custom GPU shaders and synchronize GPU skinning,
+// particle, cloth/hair, and atmosphere state while pure-CPU hosts execute identically with
+// zero Vulkan/SDL3 dependencies.
+struct SaveRestoreHostHooks {
+    std::function<Result<StagedCpuSubsystems>(const scene::SceneDocument& doc,
+                                              const std::filesystem::path& base_dir)>
+        stage_target_scene_subsystems;
+    std::function<Status(const scene::SceneDocument& doc,
+                         const std::filesystem::path& base_dir,
+                         const std::filesystem::path& source_path)>
+        load_target_scene;
+    std::function<void()> unload_scene;
+    std::function<Status(const scene::WorldPartitionManifest& manifest,
+                         const std::filesystem::path& base_dir,
+                         const WorldStreamerConfig& config)>
+        attach_partition;
+    std::function<Status()> init_gpu_animation;
+    std::function<void()> register_gpu_animation;
+    std::function<void()> reset_gpu_particles;
+    std::function<void()> reset_gpu_cloth_and_atmosphere;
 };
 
 // Canonical pure-CPU deterministic simulation pipeline (zero Vulkan/GL/EGL dependencies,
@@ -299,6 +323,35 @@ public:
                                                 StreamerCellObserver on_post_evict = {},
                                                 std::function<void(bool)> on_cell_loaded_post = {});
     void detach_world_partition() noexcept;
+
+    // --- Rank 19 / Rank 3 Transactional Save-Game Capture & Restoration (Pure-CPU Core) ---
+    [[nodiscard]] Result<scene::SaveGameData> capture_save_data(
+        const scene::SaveCustomBag& custom_bag = {}) const;
+
+    [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
+        const scene::SaveGameData& save,
+        scene::SaveCustomBag* out_custom_bag = nullptr,
+        const SaveRestoreHostHooks* host_hooks = nullptr);
+
+    [[nodiscard]] Result<scene::SaveWriteResult> save_to_slot(
+        const std::filesystem::path& path,
+        const scene::SaveCustomBag& custom_bag = {},
+        scene::SaveFormat format = scene::SaveFormat::Binary,
+        bool rotate_backup = true) const;
+
+    [[nodiscard]] Result<scene::SaveRestoreResult> load_from_slot(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_custom_bag = nullptr,
+        const scene::SaveMigrationRegistry* migrators = nullptr,
+        std::optional<scene::SaveFormat> format_hint = std::nullopt,
+        const SaveRestoreHostHooks* host_hooks = nullptr);
+
+    [[nodiscard]] Result<scene::SaveFallbackLoadResult> load_from_slot_with_fallback(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_custom_bag = nullptr,
+        const scene::SaveMigrationRegistry* migrators = nullptr,
+        std::optional<scene::SaveFormat> format_hint = std::nullopt,
+        const SaveRestoreHostHooks* host_hooks = nullptr);
 
     [[nodiscard]] Result<plugin::LoadedPluginInfo> load_plugin(const std::filesystem::path& library_path);
     [[nodiscard]] Status unload_plugin(std::string_view plugin_name);

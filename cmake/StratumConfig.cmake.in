@@ -314,6 +314,12 @@ if(NOT TARGET Stratum::Engine)
         INTERFACE_COMPILE_FEATURES "cxx_std_23"
         INTERFACE_COMPILE_OPTIONS "${_stratum_compile_opts}"
     )
+    if(STRATUM_NO_VULKAN)
+        set_property(TARGET Stratum::Engine APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS STRATUM_NO_VULKAN=1)
+    endif()
+    if(STRATUM_NO_SDL3)
+        set_property(TARGET Stratum::Engine APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS STRATUM_NO_SDL3=1)
+    endif()
     if(Stratum_LIBRARIES)
         set_property(TARGET Stratum::Engine APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${Stratum_LIBRARIES})
     endif()

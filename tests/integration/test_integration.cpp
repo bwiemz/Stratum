@@ -8077,19 +8077,23 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
     {
         const fs::path trace_path = tmp.path / "aether_trace.json";
         const fs::path victory_ppm = tmp.path / "aether_victory.ppm";
+        const fs::path report_path = tmp.path / "aether_completion_report.json";
         std::string out;
         STRATUM_EXPECT_EQ(run_process({
             game_exe.string(),
             "--headless",
             "--sim-ticks", "180",
             "--width", "640", "--height", "360",
+            "--verify-completion",
             "--verify-save-reload",
             "--verify-pause-menu",
+            "--json-report", report_path.string(),
             "--profile-trace", trace_path.string(),
             "--dump-ppm", victory_ppm.string()
         }, stratum::core::os_temp_dir(), &out), 0);
 
         STRATUM_EXPECT_TRUE(out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("completion_verified=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(out.find("relics=3/3") != std::string::npos);
         STRATUM_EXPECT_TRUE(out.find("level=2") != std::string::npos);
         STRATUM_EXPECT_TRUE(out.find("level_transitions=1") != std::string::npos);
@@ -8140,14 +8144,36 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_TRUE(trace_txt.find("AetherMain") != std::string::npos);
         STRATUM_EXPECT_TRUE(trace_txt.find("Aether::WorkerTelemetry") != std::string::npos);
 
-        // Verify `--no-plugin` A/B fallback plays cleanly to Victory with 0 plugins & 0 leaks!
+        // Verify structured Rank 7 JSON completion report
+        STRATUM_EXPECT_TRUE(fs::exists(report_path));
+        {
+            auto rj = stratum::scene::parse_json(read_file_text(report_path));
+            STRATUM_EXPECT_TRUE(rj.has_value() && rj->is_object());
+            if (rj) {
+                STRATUM_EXPECT_TRUE(rj->find("victory") && rj->find("victory")->bool_val);
+                STRATUM_EXPECT_TRUE(rj->find("passed") && rj->find("passed")->bool_val);
+                STRATUM_EXPECT_TRUE(rj->find("relics_collected") &&
+                                    static_cast<uint32_t>(rj->find("relics_collected")->number_val) == 3u);
+                STRATUM_EXPECT_TRUE(rj->find("level_transitions") &&
+                                    static_cast<uint32_t>(rj->find("level_transitions")->number_val) == 1u);
+                STRATUM_EXPECT_TRUE(rj->find("live_bytes") &&
+                                    static_cast<uint64_t>(rj->find("live_bytes")->number_val) == 0ULL);
+                STRATUM_EXPECT_TRUE(rj->find("p3_active") && !rj->find("p3_active")->bool_val);
+                STRATUM_EXPECT_TRUE(rj->find("backend") && rj->find("backend")->string_val == "vulkan");
+                STRATUM_EXPECT_TRUE(rj->find("checks") && rj->find("checks")->is_array() &&
+                                    !rj->find("checks")->array_val.empty());
+            }
+        }
+
+        // Verify `--no-plugin --verify-completion` A/B fallback plays cleanly to Victory with 0 plugins & 0 leaks!
         std::string out_noplug;
         STRATUM_EXPECT_EQ(run_process({
             game_exe.string(),
             "--headless",
             "--sim-ticks", "180",
             "--width", "320", "--height", "180",
-            "--no-plugin"
+            "--no-plugin",
+            "--verify-completion"
         }, stratum::core::os_temp_dir(), &out_noplug), 0);
         STRATUM_EXPECT_TRUE(out_noplug.find("victory=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_noplug.find("relics=3/3") != std::string::npos);
@@ -8158,6 +8184,7 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
 
         // 2b. Full P3 Edition playthrough: ALL 10 P3 features (Ranks 26-35) + ALL 25 P0-P2 features simultaneously!
         const fs::path p3_ppm = tmp.path / "aether_p3_victory.ppm";
+        const fs::path p3_report = tmp.path / "aether_p3_report.json";
         std::string out_p3;
         STRATUM_EXPECT_EQ(run_process({
             game_exe.string(),
@@ -8166,8 +8193,10 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
             "--multiplayer-test",
             "--sim-ticks", "180",
             "--width", "640", "--height", "360",
+            "--verify-completion",
             "--verify-save-reload",
             "--verify-pause-menu",
+            "--json-report", p3_report.string(),
             "--dump-ppm", p3_ppm.string()
         }, stratum::core::os_temp_dir(), &out_p3), 0);
 
@@ -8208,8 +8237,98 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_TRUE(out_p3.find("bp_scripts=1") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_p3.find("bp_unlocked=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_p3.find("backend=vulkan") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out_p3.find("completion_verified=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(out_p3.find("live_bytes=0") != std::string::npos);
         STRATUM_EXPECT_TRUE(fs::exists(p3_ppm) && fs::file_size(p3_ppm) > 640u * 360u * 3u);
+        STRATUM_EXPECT_TRUE(fs::exists(p3_report));
+        {
+            auto p3j = stratum::scene::parse_json(read_file_text(p3_report));
+            STRATUM_EXPECT_TRUE(p3j.has_value() && p3j->is_object());
+            if (p3j) {
+                STRATUM_EXPECT_TRUE(p3j->find("passed") && p3j->find("passed")->bool_val);
+                STRATUM_EXPECT_TRUE(p3j->find("p3_active") && p3j->find("p3_active")->bool_val);
+                STRATUM_EXPECT_TRUE(p3j->find("live_bytes") &&
+                                    static_cast<uint64_t>(p3j->find("live_bytes")->number_val) == 0ULL);
+            }
+        }
+
+        // 2b-neg. Rank 7 Negative `--verify-completion` Gates (truncated ticks + tampered Level 2 missing Relic_3):
+        //         MUST exit non-zero with exact unmet criterion diagnostics, JSON `passed=false`, and `live_bytes=0`!
+        {
+            auto has_failed_check = [](const stratum::scene::JsonValue& doc, std::string_view name) -> bool {
+                const auto* fc = doc.find("failed_checks");
+                if (!fc || !fc->is_array()) return false;
+                for (const auto& item : fc->array_val) {
+                    if (item.is_string() && item.string_val == name) return true;
+                }
+                return false;
+            };
+
+            const fs::path neg_short_report = tmp.path / "aether_neg_short.json";
+            std::string neg_short_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--backend", "software",
+                "--sim-ticks", "20",
+                "--width", "160", "--height", "90",
+                "--verify-completion",
+                "--json-report", neg_short_report.string()
+            }, stratum::core::os_temp_dir(), &neg_short_out), 0);
+            STRATUM_EXPECT_TRUE(neg_short_out.find("completion_verified=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(neg_short_out.find("live_bytes=0") != std::string::npos);
+            auto nj = stratum::scene::parse_json(read_file_text(neg_short_report));
+            STRATUM_EXPECT_TRUE(nj.has_value() && nj->find("passed") && !nj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(nj.has_value() && nj->find("live_bytes") &&
+                                static_cast<uint64_t>(nj->find("live_bytes")->number_val) == 0ULL);
+            if (nj) {
+                STRATUM_EXPECT_TRUE(has_failed_check(*nj, "victory"));
+                STRATUM_EXPECT_TRUE(has_failed_check(*nj, "relics_collected"));
+                STRATUM_EXPECT_TRUE(has_failed_check(*nj, "level_transitions"));
+            }
+
+            // Tampered Level 2 missing Relic_3 (isolated temp copy — never touches source tree!)
+            const fs::path tamp_root = tmp.path / "tampered_l2_copy";
+            std::error_code tec;
+            fs::copy(game_src, tamp_root, fs::copy_options::recursive, tec);
+            STRATUM_EXPECT_FALSE(static_cast<bool>(tec));
+            const fs::path tamp_l2 = tamp_root / "scenes" / "level2_sanctum.stscene";
+            std::string l2_txt = read_file_text(tamp_l2);
+            const size_t r3_pos = l2_txt.find("prefab_instance \"Relic_3\"");
+            STRATUM_EXPECT_TRUE(r3_pos != std::string::npos);
+            if (r3_pos != std::string::npos) {
+                const size_t r3_end = l2_txt.find('}', r3_pos);
+                STRATUM_EXPECT_TRUE(r3_end != std::string::npos);
+                if (r3_end != std::string::npos) {
+                    l2_txt.erase(r3_pos, r3_end - r3_pos + 1u);
+                }
+            }
+            {
+                std::ofstream ofs(tamp_l2, std::ios::binary | std::ios::trunc);
+                ofs.write(l2_txt.data(), static_cast<std::streamsize>(l2_txt.size()));
+            }
+            const fs::path neg_tamp_report = tmp.path / "aether_neg_tampered.json";
+            std::string neg_tamp_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--backend", "software",
+                "--sim-ticks", "180",
+                "--width", "160", "--height", "90",
+                "--level2", tamp_l2.string(),
+                "--verify-completion",
+                "--json-report", neg_tamp_report.string()
+            }, stratum::core::os_temp_dir(), &neg_tamp_out), 0);
+            STRATUM_EXPECT_TRUE(neg_tamp_out.find("relics=2/3") != std::string::npos);
+            STRATUM_EXPECT_TRUE(neg_tamp_out.find("completion_verified=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(neg_tamp_out.find("live_bytes=0") != std::string::npos);
+            auto tj = stratum::scene::parse_json(read_file_text(neg_tamp_report));
+            STRATUM_EXPECT_TRUE(tj.has_value() && tj->find("passed") && !tj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(tj.has_value() && tj->find("relics_collected") &&
+                                static_cast<uint32_t>(tj->find("relics_collected")->number_val) == 2u);
+            if (tj) {
+                STRATUM_EXPECT_TRUE(has_failed_check(*tj, "victory"));
+                STRATUM_EXPECT_TRUE(has_failed_check(*tj, "relics_collected"));
+            }
+        }
 
         // 2c. Rank 35 multi-backend verification on external standalone game (Vulkan / OpenGL / Software)
         for (const char* bk : {"vulkan", "opengl", "software"}) {
@@ -8279,24 +8398,133 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_EQ(read_file_text(ppm60), read_file_text(ppm120));
 
         // Rank 5 adversarial check on external Aether Citadel: truncated playback (--frames 15 on 100-tick replay)
-        // and tampered scene_hash / empty checkpoints MUST exit non-zero!
-        STRATUM_EXPECT_NE(run_process({
-            game_exe.string(),
-            "--headless", "--frames", "15", "--fps", "60", "--no-level2",
-            "--width", "320", "--height", "180",
-            "--replay-in", rep_path.string()
-        }, stratum::core::os_temp_dir()), 0);
+        // and tampered scene_hash MUST exit non-zero SOLELY due to replay_ok=false (no --verify-completion masking!)
+        // with live_bytes=0!
+        {
+            std::string bad_trunc_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--frames", "15", "--fps", "60", "--no-level2",
+                "--width", "320", "--height", "180",
+                "--replay-in", rep_path.string()
+            }, stratum::core::os_temp_dir(), &bad_trunc_out), 0);
+            STRATUM_EXPECT_TRUE(bad_trunc_out.find("replay_ok=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(bad_trunc_out.find("live_bytes=0") != std::string::npos);
+        }
         if (auto loaded_aether = stratum::runtime::load_replay(rep_path); loaded_aether) {
             auto bad_hdr = *loaded_aether;
             bad_hdr.header.scene_hash ^= 0x1ULL;
             const fs::path bad_hdr_path = tmp.path / "aether_bad_hdr.streplay";
             STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(bad_hdr_path, bad_hdr).has_value());
+            std::string bad_hdr_out;
             STRATUM_EXPECT_NE(run_process({
                 game_exe.string(),
                 "--headless", "--fps", "60", "--no-level2",
                 "--width", "320", "--height", "180",
                 "--replay-in", bad_hdr_path.string()
-            }, stratum::core::os_temp_dir()), 0);
+            }, stratum::core::os_temp_dir(), &bad_hdr_out), 0);
+            STRATUM_EXPECT_TRUE(bad_hdr_out.find("replay_ok=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(bad_hdr_out.find("live_bytes=0") != std::string::npos);
+        }
+
+        // Complete 180-tick Level 1 -> Level 2 replay roundtrip with `--verify-completion`!
+        const fs::path full_rep_path = tmp.path / "aether_full_180.streplay";
+        std::string full_rec_out, full_play_out;
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless", "--sim-ticks", "180", "--fps", "60",
+            "--width", "320", "--height", "180",
+            "--replay-out", full_rep_path.string(),
+            "--verify-completion"
+        }, stratum::core::os_temp_dir(), &full_rec_out), 0);
+        STRATUM_EXPECT_TRUE(full_rec_out.find("completion_verified=true") != std::string::npos);
+        STRATUM_EXPECT_EQ(run_process({
+            game_exe.string(),
+            "--headless", "--fps", "60",
+            "--width", "320", "--height", "180",
+            "--replay-in", full_rep_path.string(),
+            "--verify-completion"
+        }, stratum::core::os_temp_dir(), &full_play_out), 0);
+        STRATUM_EXPECT_TRUE(full_play_out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(full_play_out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(full_play_out.find("completion_verified=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(full_play_out.find("live_bytes=0") != std::string::npos);
+
+        // Rank 7 strict negative replay checks on full 180-tick replay (NO `--no-level2` masking!):
+        // (a) Tampered checkpoint hash on full playthrough, (b) truncated `--frames 15`,
+        // (c) early error with `--profile-trace` + `--backend software` + nonexistent `--replay-in`
+        //     must STILL report `backend=software` and `live_bytes=0`!
+        auto has_failed_check_rep = [](const stratum::scene::JsonValue& doc, std::string_view name) -> bool {
+            const auto* fc = doc.find("failed_checks");
+            if (!fc || !fc->is_array()) return false;
+            for (const auto& item : fc->array_val) {
+                if (item.is_string() && item.string_val == name) return true;
+            }
+            return false;
+        };
+        if (auto loaded_full = stratum::runtime::load_replay(full_rep_path); loaded_full && !loaded_full->checkpoints.empty()) {
+            auto bad_ckpt = *loaded_full;
+            bad_ckpt.checkpoints.back().state_hash ^= 0x1ULL;
+            const fs::path bad_ckpt_path = tmp.path / "aether_full_bad_ckpt.streplay";
+            const fs::path bad_ckpt_report = tmp.path / "aether_full_bad_ckpt.json";
+            STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(bad_ckpt_path, bad_ckpt).has_value());
+            std::string bad_ckpt_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--fps", "60",
+                "--width", "320", "--height", "180",
+                "--replay-in", bad_ckpt_path.string(),
+                "--verify-completion",
+                "--json-report", bad_ckpt_report.string()
+            }, stratum::core::os_temp_dir(), &bad_ckpt_out), 0);
+            STRATUM_EXPECT_TRUE(bad_ckpt_out.find("replay_ok=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(bad_ckpt_out.find("live_bytes=0") != std::string::npos);
+            auto bcj = stratum::scene::parse_json(read_file_text(bad_ckpt_report));
+            STRATUM_EXPECT_TRUE(bcj.has_value() && bcj->find("passed") && !bcj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(bcj.has_value() && has_failed_check_rep(*bcj, "replay"));
+            STRATUM_EXPECT_TRUE(bcj.has_value() && bcj->find("live_bytes") &&
+                                static_cast<uint64_t>(bcj->find("live_bytes")->number_val) == 0ULL);
+        }
+        {
+            const fs::path trunc_full_report = tmp.path / "aether_full_trunc.json";
+            std::string trunc_full_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--frames", "15", "--fps", "60",
+                "--width", "320", "--height", "180",
+                "--replay-in", full_rep_path.string(),
+                "--verify-completion",
+                "--json-report", trunc_full_report.string()
+            }, stratum::core::os_temp_dir(), &trunc_full_out), 0);
+            STRATUM_EXPECT_TRUE(trunc_full_out.find("replay_ok=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(trunc_full_out.find("live_bytes=0") != std::string::npos);
+            auto tfj = stratum::scene::parse_json(read_file_text(trunc_full_report));
+            STRATUM_EXPECT_TRUE(tfj.has_value() && tfj->find("passed") && !tfj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(tfj.has_value() && has_failed_check_rep(*tfj, "replay"));
+            STRATUM_EXPECT_TRUE(tfj.has_value() && tfj->find("live_bytes") &&
+                                static_cast<uint64_t>(tfj->find("live_bytes")->number_val) == 0ULL);
+        }
+        {
+            const fs::path bad_prof_trace = tmp.path / "aether_early_err_trace.json";
+            const fs::path bad_prof_report = tmp.path / "aether_early_err_report.json";
+            std::string bad_prof_out;
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--backend", "software",
+                "--profile-trace", bad_prof_trace.string(),
+                "--replay-in", (tmp.path / "does_not_exist.streplay").string(),
+                "--verify-completion",
+                "--json-report", bad_prof_report.string()
+            }, stratum::core::os_temp_dir(), &bad_prof_out), 0);
+            STRATUM_EXPECT_TRUE(bad_prof_out.find("backend=software") != std::string::npos);
+            STRATUM_EXPECT_TRUE(bad_prof_out.find("replay_ok=false") != std::string::npos);
+            STRATUM_EXPECT_TRUE(bad_prof_out.find("live_bytes=0") != std::string::npos);
+            auto bpj = stratum::scene::parse_json(read_file_text(bad_prof_report));
+            STRATUM_EXPECT_TRUE(bpj.has_value() && bpj->find("passed") && !bpj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(bpj.has_value() && bpj->find("backend") &&
+                                bpj->find("backend")->string_val == "software");
+            STRATUM_EXPECT_TRUE(bpj.has_value() && bpj->find("live_bytes") &&
+                                static_cast<uint64_t>(bpj->find("live_bytes")->number_val) == 0ULL);
         }
     }
 

@@ -17,6 +17,7 @@ option(STRATUM_TARGET_WASM "Configure Stratum for WebAssembly / Emscripten (pure
 option(STRATUM_TARGET_ANDROID "Configure Stratum for Android NDK target" OFF)
 option(STRATUM_TARGET_IOS "Configure Stratum for Apple iOS target" OFF)
 option(STRATUM_WERROR "Treat compiler warnings as errors" OFF)
+option(STRATUM_BUILD_AETHER_CITADEL "Build Aether Citadel completion showcase & CTest" ON)
 set(STRATUM_SANITIZER "none" CACHE STRING "Sanitizer configuration: none|asan_ubsan|tsan")
 set_property(CACHE STRATUM_SANITIZER PROPERTY STRINGS none asan_ubsan tsan)
 
@@ -176,6 +177,75 @@ foreach(_subdir IN LISTS _stratum_subdirs)
         add_subdirectory("${_subdir}")
     endif()
 endforeach()
+
+# Unified in-tree Stratum::Engine target mirroring exported StratumConfig.cmake
+# so samples/aether_citadel builds identically both in-tree and out-of-tree.
+add_library(StratumEngine INTERFACE)
+add_library(Stratum::Engine ALIAS StratumEngine)
+target_include_directories(StratumEngine
+    INTERFACE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+)
+target_compile_features(StratumEngine INTERFACE cxx_std_23)
+if(STRATUM_NO_VULKAN)
+    target_compile_definitions(StratumEngine INTERFACE STRATUM_NO_VULKAN=1)
+    target_link_libraries(StratumEngine
+        INTERFACE
+            stratum_runtime_cpu
+            stratum_rhi_core
+            stratum_lighting_core
+            stratum_network
+            stratum_ui_core
+            stratum_scripting
+            stratum_audio
+            stratum_plugin
+            stratum_ai
+            stratum_animation_core
+            stratum_nav
+            stratum_particles_core
+            stratum_scene
+            stratum_physics
+            stratum_terrain_core
+            stratum_assets
+            stratum_platform
+            stratum_ecs
+            stratum_core
+    )
+else()
+    target_link_libraries(StratumEngine
+        INTERFACE
+            stratum_runtime
+            stratum_runtime_cpu
+            stratum_rhi_core
+            stratum_lighting_core
+            stratum_network
+            stratum_ui
+            stratum_ui_core
+            stratum_render
+            stratum_animation
+            stratum_animation_core
+            stratum_scripting
+            stratum_audio
+            stratum_plugin
+            stratum_ai
+            stratum_nav
+            stratum_particles_core
+            stratum_scene
+            stratum_physics
+            stratum_terrain_core
+            stratum_assets
+            stratum_platform
+            stratum_ecs
+            stratum_core
+    )
+endif()
+if(STRATUM_NO_SDL3)
+    target_compile_definitions(StratumEngine INTERFACE STRATUM_NO_SDL3=1)
+endif()
+
+if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/aether_citadel/CMakeLists.txt")
+    add_subdirectory("samples/aether_citadel")
+endif()
 
 configure_package_config_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StratumConfig.cmake.in"

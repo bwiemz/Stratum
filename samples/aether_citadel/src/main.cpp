@@ -1,6 +1,15 @@
 #include "stratum/ai/ai_system.hpp"
+#if defined(STRATUM_NO_VULKAN)
+#include "stratum/animation/animation_cpu.hpp"
+#include "stratum/physics/cloth_sim.hpp"
+#include "stratum/physics/hair_sim.hpp"
+#include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/runtime/simulation_session.hpp"
+#else
 #include "stratum/animation/animation_system.hpp"
 #include "stratum/assets/virtual_texture.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
+#endif
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
@@ -14,9 +23,9 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
-#include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/world_streamer.hpp"
+#include "stratum/scene/json.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
@@ -42,6 +51,8 @@ using namespace stratum;
 struct GameOptions {
     rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
     bool headless = false;
+    bool cpu_only = false;
+    bool verify_completion = false;
     bool nextgen = false;
     bool p3_all = false;
     bool multiplayer_test = false;
@@ -64,6 +75,7 @@ struct GameOptions {
     std::filesystem::path replay_in_path;
     std::filesystem::path profile_trace_path;
     std::filesystem::path save_slot_path;
+    std::filesystem::path json_report_path;
 };
 
 bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
@@ -95,6 +107,9 @@ void print_usage(const char* argv0) {
         "  --save-slot <path>      Path for .stsave save-game file\n"
         "  --verify-save-reload    Mid-game save + corrupt rejection + .bak fallback + reload\n"
         "  --verify-pause-menu     Exercise paused clock + unscaled tween + controller Resume\n"
+        "  --verify-completion     Enforce strict exit-0 completion gate across all milestones\n"
+        "  --json-report <path>    Write structured JSON completion telemetry report\n"
+        "  --cpu-only              Force pure-CPU headless Software RHI mode\n"
         "  --no-level2             Stay on Level 1 (disable Level 2 portal transition)\n"
         "  --no-plugin             Disable dynamic aether_game_plugin loading\n"
         "  --no-intro              Skip opening cinematic sequence\n"
@@ -114,6 +129,12 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             return true;
         } else if (arg == "--headless") {
             opts.headless = true;
+        } else if (arg == "--cpu-only") {
+            opts.cpu_only = true;
+            opts.headless = true;
+            opts.backend = rhi::RhiBackendKind::Software;
+        } else if (arg == "--verify-completion") {
+            opts.verify_completion = true;
         } else if (arg == "--nextgen") {
             opts.nextgen = true;
         } else if (arg == "--p3-all") {
@@ -159,6 +180,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.profile_trace_path = argv[++i];
         } else if (arg == "--save-slot" && i + 1 < argc) {
             opts.save_slot_path = argv[++i];
+        } else if (arg == "--json-report" && i + 1 < argc) {
+            opts.json_report_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return false;
@@ -246,6 +269,318 @@ bool ends_with(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() &&
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
+
+struct CompletionCheck {
+    std::string name;
+    bool enabled = true;
+    bool passed = false;
+    std::string detail;
+};
+
+#if defined(STRATUM_NO_VULKAN)
+// Pure-CPU runtime adapter (zero Vulkan/SDL3/GL/EGL dependencies) sharing the canonical
+// Rank 6 `SimulationSession` pipeline and Rank 35 `SoftwareRhiBackend` rasterizer.
+struct AetherCpuConfig {
+    rhi::RhiBackendKind backend = rhi::RhiBackendKind::Software;
+    bool headless = true;
+    bool enable_renderer = true;
+    bool enable_animation = true;
+    bool enable_ui = true;
+    bool enable_audio = true;
+    bool enable_scripts = true;
+    bool enable_particles = true;
+    bool enable_job_system = true;
+    bool auto_step_character_controllers = false;
+    bool defer_input_begin_frame = true;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    std::string title;
+    bool nextgen = false;
+    bool enable_cloth_hair = false;
+    std::filesystem::path scene_path;
+    std::vector<std::filesystem::path> plugin_paths;
+};
+
+class AetherCpuRuntime;
+
+struct AetherCpuHooks {
+    std::function<void(AetherCpuRuntime&)> on_scene_loaded;
+    std::function<void(AetherCpuRuntime&, float)> on_fixed_update;
+    std::function<void(AetherCpuRuntime&, float, float)> on_variable_update;
+};
+
+class AetherCpuRuntime {
+public:
+    AetherCpuRuntime() = default;
+    ~AetherCpuRuntime() { shutdown(); }
+
+    AetherCpuRuntime(const AetherCpuRuntime&) = delete;
+    AetherCpuRuntime& operator=(const AetherCpuRuntime&) = delete;
+
+    [[nodiscard]] Status init(const AetherCpuConfig& cfg, AetherCpuHooks hooks) {
+        shutdown();
+        if (!cfg.headless) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Windowed mode requires Vulkan/SDL3 build; pass --headless --backend software"));
+        }
+        if (cfg.backend != rhi::RhiBackendKind::Auto && cfg.backend != rhi::RhiBackendKind::Software) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Pure-CPU build only supports --backend software (or auto)"));
+        }
+        if (cfg.enable_renderer && (cfg.width == 0u || cfg.height == 0u)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Framebuffer dimensions must be non-zero"));
+        }
+
+        config_ = cfg;
+        hooks_ = std::move(hooks);
+        frames_stepped_ = 0ULL;
+        sw_frames_rendered_ = 0ULL;
+
+        runtime::SimulationSessionConfig scfg{};
+        scfg.headless_audio = true;
+        scfg.enable_audio = cfg.enable_audio;
+        scfg.enable_animation = cfg.enable_animation;
+        scfg.enable_ai = true;
+        scfg.enable_scripts = cfg.enable_scripts;
+        scfg.enable_particles = cfg.enable_particles;
+        scfg.enable_cloth_hair = true;
+        scfg.enable_ui = cfg.enable_ui;
+        scfg.enable_job_system = cfg.enable_job_system;
+        scfg.auto_step_character_controllers = cfg.auto_step_character_controllers;
+        scfg.ui_width = cfg.width;
+        scfg.ui_height = cfg.height;
+        scfg.plugin_paths = cfg.plugin_paths;
+        if (auto st = sim_.init(scfg); !st) {
+            shutdown();
+            return st;
+        }
+
+        if (cfg.enable_renderer) {
+            rhi::RhiDeviceConfig rcfg{};
+            rcfg.preferred_backend = rhi::RhiBackendKind::Software;
+            rcfg.headless = true;
+            rcfg.width = cfg.width;
+            rcfg.height = cfg.height;
+            rcfg.shadow_map_size = 256u;
+            if (auto st = sw_rhi_.init(rcfg); !st) {
+                shutdown();
+                return st;
+            }
+        }
+
+        initialized_ = true;
+        if (!cfg.scene_path.empty()) {
+            if (auto st = load_scene_transactional(cfg.scene_path, runtime::SceneTransitionMode::ReplaceWorld); !st) {
+                shutdown();
+                return st;
+            }
+        }
+        return {};
+    }
+
+    void shutdown() noexcept {
+        sw_rhi_.shutdown();
+        sim_.shutdown();
+        initialized_ = false;
+    }
+
+    [[nodiscard]] Status load_scene_transactional(
+        const std::filesystem::path& scene_path,
+        runtime::SceneTransitionMode mode = runtime::SceneTransitionMode::ReplaceWorld) {
+        auto st = sim_.load_scene_transactional(scene_path, mode);
+        if (!st) {
+            return st;
+        }
+        if (sw_rhi_.is_initialized()) {
+            sw_rhi_.set_ambient_color(sim_.scene_doc().settings.ambient);
+        }
+        if (hooks_.on_scene_loaded) {
+            hooks_.on_scene_loaded(*this);
+        }
+        return {};
+    }
+
+    [[nodiscard]] Status load_scene_document_transactional(
+        const scene::SceneDocument& doc,
+        const std::filesystem::path& base_dir = {},
+        runtime::SceneTransitionMode mode = runtime::SceneTransitionMode::ReplaceWorld) {
+        auto st = sim_.load_scene_document_transactional(doc, base_dir, mode);
+        if (!st) {
+            return st;
+        }
+        if (sw_rhi_.is_initialized()) {
+            sw_rhi_.set_ambient_color(sim_.scene_doc().settings.ambient);
+        }
+        if (hooks_.on_scene_loaded) {
+            hooks_.on_scene_loaded(*this);
+        }
+        return {};
+    }
+
+    [[nodiscard]] Status step_frame(float raw_dt) {
+        if (!initialized_) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "AetherCpuRuntime not initialized"));
+        }
+        const bool profiling_frame = core::Profiler::is_enabled();
+        if (profiling_frame) {
+            core::Profiler::begin_frame();
+        }
+
+        runtime::SimulationStepCallbacks cbs{};
+        cbs.plugin_host_ptr = this;
+        cbs.ui_width = config_.width;
+        cbs.ui_height = config_.height;
+        if (hooks_.on_fixed_update) {
+            cbs.on_fixed_update = [this](float fixed_dt) { hooks_.on_fixed_update(*this, fixed_dt); };
+        }
+        if (hooks_.on_variable_update) {
+            cbs.on_variable_update = [this](float dt, float alpha) { hooks_.on_variable_update(*this, dt, alpha); };
+        }
+
+        auto sim_res = sim_.step_frame_simulation(raw_dt, cbs);
+        if (!sim_res) {
+            if (profiling_frame) core::Profiler::end_frame();
+            return std::unexpected(sim_res.error());
+        }
+
+        if (config_.enable_cloth_hair) {
+            sim_.sync_world_cloth_meshes();
+        }
+
+        if (config_.enable_renderer && sw_rhi_.is_initialized()) {
+            if ((frames_stepped_ % 15ULL) == 0ULL) {
+                auto rres = sw_rhi_.render_world(sim_.world(), sim_.assets());
+                if (!rres) {
+                    if (config_.defer_input_begin_frame) {
+                        sim_.input().begin_frame();
+                    }
+                    if (profiling_frame) core::Profiler::end_frame();
+                    return std::unexpected(rres.error());
+                }
+                ++sw_frames_rendered_;
+            }
+        }
+
+        if (config_.defer_input_begin_frame) {
+            sim_.input().begin_frame();
+        }
+        ++frames_stepped_;
+        if (profiling_frame) {
+            core::Profiler::end_frame();
+        }
+        return {};
+    }
+
+    [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path) {
+        if (!sw_rhi_.is_initialized()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Software RHI not initialized"));
+        }
+        if (auto rres = sw_rhi_.render_world(sim_.world(), sim_.assets()); !rres) {
+            return std::unexpected(rres.error());
+        }
+        ++sw_frames_rendered_;
+        return sw_rhi_.dump_ppm(out_path);
+    }
+
+    void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
+    void set_crowd_manager(nav::CrowdManager* c) noexcept { sim_.set_crowd_manager(c); }
+    void set_replay_recorder(runtime::ReplayRecorder* rec) noexcept { sim_.set_replay_recorder(rec); }
+    void set_replay_player(runtime::ReplayPlayer* pl) noexcept { sim_.set_replay_player(pl); }
+    [[nodiscard]] Status start_replay_recording(runtime::ReplayRecorder* rec, uint32_t ckpt = 1u) {
+        return sim_.start_replay_recording(rec, ckpt);
+    }
+    [[nodiscard]] Status start_replay_playback(runtime::ReplayPlayer* pl) {
+        return sim_.start_replay_playback(pl);
+    }
+    [[nodiscard]] Status verify_active_replay_complete(bool allow_empty = false) {
+        return sim_.verify_active_replay_complete(allow_empty);
+    }
+
+    [[nodiscard]] Status attach_world_partition(const std::filesystem::path& manifest_path,
+                                                const runtime::WorldStreamerConfig& scfg = {}) {
+        return sim_.attach_world_partition(manifest_path, scfg);
+    }
+    void detach_world_partition() noexcept { sim_.detach_world_partition(); }
+
+    [[nodiscard]] Status load_sequence(const std::filesystem::path& p, std::string uri = {}) {
+        return sim_.load_sequence(p, std::move(uri));
+    }
+    [[nodiscard]] Status play_sequence(bool restart = true) { return sim_.play_sequence(restart); }
+    void set_sequence_event_callback(std::function<void(const scene::EventCueKey&)> cb) noexcept {
+        sim_.set_sequence_event_callback(std::move(cb));
+    }
+    void trigger_particle_burst(ecs::Entity e, uint32_t count) { sim_.trigger_particle_burst(e, count); }
+
+    [[nodiscard]] Result<scene::SaveGameData> capture_save_data(
+        const scene::SaveCustomBag& bag = {}) const {
+        return sim_.capture_save_data(bag);
+    }
+    [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
+        const scene::SaveGameData& save,
+        scene::SaveCustomBag* out_bag = nullptr) {
+        return sim_.apply_save_data(save, out_bag);
+    }
+    [[nodiscard]] Result<scene::SaveWriteResult> save_to_slot(
+        const std::filesystem::path& path,
+        const scene::SaveCustomBag& bag = {},
+        scene::SaveFormat format = scene::SaveFormat::Binary,
+        bool rotate_backup = true) const {
+        return sim_.save_to_slot(path, bag, format, rotate_backup);
+    }
+    [[nodiscard]] Result<scene::SaveRestoreResult> load_from_slot(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_bag = nullptr) {
+        return sim_.load_from_slot(path, out_bag);
+    }
+    [[nodiscard]] Result<scene::SaveFallbackLoadResult> load_from_slot_with_fallback(
+        const std::filesystem::path& path,
+        scene::SaveCustomBag* out_bag = nullptr) {
+        return sim_.load_from_slot_with_fallback(path, out_bag);
+    }
+
+    [[nodiscard]] runtime::SimulationClock& clock() noexcept { return sim_.clock(); }
+    [[nodiscard]] runtime::FixedStepInputBuffer& input_buffer() noexcept { return sim_.input_buffer(); }
+    [[nodiscard]] platform::InputSystem& input() noexcept { return sim_.input(); }
+    [[nodiscard]] assets::AssetRegistry& assets() noexcept { return sim_.assets(); }
+    [[nodiscard]] ecs::World& world() noexcept { return sim_.world(); }
+    [[nodiscard]] physics::PhysicsWorld& physics() noexcept { return sim_.physics(); }
+    [[nodiscard]] particles::ParticleSystemCpu& particles() noexcept { return sim_.particles(); }
+    [[nodiscard]] animation::AnimationSystemCpu* animation() noexcept { return sim_.animation(); }
+    [[nodiscard]] ai::AiSystem* ai() noexcept { return sim_.ai(); }
+    [[nodiscard]] audio::AudioSystem* audio() noexcept { return sim_.audio(); }
+    [[nodiscard]] scripting::ScriptSystem* scripts() noexcept { return sim_.scripts(); }
+    [[nodiscard]] ui::UiContext* ui_context() noexcept { return sim_.ui_context(); }
+    [[nodiscard]] ui::UiContext& ui() noexcept { return sim_.ui(); }
+    [[nodiscard]] runtime::WorldStreamer* world_streamer() noexcept { return sim_.world_streamer(); }
+    [[nodiscard]] runtime::SequencePlayer& sequence_player() noexcept { return sim_.sequence_player(); }
+    [[nodiscard]] plugin::PluginManager& plugin_manager() noexcept { return sim_.plugin_manager(); }
+    [[nodiscard]] core::JobSystem* job_system() noexcept { return sim_.job_system(); }
+    [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return sim_.scene_doc(); }
+    [[nodiscard]] scene::EntityMap& entity_map() noexcept { return sim_.entity_map(); }
+    [[nodiscard]] uint64_t software_frames_rendered() const noexcept { return sw_frames_rendered_; }
+
+private:
+    AetherCpuConfig config_{};
+    AetherCpuHooks hooks_{};
+    runtime::SimulationSession sim_{};
+    rhi::SoftwareRhiBackend sw_rhi_{};
+    uint64_t frames_stepped_ = 0ULL;
+    uint64_t sw_frames_rendered_ = 0ULL;
+    bool initialized_ = false;
+};
+
+using ActiveRuntime = AetherCpuRuntime;
+using ActiveRuntimeConfig = AetherCpuConfig;
+using ActiveRuntimeHooks = AetherCpuHooks;
+#else
+using ActiveRuntime = runtime::EngineRuntime;
+using ActiveRuntimeConfig = runtime::RuntimeConfig;
+using ActiveRuntimeHooks = runtime::RuntimeHooks;
+#endif
 
 } // namespace
 
@@ -352,28 +687,38 @@ int main(int argc, char** argv) {
     size_t bp_scripts = 0u;
     float bp_charge = 0.0f;
     bool bp_unlocked = false;
-    std::string active_backend_name = "vulkan";
+#if defined(STRATUM_NO_VULKAN)
+    std::string active_backend_name = (opts.backend == rhi::RhiBackendKind::Auto)
+        ? std::string("software")
+        : std::string(rhi::to_string(opts.backend));
+#else
+    std::string active_backend_name = (opts.backend == rhi::RhiBackendKind::Auto)
+        ? std::string("vulkan")
+        : std::string(rhi::to_string(opts.backend));
+#endif
+    std::string runtime_error_msg;
 
     const bool enable_profiler = !opts.profile_trace_path.empty();
-    struct ProfilerGuard {
-        bool active = false;
-        ~ProfilerGuard() {
-            if (active) {
-                core::Profiler::set_enabled(false);
-                core::Profiler::clear();
-            }
-        }
-    } prof_guard{enable_profiler};
-
-    if (enable_profiler) {
-        core::Profiler::clear();
-        core::Profiler::set_enabled(true);
-        core::Profiler::set_thread_name("AetherMain");
-    }
 
     {
-        runtime::EngineRuntime rt;
-        runtime::RuntimeConfig cfg{};
+        struct ProfilerGuard {
+            bool active = false;
+            ~ProfilerGuard() {
+                if (active) {
+                    core::Profiler::set_enabled(false);
+                    core::Profiler::clear();
+                }
+            }
+        } prof_guard{enable_profiler};
+
+        if (enable_profiler) {
+            core::Profiler::clear();
+            core::Profiler::set_enabled(true);
+            core::Profiler::set_thread_name("AetherMain");
+        }
+
+        ActiveRuntime rt;
+        ActiveRuntimeConfig cfg{};
         cfg.headless = opts.headless;
         cfg.enable_renderer = true;
         cfg.enable_animation = true;
@@ -387,6 +732,13 @@ int main(int argc, char** argv) {
         cfg.width = opts.width;
         cfg.height = opts.height;
         cfg.title = opts.p3_all ? "Aether Citadel: Relic Run (P3 Edition)" : "Aether Citadel: Relic Run";
+#if defined(STRATUM_NO_VULKAN)
+        cfg.backend = (opts.backend == rhi::RhiBackendKind::Auto)
+            ? rhi::RhiBackendKind::Software
+            : opts.backend;
+        cfg.nextgen = opts.nextgen;
+        cfg.enable_cloth_hair = opts.p3_all;
+#else
         cfg.backend = opts.backend;
         cfg.nextgen = opts.nextgen;
         if (opts.p3_all) {
@@ -406,6 +758,7 @@ int main(int argc, char** argv) {
             cfg.enable_atmosphere = true;
             cfg.enable_volumetric_clouds = true;
         }
+#endif
         if (!opts.no_plugin) {
             cfg.scene_path = level1_path;
             const std::filesystem::path pp = resolve_game_plugin(argv[0]);
@@ -414,7 +767,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        auto load_game_scene = [&](runtime::EngineRuntime& r, const std::filesystem::path& spath) -> Status {
+        auto load_game_scene = [&](ActiveRuntime& r, const std::filesystem::path& spath) -> Status {
             if (!opts.no_plugin) {
                 return r.load_scene_transactional(spath, runtime::SceneTransitionMode::ReplaceWorld);
             }
@@ -507,7 +860,7 @@ int main(int argc, char** argv) {
         };
         std::vector<SentinelBinding> sentinel_bindings;
 
-        auto update_hud_widgets = [&](runtime::EngineRuntime& r) {
+        auto update_hud_widgets = [&](ActiveRuntime& r) {
             if (r.ui_context() == nullptr) return;
             auto& tree = r.ui().tree();
             if (auto* n = tree.get(hud_relics_label)) {
@@ -542,7 +895,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        auto build_ui_overlay = [&](runtime::EngineRuntime& r) {
+        auto build_ui_overlay = [&](ActiveRuntime& r) {
             if (r.ui_context() == nullptr) return;
             r.ui().clear_widgets();
             auto& tree = r.ui().tree();
@@ -670,7 +1023,7 @@ int main(int argc, char** argv) {
             update_hud_widgets(r);
         };
 
-        auto rebuild_nav_and_crowd = [&](runtime::EngineRuntime& r) {
+        auto rebuild_nav_and_crowd = [&](ActiveRuntime& r) {
             r.set_crowd_manager(nullptr);
             crowd.clear();
             nav_obstacles.clear();
@@ -741,7 +1094,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        auto bind_active_scene = [&](runtime::EngineRuntime& r) {
+        auto bind_active_scene = [&](ActiveRuntime& r) {
             player_ent = ecs::Entity::null();
             platform_ent = ecs::Entity::null();
             hinge_post_ent = ecs::Entity::null();
@@ -856,6 +1209,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Rank 28 8K Virtual Texturing (<= 16 MiB tile atlas) on Courtyard/Sanctum stonework & terrain
+#if !defined(STRATUM_NO_VULKAN)
                 if (r.renderer().is_initialized() &&
                     r.renderer().active_backend() == rhi::RhiBackendKind::Vulkan) {
                     const uint64_t vt_stone_id = assets::AssetRegistry::compute_asset_id("vt://aether_stone_runes_8k");
@@ -894,6 +1248,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+#endif
 
                 // Rank 29 Hardware Ray Tracing: polished floor + Reflective Beacon Shield + off-screen Portal Arch
                 {
@@ -1308,10 +1663,10 @@ int main(int argc, char** argv) {
             }
         };
 
-        runtime::RuntimeHooks hooks{};
+        ActiveRuntimeHooks hooks{};
         hooks.on_scene_loaded = bind_active_scene;
 
-        hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
+        hooks.on_fixed_update = [&](ActiveRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
 
             // 0. Step Rank 33 Sharded DedicatedServer (--multiplayer-test) at 20 Hz
@@ -1556,11 +1911,13 @@ int main(int argc, char** argv) {
             }
         };
 
-        hooks.on_variable_update = [&](runtime::EngineRuntime& r, float, float) {
+        hooks.on_variable_update = [&](ActiveRuntime& r, float, float) {
+#if !defined(STRATUM_NO_VULKAN)
             if (r.renderer().is_initialized()) {
                 custom_mats = std::max(custom_mats, r.renderer().custom_material_count());
                 custom_mat_draws = std::max(custom_mat_draws, r.last_frame_stats().custom_material_draws);
             }
+#endif
             const auto pstats = r.particles().stats();
             particles_alive = std::max(particles_alive, pstats.particles_alive);
             sub_emits = std::max(sub_emits, pstats.sub_emits);
@@ -1581,39 +1938,49 @@ int main(int argc, char** argv) {
             }
         };
 
+        bool runtime_ready = true;
         if (auto st = rt.init(cfg, std::move(hooks)); !st) {
-            core::log_error("AetherCitadel", "EngineRuntime init failed: {}", st.error().message);
-            return 1;
+            runtime_error_msg = "EngineRuntime init failed: " + st.error().message;
+            core::log_error("AetherCitadel", "{}", runtime_error_msg);
+            runtime_ready = false;
         }
-        if (opts.no_plugin) {
+#if !defined(STRATUM_NO_VULKAN)
+        if (runtime_ready && rt.renderer().is_initialized()) {
+            active_backend_name = std::string(rt.renderer().active_backend_name());
+        }
+#endif
+        if (runtime_ready && opts.no_plugin) {
             if (auto lst = load_game_scene(rt, level1_path); !lst) {
-                core::log_error("AetherCitadel", "Fallback Level 1 load failed: {}", lst.error().message);
-                rt.shutdown();
-                return 1;
+                runtime_error_msg = "Fallback Level 1 load failed: " + lst.error().message;
+                core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                runtime_ready = false;
             }
         }
-        rt.set_rng_seed(0xAE74E2ULL);
+        if (runtime_ready) {
+            rt.set_rng_seed(0xAE74E2ULL);
+        }
 
         // Attach Rank 4/5 ReplayRecorder or ReplayPlayer
         runtime::ReplayRecorder recorder;
         runtime::ReplayPlayer player;
         const bool is_replaying = !opts.replay_in_path.empty();
-        if (is_replaying) {
+        if (runtime_ready && is_replaying) {
             if (auto st = player.load(opts.replay_in_path); !st) {
-                core::log_error("AetherCitadel", "Replay load failed: {}", st.error().message);
-                rt.shutdown();
-                return 1;
+                replay_ok = false;
+                runtime_error_msg = "Replay load failed: " + st.error().message;
+                core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                runtime_ready = false;
+            } else if (auto pst = rt.start_replay_playback(&player); !pst) {
+                replay_ok = false;
+                runtime_error_msg = "Replay header validation failed: " + pst.error().message;
+                core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                runtime_ready = false;
             }
-            if (auto st = rt.start_replay_playback(&player); !st) {
-                core::log_error("AetherCitadel", "Replay header validation failed: {}", st.error().message);
-                rt.shutdown();
-                return 1;
-            }
-        } else if (!opts.replay_out_path.empty()) {
+        } else if (runtime_ready && !opts.replay_out_path.empty()) {
             if (auto st = rt.start_replay_recording(&recorder, 10u); !st) {
-                core::log_error("AetherCitadel", "Replay recording failed to start: {}", st.error().message);
-                rt.shutdown();
-                return 1;
+                runtime_error_msg = "Replay recording failed to start: " + st.error().message;
+                core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                runtime_ready = false;
             }
         }
 
@@ -1689,7 +2056,13 @@ int main(int argc, char** argv) {
 
             // 2b. Rank 3 Transactional Fault-Injection: valid-checksum save with missing .stseq
             //     must reject cleanly and preserve live world/AI/sequence/particles/clock bit-for-bit!
-            if (auto cap_fault = rt.capture_save_data(bag2); cap_fault) {
+            auto cap_fault = rt.capture_save_data(bag2);
+            if (!cap_fault) {
+                core::log_error("AetherCitadel", "Fault-injection save capture failed: {}",
+                                cap_fault.error().message);
+                return false;
+            }
+            {
                 scene::SaveGameData fault_save = std::move(*cap_fault);
                 scene::SaveSequenceState bad_seq{};
                 bad_seq.sequence_uri = "nonexistent_rank3_fault.stseq";
@@ -1832,6 +2205,7 @@ int main(int argc, char** argv) {
         };
 
         auto capture_p3_telemetry = [&]() {
+#if !defined(STRATUM_NO_VULKAN)
             if (rt.renderer().is_initialized()) {
                 render::FrameStats pfs{};
                 (void)rt.flush_and_readback_stats(pfs);
@@ -1878,6 +2252,26 @@ int main(int argc, char** argv) {
                 if (pfs.atmosphere_active) atmo_on = true;
                 if (pfs.volumetric_clouds_active) clouds_on = true;
             }
+#else
+            active_backend_name = "software";
+            uint32_t cpu_cloth_v = 0u;
+            uint32_t cpu_hair_s = 0u;
+            rt.world().each<ecs::ClothComponent>([&](ecs::Entity, const ecs::ClothComponent& cl) {
+                if (const physics::ClothSim* csim = physics::get_cloth_sim(cl); csim && csim->is_initialized()) {
+                    cpu_cloth_v += static_cast<uint32_t>(csim->vertex_count());
+                }
+            });
+            rt.world().each<ecs::HairComponent>([&](ecs::Entity, const ecs::HairComponent& hr) {
+                if (const physics::HairSim* hsim = physics::get_hair_sim(hr); hsim && hsim->is_initialized()) {
+                    cpu_hair_s += static_cast<uint32_t>(hsim->guide_strand_count());
+                }
+            });
+            if (cpu_cloth_v > 0u || cpu_hair_s > 0u) {
+                ch_on = true;
+                ch_cloth_verts = std::max(ch_cloth_verts, cpu_cloth_v);
+                ch_hair_strands = std::max(ch_hair_strands, cpu_hair_s);
+            }
+#endif
             if (rt.scripts()) {
                 bp_scripts = std::max(bp_scripts, rt.scripts()->vm_script_count());
                 if (portal_pedestal_ent.is_valid() && rt.world().is_alive(portal_pedestal_ent)) {
@@ -1892,6 +2286,7 @@ int main(int argc, char** argv) {
         auto transition_to_level2 = [&]() -> bool {
             // Snapshot Level 1 streaming/terrain/foliage/sequence/AI/P3 metrics before transitioning!
             capture_p3_telemetry();
+#if !defined(STRATUM_NO_VULKAN)
             if (rt.renderer().is_initialized()) {
                 render::FrameStats fs{};
                 (void)rt.flush_and_readback_stats(fs);
@@ -1902,6 +2297,7 @@ int main(int argc, char** argv) {
                 custom_mats = std::max(custom_mats, rt.renderer().custom_material_count());
                 custom_mat_draws = std::max(custom_mat_draws, rt.last_frame_stats().custom_material_draws);
             }
+#endif
             if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
                 const auto sst = rt.world_streamer()->stats();
                 stream_loaded = sst.loaded_cells;
@@ -1966,7 +2362,7 @@ int main(int argc, char** argv) {
         bool save_verified_done = false;
         bool pause_verified_done = false;
 
-        if (opts.headless) {
+        if (runtime_ready && opts.headless) {
             uint32_t frames_run = 0u;
             while (rt.clock().fixed_tick() < target_ticks && frames_run < max_frame_cap) {
                 const uint64_t cur_tick = rt.clock().fixed_tick();
@@ -1980,9 +2376,12 @@ int main(int argc, char** argv) {
                 }
 
                 if (auto st = rt.step_frame(frame_dt); !st) {
-                    core::log_error("AetherCitadel", "Frame {} failed: {}", frames_run, st.error().message);
-                    rt.shutdown();
-                    return 1;
+                    runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                    if (is_replaying) {
+                        replay_ok = false;
+                    }
+                    break;
                 }
                 ++frames_run;
 
@@ -1992,8 +2391,8 @@ int main(int argc, char** argv) {
                     save_verified_done = true;
                     save_ok = run_verify_save_and_bak();
                     if (!save_ok) {
-                        rt.shutdown();
-                        return 1;
+                        runtime_error_msg = "Mid-game save/reload verification failed";
+                        break;
                     }
                 }
 
@@ -2003,8 +2402,8 @@ int main(int argc, char** argv) {
                     pause_verified_done = true;
                     pause_menu_ok = run_verify_pause_menu();
                     if (!pause_menu_ok) {
-                        rt.shutdown();
-                        return 1;
+                        runtime_error_msg = "Pause menu verification failed";
+                        break;
                     }
                 }
 
@@ -2012,24 +2411,25 @@ int main(int argc, char** argv) {
                 if (portal_triggered && current_level == 1u && !opts.no_level2) {
                     portal_triggered = false;
                     if (!transition_to_level2()) {
-                        rt.shutdown();
-                        return 1;
+                        runtime_error_msg = "Level 1 -> Level 2 transition failed";
+                        break;
                     }
                 }
             }
 
-            if (!opts.dump_ppm_path.empty()) {
+            if (runtime_error_msg.empty() && !opts.dump_ppm_path.empty()) {
                 if (auto st = rt.dump_ppm(opts.dump_ppm_path); !st) {
-                    core::log_error("AetherCitadel", "PPM dump failed: {}", st.error().message);
-                    rt.shutdown();
-                    return 1;
+                    runtime_error_msg = "PPM dump failed: " + st.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
                 }
             }
-        } else {
+        } else if (runtime_ready) {
+#if !defined(STRATUM_NO_VULKAN)
             // Interactive windowed SDL3 + Vulkan playable mode!
             while (!rt.quit_requested() && !(rt.window().is_initialized() && rt.window().should_close())) {
                 if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
-                    core::log_error("AetherCitadel", "Windowed frame failed: {}", st.error().message);
+                    runtime_error_msg = "Windowed frame failed: " + st.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
                     break;
                 }
                 if (portal_triggered && current_level == 1u && !opts.no_level2) {
@@ -2040,106 +2440,117 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
+#else
+            runtime_error_msg = "Windowed mode unavailable in pure-CPU build";
+#endif
         }
 
         // Export Chrome Trace JSON if requested
-        if (enable_profiler) {
+        if (runtime_ready && enable_profiler) {
             const auto psnap = core::Profiler::snapshot();
             prof_frames = psnap.total_frames_recorded;
             prof_cpu_zones = psnap.cpu_zones.size();
             prof_gpu_spans = psnap.total_gpu_spans;
             if (auto est = core::Profiler::export_chrome_trace_json(opts.profile_trace_path); !est) {
-                core::log_error("AetherCitadel", "Profile trace export failed: {}", est.error().message);
-                rt.shutdown();
-                return 1;
+                runtime_error_msg = "Profile trace export failed: " + est.error().message;
+                core::log_error("AetherCitadel", "{}", runtime_error_msg);
             }
             core::Profiler::set_enabled(false);
             core::Profiler::clear();
             prof_guard.active = false;
         }
 
-        if (is_replaying) {
-            auto vst = rt.verify_active_replay_complete(false);
-            const auto& vr = player.verify_result();
-            replay_ok = vst.has_value() && vr.verified;
-            if (!replay_ok) {
-                core::log_error("AetherCitadel", "Replay verification failed: {}",
-                                vst ? vr.mismatch_reason : vst.error().message);
+        if (runtime_ready && is_replaying) {
+            if (runtime_error_msg.empty()) {
+                auto vst = rt.verify_active_replay_complete(false);
+                const auto& vr = player.verify_result();
+                replay_ok = vst.has_value() && vr.verified;
+                if (!replay_ok) {
+                    const std::string reason = vst ? vr.mismatch_reason : vst.error().message;
+                    core::log_error("AetherCitadel", "Replay verification failed: {}", reason);
+                }
+            } else {
+                replay_ok = false;
             }
             rt.set_replay_player(nullptr);
-        } else if (!opts.replay_out_path.empty()) {
+        } else if (runtime_ready && !opts.replay_out_path.empty()) {
             recorder.finish();
             rt.set_replay_recorder(nullptr);
-            if (auto st = recorder.save(opts.replay_out_path); !st) {
-                core::log_error("AetherCitadel", "Replay save failed: {}", st.error().message);
-                rt.shutdown();
-                return 1;
+            if (runtime_error_msg.empty()) {
+                if (auto st = recorder.save(opts.replay_out_path); !st) {
+                    runtime_error_msg = "Replay save failed: " + st.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                }
             }
         }
 
         // Collect final metrics before teardown
-        total_fixed_ticks = rt.clock().fixed_tick();
-        player_disp += length(last_pos - start_pos);
-        if (rt.animation() && player_ent.is_valid() && rt.world().is_alive(player_ent)) {
-            if (const auto* ag = rt.animation()->get_anim_graph(player_ent)) {
-                anim_state = std::string(ag->active_state_name());
+        if (runtime_ready) {
+            total_fixed_ticks = rt.clock().fixed_tick();
+            player_disp += length(last_pos - start_pos);
+            if (rt.animation() && player_ent.is_valid() && rt.world().is_alive(player_ent)) {
+                if (const auto* ag = rt.animation()->get_anim_graph(player_ent)) {
+                    anim_state = std::string(ag->active_state_name());
+                }
+                if (ik2_idx != SIZE_MAX) {
+                    ik2_err = rt.animation()->last_two_bone_ik_result(player_ent, ik2_idx).final_error;
+                }
+                if (fabrik_idx != SIZE_MAX) {
+                    fabrik_err = rt.animation()->last_fabrik_ik_result(player_ent, fabrik_idx).final_error;
+                }
             }
-            if (ik2_idx != SIZE_MAX) {
-                ik2_err = rt.animation()->last_two_bone_ik_result(player_ent, ik2_idx).final_error;
-            }
-            if (fabrik_idx != SIZE_MAX) {
-                fabrik_err = rt.animation()->last_fabrik_ik_result(player_ent, fabrik_idx).final_error;
-            }
-        }
-        const auto pstats = rt.particles().stats();
-        particles_alive = std::max(particles_alive, pstats.particles_alive);
-        sub_emits = std::max(sub_emits, pstats.sub_emits);
-        ribbon_verts = std::max(ribbon_verts, pstats.ribbon_verts);
+            const auto pstats = rt.particles().stats();
+            particles_alive = std::max(particles_alive, pstats.particles_alive);
+            sub_emits = std::max(sub_emits, pstats.sub_emits);
+            ribbon_verts = std::max(ribbon_verts, pstats.ribbon_verts);
 
-        if (rt.renderer().is_initialized()) {
-            render::FrameStats fs{};
-            (void)rt.flush_and_readback_stats(fs);
+#if !defined(STRATUM_NO_VULKAN)
+            if (rt.renderer().is_initialized()) {
+                render::FrameStats fs{};
+                (void)rt.flush_and_readback_stats(fs);
+                if (current_level == 1u) {
+                    terrain_chunks = rt.renderer().terrain_gpu_stats().active_chunks;
+                    const auto fstats = rt.renderer().foliage_gpu_stats();
+                    foliage_layers = fstats.layer_count;
+                    foliage_instances = fstats.total_instances;
+                }
+                custom_mats = std::max(custom_mats, rt.renderer().custom_material_count());
+                custom_mat_draws = std::max(custom_mat_draws, rt.last_frame_stats().custom_material_draws);
+            }
+#endif
+            if (current_level == 1u && rt.world_streamer() && rt.world_streamer()->is_initialized()) {
+                const auto sst = rt.world_streamer()->stats();
+                stream_loaded = sst.loaded_cells;
+                stream_hlod = sst.hlod_cells;
+                stream_migrations = sst.total_migrations;
+            }
+            if (rt.ai()) {
+                const auto ast = rt.ai()->stats();
+                ai_agents = std::max(ai_agents, ast.agent_count);
+                ai_alerts = std::max(ai_alerts, ast.alerted_agents);
+                ai_stimuli += ast.stimuli_processed;
+            }
             if (current_level == 1u) {
-                terrain_chunks = rt.renderer().terrain_gpu_stats().active_chunks;
-                const auto fstats = rt.renderer().foliage_gpu_stats();
-                foliage_layers = fstats.layer_count;
-                foliage_instances = fstats.total_instances;
+                seq_cues = rt.sequence_player().cues_fired_total();
+                seq_cam_restored = rt.sequence_player().camera_restored();
             }
-            custom_mats = std::max(custom_mats, rt.renderer().custom_material_count());
-            custom_mat_draws = std::max(custom_mat_draws, rt.last_frame_stats().custom_material_draws);
-        }
-        if (current_level == 1u && rt.world_streamer() && rt.world_streamer()->is_initialized()) {
-            const auto sst = rt.world_streamer()->stats();
-            stream_loaded = sst.loaded_cells;
-            stream_hlod = sst.hlod_cells;
-            stream_migrations = sst.total_migrations;
-        }
-        if (rt.ai()) {
-            const auto ast = rt.ai()->stats();
-            ai_agents = std::max(ai_agents, ast.agent_count);
-            ai_alerts = std::max(ai_alerts, ast.alerted_agents);
-            ai_stimuli += ast.stimuli_processed;
-        }
-        if (current_level == 1u) {
-            seq_cues = rt.sequence_player().cues_fired_total();
-            seq_cam_restored = rt.sequence_player().camera_restored();
-        }
-        plugins_loaded = rt.plugin_manager().plugin_count();
-        if (rt.plugin_manager().has_mcp_tool("aether.game_state")) {
-            if (auto pst = rt.plugin_manager().call_mcp_tool("aether.game_state", scene::JsonValue::make_object())) {
-                if (const auto* ft = pst->find("fixed_ticks"); ft && ft->is_number()) {
-                    plugin_ticks = static_cast<uint64_t>(ft->number_val);
-                }
-                if (const auto* bt = pst->find("bt_calls"); bt && bt->is_number()) {
-                    plugin_bt_calls = static_cast<uint64_t>(bt->number_val);
-                }
-                if (const auto* sc = pst->find("score_points"); sc && sc->is_number()) {
-                    plugin_score = static_cast<uint64_t>(sc->number_val);
+            plugins_loaded = rt.plugin_manager().plugin_count();
+            if (rt.plugin_manager().has_mcp_tool("aether.game_state")) {
+                if (auto pst = rt.plugin_manager().call_mcp_tool("aether.game_state", scene::JsonValue::make_object())) {
+                    if (const auto* ft = pst->find("fixed_ticks"); ft && ft->is_number()) {
+                        plugin_ticks = static_cast<uint64_t>(ft->number_val);
+                    }
+                    if (const auto* bt = pst->find("bt_calls"); bt && bt->is_number()) {
+                        plugin_bt_calls = static_cast<uint64_t>(bt->number_val);
+                    }
+                    if (const auto* sc = pst->find("score_points"); sc && sc->is_number()) {
+                        plugin_score = static_cast<uint64_t>(sc->number_val);
+                    }
                 }
             }
-        }
 
-        capture_p3_telemetry();
+            capture_p3_telemetry();
+        }
         if (opts.multiplayer_test && mp_server.is_running()) {
             mp_final_stats = mp_server.stats();
             mp_dropped_ticks = mp_server.shards().total_dropped_tick_errors();
@@ -2154,6 +2565,133 @@ int main(int argc, char** argv) {
     }
 
     const uint64_t live_bytes = MemoryTracker::total_live_bytes();
+    const bool mp_ok = opts.multiplayer_test &&
+        mp_final_stats.shard_count > 0u &&
+        mp_final_stats.handoffs_completed > 0ULL &&
+        mp_dropped_ticks == 0ULL &&
+        mp_final_stats.lag_comp_hits > 0ULL &&
+        mp_final_stats.budget_compliant;
+    const bool mp_failed = opts.multiplayer_test && !mp_ok;
+
+    // Build structured Rank 7 completion check list
+    std::vector<CompletionCheck> checks;
+    checks.reserve(20u);
+    if (!runtime_error_msg.empty()) {
+        checks.push_back(CompletionCheck{
+            "runtime_execution", true, false, runtime_error_msg
+        });
+    }
+    checks.push_back(CompletionCheck{
+        "victory", true, victory,
+        std::string("victory=") + (victory ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "relics_collected", true, relics_collected == 3u,
+        "relics_collected=" + std::to_string(relics_collected) + " (expected 3)"
+    });
+    checks.push_back(CompletionCheck{
+        "triggers_fired", true, triggers_fired > 0u,
+        "triggers_fired=" + std::to_string(triggers_fired) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "level_transitions", !opts.no_level2, opts.no_level2 || level_transitions >= 1u,
+        opts.no_level2 ? "skipped (--no-level2)"
+                       : ("level_transitions=" + std::to_string(level_transitions) + " (expected >= 1)")
+    });
+    checks.push_back(CompletionCheck{
+        "stairs_climbed", true, stairs_climbed,
+        std::string("stairs_climbed=") + (stairs_climbed ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "platform_carried", true, platform_carried,
+        std::string("platform_carried=") + (platform_carried ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "ccd_hit", true, ccd_hit,
+        std::string("ccd_hit=") + (ccd_hit ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "hinge_moved", true, hinge_moved,
+        std::string("hinge_moved=") + (hinge_moved ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "bad_reload_preserved", true, bad_reload_preserved,
+        std::string("bad_reload_preserved=") + (bad_reload_preserved ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "bp_unlocked", true, bp_unlocked,
+        std::string("bp_unlocked=") + (bp_unlocked ? "true" : "false") + " (expected true)"
+    });
+    checks.push_back(CompletionCheck{
+        "ai_agents", true, ai_agents > 0u,
+        "ai_agents=" + std::to_string(ai_agents) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "nav_polys", true, nav_polys > 0u,
+        "nav_polys=" + std::to_string(nav_polys) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "particles_alive", true, particles_alive > 0u,
+        "particles_alive=" + std::to_string(particles_alive) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "plugins", !opts.no_plugin, opts.no_plugin || (plugins_loaded > 0u && plugin_ticks > 0ULL),
+        opts.no_plugin
+            ? "skipped (--no-plugin)"
+            : ("plugins_loaded=" + std::to_string(plugins_loaded) +
+               ", plugin_ticks=" + std::to_string(plugin_ticks) + " (expected > 0)")
+    });
+    checks.push_back(CompletionCheck{
+        "save_reload", opts.verify_save_reload, !opts.verify_save_reload || (save_ok && bak_fallback_ok),
+        opts.verify_save_reload
+            ? (std::string("save_ok=") + (save_ok ? "true" : "false") +
+               ", bak_fallback_ok=" + (bak_fallback_ok ? "true" : "false"))
+            : "skipped (not requested)"
+    });
+    checks.push_back(CompletionCheck{
+        "pause_menu", opts.verify_pause_menu, !opts.verify_pause_menu || pause_menu_ok,
+        opts.verify_pause_menu
+            ? (std::string("pause_menu_ok=") + (pause_menu_ok ? "true" : "false"))
+            : "skipped (not requested)"
+    });
+    const bool has_replay_in = !opts.replay_in_path.empty();
+    checks.push_back(CompletionCheck{
+        "replay", has_replay_in, !has_replay_in || replay_ok,
+        has_replay_in
+            ? (std::string("replay_ok=") + (replay_ok ? "true" : "false"))
+            : "skipped (not requested)"
+    });
+    checks.push_back(CompletionCheck{
+        "multiplayer", opts.multiplayer_test, !opts.multiplayer_test || mp_ok,
+        opts.multiplayer_test
+            ? ("mp_ok=" + std::string(mp_ok ? "true" : "false") +
+               " shards=" + std::to_string(mp_final_stats.shard_count) +
+               " handoffs=" + std::to_string(mp_final_stats.handoffs_completed) +
+               " dropped=" + std::to_string(mp_dropped_ticks) +
+               " lag_hits=" + std::to_string(mp_final_stats.lag_comp_hits))
+            : "skipped (not requested)"
+    });
+    checks.push_back(CompletionCheck{
+        "live_bytes", true, live_bytes == 0ULL,
+        "live_bytes=" + std::to_string(live_bytes) + " (expected 0)"
+    });
+
+    size_t failed_check_count = 0u;
+    for (const CompletionCheck& c : checks) {
+        if (c.enabled && !c.passed) {
+            ++failed_check_count;
+        }
+    }
+    const bool all_completion_passed = (failed_check_count == 0u);
+    const bool base_checks_passed =
+        runtime_error_msg.empty() &&
+        live_bytes == 0ULL &&
+        replay_ok &&
+        !mp_failed &&
+        (!opts.verify_save_reload || (save_ok && bak_fallback_ok)) &&
+        (!opts.verify_pause_menu || pause_menu_ok);
+    const bool overall_passed = opts.verify_completion ? all_completion_passed : base_checks_passed;
+
     std::printf(
         "AetherCitadel | victory=%s | relics=%u/3 | triggers=%u | level=%u | level_transitions=%u | "
         "fixed_ticks=%llu | fps=%u | stairs_climbed=%s | platform_carried=%s | ccd_hit=%s | hinge_moved=%s | "
@@ -2170,7 +2708,7 @@ int main(int argc, char** argv) {
         "upscale=%s | upscale_backend=%s | up_res=%ux%u->%ux%u | cloth_hair=%s | cloth_verts=%u | hair_strands=%u | "
         "clouds_atmo=%s | clouds=%s | mp_test=%s | mp_shards=%u | mp_handoffs=%llu | mp_dropped=%llu | "
         "mp_lag_hits=%llu/%llu | mp_ok=%s | bp_scripts=%zu | bp_charge=%.2f | bp_unlocked=%s | "
-        "backend=%s | live_bytes=%llu\n",
+        "backend=%s | completion_verified=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
         relics_collected,
         triggers_fired,
@@ -2253,26 +2791,113 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(mp_dropped_ticks),
         static_cast<unsigned long long>(mp_final_stats.lag_comp_hits),
         static_cast<unsigned long long>(mp_final_stats.lag_comp_queries),
-        mp_final_stats.budget_compliant ? "true" : "false",
+        mp_ok ? "true" : "false",
         bp_scripts,
         static_cast<double>(bp_charge),
         bp_unlocked ? "true" : "false",
         active_backend_name.c_str(),
+        all_completion_passed ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
 
-    const bool mp_failed = opts.multiplayer_test &&
-        (mp_final_stats.handoffs_completed == 0ULL || mp_dropped_ticks != 0ULL ||
-         mp_final_stats.lag_comp_hits == 0ULL || !mp_final_stats.budget_compliant);
-    if (live_bytes != 0ULL || !replay_ok || mp_failed ||
-        (opts.verify_save_reload && (!save_ok || !bak_fallback_ok)) ||
-        (opts.verify_pause_menu && !pause_menu_ok)) {
-        std::fprintf(stderr, "AetherCitadel verification failure (live_bytes=%llu, replay_ok=%d, save_ok=%d, bak=%d, pause=%d, mp_failed=%d)\n",
+    bool report_write_ok = true;
+    if (!opts.json_report_path.empty()) {
+        scene::JsonValue root = scene::JsonValue::make_object();
+        root.set("game", "Aether Citadel: Relic Run");
+        root.set("victory", victory);
+        root.set("relics_collected", relics_collected);
+        root.set("triggers_fired", triggers_fired);
+        root.set("current_level", current_level);
+        root.set("level_transitions", level_transitions);
+        root.set("fixed_ticks", total_fixed_ticks);
+        root.set("fps", opts.fps);
+        root.set("backend", active_backend_name);
+        root.set("p3_active", opts.p3_all);
+        root.set("verify_completion", opts.verify_completion);
+        root.set("passed", overall_passed);
+        root.set("live_bytes", live_bytes);
+
+        scene::JsonValue metrics = scene::JsonValue::make_object();
+        metrics.set("stairs_climbed", stairs_climbed);
+        metrics.set("platform_carried", platform_carried);
+        metrics.set("ccd_hit", ccd_hit);
+        metrics.set("hinge_moved", hinge_moved);
+        metrics.set("bad_reload_preserved", bad_reload_preserved);
+        metrics.set("bp_scripts", static_cast<uint64_t>(bp_scripts));
+        metrics.set("bp_charge", static_cast<double>(bp_charge));
+        metrics.set("bp_unlocked", bp_unlocked);
+        metrics.set("ai_agents", static_cast<uint64_t>(ai_agents));
+        metrics.set("nav_polys", nav_polys);
+        metrics.set("particles_alive", particles_alive);
+        metrics.set("plugins_loaded", static_cast<uint64_t>(plugins_loaded));
+        metrics.set("plugin_ticks", plugin_ticks);
+        metrics.set("save_ok", save_ok);
+        metrics.set("bak_fallback_ok", bak_fallback_ok);
+        metrics.set("pause_menu_ok", pause_menu_ok);
+        metrics.set("replay_ok", replay_ok);
+        metrics.set("mp_test", opts.multiplayer_test);
+        metrics.set("mp_ok", mp_ok);
+        root.set("metrics", std::move(metrics));
+
+        scene::JsonValue checks_arr = scene::JsonValue::make_array();
+        scene::JsonValue failed_arr = scene::JsonValue::make_array();
+        for (const CompletionCheck& c : checks) {
+            scene::JsonValue co = scene::JsonValue::make_object();
+            co.set("name", c.name);
+            co.set("enabled", c.enabled);
+            co.set("passed", c.passed);
+            co.set("detail", c.detail);
+            checks_arr.push_back(std::move(co));
+            if (c.enabled && !c.passed) {
+                failed_arr.push_back(c.name);
+            }
+        }
+        root.set("checks", std::move(checks_arr));
+        root.set("failed_checks", std::move(failed_arr));
+
+        std::error_code dir_ec;
+        if (opts.json_report_path.has_parent_path()) {
+            std::filesystem::create_directories(opts.json_report_path.parent_path(), dir_ec);
+        }
+        std::ofstream ofs(opts.json_report_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            std::fprintf(stderr, "AetherCitadel failed to open --json-report path: %s\n",
+                         opts.json_report_path.string().c_str());
+            report_write_ok = false;
+        } else {
+            const std::string payload = scene::dump_json(root, 2) + "\n";
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            ofs.flush();
+            if (!ofs.good()) {
+                std::fprintf(stderr, "AetherCitadel failed writing --json-report path: %s\n",
+                             opts.json_report_path.string().c_str());
+                report_write_ok = false;
+            }
+        }
+    }
+
+    if (opts.verify_completion && !all_completion_passed) {
+        std::fprintf(stderr,
+                     "AetherCitadel --verify-completion FAILED (%zu unmet criteria, live_bytes=%llu):\n",
+                     failed_check_count,
+                     static_cast<unsigned long long>(live_bytes));
+        for (const CompletionCheck& c : checks) {
+            if (c.enabled && !c.passed) {
+                std::fprintf(stderr, "  [FAIL] %s: %s\n", c.name.c_str(), c.detail.c_str());
+            }
+        }
+        return 1;
+    }
+
+    if (!overall_passed || !report_write_ok) {
+        std::fprintf(stderr,
+                     "AetherCitadel verification failure (live_bytes=%llu, replay_ok=%d, save_ok=%d, bak=%d, pause=%d, mp_failed=%d, err=%s)\n",
                      static_cast<unsigned long long>(live_bytes),
                      replay_ok ? 1 : 0,
                      save_ok ? 1 : 0,
                      bak_fallback_ok ? 1 : 0,
                      pause_menu_ok ? 1 : 0,
-                     mp_failed ? 1 : 0);
+                     mp_failed ? 1 : 0,
+                     runtime_error_msg.empty() ? "none" : runtime_error_msg.c_str());
         return 1;
     }
     return 0;

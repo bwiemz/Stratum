@@ -3,6 +3,7 @@ add_library(stratum_runtime_cpu STATIC
     input_buffer.cpp
     replay.cpp
     sequence_player.cpp
+    simulation_save.cpp
     simulation_session.cpp
     world_streamer.cpp
 )
