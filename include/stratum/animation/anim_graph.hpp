@@ -430,6 +430,9 @@ public:
     [[nodiscard]] AnimGraphRuntimeSnapshot capture_snapshot() const;
     void restore_snapshot(const AnimGraphRuntimeSnapshot& snap) noexcept;
 
+    // Deterministic FNV-1a state hash for replay and save/reload verification
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+
 private:
     struct LiveParam {
         AnimGraphParamType type = AnimGraphParamType::Float;

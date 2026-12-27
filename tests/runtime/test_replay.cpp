@@ -1,13 +1,23 @@
+#include "stratum/ai/ai_system.hpp"
+#include "stratum/animation/anim_graph.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/nav/crowd.hpp"
+#include "stratum/nav/navmesh.hpp"
+#include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/sequence_player.hpp"
+#include "stratum/scene/sequence.hpp"
+#include "stratum/scripting/blueprint_compiler.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
+#include "stratum/scripting/script_system.hpp"
 #include "stratum/test/test_harness.hpp"
 
 #include <array>
@@ -327,6 +337,8 @@ STRATUM_TEST(replay_deterministic_120_ticks_across_all_framerates_and_jitter) {
         ReplayPlayer player;
         STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
         STRATUM_EXPECT_TRUE(player.is_loaded());
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+        STRATUM_EXPECT_TRUE(player.validate_header(scene_hash, kFixedDt, 42ULL).has_value());
 
         SimulationClock clock(SimulationClockConfig{player.data().header.fixed_dt, 0.1f, 8u, 1.0f});
         FixedStepInputBuffer input_buf(0.0f);
@@ -351,8 +363,20 @@ STRATUM_TEST(replay_deterministic_120_ticks_across_all_framerates_and_jitter) {
 
         STRATUM_EXPECT_EQ(clock.fixed_tick(), static_cast<uint64_t>(kTotalTicks));
         STRATUM_EXPECT_TRUE(player.is_finished());
+        STRATUM_EXPECT_FALSE(player.verify_result().verified); // Must stay false until finalize_verification()!
+        STRATUM_EXPECT_TRUE(player.finalize_verification().has_value());
+        STRATUM_EXPECT_TRUE(player.verify_result().verified);
         STRATUM_EXPECT_TRUE(player.verify_result().matched);
+        STRATUM_EXPECT_TRUE(player.verify_result().completed_all_ticks);
+        STRATUM_EXPECT_TRUE(player.verify_result().scene_hash_matched);
+        STRATUM_EXPECT_TRUE(player.verify_result().fixed_dt_matched);
+        STRATUM_EXPECT_TRUE(player.verify_result().seed_matched);
+        STRATUM_EXPECT_EQ(player.verify_result().expected_checkpoints, kTotalTicks);
         STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 0u);
+        STRATUM_EXPECT_EQ(player.verify_result().first_missing_tick, 0ULL);
+        STRATUM_EXPECT_EQ(player.verify_result().ticks_replayed, static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_EQ(player.verify_result().expected_total_ticks, static_cast<uint64_t>(kTotalTicks));
         STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, 0ULL);
         STRATUM_EXPECT_EQ(compute_simulation_state_hash(rig.world, rig.physics), recorded_final_hash);
         STRATUM_EXPECT_NEAR(rig.physics.body_linear_velocity(rig.crate_h).x, recorded_crate_vx, 0.0f);
@@ -398,6 +422,7 @@ STRATUM_TEST(replay_deterministic_120_ticks_across_all_framerates_and_jitter) {
 
         ReplayPlayer player;
         player.set_replay(std::move(*loaded));
+        STRATUM_EXPECT_TRUE(player.validate_header(scene_hash, kFixedDt, 42ULL).has_value());
         SimulationClock clock(SimulationClockConfig{kFixedDt, 0.1f, 8u, 1.0f});
         FixedStepInputBuffer input_buf(0.0f);
 
@@ -416,8 +441,533 @@ STRATUM_TEST(replay_deterministic_120_ticks_across_all_framerates_and_jitter) {
         STRATUM_EXPECT_FALSE(player.verify_result().matched);
         STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, kTamperTick);
         STRATUM_EXPECT_NE(player.verify_result().expected_hash, player.verify_result().actual_hash);
+        auto fst = player.finalize_verification();
+        STRATUM_EXPECT_FALSE(fst.has_value());
+        if (!fst) {
+            STRATUM_EXPECT_EQ(fst.error().code, ErrorCode::ValidationError);
+        }
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+        STRATUM_EXPECT_FALSE(player.verify_result().mismatch_reason.empty());
     }
 
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_strict_replay_verification_adversarial_rejection_matrix) {
+    constexpr double kFixedDt = 1.0 / 60.0;
+    constexpr uint64_t kSeed = 0x51A705ULL;
+    const uint64_t kSceneHash = compute_text_hash("rank5_adversarial_scene");
+
+    // 0. Default-constructed ReplayVerifyResult MUST have verified == false!
+    {
+        ReplayVerifyResult def{};
+        STRATUM_EXPECT_FALSE(def.verified);
+        STRATUM_EXPECT_FALSE(def.header_validated);
+        STRATUM_EXPECT_FALSE(def.scene_hash_matched);
+        STRATUM_EXPECT_FALSE(def.fixed_dt_matched);
+        STRATUM_EXPECT_FALSE(def.seed_matched);
+        STRATUM_EXPECT_FALSE(def.completed_all_ticks);
+
+        ReplayPlayer empty_player;
+        auto fst = empty_player.finalize_verification();
+        STRATUM_EXPECT_FALSE(fst.has_value());
+        STRATUM_EXPECT_EQ(fst.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_FALSE(empty_player.verify_result().verified);
+    }
+
+    // Record a clean 20-tick replay with checkpoint every 5 ticks (ticks 5, 10, 15, 20)
+    ReplayData recorded{};
+    {
+        DeterministicSimRig rig;
+        rig.setup();
+        platform::InputSystem raw_input;
+        FixedStepInputBuffer input_buf(0.0f);
+        ReplayRecorder recorder;
+        recorder.begin(kSeed, kFixedDt, kSceneHash, 5u);
+
+        for (uint64_t t = 1; t <= 20u; ++t) {
+            raw_input.begin_frame();
+            raw_input.inject_action(platform::ActionId::MoveRight, true);
+            input_buf.latch_frame(raw_input, static_cast<float>(kFixedDt));
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            recorder.record_tick_input(t, input_buf);
+            rig.run_fixed_tick(input_buf, static_cast<float>(kFixedDt));
+            recorder.record_checkpoint_if_due(t, rig.world, rig.physics);
+            input_buf.end_fixed_step();
+            rig.physics.clear_pending_frame_forces();
+        }
+        recorder.finish();
+        recorded = recorder.data();
+        STRATUM_EXPECT_EQ(recorded.ticks.size(), 20u);
+        STRATUM_EXPECT_EQ(recorded.checkpoints.size(), 4u);
+    }
+
+    // 1. Truncated playback (stops at tick 12 before checkpoints 15 & 20) -> MUST FAIL finalize_verification()!
+    {
+        DeterministicSimRig rig;
+        rig.setup();
+        FixedStepInputBuffer input_buf(0.0f);
+        ReplayPlayer player;
+        player.set_replay(recorded);
+        STRATUM_EXPECT_TRUE(player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+
+        for (uint64_t t = 1; t <= 12u; ++t) {
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(t, input_buf));
+            rig.run_fixed_tick(input_buf, static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.verify_checkpoint_if_present(t, rig.world, rig.physics));
+            input_buf.end_fixed_step();
+            rig.physics.clear_pending_frame_forces();
+        }
+
+        STRATUM_EXPECT_FALSE(player.is_finished());
+        auto fst = player.finalize_verification();
+        STRATUM_EXPECT_FALSE(fst.has_value());
+        STRATUM_EXPECT_EQ(fst.error().code, ErrorCode::ValidationError);
+        const auto& vr = player.verify_result();
+        STRATUM_EXPECT_FALSE(vr.verified);
+        STRATUM_EXPECT_EQ(vr.expected_checkpoints, 4u);
+        STRATUM_EXPECT_EQ(vr.checkpoints_checked, 2u);
+        STRATUM_EXPECT_EQ(vr.missing_checkpoints, 2u);
+        STRATUM_EXPECT_EQ(vr.first_missing_tick, 15ULL);
+        STRATUM_EXPECT_EQ(vr.ticks_replayed, 12ULL);
+        STRATUM_EXPECT_EQ(vr.expected_total_ticks, 20ULL);
+        STRATUM_EXPECT_FALSE(vr.completed_all_ticks);
+        STRATUM_EXPECT_FALSE(vr.mismatch_reason.empty());
+    }
+
+    // 2. Skipped tick jumping over checkpoint at tick 5 -> MUST FAIL IMMEDIATELY on tick 6!
+    {
+        DeterministicSimRig rig;
+        rig.setup();
+        FixedStepInputBuffer input_buf(0.0f);
+        ReplayPlayer player;
+        player.set_replay(recorded);
+        STRATUM_EXPECT_TRUE(player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+
+        for (uint64_t t = 1; t <= 4u; ++t) {
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(t, input_buf));
+            rig.run_fixed_tick(input_buf, static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.verify_checkpoint_if_present(t, rig.world, rig.physics));
+            input_buf.end_fixed_step();
+            rig.physics.clear_pending_frame_forces();
+        }
+        // Jump straight to tick 6, skipping tick 5's checkpoint!
+        input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+        STRATUM_EXPECT_TRUE(player.apply_tick_input(6u, input_buf));
+        rig.run_fixed_tick(input_buf, static_cast<float>(kFixedDt));
+        const bool ok_at_6 = player.verify_checkpoint_if_present(6u, rig.world, rig.physics);
+        input_buf.end_fixed_step();
+
+        STRATUM_EXPECT_FALSE(ok_at_6);
+        STRATUM_EXPECT_FALSE(player.verify_result().matched);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 1u);
+        STRATUM_EXPECT_EQ(player.verify_result().first_missing_tick, 5ULL);
+        STRATUM_EXPECT_FALSE(player.verify_result().mismatch_reason.empty());
+        STRATUM_EXPECT_FALSE(player.finalize_verification().has_value());
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+    }
+
+    // 3. Unvalidated header -> MUST FAIL finalize_verification() even if all ticks & checkpoints matched!
+    {
+        DeterministicSimRig rig;
+        rig.setup();
+        FixedStepInputBuffer input_buf(0.0f);
+        ReplayPlayer player;
+        player.set_replay(recorded);
+        for (uint64_t t = 1; t <= 20u; ++t) {
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(t, input_buf));
+            rig.run_fixed_tick(input_buf, static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.verify_checkpoint_if_present(t, rig.world, rig.physics));
+            input_buf.end_fixed_step();
+            rig.physics.clear_pending_frame_forces();
+        }
+        auto fst = player.finalize_verification();
+        STRATUM_EXPECT_FALSE(fst.has_value());
+        STRATUM_EXPECT_EQ(fst.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+        STRATUM_EXPECT_FALSE(player.verify_result().header_validated);
+    }
+
+    // 4. Tampered scene_hash, tampered fixed_dt, tampered seed -> ALL MUST FAIL validate_header & finalize_verification!
+    {
+        ReplayPlayer p_scene;
+        p_scene.set_replay(recorded);
+        auto st = p_scene.validate_header(kSceneHash ^ 1ULL, kFixedDt, kSeed);
+        STRATUM_EXPECT_FALSE(st.has_value());
+        STRATUM_EXPECT_EQ(st.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_FALSE(p_scene.verify_result().scene_hash_matched);
+        STRATUM_EXPECT_TRUE(p_scene.verify_result().fixed_dt_matched);
+        STRATUM_EXPECT_TRUE(p_scene.verify_result().seed_matched);
+        STRATUM_EXPECT_FALSE(p_scene.finalize_verification().has_value());
+    }
+    {
+        ReplayPlayer p_dt;
+        p_dt.set_replay(recorded);
+        auto st = p_dt.validate_header(kSceneHash, 1.0 / 30.0, kSeed);
+        STRATUM_EXPECT_FALSE(st.has_value());
+        STRATUM_EXPECT_EQ(st.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_TRUE(p_dt.verify_result().scene_hash_matched);
+        STRATUM_EXPECT_FALSE(p_dt.verify_result().fixed_dt_matched);
+        STRATUM_EXPECT_TRUE(p_dt.verify_result().seed_matched);
+        STRATUM_EXPECT_FALSE(p_dt.finalize_verification().has_value());
+    }
+    {
+        ReplayPlayer p_seed;
+        p_seed.set_replay(recorded);
+        auto st = p_seed.validate_header(kSceneHash, kFixedDt, kSeed ^ 0xFFULL);
+        STRATUM_EXPECT_FALSE(st.has_value());
+        STRATUM_EXPECT_EQ(st.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_TRUE(p_seed.verify_result().scene_hash_matched);
+        STRATUM_EXPECT_TRUE(p_seed.verify_result().fixed_dt_matched);
+        STRATUM_EXPECT_FALSE(p_seed.verify_result().seed_matched);
+        STRATUM_EXPECT_FALSE(p_seed.finalize_verification().has_value());
+    }
+
+    // 5. Empty checkpoint list -> MUST FAIL by default, pass ONLY with allow_empty_checkpoints == true!
+    {
+        ReplayData no_cp = recorded;
+        no_cp.checkpoints.clear();
+        no_cp.header.checkpoint_count = 0u;
+
+        ReplayPlayer player;
+        player.set_replay(no_cp);
+        STRATUM_EXPECT_TRUE(player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+        FixedStepInputBuffer input_buf(0.0f);
+        for (uint64_t t = 1; t <= 20u; ++t) {
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(t, input_buf));
+            input_buf.end_fixed_step();
+        }
+        auto fail_default = player.finalize_verification(false);
+        STRATUM_EXPECT_FALSE(fail_default.has_value());
+        STRATUM_EXPECT_EQ(fail_default.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+
+        // Fresh player opting explicitly into allow_empty_checkpoints = true succeeds when header + all ticks complete
+        player.reset();
+        STRATUM_EXPECT_TRUE(player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+        for (uint64_t t = 1; t <= 20u; ++t) {
+            input_buf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(t, input_buf));
+            input_buf.end_fixed_step();
+        }
+        STRATUM_EXPECT_TRUE(player.finalize_verification(true).has_value());
+        STRATUM_EXPECT_TRUE(player.verify_result().verified);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_comprehensive_state_hash_detects_single_bit_subsystem_divergence) {
+    // Verify SimulationStateHashContext detects single-bit mutations in EVERY CPU subsystem:
+    // 1. Entity Transform
+    // 2. Physics rigid body linear velocity
+    // 3. Script VM variable & Blueprint variables / Delay timer / DoOnce / Gate
+    // 4. ParticleSystemCpu state
+    // 5. AiSystem Blackboard / BT / Perception state
+    // 6. SequencePlayer timeline state
+    // 7. CrowdManager agent state
+    // 8. AnimGraphInstance state
+    {
+    ecs::World world;
+    physics::PhysicsWorld physics;
+    particles::ParticleSystemCpu particles;
+    ai::AiSystem ai_sys;
+    scripting::ScriptSystem scripts;
+    SequencePlayer seq_player;
+    nav::NavMesh navmesh;
+    nav::CrowdManager crowd;
+    animation::AnimGraphInstance anim_graph_inst;
+
+    physics.set_gravity(Vec3(0.0f, -9.81f, 0.0f));
+
+    // Entity 1: dynamic rigid body + particle emitter
+    const ecs::Entity actor = world.create_entity();
+    {
+        ecs::NameComponent nc{};
+        nc.set_name("HeroActor");
+        world.add_component(actor, nc);
+        world.add_component(actor, ecs::TransformComponent{
+            .position = {1.0f, 2.0f, 3.0f},
+            .rotation = Quat::identity(),
+            .scale = {1.0f, 1.0f, 1.0f}
+        });
+        world.add_component(actor, ecs::RigidBodyDescComponent{
+            .type = ecs::BodyType::Dynamic,
+            .mass = 1.0f
+        });
+        world.add_component(actor, ecs::ColliderDescComponent{
+            .shape = ecs::ShapeType::Sphere,
+            .radius = 0.5f
+        });
+        ecs::ParticleEmitterComponent pec{};
+        pec.enabled = true;
+        pec.max_particles = 32u;
+        pec.spawn_rate = 60.0f;
+        pec.lifetime_min = 1.0f;
+        pec.lifetime_max = 1.0f;
+        world.add_component(actor, pec);
+    }
+    physics.sync_from_ecs(world);
+    ecs::propagate_transforms(world);
+    particles.sync_from_ecs(world);
+    particles.step(world, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f));
+    particles.step(world, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f));
+
+    // Blueprint script with variable + Delay timer + DoOnce + Gate
+    const ecs::Entity bp_ent = world.create_entity();
+    {
+        ecs::NameComponent nc{};
+        nc.set_name("BlueprintNode");
+        world.add_component(bp_ent, nc);
+        world.add_component(bp_ent, ecs::TransformComponent{});
+
+        scripting::BlueprintGraph bg{};
+        bg.name = "Rank5BpStateTest";
+        scripting::BlueprintVariable v_charge{};
+        v_charge.name = "charge";
+        v_charge.type = scripting::BlueprintPinType::Float;
+        v_charge.default_value.float_val = 0.25f;
+        bg.variables.push_back(v_charge);
+
+        scripting::BlueprintNode n_upd{};
+        n_upd.id = 1u;
+        n_upd.kind = scripting::BlueprintNodeKind::OnUpdate;
+        bg.nodes.push_back(n_upd);
+
+        scripting::BlueprintNode n_once{};
+        n_once.id = 2u;
+        n_once.kind = scripting::BlueprintNodeKind::DoOnce;
+        bg.nodes.push_back(n_once);
+
+        scripting::BlueprintNode n_delay{};
+        n_delay.id = 3u;
+        n_delay.kind = scripting::BlueprintNodeKind::Delay;
+        n_delay.float_param = 0.5f;
+        bg.nodes.push_back(n_delay);
+
+        scripting::BlueprintNode n_gate{};
+        n_gate.id = 4u;
+        n_gate.kind = scripting::BlueprintNodeKind::Gate;
+        n_gate.bool_param = true;
+        bg.nodes.push_back(n_gate);
+
+        scripting::BlueprintNode n_const{};
+        n_const.id = 5u;
+        n_const.kind = scripting::BlueprintNodeKind::ConstFloat;
+        n_const.float_param = 1.0f;
+        bg.nodes.push_back(n_const);
+
+        scripting::BlueprintNode n_set{};
+        n_set.id = 6u;
+        n_set.kind = scripting::BlueprintNodeKind::SetVar;
+        n_set.str_param = "charge";
+        bg.nodes.push_back(n_set);
+
+        bg.links.push_back({1u, "exec", 2u, "exec", true});
+        bg.links.push_back({2u, "completed", 3u, "exec", true});
+        bg.links.push_back({3u, "completed", 4u, "enter", true});
+        bg.links.push_back({4u, "exit", 6u, "exec", true});
+        bg.links.push_back({5u, "value", 6u, "value", false});
+
+        auto compiled = scripting::compile_blueprint(bg);
+        STRATUM_EXPECT_TRUE(compiled.has_value());
+        if (!compiled) {
+            std::fprintf(stderr, "compile_blueprint failed: %s\n", compiled.error().message.c_str());
+            return;
+        }
+        auto sid = scripts.register_script("bp://rank5_test", std::move(*compiled));
+        STRATUM_EXPECT_TRUE(sid.has_value());
+        if (!sid) {
+            return;
+        }
+        STRATUM_EXPECT_TRUE(scripts.bind_entity(world, bp_ent, *sid).has_value());
+        platform::InputSystem empty_in;
+        scripts.update(world, physics, empty_in, nullptr, 1.0f / 60.0f);
+    }
+
+    // AI agent with Blackboard
+    {
+        ai::BehaviorTreeAsset bt{};
+        bt.name = "Rank5Bt";
+        ai::BtNode root{};
+        root.id = 1u;
+        root.name = "RootWait";
+        root.kind = ai::BtNodeKind::Wait;
+        root.duration_sec = 1.0f;
+        bt.nodes.push_back(root);
+        bt.root_id = 1u;
+        auto b_st = ai_sys.bind_agent(actor, bt);
+        STRATUM_EXPECT_TRUE(b_st.has_value());
+        if (!b_st || !ai_sys.get_blackboard(actor)) {
+            return;
+        }
+        ai_sys.get_blackboard(actor)->set_float("threat", 0.5f);
+    }
+
+    // SequencePlayer
+    scene::EntityMap emap{};
+    emap.entities["HeroActor"] = actor;
+    {
+        scene::SequenceDocument sdoc{};
+        sdoc.name = "Rank5Seq";
+        sdoc.duration_sec = 2.0f;
+        STRATUM_EXPECT_TRUE(seq_player.load(sdoc, "seq://rank5", &world).has_value());
+        STRATUM_EXPECT_TRUE(seq_player.play(world, emap, true).has_value());
+        seq_player.step(0.1f, world, emap, false, 1.0f);
+    }
+
+    // CrowdManager
+    nav::CrowdAgentHandle crowd_h = nav::kInvalidCrowdAgent;
+    {
+        nav::NavMeshConfig ncfg{};
+        nav::NavGeometryInput ngeo{};
+        ngeo.add_plane(Vec3(0.0f, 0.0f, 0.0f), 5.0f, 5.0f);
+        auto nst = navmesh.build(ngeo, ncfg);
+        STRATUM_EXPECT_TRUE(nst.has_value());
+        if (!nst) {
+            return;
+        }
+        crowd.init(&navmesh, 8u);
+        auto ah = crowd.add_agent(Vec3(0.0f, 0.0f, 0.0f), nav::CrowdAgentParams{}, actor);
+        STRATUM_EXPECT_TRUE(ah.has_value());
+        if (!ah) {
+            return;
+        }
+        crowd_h = *ah;
+        STRATUM_EXPECT_TRUE(crowd.set_agent_target(crowd_h, Vec3(3.0f, 0.0f, 0.0f)).has_value());
+        crowd.update(1.0f / 60.0f);
+    }
+
+    // AnimGraphInstance (pure CPU!)
+    animation::Skeleton skel{};
+    std::vector<animation::AnimationClip> clips;
+    {
+        animation::Joint root_j{};
+        root_j.name = "Root";
+        root_j.parent_index = -1;
+        skel.joints.push_back(root_j);
+
+        animation::AnimationClip clip{};
+        clip.name = "Idle";
+        clip.duration_sec = 1.0f;
+        clips.push_back(clip);
+
+        const animation::AnimGraph ag = animation::make_default_anim_graph("Rank5AG", "Idle");
+        auto comp_ag = animation::compile_anim_graph(ag, skel, clips);
+        STRATUM_EXPECT_TRUE(comp_ag.has_value());
+        if (!comp_ag) {
+            return;
+        }
+        anim_graph_inst.reset(*comp_ag);
+    }
+
+    SimulationStateHashContext ctx{};
+    ctx.world = &world;
+    ctx.physics = &physics;
+    ctx.particles = &particles;
+    ctx.ai = &ai_sys;
+    ctx.scripts = &scripts;
+    ctx.sequence_player = &seq_player;
+    ctx.crowd = &crowd;
+    ctx.set_anim(&anim_graph_inst);
+
+    // Backward compatibility: 2-arg overload == context with only world & physics
+    {
+        SimulationStateHashContext base_ctx{};
+        base_ctx.world = &world;
+        base_ctx.physics = &physics;
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(base_ctx),
+                          compute_simulation_state_hash(world, physics));
+    }
+
+    const uint64_t baseline = compute_simulation_state_hash(ctx);
+    STRATUM_EXPECT_NE(baseline, compute_simulation_state_hash(world, physics));
+
+    // A) Single-ULP entity transform mutation -> MUST diverge!
+    {
+        auto* tf = world.get<ecs::TransformComponent>(actor);
+        const float orig_x = tf->position.x;
+        tf->position.x = std::nextafter(orig_x, 100.0f);
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), baseline);
+        tf->position.x = orig_x;
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(ctx), baseline);
+    }
+
+    // B) Single-ULP physics body linear velocity mutation -> MUST diverge!
+    {
+        const uint32_t bh = world.get<ecs::RigidBodyDescComponent>(actor)->body_handle;
+        const Vec3 orig_v = physics.body_linear_velocity(bh);
+        physics.set_linear_velocity(bh, Vec3(std::nextafter(orig_v.x, 100.0f), orig_v.y, orig_v.z));
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), baseline);
+        physics.set_linear_velocity(bh, orig_v);
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(ctx), baseline);
+    }
+
+    // C) Script / Blueprint Delay timer & DoOnce/Gate register advancement -> MUST diverge!
+    {
+        const uint64_t before_bp = compute_simulation_state_hash(ctx);
+        platform::InputSystem empty_in;
+        scripts.update(world, physics, empty_in, nullptr, 1.0f / 60.0f);
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), before_bp);
+    }
+    const uint64_t after_bp = compute_simulation_state_hash(ctx);
+
+    // D) ParticleSystemCpu step -> MUST diverge!
+    {
+        particles.step(world, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f));
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), after_bp);
+    }
+    const uint64_t after_part = compute_simulation_state_hash(ctx);
+
+    // E) AI Blackboard mutation (single ULP) -> MUST diverge!
+    {
+        ai_sys.get_blackboard(actor)->set_float("threat", std::nextafter(0.5f, 1.0f));
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), after_part);
+        ai_sys.get_blackboard(actor)->set_float("threat", 0.5f);
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(ctx), after_part);
+    }
+
+    // F) SequencePlayer time step -> MUST diverge!
+    {
+        seq_player.step(1.0f / 60.0f, world, emap, false, 1.0f);
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), after_part);
+    }
+    const uint64_t after_seq = compute_simulation_state_hash(ctx);
+
+    // G) CrowdManager agent velocity/position mutation -> MUST diverge!
+    {
+        auto* ag = crowd.get_agent_mut(crowd_h);
+        STRATUM_EXPECT_TRUE(ag != nullptr);
+        const Vec3 orig_p = ag->position;
+        ag->position.x = std::nextafter(orig_p.x, 100.0f);
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), after_seq);
+        ag->position = orig_p;
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(ctx), after_seq);
+    }
+
+    // H) AnimGraphInstance step -> MUST diverge!
+    {
+        std::vector<animation::PoseTrs> pose(1u);
+        std::vector<float> morphs;
+        animation::RootMotionDelta rm{};
+        anim_graph_inst.step(1.0f / 60.0f, skel, clips, nullptr, pose, morphs, rm);
+        STRATUM_EXPECT_NE(compute_simulation_state_hash(ctx), after_seq);
+    }
+
+    // Clean teardown -> 0 leaked bytes
+    crowd.clear();
+    navmesh.clear();
+    seq_player.unload(&world);
+    ai_sys.shutdown();
+    scripts.clear();
+    particles.clear();
+    physics.clear();
+    world.clear();
+    }
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

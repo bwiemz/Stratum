@@ -137,6 +137,19 @@ public:
     }
     [[nodiscard]] ReplayPlayer* replay_player() noexcept { return replay_player_; }
 
+    // Canonical active scene hash and comprehensive deterministic simulation state hash context.
+    [[nodiscard]] uint64_t active_scene_hash() const noexcept { return active_scene_hash_; }
+    [[nodiscard]] SimulationStateHashContext simulation_state_hash_context() const noexcept;
+    [[nodiscard]] uint64_t compute_simulation_state_hash() const noexcept;
+
+    // Strict Rank 5 deterministic replay recording & validated playback lifecycle.
+    [[nodiscard]] Status start_replay_recording(ReplayRecorder* recorder,
+                                                uint32_t checkpoint_interval = 1u);
+    [[nodiscard]] Status start_replay_playback(ReplayPlayer* player,
+                                               std::optional<uint64_t> expected_scene_hash = std::nullopt,
+                                               std::optional<uint64_t> expected_seed = std::nullopt);
+    [[nodiscard]] Status verify_active_replay_complete(bool allow_empty_checkpoints = false);
+
     // Two-phase transactional scene loading (Stage meshes/textures/skeletons/audio/scripts
     // before mutating active state; rollback cleanly with zero leaks on any error).
     [[nodiscard]] Status load_scene_transactional(
@@ -384,6 +397,7 @@ private:
     std::filesystem::path scene_base_dir_;
     std::filesystem::path sequence_base_dir_;
     PendingSceneTransition pending_transition_{};
+    uint64_t active_scene_hash_ = 0ULL;
     uint64_t rng_seed_ = 0;
     uint64_t prefab_spawn_seq_ = 0;
 

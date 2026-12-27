@@ -188,6 +188,10 @@ public:
                                                      ecs::Entity entity,
                                                      const ScriptInstanceSnapshot& snap);
 
+    // Deterministic FNV-1a state hash across all active VM scripts, Blueprint variables/timers/
+    // DoOnce/Gate registers, entity/string registers, pending custom events, and native module states.
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
+
 private:
     struct QueuedCustomEvent {
         uint64_t source_entity = STRATUM_SCRIPT_NULL_ENTITY;

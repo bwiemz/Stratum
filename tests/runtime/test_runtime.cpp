@@ -9,6 +9,8 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/scene/scene_builder.hpp"
+#include "stratum/scripting/blueprint_compiler.hpp"
+#include "stratum/scripting/blueprint_graph.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/test/test_harness.hpp"
 
@@ -1423,10 +1425,10 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
         STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        rt.set_rng_seed(99ULL);
 
         ReplayRecorder recorder;
-        recorder.begin(99ULL, rt.clock().fixed_dt(), compute_text_hash("RuntimeReplayParity"), 1u);
-        rt.set_replay_recorder(&recorder);
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&recorder, 1u).has_value());
 
         for (uint32_t f = 0; f < kTotalTicks; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
@@ -1434,7 +1436,7 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
         recorder.finish();
         STRATUM_EXPECT_EQ(recorder.data().ticks.size(), kTotalTicks);
         STRATUM_EXPECT_EQ(recorder.data().checkpoints.size(), kTotalTicks);
-        expected_final_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        expected_final_hash = rt.compute_simulation_state_hash();
         STRATUM_EXPECT_TRUE(recorder.save(replay_path).has_value());
         rt.shutdown();
     }
@@ -1466,10 +1468,11 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
         STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        rt.set_rng_seed(99ULL);
 
         ReplayPlayer player;
         STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
-        rt.set_replay_player(&player);
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
 
         for (float dt : dts) {
             if (rt.clock().fixed_tick() >= kTotalTicks) {
@@ -1478,9 +1481,13 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
             STRATUM_EXPECT_TRUE(rt.step_frame(dt).has_value());
         }
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(player.verify_result().verified);
         STRATUM_EXPECT_TRUE(player.verify_result().matched);
         STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
-        STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), expected_final_hash);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 0u);
+        STRATUM_EXPECT_TRUE(player.verify_result().completed_all_ticks);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), expected_final_hash);
         rt.shutdown();
     };
 
@@ -1561,10 +1568,10 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
         STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        rt.set_rng_seed(123ULL);
 
         ReplayRecorder recorder;
-        recorder.begin(123ULL, rt.clock().fixed_dt(), compute_text_hash("RuntimeReplayCoyoteNoise"), 1u);
-        rt.set_replay_recorder(&recorder);
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&recorder, 1u).has_value());
 
         for (uint32_t f = 0; f < kTotalTicks; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
@@ -1572,7 +1579,7 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
         recorder.finish();
         STRATUM_EXPECT_EQ(recorded_coyote_jumps, 1u);
         STRATUM_EXPECT_EQ(recorded_expired_checks, 0u);
-        expected_final_hash = compute_simulation_state_hash(rt.world(), rt.physics());
+        expected_final_hash = rt.compute_simulation_state_hash();
         STRATUM_EXPECT_TRUE(recorder.save(replay_path).has_value());
         rt.shutdown();
     }
@@ -1630,6 +1637,7 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
         STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        rt.set_rng_seed(123ULL);
 
         // Pre-pollute input_buffer_ BEFORE attaching ReplayPlayer
         rt.input().begin_frame();
@@ -1640,7 +1648,7 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
 
         ReplayPlayer player;
         STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
-        rt.set_replay_player(&player);
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
         STRATUM_EXPECT_FALSE(rt.input_buffer().has_buffered_press(platform::ActionId::Fire));
 
         for (float dt : dts) {
@@ -1651,13 +1659,16 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
         }
 
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(player.verify_result().verified);
         STRATUM_EXPECT_TRUE(player.verify_result().matched);
         STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 0u);
         STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, 0ULL);
         STRATUM_EXPECT_EQ(playback_coyote_jumps, 1u);
         STRATUM_EXPECT_EQ(playback_expired_checks, 0u);
         STRATUM_EXPECT_EQ(playback_fires, 1u);
-        STRATUM_EXPECT_EQ(compute_simulation_state_hash(rt.world(), rt.physics()), expected_final_hash);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), expected_final_hash);
         rt.shutdown();
     };
 
@@ -2975,6 +2986,239 @@ sequence "AuditCamRail" {
             }
         }
 
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank5_engine_runtime_strict_replay_enforcement_and_subsystem_divergence) {
+    TempDir tmp("rt_rank5_strict_replay");
+    const fs::path scene_path = tmp.path / "rank5_scene.stscene";
+    const fs::path script_path = tmp.path / "counter.stscript";
+    const fs::path bt_path = tmp.path / "guard.stbt";
+    const fs::path seq_path = tmp.path / "intro.stseq";
+    const fs::path replay_path = tmp.path / "rank5_full.streplay";
+
+    write_text(script_path, R"(
+var energy = 1.0
+on_update {
+  energy = energy + dt * 2.0
+}
+)");
+
+    write_text(bt_path, R"stbt(
+behavior_tree "Rank5Guard" {
+  version: 1
+  root: 1
+  node 1 "WaitNode" {
+    kind: Wait
+    duration: 5.0
+  }
+}
+)stbt");
+
+    write_text(seq_path, R"stseq(
+sequence "Rank5Intro" {
+  version: 1
+  duration: 2.0
+  loop: false
+  transform_track "Actor" {
+    key { time: 0.0, pos: [0, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1], visible: true }
+    key { time: 2.0, pos: [2, 2, 0], rot: [0, 0, 0], scale: [1, 1, 1], visible: true }
+  }
+}
+)stseq");
+
+    write_text(scene_path, R"stscene(
+scene "Rank5StrictScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.12] }
+  camera "MainCam" { pos: [0, 3, 10], look_at: [0, 1, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [20, 1, 20]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [10, 0.5, 10] }
+  }
+  entity "Actor" {
+    pos: [0, 2.0, 0]
+    mesh: "proc://sphere"
+    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.5 }
+    script: { uri: "counter.stscript", kind: "vm", enabled: true }
+    ai_agent: { behavior_tree: "guard.stbt" }
+    particle_emitter: { seed: 101, max_particles: 32, spawn_rate: 60, lifetime_min: 1.0, lifetime_max: 1.0 }
+  }
+}
+)stscene");
+
+    constexpr uint64_t kSeed = 0x55AA1234ULL;
+    constexpr uint32_t kTotalTicks = 30u;
+
+    auto init_session = [&](EngineRuntime& rt, RuntimeHooks hooks = {}) {
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_scripts = true;
+        cfg.enable_ai = true;
+        cfg.enable_particles = true;
+        cfg.enable_ui = false;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        rt.set_rng_seed(kSeed);
+        STRATUM_EXPECT_TRUE(rt.load_sequence(seq_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.play_sequence(true).has_value());
+    };
+
+    // 1. Record 30-tick replay at 60 FPS with ALL subsystems active (Physics + Script + AI + Particles + Sequence)
+    uint64_t recorded_hash = 0ULL;
+    {
+        EngineRuntime rt;
+        init_session(rt);
+        ReplayRecorder rec;
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+        for (uint32_t f = 0; f < kTotalTicks; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        rec.finish();
+        recorded_hash = rt.compute_simulation_state_hash();
+        STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), kTotalTicks);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+        rt.shutdown();
+    }
+
+    // 2. Complete replay at 30 FPS and 120 FPS MUST PASS verify_active_replay_complete()!
+    for (uint32_t fps : {30u, 120u}) {
+        EngineRuntime rt;
+        init_session(rt);
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+
+        const uint32_t frames = (fps * kTotalTicks) / 60u;
+        for (uint32_t f = 0; f < frames; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / static_cast<float>(fps)).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(player.verify_result().verified);
+        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, kTotalTicks);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 0u);
+        STRATUM_EXPECT_TRUE(player.verify_result().completed_all_ticks);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), recorded_hash);
+        rt.shutdown();
+    }
+
+    // 3. Truncated playback (15/30 ticks) -> verify_active_replay_complete() MUST FAIL!
+    {
+        EngineRuntime rt;
+        init_session(rt);
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+        for (uint32_t f = 0; f < 15u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        auto vst = rt.verify_active_replay_complete();
+        STRATUM_EXPECT_FALSE(vst.has_value());
+        STRATUM_EXPECT_EQ(vst.error().code, ErrorCode::ValidationError);
+        STRATUM_EXPECT_FALSE(player.verify_result().verified);
+        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, 15u);
+        STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 15u);
+        STRATUM_EXPECT_EQ(player.verify_result().first_missing_tick, 16ULL);
+        rt.shutdown();
+    }
+
+    // 4. Tampered scene_hash, fixed_dt, seed -> start_replay_playback() MUST FAIL with ValidationError!
+    {
+        auto loaded = load_replay(replay_path);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+
+        for (int kind = 0; kind < 3; ++kind) {
+            ReplayData bad = *loaded;
+            if (kind == 0) bad.header.scene_hash ^= 0x1ULL;
+            else if (kind == 1) bad.header.fixed_dt = 1.0 / 30.0;
+            else bad.header.seed ^= 0x1ULL;
+
+            EngineRuntime rt;
+            init_session(rt);
+            ReplayPlayer player;
+            player.set_replay(std::move(bad));
+            auto st = rt.start_replay_playback(&player);
+            STRATUM_EXPECT_FALSE(st.has_value());
+            STRATUM_EXPECT_EQ(st.error().code, ErrorCode::ValidationError);
+            rt.shutdown();
+        }
+    }
+
+    // 5. step_frame() MUST IMMEDIATELY return ErrorCode::ValidationError (NEVER ignore!) on
+    //    single-bit divergence injected at tick 10 across Transform, Physics, Script, Particle, AI, or Sequence!
+    enum class FaultSubsystem { Transform, PhysicsVel, ScriptVar, Particles, AiBlackboard, SequenceTime };
+    for (FaultSubsystem fault : {
+             FaultSubsystem::Transform,
+             FaultSubsystem::PhysicsVel,
+             FaultSubsystem::ScriptVar,
+             FaultSubsystem::Particles,
+             FaultSubsystem::AiBlackboard,
+             FaultSubsystem::SequenceTime}) {
+        EngineRuntime rt;
+        RuntimeHooks hooks{};
+        hooks.on_post_physics = [fault](EngineRuntime& r, float) {
+            if (r.clock().fixed_tick() != 10ULL) {
+                return;
+            }
+            const ecs::Entity actor = r.entity_map().entities.at("Actor");
+            switch (fault) {
+                case FaultSubsystem::Transform: {
+                    auto* tf = r.world().get<ecs::TransformComponent>(actor);
+                    tf->position.x = std::nextafter(tf->position.x, 100.0f);
+                    break;
+                }
+                case FaultSubsystem::PhysicsVel: {
+                    const uint32_t bh = r.world().get<ecs::RigidBodyDescComponent>(actor)->body_handle;
+                    const Vec3 v = r.physics().body_linear_velocity(bh);
+                    r.physics().set_linear_velocity(bh, Vec3(std::nextafter(v.x, 100.0f), v.y, v.z));
+                    break;
+                }
+                case FaultSubsystem::ScriptVar: {
+                    if (auto* sc = r.world().get<ecs::ScriptComponent>(actor)) {
+                        sc->enabled = !sc->enabled;
+                    }
+                    break;
+                }
+                case FaultSubsystem::Particles: {
+                    r.trigger_particle_burst(actor, 1u);
+                    break;
+                }
+                case FaultSubsystem::AiBlackboard: {
+                    if (r.ai() && r.ai()->get_blackboard(actor)) {
+                        r.ai()->get_blackboard(actor)->set_float("injected_divergence", 1.0f);
+                    }
+                    break;
+                }
+                case FaultSubsystem::SequenceTime: {
+                    (void)r.seek_sequence(0.99f, false);
+                    break;
+                }
+            }
+        };
+        init_session(rt, std::move(hooks));
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+
+        for (uint32_t f = 1u; f <= 9u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        // Frame 10 injects the single-bit fault -> step_frame() MUST IMMEDIATELY FAIL!
+        auto fail_res = rt.step_frame(1.0f / 60.0f);
+        STRATUM_EXPECT_FALSE(fail_res.has_value());
+        if (!fail_res) {
+            STRATUM_EXPECT_EQ(fail_res.error().code, ErrorCode::ValidationError);
+        }
+        STRATUM_EXPECT_FALSE(player.verify_result().matched);
+        STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, 10ULL);
+        STRATUM_EXPECT_FALSE(rt.verify_active_replay_complete().has_value());
         rt.shutdown();
     }
 

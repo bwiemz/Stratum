@@ -1,8 +1,10 @@
 #include "stratum/nav/crowd.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/profiler.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -674,6 +676,62 @@ float CrowdManager::min_pairwise_clearance() const noexcept {
         }
     }
     return min_clear;
+}
+
+uint64_t CrowdManager::compute_state_hash() const noexcept {
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint64_t& h, uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](uint64_t& h, float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        mix_u32(h, std::bit_cast<uint32_t>(v));
+    };
+    auto mix_vec3 = [&](uint64_t& h, Vec3 v) noexcept {
+        mix_f32(h, v.x);
+        mix_f32(h, v.y);
+        mix_f32(h, v.z);
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+    mix_u32(h, active_agent_count());
+    for (const CrowdAgent& ag : agents_) {
+        if (!ag.active) {
+            continue;
+        }
+        mix_u32(h, ag.handle);
+        mix_u32(h, ag.entity.index);
+        mix_u32(h, ag.entity.generation);
+        mix_u8(h, static_cast<uint8_t>(ag.state));
+        mix_vec3(h, ag.position);
+        mix_vec3(h, ag.velocity);
+        mix_vec3(h, ag.desired_velocity);
+        mix_u8(h, ag.has_target ? 1u : 0u);
+        if (ag.has_target) {
+            mix_vec3(h, ag.target);
+        }
+        mix_u64(h, static_cast<uint64_t>(ag.current_poly));
+        mix_u64(h, static_cast<uint64_t>(ag.waypoint_index));
+        mix_u32(h, ag.replan_count);
+        mix_u64(h, static_cast<uint64_t>(ag.path.waypoints.size()));
+        for (const NavWaypoint& wp : ag.path.waypoints) {
+            mix_vec3(h, wp.position);
+        }
+    }
+    return h;
 }
 
 } // namespace stratum::nav

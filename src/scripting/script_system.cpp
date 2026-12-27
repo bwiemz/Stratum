@@ -3,11 +3,14 @@
 #include "stratum/core/log.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <optional>
 #include <system_error>
+#include <vector>
 
 namespace stratum::scripting {
 
@@ -1531,6 +1534,247 @@ Status ScriptSystem::restore_entity_script_state(ecs::World& world,
     }
     slot.vm_inst.initialized = snap.vm_initialized;
     return {};
+}
+
+uint64_t ScriptSystem::compute_state_hash(const ecs::World* world) const noexcept {
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint64_t& h, uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](uint64_t& h, float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        mix_u32(h, std::bit_cast<uint32_t>(v));
+    };
+    auto mix_bytes = [&](uint64_t& h, const void* ptr, size_t len) noexcept {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0u; i < len; ++i) {
+            mix_u8(h, p[i]);
+        }
+    };
+    auto mix_str = [&](uint64_t& h, std::string_view sv) noexcept {
+        mix_u64(h, static_cast<uint64_t>(sv.size()));
+        if (!sv.empty()) {
+            mix_bytes(h, sv.data(), sv.size());
+        }
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+
+    try {
+        // 1. Canonical sorted hash over all live VM / Blueprint instances
+        struct VmHashEntry {
+            uint32_t slot_index = 0u;
+            uint64_t script_id = 0u;
+            uint64_t entity_packed = STRATUM_SCRIPT_NULL_ENTITY;
+            bool has_name = false;
+            std::string_view name;
+            bool enabled = true;
+        };
+
+        std::vector<VmHashEntry> vm_entries;
+        vm_entries.reserve(vm_instances_.size());
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(vm_instances_.size()); ++i) {
+            const VmInstanceSlot& slot = vm_instances_[i];
+            if (!slot.alive) {
+                continue;
+            }
+            VmHashEntry entry{};
+            entry.slot_index = i;
+            entry.script_id = slot.script_id;
+            entry.entity_packed = slot.entity_packed;
+            if (world != nullptr && slot.entity_packed != STRATUM_SCRIPT_NULL_ENTITY) {
+                const ecs::Entity ent = unpack_entity(slot.entity_packed);
+                if (world->is_alive(ent)) {
+                    if (const auto* nc = world->get<ecs::NameComponent>(ent)) {
+                        entry.has_name = true;
+                        entry.name = nc->view();
+                    }
+                    if (const auto* sc = world->get<ecs::ScriptComponent>(ent)) {
+                        entry.enabled = sc->enabled;
+                    }
+                }
+            }
+            vm_entries.push_back(entry);
+        }
+
+        std::sort(vm_entries.begin(), vm_entries.end(),
+                  [](const VmHashEntry& a, const VmHashEntry& b) noexcept {
+                      if (a.has_name != b.has_name) {
+                          return a.has_name;
+                      }
+                      if (a.has_name && a.name != b.name) {
+                          return a.name < b.name;
+                      }
+                      if (a.entity_packed != b.entity_packed) {
+                          return a.entity_packed < b.entity_packed;
+                      }
+                      if (a.script_id != b.script_id) {
+                          return a.script_id < b.script_id;
+                      }
+                      return a.slot_index < b.slot_index;
+                  });
+
+        mix_u64(h, static_cast<uint64_t>(vm_entries.size()));
+        for (const VmHashEntry& entry : vm_entries) {
+            const VmInstanceSlot& slot = vm_instances_[entry.slot_index];
+            const ScriptVmInstance& inst = slot.vm_inst;
+            const auto vit = vm_scripts_.find(slot.script_id);
+            const ScriptProgram* prog = (vit != vm_scripts_.end()) ? &vit->second.program : nullptr;
+
+            mix_u8(h, entry.has_name ? 1u : 0u);
+            if (entry.has_name) {
+                mix_str(h, entry.name);
+            } else {
+                mix_u64(h, entry.entity_packed);
+            }
+            mix_u64(h, entry.script_id);
+            mix_u8(h, entry.enabled ? 1u : 0u);
+            mix_u8(h, inst.initialized ? 1u : 0u);
+            mix_u8(h, inst.is_paused ? 1u : 0u);
+            mix_u32(h, inst.paused_pc);
+            mix_u32(h, inst.paused_node_id);
+            mix_u64(h, inst.last_event_entity);
+            mix_f32(h, inst.last_event_float);
+            mix_u32(h, inst.last_event_str_idx);
+            if (prog != nullptr && inst.last_event_str_idx != UINT32_MAX) {
+                const char* ev_s = inst.resolve_string(*prog, inst.last_event_str_idx);
+                mix_str(h, ev_s ? std::string_view(ev_s) : std::string_view{});
+            }
+
+            // Hash ALL live registers (covers .stscript vars, Blueprint vars, Delay timers, DoOnce, Gate)
+            const uint32_t reg_count = (prog != nullptr)
+                ? std::min<uint32_t>(prog->register_count, ScriptVmInstance::kMaxRegisters)
+                : ScriptVmInstance::kMaxRegisters;
+            mix_u32(h, reg_count);
+            for (uint32_t r = 0u; r < reg_count; ++r) {
+                mix_f32(h, inst.regs[r]);
+            }
+            if (prog != nullptr) {
+                mix_u64(h, static_cast<uint64_t>(prog->var_inits.size()));
+                for (const VmVarInit& vi : prog->var_inits) {
+                    mix_u64(h, vi.name_hash);
+                    if (vi.reg_idx < ScriptVmInstance::kMaxRegisters) {
+                        mix_f32(h, inst.regs[vi.reg_idx]);
+                    }
+                }
+            }
+
+            for (uint32_t er = 0u; er < ScriptVmInstance::kMaxEntityRegs; ++er) {
+                mix_u64(h, inst.entity_regs[er]);
+            }
+            for (uint32_t sr = 0u; sr < ScriptVmInstance::kMaxStringRegs; ++sr) {
+                const uint32_t sidx = inst.string_regs[sr];
+                mix_u8(h, sidx != UINT32_MAX ? 1u : 0u);
+                if (sidx != UINT32_MAX) {
+                    if (prog != nullptr) {
+                        const char* txt = inst.resolve_string(*prog, sidx);
+                        mix_str(h, txt ? std::string_view(txt) : std::string_view{});
+                    } else if ((sidx & ScriptVmInstance::kDynamicStringBase) != 0u) {
+                        const uint32_t dslot = sidx & ~ScriptVmInstance::kDynamicStringBase;
+                        if (dslot < ScriptVmInstance::kDynamicStringSlots) {
+                            mix_str(h, std::string_view(inst.dynamic_strings[dslot].data()));
+                        }
+                    } else {
+                        mix_u32(h, sidx);
+                    }
+                }
+            }
+        }
+
+        // 2. Canonical sorted hash over native C++23 module instances (when World is provided)
+        struct ModHashEntry {
+            ecs::Entity entity = ecs::Entity::null();
+            uint64_t script_id = 0u;
+            uint32_t handle = UINT32_MAX;
+            bool has_name = false;
+            std::string_view name;
+            bool enabled = true;
+        };
+
+        std::vector<ModHashEntry> mod_entries;
+        if (world != nullptr && !modules_.empty()) {
+            world->each<ecs::ScriptComponent>(
+                [&](ecs::Entity e, const ecs::ScriptComponent& sc) {
+                    if (sc.instance_handle == UINT32_MAX || !modules_.contains(sc.script_id)) {
+                        return;
+                    }
+                    ModHashEntry me{};
+                    me.entity = e;
+                    me.script_id = sc.script_id;
+                    me.handle = sc.instance_handle;
+                    me.enabled = sc.enabled;
+                    if (const auto* nc = world->get<ecs::NameComponent>(e)) {
+                        me.has_name = true;
+                        me.name = nc->view();
+                    }
+                    mod_entries.push_back(me);
+                });
+
+            std::sort(mod_entries.begin(), mod_entries.end(),
+                      [](const ModHashEntry& a, const ModHashEntry& b) noexcept {
+                          if (a.has_name != b.has_name) {
+                              return a.has_name;
+                          }
+                          if (a.has_name && a.name != b.name) {
+                              return a.name < b.name;
+                          }
+                          if (a.entity.index != b.entity.index) {
+                              return a.entity.index < b.entity.index;
+                          }
+                          if (a.entity.generation != b.entity.generation) {
+                              return a.entity.generation < b.entity.generation;
+                          }
+                          return a.script_id < b.script_id;
+                      });
+        }
+
+        mix_u64(h, static_cast<uint64_t>(mod_entries.size()));
+        for (const ModHashEntry& me : mod_entries) {
+            mix_u8(h, me.has_name ? 1u : 0u);
+            if (me.has_name) {
+                mix_str(h, me.name);
+            } else {
+                mix_u32(h, me.entity.index);
+                mix_u32(h, me.entity.generation);
+            }
+            mix_u64(h, me.script_id);
+            mix_u8(h, me.enabled ? 1u : 0u);
+            if (const auto mit = modules_.find(me.script_id); mit != modules_.end() && mit->second) {
+                if (auto bytes = mit->second->serialize_instance_state(me.handle); bytes) {
+                    mix_u64(h, static_cast<uint64_t>(bytes->size()));
+                    if (!bytes->empty()) {
+                        mix_bytes(h, bytes->data(), bytes->size());
+                    }
+                }
+            }
+        }
+
+        // 3. Pending queued custom Blueprint events
+        mix_u64(h, static_cast<uint64_t>(pending_custom_events_.size()));
+        for (const QueuedCustomEvent& qe : pending_custom_events_) {
+            mix_u64(h, qe.source_entity);
+            mix_str(h, qe.event_name);
+            mix_f32(h, qe.value);
+            mix_str(h, qe.payload);
+        }
+    } catch (...) {
+        // noexcept guarantee: return partial deterministic hash on unexpected OOM
+    }
+
+    return h;
 }
 
 } // namespace stratum::scripting

@@ -1,13 +1,18 @@
 #include "stratum/runtime/replay.hpp"
+#include "stratum/ai/ai_system.hpp"
 #include "stratum/core/os.hpp"
-
 #include "stratum/ecs/components.hpp"
+#include "stratum/nav/crowd.hpp"
+#include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
+#include "stratum/runtime/sequence_player.hpp"
+#include "stratum/scripting/script_system.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -148,6 +153,25 @@ constexpr size_t kTickRecordBytes =
     8u + 4u + 4u + 4u + (platform::InputSystem::kAxisCount * 4u) + 8u + 3u;
 constexpr size_t kCheckpointBytes = 8u + 8u; // 16 bytes
 constexpr uint32_t kMaxReplayRecords = 10u * 1000u * 1000u;
+
+constexpr uint64_t kSubsystemTagParticles = 0x5041525449434C45ULL; // "PARTICLE"
+constexpr uint64_t kSubsystemTagAi        = 0x414953595354454DULL; // "AISYSTEM"
+constexpr uint64_t kSubsystemTagScripts   = 0x534352495054564DULL; // "SCRIPTVM"
+constexpr uint64_t kSubsystemTagAnim      = 0x414E494D53595354ULL; // "ANIMSYST"
+constexpr uint64_t kSubsystemTagSequence  = 0x53455155454E4345ULL; // "SEQUENCE"
+constexpr uint64_t kSubsystemTagCrowd     = 0x43524F57444D4752ULL; // "CROWDMGR"
+
+std::string format_hex_u64(uint64_t value) {
+    char buf[20]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(buf);
+}
+
+std::string format_f64_precise(double value) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%.9g", value);
+    return std::string(buf);
+}
 
 } // namespace
 
@@ -324,6 +348,44 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
             fnv_mix_u32(h, ent.index);
             fnv_mix_u64(h, sh);
         }
+    }
+    return h;
+}
+
+uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) noexcept {
+    uint64_t h = kFnvOffset;
+    if (ctx.world != nullptr && ctx.physics != nullptr) {
+        h = compute_simulation_state_hash(*ctx.world, *ctx.physics);
+    } else if (ctx.world != nullptr) {
+        const physics::PhysicsWorld empty_physics{};
+        h = compute_simulation_state_hash(*ctx.world, empty_physics);
+    } else if (ctx.physics != nullptr) {
+        fnv_mix_u64(h, ctx.physics->compute_state_hash());
+    }
+
+    if (ctx.particles != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagParticles);
+        fnv_mix_u64(h, ctx.particles->compute_state_hash());
+    }
+    if (ctx.ai != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagAi);
+        fnv_mix_u64(h, ctx.ai->compute_state_hash());
+    }
+    if (ctx.scripts != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagScripts);
+        fnv_mix_u64(h, ctx.scripts->compute_state_hash(ctx.world));
+    }
+    if (ctx.anim != nullptr && ctx.anim_hash_fn != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagAnim);
+        fnv_mix_u64(h, ctx.anim_hash_fn(ctx.anim));
+    }
+    if (ctx.sequence_player != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagSequence);
+        fnv_mix_u64(h, ctx.sequence_player->compute_state_hash());
+    }
+    if (ctx.crowd != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagCrowd);
+        fnv_mix_u64(h, ctx.crowd->compute_state_hash());
     }
     return h;
 }
@@ -633,13 +695,21 @@ void ReplayRecorder::record_tick_input(const ReplayTickInput& input) {
 void ReplayRecorder::record_checkpoint_if_due(uint64_t tick,
                                               const ecs::World& world,
                                               const physics::PhysicsWorld& physics) {
+    SimulationStateHashContext ctx{};
+    ctx.world = &world;
+    ctx.physics = &physics;
+    record_checkpoint_if_due(tick, ctx);
+}
+
+void ReplayRecorder::record_checkpoint_if_due(uint64_t tick,
+                                              const SimulationStateHashContext& ctx) {
     if (!recording_ || data_.header.checkpoint_interval == 0u) {
         return;
     }
     if ((tick % data_.header.checkpoint_interval) != 0u) {
         return;
     }
-    const uint64_t h = compute_simulation_state_hash(world, physics);
+    const uint64_t h = compute_simulation_state_hash(ctx);
     data_.checkpoints.push_back(ReplayCheckpoint{tick, h});
     data_.header.checkpoint_count = static_cast<uint32_t>(data_.checkpoints.size());
 }
@@ -670,6 +740,8 @@ Status ReplayPlayer::load(const std::filesystem::path& path) {
 
 void ReplayPlayer::set_replay(ReplayData data) {
     data_ = std::move(data);
+    data_.header.tick_count = static_cast<uint32_t>(data_.ticks.size());
+    data_.header.checkpoint_count = static_cast<uint32_t>(data_.checkpoints.size());
     loaded_ = true;
     reset();
 }
@@ -677,15 +749,132 @@ void ReplayPlayer::set_replay(ReplayData data) {
 void ReplayPlayer::reset() noexcept {
     tick_cursor_ = 0;
     checkpoint_cursor_ = 0;
+    skipped_checkpoints_ = 0u;
     verify_ = ReplayVerifyResult{};
+    if (loaded_) {
+        verify_.expected_checkpoints = static_cast<uint32_t>(data_.checkpoints.size());
+        verify_.expected_total_ticks = static_cast<uint64_t>(data_.ticks.size());
+    }
 }
 
 void ReplayPlayer::clear() noexcept {
     data_ = ReplayData{};
     tick_cursor_ = 0;
     checkpoint_cursor_ = 0;
+    skipped_checkpoints_ = 0u;
     verify_ = ReplayVerifyResult{};
     loaded_ = false;
+}
+
+Status ReplayPlayer::validate_header(uint64_t scene_hash,
+                                     double fixed_dt,
+                                     uint64_t seed,
+                                     double fixed_dt_epsilon) {
+    verify_.verified = false;
+    if (!loaded_) {
+        verify_.matched = false;
+        verify_.mismatch_reason = "No replay loaded for header validation";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    verify_.header_validated = true;
+    verify_.scene_hash_matched = (data_.header.scene_hash == scene_hash);
+    verify_.fixed_dt_matched =
+        std::isfinite(fixed_dt) &&
+        std::isfinite(data_.header.fixed_dt) &&
+        (std::abs(data_.header.fixed_dt - fixed_dt) <= fixed_dt_epsilon);
+    verify_.seed_matched = (data_.header.seed == seed);
+
+    if (verify_.scene_hash_matched && verify_.fixed_dt_matched && verify_.seed_matched) {
+        return {};
+    }
+
+    std::string reason;
+    auto append_reason = [&](const std::string& part) {
+        if (!reason.empty()) {
+            reason += "; ";
+        }
+        reason += part;
+    };
+    if (!verify_.scene_hash_matched) {
+        append_reason(
+            "Replay header scene_hash mismatch (replay=0x" + format_hex_u64(data_.header.scene_hash) +
+            ", session=0x" + format_hex_u64(scene_hash) + ")");
+    }
+    if (!verify_.fixed_dt_matched) {
+        append_reason(
+            "Replay header fixed_dt mismatch (replay=" + format_f64_precise(data_.header.fixed_dt) +
+            ", session=" + format_f64_precise(fixed_dt) + ")");
+    }
+    if (!verify_.seed_matched) {
+        append_reason(
+            "Replay header seed mismatch (replay=0x" + format_hex_u64(data_.header.seed) +
+            ", session=0x" + format_hex_u64(seed) + ")");
+    }
+
+    verify_.matched = false;
+    verify_.mismatch_reason = reason;
+    return std::unexpected(make_error(ErrorCode::ValidationError, std::move(reason)));
+}
+
+Status ReplayPlayer::seek_for_resumed_session(uint64_t resumed_tick, uint64_t current_state_hash) {
+    verify_.verified = false;
+    if (!loaded_) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "No replay loaded for resumed session seek"));
+    }
+    if (resumed_tick == 0ULL) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "resumed_tick must be > 0"));
+    }
+
+    const ReplayCheckpoint* resume_cp = nullptr;
+    for (const ReplayCheckpoint& cp : data_.checkpoints) {
+        if (cp.tick == resumed_tick) {
+            resume_cp = &cp;
+            break;
+        }
+    }
+    if (resume_cp == nullptr) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Cannot resume replay at tick " + std::to_string(resumed_tick) +
+                ": no recorded checkpoint exists at that tick"));
+    }
+    if (resume_cp->state_hash != current_state_hash) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Cannot resume replay at tick " + std::to_string(resumed_tick) +
+                ": state hash mismatch (expected=0x" + format_hex_u64(resume_cp->state_hash) +
+                ", actual=0x" + format_hex_u64(current_state_hash) + ")"));
+    }
+
+    tick_cursor_ = 0u;
+    while (tick_cursor_ < data_.ticks.size() && data_.ticks[tick_cursor_].tick <= resumed_tick) {
+        ++tick_cursor_;
+    }
+    checkpoint_cursor_ = 0u;
+    while (checkpoint_cursor_ < data_.checkpoints.size() &&
+           data_.checkpoints[checkpoint_cursor_].tick <= resumed_tick) {
+        ++checkpoint_cursor_;
+    }
+
+    const bool keep_header_validated = verify_.header_validated;
+    const bool keep_scene_matched = verify_.scene_hash_matched;
+    const bool keep_dt_matched = verify_.fixed_dt_matched;
+    const bool keep_seed_matched = verify_.seed_matched;
+
+    skipped_checkpoints_ = 0u;
+    verify_ = ReplayVerifyResult{};
+    verify_.header_validated = keep_header_validated;
+    verify_.scene_hash_matched = keep_scene_matched;
+    verify_.fixed_dt_matched = keep_dt_matched;
+    verify_.seed_matched = keep_seed_matched;
+    verify_.expected_checkpoints =
+        static_cast<uint32_t>(data_.checkpoints.size() - checkpoint_cursor_);
+    verify_.expected_total_ticks =
+        static_cast<uint64_t>(data_.ticks.size() - tick_cursor_);
+    return {};
 }
 
 bool ReplayPlayer::apply_tick_input(uint64_t tick, FixedStepInputBuffer& input_buffer) noexcept {
@@ -701,6 +890,10 @@ bool ReplayPlayer::apply_tick_input(uint64_t tick, FixedStepInputBuffer& input_b
             input_buffer,
             static_cast<float>(data_.header.fixed_dt));
         ++tick_cursor_;
+        ++verify_.ticks_replayed;
+        verify_.completed_all_ticks =
+            (tick_cursor_ >= data_.ticks.size()) &&
+            (verify_.ticks_replayed == verify_.expected_total_ticks);
         return true;
     }
     return false;
@@ -709,20 +902,57 @@ bool ReplayPlayer::apply_tick_input(uint64_t tick, FixedStepInputBuffer& input_b
 bool ReplayPlayer::verify_checkpoint_if_present(uint64_t tick,
                                                 const ecs::World& world,
                                                 const physics::PhysicsWorld& physics) noexcept {
+    SimulationStateHashContext ctx{};
+    ctx.world = &world;
+    ctx.physics = &physics;
+    return verify_checkpoint_if_present(tick, ctx);
+}
+
+bool ReplayPlayer::verify_checkpoint_if_present(uint64_t tick,
+                                                const SimulationStateHashContext& ctx) noexcept {
+    verify_.verified = false;
     if (!loaded_) {
-        return true;
+        verify_.matched = false;
+        try {
+            if (verify_.mismatch_reason.empty()) {
+                verify_.mismatch_reason = "No replay loaded during checkpoint verification";
+            }
+        } catch (...) {
+        }
+        return false;
     }
+
+    // Strict no-skip-ahead: ANY checkpoint strictly before `tick` was skipped -> fail immediately!
+    bool skipped_any = false;
     while (checkpoint_cursor_ < data_.checkpoints.size() &&
            data_.checkpoints[checkpoint_cursor_].tick < tick) {
+        const uint64_t missed_tick = data_.checkpoints[checkpoint_cursor_].tick;
         ++checkpoint_cursor_;
+        ++skipped_checkpoints_;
+        verify_.missing_checkpoints = skipped_checkpoints_;
+        if (verify_.first_missing_tick == 0ULL) {
+            verify_.first_missing_tick = missed_tick;
+        }
+        if (verify_.matched) {
+            verify_.matched = false;
+            verify_.first_diverging_tick = missed_tick;
+            try {
+                verify_.mismatch_reason =
+                    "Skipped replay checkpoint at tick " + std::to_string(missed_tick) +
+                    " (advanced directly to tick " + std::to_string(tick) + ")";
+            } catch (...) {
+            }
+        }
+        skipped_any = true;
     }
+
     if (checkpoint_cursor_ >= data_.checkpoints.size() ||
         data_.checkpoints[checkpoint_cursor_].tick != tick) {
-        return true;
+        return !skipped_any;
     }
 
     const ReplayCheckpoint& cp = data_.checkpoints[checkpoint_cursor_++];
-    const uint64_t actual = compute_simulation_state_hash(world, physics);
+    const uint64_t actual = compute_simulation_state_hash(ctx);
     ++verify_.checkpoints_checked;
     if (actual != cp.state_hash) {
         if (verify_.matched) {
@@ -730,10 +960,94 @@ bool ReplayPlayer::verify_checkpoint_if_present(uint64_t tick,
             verify_.first_diverging_tick = tick;
             verify_.expected_hash = cp.state_hash;
             verify_.actual_hash = actual;
+            try {
+                verify_.mismatch_reason =
+                    "Replay state hash mismatch at tick " + std::to_string(tick) +
+                    " (expected=0x" + format_hex_u64(cp.state_hash) +
+                    ", actual=0x" + format_hex_u64(actual) + ")";
+            } catch (...) {
+            }
         }
         return false;
     }
-    return true;
+    return !skipped_any;
+}
+
+Status ReplayPlayer::finalize_verification(bool allow_empty_checkpoints) {
+    verify_.verified = false;
+    if (!loaded_) {
+        verify_.matched = false;
+        verify_.mismatch_reason = "Replay verification failed: no replay loaded";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    const uint32_t remaining_checkpoints =
+        (checkpoint_cursor_ < data_.checkpoints.size())
+            ? static_cast<uint32_t>(data_.checkpoints.size() - checkpoint_cursor_)
+            : 0u;
+    verify_.missing_checkpoints = skipped_checkpoints_ + remaining_checkpoints;
+    if (remaining_checkpoints > 0u && verify_.first_missing_tick == 0ULL) {
+        verify_.first_missing_tick = data_.checkpoints[checkpoint_cursor_].tick;
+    }
+    verify_.completed_all_ticks =
+        (tick_cursor_ >= data_.ticks.size()) &&
+        (verify_.ticks_replayed == verify_.expected_total_ticks);
+
+    if (!verify_.header_validated) {
+        verify_.matched = false;
+        verify_.mismatch_reason =
+            "Replay header was not validated (scene_hash, fixed_dt, seed unchecked)";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    if (!verify_.scene_hash_matched || !verify_.fixed_dt_matched || !verify_.seed_matched) {
+        verify_.matched = false;
+        if (verify_.mismatch_reason.empty()) {
+            verify_.mismatch_reason = "Replay header validation failed";
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    if (!allow_empty_checkpoints && verify_.expected_checkpoints == 0u) {
+        verify_.matched = false;
+        verify_.mismatch_reason =
+            "Replay contains 0 checkpoints (empty checkpoint list rejected)";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    if (!verify_.matched) {
+        if (verify_.mismatch_reason.empty()) {
+            verify_.mismatch_reason =
+                "Replay state diverged at tick " + std::to_string(verify_.first_diverging_tick);
+        }
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    if (verify_.missing_checkpoints > 0u ||
+        verify_.checkpoints_checked != verify_.expected_checkpoints) {
+        verify_.matched = false;
+        verify_.mismatch_reason =
+            "Incomplete replay checkpoint verification: checked " +
+            std::to_string(verify_.checkpoints_checked) + "/" +
+            std::to_string(verify_.expected_checkpoints) + " checkpoints (" +
+            std::to_string(verify_.missing_checkpoints) + " missing, first_missing_tick=" +
+            std::to_string(verify_.first_missing_tick) + ")";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    if (!is_finished() || !verify_.completed_all_ticks) {
+        verify_.matched = false;
+        verify_.mismatch_reason =
+            "Incomplete replay playback: replayed " +
+            std::to_string(verify_.ticks_replayed) + "/" +
+            std::to_string(verify_.expected_total_ticks) + " ticks (finished=" +
+            (is_finished() ? "true" : "false") + ")";
+        return std::unexpected(make_error(ErrorCode::ValidationError, verify_.mismatch_reason));
+    }
+
+    verify_.verified = true;
+    verify_.mismatch_reason.clear();
+    return {};
 }
 
 } // namespace stratum::runtime

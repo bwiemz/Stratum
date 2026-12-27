@@ -112,6 +112,9 @@ public:
     // (values >= 0.0 indicate zero overlap). Returns +inf if fewer than 2 active agents.
     [[nodiscard]] float min_pairwise_clearance() const noexcept;
 
+    // Deterministic FNV-1a state hash across all active crowd agents and their paths.
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+
 private:
     [[nodiscard]] bool replan_agent(CrowdAgent& agent);
     [[nodiscard]] Vec3 compute_preferred_velocity(CrowdAgent& agent);

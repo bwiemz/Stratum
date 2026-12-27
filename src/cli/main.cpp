@@ -91,8 +91,10 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --backend <name>            Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
         "  --nextgen                   Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
         "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
-        "  --playback-replay <path>    Play back recorded .streplay inputs deterministically\n"
-        "  --verify-replay             Fail with non-zero exit if any replay checkpoint hash diverges\n"
+        "  --replay-out <path>         Alias for --record-replay <path>\n"
+        "  --playback-replay <path>    Play back & strictly verify recorded .streplay trace\n"
+        "  --replay-in <path>          Alias for --playback-replay <path>\n"
+        "  --verify-replay             Require complete replay verification (default on playback)\n"
         "  --plugin <path>             Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
@@ -175,16 +177,6 @@ bool parse_f64(std::string_view sv, double& out) noexcept {
     return true;
 }
 
-uint64_t hash_file_contents(const std::filesystem::path& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-        return 0;
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    return stratum::runtime::compute_text_hash(ss.str());
-}
-
 bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
@@ -237,11 +229,11 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             const char* v = need_val(arg);
             if (!v) return 2;
             dump_ppm_path = v;
-        } else if (arg == "--record-replay") {
+        } else if (arg == "--record-replay" || arg == "--replay-out") {
             const char* v = need_val(arg);
             if (!v) return 2;
             record_replay_path = v;
-        } else if (arg == "--playback-replay") {
+        } else if (arg == "--playback-replay" || arg == "--replay-in") {
             const char* v = need_val(arg);
             if (!v) return 2;
             playback_replay_path = v;
@@ -309,7 +301,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     }
 
     if (headless && !frames_specified) {
-        frames = replay_player.is_loaded() && replay_player.data().header.tick_count > 0
+        frames = replay_player.is_loaded()
             ? replay_player.data().header.tick_count
             : 60u;
     }
@@ -322,7 +314,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     double gpu_ms = 0.0;
     double vram_mb = 0.0;
     std::string scene_name;
-    bool replay_verified = true;
+    bool replay_verified = !replay_player.is_loaded();
     uint32_t replay_checkpoints = 0;
 
     {
@@ -343,9 +335,6 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         cfg.max_frames = has_frame_limit ? frames : 0u;
         cfg.scene_path = scene_path;
         cfg.plugin_paths = plugin_paths;
-        if (replay_player.is_loaded()) {
-            cfg.clock.fixed_dt = replay_player.data().header.fixed_dt;
-        }
 
         if (auto st = rt.init(cfg); !st) {
             std::fprintf(stderr, "Failed to run scene '%s': %s\n",
@@ -354,10 +343,19 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         }
 
         if (!record_replay_path.empty()) {
-            replay_recorder.begin(0ULL, rt.clock().fixed_dt(), hash_file_contents(scene_path), 1u);
-            rt.set_replay_recorder(&replay_recorder);
+            if (auto st = rt.start_replay_recording(&replay_recorder, 1u); !st) {
+                std::fprintf(stderr, "Failed to start replay recording: %s\n",
+                             st.error().message.c_str());
+                rt.shutdown();
+                return 1;
+            }
         } else if (replay_player.is_loaded()) {
-            rt.set_replay_player(&replay_player);
+            if (auto st = rt.start_replay_playback(&replay_player); !st) {
+                std::fprintf(stderr, "Replay header validation FAILED: %s\n",
+                             st.error().message.c_str());
+                rt.shutdown();
+                return 1;
+            }
         }
 
         scene_name = rt.scene_doc().name;
@@ -387,15 +385,23 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         }
 
         if (exit_code == 0 && replay_player.is_loaded()) {
+            (void)verify_replay;
+            auto vst = rt.verify_active_replay_complete(false);
             const auto& vr = replay_player.verify_result();
             replay_checkpoints = vr.checkpoints_checked;
-            replay_verified = vr.matched && (vr.checkpoints_checked > 0 || replay_player.data().checkpoints.empty());
-            if (verify_replay && (!vr.matched || vr.checkpoints_checked == 0)) {
+            replay_verified = vst.has_value() && vr.verified;
+            if (!replay_verified) {
                 std::fprintf(stderr,
-                             "Replay verification FAILED (matched=%s, checkpoints=%u, first_diverging_tick=%llu, "
+                             "Replay verification FAILED: %s (checked=%u/%u, missing=%u, "
+                             "first_missing_tick=%llu, ticks=%llu/%llu, first_diverging_tick=%llu, "
                              "expected=0x%016llx, actual=0x%016llx)\n",
-                             vr.matched ? "true" : "false",
+                             vst ? vr.mismatch_reason.c_str() : vst.error().message.c_str(),
                              vr.checkpoints_checked,
+                             vr.expected_checkpoints,
+                             vr.missing_checkpoints,
+                             static_cast<unsigned long long>(vr.first_missing_tick),
+                             static_cast<unsigned long long>(vr.ticks_replayed),
+                             static_cast<unsigned long long>(vr.expected_total_ticks),
                              static_cast<unsigned long long>(vr.first_diverging_tick),
                              static_cast<unsigned long long>(vr.expected_hash),
                              static_cast<unsigned long long>(vr.actual_hash));

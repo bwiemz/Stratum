@@ -168,6 +168,9 @@ public:
     [[nodiscard]] std::vector<SkinnedAssetSnapshot> capture_all_skinned_assets() const;
     void restore_entity_snapshot(ecs::Entity target, const EntityAnimSnapshot& snap);
 
+    // Deterministic FNV-1a state hash across all bound animated entities, graphs, layers, poses, and morphs.
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+
 private:
     struct AssetEntry {
         std::string uri;

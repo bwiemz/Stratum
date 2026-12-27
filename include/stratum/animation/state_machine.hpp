@@ -94,6 +94,7 @@ public:
     [[nodiscard]] uint32_t next_state_index() const noexcept { return next_state_; }
     [[nodiscard]] float transition_alpha() const noexcept;
     [[nodiscard]] float current_state_time() const noexcept { return current_time_; }
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
     // Steps using bound skeleton & clips
     void step(float dt, std::span<PoseTrs> out_pose);

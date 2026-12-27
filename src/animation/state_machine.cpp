@@ -1,7 +1,9 @@
 #include "stratum/animation/state_machine.hpp"
 #include "stratum/animation/blending.hpp"
+#include "stratum/core/hash.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace stratum::animation {
@@ -448,6 +450,59 @@ void AnimationStateMachine::step_advanced(float dt,
             }
         }
     }
+}
+
+uint64_t AnimationStateMachine::compute_state_hash() const noexcept {
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint64_t& h, uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](uint64_t& h, float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        mix_u32(h, std::bit_cast<uint32_t>(v));
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+    mix_u32(h, current_state_);
+    mix_f32(h, current_time_);
+    mix_u8(h, in_transition_ ? 1u : 0u);
+    mix_u32(h, next_state_);
+    mix_f32(h, next_time_);
+    mix_f32(h, transition_duration_);
+    mix_f32(h, transition_elapsed_);
+
+    try {
+        std::vector<const std::pair<const std::string, AnimParamValue>*> sorted_params;
+        sorted_params.reserve(params_.size());
+        for (const auto& kv : params_) {
+            sorted_params.push_back(&kv);
+        }
+        std::sort(sorted_params.begin(), sorted_params.end(),
+                  [](const auto* a, const auto* b) noexcept { return a->first < b->first; });
+        mix_u64(h, static_cast<uint64_t>(sorted_params.size()));
+        for (const auto* kv : sorted_params) {
+            mix_u64(h, fnv1a_64(kv->first));
+            mix_u8(h, static_cast<uint8_t>(kv->second.type));
+            mix_u8(h, kv->second.bool_val ? 1u : 0u);
+            mix_f32(h, kv->second.float_val);
+            mix_u8(h, kv->second.trigger_pending ? 1u : 0u);
+        }
+    } catch (...) {
+    }
+    return h;
 }
 
 } // namespace stratum::animation

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -3602,6 +3603,85 @@ void AnimGraphInstance::restore_snapshot(const AnimGraphRuntimeSnapshot& snap) n
         params_[i].bool_val = snap.params[i].bool_val;
         params_[i].trigger_pending = snap.params[i].trigger_pending;
     }
+}
+
+uint64_t AnimGraphInstance::compute_state_hash() const noexcept {
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint64_t& h, uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](uint64_t& h, float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        mix_u32(h, std::bit_cast<uint32_t>(v));
+    };
+    auto mix_f64 = [&](uint64_t& h, double v) noexcept {
+        if (v == 0.0) {
+            v = 0.0;
+        }
+        mix_u64(h, std::bit_cast<uint64_t>(v));
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+    mix_u8(h, valid_ ? 1u : 0u);
+    if (!valid_) {
+        return h;
+    }
+    mix_u64(h, compiled_.graph_hash);
+    mix_u32(h, current_state_);
+    mix_f64(h, current_time_);
+    mix_f64(h, current_phase_);
+    mix_u8(h, in_transition_ ? 1u : 0u);
+    mix_u32(h, next_state_);
+    mix_f64(h, next_time_);
+    mix_f64(h, next_phase_);
+    mix_f64(h, transition_elapsed_);
+    mix_f64(h, transition_duration_);
+
+    mix_u64(h, static_cast<uint64_t>(params_.size()));
+    for (const LiveParam& lp : params_) {
+        mix_u8(h, static_cast<uint8_t>(lp.type));
+        mix_f32(h, lp.float_val);
+        mix_u32(h, static_cast<uint32_t>(lp.int_val));
+        mix_u8(h, lp.bool_val ? 1u : 0u);
+        mix_u8(h, lp.trigger_pending ? 1u : 0u);
+    }
+
+    mix_u64(h, static_cast<uint64_t>(layer_states_.size()));
+    for (const LiveLayerState& ls : layer_states_) {
+        mix_f64(h, ls.time_sec);
+        mix_f64(h, ls.phase);
+        mix_f32(h, ls.weight);
+    }
+
+    mix_u64(h, static_cast<uint64_t>(two_bone_iks_.size()));
+    for (const TwoBoneIkParams& ik : two_bone_iks_) {
+        mix_f32(h, ik.target_pos.x);
+        mix_f32(h, ik.target_pos.y);
+        mix_f32(h, ik.target_pos.z);
+        mix_f32(h, ik.weight);
+    }
+    mix_u64(h, static_cast<uint64_t>(fabrik_iks_.size()));
+    for (const FabrikIkParams& ik : fabrik_iks_) {
+        mix_f32(h, ik.target_pos.x);
+        mix_f32(h, ik.target_pos.y);
+        mix_f32(h, ik.target_pos.z);
+        mix_f32(h, ik.weight);
+    }
+
+    return h;
 }
 
 } // namespace stratum::animation

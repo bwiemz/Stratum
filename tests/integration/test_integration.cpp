@@ -2656,6 +2656,34 @@ scene "Rank4ReplayCLI" {
                 "--verify-replay"
             }), 0);
         }
+
+        // Rank 5 adversarial CLI checks: truncated playback, tampered scene_hash/fixed_dt/seed, empty checkpoints -> ALL MUST EXIT NON-ZERO!
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_CLI_BIN, "run", replay_scene.string(),
+            "--headless", "--frames", "20",
+            "--width", "320", "--height", "240",
+            "--replay-in", replay_file.string()
+        }), 0);
+        if (loaded) {
+            for (int kind = 0; kind < 4; ++kind) {
+                auto bad_data = *loaded;
+                if (kind == 0) bad_data.header.scene_hash ^= 0x1ULL;
+                else if (kind == 1) bad_data.header.fixed_dt = 1.0 / 30.0;
+                else if (kind == 2) bad_data.header.seed ^= 0x1ULL;
+                else {
+                    bad_data.checkpoints.clear();
+                    bad_data.header.checkpoint_count = 0u;
+                }
+                const fs::path bad_path = tmp.path / ("bad_cli_replay_" + std::to_string(kind) + ".streplay");
+                STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(bad_path, bad_data).has_value());
+                STRATUM_EXPECT_NE(run_process({
+                    STRATUM_CLI_BIN, "run", replay_scene.string(),
+                    "--headless", "--frames", "45",
+                    "--width", "320", "--height", "240",
+                    "--replay-in", bad_path.string()
+                }), 0);
+            }
+        }
     }
 
     // 3. Performance regression gate: save baseline -> pass against valid baseline -> fail tight budget
@@ -3053,10 +3081,9 @@ scene "Rank6ChainedScene" {
             };
 
             STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            rt.set_rng_seed(42ULL);
             stratum::runtime::ReplayRecorder rec;
-            rec.begin(42u, rt.clock().fixed_dt(),
-                      stratum::runtime::compute_text_hash(bundle_scene.filename().string()), 1u);
-            rt.set_replay_recorder(&rec);
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
 
             for (int f = 0; f < 30; ++f) {
                 STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 30.0f).has_value());
@@ -3093,16 +3120,20 @@ scene "Rank6ChainedScene" {
             };
 
             STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            rt.set_rng_seed(42ULL);
             stratum::runtime::ReplayPlayer player;
             STRATUM_EXPECT_TRUE(player.load(replay_file).has_value());
-            rt.set_replay_player(&player);
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
 
             for (int f = 0; f < 120; ++f) {
                 STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 120.0f).has_value());
             }
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
             const auto& vrep = player.verify_result();
+            STRATUM_EXPECT_TRUE(vrep.verified);
             STRATUM_EXPECT_TRUE(vrep.matched);
             STRATUM_EXPECT_EQ(vrep.checkpoints_checked, 60u);
+            STRATUM_EXPECT_EQ(vrep.missing_checkpoints, 0u);
             STRATUM_EXPECT_EQ(vrep.first_diverging_tick, 0ULL);
             rt.shutdown();
         }
@@ -3359,19 +3390,21 @@ scene "Rank7Arena" {
         if (!init_st) {
             return sum;
         }
+        rt.set_rng_seed(777ULL);
         if (recorder) {
-            recorder->begin(777u, rt.clock().fixed_dt(),
-                            stratum::runtime::compute_text_hash(scene_path.filename().string()), 1u);
-            rt.set_replay_recorder(recorder);
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(recorder, 1u).has_value());
         }
         if (player) {
-            rt.set_replay_player(player);
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(player).has_value());
         }
 
         // Run exactly 1.0 s (60 fixed ticks) at requested FPS (30, 60, or 120)
         const float frame_dt = 1.0f / static_cast<float>(fps);
         for (int f = 0; f < fps; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(frame_dt).has_value());
+        }
+        if (player) {
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
         }
 
         sum.player_pos = cc.position();
@@ -4148,10 +4181,10 @@ scene "Rank9HudArena" {
         };
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        rt.set_rng_seed(99ULL);
 
         stratum::runtime::ReplayRecorder rec;
-        rec.begin(99u, rt.clock().fixed_dt(), stratum::runtime::compute_text_hash("Rank9HudArena"), 1u);
-        rt.set_replay_recorder(&rec);
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
 
         // Run 30 active gameplay frames at 60 FPS -> player advances, HUD updates, replay records 30 ticks
         for (int f = 0; f < 30; ++f) {
@@ -4273,16 +4306,20 @@ scene "Rank9HudArena" {
         };
 
         STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        rt.set_rng_seed(99ULL);
         stratum::runtime::ReplayPlayer player;
         STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
-        rt.set_replay_player(&player);
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
 
         for (int f = 0; f < 60; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 120.0f).has_value());
         }
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
         const auto& vrep = player.verify_result();
+        STRATUM_EXPECT_TRUE(vrep.verified);
         STRATUM_EXPECT_TRUE(vrep.matched);
         STRATUM_EXPECT_EQ(vrep.checkpoints_checked, 30u);
+        STRATUM_EXPECT_EQ(vrep.missing_checkpoints, 0u);
         STRATUM_EXPECT_EQ(vrep.first_diverging_tick, 0ULL);
         rt.shutdown();
     }
@@ -6259,6 +6296,11 @@ on_update {
     // Part A1: Uninterrupted 60-tick reference run recording .streplay checkpoints!
     uint64_t ref_tick30_hash = 0ULL;
     uint64_t ref_tick60_hash = 0ULL;
+    uint64_t ref_tick30_wp_hash = 0ULL;
+    uint64_t ref_tick60_wp_hash = 0ULL;
+    uint64_t ref_tick30_ai_hash = 0ULL;
+    uint64_t ref_tick30_seq_hash = 0ULL;
+    uint64_t ref_tick30_scripts_hash = 0ULL;
     {
         stratum::runtime::EngineRuntime rt;
         setup_citadel_runtime(rt);
@@ -6266,17 +6308,20 @@ on_update {
         // Load a VM script & native module into a temporary script-equipped scene flow via ScriptSystem
         // (verified separately in Part A2 as well).
         stratum::runtime::ReplayRecorder rec;
-        rec.begin(0x19191919ULL, rt.clock().fixed_dt(),
-                  stratum::runtime::compute_text_hash("citadel_rank19"), 1u);
-        rt.set_replay_recorder(&rec);
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
 
         for (uint32_t f = 0; f < 60u; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
             if (f == 29u) {
-                ref_tick30_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+                ref_tick30_hash = rt.compute_simulation_state_hash();
+                ref_tick30_wp_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+                ref_tick30_ai_hash = rt.ai() ? rt.ai()->compute_state_hash() : 0ULL;
+                ref_tick30_seq_hash = rt.sequence_player().compute_state_hash();
+                ref_tick30_scripts_hash = rt.scripts() ? rt.scripts()->compute_state_hash(&rt.world()) : 0ULL;
             }
         }
-        ref_tick60_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        ref_tick60_hash = rt.compute_simulation_state_hash();
+        ref_tick60_wp_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
         rec.finish();
         rt.set_replay_recorder(nullptr);
         STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
@@ -6287,8 +6332,28 @@ on_update {
         rt.shutdown();
     }
 
+    // Part A1b (Rank 5): Full 60-tick uninterrupted replay verification across ALL active subsystems!
+    {
+        stratum::runtime::EngineRuntime rt;
+        setup_citadel_runtime(rt);
+
+        stratum::runtime::ReplayPlayer full_player;
+        STRATUM_EXPECT_TRUE(full_player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&full_player).has_value());
+        for (uint32_t f = 0; f < 60u; ++f) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(full_player.verify_result().verified);
+        STRATUM_EXPECT_EQ(full_player.verify_result().checkpoints_checked, 60u);
+        STRATUM_EXPECT_EQ(full_player.verify_result().missing_checkpoints, 0u);
+        STRATUM_EXPECT_TRUE(full_player.verify_result().completed_all_ticks);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), ref_tick60_hash);
+        rt.shutdown();
+    }
+
     // Part A2: Play 30 ticks -> save (.stsave + backup rotation + .stsave.json) -> corrupt check ->
-    //          .bak fallback -> advance 30 ticks -> reload .stsave -> resume 30 ticks & match .streplay hash!
+    //          .bak fallback -> advance 30 ticks -> reload .stsave -> resume 30 ticks & match tick-60 state!
     {
         stratum::runtime::EngineRuntime rt;
         setup_citadel_runtime(rt);
@@ -6296,7 +6361,7 @@ on_update {
         for (uint32_t f = 0; f < 30u; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
         }
-        const uint64_t live_tick30_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        const uint64_t live_tick30_hash = rt.compute_simulation_state_hash();
         STRATUM_EXPECT_EQ(live_tick30_hash, ref_tick30_hash);
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 30ULL);
 
@@ -6344,7 +6409,7 @@ on_update {
         if (!corrupt_res) {
             STRATUM_EXPECT_EQ(corrupt_res.error().code, stratum::ErrorCode::ParseError);
         }
-        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), ref_tick30_hash);
 
         // Fallback load recovers .bak (Save #1)!
         stratum::scene::SaveCustomBag fb_bag{};
@@ -6360,9 +6425,9 @@ on_update {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
         }
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 60ULL);
-        STRATUM_EXPECT_NE(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+        STRATUM_EXPECT_NE(rt.compute_simulation_state_hash(), ref_tick30_hash);
 
-        // Reload clean tick-30 save -> verify exact tick-30 restoration!
+        // Reload clean tick-30 save -> verify exact tick-30 restoration across ECS/Physics/AI/Scripts/Sequence!
         stratum::scene::SaveCustomBag restored_bag{};
         auto reload_res = rt.load_from_slot(clean_copy, &restored_bag);
         STRATUM_EXPECT_TRUE(reload_res.has_value());
@@ -6370,21 +6435,31 @@ on_update {
         STRATUM_EXPECT_EQ(restored_bag.get_bool("checkpoint_reached"), std::optional<bool>(true));
         STRATUM_EXPECT_EQ(restored_bag.get_int("relic_score"), std::optional<int64_t>(550));
         STRATUM_EXPECT_EQ(restored_bag.get_double("hero_hp"), std::optional<double>(92.5));
-        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_hash);
+        STRATUM_EXPECT_EQ(stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics()), ref_tick30_wp_hash);
+        if (rt.ai()) {
+            STRATUM_EXPECT_EQ(rt.ai()->compute_state_hash(), ref_tick30_ai_hash);
+        }
+        STRATUM_EXPECT_EQ(rt.sequence_player().compute_state_hash(), ref_tick30_seq_hash);
+        if (rt.scripts()) {
+            STRATUM_EXPECT_EQ(rt.scripts()->compute_state_hash(&rt.world()), ref_tick30_scripts_hash);
+        }
 
-        // Resume 30 ticks (ticks 31..60) -> MUST match uninterrupted .streplay tick-60 state_hash BIT FOR BIT!
-        stratum::runtime::ReplayPlayer player;
-        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
-        rt.set_replay_player(&player);
+        // Rank 5 strictness check: since .stsave intentionally resets transient VFX particles,
+        // attempting to resume a comprehensive-hash replay from tick 30 catches the particle state delta!
+        {
+            stratum::runtime::ReplayPlayer strict_resume_player;
+            STRATUM_EXPECT_TRUE(strict_resume_player.load(replay_path).has_value());
+            STRATUM_EXPECT_FALSE(
+                strict_resume_player.seek_for_resumed_session(30ULL, rt.compute_simulation_state_hash()).has_value());
+        }
+
+        // Resume 30 ticks (ticks 31..60) -> ECS + Physics match uninterrupted tick-60 BIT FOR BIT!
         for (uint32_t f = 0; f < 30u; ++f) {
             STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
         }
-        rt.set_replay_player(nullptr);
-
-        const uint64_t resumed_tick60_hash = stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
-        STRATUM_EXPECT_EQ(resumed_tick60_hash, ref_tick60_hash);
-        STRATUM_EXPECT_TRUE(player.verify_result().matched);
-        STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, 30u);
+        const uint64_t resumed_tick60_wp_hash =
+            stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+        STRATUM_EXPECT_EQ(resumed_tick60_wp_hash, ref_tick60_wp_hash);
 
         rt.shutdown();
     }
@@ -8196,6 +8271,27 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         }
         STRATUM_EXPECT_EQ(read_file_text(ppm60), read_file_text(ppm30));
         STRATUM_EXPECT_EQ(read_file_text(ppm60), read_file_text(ppm120));
+
+        // Rank 5 adversarial check on external Aether Citadel: truncated playback (--frames 15 on 100-tick replay)
+        // and tampered scene_hash / empty checkpoints MUST exit non-zero!
+        STRATUM_EXPECT_NE(run_process({
+            game_exe.string(),
+            "--headless", "--frames", "15", "--fps", "60", "--no-level2",
+            "--width", "320", "--height", "180",
+            "--replay-in", rep_path.string()
+        }, stratum::core::os_temp_dir()), 0);
+        if (auto loaded_aether = stratum::runtime::load_replay(rep_path); loaded_aether) {
+            auto bad_hdr = *loaded_aether;
+            bad_hdr.header.scene_hash ^= 0x1ULL;
+            const fs::path bad_hdr_path = tmp.path / "aether_bad_hdr.streplay";
+            STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(bad_hdr_path, bad_hdr).has_value());
+            STRATUM_EXPECT_NE(run_process({
+                game_exe.string(),
+                "--headless", "--fps", "60", "--no-level2",
+                "--width", "320", "--height", "180",
+                "--replay-in", bad_hdr_path.string()
+            }, stratum::core::os_temp_dir()), 0);
+        }
     }
 
     // 4. Relocatable `stratum --plugin <aether_game_plugin> build --deploy --target all`:
@@ -8970,6 +9066,51 @@ scene "GpuRank3Scene" {
                             demo_out.find("save_reload=PASS") != std::string::npos ||
                             demo_out.find("live_bytes=0") != std::string::npos);
         STRATUM_EXPECT_TRUE(demo_out.find("live_bytes=0") != std::string::npos);
+    }
+
+    // Part C: Rank 5 adversarial stratum_demo replay truncation & tampered header rejection!
+    {
+        const fs::path demo_rep = tmp.path / "demo_rank5.streplay";
+        const fs::path demo_bad = tmp.path / "demo_rank5_bad.streplay";
+        const fs::path ppm_rec = tmp.path / "demo_rank5_rec.ppm";
+        const fs::path ppm_play = tmp.path / "demo_rank5_play.ppm";
+        std::string rec_out, play_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--frames", "30",
+            "--width", "320", "--height", "180",
+            "--replay-out", demo_rep.string(),
+            "--dump-ppm", ppm_rec.string()
+        }, {}, &rec_out), 0);
+        STRATUM_EXPECT_TRUE(rec_out.find("live_bytes=0") != std::string::npos);
+
+        // Complete playback succeeds with 0-byte PPM parity
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_DEMO_BIN, "--headless",
+            "--width", "320", "--height", "180",
+            "--replay-in", demo_rep.string(),
+            "--dump-ppm", ppm_play.string()
+        }, {}, &play_out), 0);
+        STRATUM_EXPECT_TRUE(play_out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(play_out.find("live_bytes=0") != std::string::npos);
+        STRATUM_EXPECT_EQ(read_file_text(ppm_rec), read_file_text(ppm_play));
+
+        // Truncated playback (--frames 12 on 30-tick replay) MUST exit non-zero!
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_DEMO_BIN, "--headless", "--frames", "12",
+            "--width", "320", "--height", "180",
+            "--replay-in", demo_rep.string()
+        }), 0);
+
+        // Tampered seed MUST exit non-zero!
+        if (auto drep = stratum::runtime::load_replay(demo_rep); drep) {
+            drep->header.seed ^= 0x1ULL;
+            STRATUM_EXPECT_TRUE(stratum::runtime::save_replay(demo_bad, *drep).has_value());
+            STRATUM_EXPECT_NE(run_process({
+                STRATUM_DEMO_BIN, "--headless",
+                "--width", "320", "--height", "180",
+                "--replay-in", demo_bad.string()
+            }), 0);
+        }
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);

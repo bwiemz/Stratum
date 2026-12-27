@@ -22,6 +22,11 @@ target_link_libraries(stratum_runtime_cpu
         stratum_platform
         stratum_physics
         stratum_scene
+        stratum_particles_core
+        stratum_nav
+        stratum_animation_core
+        stratum_ai
+        stratum_scripting
 )
 
 if(NOT STRATUM_NO_VULKAN)

@@ -1591,8 +1591,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        rt.set_rng_seed(0xAE74E2ULL);
 
-        // Attach Rank 4 ReplayRecorder or ReplayPlayer
+        // Attach Rank 4/5 ReplayRecorder or ReplayPlayer
         runtime::ReplayRecorder recorder;
         runtime::ReplayPlayer player;
         const bool is_replaying = !opts.replay_in_path.empty();
@@ -1602,10 +1603,17 @@ int main(int argc, char** argv) {
                 rt.shutdown();
                 return 1;
             }
-            rt.set_replay_player(&player);
+            if (auto st = rt.start_replay_playback(&player); !st) {
+                core::log_error("AetherCitadel", "Replay header validation failed: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
         } else if (!opts.replay_out_path.empty()) {
-            recorder.begin(0xAE74E2ULL, rt.clock().fixed_dt(), 0x1001ULL, 10u);
-            rt.set_replay_recorder(&recorder);
+            if (auto st = rt.start_replay_recording(&recorder, 10u); !st) {
+                core::log_error("AetherCitadel", "Replay recording failed to start: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
         }
 
         auto make_custom_bag = [&]() -> scene::SaveCustomBag {
@@ -2050,8 +2058,13 @@ int main(int argc, char** argv) {
         }
 
         if (is_replaying) {
+            auto vst = rt.verify_active_replay_complete(false);
             const auto& vr = player.verify_result();
-            replay_ok = (vr.matched && vr.checkpoints_checked > 0u);
+            replay_ok = vst.has_value() && vr.verified;
+            if (!replay_ok) {
+                core::log_error("AetherCitadel", "Replay verification failed: {}",
+                                vst ? vr.mismatch_reason : vst.error().message);
+            }
             rt.set_replay_player(nullptr);
         } else if (!opts.replay_out_path.empty()) {
             recorder.finish();

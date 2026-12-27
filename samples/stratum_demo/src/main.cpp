@@ -1758,6 +1758,7 @@ int main(int argc, char** argv) {
             core::log_error("StratumDemo", "Failed to initialize demo: {}", st.error().message);
             return 1;
         }
+        rt.set_rng_seed(12ULL);
 
         runtime::ReplayRecorder recorder;
         runtime::ReplayPlayer player;
@@ -1767,15 +1768,26 @@ int main(int argc, char** argv) {
                 rt.shutdown();
                 return 1;
             }
-            rt.set_replay_player(&player);
+            if (auto st = rt.start_replay_playback(&player); !st) {
+                core::log_error("StratumDemo", "Replay header validation failed: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
+            if (opts.headless && !opts.frames_specified) {
+                opts.frames = player.data().header.tick_count;
+            }
         } else if (!opts.replay_out_path.empty()) {
-            recorder.begin(12u, rt.clock().fixed_dt(),
-                           runtime::compute_text_hash(scene_path.filename().string()), 1u);
-            rt.set_replay_recorder(&recorder);
+            if (auto st = rt.start_replay_recording(&recorder, 1u); !st) {
+                core::log_error("StratumDemo", "Replay recording failed to start: {}", st.error().message);
+                rt.shutdown();
+                return 1;
+            }
         }
 
         if (opts.headless) {
-            const uint32_t n = std::max(opts.frames, 1u);
+            const uint32_t n = (!opts.replay_in_path.empty() && !opts.frames_specified)
+                ? opts.frames
+                : std::max(opts.frames, 1u);
             const uint32_t verify_save_frame = opts.verify_save_reload ? std::max(1u, n / 2u) : UINT32_MAX;
             const bool using_temp_save = opts.verify_save_reload && opts.save_slot_path.empty();
             const std::filesystem::path active_save_path = using_temp_save
@@ -2055,8 +2067,13 @@ int main(int argc, char** argv) {
         }
 
         if (!opts.replay_in_path.empty()) {
+            auto vst = rt.verify_active_replay_complete(false);
             const auto& vr = player.verify_result();
-            replay_verified = (vr.matched && vr.checkpoints_checked > 0u);
+            replay_verified = vst.has_value() && vr.verified;
+            if (!replay_verified) {
+                core::log_error("StratumDemo", "Replay verification failed: {}",
+                                vst ? vr.mismatch_reason : vst.error().message);
+            }
             rt.set_replay_player(nullptr);
         } else if (!opts.replay_out_path.empty()) {
             recorder.finish();

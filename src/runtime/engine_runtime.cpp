@@ -1032,6 +1032,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         }
         entity_map_ = std::move(*map_res);
         has_scene_ = true;
+        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
 
         if (auto st = commit_staged_subsystems(initial_subsystems, SceneTransitionMode::ReplaceWorld); !st) {
             shutdown();
@@ -1107,6 +1108,7 @@ void EngineRuntime::unload_active_scene() noexcept {
     scene_doc_ = scene::SceneDocument{};
     scene_path_.clear();
     scene_base_dir_.clear();
+    active_scene_hash_ = 0ULL;
     clock_.reset_accumulator();
     input_buffer_.clear();
     has_scene_ = false;
@@ -3680,6 +3682,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             }
         }
         has_scene_ = true;
+        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReconcileInPlace); !st) {
             return st;
@@ -3708,6 +3711,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
             }
         }
         has_scene_ = true;
+        active_scene_hash_ = compute_text_hash(scene::format_stscene(scene_doc_));
 
         if (auto st = commit_staged_subsystems(*staged_subs_res, SceneTransitionMode::ReplaceWorld); !st) {
             unload_active_scene();
@@ -3753,6 +3757,68 @@ void EngineRuntime::request_scene_transition(scene::SceneDocument next_doc,
     pending_transition_.doc = std::move(next_doc);
 }
 
+SimulationStateHashContext EngineRuntime::simulation_state_hash_context() const noexcept {
+    SimulationStateHashContext ctx{};
+    ctx.world = &world_;
+    ctx.physics = &physics_;
+    ctx.particles = config_.enable_particles ? &particles_ : nullptr;
+    ctx.ai = ai_.get();
+    ctx.scripts = scripts_.get();
+    ctx.sequence_player = &sequence_player_;
+    ctx.crowd = crowd_;
+    ctx.set_anim(anim_.get());
+    return ctx;
+}
+
+uint64_t EngineRuntime::compute_simulation_state_hash() const noexcept {
+    return runtime::compute_simulation_state_hash(simulation_state_hash_context());
+}
+
+Status EngineRuntime::start_replay_recording(ReplayRecorder* recorder,
+                                             uint32_t checkpoint_interval) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    if (recorder == nullptr) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "ReplayRecorder pointer is null"));
+    }
+    recorder->begin(rng_seed_, clock_.fixed_dt(), active_scene_hash_, checkpoint_interval);
+    replay_recorder_ = recorder;
+    return {};
+}
+
+Status EngineRuntime::start_replay_playback(ReplayPlayer* player,
+                                            std::optional<uint64_t> expected_scene_hash,
+                                            std::optional<uint64_t> expected_seed) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    if (player == nullptr || !player->is_loaded()) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "ReplayPlayer is null or has no loaded replay"));
+    }
+    const uint64_t scene_hash = expected_scene_hash.value_or(active_scene_hash_);
+    const uint64_t seed = expected_seed.value_or(rng_seed_);
+    if (auto st = player->validate_header(scene_hash, clock_.fixed_dt(), seed); !st) {
+        replay_player_ = nullptr;
+        replay_playback_active_ = false;
+        return st;
+    }
+    replay_player_ = player;
+    input_buffer_.clear();
+    replay_playback_active_ = true;
+    return {};
+}
+
+Status EngineRuntime::verify_active_replay_complete(bool allow_empty_checkpoints) {
+    if (replay_player_ == nullptr || !replay_player_->is_loaded()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "No active loaded ReplayPlayer attached to EngineRuntime"));
+    }
+    return replay_player_->finalize_verification(allow_empty_checkpoints);
+}
+
 Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
@@ -3775,6 +3841,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             ? load_scene_document_transactional(tr.doc, tr.base_dir, tr.mode, tr.reconcile_opts)
             : load_scene_transactional(tr.scene_path, tr.mode, tr.reconcile_opts);
         if (!st) {
+            if (profiling_frame) core::Profiler::end_frame();
             return std::unexpected(st.error());
         }
     }
@@ -3796,6 +3863,21 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
     if (replaying) {
         if (!replay_playback_active_) {
+            if (!replay_player_->verify_result().header_validated) {
+                if (auto hst = replay_player_->validate_header(
+                        active_scene_hash_, clock_.fixed_dt(), rng_seed_); !hst) {
+                    if (profiling_frame) core::Profiler::end_frame();
+                    return std::unexpected(hst.error());
+                }
+            } else {
+                const auto& vr = replay_player_->verify_result();
+                if (!vr.scene_hash_matched || !vr.fixed_dt_matched || !vr.seed_matched) {
+                    if (profiling_frame) core::Profiler::end_frame();
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        vr.mismatch_reason.empty() ? "Replay header validation failed" : vr.mismatch_reason));
+                }
+            }
             input_buffer_.clear();
             replay_playback_active_ = true;
         }
@@ -3809,6 +3891,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
     uint32_t particle_ticks_this_frame = 0u;
     uint32_t cloth_hair_ticks_this_frame = 0u;
     active_fixed_substep_index_ = 0u;
+    std::optional<Error> replay_step_error;
     physics::BoneMatrixLookupFn cloth_bone_lookup;
     physics::BoneIndexLookupFn cloth_bone_index_lookup;
     if (anim_) {
@@ -3820,6 +3903,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         };
     }
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
+        if (replay_step_error.has_value()) {
+            return;
+        }
         STRATUM_PROFILE_CAT("EngineRuntime::FixedStep", "runtime");
         active_fixed_substep_index_ = particle_ticks_this_frame;
         input_buffer_.begin_fixed_step(fixed_dt);
@@ -3835,7 +3921,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             if (sequence_player_.is_active()) {
                 sequence_player_.step(step_dt, world_, entity_map_, false, 1.0f);
             }
-            if (anim_ && anim_->has_root_motion_entities()) {
+            if (anim_) {
                 anim_->update(world_, step_dt);
                 anim_stepped_in_fixed = true;
             }
@@ -3901,16 +3987,31 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         }
 
         if (replay_recorder_ && replay_recorder_->is_recording()) {
-            replay_recorder_->record_checkpoint_if_due(tick, world_, physics_);
+            replay_recorder_->record_checkpoint_if_due(tick, simulation_state_hash_context());
         }
         if (replay_player_ && replay_player_->is_loaded()) {
-            (void)replay_player_->verify_checkpoint_if_present(tick, world_, physics_);
+            if (!replay_player_->verify_checkpoint_if_present(tick, simulation_state_hash_context())) {
+                const auto& vr = replay_player_->verify_result();
+                std::string msg = vr.mismatch_reason.empty()
+                    ? ("Replay checkpoint verification failed at tick " + std::to_string(tick))
+                    : vr.mismatch_reason;
+                replay_step_error = make_error(ErrorCode::ValidationError, std::move(msg));
+                input_buffer_.end_fixed_step();
+                return;
+            }
         }
 
         input_buffer_.end_fixed_step();
     });
     active_fixed_substep_index_ = 0u;
     physics_.clear_pending_frame_forces();
+
+    if (replay_step_error.has_value()) {
+        if (profiling_frame) {
+            core::Profiler::end_frame();
+        }
+        return std::unexpected(std::move(*replay_step_error));
+    }
 
     // 4. Variable render update (once per rendered frame)
     const float vis_dt = clock_.last_scaled_dt();
@@ -3962,11 +4063,8 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         ui_->update(input_, ui_w, ui_h, vis_dt, raw_dt);
     }
     if (anim_) {
-        if (anim_stepped_in_fixed || anim_->has_root_motion_entities()) {
-            anim_->refresh_ik_and_skin_matrices(world_);
-        } else if (vis_dt > 0.0f) {
-            anim_->update(world_, vis_dt);
-        }
+        (void)anim_stepped_in_fixed;
+        anim_->refresh_ik_and_skin_matrices(world_);
     }
     ecs::propagate_transforms(world_);
     if (audio_ && vis_dt > 0.0f) {
@@ -4339,6 +4437,7 @@ void EngineRuntime::shutdown() noexcept {
     scene_path_.clear();
     scene_base_dir_.clear();
     pending_transition_ = PendingSceneTransition{};
+    active_scene_hash_ = 0ULL;
     clock_.reset();
     input_buffer_.clear();
     replay_recorder_ = nullptr;

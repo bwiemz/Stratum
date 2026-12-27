@@ -1,9 +1,11 @@
 #include "stratum/animation/animation_system.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace stratum::animation {
 
@@ -1038,6 +1040,115 @@ void AnimationSystem::dispatch_skinning(const render::SkinningDispatchContext& c
                 core::log_warn("Animation", "GPU skinning dispatch failed: {}", dst.error().message);
             }
         });
+}
+
+uint64_t AnimationSystem::compute_state_hash() const noexcept {
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint64_t& h, uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(h, static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](uint64_t& h, float v) noexcept {
+        if (v == 0.0f) {
+            v = 0.0f;
+        }
+        mix_u32(h, std::bit_cast<uint32_t>(v));
+    };
+    auto mix_pose = [&](uint64_t& h, const std::vector<PoseTrs>& pose) noexcept {
+        mix_u64(h, static_cast<uint64_t>(pose.size()));
+        for (const PoseTrs& jt : pose) {
+            mix_f32(h, jt.position.x);
+            mix_f32(h, jt.position.y);
+            mix_f32(h, jt.position.z);
+            mix_f32(h, jt.rotation.x);
+            mix_f32(h, jt.rotation.y);
+            mix_f32(h, jt.rotation.z);
+            mix_f32(h, jt.rotation.w);
+            mix_f32(h, jt.scale.x);
+            mix_f32(h, jt.scale.y);
+            mix_f32(h, jt.scale.z);
+        }
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+    try {
+        std::vector<std::pair<uint64_t, const EntityAnimState*>> entries;
+        entries.reserve(entities_.size());
+        for (const auto& [packed, inst] : entities_) {
+            entries.emplace_back(packed, &inst);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+
+        mix_u64(h, static_cast<uint64_t>(entries.size()));
+        for (const auto& [packed, inst] : entries) {
+            mix_u64(h, packed);
+            mix_u64(h, inst->asset_id);
+            mix_u8(h, inst->use_state_machine ? 1u : 0u);
+
+            const bool has_ag = inst->anim_graph.has_value() && inst->anim_graph->is_valid();
+            mix_u8(h, has_ag ? 1u : 0u);
+            if (has_ag) {
+                mix_u64(h, inst->anim_graph->compute_state_hash());
+            } else if (!inst->layers.empty()) {
+                mix_u64(h, static_cast<uint64_t>(inst->layers.size()));
+                for (const AnimLayer& lyr : inst->layers) {
+                    mix_u8(h, static_cast<uint8_t>(lyr.source));
+                    mix_u32(h, lyr.clip_index);
+                    mix_f32(h, lyr.time_sec);
+                    mix_f32(h, lyr.weight);
+                    mix_f32(h, lyr.speed);
+                    mix_u8(h, lyr.playing ? 1u : 0u);
+                    mix_u8(h, lyr.looping ? 1u : 0u);
+                    mix_u8(h, lyr.additive ? 1u : 0u);
+                    mix_f32(h, lyr.param_1d);
+                    mix_f32(h, lyr.param_2d.x);
+                    mix_f32(h, lyr.param_2d.y);
+                    if (lyr.source == AnimLayerSource::StateMachine) {
+                        mix_u64(h, lyr.state_machine.compute_state_hash());
+                    }
+                }
+            } else if (inst->use_state_machine) {
+                mix_u64(h, inst->state_machine.compute_state_hash());
+            }
+
+            mix_f32(h, inst->last_root_motion.delta_pos.x);
+            mix_f32(h, inst->last_root_motion.delta_pos.y);
+            mix_f32(h, inst->last_root_motion.delta_pos.z);
+            mix_f32(h, inst->last_root_motion.delta_rot.x);
+            mix_f32(h, inst->last_root_motion.delta_rot.y);
+            mix_f32(h, inst->last_root_motion.delta_rot.z);
+            mix_f32(h, inst->last_root_motion.delta_rot.w);
+
+            mix_f32(h, inst->pending_root_motion.delta_pos.x);
+            mix_f32(h, inst->pending_root_motion.delta_pos.y);
+            mix_f32(h, inst->pending_root_motion.delta_pos.z);
+            mix_f32(h, inst->pending_root_motion.delta_rot.x);
+            mix_f32(h, inst->pending_root_motion.delta_rot.y);
+            mix_f32(h, inst->pending_root_motion.delta_rot.z);
+            mix_f32(h, inst->pending_root_motion.delta_rot.w);
+
+            mix_u64(h, static_cast<uint64_t>(inst->morph_weights.size()));
+            for (float mw : inst->morph_weights) {
+                mix_f32(h, mw);
+            }
+
+            mix_pose(h, inst->base_pose);
+            mix_pose(h, inst->local_pose);
+        }
+    } catch (...) {
+    }
+    return h;
 }
 
 } // namespace stratum::animation
