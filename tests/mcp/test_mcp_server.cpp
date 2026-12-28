@@ -1348,6 +1348,111 @@ STRATUM_TEST(rank11_mcp_server_schema_components_and_reflected_patch_e2e) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_mcp_render_capture_debug_views_and_overlays_aether_citadel) {
+    TempDir tmp("mcp_r16_citadel_dbg");
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    const fs::path src_citadel = repo_root / "samples" / "aether_citadel";
+    const fs::path dst_citadel = tmp.path / "aether_citadel";
+    STRATUM_EXPECT_TRUE(fs::exists(src_citadel / "scenes" / "level1_courtyard.stscene"));
+
+    std::error_code copy_ec;
+    fs::copy(src_citadel, dst_citadel, fs::copy_options::recursive, copy_ec);
+    STRATUM_EXPECT_FALSE(copy_ec);
+    const fs::path scene_path = dst_citadel / "scenes" / "level1_courtyard.stscene";
+
+    // Use standalone non-plugin prefab so test works identically with or without AetherGamePlugin
+    {
+        std::ifstream ifs(scene_path, std::ios::binary);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        const std::string from = "aether_relic_variant.stprefab";
+        const std::string to = "base_relic.stprefab";
+        for (size_t pos = txt.find(from); pos != std::string::npos; pos = txt.find(from, pos + to.size())) {
+            txt.replace(pos, from.size(), to);
+        }
+        std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+        ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    }
+
+    const fs::path ppm_lit = tmp.path / "citadel_lit.ppm";
+    const fs::path ppm_lit_after = tmp.path / "citadel_lit_after.ppm";
+    const fs::path ppm_normals = tmp.path / "citadel_normals.ppm";
+    const fs::path ppm_cascades = tmp.path / "citadel_cascades.ppm";
+    const fs::path ppm_overdraw = tmp.path / "citadel_overdraw.ppm";
+    const fs::path ppm_overlays = tmp.path / "citadel_overlays.ppm";
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", dst_citadel.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        (void)client.rpc_ndjson(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        client.notify_ndjson("notifications/initialized");
+
+        auto capture = [&](const fs::path& out_p,
+                           const std::string& debug_view,
+                           const std::vector<std::string>& overlays,
+                           const fs::path& ref_p = {}) -> JsonValue {
+            JsonValue a = JsonValue::make_object();
+            a.set("out_path", out_p.string());
+            a.set("width", 480);
+            a.set("height", 270);
+            a.set("nextgen", true);
+            if (!debug_view.empty()) {
+                a.set("debug_view", debug_view);
+            }
+            if (!overlays.empty()) {
+                JsonValue arr = JsonValue::make_array();
+                for (const std::string& ov : overlays) arr.push_back(ov);
+                a.set("debug_overlays", std::move(arr));
+            }
+            if (!ref_p.empty()) {
+                a.set("reference_path", ref_p.string());
+            }
+            return client.call_tool(id++, "render.capture", std::move(a));
+        };
+
+        auto r_lit = capture(ppm_lit, "lit", {});
+        STRATUM_EXPECT_EQ(r_lit.find("debug_view")->string_val, std::string("lit"));
+        STRATUM_EXPECT_EQ(r_lit.find("debug_overlay_lines")->number_val, 0.0);
+        STRATUM_EXPECT_TRUE(fs::exists(ppm_lit));
+
+        auto r_nrm = capture(ppm_normals, "normals", {}, ppm_lit);
+        STRATUM_EXPECT_EQ(r_nrm.find("debug_view")->string_val, std::string("normals"));
+        STRATUM_EXPECT_TRUE(r_nrm.find("diff")->find("ssim")->number_val < 0.92);
+
+        auto r_csm = capture(ppm_cascades, "shadow_cascades", {}, ppm_lit);
+        STRATUM_EXPECT_EQ(r_csm.find("debug_view")->string_val, std::string("shadow_cascades"));
+        STRATUM_EXPECT_TRUE(r_csm.find("diff")->find("ssim")->number_val < 0.92);
+
+        auto r_od = capture(ppm_overdraw, "overdraw", {}, ppm_lit);
+        STRATUM_EXPECT_EQ(r_od.find("debug_view")->string_val, std::string("overdraw"));
+        STRATUM_EXPECT_TRUE(r_od.find("diff")->find("ssim")->number_val < 0.92);
+
+        auto r_ov = capture(ppm_overlays, "lit", {"physics", "lights", "ai", "ddgi"}, ppm_lit);
+        STRATUM_EXPECT_EQ(r_ov.find("debug_view")->string_val, std::string("lit"));
+        STRATUM_EXPECT_TRUE(r_ov.find("debug_overlay_lines")->number_val > 100.0);
+        STRATUM_EXPECT_TRUE(r_ov.find("diff")->find("ssim")->number_val < 0.999);
+
+        // Subsequent default capture MUST match initial Lit capture cleanly (state restored!)
+        auto r_after = capture(ppm_lit_after, "", {}, ppm_lit);
+        STRATUM_EXPECT_EQ(r_after.find("debug_view")->string_val, std::string("lit"));
+        STRATUM_EXPECT_EQ(r_after.find("debug_overlay_lines")->number_val, 0.0);
+        STRATUM_EXPECT_NEAR(r_after.find("diff")->find("ssim")->number_val, 1.0, 1e-4);
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

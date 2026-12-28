@@ -900,6 +900,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
         bool has_mem_budget = false;
         bool has_swapchain = false;
         bool has_bindless_textures = false;
+        bool has_fill_mode_non_solid = false;
         bool has_dyn_sampled_array = false;
         bool has_texture_compression_bc = false;
         bool has_demote_to_helper = false;
@@ -1100,6 +1101,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
             best = Candidate{
                 pd, props, mesh_props, as_props, rtp_props, chosen_qf, has_mem_budget, has_swapchain,
                 bindless_ok,
+                f2.features.fillModeNonSolid != 0,
                 f2.features.shaderSampledImageArrayDynamicIndexing != 0,
                 f2.features.textureCompressionBC != 0,
                 f13.shaderDemoteToHelperInvocation != 0,
@@ -1134,6 +1136,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_memory_budget_ = best.has_mem_budget;
     has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
     has_bindless_textures_ = best.has_bindless_textures;
+    has_fill_mode_non_solid_ = best.has_fill_mode_non_solid;
     has_texture_compression_bc_ = best.has_texture_compression_bc;
     has_mesh_shader_ = best.has_mesh_shader;
     has_fragment_stores_and_atomics_ = best.has_fragment_stores_and_atomics;
@@ -1253,6 +1256,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en2.pNext = &en11;
     en2.features.multiDrawIndirect = VK_TRUE;
     en2.features.drawIndirectFirstInstance = VK_TRUE;
+    en2.features.fillModeNonSolid = has_fill_mode_non_solid_ ? VK_TRUE : VK_FALSE;
     en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
     en2.features.textureCompressionBC = has_texture_compression_bc_ ? VK_TRUE : VK_FALSE;
     en2.features.fragmentStoresAndAtomics = has_fragment_stores_and_atomics_ ? VK_TRUE : VK_FALSE;

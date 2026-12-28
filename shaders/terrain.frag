@@ -667,6 +667,66 @@ void main() {
     float fog_f = eval_height_fog(ubo.camera_pos.xyz, in_world_pos);
     color = mix(color, lgt.fog_color.rgb, fog_f);
 
+    uint debug_mode = (ubo.nextgen_flags >> 24u) & 0xFFu;
+    if (debug_mode != 0u) {
+        if (debug_mode == 1u) {
+            if ((ubo.nextgen_flags & (1u << 23u)) != 0u) {
+                color = mix(vec3(0.18, 0.88, 1.0), vec3(0.95, 0.98, 1.0), 0.35 + 0.65 * max(N.y, 0.0));
+            } else {
+                vec3 g = abs(fract(in_world_pos * 1.0 - 0.5) - 0.5) / max(fwidth(in_world_pos * 1.0), vec3(1e-4));
+                float line = 1.0 - clamp(min(g.x, g.z), 0.0, 1.0);
+                color = mix(vec3(0.08, 0.11, 0.16), vec3(0.24, 0.92, 1.0), line);
+            }
+        } else if (debug_mode == 2u) {
+            color = N * 0.5 + 0.5;
+        } else if (debug_mode == 3u) {
+            color = vec3(roughness);
+        } else if (debug_mode == 4u) {
+            color = mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), metallic);
+        } else if (debug_mode == 5u) {
+            color = pow(clamp(albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        } else if (debug_mode == 6u) {
+            float vz = max(-(ubo.view * vec4(in_world_pos, 1.0)).z, 0.1);
+            float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
+            color = vec3(d);
+        } else if (debug_mode == 7u) {
+            float vz = max(-(ubo.view * vec4(in_world_pos, 1.0)).z, 0.0);
+            vec4 splits = (lgt.csm_enabled != 0u) ? lgt.csm_splits : vec4(12.0, 32.0, 80.0, 200.0);
+            vec3 casc_col = vec3(0.96, 0.84, 0.18);
+            if (vz <= splits.x)      casc_col = vec3(0.95, 0.22, 0.18);
+            else if (vz <= splits.y) casc_col = vec3(0.20, 0.88, 0.28);
+            else if (vz <= splits.z) casc_col = vec3(0.22, 0.48, 0.98);
+            vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+            float sh = sample_csm_shadow(in_world_pos, vz, N, L_sun);
+            color = casc_col * (0.55 + 0.45 * max(dot(N, L_sun), 0.15) * (0.45 + 0.55 * sh));
+        } else if (debug_mode == 8u) {
+            color = vec3(0.125, 0.0, 0.0);
+        } else if (debug_mode == 9u) {
+            ivec3 cell = ivec3(floor(in_world_pos * 0.5));
+            uint h = (uint(cell.x) * 73856093u) ^ (uint(cell.z) * 83492791u) ^ 0x517cc1b7u;
+            h ^= h >> 16u;
+            h *= 0x7feb352du;
+            h ^= h >> 15u;
+            float hue = fract(float(h & 0xFFFFu) * 0.61803398875);
+            vec3 k = abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
+            vec3 ccol = clamp(k, 0.0, 1.0) * 0.85 + 0.15;
+            vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+            color = ccol * (0.62 + 0.38 * max(dot(N, L_sun), 0.15));
+        } else {
+            vec3 orig = (ddgi.flags_and_counts.x != 0u) ? ddgi.grid_origin_enabled.xyz : ubo.gi_origin.xyz;
+            vec3 sp = (ddgi.flags_and_counts.x != 0u)
+                ? max(ddgi.probe_spacing_intensity.xyz, vec3(0.5))
+                : vec3(max(ubo.gi_origin.w, 1.5));
+            vec3 cell_f = abs(fract((in_world_pos - orig) / sp + 0.5) - 0.5);
+            float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
+            float node_glow = 1.0 - smoothstep(0.08, 0.16, length(cell_f));
+            vec3 irr = (ddgi.flags_and_counts.x != 0u)
+                ? sample_ddgi_irradiance(in_world_pos, N, V).rgb
+                : mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), 0.5 * N.y + 0.5);
+            color = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        }
+    }
+
     out_hdr_color = vec4(color, 1.0);
     //TERRAIN_NEXTGEN_OUTPUTS_BEGIN
     vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);

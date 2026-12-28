@@ -5,6 +5,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/editor/debug_draw.hpp"
 #include "stratum/editor/editor_commands.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/physics_world.hpp"
@@ -126,6 +127,13 @@ struct RenderCaptureRequest {
     uint32_t width = 640u;
     uint32_t height = 480u;
     bool nextgen = false;
+    rhi::DebugViewMode debug_view = rhi::DebugViewMode::Lit;
+    editor::DebugOverlayFlags debug_overlays = editor::DebugOverlayFlags::None;
+    const physics::PhysicsWorld* debug_physics = nullptr;
+    const nav::NavMesh* debug_navmesh = nullptr;
+    const nav::CrowdManager* debug_crowd = nullptr;
+    const ai::AiSystem* debug_ai = nullptr;
+    const runtime::WorldStreamer* debug_world_streamer = nullptr;
     std::filesystem::path reference_path;
     std::filesystem::path diff_out_path;
 };
@@ -135,6 +143,8 @@ struct RenderCaptureResponse {
     uint32_t width = 0;
     uint32_t height = 0;
     std::string camera_used;
+    std::string debug_view_used = "lit";
+    uint32_t debug_overlay_lines = 0u;
     bool has_ui_overlay = false;
     bool has_diff = false;
     bool dimensions_match = false;

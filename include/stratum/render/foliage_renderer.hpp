@@ -4,6 +4,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/terrain/foliage.hpp"
 
@@ -87,7 +88,8 @@ public:
                           VkDescriptorSet bindless_tex_set,
                           bool nextgen_pbr,
                           uint32_t target_width,
-                          uint32_t target_height);
+                          uint32_t target_height,
+                          rhi::DebugViewMode debug_mode = rhi::DebugViewMode::Lit);
 
     // Copies GPU indirect draw counts into host-visible readback buffer for exact stats.
     void record_count_readback(VkCommandBuffer cmd, uint32_t frame_slot);
@@ -163,7 +165,11 @@ private:
 
     VkPipeline cull_pipeline_ = VK_NULL_HANDLE;
     VkPipeline draw_base_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline draw_base_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline draw_base_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline draw_nextgen_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline draw_nextgen_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline draw_nextgen_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
 
     std::array<SlotBuffers, kMaxFramesInFlight> slots_{};

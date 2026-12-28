@@ -8029,6 +8029,198 @@ STRATUM_TEST(rank15_vulkan_pipeline_cache_cold_warm_corrupt_uuid_readonly_and_ma
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_debug_view_modes_and_gpu_debug_line_overlays) {
+    const bool env_val = env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool env_sync = env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
+
+    auto compute_rgba_mae = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+        if (a.size() != b.size() || a.empty()) return 0.0;
+        double sum = 0.0;
+        const size_t px_cnt = a.size() / 4u;
+        for (size_t i = 0u; i < px_cnt; ++i) {
+            sum += std::abs(static_cast<double>(a[i * 4u + 0u]) - static_cast<double>(b[i * 4u + 0u]));
+            sum += std::abs(static_cast<double>(a[i * 4u + 1u]) - static_cast<double>(b[i * 4u + 1u]));
+            sum += std::abs(static_cast<double>(a[i * 4u + 2u]) - static_cast<double>(b[i * 4u + 2u]));
+        }
+        return sum / static_cast<double>(px_cnt * 3u);
+    };
+
+    auto is_non_blank_variance = [](const std::vector<uint8_t>& rgba) -> bool {
+        if (rgba.size() < 16u) return false;
+        uint8_t min_r = 255u, max_r = 0u, min_g = 255u, max_g = 0u, min_b = 255u, max_b = 0u;
+        const size_t px_cnt = rgba.size() / 4u;
+        for (size_t i = 0u; i < px_cnt; ++i) {
+            min_r = std::min(min_r, rgba[i * 4u + 0u]);
+            max_r = std::max(max_r, rgba[i * 4u + 0u]);
+            min_g = std::min(min_g, rgba[i * 4u + 1u]);
+            max_g = std::max(max_g, rgba[i * 4u + 1u]);
+            min_b = std::min(min_b, rgba[i * 4u + 2u]);
+            max_b = std::max(max_b, rgba[i * 4u + 2u]);
+        }
+        return (static_cast<int>(max_r) - static_cast<int>(min_r) > 12) ||
+               (static_cast<int>(max_g) - static_cast<int>(min_g) > 12) ||
+               (static_cast<int>(max_b) - static_cast<int>(min_b) > 12);
+    };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool nextgen = (pass == 1);
+        assets::AssetRegistry assets;
+        const auto cube_id = assets.load_mesh("proc://cube");
+        const auto sphere_id = assets.load_mesh("proc://sphere");
+        const auto plane_id = assets.load_mesh("proc://plane");
+        STRATUM_EXPECT_TRUE(cube_id.has_value() && sphere_id.has_value() && plane_id.has_value());
+
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 2.8f, 7.2f},
+            .rotation = make_look_at_quat({0.0f, 2.8f, 7.2f}, {0.0f, 0.9f, -1.0f})
+        });
+        world.add_component(cam, ecs::CameraComponent{55.0f, 0.1f, 200.0f, true});
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.45f, -0.95f, -0.35f},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 3.2f,
+            .cast_shadows = true
+        });
+
+        const ecs::Entity floor_e = world.create_entity();
+        world.add_component(floor_e, ecs::TransformComponent{
+            .position = {0.0f, 0.0f, -6.0f},
+            .scale = {28.0f, 1.0f, 36.0f}
+        });
+        world.add_component(floor_e, ecs::MeshRendererComponent{
+            .mesh_asset_id = *plane_id,
+            .bounds_min = {-0.5f, -0.05f, -0.5f},
+            .bounds_max = { 0.5f,  0.05f,  0.5f},
+            .visible = true,
+            .cast_shadows = false
+        });
+        world.add_component(floor_e, ecs::MaterialComponent{
+            .base_color = {0.55f, 0.58f, 0.62f, 1.0f},
+            .metallic = 0.05f,
+            .roughness = 0.85f
+        });
+
+        // Overlapping multi-material objects at staggered depths for Overdraw, Cascades, Roughness, Metallic
+        const Float3 positions[4] = {
+            {-1.8f, 1.0f,  0.8f},
+            { 0.0f, 1.1f, -0.8f},
+            { 1.8f, 1.0f, -2.5f},
+            { 0.0f, 1.6f, -10.5f}
+        };
+        const Float4 albedos[4] = {
+            {0.92f, 0.20f, 0.16f, 1.0f},
+            {0.94f, 0.78f, 0.22f, 1.0f},
+            {0.16f, 0.78f, 0.34f, 1.0f},
+            {0.22f, 0.48f, 0.96f, 1.0f}
+        };
+        const float metallics[4] = {0.0f, 0.95f, 0.15f, 0.85f};
+        const float roughnesses[4] = {0.12f, 0.28f, 0.90f, 0.45f};
+        for (int i = 0; i < 4; ++i) {
+            const ecs::Entity e = world.create_entity();
+            world.add_component(e, ecs::TransformComponent{
+                .position = positions[i],
+                .scale = {1.5f, 1.5f, 1.5f}
+            });
+            world.add_component(e, ecs::MeshRendererComponent{
+                .mesh_asset_id = (i % 2 == 0) ? *sphere_id : *cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = true
+            });
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = albedos[i],
+                .metallic = metallics[i],
+                .roughness = roughnesses[i]
+            });
+        }
+        ecs::propagate_transforms(world);
+
+        render::RendererConfig cfg = nextgen
+            ? render::RendererConfig::nextgen_defaults()
+            : render::RendererConfig{};
+        cfg.headless = true;
+        cfg.width = 320u;
+        cfg.height = 180u;
+        cfg.enable_validation = env_val;
+        cfg.enable_sync_validation = env_sync;
+        cfg.enable_taa = false;
+
+        render::Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        if (renderer.context().has_fill_mode_non_solid()) {
+            STRATUM_EXPECT_TRUE(renderer.has_hardware_wireframe());
+        }
+
+        std::array<std::vector<uint8_t>, rhi::kDebugViewModeCount> mode_frames{};
+        for (uint32_t m = 0u; m < rhi::kDebugViewModeCount; ++m) {
+            const auto mode = static_cast<rhi::DebugViewMode>(m);
+            renderer.set_debug_view_mode(mode);
+            STRATUM_EXPECT_EQ(renderer.debug_view_mode(), mode);
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+            uint32_t rw = 0u, rh = 0u;
+            STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(mode_frames[m], rw, rh).has_value());
+            STRATUM_EXPECT_EQ(rw, 320u);
+            STRATUM_EXPECT_EQ(rh, 180u);
+            STRATUM_EXPECT_TRUE(is_non_blank_variance(mode_frames[m]));
+            if (m > 0u) {
+                const double mae = compute_rgba_mae(mode_frames[0], mode_frames[m]);
+                STRATUM_EXPECT_TRUE(mae > 2.0);
+            }
+        }
+
+        // Key diagnostic modes must also be visually distinct from each other
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Normals)],
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Albedo)]) > 4.0);
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Roughness)],
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Metallic)]) > 4.0);
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Depth)],
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::ShadowCascades)]) > 4.0);
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Overdraw)],
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::Wireframe)]) > 4.0);
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::MeshletClusters)],
+            mode_frames[static_cast<size_t>(rhi::DebugViewMode::DdgiProbes)]) > 4.0);
+
+        // GPU depth-tested + X-ray DebugLine pass overlays cleanly on Lit frame
+        renderer.set_debug_view_mode(rhi::DebugViewMode::Lit);
+        std::vector<rhi::DebugLineVertex> depth_lines;
+        std::vector<rhi::DebugLineVertex> xray_lines;
+        const uint32_t col_green = rhi::pack_debug_rgba(60, 255, 110, 255);
+        const uint32_t col_mag = rhi::pack_debug_rgba(255, 65, 220, 255);
+        for (int i = -4; i <= 4; ++i) {
+            const float x = static_cast<float>(i) * 0.6f;
+            depth_lines.push_back(rhi::DebugLineVertex{x, 0.1f, -4.0f, col_green});
+            depth_lines.push_back(rhi::DebugLineVertex{x, 2.4f,  2.5f, col_green});
+            xray_lines.push_back(rhi::DebugLineVertex{-3.0f, 0.3f + static_cast<float>(i + 4) * 0.25f, 0.0f, col_mag});
+            xray_lines.push_back(rhi::DebugLineVertex{ 3.0f, 0.3f + static_cast<float>(i + 4) * 0.25f, 0.0f, col_mag});
+        }
+        renderer.set_debug_lines(depth_lines, xray_lines);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, assets).has_value());
+        std::vector<uint8_t> overlay_rgba;
+        uint32_t ow = 0u, oh = 0u;
+        STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(overlay_rgba, ow, oh).has_value());
+        STRATUM_EXPECT_TRUE(compute_rgba_mae(mode_frames[0], overlay_rgba) > 1.0);
+
+        renderer.clear_debug_lines();
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

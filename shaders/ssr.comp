@@ -55,7 +55,8 @@ void main() {
     vec4 nr = texture(normal_roughness_map, uv);
     float roughness = nr.a;
 
-    if (depth >= 0.99999 || roughness >= 0.45 || ubo.post_params.w <= 0.0) {
+    if (((ubo.nextgen_flags >> 24u) & 0xFFu) != 0u ||
+        depth >= 0.99999 || roughness >= 0.45 || ubo.post_params.w <= 0.0) {
         imageStore(hdr_lit_output, px, base_hdr_rgba);
         return;
     }

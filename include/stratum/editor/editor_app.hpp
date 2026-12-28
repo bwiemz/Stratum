@@ -9,6 +9,7 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/reflection.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/editor/debug_draw.hpp"
 #include "stratum/editor/editor_commands.hpp"
 #include "stratum/editor/editor_ui.hpp"
 #include "stratum/editor/editor_viewport.hpp"
@@ -385,6 +386,47 @@ public:
     [[nodiscard]] scripting::BlueprintDebugger& blueprint_debugger() noexcept { return blueprint_debugger_; }
     [[nodiscard]] const scripting::BlueprintDebugger& blueprint_debugger() const noexcept { return blueprint_debugger_; }
 
+    // Rank 16 Advanced Editor Debugging & Visualization (DebugViewMode, Overlays, Scheduler DAG, Live Entity Watch)
+    struct EntityWatchProperty {
+        std::string component;
+        std::string property;
+        std::string value;
+    };
+
+    struct EntityWatchSnapshot {
+        std::string entity_name;
+        bool alive = false;
+        Float3 world_pos{0.0f, 0.0f, 0.0f};
+        std::vector<EntityWatchProperty> properties;
+    };
+
+    void set_debug_view_mode(DebugViewMode mode) noexcept;
+    void cycle_debug_view_mode(int32_t delta = 1) noexcept;
+    [[nodiscard]] DebugViewMode debug_view_mode() const noexcept { return debug_view_mode_; }
+
+    void set_debug_overlay_flags(DebugOverlayFlags flags) noexcept;
+    void toggle_debug_overlay(DebugOverlayFlags bit) noexcept;
+    [[nodiscard]] DebugOverlayFlags debug_overlay_flags() const noexcept { return debug_overlay_flags_; }
+
+    void set_debug_toolbar_visible(bool visible) noexcept { debug_toolbar_visible_ = visible; }
+    [[nodiscard]] bool is_debug_toolbar_visible() const noexcept { return debug_toolbar_visible_; }
+    void set_scheduler_dag_visible(bool visible) noexcept { scheduler_dag_visible_ = visible; }
+    [[nodiscard]] bool is_scheduler_dag_visible() const noexcept { return scheduler_dag_visible_; }
+    void set_entity_watch_visible(bool visible) noexcept { entity_watch_visible_ = visible; }
+    [[nodiscard]] bool is_entity_watch_visible() const noexcept { return entity_watch_visible_; }
+
+    void set_debug_navmesh(const nav::NavMesh* navmesh) noexcept { debug_navmesh_ = navmesh; }
+    [[nodiscard]] const nav::NavMesh* debug_navmesh() const noexcept { return debug_navmesh_; }
+    [[nodiscard]] const DebugDrawBatch& debug_draw_batch() const noexcept { return debug_draw_batch_; }
+
+    void add_watched_entity(std::string_view entity_name);
+    void remove_watched_entity(std::string_view entity_name);
+    void clear_watched_entities() noexcept { watched_entity_names_.clear(); }
+    [[nodiscard]] const std::vector<std::string>& watched_entities() const noexcept {
+        return watched_entity_names_;
+    }
+    [[nodiscard]] std::vector<EntityWatchSnapshot> sample_entity_watch() const;
+
 private:
     struct PlayModeSnapshot {
         scene::SceneDocument authoring_doc{};
@@ -445,6 +487,10 @@ private:
     void build_inspector_ui();
     void build_asset_browser_ui();
     void build_profiler_overlay_ui();
+    void build_debug_toolbar_ui();
+    void build_scheduler_dag_ui();
+    void build_entity_watch_ui();
+    void update_debug_draw_overlays();
     void build_material_graph_ui();
     [[nodiscard]] Status compile_and_preview_material_graph(const scene::MaterialGraph& graph);
     void build_anim_graph_ui();
@@ -571,6 +617,19 @@ private:
     std::filesystem::path last_profiler_trace_path_;
     std::filesystem::path last_diagnostic_snapshot_path_;
     uint64_t plugin_panels_drawn_count_ = 0ULL;
+
+    // Rank 16 Debug Visualization & Introspection state
+    DebugViewMode debug_view_mode_ = DebugViewMode::Lit;
+    DebugOverlayFlags debug_overlay_flags_ = DebugOverlayFlags::None;
+    bool debug_toolbar_visible_ = false;
+    bool scheduler_dag_visible_ = false;
+    bool entity_watch_visible_ = false;
+    float scheduler_dag_scroll_y_ = 0.0f;
+    float entity_watch_scroll_y_ = 0.0f;
+    const nav::NavMesh* debug_navmesh_ = nullptr;
+    DebugDrawBatch debug_draw_batch_{};
+    std::vector<std::string> watched_entity_names_;
+
     bool initialized_ = false;
 };
 

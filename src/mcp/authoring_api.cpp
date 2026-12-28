@@ -3080,6 +3080,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("width", make_schema_prop("integer", "Render width in pixels (default 640)"));
         p.set("height", make_schema_prop("integer", "Render height in pixels (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Enable Next-Gen PBR rendering pipeline"));
+        p.set("debug_view", make_schema_prop("string", "Optional DebugViewMode: lit|wireframe|normals|roughness|metallic|albedo|depth|shadow_cascades|overdraw|meshlet_clusters|ddgi_probes"));
+        p.set("debug_overlays", make_schema_prop("array", "Optional array of 3D debug overlays: physics|nav|ai|lights|ddgi|cells"));
         p.set("reference_path", make_schema_prop("string", "Optional reference PPM path for SSIM/PSNR/MAE visual diff"));
         p.set("diff_out_path", make_schema_prop("string", "Optional path to write amplified visual diff PPM"));
         defs.push_back({"render.capture", "Capture a headless Vulkan camera view to PPM with optional SSIM/PSNR visual diff", make_tool_schema(std::move(p), {"out_path"})});
@@ -5138,6 +5140,36 @@ Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
         }
     }
     (void)try_get_bool(args.find("nextgen"), req.nextgen);
+    if (const auto* dvv = args.find("debug_view")) {
+        std::string dv_str;
+        if (!try_get_str(dvv, dv_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capture 'debug_view'"));
+        }
+        auto parsed = rhi::parse_debug_view_mode(dv_str);
+        if (!parsed) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Unknown render.capture 'debug_view': " + dv_str));
+        }
+        req.debug_view = *parsed;
+    }
+    if (const auto* dov = args.find("debug_overlays")) {
+        if (!dov->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "render.capture 'debug_overlays' must be an array of strings"));
+        }
+        for (const JsonValue& elem : dov->array_val) {
+            if (!elem.is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "render.capture 'debug_overlays' elements must be strings"));
+            }
+            auto bit = editor::parse_debug_overlay_flag(elem.string_val);
+            if (!bit) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Unknown render.capture debug overlay: " + elem.string_val));
+            }
+            req.debug_overlays |= *bit;
+        }
+    }
     std::string ref_str, diff_str;
     if (try_get_str(args.find("reference_path"), ref_str)) req.reference_path = ref_str;
     if (try_get_str(args.find("diff_out_path"), diff_str)) req.diff_out_path = diff_str;
@@ -5146,6 +5178,12 @@ Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
     assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
     ui::UiContext* uictx = (play_.active && play_.session.ui_context() != nullptr)
         ? play_.session.ui_context() : &edit_ui_;
+    req.debug_physics = play_.active ? &play_.session.physics() : &edit_physics_;
+    req.debug_crowd = play_.active ? play_.session.crowd_manager() : nullptr;
+    req.debug_ai = play_.active ? play_.session.ai() : nullptr;
+    req.debug_world_streamer = play_.active && play_.session.world_streamer() != nullptr
+        ? play_.session.world_streamer()
+        : world_streamer_;
 
     auto cap = gpu_backend_->capture_render(doc_, w, reg, uictx, req);
     if (!cap) return std::unexpected(cap.error());
@@ -5155,6 +5193,8 @@ Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
     out.set("width", cap->width);
     out.set("height", cap->height);
     out.set("camera_used", cap->camera_used);
+    out.set("debug_view", cap->debug_view_used);
+    out.set("debug_overlay_lines", cap->debug_overlay_lines);
     out.set("has_ui_overlay", cap->has_ui_overlay);
     if (cap->has_diff) {
         JsonValue dj = JsonValue::make_object();

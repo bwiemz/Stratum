@@ -231,6 +231,26 @@ public:
             return std::unexpected(st.error());
         }
 
+        const rhi::DebugViewMode prev_view_mode = renderer.debug_view_mode();
+        renderer.set_debug_view_mode(req.debug_view);
+
+        editor::DebugDrawBatch debug_batch{};
+        uint32_t debug_overlay_lines = 0u;
+        if (req.debug_overlays != editor::DebugOverlayFlags::None) {
+            editor::DebugOverlayContext dctx{};
+            dctx.world = &world;
+            dctx.physics = req.debug_physics;
+            dctx.navmesh = req.debug_navmesh;
+            dctx.crowd = req.debug_crowd;
+            dctx.ai_system = req.debug_ai;
+            dctx.ddgi_config = &renderer.config().ddgi_config;
+            dctx.ddgi_active = renderer.ddgi_gpu_stats().active;
+            dctx.world_streamer = req.debug_world_streamer;
+            debug_batch.populate(req.debug_overlays, dctx);
+            debug_overlay_lines = static_cast<uint32_t>(debug_batch.total_line_count());
+            renderer.set_debug_lines(debug_batch.depth_vertices(), debug_batch.xray_vertices());
+        }
+
         ui::UiRenderer ui_ren;
         uint32_t ov_handle = 0u;
         bool has_ui_overlay = false;
@@ -286,6 +306,9 @@ public:
         if (ov_handle != 0u) {
             renderer.remove_overlay_callback(ov_handle);
         }
+        renderer.clear_debug_lines();
+        renderer.set_debug_view_mode(prev_view_mode);
+        debug_batch.release_memory();
         ui_ren.shutdown();
         renderer.shutdown();
 
@@ -298,6 +321,8 @@ public:
         resp.width = w;
         resp.height = h;
         resp.camera_used = camera_used;
+        resp.debug_view_used = std::string(rhi::debug_view_mode_name(req.debug_view));
+        resp.debug_overlay_lines = debug_overlay_lines;
         resp.has_ui_overlay = has_ui_overlay;
 
         if (!req.reference_path.empty()) {

@@ -265,6 +265,8 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/cloud_noise.comp"
             "${CMAKE_SOURCE_DIR}/shaders/volumetric_clouds.comp"
             "${CMAKE_SOURCE_DIR}/shaders/sky_composite.comp"
+            "${CMAKE_SOURCE_DIR}/shaders/debug_line.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/debug_line.frag"
             "${CMAKE_SOURCE_DIR}/shaders/tonemap.comp"
         HEADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated/stratum_shaders.hpp"
         NAMESPACE stratum::render::shaders

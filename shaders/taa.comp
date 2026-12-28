@@ -62,7 +62,8 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) * texel;
     vec3 curr = texture(curr_hdr, uv).rgb;
 
-    if (ubo.frame_index == 0u || ubo.post_params.z <= 0.0) {
+    if (((ubo.nextgen_flags >> 24u) & 0xFFu) != 0u ||
+        ubo.frame_index == 0u || ubo.post_params.z <= 0.0) {
         imageStore(taa_output, px, vec4(curr, 1.0));
         return;
     }

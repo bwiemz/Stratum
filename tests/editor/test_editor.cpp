@@ -4046,6 +4046,143 @@ scene "EditorDiagScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_editor_debug_views_overlays_scheduler_dag_and_entity_watch) {
+    TempDirGuard tmp("editor_rank16_debug");
+    const fs::path scene_path = tmp.path / "debug_editor.stscene";
+    const fs::path ppm_lit = tmp.path / "lit.ppm";
+    const fs::path ppm_normals = tmp.path / "normals.ppm";
+    const fs::path ppm_overlays = tmp.path / "overlays_panels.ppm";
+
+    write_text(scene_path, R"stscene(
+scene "EditorDebugScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.16, 0.18, 0.22] }
+  camera "MainCam" { pos: [0, 3.5, 9.5], look_at: [0, 1.0, 0], fov: 56 }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1.0, 0.96, 0.9], intensity: 3.0 }
+  light "WarmPoint" { type: point, pos: [2.4, 2.2, 1.0], color: [1.0, 0.65, 0.25], intensity: 14.0, range: 6.5 }
+  light "SpotBeacon" { type: spot, pos: [-2.4, 3.6, 1.0], dir: [0.3, -1.0, -0.2], color: [0.35, 0.8, 1.0], intensity: 18.0, range: 9.0, inner_cone: 18, outer_cone: 34 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [18, 1, 18]
+    mesh: "proc://cube"
+    material: { albedo: [0.36, 0.40, 0.46], roughness: 0.72, metallic: 0.08 }
+    physics: { body: static, shape: box, half_extents: [9, 0.5, 9] }
+  }
+  entity "HeroCrate" {
+    pos: [-1.4, 1.2, 0.0], scale: [1.2, 1.2, 1.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.88, 0.30, 0.18], roughness: 0.32, metallic: 0.25 }
+    physics: { body: dynamic, mass: 2.0, shape: box, half_extents: [0.6, 0.6, 0.6] }
+  }
+  entity "ChromeOrb" {
+    pos: [1.6, 1.0, -0.8], scale: [1.3, 1.3, 1.3]
+    mesh: "proc://sphere"
+    material: { albedo: [0.92, 0.84, 0.55], roughness: 0.15, metallic: 0.95 }
+    physics: { body: static, shape: sphere, radius: 0.65 }
+  }
+  entity "Sentry" {
+    pos: [0.0, 0.0, -3.5]
+    mesh: "proc://capsule"
+    material: { albedo: [0.22, 0.75, 0.88], roughness: 0.45, metallic: 0.15 }
+    ai_agent: { sight_range: 12.0, fov_deg: 85.0, hearing_range: 8.5, patrol_a: [-3.0, 0.0, -3.5], patrol_b: [3.0, 0.0, -3.5] }
+  }
+}
+)stscene");
+
+    {
+        nav::NavGeometryInput nav_geom;
+        nav_geom.add_plane(Vec3(0.0f, 0.0f, 0.0f), 8.0f, 8.0f);
+        nav::NavMesh navmesh;
+        STRATUM_EXPECT_TRUE(navmesh.build(nav_geom).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        cfg.enable_validation = (std::getenv("STRATUM_REQUIRE_VK_VALIDATION") != nullptr);
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        app.set_debug_navmesh(&navmesh);
+        app.select_entity("HeroCrate");
+        STRATUM_EXPECT_EQ(app.debug_view_mode(), DebugViewMode::Lit);
+        STRATUM_EXPECT_EQ(app.debug_overlay_flags(), DebugOverlayFlags::None);
+
+        // 1. Baseline Lit capture
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_lit).has_value());
+
+        // 2. Press F4 twice -> Lit -> Wireframe -> Normals (verifies keyboard shortcut + toolbar activation)
+        app.input().inject_key(platform::scancode::kF4, true);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(app.debug_view_mode(), DebugViewMode::Wireframe);
+        STRATUM_EXPECT_TRUE(app.is_debug_toolbar_visible());
+        app.input().inject_key(platform::scancode::kF4, false);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        app.input().inject_key(platform::scancode::kF4, true);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(app.debug_view_mode(), DebugViewMode::Normals);
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_normals).has_value());
+        app.input().inject_key(platform::scancode::kF4, false);
+
+        auto cmp_norm = stratum::test::compare_ppm(ppm_lit, ppm_normals);
+        STRATUM_EXPECT_TRUE(cmp_norm.has_value() && cmp_norm->dimensions_match && cmp_norm->ssim < 0.96);
+
+        // 3. Return to Lit, enable Physics + Nav + AI + Lights + DDGI overlays + Scheduler DAG + Entity Watch panels
+        app.set_debug_view_mode(DebugViewMode::Lit);
+        app.toggle_debug_overlay(DebugOverlayFlags::PhysicsColliders);
+        app.toggle_debug_overlay(DebugOverlayFlags::NavMeshAndCrowd);
+        app.toggle_debug_overlay(DebugOverlayFlags::AiPerception);
+        app.toggle_debug_overlay(DebugOverlayFlags::LightBounds);
+        app.toggle_debug_overlay(DebugOverlayFlags::DdgiProbes);
+        STRATUM_EXPECT_TRUE(app.debug_draw_batch().total_line_count() > 150u);
+
+        app.set_scheduler_dag_visible(true);
+        app.set_entity_watch_visible(true);
+        app.add_watched_entity("HeroCrate");
+        app.add_watched_entity("ChromeOrb");
+        STRATUM_EXPECT_TRUE(app.is_scheduler_dag_visible());
+        STRATUM_EXPECT_TRUE(app.is_entity_watch_visible());
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_overlays).has_value());
+
+        auto cmp_ov = stratum::test::compare_ppm(ppm_lit, ppm_overlays);
+        STRATUM_EXPECT_TRUE(cmp_ov.has_value() && cmp_ov->dimensions_match && cmp_ov->ssim < 0.98);
+
+        // 4. Verify Live Entity Watch reflects live ECS properties & updates during Play mode
+        const auto edit_watch = app.sample_entity_watch();
+        STRATUM_EXPECT_EQ(edit_watch.size(), 2u);
+        STRATUM_EXPECT_TRUE(edit_watch[0].alive);
+        STRATUM_EXPECT_TRUE(edit_watch[0].properties.size() >= 6u);
+        const float edit_y = edit_watch[0].world_pos.y;
+
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        for (int i = 0; i < 12; ++i) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+        const auto play_watch = app.sample_entity_watch();
+        STRATUM_EXPECT_EQ(play_watch.size(), 2u);
+        STRATUM_EXPECT_TRUE(play_watch[0].alive);
+        STRATUM_EXPECT_TRUE(play_watch[0].world_pos.y < edit_y - 0.05f); // HeroCrate fell under gravity!
+        STRATUM_EXPECT_TRUE(app.runtime().schedule_report().total_systems >= 1u);
+
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        if (app.runtime().renderer().context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(app.runtime().renderer().context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(app.runtime().renderer().context().validation_sync_error_count(), 0ULL);
+        }
+
+        app.set_debug_navmesh(nullptr);
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

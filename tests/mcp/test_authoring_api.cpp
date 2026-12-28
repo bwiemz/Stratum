@@ -2483,6 +2483,107 @@ scene "DiagMcpScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank16_mcp_render_capture_debug_schema_and_validation) {
+    // 1. Verify render.capture tool schema exposes debug_view and debug_overlays
+    bool found_rc = false;
+    for (const auto& def : AuthoringSession::tool_definitions()) {
+        if (def.name == "render.capture") {
+            found_rc = true;
+            const auto* props = def.input_schema.find("properties");
+            STRATUM_EXPECT_TRUE(props != nullptr && props->is_object());
+            if (props) {
+                STRATUM_EXPECT_TRUE(props->find("debug_view") != nullptr);
+                STRATUM_EXPECT_TRUE(props->find("debug_overlays") != nullptr);
+            }
+        }
+    }
+    STRATUM_EXPECT_TRUE(found_rc);
+
+    // 2. Verify argument validation with a lightweight mock GPU backend (CPU-only safe!)
+    struct MockDebugGpuBackend final : public IMcpGpuBackend {
+        rhi::DebugViewMode last_view = rhi::DebugViewMode::Lit;
+        editor::DebugOverlayFlags last_overlays = editor::DebugOverlayFlags::None;
+        Result<RenderCaptureResponse> capture_render(
+            const scene::SceneDocument&,
+            ecs::World&,
+            assets::AssetRegistry&,
+            ui::UiContext*,
+            const RenderCaptureRequest& req) override {
+            last_view = req.debug_view;
+            last_overlays = req.debug_overlays;
+            RenderCaptureResponse resp{};
+            resp.output_path = req.out_path;
+            resp.width = req.width;
+            resp.height = req.height;
+            resp.camera_used = "MainCam";
+            resp.debug_view_used = std::string(rhi::debug_view_mode_name(req.debug_view));
+            resp.debug_overlay_lines = (req.debug_overlays != editor::DebugOverlayFlags::None) ? 42u : 0u;
+            return resp;
+        }
+        Result<GpuProfileSample> profile_frames(
+            const scene::SceneDocument&, ecs::World&, assets::AssetRegistry&, ui::UiContext*,
+            uint32_t, uint32_t, uint32_t, bool) override {
+            return GpuProfileSample{};
+        }
+    };
+
+    TempDir tmp("mcp_r16_dbg_schema");
+    const fs::path sp = tmp.path / "dbg.stscene";
+    write_text_file(sp, R"stscene(
+scene "DbgSchema" {
+  version: 2
+  camera "MainCam" { pos: [0, 2, 6], look_at: [0, 0, 0], fov: 60 }
+  entity "Box" { pos: [0, 0.5, 0], mesh: "proc://cube" }
+}
+)stscene");
+
+    {
+        AuthoringSession sess;
+        auto mock = std::make_unique<MockDebugGpuBackend>();
+        MockDebugGpuBackend* mock_ptr = mock.get();
+        sess.set_gpu_backend(std::move(mock));
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = sp;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // Valid debug_view + debug_overlays
+        auto ok = sess.call_tool("render.capture", parse_ok(R"({
+            "out_path": "out.ppm",
+            "debug_view": "shadow_cascades",
+            "debug_overlays": ["physics", "lights", "ai"]
+        })"));
+        STRATUM_EXPECT_TRUE(ok.has_value());
+        STRATUM_EXPECT_EQ(mock_ptr->last_view, rhi::DebugViewMode::ShadowCascades);
+        STRATUM_EXPECT_TRUE(editor::has_overlay(mock_ptr->last_overlays, editor::DebugOverlayFlags::PhysicsColliders));
+        STRATUM_EXPECT_TRUE(editor::has_overlay(mock_ptr->last_overlays, editor::DebugOverlayFlags::LightBounds));
+        STRATUM_EXPECT_TRUE(editor::has_overlay(mock_ptr->last_overlays, editor::DebugOverlayFlags::AiPerception));
+        if (ok) {
+            STRATUM_EXPECT_EQ(ok->find("debug_view")->string_val, std::string("shadow_cascades"));
+            STRATUM_EXPECT_EQ(ok->find("debug_overlay_lines")->number_val, 42.0);
+        }
+
+        // Reject invalid debug_view & invalid debug_overlays
+        auto bad_v = sess.call_tool("render.capture", parse_ok(R"({
+            "out_path": "out.ppm",
+            "debug_view": "bogus_view"
+        })"));
+        STRATUM_EXPECT_FALSE(bad_v.has_value());
+        STRATUM_EXPECT_EQ(bad_v.error().code, ErrorCode::InvalidArgument);
+
+        auto bad_o = sess.call_tool("render.capture", parse_ok(R"({
+            "out_path": "out.ppm",
+            "debug_overlays": ["physics", "bogus_overlay"]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_o.has_value());
+        STRATUM_EXPECT_EQ(bad_o.error().code, ErrorCode::InvalidArgument);
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

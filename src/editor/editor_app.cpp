@@ -195,6 +195,8 @@ Status EditorApp::init(const EditorConfig& config) {
         // authoring `runtime_.scene_doc()` during Play!
         current_frame_slot_ = static_cast<uint32_t>(
             rt.renderer().frame_index() % render::Renderer::kMaxFramesInFlight);
+        rt.renderer().set_debug_view_mode(debug_view_mode_);
+        update_debug_draw_overlays();
     };
 
     if (auto st = runtime_.init(rcfg, std::move(hooks)); !st) {
@@ -1948,6 +1950,20 @@ void EditorApp::build_toolbar_ui() {
     }
     x += 82.0f;
 
+    const bool debug_active = debug_toolbar_visible_ ||
+                              debug_view_mode_ != DebugViewMode::Lit ||
+                              debug_overlay_flags_ != DebugOverlayFlags::None ||
+                              scheduler_dag_visible_ ||
+                              entity_watch_visible_;
+    if (ui_.button("tb_debug", "Debug", x, 4.0f, 54.0f, 24.0f, debug_active)) {
+        debug_toolbar_visible_ = !debug_toolbar_visible_;
+        if (!debug_toolbar_visible_) {
+            scheduler_dag_visible_ = false;
+            entity_watch_visible_ = false;
+        }
+    }
+    x += 60.0f;
+
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
         if (ui_.button("tb_rec", "Recover", x, 4.0f, 68.0f, 24.0f, true)) {
@@ -1960,7 +1976,15 @@ void EditorApp::build_toolbar_ui() {
         x += 74.0f;
     }
 
-    ui_.add_text(x, 12.0f, status_message_, pack_rgba(180, 195, 215, 255), 1.0f);
+    const float rem_w = w - x - 8.0f;
+    if (rem_w >= 24.0f) {
+        const size_t max_chars = static_cast<size_t>(std::floor(rem_w / 8.0f));
+        std::string clipped = status_message_;
+        if (clipped.size() > max_chars) {
+            clipped = (max_chars > 2u) ? (clipped.substr(0u, max_chars - 2u) + "..") : clipped.substr(0u, max_chars);
+        }
+        ui_.add_text(x, 12.0f, clipped, pack_rgba(180, 195, 215, 255), 1.0f);
+    }
 }
 
 void EditorApp::build_hierarchy_ui() {
@@ -3011,18 +3035,127 @@ Status EditorApp::apply_foliage_brush(std::string_view entity_name,
         mode_lbl);
 }
 
+namespace {
+
+[[nodiscard]] std::string fit_overlay_label(std::string_view text, float max_px) {
+    const size_t max_chars = static_cast<size_t>(std::max(1.0f, std::floor(max_px / 8.0f)));
+    if (text.size() <= max_chars) {
+        return std::string(text);
+    }
+    if (max_chars <= 2u) {
+        return std::string(text.substr(0u, max_chars));
+    }
+    return std::string(text.substr(0u, max_chars - 2u)) + "..";
+}
+
+struct ViewportOverlayLayout {
+    UiRect profiler{};
+    UiRect dag{};
+    UiRect watch{};
+};
+
+[[nodiscard]] ViewportOverlayLayout compute_viewport_overlay_layout(
+    const UiRect& vp,
+    bool strip_visible,
+    bool profiler_visible,
+    bool dag_visible,
+    bool watch_visible) noexcept {
+    ViewportOverlayLayout out{};
+    const float pad = 8.0f;
+    const float gap = 6.0f;
+    const float strip_w = std::max(220.0f, vp.w - 2.0f * pad);
+    const bool strip_two_rows = (strip_w < 590.0f);
+    // Viewport Debug Strip occupies [vp.y + 6, vp.y + 6 + (two_rows ? 54 : 28)]
+    const float top_y = vp.y + (strip_visible ? (strip_two_rows ? 66.0f : 40.0f) : pad);
+    const float avail_w = std::max(220.0f, vp.w - 2.0f * pad);
+    const float avail_h = std::max(140.0f, (vp.y + vp.h - pad) - top_y);
+
+    if (profiler_visible) {
+        const bool has_left = dag_visible || watch_visible;
+        if (has_left && avail_w >= 460.0f) {
+            const float prof_w = std::min(390.0f, std::max(240.0f, std::floor(avail_w * 0.52f)));
+            const float left_w = std::max(200.0f, avail_w - prof_w - gap);
+            const float prof_h = std::min(430.0f, avail_h);
+            out.profiler = UiRect{vp.x + vp.w - pad - prof_w, top_y, prof_w, prof_h};
+
+            if (dag_visible && watch_visible) {
+                const float dag_h = std::max(100.0f, std::floor((avail_h - gap) * 0.5f));
+                const float watch_h = std::max(100.0f, avail_h - gap - dag_h);
+                out.dag = UiRect{vp.x + pad, top_y, left_w, dag_h};
+                out.watch = UiRect{vp.x + pad, top_y + dag_h + gap, left_w, watch_h};
+            } else if (dag_visible) {
+                out.dag = UiRect{vp.x + pad, top_y, left_w, std::min(360.0f, avail_h)};
+            } else if (watch_visible) {
+                out.watch = UiRect{vp.x + pad, top_y, left_w, std::min(360.0f, avail_h)};
+            }
+        } else if (has_left) {
+            const int count = 1 + (dag_visible ? 1 : 0) + (watch_visible ? 1 : 0);
+            const float slot_h = std::max(90.0f, std::floor((avail_h - gap * static_cast<float>(count - 1)) /
+                                                            static_cast<float>(count)));
+            float cy = top_y;
+            if (dag_visible) {
+                out.dag = UiRect{vp.x + pad, cy, avail_w, slot_h};
+                cy += slot_h + gap;
+            }
+            if (watch_visible) {
+                out.watch = UiRect{vp.x + pad, cy, avail_w, slot_h};
+                cy += slot_h + gap;
+            }
+            out.profiler = UiRect{vp.x + pad, cy, avail_w, std::max(90.0f, (top_y + avail_h) - cy)};
+        } else {
+            const float prof_w = std::min(430.0f, avail_w);
+            const float prof_h = std::min(430.0f, avail_h);
+            out.profiler = UiRect{vp.x + vp.w - pad - prof_w, top_y, prof_w, prof_h};
+        }
+        return out;
+    }
+
+    if (dag_visible && watch_visible) {
+        if (avail_w >= 520.0f) {
+            const float half_w = std::min(368.0f, std::floor((avail_w - gap) * 0.5f));
+            const float ph = std::min(340.0f, avail_h);
+            out.dag = UiRect{vp.x + pad, top_y, half_w, ph};
+            out.watch = UiRect{vp.x + vp.w - pad - half_w, top_y, half_w, ph};
+        } else {
+            const float dag_h = std::max(100.0f, std::floor((avail_h - gap) * 0.5f));
+            const float watch_h = std::max(100.0f, avail_h - gap - dag_h);
+            out.dag = UiRect{vp.x + pad, top_y, avail_w, dag_h};
+            out.watch = UiRect{vp.x + pad, top_y + dag_h + gap, avail_w, watch_h};
+        }
+    } else if (dag_visible) {
+        const float pw = std::min(430.0f, avail_w);
+        const float ph = std::min(340.0f, avail_h);
+        out.dag = UiRect{vp.x + pad, top_y, pw, ph};
+    } else if (watch_visible) {
+        const float pw = std::min(380.0f, avail_w);
+        const float ph = std::min(340.0f, avail_h);
+        out.watch = UiRect{vp.x + vp.w - pad - pw, top_y, pw, ph};
+    }
+    return out;
+}
+
+} // namespace
+
 void EditorApp::build_profiler_overlay_ui() {
     if (!profiler_overlay_visible_) {
         return;
     }
 
     const UiRect vp = viewport_rect();
-    const float pw = std::min(430.0f, std::max(240.0f, vp.w - 16.0f));
-    const float ph = std::min(430.0f, std::max(250.0f, vp.h - 16.0f));
-    const float px = vp.x + std::max(8.0f, vp.w - pw - 8.0f);
-    const float py = vp.y + 8.0f;
+    const bool strip_vis = debug_toolbar_visible_ ||
+                           debug_view_mode_ != DebugViewMode::Lit ||
+                           debug_overlay_flags_ != DebugOverlayFlags::None ||
+                           scheduler_dag_visible_ ||
+                           entity_watch_visible_;
+    const ViewportOverlayLayout layout = compute_viewport_overlay_layout(
+        vp, strip_vis, profiler_overlay_visible_, scheduler_dag_visible_, entity_watch_visible_);
+    const float px = layout.profiler.x;
+    const float py = layout.profiler.y;
+    const float pw = layout.profiler.w;
+    const float ph = layout.profiler.h;
 
-    ui_.begin_panel("Profiler (CPU / GPU / Memory)", px, py, pw, ph, pack_rgba(18, 22, 30, 240));
+    ui_.begin_panel(fit_overlay_label("Profiler (CPU / GPU / Memory)", pw - 16.0f),
+                    px, py, pw, ph, pack_rgba(18, 22, 30, 240));
 
     float y = py + 28.0f;
     const float inner_x = px + 8.0f;
@@ -3061,7 +3194,7 @@ void EditorApp::build_profiler_overlay_ui() {
     std::snprintf(hdr_buf, sizeof(hdr_buf), "Avg %.2fms | P95 %.2fms | Frames: %llu",
                   snap.avg_frame_ms, snap.p95_frame_ms,
                   static_cast<unsigned long long>(snap.total_frames_recorded));
-    ui_.add_text(inner_x, y, hdr_buf, pack_rgba(175, 225, 255, 255), 1.0f);
+    ui_.add_text(inner_x, y, fit_overlay_label(hdr_buf, inner_w), pack_rgba(175, 225, 255, 255), 1.0f);
     y += 16.0f;
 
     // 1. Frame-time history bar graph
@@ -3085,50 +3218,60 @@ void EditorApp::build_profiler_overlay_ui() {
     y += graph_h + 6.0f;
 
     // 2. Top CPU zones (inclusive / self ms + calls)
-    ui_.add_text(inner_x, y, "CPU Zones (Inc / Self / Calls)", pack_rgba(245, 220, 125, 255), 1.0f);
-    y += 14.0f;
-    const size_t max_cpu_rows = std::min<size_t>(snap.cpu_zones.size(), 5u);
-    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 128.0f); ++i) {
-        const auto& z = snap.cpu_zones[i];
-        char row[128]{};
-        std::snprintf(row, sizeof(row), "%-24.24s %5.2f / %5.2fms (%llu)",
-                      z.name.c_str(), z.avg_inclusive_ms, z.avg_exclusive_ms,
-                      static_cast<unsigned long long>(z.call_count));
-        ui_.add_text(inner_x + 2.0f, y, row, pack_rgba(205, 220, 240, 255), 1.0f);
-        y += 13.0f;
+    if (y + 14.0f < py + ph - 114.0f) {
+        ui_.add_text(inner_x, y, fit_overlay_label("CPU Zones (Inc / Self / Calls)", inner_w),
+                     pack_rgba(245, 220, 125, 255), 1.0f);
+        y += 14.0f;
+        const size_t max_cpu_rows = std::min<size_t>(snap.cpu_zones.size(), 5u);
+        for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 128.0f); ++i) {
+            const auto& z = snap.cpu_zones[i];
+            char row[128]{};
+            std::snprintf(row, sizeof(row), "%-22.22s %5.2f / %5.2fms (%llu)",
+                          z.name.c_str(), z.avg_inclusive_ms, z.avg_exclusive_ms,
+                          static_cast<unsigned long long>(z.call_count));
+            ui_.add_text(inner_x + 2.0f, y, fit_overlay_label(row, inner_w - 2.0f),
+                         pack_rgba(205, 220, 240, 255), 1.0f);
+            y += 13.0f;
+        }
+        if (max_cpu_rows == 0u && (y + 13.0f) < (py + ph - 128.0f)) {
+            ui_.add_text(inner_x + 2.0f, y, fit_overlay_label("(collecting CPU scopes...)", inner_w - 2.0f),
+                         pack_rgba(140, 155, 175, 255), 1.0f);
+            y += 13.0f;
+        }
+        y += 4.0f;
     }
-    if (max_cpu_rows == 0u) {
-        ui_.add_text(inner_x + 2.0f, y, "(collecting CPU scopes...)", pack_rgba(140, 155, 175, 255), 1.0f);
-        y += 13.0f;
-    }
-    y += 4.0f;
 
     // 3. GPU Pass Timestamps
-    ui_.add_text(inner_x, y, "GPU Passes (Vulkan Timestamps)", pack_rgba(125, 225, 255, 255), 1.0f);
-    y += 14.0f;
-    const size_t max_gpu_rows = std::min<size_t>(snap.gpu_passes.size(), 4u);
-    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 80.0f); ++i) {
-        const auto& gp = snap.gpu_passes[i];
-        const float frac = std::clamp(static_cast<float>(gp.avg_ms) / 4.0f, 0.02f, 1.0f);
-        ui_.add_rect_filled(inner_x, y, inner_w * 0.45f * frac, 11.0f, pack_rgba(45, 125, 195, 120));
-        char row[128]{};
-        std::snprintf(row, sizeof(row), "%-18.18s avg %5.3fms max %5.3fms",
-                      gp.name.c_str(), gp.avg_ms, gp.max_ms);
-        ui_.add_text(inner_x + 2.0f, y + 1.0f, row, pack_rgba(195, 235, 255, 255), 1.0f);
-        y += 13.0f;
+    if (y + 14.0f < py + ph - 66.0f) {
+        ui_.add_text(inner_x, y, fit_overlay_label("GPU Passes (Vulkan Timestamps)", inner_w),
+                     pack_rgba(125, 225, 255, 255), 1.0f);
+        y += 14.0f;
+        const size_t max_gpu_rows = std::min<size_t>(snap.gpu_passes.size(), 4u);
+        for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 66.0f); ++i) {
+            const auto& gp = snap.gpu_passes[i];
+            const float frac = std::clamp(static_cast<float>(gp.avg_ms) / 4.0f, 0.02f, 1.0f);
+            ui_.add_rect_filled(inner_x, y, inner_w * 0.45f * frac, 11.0f, pack_rgba(45, 125, 195, 120));
+            char row[128]{};
+            std::snprintf(row, sizeof(row), "%-16.16s avg %5.3fms max %5.3fms",
+                          gp.name.c_str(), gp.avg_ms, gp.max_ms);
+            ui_.add_text(inner_x + 2.0f, y + 1.0f, fit_overlay_label(row, inner_w - 2.0f),
+                         pack_rgba(195, 235, 255, 255), 1.0f);
+            y += 13.0f;
+        }
+        if (max_gpu_rows == 0u && (y + 13.0f) < (py + ph - 66.0f)) {
+            const auto& fs = runtime_.last_frame_stats();
+            char row[128]{};
+            std::snprintf(row, sizeof(row), "GPU %.3fms (PBR %.3f Shd %.3f TM %.3f)",
+                          static_cast<double>(fs.total_gpu_ms),
+                          static_cast<double>(fs.pbr_ms),
+                          static_cast<double>(fs.shadow_ms),
+                          static_cast<double>(fs.tonemap_ms));
+            ui_.add_text(inner_x + 2.0f, y, fit_overlay_label(row, inner_w - 2.0f),
+                         pack_rgba(170, 215, 240, 255), 1.0f);
+            y += 13.0f;
+        }
+        y += 4.0f;
     }
-    if (max_gpu_rows == 0u) {
-        const auto& fs = runtime_.last_frame_stats();
-        char row[128]{};
-        std::snprintf(row, sizeof(row), "GPU %.3fms (PBR %.3f Shd %.3f TM %.3f)",
-                      static_cast<double>(fs.total_gpu_ms),
-                      static_cast<double>(fs.pbr_ms),
-                      static_cast<double>(fs.shadow_ms),
-                      static_cast<double>(fs.tonemap_ms));
-        ui_.add_text(inner_x + 2.0f, y, row, pack_rgba(170, 215, 240, 255), 1.0f);
-        y += 13.0f;
-    }
-    y += 4.0f;
 
     // 4. MemoryTracker + VRAM + Process RSS + Asset Residency + Pipeline/Shader Cache
     const rhi::VramStats vram = runtime_.renderer().is_initialized()
@@ -3141,7 +3284,8 @@ void EditorApp::build_profiler_overlay_ui() {
     char mem_buf[128]{};
     std::snprintf(mem_buf, sizeof(mem_buf), "Mem: Tracked %.2fMB | VRAM %.1fMB | RSS %.1fMB",
                   live_mb, vram_mb, rss_mb);
-    ui_.add_text(inner_x, py + ph - 60.0f, mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
+    ui_.add_text(inner_x, py + ph - 60.0f, fit_overlay_label(mem_buf, inner_w),
+                 pack_rgba(165, 245, 195, 255), 1.0f);
 
     const assets::ResidencyStats rstats = runtime_.assets().residency_stats();
     const double r_cpu_mb = static_cast<double>(rstats.cpu_used_bytes) / (1024.0 * 1024.0);
@@ -3166,7 +3310,7 @@ void EditorApp::build_profiler_overlay_ui() {
         r_gpu_lim_s,
         static_cast<unsigned long long>(rstats.evictions_total),
         static_cast<unsigned long long>(rstats.thrash_warnings));
-    ui_.add_text(inner_x, py + ph - 46.0f, res_buf,
+    ui_.add_text(inner_x, py + ph - 46.0f, fit_overlay_label(res_buf, inner_w),
                  rstats.thrash_warnings > 0ULL
                      ? pack_rgba(245, 185, 85, 255)
                      : pack_rgba(160, 225, 240, 255),
@@ -3191,7 +3335,7 @@ void EditorApp::build_profiler_overlay_ui() {
             pc_kb,
             static_cast<unsigned long long>(scs.hits),
             static_cast<unsigned long long>(scs.misses));
-        ui_.add_text(inner_x, py + ph - 32.0f, cache_buf,
+        ui_.add_text(inner_x, py + ph - 32.0f, fit_overlay_label(cache_buf, inner_w),
                      pc_warm ? pack_rgba(145, 240, 175, 255) : pack_rgba(215, 210, 165, 255),
                      1.0f);
     }
@@ -3213,7 +3357,8 @@ void EditorApp::build_profiler_overlay_ui() {
             tag_summary += tb;
         }
     }
-    ui_.add_text(inner_x, py + ph - 18.0f, tag_summary, pack_rgba(150, 175, 200, 255), 1.0f);
+    ui_.add_text(inner_x, py + ph - 18.0f, fit_overlay_label(tag_summary, inner_w),
+                 pack_rgba(150, 175, 200, 255), 1.0f);
 
     ui_.end_panel();
 }
@@ -3274,6 +3419,9 @@ void EditorApp::build_ui() {
     build_timeline_ui();
     build_blueprint_ui();
     build_plugin_panels_ui();
+    build_debug_toolbar_ui();
+    build_scheduler_dag_ui();
+    build_entity_watch_ui();
     build_profiler_overlay_ui();
     build_conflict_banner_ui();
 
@@ -3342,6 +3490,11 @@ void EditorApp::handle_shortcuts() {
     }
     if (!ctrl && input.just_key_pressed(platform::scancode::kF3)) {
         set_profiler_overlay_visible(!profiler_overlay_visible_);
+        return;
+    }
+    if (!ctrl && input.just_key_pressed(platform::scancode::kF4)) {
+        cycle_debug_view_mode(shift ? -1 : 1);
+        debug_toolbar_visible_ = true;
     }
 }
 
@@ -3612,6 +3765,20 @@ void EditorApp::shutdown() noexcept {
     }
 
     // Destroy GPU resources owned by gizmo & UI BEFORE EngineRuntime destroys VkDevice
+    debug_draw_batch_.release_memory();
+    watched_entity_names_.clear();
+    debug_navmesh_ = nullptr;
+    debug_view_mode_ = DebugViewMode::Lit;
+    debug_overlay_flags_ = DebugOverlayFlags::None;
+    debug_toolbar_visible_ = false;
+    scheduler_dag_visible_ = false;
+    entity_watch_visible_ = false;
+    scheduler_dag_scroll_y_ = 0.0f;
+    entity_watch_scroll_y_ = 0.0f;
+    if (runtime_.renderer().is_initialized()) {
+        runtime_.renderer().clear_debug_lines();
+        runtime_.renderer().set_debug_view_mode(DebugViewMode::Lit);
+    }
     gizmo_.shutdown();
     ui_.shutdown();
     if (runtime_.renderer().is_initialized()) {
@@ -5830,6 +5997,497 @@ void EditorApp::build_blueprint_ui() {
         }
     }
 
+    ui_.end_panel();
+}
+
+// ============================================================================
+// Rank 16 Advanced Editor Debugging & Visualization
+// ============================================================================
+
+void EditorApp::set_debug_view_mode(DebugViewMode mode) noexcept {
+    debug_view_mode_ = (static_cast<uint32_t>(mode) < rhi::kDebugViewModeCount)
+        ? mode
+        : DebugViewMode::Lit;
+    if (runtime_.renderer().is_initialized()) {
+        runtime_.renderer().set_debug_view_mode(debug_view_mode_);
+    }
+    status_message_ = std::string("Debug View: ") +
+                      std::string(rhi::debug_view_mode_display_name(debug_view_mode_));
+}
+
+void EditorApp::cycle_debug_view_mode(int32_t delta) noexcept {
+    set_debug_view_mode(rhi::cycle_debug_view_mode(debug_view_mode_, delta));
+}
+
+void EditorApp::set_debug_overlay_flags(DebugOverlayFlags flags) noexcept {
+    debug_overlay_flags_ = flags;
+    if (flags == DebugOverlayFlags::None) {
+        debug_draw_batch_.clear();
+        if (runtime_.renderer().is_initialized()) {
+            runtime_.renderer().clear_debug_lines();
+        }
+        status_message_ = "Debug overlays OFF";
+    } else {
+        update_debug_draw_overlays();
+        status_message_ = std::format("Debug overlays: {} lines",
+                                      debug_draw_batch_.total_line_count());
+    }
+}
+
+void EditorApp::toggle_debug_overlay(DebugOverlayFlags bit) noexcept {
+    const DebugOverlayFlags next = has_overlay(debug_overlay_flags_, bit)
+        ? (debug_overlay_flags_ & ~bit)
+        : (debug_overlay_flags_ | bit);
+    set_debug_overlay_flags(next);
+}
+
+void EditorApp::add_watched_entity(std::string_view entity_name) {
+    if (entity_name.empty()) {
+        return;
+    }
+    for (const std::string& existing : watched_entity_names_) {
+        if (existing == entity_name) {
+            return;
+        }
+    }
+    watched_entity_names_.emplace_back(entity_name);
+}
+
+void EditorApp::remove_watched_entity(std::string_view entity_name) {
+    std::erase_if(watched_entity_names_, [&](const std::string& s) { return s == entity_name; });
+}
+
+void EditorApp::update_debug_draw_overlays() {
+    if (!initialized_) {
+        return;
+    }
+    if (debug_overlay_flags_ == DebugOverlayFlags::None) {
+        debug_draw_batch_.clear();
+        if (runtime_.renderer().is_initialized()) {
+            runtime_.renderer().clear_debug_lines();
+        }
+        return;
+    }
+    DebugOverlayContext dctx{};
+    dctx.world = &runtime_.world();
+    dctx.physics = &runtime_.physics();
+    dctx.navmesh = debug_navmesh_;
+    dctx.crowd = runtime_.crowd_manager();
+    dctx.ai_system = runtime_.ai();
+    if (runtime_.renderer().is_initialized()) {
+        dctx.ddgi_config = &runtime_.renderer().config().ddgi_config;
+        dctx.ddgi_active = runtime_.renderer().ddgi_gpu_stats().active;
+    }
+    dctx.world_streamer = runtime_.world_streamer();
+    debug_draw_batch_.populate(debug_overlay_flags_, dctx);
+    if (runtime_.renderer().is_initialized()) {
+        runtime_.renderer().set_debug_lines(
+            debug_draw_batch_.depth_vertices(),
+            debug_draw_batch_.xray_vertices());
+    }
+}
+
+std::vector<EditorApp::EntityWatchSnapshot> EditorApp::sample_entity_watch() const {
+    std::vector<EntityWatchSnapshot> out;
+    if (!initialized_) {
+        return out;
+    }
+
+    auto format_prop_value = [](const ecs::PropertyMeta& pm, const ecs::PropertyValue& pv) -> std::string {
+        switch (pv.type) {
+            case ecs::PropertyType::Bool:
+                return pv.bool_val ? "true" : "false";
+            case ecs::PropertyType::Int32:
+            case ecs::PropertyType::Int64:
+                return std::to_string(pv.int_val);
+            case ecs::PropertyType::UInt32:
+            case ecs::PropertyType::UInt64:
+                return std::to_string(pv.uint_val);
+            case ecs::PropertyType::Float:
+            case ecs::PropertyType::Double:
+                return std::format("{:.3g}", pv.double_val);
+            case ecs::PropertyType::Float2:
+                return std::format("({:.2f},{:.2f})", pv.vec_val.x, pv.vec_val.y);
+            case ecs::PropertyType::Float3:
+                return std::format("({:.2f},{:.2f},{:.2f})", pv.vec_val.x, pv.vec_val.y, pv.vec_val.z);
+            case ecs::PropertyType::Float4:
+            case ecs::PropertyType::Quat:
+                return std::format("({:.2f},{:.2f},{:.2f},{:.2f})",
+                                   pv.vec_val.x, pv.vec_val.y, pv.vec_val.z, pv.vec_val.w);
+            case ecs::PropertyType::String:
+            case ecs::PropertyType::AssetUri:
+                return pv.string_val;
+            case ecs::PropertyType::Enum: {
+                if (!pv.string_val.empty()) return pv.string_val;
+                const std::string_view nm = pm.enum_name_for(pv.int_val);
+                return nm.empty() ? std::to_string(pv.int_val) : std::string(nm);
+            }
+            case ecs::PropertyType::Flags:
+                return std::format("0x{:X}", static_cast<unsigned long long>(pv.uint_val));
+        }
+        return {};
+    };
+
+    std::vector<std::string> targets = watched_entity_names_;
+    auto push_unique = [&](const std::string& nm) {
+        if (nm.empty()) return;
+        if (std::find(targets.begin(), targets.end(), nm) == targets.end()) {
+            targets.push_back(nm);
+        }
+    };
+    push_unique(selected_entity_name_);
+
+    const auto& world = runtime_.world();
+    const auto& emap = runtime_.entity_map();
+    if (targets.empty()) {
+        world.each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+            if (targets.size() >= 3u) return;
+            if (e == editor_camera_entity_) return;
+            push_unique(std::string(nc.view()));
+        });
+    }
+
+    const auto all_types = ecs::TypeRegistry::instance().all_types();
+
+    for (const std::string& ename : targets) {
+        EntityWatchSnapshot snap{};
+        snap.entity_name = ename;
+
+        ecs::Entity ent = ecs::Entity::null();
+        if (auto it = emap.entities.find(ename); it != emap.entities.end() && world.is_alive(it->second)) {
+            ent = it->second;
+        } else {
+            world.each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+                if (!ent.is_valid() && nc.view() == ename) {
+                    ent = e;
+                }
+            });
+        }
+
+        if (!ent.is_valid() || !world.is_alive(ent)) {
+            out.push_back(std::move(snap));
+            continue;
+        }
+        snap.alive = true;
+
+        if (const auto* tf = world.get<ecs::TransformComponent>(ent)) {
+            snap.world_pos = Float3{
+                tf->world_matrix.cols[3].x,
+                tf->world_matrix.cols[3].y,
+                tf->world_matrix.cols[3].z
+            };
+        }
+
+        for (const auto& desc : all_types) {
+            if (!desc || !desc->has_on_entity || !desc->get_const_on_entity) {
+                continue;
+            }
+            if (!desc->has_on_entity(world, ent)) {
+                continue;
+            }
+            const void* comp_ptr = desc->get_const_on_entity(world, ent);
+            if (!comp_ptr) {
+                continue;
+            }
+            const std::string comp_lbl = desc->short_name.empty() ? desc->name : desc->short_name;
+            for (const ecs::PropertyMeta& pm : desc->properties) {
+                if (!pm.inspectable) {
+                    continue;
+                }
+                auto pv = desc->get_property(comp_ptr, pm.name);
+                if (!pv) {
+                    continue;
+                }
+                snap.properties.push_back(EntityWatchProperty{
+                    comp_lbl,
+                    pm.name,
+                    format_prop_value(pm, *pv)
+                });
+            }
+        }
+
+        out.push_back(std::move(snap));
+    }
+
+    return out;
+}
+
+void EditorApp::build_debug_toolbar_ui() {
+    const bool show_strip = debug_toolbar_visible_ ||
+                            debug_view_mode_ != DebugViewMode::Lit ||
+                            debug_overlay_flags_ != DebugOverlayFlags::None ||
+                            scheduler_dag_visible_ ||
+                            entity_watch_visible_;
+    if (!show_strip) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const float sx = vp.x + 8.0f;
+    const float sy = vp.y + 6.0f;
+    const float sw = std::max(220.0f, vp.w - 16.0f);
+    const bool two_rows = (sw < 590.0f);
+    const float sh = two_rows ? 54.0f : 28.0f;
+
+    ui_.register_blocker_rect(sx, sy, sw, sh);
+    ui_.add_rect_filled(sx, sy, sw, sh, pack_rgba(18, 24, 34, 236));
+    ui_.add_rect_border(sx, sy, sw, sh, 1.0f, pack_rgba(68, 108, 152, 245));
+
+    float bx = sx + 6.0f;
+    float by = sy + 3.0f;
+    const float bh = 22.0f;
+
+    auto advance_or_wrap = [&](float next_w) {
+        if (two_rows && (bx + next_w > sx + sw - 6.0f) && by < sy + 20.0f) {
+            bx = sx + 6.0f;
+            by = sy + 29.0f;
+        }
+    };
+
+    const std::string view_lbl = std::string("View:") +
+                                 std::string(rhi::debug_view_mode_display_name(debug_view_mode_));
+    if (ui_.button("dbg_view", view_lbl, bx, by, 126.0f, bh, debug_view_mode_ != DebugViewMode::Lit)) {
+        cycle_debug_view_mode(1);
+    }
+    bx += 130.0f;
+
+    auto ov_btn = [&](const char* id, const char* lbl, float bw, DebugOverlayFlags bit) {
+        advance_or_wrap(bw);
+        const bool on = has_overlay(debug_overlay_flags_, bit);
+        if (ui_.button(id, lbl, bx, by, bw, bh, on)) {
+            toggle_debug_overlay(bit);
+        }
+        bx += bw + 4.0f;
+    };
+
+    ov_btn("dbg_phys", "Colliders", 74.0f, DebugOverlayFlags::PhysicsColliders);
+    ov_btn("dbg_nav",  "Nav",       38.0f, DebugOverlayFlags::NavMeshAndCrowd);
+    ov_btn("dbg_ai",   "AI",        30.0f, DebugOverlayFlags::AiPerception);
+    ov_btn("dbg_lgt",  "Lights",    56.0f, DebugOverlayFlags::LightBounds);
+    ov_btn("dbg_ddgi", "DDGI",      44.0f, DebugOverlayFlags::DdgiProbes);
+    ov_btn("dbg_cell", "Cells",     48.0f, DebugOverlayFlags::WorldPartitionCells);
+
+    advance_or_wrap(40.0f);
+    if (ui_.button("dbg_dag", "DAG", bx, by, 40.0f, bh, scheduler_dag_visible_)) {
+        scheduler_dag_visible_ = !scheduler_dag_visible_;
+    }
+    bx += 44.0f;
+
+    advance_or_wrap(52.0f);
+    if (ui_.button("dbg_watch", "Watch", bx, by, 52.0f, bh, entity_watch_visible_)) {
+        entity_watch_visible_ = !entity_watch_visible_;
+    }
+    bx += 58.0f;
+
+    const float rem = (sx + sw - 6.0f) - bx;
+    if (rem >= 88.0f) {
+        const std::string line_info = std::format("Lines:{}", debug_draw_batch_.total_line_count());
+        ui_.add_text(bx, by + 6.0f, line_info, pack_rgba(145, 220, 245, 255), 1.0f);
+    }
+}
+
+void EditorApp::build_scheduler_dag_ui() {
+    if (!scheduler_dag_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const ViewportOverlayLayout layout = compute_viewport_overlay_layout(
+        vp, true, profiler_overlay_visible_, scheduler_dag_visible_, entity_watch_visible_);
+    const float px = layout.dag.x;
+    const float py = layout.dag.y;
+    const float pw = layout.dag.w;
+    const float ph = layout.dag.h;
+
+    const ecs::SystemScheduleReport rep = runtime_.schedule_report();
+    const std::string title = std::format("Scheduler DAG ({}S / {}W / Par:{})",
+                                          rep.total_systems, rep.total_waves, rep.max_parallel_width);
+    ui_.begin_panel(fit_overlay_label(title, pw - 16.0f), px, py, pw, ph, pack_rgba(16, 22, 32, 242));
+
+    const float ix = px + 8.0f;
+    const float iw = pw - 16.0f;
+    float y = py + 28.0f;
+    const std::string summary = std::format("Edges: {} conflict, {} explicit",
+                                            rep.total_conflict_edges, rep.total_explicit_edges);
+    ui_.add_text(ix, y + 5.0f, fit_overlay_label(summary, std::max(24.0f, iw - 28.0f)),
+                 pack_rgba(160, 220, 255, 255), 1.0f);
+    if (ui_.button("dag_close", "X", px + pw - 30.0f, y, 22.0f, 20.0f)) {
+        scheduler_dag_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+    y += 24.0f;
+
+    // Build quick lookup of per-system timing & access summary
+    std::unordered_map<std::string_view, const ecs::SystemAccessSummary*> sys_map;
+    sys_map.reserve(rep.systems.size());
+    for (const ecs::SystemAccessSummary& s : rep.systems) {
+        sys_map.emplace(s.name, &s);
+    }
+
+    // Estimate scrollable content height
+    float content_h = 8.0f;
+    for (const ecs::PhaseScheduleReport& ph_rep : rep.phases) {
+        if (ph_rep.system_count == 0u) continue;
+        content_h += 20.0f;
+        for (const ecs::SystemWaveReport& w_rep : ph_rep.waves) {
+            content_h += 18.0f + static_cast<float>(w_rep.systems.size()) * 15.0f;
+        }
+        content_h += 6.0f;
+    }
+    content_h = std::max(content_h, 48.0f);
+
+    const float list_h = std::max(40.0f, (py + ph) - y - 6.0f);
+    ui_.begin_scroll_region("dag_scroll", px + 4.0f, y, pw - 8.0f, list_h,
+                            scheduler_dag_scroll_y_, content_h);
+
+    float ry = y - scheduler_dag_scroll_y_;
+    bool any_phase = false;
+    for (const ecs::PhaseScheduleReport& ph_rep : rep.phases) {
+        if (ph_rep.system_count == 0u) {
+            continue;
+        }
+        any_phase = true;
+        if (ry + 18.0f >= y && ry <= y + list_h) {
+            ui_.add_rect_filled(ix, ry, iw, 17.0f, pack_rgba(34, 48, 70, 235));
+            const std::string ph_hdr = std::format("{} ({}W maxPar:{})",
+                                                   ecs::system_phase_to_string(ph_rep.phase),
+                                                   ph_rep.wave_count,
+                                                   ph_rep.max_parallel_width);
+            ui_.add_text(ix + 4.0f, ry + 4.0f, fit_overlay_label(ph_hdr, iw - 8.0f),
+                         pack_rgba(245, 220, 125, 255), 1.0f);
+        }
+        ry += 20.0f;
+
+        for (const ecs::SystemWaveReport& w_rep : ph_rep.waves) {
+            if (ry + 16.0f >= y && ry <= y + list_h) {
+                const uint32_t wcol = (w_rep.parallel_width >= 2u)
+                    ? pack_rgba(95, 240, 145, 255)
+                    : pack_rgba(170, 200, 235, 255);
+                const std::string w_hdr = std::format("  Wave {} ({} sys, par x{})",
+                                                      w_rep.wave_index,
+                                                      w_rep.systems.size(),
+                                                      w_rep.parallel_width);
+                ui_.add_text(ix + 2.0f, ry + 2.0f, fit_overlay_label(w_hdr, iw - 4.0f), wcol, 1.0f);
+            }
+            ry += 18.0f;
+
+            for (const std::string& sname : w_rep.systems) {
+                if (ry + 14.0f >= y && ry <= y + list_h) {
+                    std::string sline = "    " + sname;
+                    if (auto it = sys_map.find(sname); it != sys_map.end() && it->second != nullptr) {
+                        const auto& sa = *it->second;
+                        sline = std::format("    {} {:.2f}ms R:{} W:{}{}",
+                                            sname,
+                                            sa.last_execution_ms,
+                                            sa.reads_components.size() + sa.reads_resources.size(),
+                                            sa.writes_components.size() + sa.writes_resources.size(),
+                                            sa.main_thread_only ? " [MT]" : "");
+                    }
+                    ui_.add_text(ix + 2.0f, ry + 1.0f, fit_overlay_label(sline, iw - 6.0f),
+                                 pack_rgba(215, 226, 242, 255), 1.0f);
+                }
+                ry += 15.0f;
+            }
+        }
+        ry += 6.0f;
+    }
+
+    if (!any_phase) {
+        ui_.add_text(ix + 4.0f, ry + 4.0f, "(no scheduled systems)", pack_rgba(155, 170, 190, 255), 1.0f);
+    }
+
+    ui_.end_scroll_region();
+    ui_.end_panel();
+}
+
+void EditorApp::build_entity_watch_ui() {
+    if (!entity_watch_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const ViewportOverlayLayout layout = compute_viewport_overlay_layout(
+        vp, true, profiler_overlay_visible_, scheduler_dag_visible_, entity_watch_visible_);
+    const float px = layout.watch.x;
+    const float py = layout.watch.y;
+    const float pw = layout.watch.w;
+    const float ph = layout.watch.h;
+
+    const auto snaps = sample_entity_watch();
+    const std::string title = std::format("Entity Watch ({} live)", snaps.size());
+    ui_.begin_panel(fit_overlay_label(title, pw - 16.0f), px, py, pw, ph, pack_rgba(16, 22, 32, 242));
+
+    const float ix = px + 8.0f;
+    const float iw = pw - 16.0f;
+    float y = py + 28.0f;
+    if (ui_.button("watch_pin", "+Pin Selected", ix, y, 116.0f, 20.0f, false)) {
+        if (!selected_entity_name_.empty()) {
+            add_watched_entity(selected_entity_name_);
+        }
+    }
+    if (ui_.button("watch_clr", "Clear", ix + 122.0f, y, 50.0f, 20.0f, false)) {
+        clear_watched_entities();
+    }
+    const float close_x = px + pw - 30.0f;
+    const std::string tick_txt = std::format("T:{} {}",
+                                             static_cast<unsigned long long>(runtime_.clock().fixed_tick()),
+                                             is_in_play_mode() ? "[PLAY]" : "[EDIT]");
+    const float tick_x = ix + 176.0f;
+    const float tick_w = close_x - tick_x - 4.0f;
+    if (tick_w >= 32.0f) {
+        ui_.add_text(tick_x, y + 5.0f, fit_overlay_label(tick_txt, tick_w),
+                     is_in_play_mode() ? pack_rgba(110, 245, 145, 255) : pack_rgba(175, 210, 245, 255), 1.0f);
+    }
+    if (ui_.button("watch_close", "X", close_x, y, 22.0f, 20.0f)) {
+        entity_watch_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+    y += 24.0f;
+
+    float content_h = 8.0f;
+    for (const EntityWatchSnapshot& sn : snaps) {
+        content_h += 20.0f + static_cast<float>(std::min<size_t>(sn.properties.size(), 16u)) * 14.0f + 6.0f;
+    }
+    content_h = std::max(content_h, 48.0f);
+
+    const float list_h = std::max(40.0f, (py + ph) - y - 6.0f);
+    ui_.begin_scroll_region("watch_scroll", px + 4.0f, y, pw - 8.0f, list_h,
+                            entity_watch_scroll_y_, content_h);
+
+    float ry = y - entity_watch_scroll_y_;
+    for (const EntityWatchSnapshot& sn : snaps) {
+        if (ry + 18.0f >= y && ry <= y + list_h) {
+            ui_.add_rect_filled(ix, ry, iw, 17.0f,
+                                sn.alive ? pack_rgba(32, 52, 68, 235) : pack_rgba(68, 32, 36, 235));
+            const std::string ehdr = sn.alive
+                ? std::format("{} @({:.1f},{:.1f},{:.1f})", sn.entity_name,
+                              sn.world_pos.x, sn.world_pos.y, sn.world_pos.z)
+                : (sn.entity_name + " [dead]");
+            ui_.add_text(ix + 4.0f, ry + 4.0f, fit_overlay_label(ehdr, iw - 8.0f),
+                         sn.alive ? pack_rgba(145, 235, 255, 255) : pack_rgba(240, 130, 130, 255), 1.0f);
+        }
+        ry += 20.0f;
+
+        const size_t max_props = std::min<size_t>(sn.properties.size(), 16u);
+        for (size_t pi = 0u; pi < max_props; ++pi) {
+            const EntityWatchProperty& wp = sn.properties[pi];
+            if (ry + 13.0f >= y && ry <= y + list_h) {
+                const std::string pline = "  " + wp.component + "." + wp.property + " = " + wp.value;
+                ui_.add_text(ix + 2.0f, ry + 1.0f, fit_overlay_label(pline, iw - 6.0f),
+                             pack_rgba(210, 224, 240, 255), 1.0f);
+            }
+            ry += 14.0f;
+        }
+        ry += 6.0f;
+    }
+
+    if (snaps.empty()) {
+        ui_.add_text(ix + 4.0f, ry + 4.0f, "(select or pin an entity)", pack_rgba(155, 170, 190, 255), 1.0f);
+    }
+
+    ui_.end_scroll_region();
     ui_.end_panel();
 }
 

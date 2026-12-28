@@ -877,6 +877,7 @@ void AtmosphereRenderer::prepare_frame(uint32_t slot, const AtmosphereFrameInput
     if (clouds_on) flags |= 2u;
     if (reset_hist) flags |= 4u;
     flags |= 8u;
+    if (input.debug_view_active) flags |= 16u;
     ubo.frame_flags[0] = input.frame_index;
     ubo.frame_flags[1] = flags;
     ubo.frame_flags[2] = cp.noise_seed;

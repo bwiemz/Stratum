@@ -20,6 +20,7 @@
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
+#include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -472,6 +473,23 @@ public:
     void remove_overlay_callback(uint32_t handle) noexcept;
     void clear_overlay_callbacks() noexcept;
 
+    // Rank 16 Advanced Editor Debugging & Visualization hooks
+    void set_debug_view_mode(rhi::DebugViewMode mode) noexcept { debug_view_mode_ = mode; }
+    [[nodiscard]] rhi::DebugViewMode debug_view_mode() const noexcept { return debug_view_mode_; }
+    [[nodiscard]] bool has_hardware_wireframe() const noexcept {
+        return pbr_wireframe_pipeline_ != VK_NULL_HANDLE;
+    }
+    void set_debug_lines(std::span<const rhi::DebugLineVertex> depth_verts,
+                         std::span<const rhi::DebugLineVertex> xray_verts);
+    void clear_debug_lines() noexcept {
+        queued_debug_depth_verts_.clear();
+        queued_debug_xray_verts_.clear();
+    }
+    [[nodiscard]] Status render_debug_lines(const OverlayRenderContext& ctx,
+                                            std::span<const rhi::DebugLineVertex> depth_verts,
+                                            std::span<const rhi::DebugLineVertex> xray_verts,
+                                            uint32_t frame_slot);
+
     // Rank 3 / Rank 8 / Rank 13: GPU resource lifecycle — synchronous & fence-safe deferred eviction
     // across kMaxFramesInFlight = 2 with zero use-after-free / SyncVal hazards.
     uint32_t evict_unused_textures(const assets::AssetRegistry& assets);
@@ -562,6 +580,7 @@ private:
         uint32_t submitted_opaque_instances = 0;
         uint32_t submitted_custom_draws = 0;
         uint32_t submitted_nextgen_mask = 0;
+        rhi::DebugViewMode submitted_debug_view_mode = rhi::DebugViewMode::Lit;
         bool submitted_sun_cast_shadows = true;
         bool submitted_csm_active = false;
         Mat4 submitted_light_vp{Mat4::identity()};
@@ -591,11 +610,13 @@ private:
         rhi::GpuBuffer count_buf{};
         rhi::GpuBuffer count_readback_buf{};
         rhi::GpuBuffer skinned_desc_staging_buf{};
+        rhi::GpuBuffer debug_line_vtx_buf{};
 
         uint32_t instance_capacity = 0;
         uint32_t material_capacity = 0;
         uint32_t draw_cmd_capacity = 0;
         uint32_t skinned_desc_capacity = 0;
+        size_t debug_line_vtx_capacity = 0u;
 
         VkDescriptorSet cull_set = VK_NULL_HANDLE;
         VkDescriptorSet meshlet_cull_set = VK_NULL_HANDLE;
@@ -698,6 +719,8 @@ private:
 
     [[nodiscard]] Status create_pipelines();
     void destroy_pipelines() noexcept;
+    [[nodiscard]] Status ensure_debug_line_pipelines(VkFormat color_format, VkFormat depth_format);
+    [[nodiscard]] Status ensure_debug_line_buffer(FrameResources& fr, size_t min_vertices);
 
     [[nodiscard]] Status create_frame_resources();
     void destroy_frame_resources() noexcept;
@@ -882,6 +905,7 @@ private:
     VkPipelineLayout bloom_down_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout bloom_up_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout tonemap_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout debug_line_pipe_layout_ = VK_NULL_HANDLE;
 
     VkPipeline cull_pipeline_ = VK_NULL_HANDLE;
     VkPipeline meshlet_cull_pipeline_ = VK_NULL_HANDLE;
@@ -890,8 +914,21 @@ private:
     VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
     VkPipeline shadow_matrix_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_nextgen_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_nextgen_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_nextgen_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_transparent_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_transparent_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_transparent_overdraw_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline debug_line_depth_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline debug_line_xray_pipeline_ = VK_NULL_HANDLE;
+    VkFormat debug_line_color_fmt_ = VK_FORMAT_UNDEFINED;
+    VkFormat debug_line_depth_fmt_ = VK_FORMAT_UNDEFINED;
+    rhi::DebugViewMode debug_view_mode_ = rhi::DebugViewMode::Lit;
+    std::vector<rhi::DebugLineVertex> queued_debug_depth_verts_;
+    std::vector<rhi::DebugLineVertex> queued_debug_xray_verts_;
     std::unordered_map<uint64_t, CustomMaterialPipelineEntry> custom_material_pipelines_;
     float shader_time_sec_ = 0.0f;
     VkPipeline gi_pipeline_ = VK_NULL_HANDLE;

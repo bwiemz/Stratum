@@ -306,6 +306,67 @@ void main() {
     float linear_depth = max(-view_pos.z, lgt.cluster_params.x);
 
     vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+
+    uint debug_mode = (ubo.nextgen_flags >> 24u) & 0xFFu;
+    if (debug_mode != 0u) {
+        vec3 dbg_col = vec3(0.0);
+        float dbg_alpha = 1.0;
+        if (debug_mode == 1u) {
+            if ((ubo.nextgen_flags & (1u << 23u)) != 0u) {
+                dbg_col = mix(vec3(0.18, 0.88, 1.0), vec3(0.95, 0.98, 1.0), 0.35 + 0.65 * max(N.y, 0.0));
+            } else {
+                vec3 g = abs(fract(in_world_pos * 2.0 - 0.5) - 0.5) / max(fwidth(in_world_pos * 2.0), vec3(1e-4));
+                float line = 1.0 - clamp(min(min(g.x, g.y), g.z), 0.0, 1.0);
+                dbg_col = mix(vec3(0.08, 0.11, 0.16), vec3(0.24, 0.92, 1.0), line);
+            }
+            dbg_alpha = max(alpha, 0.55);
+        } else if (debug_mode == 2u) {
+            dbg_col = N * 0.5 + 0.5;
+        } else if (debug_mode == 3u) {
+            dbg_col = vec3(roughness);
+        } else if (debug_mode == 4u) {
+            dbg_col = mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), metallic);
+        } else if (debug_mode == 5u) {
+            dbg_col = pow(clamp(albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        } else if (debug_mode == 6u) {
+            float vz = max(-view_pos.z, 0.1);
+            float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
+            dbg_col = vec3(d);
+        } else if (debug_mode == 7u) {
+            float vz = max(-view_pos.z, 0.0);
+            vec4 splits = (lgt.csm_enabled != 0u) ? lgt.csm_splits : vec4(12.0, 32.0, 80.0, 200.0);
+            vec3 casc_col = vec3(0.96, 0.84, 0.18);
+            if (vz <= splits.x)      casc_col = vec3(0.95, 0.22, 0.18);
+            else if (vz <= splits.y) casc_col = vec3(0.20, 0.88, 0.28);
+            else if (vz <= splits.z) casc_col = vec3(0.22, 0.48, 0.98);
+            float sh = sample_csm_shadow(in_world_pos, vz, N, L_sun);
+            dbg_col = casc_col * (0.55 + 0.45 * max(dot(N, L_sun), 0.15) * (0.45 + 0.55 * sh));
+        } else if (debug_mode == 8u) {
+            dbg_col = vec3(0.125, 0.0, 0.0);
+        } else if (debug_mode == 9u) {
+            ivec3 cell = ivec3(floor(in_world_pos * 1.35));
+            uint h = (uint(cell.x) * 73856093u) ^ (uint(cell.y) * 19349663u) ^
+                     (uint(cell.z) * 83492791u) ^ (in_material_id * 2654435761u);
+            h ^= h >> 16u;
+            h *= 0x7feb352du;
+            h ^= h >> 15u;
+            float hue = fract(float(h & 0xFFFFu) * 0.61803398875);
+            vec3 k = abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
+            vec3 ccol = clamp(k, 0.0, 1.0) * 0.85 + 0.15;
+            dbg_col = ccol * (0.62 + 0.38 * max(dot(N, L_sun), 0.15));
+        } else {
+            float sp = max(ubo.gi_origin.w, 1.5);
+            vec3 cell_f = abs(fract((in_world_pos - ubo.gi_origin.xyz) / sp + 0.5) - 0.5);
+            float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
+            float node_glow = 1.0 - smoothstep(0.08, 0.16, length(cell_f));
+            float hemi = 0.5 * N.y + 0.5;
+            vec3 irr = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
+            dbg_col = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        }
+        out_hdr_color = vec4(dbg_col, dbg_alpha);
+        return;
+    }
+
     float sun_shadow = sample_csm_shadow(in_world_pos, linear_depth, N, L_sun);
     vec3 direct = eval_transparent_brdf(
         N, V, L_sun, ubo.sun_color.rgb * ubo.sun_dir.w * sun_shadow,

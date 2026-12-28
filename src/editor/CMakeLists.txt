@@ -1,4 +1,5 @@
 add_library(stratum_editor_core STATIC
+    debug_draw.cpp
     editor_commands.cpp
 )
 
@@ -17,6 +18,8 @@ target_link_libraries(stratum_editor_core
         stratum_scene
         stratum_animation_core
         stratum_scripting
+        stratum_lighting_core
+        stratum_runtime_cpu
 )
 
 if(NOT STRATUM_NO_VULKAN)

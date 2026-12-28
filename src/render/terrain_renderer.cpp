@@ -241,6 +241,45 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer base pipeline failed"));
         }
+
+        if (ctx_->has_fill_mode_non_solid()) {
+            VkPipelineRasterizationStateCreateInfo wf_prs = prs;
+            wf_prs.polygonMode = VK_POLYGON_MODE_LINE;
+            wf_prs.cullMode = VK_CULL_MODE_NONE;
+            gpci.pRasterizationState = &wf_prs;
+            if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_base_wireframe_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                shutdown();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer base wireframe pipeline failed"));
+            }
+            gpci.pRasterizationState = &prs;
+        }
+
+        {
+            VkPipelineRasterizationStateCreateInfo od_prs = prs;
+            od_prs.cullMode = VK_CULL_MODE_NONE;
+            VkPipelineDepthStencilStateCreateInfo od_pds = pds;
+            od_pds.depthTestEnable = VK_FALSE;
+            od_pds.depthWriteEnable = VK_FALSE;
+            VkPipelineColorBlendAttachmentState od_cba = cba;
+            od_cba.blendEnable = VK_TRUE;
+            od_cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.colorBlendOp = VK_BLEND_OP_ADD;
+            od_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            VkPipelineColorBlendStateCreateInfo od_pcb = pcb;
+            od_pcb.pAttachments = &od_cba;
+            gpci.pRasterizationState = &od_prs;
+            gpci.pDepthStencilState = &od_pds;
+            gpci.pColorBlendState = &od_pcb;
+            if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_base_overdraw_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                shutdown();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer base overdraw pipeline failed"));
+            }
+        }
     }
 
     // 2. NextGen 3-attachment PBR terrain pipeline (HDR + Velocity + Normal/Roughness)
@@ -295,6 +334,48 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer nextgen pipeline failed"));
+        }
+
+        if (ctx_->has_fill_mode_non_solid()) {
+            VkPipelineRasterizationStateCreateInfo wf_prs = prs;
+            wf_prs.polygonMode = VK_POLYGON_MODE_LINE;
+            wf_prs.cullMode = VK_CULL_MODE_NONE;
+            gpci.pRasterizationState = &wf_prs;
+            if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_nextgen_wireframe_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                shutdown();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer nextgen wireframe pipeline failed"));
+            }
+            gpci.pRasterizationState = &prs;
+        }
+
+        {
+            VkPipelineRasterizationStateCreateInfo od_prs = prs;
+            od_prs.cullMode = VK_CULL_MODE_NONE;
+            VkPipelineDepthStencilStateCreateInfo od_pds = pds;
+            od_pds.depthTestEnable = VK_FALSE;
+            od_pds.depthWriteEnable = VK_FALSE;
+            VkPipelineColorBlendAttachmentState od_cbas[3]{};
+            od_cbas[0] = cbas[0];
+            od_cbas[0].blendEnable = VK_TRUE;
+            od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+            od_cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+            od_cbas[1] = od_cbas[0];
+            od_cbas[2] = od_cbas[0];
+            VkPipelineColorBlendStateCreateInfo od_pcb = pcb;
+            od_pcb.pAttachments = od_cbas;
+            gpci.pRasterizationState = &od_prs;
+            gpci.pDepthStencilState = &od_pds;
+            gpci.pColorBlendState = &od_pcb;
+            if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_nextgen_overdraw_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                shutdown();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer nextgen overdraw pipeline failed"));
+            }
         }
     }
 
@@ -413,18 +494,19 @@ void TerrainRenderer::shutdown() noexcept {
     if (ctx_ && ctx_->is_initialized()) {
         const auto& vk = ctx_->vk();
         VkDevice dev = ctx_->device();
-        if (terrain_shadow_pipeline_) {
-            vk.destroy_pipeline(dev, terrain_shadow_pipeline_, nullptr);
-            terrain_shadow_pipeline_ = VK_NULL_HANDLE;
-        }
-        if (terrain_nextgen_pipeline_) {
-            vk.destroy_pipeline(dev, terrain_nextgen_pipeline_, nullptr);
-            terrain_nextgen_pipeline_ = VK_NULL_HANDLE;
-        }
-        if (terrain_base_pipeline_) {
-            vk.destroy_pipeline(dev, terrain_base_pipeline_, nullptr);
-            terrain_base_pipeline_ = VK_NULL_HANDLE;
-        }
+        auto destroy_p = [&](VkPipeline& p) {
+            if (p) {
+                vk.destroy_pipeline(dev, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+        };
+        destroy_p(terrain_shadow_pipeline_);
+        destroy_p(terrain_nextgen_overdraw_pipeline_);
+        destroy_p(terrain_nextgen_wireframe_pipeline_);
+        destroy_p(terrain_nextgen_pipeline_);
+        destroy_p(terrain_base_overdraw_pipeline_);
+        destroy_p(terrain_base_wireframe_pipeline_);
+        destroy_p(terrain_base_pipeline_);
         if (shadow_pipe_layout_) {
             vk.destroy_pipeline_layout(dev, shadow_pipe_layout_, nullptr);
             shadow_pipe_layout_ = VK_NULL_HANDLE;
@@ -763,12 +845,20 @@ void TerrainRenderer::record_pbr_draws(VkCommandBuffer cmd,
                                        VkDescriptorSet bindless_tex_set,
                                        bool nextgen_pbr,
                                        uint32_t target_width,
-                                       uint32_t target_height) {
+                                       uint32_t target_height,
+                                       rhi::DebugViewMode debug_mode) {
     if (!initialized_ || terrains_.empty()) return;
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
     const auto& vk = ctx_->vk();
 
     VkPipeline pipe = nextgen_pbr ? terrain_nextgen_pipeline_ : terrain_base_pipeline_;
+    if (debug_mode == rhi::DebugViewMode::Overdraw) {
+        VkPipeline od = nextgen_pbr ? terrain_nextgen_overdraw_pipeline_ : terrain_base_overdraw_pipeline_;
+        if (od != VK_NULL_HANDLE) pipe = od;
+    } else if (debug_mode == rhi::DebugViewMode::Wireframe) {
+        VkPipeline wf = nextgen_pbr ? terrain_nextgen_wireframe_pipeline_ : terrain_base_wireframe_pipeline_;
+        if (wf != VK_NULL_HANDLE) pipe = wf;
+    }
     if (pipe == VK_NULL_HANDLE) return;
 
     bool bound = false;

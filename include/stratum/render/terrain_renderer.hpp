@@ -5,6 +5,7 @@
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/rhi/vk_abi.hpp"
+#include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/terrain/terrain_lod.hpp"
@@ -73,7 +74,8 @@ public:
                           VkDescriptorSet bindless_tex_set,
                           bool nextgen_pbr,
                           uint32_t target_width,
-                          uint32_t target_height);
+                          uint32_t target_height,
+                          rhi::DebugViewMode debug_mode = rhi::DebugViewMode::Lit);
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool has_active_terrains() const noexcept { return gpu_stats_.active_chunks > 0u; }
@@ -132,7 +134,11 @@ private:
     VkPipelineLayout terrain_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout shadow_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline terrain_base_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline terrain_base_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline terrain_base_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline terrain_nextgen_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline terrain_nextgen_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline terrain_nextgen_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline terrain_shadow_pipeline_ = VK_NULL_HANDLE;
 
     std::unordered_map<uint64_t, TerrainEntityGpu> terrains_;

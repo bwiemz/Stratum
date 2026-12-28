@@ -61,6 +61,7 @@ struct AtmosphereFrameInput {
     bool enable_atmosphere = false;
     bool enable_clouds = false;
     bool reset_history = false;
+    bool debug_view_active = false;
     AtmosphereParams atmo_params{};
     VolumetricCloudParams cloud_params{};
     PhysicalSkyLighting sky_lighting{};

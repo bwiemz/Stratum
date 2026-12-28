@@ -41,6 +41,17 @@ layout(std140, set = 0, binding = 0) uniform SceneUBO {
     uint width;
     uint height;
     uint shadow_res;
+    mat4 inv_proj;
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    mat4 jittered_view_proj;
+    vec4 gi_origin;
+    vec4 gi_extent;
+    vec4 post_params;
+    uint nextgen_flags;
+    uint frame_index;
+    float jitter_x;
+    float jitter_y;
 } ubo;
 
 layout(std430, set = 0, binding = 3) readonly buffer MaterialBuffer {
@@ -106,6 +117,80 @@ float sample_shadow_pcf4(vec3 world_pos, vec3 N, vec3 L) {
     return vis * 0.25;
 }
 
+vec3 debug_cluster_color(vec3 world_pos, uint salt) {
+    ivec3 cell = ivec3(floor(world_pos * 1.35));
+    uint h = (uint(cell.x) * 73856093u) ^ (uint(cell.y) * 19349663u) ^
+             (uint(cell.z) * 83492791u) ^ (salt * 2654435761u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    float hue = fract(float(h & 0xFFFFu) * 0.61803398875);
+    vec3 k = abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
+    return clamp(k, 0.0, 1.0) * 0.85 + 0.15;
+}
+
+vec3 eval_debug_view(uint debug_mode,
+                     vec3 world_pos,
+                     vec3 N,
+                     vec3 L,
+                     vec3 albedo,
+                     float roughness,
+                     float metallic,
+                     float shadow) {
+    if (debug_mode == 1u) {
+        // Wireframe (hardware VK_POLYGON_MODE_LINE when bit 23 set; derivative grid fallback otherwise)
+        if ((ubo.nextgen_flags & (1u << 23u)) != 0u) {
+            return mix(vec3(0.18, 0.88, 1.0), vec3(0.95, 0.98, 1.0), 0.35 + 0.65 * max(N.y, 0.0));
+        }
+        vec3 g = abs(fract(world_pos * 2.0 - 0.5) - 0.5) / max(fwidth(world_pos * 2.0), vec3(1e-4));
+        float line = 1.0 - clamp(min(min(g.x, g.y), g.z), 0.0, 1.0);
+        return mix(vec3(0.08, 0.11, 0.16), vec3(0.24, 0.92, 1.0), line);
+    }
+    if (debug_mode == 2u) {
+        return N * 0.5 + 0.5;
+    }
+    if (debug_mode == 3u) {
+        return vec3(roughness);
+    }
+    if (debug_mode == 4u) {
+        return mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), metallic);
+    }
+    if (debug_mode == 5u) {
+        return pow(clamp(albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+    }
+    if (debug_mode == 6u) {
+        float vz = max(-(ubo.view * vec4(world_pos, 1.0)).z, 0.1);
+        float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
+        return vec3(d);
+    }
+    if (debug_mode == 7u) {
+        float vz = max(-(ubo.view * vec4(world_pos, 1.0)).z, 0.0);
+        vec3 casc_col = vec3(0.96, 0.84, 0.18);
+        if (vz <= 12.0)      casc_col = vec3(0.95, 0.22, 0.18);
+        else if (vz <= 32.0) casc_col = vec3(0.20, 0.88, 0.28);
+        else if (vz <= 80.0) casc_col = vec3(0.22, 0.48, 0.98);
+        float shade = 0.55 + 0.45 * max(dot(N, L), 0.15) * (0.45 + 0.55 * shadow);
+        return casc_col * shade;
+    }
+    if (debug_mode == 8u) {
+        return vec3(0.125, 0.0, 0.0);
+    }
+    if (debug_mode == 9u) {
+        float shade = 0.62 + 0.38 * max(dot(N, L), 0.15);
+        return debug_cluster_color(world_pos, in_material_id) * shade;
+    }
+    // 10u: DDGI / GI Probe Lattice Visualization
+    float sp = max(ubo.gi_origin.w, 1.5);
+    vec3 pcoord = (world_pos - ubo.gi_origin.xyz) / sp;
+    vec3 cell_f = abs(fract(pcoord + 0.5) - 0.5);
+    float node_d = length(cell_f);
+    float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
+    float node_glow = 1.0 - smoothstep(0.08, 0.16, node_d);
+    float hemi = 0.5 * N.y + 0.5;
+    vec3 base_irrad = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
+    return clamp(base_irrad + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+}
+
 void main() {
     GpuMaterialData mat = materials[in_material_id];
     uint alpha_mode = uint(mat.subsurface_color_mode.w + 0.5);
@@ -119,8 +204,16 @@ void main() {
     float roughness = clamp(mat.roughness, 0.045, 1.0);
 
     vec3 N = normalize(in_world_normal);
-    vec3 V = normalize(ubo.camera_pos.xyz - in_world_pos);
     vec3 L = normalize(-ubo.sun_dir.xyz);
+
+    uint debug_mode = (ubo.nextgen_flags >> 24u) & 0xFFu;
+    if (debug_mode != 0u) {
+        float dbg_shadow = (debug_mode == 7u) ? sample_shadow_pcf4(in_world_pos, N, L) : 1.0;
+        out_hdr_color = vec4(eval_debug_view(debug_mode, in_world_pos, N, L, albedo, roughness, metallic, dbg_shadow), 1.0);
+        return;
+    }
+
+    vec3 V = normalize(ubo.camera_pos.xyz - in_world_pos);
     vec3 H = normalize(V + L);
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);

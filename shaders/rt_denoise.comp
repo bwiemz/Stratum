@@ -173,6 +173,10 @@ void main() {
 
     // Mode 2: Composite RT reflections onto hdr_input -> out_color (rg_hdr_lit)
     vec4 base_hdr_rgba = texelFetch(hdr_input, px, 0);
+    if (((ubo.nextgen_flags >> 24u) & 0xFFu) != 0u) {
+        imageStore(out_color, px, base_hdr_rgba);
+        return;
+    }
     vec3 base_hdr = base_hdr_rgba.rgb;
     vec4 refl = texelFetch(in_signal, px, 0);
     if (center_d >= 0.99999 || refl.a <= 0.001 || rt.refl_params.z <= 0.001) {

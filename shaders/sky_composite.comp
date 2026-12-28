@@ -185,6 +185,13 @@ void main() {
     vec4 scene_s = texelFetch(scene_hdr, px, 0);
     float depth = texelFetch(depth_map, px, 0).r;
 
+    // Bit 4 (16u): DebugViewMode active — bypass sky, volumetric clouds, cloud shadows,
+    // and aerial perspective haze so diagnostic readouts stay exact.
+    if ((atmo.frame_flags.y & 16u) != 0u) {
+        imageStore(out_hdr, px, vec4(max(scene_s.rgb, vec3(0.0)), 1.0));
+        return;
+    }
+
     bool atmo_on = ((atmo.frame_flags.y & 1u) != 0u);
     bool clouds_on = ((atmo.frame_flags.y & 2u) != 0u) && (atmo.cloud_layer_params.z > 0.001);
 

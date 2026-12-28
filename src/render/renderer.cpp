@@ -1757,6 +1757,10 @@ Status Renderer::create_pipelines() {
         if (auto st = make_pipe_layout(&bloom_up_set_layout_, 1, &pcr, 1, bloom_up_pipe_layout_); !st) return st;
     }
     if (auto st = make_pipe_layout(&tonemap_set_layout_, 1, nullptr, 0, tonemap_pipe_layout_); !st) return st;
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4)};
+        if (auto st = make_pipe_layout(nullptr, 0, &pcr, 1, debug_line_pipe_layout_); !st) return st;
+    }
 
     // Shader modules (prefer relocated runtime .spv directory, seamlessly fall back to embedded SPIR-V)
     VkShaderModule cull_mod = create_shader_module_named("cull.comp.spv", shaders::cull_comp_spv, shaders::cull_comp_spv_size);
@@ -2001,6 +2005,46 @@ Status Renderer::create_pipelines() {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create PBR graphics pipeline"));
         }
+
+        if (ctx_.has_fill_mode_non_solid()) {
+            VkPipelineRasterizationStateCreateInfo wf_rsci = rsci;
+            wf_rsci.polygonMode = VK_POLYGON_MODE_LINE;
+            wf_rsci.cullMode = VK_CULL_MODE_NONE;
+            gpci.pRasterizationState = &wf_rsci;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_wireframe_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create PBR wireframe pipeline"));
+            }
+            gpci.pRasterizationState = &rsci;
+        }
+
+        {
+            VkPipelineRasterizationStateCreateInfo od_rsci = rsci;
+            od_rsci.cullMode = VK_CULL_MODE_NONE;
+            VkPipelineDepthStencilStateCreateInfo od_ds = dssci;
+            od_ds.depthTestEnable = VK_FALSE;
+            od_ds.depthWriteEnable = VK_FALSE;
+            VkPipelineColorBlendAttachmentState od_cba = cba;
+            od_cba.blendEnable = VK_TRUE;
+            od_cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.colorBlendOp = VK_BLEND_OP_ADD;
+            od_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            VkPipelineColorBlendStateCreateInfo od_cb = cbsci;
+            od_cb.pAttachments = &od_cba;
+            gpci.pRasterizationState = &od_rsci;
+            gpci.pDepthStencilState = &od_ds;
+            gpci.pColorBlendState = &od_cb;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_overdraw_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create PBR overdraw pipeline"));
+            }
+            gpci.pRasterizationState = &rsci;
+            gpci.pDepthStencilState = &dssci;
+            gpci.pColorBlendState = &cbsci;
+        }
     }
 
     // Next-Gen PBR Graphics Pipeline (3 color attachments: HDR, Velocity, Normal/Roughness)
@@ -2074,6 +2118,49 @@ Status Renderer::create_pipelines() {
         if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_nextgen_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Next-Gen PBR graphics pipeline"));
+        }
+
+        if (ctx_.has_fill_mode_non_solid()) {
+            VkPipelineRasterizationStateCreateInfo wf_rsci = rsci;
+            wf_rsci.polygonMode = VK_POLYGON_MODE_LINE;
+            wf_rsci.cullMode = VK_CULL_MODE_NONE;
+            gpci.pRasterizationState = &wf_rsci;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_nextgen_wireframe_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Next-Gen PBR wireframe pipeline"));
+            }
+            gpci.pRasterizationState = &rsci;
+        }
+
+        {
+            VkPipelineRasterizationStateCreateInfo od_rsci = rsci;
+            od_rsci.cullMode = VK_CULL_MODE_NONE;
+            VkPipelineDepthStencilStateCreateInfo od_ds = dssci;
+            od_ds.depthTestEnable = VK_FALSE;
+            od_ds.depthWriteEnable = VK_FALSE;
+            VkPipelineColorBlendAttachmentState od_cbas[3]{};
+            od_cbas[0] = cbas[0];
+            od_cbas[0].blendEnable = VK_TRUE;
+            od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+            od_cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+            od_cbas[1] = od_cbas[0];
+            od_cbas[2] = od_cbas[0];
+            VkPipelineColorBlendStateCreateInfo od_cb = cbsci;
+            od_cb.pAttachments = od_cbas;
+            gpci.pRasterizationState = &od_rsci;
+            gpci.pDepthStencilState = &od_ds;
+            gpci.pColorBlendState = &od_cb;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_nextgen_overdraw_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Next-Gen PBR overdraw pipeline"));
+            }
+            gpci.pRasterizationState = &rsci;
+            gpci.pDepthStencilState = &dssci;
+            gpci.pColorBlendState = &cbsci;
         }
     }
 
@@ -2154,6 +2241,34 @@ Status Renderer::create_pipelines() {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Transparent PBR graphics pipeline"));
         }
+
+        if (ctx_.has_fill_mode_non_solid()) {
+            VkPipelineRasterizationStateCreateInfo tr_wf_rsci = rsci;
+            tr_wf_rsci.polygonMode = VK_POLYGON_MODE_LINE;
+            VkGraphicsPipelineCreateInfo tr_wf_gpci = gpci;
+            tr_wf_gpci.pRasterizationState = &tr_wf_rsci;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &tr_wf_gpci, nullptr, &pbr_transparent_wireframe_pipeline_) != VK_SUCCESS) {
+                pbr_transparent_wireframe_pipeline_ = VK_NULL_HANDLE;
+            }
+        }
+
+        {
+            VkPipelineColorBlendAttachmentState tr_od_cba = cba;
+            tr_od_cba.blendEnable = VK_TRUE;
+            tr_od_cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cba.colorBlendOp = VK_BLEND_OP_ADD;
+            tr_od_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            VkPipelineColorBlendStateCreateInfo tr_od_cbsci = cbsci;
+            tr_od_cbsci.pAttachments = &tr_od_cba;
+            VkGraphicsPipelineCreateInfo tr_od_gpci = gpci;
+            tr_od_gpci.pColorBlendState = &tr_od_cbsci;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &tr_od_gpci, nullptr, &pbr_transparent_overdraw_pipeline_) != VK_SUCCESS) {
+                pbr_transparent_overdraw_pipeline_ = VK_NULL_HANDLE;
+            }
+        }
     }
 
     cleanup_mods();
@@ -2199,8 +2314,18 @@ void Renderer::destroy_pipelines() noexcept {
     destroy_pipe(shadow_pipeline_);
     destroy_pipe(shadow_matrix_pipeline_);
     destroy_pipe(pbr_pipeline_);
+    destroy_pipe(pbr_wireframe_pipeline_);
+    destroy_pipe(pbr_overdraw_pipeline_);
     destroy_pipe(pbr_nextgen_pipeline_);
+    destroy_pipe(pbr_nextgen_wireframe_pipeline_);
+    destroy_pipe(pbr_nextgen_overdraw_pipeline_);
     destroy_pipe(pbr_transparent_pipeline_);
+    destroy_pipe(pbr_transparent_wireframe_pipeline_);
+    destroy_pipe(pbr_transparent_overdraw_pipeline_);
+    destroy_pipe(debug_line_depth_pipeline_);
+    destroy_pipe(debug_line_xray_pipeline_);
+    debug_line_color_fmt_ = VK_FORMAT_UNDEFINED;
+    debug_line_depth_fmt_ = VK_FORMAT_UNDEFINED;
     destroy_pipe(gi_pipeline_);
     destroy_pipe(ssao_pipeline_);
     destroy_pipe(ssao_blur_pipeline_);
@@ -2226,6 +2351,7 @@ void Renderer::destroy_pipelines() noexcept {
     destroy_pl(bloom_down_pipe_layout_);
     destroy_pl(bloom_up_pipe_layout_);
     destroy_pl(tonemap_pipe_layout_);
+    destroy_pl(debug_line_pipe_layout_);
 
     destroy_dsl(cull_set_layout_);
     destroy_dsl(meshlet_cull_set_layout_);
@@ -2477,6 +2603,9 @@ void Renderer::destroy_frame_resources() noexcept {
         ctx_.destroy_buffer(fr.count_buf);
         ctx_.destroy_buffer(fr.count_readback_buf);
         ctx_.destroy_buffer(fr.skinned_desc_staging_buf);
+        ctx_.destroy_buffer(fr.debug_line_vtx_buf);
+        fr.debug_line_vtx_capacity = 0u;
+        fr.submitted_debug_view_mode = rhi::DebugViewMode::Lit;
 
         if (fr.timestamp_pool != VK_NULL_HANDLE && vk.destroy_query_pool) {
             vk.destroy_query_pool(dev, fr.timestamp_pool, nullptr);
@@ -4045,10 +4174,28 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            color_atts[0].clearValue.color.float32[0] = atmo_active ? 0.0f : 0.04f;
-            color_atts[0].clearValue.color.float32[1] = atmo_active ? 0.0f : 0.06f;
-            color_atts[0].clearValue.color.float32[2] = atmo_active ? 0.0f : 0.10f;
-            color_atts[0].clearValue.color.float32[3] = atmo_active ? 0.0f : 1.0f;
+            if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Overdraw ||
+                fr.submitted_debug_view_mode == rhi::DebugViewMode::Depth) {
+                color_atts[0].clearValue.color.float32[0] = 0.0f;
+                color_atts[0].clearValue.color.float32[1] = 0.0f;
+                color_atts[0].clearValue.color.float32[2] = 0.0f;
+                color_atts[0].clearValue.color.float32[3] = 1.0f;
+            } else if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Wireframe) {
+                color_atts[0].clearValue.color.float32[0] = 0.025f;
+                color_atts[0].clearValue.color.float32[1] = 0.032f;
+                color_atts[0].clearValue.color.float32[2] = 0.048f;
+                color_atts[0].clearValue.color.float32[3] = 1.0f;
+            } else if (fr.submitted_debug_view_mode != rhi::DebugViewMode::Lit) {
+                color_atts[0].clearValue.color.float32[0] = 0.03f;
+                color_atts[0].clearValue.color.float32[1] = 0.04f;
+                color_atts[0].clearValue.color.float32[2] = 0.06f;
+                color_atts[0].clearValue.color.float32[3] = 1.0f;
+            } else {
+                color_atts[0].clearValue.color.float32[0] = atmo_active ? 0.0f : 0.04f;
+                color_atts[0].clearValue.color.float32[1] = atmo_active ? 0.0f : 0.06f;
+                color_atts[0].clearValue.color.float32[2] = atmo_active ? 0.0f : 0.10f;
+                color_atts[0].clearValue.color.float32[3] = atmo_active ? 0.0f : 1.0f;
+            }
 
             if (nextgen_pbr) {
                 color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4073,9 +4220,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             depth_att.imageView = depth_img_.view;
             depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            depth_att.storeOp = (nextgen_pbr || config_.enable_particles || atmo_active)
-                ? VK_ATTACHMENT_STORE_OP_STORE
-                : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             depth_att.clearValue.depthStencil = VkClearDepthStencilValue{1.0f, 0};
 
             VkRenderingInfo ri{};
@@ -4088,13 +4233,21 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
 
             vk.cmd_begin_rendering(cmd, &ri);
             if (fr.submitted_opaque_instances > 0) {
+                VkPipeline active_pbr_pipe = nextgen_pbr ? pbr_nextgen_pipeline_ : pbr_pipeline_;
+                if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Overdraw) {
+                    VkPipeline od = nextgen_pbr ? pbr_nextgen_overdraw_pipeline_ : pbr_overdraw_pipeline_;
+                    if (od != VK_NULL_HANDLE) active_pbr_pipe = od;
+                } else if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Wireframe) {
+                    VkPipeline wf = nextgen_pbr ? pbr_nextgen_wireframe_pipeline_ : pbr_wireframe_pipeline_;
+                    if (wf != VK_NULL_HANDLE) active_pbr_pipe = wf;
+                }
                 if (nextgen_pbr) {
-                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_nextgen_pipeline_);
+                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_pbr_pipe);
                     const VkDescriptorSet sets[2] = {fr.pbr_nextgen_set, bindless_tex_set_};
                     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 pbr_nextgen_pipe_layout_, 0, 2, sets, 0, nullptr);
                 } else {
-                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_pipeline_);
+                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, active_pbr_pipe);
                     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 pbr_pipe_layout_, 0, 1, &fr.pbr_set, 0, nullptr);
                 }
@@ -4124,15 +4277,29 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &custom_zero_off);
                 vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
                 uint64_t bound_custom_id = 0u;
-                for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
-                    auto cit = custom_material_pipelines_.find(item.custom_material_id);
-                    if (cit == custom_material_pipelines_.end() || cit->second.pipeline == VK_NULL_HANDLE ||
-                        cit->second.alpha_blend) {
-                        continue;
+                VkPipeline custom_dbg_pipe = VK_NULL_HANDLE;
+                if (fr.submitted_debug_view_mode != rhi::DebugViewMode::Lit) {
+                    custom_dbg_pipe = pbr_nextgen_pipeline_;
+                    if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Overdraw &&
+                        pbr_nextgen_overdraw_pipeline_ != VK_NULL_HANDLE) {
+                        custom_dbg_pipe = pbr_nextgen_overdraw_pipeline_;
+                    } else if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Wireframe &&
+                               pbr_nextgen_wireframe_pipeline_ != VK_NULL_HANDLE) {
+                        custom_dbg_pipe = pbr_nextgen_wireframe_pipeline_;
                     }
-                    if (item.custom_material_id != bound_custom_id) {
-                        vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cit->second.pipeline);
-                        bound_custom_id = item.custom_material_id;
+                    vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, custom_dbg_pipe);
+                }
+                for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
+                    if (custom_dbg_pipe == VK_NULL_HANDLE) {
+                        auto cit = custom_material_pipelines_.find(item.custom_material_id);
+                        if (cit == custom_material_pipelines_.end() || cit->second.pipeline == VK_NULL_HANDLE ||
+                            cit->second.alpha_blend) {
+                            continue;
+                        }
+                        if (item.custom_material_id != bound_custom_id) {
+                            vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cit->second.pipeline);
+                            bound_custom_id = item.custom_material_id;
+                        }
                     }
                     vk.cmd_draw_indexed(cmd, item.index_count, 1u,
                                         item.first_index, item.vertex_offset, item.inst_idx);
@@ -4141,13 +4308,13 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             if (terrain_renderer_.is_initialized()) {
                 terrain_renderer_.record_pbr_draws(
                     cmd, fr.slot_index, fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
-                    hdr_img_.width, hdr_img_.height);
+                    hdr_img_.width, hdr_img_.height, fr.submitted_debug_view_mode);
             }
             if (foliage_renderer_.is_initialized()) {
                 foliage_renderer_.record_pbr_draws(
                     cmd, fr.slot_index, vertex_buf_.buffer, index_buf_.buffer,
                     fr.pbr_nextgen_set, bindless_tex_set_, nextgen_pbr,
-                    hdr_img_.width, hdr_img_.height);
+                    hdr_img_.width, hdr_img_.height, fr.submitted_debug_view_mode);
             }
             if (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized()) {
                 cloth_hair_renderer_.record_hair_draws(
@@ -4347,10 +4514,19 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 const VkDeviceSize zero_off = 0;
                 vk.cmd_bind_vertex_buffers(cmd, 0, 1, &vertex_buf_.buffer, &zero_off);
                 vk.cmd_bind_index_buffer(cmd, index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                const bool dbg_active = (fr.submitted_debug_view_mode != rhi::DebugViewMode::Lit);
+                VkPipeline default_tr_pipe = pbr_transparent_pipeline_;
+                if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Overdraw &&
+                    pbr_transparent_overdraw_pipeline_ != VK_NULL_HANDLE) {
+                    default_tr_pipe = pbr_transparent_overdraw_pipeline_;
+                } else if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Wireframe &&
+                           pbr_transparent_wireframe_pipeline_ != VK_NULL_HANDLE) {
+                    default_tr_pipe = pbr_transparent_wireframe_pipeline_;
+                }
                 VkPipeline bound_pipe = VK_NULL_HANDLE;
                 for (const DirectDrawItem& item : fr.submitted_transparent_draws) {
-                    VkPipeline want_pipe = pbr_transparent_pipeline_;
-                    if (item.custom_material_id != 0u) {
+                    VkPipeline want_pipe = default_tr_pipe;
+                    if (!dbg_active && item.custom_material_id != 0u) {
                         auto cit = custom_material_pipelines_.find(item.custom_material_id);
                         if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE &&
                             cit->second.alpha_blend) {
@@ -4397,7 +4573,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 13);
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 26);
-                particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
+                if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Lit) {
+                    particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
+                }
                 vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 27);
             });
     }
@@ -7748,7 +7926,10 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         legacy_taa_active ? 0.85f : 0.0f,
         (config_.enable_ssr || config_.enable_gi) ? 0.75f : 0.0f
     };
-    ubo.nextgen_flags = ng_mask;
+    const bool hw_wireframe_active =
+        (debug_view_mode_ == rhi::DebugViewMode::Wireframe) &&
+        ((nextgen_pbr ? pbr_nextgen_wireframe_pipeline_ : pbr_wireframe_pipeline_) != VK_NULL_HANDLE);
+    ubo.nextgen_flags = ng_mask | rhi::encode_debug_view_flags(debug_view_mode_, hw_wireframe_active);
     ubo.frame_index = static_cast<uint32_t>(frame_index_);
     ubo.jitter_x = jx;
     ubo.jitter_y = jy;
@@ -7821,7 +8002,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     fr.submitted_instances = inst_count;
     fr.submitted_opaque_instances = opaque_count;
-    fr.submitted_nextgen_mask = ng_mask;
+    fr.submitted_nextgen_mask = ubo.nextgen_flags;
+    fr.submitted_debug_view_mode = debug_view_mode_;
     fr.submitted_sun_cast_shadows = sun_cast_shadows;
     fr.submitted_light_vp = ubo.light_view_proj;
     fr.submitted_jittered_vp = ubo.jittered_view_proj;
@@ -7849,6 +8031,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         atmo_in.enable_atmosphere = atmo_enabled_in_scene;
         atmo_in.enable_clouds = clouds_enabled_in_scene;
         atmo_in.reset_history = cam_cut;
+        atmo_in.debug_view_active = (debug_view_mode_ != rhi::DebugViewMode::Lit);
         atmo_in.atmo_params = atmo_params;
         atmo_in.cloud_params = cloud_params;
         atmo_in.sky_lighting = phys_sky;
@@ -8125,9 +8308,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
-    // M3 / Rank 9 Overlay Hooks + Windowed Blit
+    // M3 / Rank 9 / Rank 16 Debug Line & Overlay Hooks + Windowed Blit
+    const bool has_queued_debug_lines =
+        !queued_debug_depth_verts_.empty() || !queued_debug_xray_verts_.empty();
     if (config_.headless) {
-        if (!overlay_callbacks_.empty()) {
+        if (!overlay_callbacks_.empty() || has_queued_debug_lines) {
             VkImageMemoryBarrier2 bars[2]{};
             uint32_t bar_cnt = 0;
 
@@ -8144,9 +8329,15 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             bars[bar_cnt].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             ++bar_cnt;
 
-            if (depth_state_.layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+            // Always emit explicit depth barrier before debug lines / depth-tested overlays,
+            // even when oldLayout == newLayout == DEPTH_ATTACHMENT_OPTIMAL (e.g. Base PBR),
+            // so LATE_FRAGMENT_TESTS writes synchronize cleanly with EARLY_FRAGMENT_TESTS reads.
+            if (has_queued_debug_lines || !overlay_callbacks_.empty() ||
+                depth_state_.layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
                 bars[bar_cnt].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                bars[bar_cnt].srcStageMask = depth_state_.stage == 0 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : depth_state_.stage;
+                bars[bar_cnt].srcStageMask = depth_state_.stage == 0
+                    ? VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+                    : depth_state_.stage;
                 bars[bar_cnt].srcAccessMask = depth_state_.access;
                 bars[bar_cnt].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                 bars[bar_cnt].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -8176,6 +8367,22 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             };
             fr.submitted_pass_ts_mask |= (1u << 15);
             vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
+            if (has_queued_debug_lines) {
+                (void)render_debug_lines(octx, queued_debug_depth_verts_, queued_debug_xray_verts_, slot);
+                if (!overlay_callbacks_.empty()) {
+                    VkMemoryBarrier2 mb{};
+                    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    VkDependencyInfo dep_mid{};
+                    dep_mid.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_mid.memoryBarrierCount = 1u;
+                    dep_mid.pMemoryBarriers = &mb;
+                    vk.cmd_pipeline_barrier2(fr.cmd, &dep_mid);
+                }
+            }
             for (const OverlayEntry& ov : overlay_callbacks_) {
                 if (ov.cb) {
                     ov.cb(octx, ov.user_data);
@@ -8259,7 +8466,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         };
         ldr_img_.layout = ldr_state_.layout;
 
-        if (!overlay_callbacks_.empty()) {
+        if (!overlay_callbacks_.empty() || has_queued_debug_lines) {
             VkImageMemoryBarrier2 bars[2]{};
             uint32_t bar_cnt = 0;
 
@@ -8276,9 +8483,15 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             bars[bar_cnt].subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             ++bar_cnt;
 
-            if (depth_state_.layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+            // Always emit explicit depth barrier before debug lines / depth-tested overlays,
+            // even when oldLayout == newLayout == DEPTH_ATTACHMENT_OPTIMAL (e.g. Base PBR),
+            // so LATE_FRAGMENT_TESTS writes synchronize cleanly with EARLY_FRAGMENT_TESTS reads.
+            if (has_queued_debug_lines || !overlay_callbacks_.empty() ||
+                depth_state_.layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
                 bars[bar_cnt].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                bars[bar_cnt].srcStageMask = depth_state_.stage == 0 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : depth_state_.stage;
+                bars[bar_cnt].srcStageMask = depth_state_.stage == 0
+                    ? VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+                    : depth_state_.stage;
                 bars[bar_cnt].srcAccessMask = depth_state_.access;
                 bars[bar_cnt].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                 bars[bar_cnt].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -8308,6 +8521,22 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             };
             fr.submitted_pass_ts_mask |= (1u << 15);
             vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
+            if (has_queued_debug_lines) {
+                (void)render_debug_lines(octx, queued_debug_depth_verts_, queued_debug_xray_verts_, slot);
+                if (!overlay_callbacks_.empty()) {
+                    VkMemoryBarrier2 mb{};
+                    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    VkDependencyInfo dep_mid{};
+                    dep_mid.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_mid.memoryBarrierCount = 1u;
+                    dep_mid.pMemoryBarriers = &mb;
+                    vk.cmd_pipeline_barrier2(fr.cmd, &dep_mid);
+                }
+            }
             for (const OverlayEntry& ov : overlay_callbacks_) {
                 if (ov.cb) {
                     ov.cb(octx, ov.user_data);
@@ -9142,8 +9371,324 @@ void Renderer::shutdown() noexcept {
     resolved_shader_dir_.clear();
     resolved_shader_source_ = rhi::ShaderSearchSource::None;
     external_shaders_loaded_ = 0u;
+    queued_debug_depth_verts_.clear();
+    queued_debug_xray_verts_.clear();
+    debug_view_mode_ = rhi::DebugViewMode::Lit;
     clear_overlay_callbacks();
     initialized_ = false;
+}
+
+void Renderer::set_debug_lines(std::span<const rhi::DebugLineVertex> depth_verts,
+                               std::span<const rhi::DebugLineVertex> xray_verts) {
+    queued_debug_depth_verts_.assign(depth_verts.begin(), depth_verts.end());
+    queued_debug_xray_verts_.assign(xray_verts.begin(), xray_verts.end());
+}
+
+Status Renderer::ensure_debug_line_pipelines(VkFormat color_format, VkFormat depth_format) {
+    if (!ctx_.is_initialized() || debug_line_pipe_layout_ == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized for debug lines"));
+    }
+    const bool need_xray = (debug_line_xray_pipeline_ == VK_NULL_HANDLE || debug_line_color_fmt_ != color_format);
+    const bool need_depth = (depth_format != VK_FORMAT_UNDEFINED) &&
+                            (debug_line_depth_pipeline_ == VK_NULL_HANDLE ||
+                             debug_line_color_fmt_ != color_format ||
+                             debug_line_depth_fmt_ != depth_format);
+    if (!need_xray && !need_depth) {
+        return {};
+    }
+
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+
+    VkShaderModule vert_mod = create_shader_module_named(
+        "debug_line.vert.spv", shaders::debug_line_vert_spv, shaders::debug_line_vert_spv_size);
+    VkShaderModule frag_mod = create_shader_module_named(
+        "debug_line.frag.spv", shaders::debug_line_frag_spv, shaders::debug_line_frag_spv_size);
+    if (!vert_mod || !frag_mod) {
+        if (vert_mod) vk.destroy_shader_module(dev, vert_mod, nullptr);
+        if (frag_mod) vk.destroy_shader_module(dev, frag_mod, nullptr);
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create debug_line shader modules"));
+    }
+
+    const VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert_mod, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag_mod, "main", nullptr},
+    };
+
+    const VkVertexInputBindingDescription vbind{0u, sizeof(rhi::DebugLineVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription vattrs[2] = {
+        {0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 0u},
+        {1u, 0u, VK_FORMAT_R32_UINT, 12u},
+    };
+    VkPipelineVertexInputStateCreateInfo visci{};
+    visci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    visci.vertexBindingDescriptionCount = 1u;
+    visci.pVertexBindingDescriptions = &vbind;
+    visci.vertexAttributeDescriptionCount = 2u;
+    visci.pVertexAttributeDescriptions = vattrs;
+
+    VkPipelineInputAssemblyStateCreateInfo iasci{};
+    iasci.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    iasci.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+
+    VkPipelineViewportStateCreateInfo vsci{};
+    vsci.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vsci.viewportCount = 1u;
+    vsci.scissorCount = 1u;
+
+    VkPipelineRasterizationStateCreateInfo rsci{};
+    rsci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rsci.polygonMode = VK_POLYGON_MODE_FILL;
+    rsci.cullMode = VK_CULL_MODE_NONE;
+    rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rsci.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msci{};
+    msci.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendStateCreateInfo cbsci{};
+    cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbsci.attachmentCount = 1u;
+    cbsci.pAttachments = &cba;
+
+    const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dsci{};
+    dsci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dsci.dynamicStateCount = 2u;
+    dsci.pDynamicStates = dyn_states;
+
+    auto cleanup = [&]() noexcept {
+        vk.destroy_shader_module(dev, vert_mod, nullptr);
+        vk.destroy_shader_module(dev, frag_mod, nullptr);
+    };
+
+    if (need_xray) {
+        if (debug_line_xray_pipeline_ != VK_NULL_HANDLE) {
+            vk.device_wait_idle(dev);
+            vk.destroy_pipeline(dev, debug_line_xray_pipeline_, nullptr);
+            debug_line_xray_pipeline_ = VK_NULL_HANDLE;
+        }
+        VkPipelineDepthStencilStateCreateInfo dssci{};
+        dssci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        dssci.depthTestEnable = VK_FALSE;
+        dssci.depthWriteEnable = VK_FALSE;
+
+        VkPipelineRenderingCreateInfo prci{};
+        prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        prci.colorAttachmentCount = 1u;
+        prci.pColorAttachmentFormats = &color_format;
+        prci.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.pNext = &prci;
+        gpci.stageCount = 2u;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &visci;
+        gpci.pInputAssemblyState = &iasci;
+        gpci.pViewportState = &vsci;
+        gpci.pRasterizationState = &rsci;
+        gpci.pMultisampleState = &msci;
+        gpci.pDepthStencilState = &dssci;
+        gpci.pColorBlendState = &cbsci;
+        gpci.pDynamicState = &dsci;
+        gpci.layout = debug_line_pipe_layout_;
+
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1u, &gpci, nullptr, &debug_line_xray_pipeline_) != VK_SUCCESS) {
+            cleanup();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create debug_line X-ray pipeline"));
+        }
+        debug_line_color_fmt_ = color_format;
+    }
+
+    if (need_depth) {
+        if (debug_line_depth_pipeline_ != VK_NULL_HANDLE) {
+            vk.device_wait_idle(dev);
+            vk.destroy_pipeline(dev, debug_line_depth_pipeline_, nullptr);
+            debug_line_depth_pipeline_ = VK_NULL_HANDLE;
+        }
+        VkPipelineDepthStencilStateCreateInfo dssci{};
+        dssci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        dssci.depthTestEnable = VK_TRUE;
+        dssci.depthWriteEnable = VK_FALSE;
+        dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        VkPipelineRenderingCreateInfo prci{};
+        prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        prci.colorAttachmentCount = 1u;
+        prci.pColorAttachmentFormats = &color_format;
+        prci.depthAttachmentFormat = depth_format;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.pNext = &prci;
+        gpci.stageCount = 2u;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &visci;
+        gpci.pInputAssemblyState = &iasci;
+        gpci.pViewportState = &vsci;
+        gpci.pRasterizationState = &rsci;
+        gpci.pMultisampleState = &msci;
+        gpci.pDepthStencilState = &dssci;
+        gpci.pColorBlendState = &cbsci;
+        gpci.pDynamicState = &dsci;
+        gpci.layout = debug_line_pipe_layout_;
+
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1u, &gpci, nullptr, &debug_line_depth_pipeline_) != VK_SUCCESS) {
+            cleanup();
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create debug_line depth pipeline"));
+        }
+        debug_line_color_fmt_ = color_format;
+        debug_line_depth_fmt_ = depth_format;
+    }
+
+    cleanup();
+    return {};
+}
+
+Status Renderer::ensure_debug_line_buffer(FrameResources& fr, size_t min_vertices) {
+    if (min_vertices <= fr.debug_line_vtx_capacity && fr.debug_line_vtx_buf.is_valid()) {
+        return {};
+    }
+    const size_t new_cap = std::max<size_t>(min_vertices, std::max<size_t>(4096u, fr.debug_line_vtx_capacity * 2u));
+    if (fr.debug_line_vtx_buf.is_valid()) {
+        ctx_.destroy_buffer(fr.debug_line_vtx_buf);
+    }
+    auto res = ctx_.create_buffer(
+        static_cast<VkDeviceSize>(new_cap) * sizeof(rhi::DebugLineVertex),
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!res) {
+        fr.debug_line_vtx_capacity = 0u;
+        return std::unexpected(res.error());
+    }
+    fr.debug_line_vtx_buf = *res;
+    fr.debug_line_vtx_capacity = new_cap;
+    return {};
+}
+
+Status Renderer::render_debug_lines(const OverlayRenderContext& ctx,
+                                    std::span<const rhi::DebugLineVertex> depth_verts,
+                                    std::span<const rhi::DebugLineVertex> xray_verts,
+                                    uint32_t frame_slot) {
+    if (!initialized_ || !ctx_.is_initialized() || ctx.cmd == VK_NULL_HANDLE ||
+        ctx.target_view == VK_NULL_HANDLE || ctx.width == 0u || ctx.height == 0u) {
+        return {};
+    }
+    const size_t depth_count = depth_verts.size() & ~size_t{1u};
+    const size_t xray_count = xray_verts.size() & ~size_t{1u};
+    const size_t total_verts = depth_count + xray_count;
+    if (total_verts == 0u) {
+        return {};
+    }
+
+    const bool depth_dims_match =
+        (ctx.depth_view != VK_NULL_HANDLE && ctx.depth_format != VK_FORMAT_UNDEFINED &&
+         depth_img_.width == ctx.width && depth_img_.height == ctx.height);
+
+    if (auto st = ensure_debug_line_pipelines(ctx.color_format, depth_dims_match ? ctx.depth_format : VK_FORMAT_UNDEFINED); !st) {
+        return st;
+    }
+
+    FrameResources& fr = frames_[frame_slot % kMaxFramesInFlight];
+    if (auto st = ensure_debug_line_buffer(fr, total_verts); !st) {
+        return st;
+    }
+
+    auto* dst = static_cast<rhi::DebugLineVertex*>(fr.debug_line_vtx_buf.alloc.mapped);
+    if (depth_count > 0u) {
+        std::memcpy(dst, depth_verts.data(), depth_count * sizeof(rhi::DebugLineVertex));
+    }
+    if (xray_count > 0u) {
+        std::memcpy(dst + depth_count, xray_verts.data(), xray_count * sizeof(rhi::DebugLineVertex));
+    }
+
+    const auto& vk = ctx_.vk();
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(ctx.width), static_cast<float>(ctx.height), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {ctx.width, ctx.height}};
+    const VkDeviceSize zero_off = 0u;
+
+    auto record_bucket = [&](VkPipeline pipe, bool attach_depth, uint32_t first_vert, uint32_t vert_count) {
+        if (pipe == VK_NULL_HANDLE || vert_count == 0u) {
+            return;
+        }
+        VkRenderingAttachmentInfo color_att{};
+        color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color_att.imageView = ctx.target_view;
+        color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingAttachmentInfo depth_att{};
+        if (attach_depth) {
+            depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            depth_att.imageView = ctx.depth_view;
+            depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = VkRect2D{{0, 0}, {ctx.width, ctx.height}};
+        ri.layerCount = 1u;
+        ri.colorAttachmentCount = 1u;
+        ri.pColorAttachments = &color_att;
+        ri.pDepthAttachment = attach_depth ? &depth_att : nullptr;
+
+        vk.cmd_begin_rendering(ctx.cmd, &ri);
+        vk.cmd_bind_pipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vk.cmd_set_viewport(ctx.cmd, 0u, 1u, &vp);
+        vk.cmd_set_scissor(ctx.cmd, 0u, 1u, &sc);
+        vk.cmd_push_constants(ctx.cmd, debug_line_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT,
+                              0u, sizeof(Mat4), &ctx.view_proj);
+        vk.cmd_bind_vertex_buffers(ctx.cmd, 0u, 1u, &fr.debug_line_vtx_buf.buffer, &zero_off);
+        vk.cmd_draw(ctx.cmd, vert_count, 1u, first_vert, 0u);
+        vk.cmd_end_rendering(ctx.cmd);
+    };
+
+    bool drew_depth = false;
+    if (depth_count > 0u) {
+        if (depth_dims_match && debug_line_depth_pipeline_ != VK_NULL_HANDLE) {
+            record_bucket(debug_line_depth_pipeline_, true, 0u, static_cast<uint32_t>(depth_count));
+        } else {
+            record_bucket(debug_line_xray_pipeline_, false, 0u, static_cast<uint32_t>(depth_count));
+        }
+        drew_depth = true;
+    }
+
+    if (xray_count > 0u) {
+        if (drew_depth) {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1u;
+            dep.pMemoryBarriers = &mb;
+            vk.cmd_pipeline_barrier2(ctx.cmd, &dep);
+        }
+        record_bucket(debug_line_xray_pipeline_, false,
+                      static_cast<uint32_t>(depth_count), static_cast<uint32_t>(xray_count));
+    }
+
+    return {};
 }
 
 } // namespace stratum::render

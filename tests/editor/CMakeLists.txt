@@ -11,6 +11,19 @@ target_link_libraries(test_editor_commands
 
 add_test(NAME test_editor_commands COMMAND test_editor_commands)
 
+add_executable(test_debug_draw_cpu
+    test_debug_draw_cpu.cpp
+)
+
+target_compile_features(test_debug_draw_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_debug_draw_cpu
+    PRIVATE
+        stratum_editor_core
+)
+
+add_test(NAME test_debug_draw_cpu COMMAND test_debug_draw_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_editor
         test_editor.cpp

@@ -264,6 +264,7 @@ public:
     [[nodiscard]] bool has_memory_budget() const noexcept { return has_memory_budget_; }
     [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
+    [[nodiscard]] bool has_fill_mode_non_solid() const noexcept { return has_fill_mode_non_solid_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
     [[nodiscard]] bool has_mesh_shader() const noexcept { return has_mesh_shader_; }
     [[nodiscard]] bool has_fragment_stores_and_atomics() const noexcept { return has_fragment_stores_and_atomics_; }
@@ -361,6 +362,7 @@ private:
     bool has_memory_budget_ = false;
     bool has_swapchain_ = false;
     bool has_bindless_textures_ = false;
+    bool has_fill_mode_non_solid_ = false;
     bool has_texture_compression_bc_ = false;
     bool has_mesh_shader_ = false;
     bool has_fragment_stores_and_atomics_ = false;
