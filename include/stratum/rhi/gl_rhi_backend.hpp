@@ -48,9 +48,12 @@ public:
     // Compiles a GLSL 460 Core shader on the live OpenGL driver to validate cross-compiled output.
     [[nodiscard]] Status verify_compile_glsl(ShaderStage stage, std::string_view glsl_source);
 
-    // Invalidates cached GL mesh / texture entries after live asset reload.
+    // Invalidates cached GL mesh / texture entries after live asset reload, or evicts all
+    // entries removed from AssetRegistry cleanly.
     void invalidate_mesh(uint64_t mesh_asset_id) noexcept;
     void invalidate_texture(uint64_t tex_asset_id) noexcept;
+    uint32_t evict_unused_meshes(const assets::AssetRegistry& assets) noexcept;
+    uint32_t evict_unused_textures(const assets::AssetRegistry& assets) noexcept;
 
 private:
     struct GlMesh {

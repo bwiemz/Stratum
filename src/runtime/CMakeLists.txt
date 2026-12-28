@@ -5,6 +5,7 @@ add_library(stratum_runtime_cpu STATIC
     sequence_player.cpp
     simulation_save.cpp
     simulation_session.cpp
+    soak_harness.cpp
     world_streamer.cpp
 )
 

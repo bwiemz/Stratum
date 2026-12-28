@@ -987,6 +987,34 @@ void RayTracingRenderer::invalidate_mesh(uint32_t gpu_mesh_id) noexcept {
     static_blases_[gpu_mesh_id].uncompacted_bytes = 0ULL;
 }
 
+void RayTracingRenderer::truncate_static_blases(size_t new_count) noexcept {
+    if (new_count >= static_blases_.size()) {
+        return;
+    }
+    if (ctx_ && ctx_->is_initialized()) {
+        bool any_valid = false;
+        for (size_t i = new_count; i < static_blases_.size(); ++i) {
+            if (static_blases_[i].blas.is_valid()) {
+                any_valid = true;
+                break;
+            }
+        }
+        if (any_valid) {
+            ctx_->vk().device_wait_idle(ctx_->device());
+            for (size_t i = new_count; i < static_blases_.size(); ++i) {
+                if (static_blases_[i].blas.is_valid()) {
+                    rhi::destroy_acceleration_structure(*ctx_, static_blases_[i].blas);
+                }
+            }
+        }
+    }
+    static_blases_.resize(new_count);
+}
+
+void RayTracingRenderer::reset_static_blases() noexcept {
+    truncate_static_blases(0u);
+}
+
 Status RayTracingRenderer::sync_static_blases(const rhi::GpuBuffer& vertex_buf,
                                               const rhi::GpuBuffer& index_buf,
                                               std::span<const GpuMeshDesc> mesh_descs) {
@@ -1139,24 +1167,33 @@ Status RayTracingRenderer::prepare_frame(uint32_t frame_slot,
                 mdesc = &skinned_mesh_descs[sk_idx];
                 if (mdesc->index_count >= 3u) {
                     DynamicBlasEntry& de = fs.skinned_blases[sk_idx];
-                    const bool needs_alloc =
-                        !de.blas.is_valid() ||
+                    const uint32_t tri_count = mdesc->index_count / 3u;
+                    const bool topo_changed =
                         de.index_offset != mdesc->index_offset ||
                         de.index_count != mdesc->index_count ||
                         de.vertex_offset != mdesc->vertex_offset ||
                         de.vertex_buf_addr != vertex_buf.device_address ||
                         de.index_buf_addr != index_buf.device_address;
+                    const bool needs_alloc =
+                        !de.blas.is_valid() ||
+                        !de.blas.allow_update ||
+                        tri_count > de.blas.max_primitives;
                     const rhi::RtBlasBuildDesc desc = make_mesh_blas_desc(vertex_buf, index_buf, *mdesc, true, false);
                     if (needs_alloc) {
                         if (auto ast = rhi::allocate_blas(*ctx_, desc, de.blas); !ast) {
                             return ast;
                         }
+                        de.built_once = false;
+                    } else if (topo_changed) {
+                        // Reuse existing VkAccelerationStructureKHR storage; perform a fresh BUILD_KHR.
+                        de.built_once = false;
+                    }
+                    if (needs_alloc || topo_changed) {
                         de.index_offset = mdesc->index_offset;
                         de.index_count = mdesc->index_count;
                         de.vertex_offset = mdesc->vertex_offset;
                         de.vertex_buf_addr = vertex_buf.device_address;
                         de.index_buf_addr = index_buf.device_address;
-                        de.built_once = false;
                     }
                     const bool is_upd = de.built_once && de.blas.allow_update;
                     max_blas_scratch_need = std::max(max_blas_scratch_need,

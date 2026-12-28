@@ -434,6 +434,7 @@ public:
                                                       std::span<const uint32_t> spv_words,
                                                       bool alpha_blend = false);
     void unregister_custom_material(uint64_t material_id) noexcept;
+    void prune_custom_materials(std::span<const uint64_t> keep_ids) noexcept;
     void clear_custom_materials() noexcept;
     [[nodiscard]] bool has_custom_material(uint64_t material_id) const noexcept {
         return custom_material_pipelines_.contains(material_id);
@@ -460,9 +461,10 @@ public:
     void remove_overlay_callback(uint32_t handle) noexcept;
     void clear_overlay_callbacks() noexcept;
 
-    // Rank 3: GPU texture lifecycle — evict textures removed from AssetRegistry & recycle
-    // bindless slots cleanly, or invalidate a single texture/mesh for live reimport.
+    // Rank 3 / Rank 8: GPU resource lifecycle — evict textures/meshes removed from AssetRegistry &
+    // recycle bindless slots / compact the GPU mesh pool cleanly, or invalidate a single asset.
     uint32_t evict_unused_textures(const assets::AssetRegistry& assets);
+    uint32_t evict_unused_meshes(const assets::AssetRegistry& assets);
     bool invalidate_texture(uint64_t texture_asset_id);
     bool invalidate_mesh(uint64_t mesh_asset_id);
     [[nodiscard]] size_t uploaded_texture_count() const noexcept { return asset_to_bindless_slot_.size(); }
@@ -851,6 +853,7 @@ private:
     std::vector<GpuMaterialData> cpu_materials_;
     FrameLightingExtract lighting_extract_{};
     std::unordered_map<uint64_t, std::array<float, 12>> prev_entity_models_;
+    std::unordered_map<uint64_t, std::array<float, 12>> next_entity_models_;
     Mat4 prev_view_proj_{Mat4::identity()};
     bool has_prev_frame_ = false;
 

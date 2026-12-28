@@ -274,6 +274,7 @@ private:
     VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_struct_props_{};
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_pipeline_props_{};
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer immediate_cmd_ = VK_NULL_HANDLE;
     VkFence immediate_fence_ = VK_NULL_HANDLE;
     GpuAllocator allocator_{};
     bool has_memory_budget_ = false;

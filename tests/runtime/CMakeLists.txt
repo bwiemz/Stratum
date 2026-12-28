@@ -30,6 +30,26 @@ target_compile_definitions(test_simulation_parity
 
 add_test(NAME test_simulation_parity COMMAND test_simulation_parity)
 
+add_executable(test_soak_stability
+    test_soak_stability.cpp
+)
+
+target_compile_features(test_soak_stability PRIVATE cxx_std_23)
+
+target_link_libraries(test_soak_stability
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_rhi_core
+)
+
+target_compile_definitions(test_soak_stability
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+)
+
+add_test(NAME test_soak_stability COMMAND test_soak_stability)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_runtime
         test_runtime.cpp

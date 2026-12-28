@@ -14,11 +14,14 @@
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/test/soak_harness.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -31,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -67,6 +71,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  bench [options]                        Run in-process engine benchmarks\n"
         "      [--scene empty|dense|physics|nextgen|all] [--frames N] [--warmup W]\n"
         "      [--width W] [--height H] [--json <path>]\n"
+        "  soak --scene <path> [options]          Run long-duration stability & memory leak soak\n"
+        "      [--frames N] [--warmup W] [--backend auto|vulkan|opengl|software] [--p3-all]\n"
+        "      [--max-rss-growth-mb M] [--max-rss-slope-kb-per-1k K] [--json <path|->]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
@@ -129,6 +136,30 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  --max-mem-ratio <R>                         Max RSS/VRAM ratio (default: 1.25)\n"
         "  --max-regression-pct <P>                    Max regression percent for frame & mem\n"
         "  -h, --help                                  Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+void print_soak_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s soak --scene <scene.stscene> [options]\n"
+        "  --scene <path>                   Scene .stscene file to soak (also accepts positional path)\n"
+        "  --partition <path>               Optional .stpartition manifest (auto-discovered if present)\n"
+        "  --frames <N>                     Total frames to execute (default: 600)\n"
+        "  --warmup <W>                     Warmup frames before stability sampling (default: 150)\n"
+        "  --sample-interval <S>            Memory/VRAM sample cadence in frames (default: 25)\n"
+        "  --width <W>                      Offscreen render width (default: 320)\n"
+        "  --height <H>                     Offscreen render height (default: 180)\n"
+        "  --backend <name>                 auto|vulkan|opengl|software (default: auto)\n"
+        "  --p3-all                         Enable full P3 GPU stack (DDGI+VGeo+VT+RT+Upscale+Cloth/Hair+Clouds)\n"
+        "  --max-rss-growth-mb <M>          Max post-warmup RSS growth in MiB (default: 32.0)\n"
+        "  --max-rss-slope-kb-per-1k <K>    Max post-warmup RSS slope in KiB/1k frames (default: 4096.0)\n"
+        "  --max-tracked-growth-kb <K>      Max post-warmup tracked memory growth in KiB (default: 256.0)\n"
+        "  --max-tag-growth-kb <K>          Max per-MemoryTag growth in KiB (default: 256.0)\n"
+        "  --max-vram-growth-mb <M>         Max post-warmup GPU VRAM growth in MiB (default: 16.0)\n"
+        "  --json <path|->                  Write JSON stability report to <path>, or '-' for stdout\n"
+        "  --plugin <path>                  Load Stratum plugin shared library (repeatable)\n"
+        "  --no-auto-plugins                Disable automatic sibling project plugin discovery\n"
+        "  -h, --help                       Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -1287,6 +1318,470 @@ int cmd_server(int argc, char** argv) {
     return 0;
 }
 
+std::vector<std::filesystem::path> discover_soak_project_plugins(const std::filesystem::path& scene_path) {
+    std::vector<std::filesystem::path> found;
+    if (scene_path.empty()) return found;
+    std::error_code ec;
+    const std::filesystem::path abs_scene = std::filesystem::weakly_canonical(scene_path, ec);
+    const std::filesystem::path sdir = (!ec ? abs_scene : scene_path).parent_path();
+    const std::filesystem::path pdir = sdir.parent_path();
+    const std::string ext(stratum::core::os_shared_library_extension());
+
+    auto scan_dir = [&](const std::filesystem::path& dir) {
+        std::error_code lec;
+        if (dir.empty() || !std::filesystem::is_directory(dir, lec)) return;
+        std::vector<std::filesystem::path> hits;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, lec)) {
+            if (!entry.is_regular_file(lec)) continue;
+            if (entry.path().extension() == ext) {
+                hits.push_back(entry.path());
+            }
+        }
+        std::sort(hits.begin(), hits.end());
+        for (const auto& h : hits) {
+            if (std::find(found.begin(), found.end(), h) == found.end()) {
+                found.push_back(h);
+            }
+        }
+    };
+
+    scan_dir(sdir / "plugins");
+    scan_dir(pdir / "plugins");
+
+    if (found.empty() && !pdir.empty()) {
+        const std::filesystem::path self_exe = stratum::core::os_executable_path();
+        if (!self_exe.empty() && self_exe.has_parent_path()) {
+            const std::filesystem::path build_root = self_exe.parent_path().parent_path().parent_path();
+            const std::string proj_name = pdir.filename().string();
+            if (!proj_name.empty()) {
+                scan_dir(build_root / "samples" / proj_name / "plugins");
+            }
+        }
+    }
+    return found;
+}
+
+int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    stratum::test::SoakConfig cfg{};
+    cfg.frames = 600u;
+    cfg.warmup_frames = 150u;
+    cfg.sample_interval = 25u;
+    cfg.plugin_paths = global_plugins;
+
+    uint32_t width = 320u;
+    uint32_t height = 180u;
+    stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    bool p3_all = false;
+    bool no_auto_plugins = false;
+    bool warmup_explicit = false;
+    std::string json_out;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_soak_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.scene_path = v;
+        } else if (arg == "--partition") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.partition_path = v;
+        } else if (arg == "--frames") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.frames) || cfg.frames == 0u) {
+                std::fprintf(stderr, "Invalid --frames value\n");
+                return 2;
+            }
+        } else if (arg == "--warmup") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.warmup_frames)) {
+                std::fprintf(stderr, "Invalid --warmup value\n");
+                return 2;
+            }
+            warmup_explicit = true;
+        } else if (arg == "--sample-interval") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.sample_interval) || cfg.sample_interval == 0u) {
+                std::fprintf(stderr, "Invalid --sample-interval value\n");
+                return 2;
+            }
+        } else if (arg == "--width") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, width) || width == 0u) {
+                std::fprintf(stderr, "Invalid --width value\n");
+                return 2;
+            }
+        } else if (arg == "--height") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, height) || height == 0u) {
+                std::fprintf(stderr, "Invalid --height value\n");
+                return 2;
+            }
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
+                return 2;
+            }
+        } else if (arg == "--p3-all") {
+            p3_all = true;
+        } else if (arg == "--no-auto-plugins") {
+            no_auto_plugins = true;
+        } else if (arg == "--max-rss-growth-mb") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, cfg.max_rss_growth_mb) || cfg.max_rss_growth_mb < 0.0) {
+                std::fprintf(stderr, "Invalid --max-rss-growth-mb value\n");
+                return 2;
+            }
+        } else if (arg == "--max-rss-slope-kb-per-1k") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, cfg.max_rss_slope_kb_per_1k) || cfg.max_rss_slope_kb_per_1k < 0.0) {
+                std::fprintf(stderr, "Invalid --max-rss-slope-kb-per-1k value\n");
+                return 2;
+            }
+        } else if (arg == "--max-tracked-growth-kb") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, cfg.max_tracked_growth_kb) || cfg.max_tracked_growth_kb < 0.0) {
+                std::fprintf(stderr, "Invalid --max-tracked-growth-kb value\n");
+                return 2;
+            }
+        } else if (arg == "--max-tag-growth-kb") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, cfg.max_tag_growth_kb) || cfg.max_tag_growth_kb < 0.0) {
+                std::fprintf(stderr, "Invalid --max-tag-growth-kb value\n");
+                return 2;
+            }
+        } else if (arg == "--max-vram-growth-mb") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, cfg.max_vram_growth_mb) || cfg.max_vram_growth_mb < 0.0) {
+                std::fprintf(stderr, "Invalid --max-vram-growth-mb value\n");
+                return 2;
+            }
+        } else if (arg == "--json") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            json_out = v;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.plugin_paths.emplace_back(v);
+        } else if (!arg.starts_with("-") && cfg.scene_path.empty()) {
+            cfg.scene_path = arg;
+        } else {
+            std::fprintf(stderr, "Unknown soak option: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_soak_usage(stderr, argv0);
+            return 2;
+        }
+    }
+
+    if (cfg.scene_path.empty()) {
+        std::fprintf(stderr, "Missing required --scene <path>\n");
+        print_soak_usage(stderr, argv0);
+        return 2;
+    }
+
+    if (cfg.frames < 2u) {
+        std::fprintf(stderr, "Invalid --frames value: must be >= 2 (got %u)\n", cfg.frames);
+        return 2;
+    }
+    if (warmup_explicit && cfg.warmup_frames >= cfg.frames) {
+        std::fprintf(stderr, "Invalid --warmup value: must be < --frames (got warmup=%u, frames=%u)\n",
+                     cfg.warmup_frames, cfg.frames);
+        return 2;
+    }
+
+    const bool json_to_stdout = (json_out == "-");
+    if (json_to_stdout) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    if (!warmup_explicit && cfg.warmup_frames >= cfg.frames) {
+        cfg.warmup_frames = cfg.frames / 4u;
+    }
+    if (cfg.plugin_paths.empty() && !no_auto_plugins) {
+        cfg.plugin_paths = discover_soak_project_plugins(cfg.scene_path);
+    }
+
+    // Scale & bound churn intervals cleanly so every category runs repeatedly without unbounded gaps
+    cfg.save_restore_interval = std::clamp<uint32_t>(cfg.frames / 4u, 50u, 250u);
+    cfg.scene_reload_interval = std::clamp<uint32_t>(cfg.frames / 3u, 75u, 400u);
+    cfg.asset_evict_interval = std::clamp<uint32_t>(cfg.frames / 5u, 40u, 100u);
+    cfg.gpu_churn_interval = std::clamp<uint32_t>(cfg.frames / 5u, 40u, 120u);
+
+    stratum::test::SoakReport rep{};
+
+    if (backend == stratum::rhi::RhiBackendKind::Software) {
+        cfg.backend_name = "software";
+        cfg.check_vram = false;
+
+        stratum::rhi::SoftwareRhiBackend sw_rhi;
+        stratum::rhi::RhiDeviceConfig sw_cfg{};
+        sw_cfg.preferred_backend = stratum::rhi::RhiBackendKind::Software;
+        sw_cfg.headless = true;
+        sw_cfg.width = width;
+        sw_cfg.height = height;
+        sw_cfg.shadow_map_size = 256u;
+        if (auto st = sw_rhi.init(sw_cfg); !st) {
+            std::fprintf(stderr, "Software RHI init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+
+        stratum::test::SoakHostHooks hooks{};
+        hooks.on_after_step = [&](stratum::runtime::SimulationSession& sim, uint32_t f) -> stratum::Status {
+            if ((f % 15u) == 0u || f + 1u == cfg.frames) {
+                auto rres = sw_rhi.render_world(sim.world(), sim.assets());
+                if (!rres) return std::unexpected(rres.error());
+            }
+            return {};
+        };
+        hooks.on_shutdown = [&]() { sw_rhi.shutdown(); };
+
+        auto res = stratum::test::run_cpu_soak(cfg, std::move(hooks));
+        sw_rhi.shutdown();
+        if (!res) {
+            std::fprintf(stderr, "Soak failed: %s\n", res.error().message.c_str());
+            return 1;
+        }
+        rep = std::move(*res);
+    } else {
+        cfg.backend_name = (backend == stratum::rhi::RhiBackendKind::Auto)
+            ? std::string("vulkan")
+            : std::string(stratum::rhi::to_string(backend));
+        cfg.check_vram = (backend == stratum::rhi::RhiBackendKind::Auto ||
+                          backend == stratum::rhi::RhiBackendKind::Vulkan);
+
+        stratum::test::SoakAnalyzer analyzer;
+        analyzer.begin(cfg);
+        std::string run_error;
+
+        {
+            stratum::runtime::EngineRuntime rt;
+            stratum::runtime::RuntimeConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.enable_renderer = true;
+            rcfg.backend = backend;
+            rcfg.width = width;
+            rcfg.height = height;
+            rcfg.nextgen = p3_all;
+            if (p3_all) {
+                rcfg.enable_ddgi = true;
+                rcfg.enable_virtual_geometry = true;
+                rcfg.prefer_mesh_shaders = true;
+                rcfg.enable_virtual_texturing = true;
+                rcfg.enable_ray_tracing = true;
+                rcfg.rt_shadows = true;
+                rcfg.rt_reflections = true;
+                rcfg.rt_gi = true;
+                rcfg.enable_upscaling = true;
+                rcfg.upscaler_backend = stratum::render::UpscalerBackend::Auto;
+                rcfg.upscaler_quality = stratum::render::UpscalerQuality::Quality;
+                rcfg.enable_cloth_hair = true;
+                rcfg.enable_atmosphere = true;
+                rcfg.enable_volumetric_clouds = true;
+            } else {
+                rcfg.enable_cloth_hair = cfg.enable_cloth_hair_churn;
+            }
+            rcfg.enable_audio = true;
+            rcfg.headless_audio = true;
+            rcfg.enable_animation = true;
+            rcfg.enable_ai = true;
+            rcfg.enable_scripts = true;
+            rcfg.enable_particles = true;
+            rcfg.enable_ui = cfg.enable_ui_churn;
+            rcfg.enable_job_system = true;
+            rcfg.auto_step_character_controllers = true;
+            rcfg.auto_step_crowd = true;
+            rcfg.defer_input_begin_frame = true;
+            rcfg.plugin_paths = cfg.plugin_paths;
+            rcfg.scene_path = cfg.scene_path;
+
+            if (auto st = rt.init(rcfg); !st) {
+                std::fprintf(stderr, "Soak runtime init failed: %s\n", st.error().message.c_str());
+                return 1;
+            }
+            rt.set_rng_seed(0x50A4C110ULL);
+            if (rt.renderer().is_initialized()) {
+                cfg.backend_name = std::string(rt.renderer().active_backend_name());
+                cfg.check_vram = (rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Vulkan);
+                analyzer.begin(cfg);
+            }
+
+            stratum::test::SoakHostHooks hooks{};
+            hooks.capture_save = [&]() { return rt.capture_save_data({}); };
+            hooks.apply_save = [&](const stratum::scene::SaveGameData& s) { return rt.apply_save_data(s); };
+            hooks.reload_scene = [&](const std::filesystem::path& sp, stratum::runtime::SceneTransitionMode m) {
+                return rt.load_scene_transactional(sp, m);
+            };
+            hooks.on_assets_evicted = [&](const stratum::assets::AssetRegistry& reg) {
+                if (rt.renderer().is_initialized()) {
+                    (void)rt.renderer().evict_unused_textures(reg);
+                    (void)rt.renderer().evict_unused_meshes(reg);
+                }
+            };
+            bool in_alt_gpu_config = false;
+            auto restore_baseline_gpu_config = [&]() -> stratum::Status {
+                if (!in_alt_gpu_config || !rt.renderer().is_initialized()) return {};
+                stratum::render::RendererConfig base_cfg = rt.renderer().config();
+                base_cfg.width = width;
+                base_cfg.height = height;
+                if (base_cfg.enable_upscaling) {
+                    base_cfg.upscaler_quality = stratum::render::UpscalerQuality::Quality;
+                }
+                if (auto st = rt.renderer().set_config(base_cfg); !st) return st;
+                in_alt_gpu_config = false;
+                return {};
+            };
+            hooks.on_gpu_churn = [&](uint32_t /*cycle*/) -> stratum::Status {
+                if (!rt.renderer().is_initialized()) return {};
+                stratum::render::RendererConfig next_cfg = rt.renderer().config();
+                in_alt_gpu_config = !in_alt_gpu_config;
+                next_cfg.width = in_alt_gpu_config ? std::max(160u, (width * 3u) / 2u) : width;
+                next_cfg.height = in_alt_gpu_config ? std::max(90u, (height * 3u) / 2u) : height;
+                if (next_cfg.enable_upscaling) {
+                    next_cfg.upscaler_quality = in_alt_gpu_config
+                        ? stratum::render::UpscalerQuality::Balanced
+                        : stratum::render::UpscalerQuality::Quality;
+                }
+                return rt.renderer().set_config(next_cfg);
+            };
+
+            stratum::test::SoakChurnDriver driver;
+            if (auto dst = driver.attach(rt.sim_session(), cfg, hooks); !dst) {
+                run_error = "SoakChurnDriver attach failed: " + dst.error().message;
+            } else {
+                const uint32_t sample_every = std::max(1u, cfg.sample_interval);
+                const uint32_t warmup_churn_1 = (cfg.warmup_frames > 4u) ? (cfg.warmup_frames / 4u) : 0u;
+                const uint32_t warmup_churn_2 = (cfg.warmup_frames > 4u) ? (cfg.warmup_frames / 2u) : 0u;
+                const uint32_t warmup_gpu_3 = (cfg.warmup_frames > 4u) ? ((3u * cfg.warmup_frames) / 4u) : 0u;
+
+                for (uint32_t f = 0u; f < cfg.frames; ++f) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const bool at_warmup_boundary = (f == cfg.warmup_frames);
+                    const bool at_interval = (f > cfg.warmup_frames) && (((f - cfg.warmup_frames) % sample_every) == 0u);
+                    const bool at_final = (f + 1u == cfg.frames);
+                    const bool is_sample_frame = at_warmup_boundary || at_interval || at_final;
+
+                    const bool force_warmup = (cfg.warmup_frames > 4u && (f == warmup_churn_1 || f == warmup_churn_2));
+                    if (auto cst = driver.run_frame_churn(f, force_warmup); !cst) {
+                        run_error = "Soak churn failed at frame " + std::to_string(f) + ": " + cst.error().message;
+                        break;
+                    }
+                    if (cfg.warmup_frames > 4u && f == warmup_gpu_3 && hooks.on_gpu_churn) {
+                        // Complete an extra resize round-trip during warmup so Vulkan driver page pools stabilize
+                        if (auto gst = hooks.on_gpu_churn(0u); !gst) {
+                            run_error = "Soak warmup GPU churn failed: " + gst.error().message;
+                            break;
+                        }
+                    }
+                    if ((is_sample_frame || (cfg.warmup_frames > 4u && f == warmup_gpu_3 + 2u)) && in_alt_gpu_config) {
+                        if (auto rst = restore_baseline_gpu_config(); !rst) {
+                            run_error = "Soak baseline GPU restore failed at frame " + std::to_string(f) + ": " + rst.error().message;
+                            break;
+                        }
+                    }
+                    if (auto sres = rt.step_frame(cfg.fixed_dt); !sres) {
+                        run_error = "Soak step_frame failed at frame " + std::to_string(f) + ": " + sres.error().message;
+                        break;
+                    }
+                    if (cfg.nan_audit_interval > 0u &&
+                        ((f % cfg.nan_audit_interval) == 0u || f + 1u == cfg.frames)) {
+                        analyzer.add_nan_count(driver.audit_finite());
+                    }
+                    const auto t1 = std::chrono::steady_clock::now();
+                    analyzer.record_frame_time_ms(
+                        f, std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+                    if (is_sample_frame) {
+                        driver.cleanup_transient_state();
+                        uint64_t vu = 0ULL;
+                        uint64_t vp = 0ULL;
+                        if (rt.renderer().is_initialized()) {
+                            stratum::render::FrameStats fs_read{};
+                            (void)rt.flush_and_readback_stats(fs_read);
+                            const auto vs = rt.renderer().vram_stats();
+                            vu = vs.tracked_used_bytes;
+                            vp = vs.tracked_peak_bytes;
+                        }
+                        analyzer.record_sample(
+                            f, static_cast<uint32_t>(rt.world().alive_count()), vu, vp);
+                    }
+                }
+                analyzer.set_churn_counts(driver.counts());
+                driver.detach();
+            }
+            rt.shutdown();
+        }
+
+        if (!run_error.empty()) {
+            analyzer.add_violation(run_error);
+        }
+        rep = analyzer.finalize(stratum::MemoryTracker::total_live_bytes());
+    }
+
+    if (json_to_stdout) {
+        const std::string payload = stratum::test::format_soak_report_json(rep, 2);
+        std::fwrite(payload.data(), 1u, payload.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    } else {
+        if (!json_out.empty()) {
+            if (auto wst = stratum::test::write_soak_report_json(json_out, rep); !wst) {
+                std::fprintf(stderr, "Failed writing soak report JSON: %s\n", wst.error().message.c_str());
+                return 1;
+            }
+        }
+        std::printf(
+            "StratumSoak | scene=%s | backend=%s | frames=%u (warmup=%u) | "
+            "rss=%.2f->%.2fMB (growth=%.2fMB, slope=%.2fKiB/1k) | "
+            "tracked=%.1f->%.1fKiB (slope=%.2fKiB/1k) | vram=%.2f->%.2fMB | "
+            "frame_ms avg=%.3f p95=%.3f p99=%.3f max=%.3f | nan=%llu | "
+            "leaked=%llu | status=%s\n",
+            rep.scene.c_str(),
+            rep.backend.c_str(),
+            rep.frames,
+            rep.warmup_frames,
+            rep.warmup_rss_mb,
+            rep.final_rss_mb,
+            rep.rss_growth_mb,
+            rep.rss_slope_kb_per_1k_frames,
+            rep.warmup_tracked_kb,
+            rep.final_tracked_kb,
+            rep.tracked_slope_kb_per_1k_frames,
+            rep.warmup_vram_mb,
+            rep.final_vram_mb,
+            rep.avg_frame_ms,
+            rep.p95_frame_ms,
+            rep.p99_frame_ms,
+            rep.max_frame_ms,
+            static_cast<unsigned long long>(rep.nan_count),
+            static_cast<unsigned long long>(rep.leaked_bytes_after_teardown),
+            rep.passed ? "PASS" : "FAIL");
+    }
+
+    if (!rep.passed) {
+        std::fprintf(stderr, "StratumSoak FAILED (%zu violations):\n", rep.violations.size());
+        for (const std::string& v : rep.violations) {
+            std::fprintf(stderr, "  [FAIL] %s\n", v.c_str());
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int cmd_info(int argc, char** argv) {
     bool json_out = false;
     bool backends_only = false;
@@ -1466,6 +1961,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "bench") {
         return cmd_bench(sub_argc, sub_argv);
+    }
+
+    if (cmd == "soak") {
+        return cmd_soak(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "mcp") {

@@ -202,7 +202,14 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
         renderer_.reset_upscaler_history();
         renderer_.reset_cloth_hair();
         renderer_.reset_atmosphere_history();
-        renderer_.clear_custom_materials();
+        std::vector<uint64_t> keep_mat_ids;
+        keep_mat_ids.reserve(staged.custom_materials.size());
+        for (const auto& sm : staged.custom_materials) {
+            if (!sm.spv_words.empty()) {
+                keep_mat_ids.push_back(sm.material_id);
+            }
+        }
+        renderer_.prune_custom_materials(keep_mat_ids);
     } else if (renderer_.is_initialized()) {
         renderer_.reset_cloth_hair();
     }

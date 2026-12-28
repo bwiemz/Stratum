@@ -863,6 +863,50 @@ void GlRhiBackend::invalidate_texture(uint64_t tex_asset_id) noexcept {
     textures_.erase(it);
 }
 
+uint32_t GlRhiBackend::evict_unused_meshes(const assets::AssetRegistry& assets) noexcept {
+    if (!initialized_ || meshes_.empty()) return 0u;
+    std::vector<uint64_t> dead;
+    for (const auto& [id, _] : meshes_) {
+        if (assets.get_mesh(id) == nullptr) {
+            dead.push_back(id);
+        }
+    }
+    if (dead.empty()) return 0u;
+    const bool ctx_ok = make_context_current();
+    for (uint64_t id : dead) {
+        auto it = meshes_.find(id);
+        if (it == meshes_.end()) continue;
+        if (ctx_ok) {
+            if (it->second.vao) gl_.delete_vertex_arrays(1, &it->second.vao);
+            if (it->second.vbo) gl_.delete_buffers(1, &it->second.vbo);
+            if (it->second.ebo) gl_.delete_buffers(1, &it->second.ebo);
+        }
+        meshes_.erase(it);
+    }
+    return static_cast<uint32_t>(dead.size());
+}
+
+uint32_t GlRhiBackend::evict_unused_textures(const assets::AssetRegistry& assets) noexcept {
+    if (!initialized_ || textures_.empty()) return 0u;
+    std::vector<uint64_t> dead;
+    for (const auto& [id, _] : textures_) {
+        if (assets.get_texture(id) == nullptr) {
+            dead.push_back(id);
+        }
+    }
+    if (dead.empty()) return 0u;
+    const bool ctx_ok = make_context_current();
+    for (uint64_t id : dead) {
+        auto it = textures_.find(id);
+        if (it == textures_.end()) continue;
+        if (ctx_ok && it->second != 0u) {
+            gl_.delete_textures(1, &it->second);
+        }
+        textures_.erase(it);
+    }
+    return static_cast<uint32_t>(dead.size());
+}
+
 const GlRhiBackend::GlMesh* GlRhiBackend::ensure_mesh(
     uint64_t mesh_id,
     const assets::AssetRegistry& assets) {

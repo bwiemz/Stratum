@@ -973,6 +973,16 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                                           "vkCreateCommandPool(immediate) failed: " + vk_err_str(r)));
     }
 
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = immediate_pool_;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if (const VkResult r = vk_.allocate_command_buffers(device_, &cbai, &immediate_cmd_); r != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "vkAllocateCommandBuffers(immediate) failed: " + vk_err_str(r)));
+    }
+
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (const VkResult r = vk_.create_fence(device_, &fci, nullptr, &immediate_fence_); r != VK_SUCCESS) {
@@ -1013,6 +1023,7 @@ void VkContext::shutdown() noexcept {
         if (immediate_pool_ != VK_NULL_HANDLE && vk_.destroy_command_pool) {
             vk_.destroy_command_pool(device_, immediate_pool_, nullptr);
             immediate_pool_ = VK_NULL_HANDLE;
+            immediate_cmd_ = VK_NULL_HANDLE;
         }
         allocator_.shutdown();
         if (vk_.destroy_device) {
@@ -1507,24 +1518,14 @@ void VkContext::destroy_image(GpuImage& img) noexcept {
 }
 
 Status VkContext::immediate_submit(const std::function<void(VkCommandBuffer)>& fn) {
-    if (!device_ || !immediate_pool_ || !immediate_fence_) {
+    if (!device_ || !immediate_pool_ || !immediate_cmd_ || !immediate_fence_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "VkContext not initialized"));
     }
 
     vk_.reset_fences(device_, 1, &immediate_fence_);
     vk_.reset_command_pool(device_, immediate_pool_, 0);
 
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = immediate_pool_;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (const VkResult r = vk_.allocate_command_buffers(device_, &cbai, &cmd); r != VK_SUCCESS) {
-        return std::unexpected(make_error(ErrorCode::VulkanError,
-                                          "vkAllocateCommandBuffers(immediate) failed: " + vk_err_str(r)));
-    }
+    VkCommandBuffer cmd = immediate_cmd_;
 
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;

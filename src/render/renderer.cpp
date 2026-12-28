@@ -5169,6 +5169,16 @@ uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
     if (!initialized_) {
         return 0u;
     }
+    if (alt_backend_) {
+#if defined(STRATUM_ENABLE_OPENGL)
+        if (active_backend_ == rhi::RhiBackendKind::OpenGL) {
+            return static_cast<rhi::GlRhiBackend*>(alt_backend_.get())->evict_unused_textures(assets);
+        }
+#else
+        (void)assets;
+#endif
+        return 0u;
+    }
 
     std::vector<std::pair<uint64_t, uint32_t>> to_evict;
     for (const auto& [asset_id, slot_idx] : asset_to_bindless_slot_) {
@@ -5215,6 +5225,109 @@ uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
         free_bindless_slots_.push_back(slot_idx);
         asset_to_bindless_slot_.erase(asset_id);
     }
+
+    return static_cast<uint32_t>(to_evict.size());
+}
+
+uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
+    if (!initialized_) {
+        return 0u;
+    }
+    if (alt_backend_) {
+#if defined(STRATUM_ENABLE_OPENGL)
+        if (active_backend_ == rhi::RhiBackendKind::OpenGL) {
+            return static_cast<rhi::GlRhiBackend*>(alt_backend_.get())->evict_unused_meshes(assets);
+        }
+#else
+        (void)assets;
+#endif
+        return 0u;
+    }
+
+    std::vector<uint64_t> to_evict;
+    uint32_t max_live_gpu_id = 0u;
+    size_t live_count = 0u;
+    for (const auto& [asset_id, gpu_id] : asset_to_gpu_mesh_) {
+        if (assets.get_mesh(asset_id) == nullptr) {
+            to_evict.push_back(asset_id);
+        } else {
+            ++live_count;
+            max_live_gpu_id = std::max(max_live_gpu_id, gpu_id + 1u);
+        }
+    }
+    if (to_evict.empty()) {
+        return 0u;
+    }
+
+    if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
+
+    if (vgeo_renderer_.is_initialized()) {
+        for (uint64_t id : to_evict) {
+            (void)vgeo_renderer_.invalidate_mesh(id);
+        }
+    }
+
+    // Fast path: if all evicted meshes form a contiguous suffix [live_count .. N-1]
+    // (common for transient procedural/cloth meshes), pop only the tail so static
+    // scene meshes & their compacted RT BLASes are never destroyed or rebuilt!
+    if (live_count == static_cast<size_t>(max_live_gpu_id) && live_count < cpu_mesh_descs_.size()) {
+        for (uint64_t id : to_evict) {
+            asset_to_gpu_mesh_.erase(id);
+        }
+        const size_t new_vtx = (live_count == 0u)
+            ? 0u
+            : static_cast<size_t>(std::max<int32_t>(0, cpu_mesh_descs_[live_count].vertex_offset));
+        size_t new_idx = 0u;
+        size_t new_ml = 0u;
+        for (size_t g = 0u; g < live_count; ++g) {
+            const GpuMeshDesc& d = cpu_mesh_descs_[g];
+            new_idx = std::max<size_t>(new_idx, static_cast<size_t>(d.index_offset) + d.index_count);
+            if (g < mesh_has_meshlets_.size() && mesh_has_meshlets_[g] && g < cpu_mesh_lod_descs_.size()) {
+                const GpuMeshLodDesc& ld = cpu_mesh_lod_descs_[g];
+                for (uint32_t l = 0u; l < ld.lod_count && l < assets::kMaxMeshLods; ++l) {
+                    new_idx = std::max<size_t>(
+                        new_idx, static_cast<size_t>(ld.lods[l].index_offset) + ld.lods[l].index_count);
+                    new_ml = std::max<size_t>(
+                        new_ml, static_cast<size_t>(ld.lods[l].meshlet_offset) + ld.lods[l].meshlet_count);
+                }
+            }
+        }
+        cpu_vertices_.resize(std::min(new_vtx, cpu_vertices_.size()));
+        cpu_indices_.resize(std::min(new_idx, cpu_indices_.size()));
+        cpu_mesh_descs_.resize(live_count);
+        cpu_mesh_lod_descs_.resize(live_count);
+        cpu_meshlets_.resize(std::min(new_ml, cpu_meshlets_.size()));
+        mesh_has_meshlets_.resize(live_count);
+        uploaded_vertices_ = std::min(uploaded_vertices_, cpu_vertices_.size());
+        uploaded_indices_ = std::min(uploaded_indices_, cpu_indices_.size());
+        uploaded_mesh_descs_ = std::min(uploaded_mesh_descs_, cpu_mesh_descs_.size());
+        uploaded_mesh_lods_ = std::min(uploaded_mesh_lods_, cpu_mesh_lod_descs_.size());
+        uploaded_meshlets_ = std::min(uploaded_meshlets_, cpu_meshlets_.size());
+        if (rt_renderer_.is_initialized()) {
+            rt_renderer_.truncate_static_blases(live_count);
+        }
+        return static_cast<uint32_t>(to_evict.size());
+    }
+
+    if (rt_renderer_.is_initialized()) {
+        rt_renderer_.reset_static_blases();
+    }
+
+    // Fallback: compact live meshes from offset 0 while preserving existing GPU buffer slabs.
+    asset_to_gpu_mesh_.clear();
+    cpu_vertices_.clear();
+    cpu_indices_.clear();
+    cpu_mesh_descs_.clear();
+    cpu_mesh_lod_descs_.clear();
+    cpu_meshlets_.clear();
+    mesh_has_meshlets_.clear();
+    uploaded_vertices_ = 0u;
+    uploaded_indices_ = 0u;
+    uploaded_mesh_descs_ = 0u;
+    uploaded_mesh_lods_ = 0u;
+    uploaded_meshlets_ = 0u;
 
     return static_cast<uint32_t>(to_evict.size());
 }
@@ -6657,6 +6770,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     std::vector<PendingDirectDraw> pending_transparent;
 
     uint32_t max_draw_cmds = 0;
+    next_entity_models_.clear();
 
     world.each<ecs::TransformComponent, ecs::MeshRendererComponent>(
         [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::MeshRendererComponent& mr) {
@@ -6746,7 +6860,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
             std::array<float, 12> cur_arr{};
             std::memcpy(cur_arr.data(), inst.model_rows, sizeof(inst.model_rows));
-            prev_entity_models_[e.packed()] = cur_arr;
+            next_entity_models_[e.packed()] = cur_arr;
 
             const GpuMeshDesc* mdesc = lookup_mesh_desc(gpu_mesh_id);
 
@@ -6841,6 +6955,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 max_draw_cmds += 1u;
             }
         });
+
+    prev_entity_models_.swap(next_entity_models_);
 
     const uint32_t opaque_count = static_cast<uint32_t>(cpu_instances_.size());
     uint32_t custom_draw_count = 0u;
@@ -8212,6 +8328,45 @@ void Renderer::unregister_custom_material(uint64_t material_id) noexcept {
     }
 }
 
+void Renderer::prune_custom_materials(std::span<const uint64_t> keep_ids) noexcept {
+    if (custom_material_pipelines_.empty()) {
+        return;
+    }
+    std::vector<uint64_t> to_remove;
+    for (const auto& [mid, entry] : custom_material_pipelines_) {
+        (void)entry;
+        if (std::find(keep_ids.begin(), keep_ids.end(), mid) == keep_ids.end()) {
+            to_remove.push_back(mid);
+        }
+    }
+    if (to_remove.empty()) {
+        return;
+    }
+    if (ctx_.is_initialized()) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        for (uint64_t mid : to_remove) {
+            auto it = custom_material_pipelines_.find(mid);
+            if (it != custom_material_pipelines_.end()) {
+                if (it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+                    ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
+                }
+                custom_material_pipelines_.erase(it);
+            }
+        }
+    } else {
+        for (uint64_t mid : to_remove) {
+            custom_material_pipelines_.erase(mid);
+        }
+    }
+    if (custom_material_pipelines_.empty()) {
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+}
+
 void Renderer::clear_custom_materials() noexcept {
     if (custom_material_pipelines_.empty()) {
         return;
@@ -8301,6 +8456,7 @@ void Renderer::shutdown() noexcept {
     lighting_extract_.local_shadows.clear();
     lighting_extract_.has_environment = false;
     prev_entity_models_.clear();
+    next_entity_models_.clear();
     skinned_entity_mesh_override_.clear();
     gpu_vertex_capacity_ = 0;
     gpu_index_capacity_ = 0;

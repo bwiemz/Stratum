@@ -27,3 +27,25 @@ target_compile_definitions(test_integration
 add_dependencies(test_integration stratum_cli orbital_foundry stratum_demo stratum_bench sample_plugin)
 
 add_test(NAME test_integration COMMAND test_integration)
+
+add_executable(test_soak_gpu
+    test_soak_gpu.cpp
+)
+
+target_compile_features(test_soak_gpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_soak_gpu
+    PRIVATE
+        stratum_runtime
+)
+
+target_compile_definitions(test_soak_gpu
+    PRIVATE
+        STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_dependencies(test_soak_gpu stratum_cli)
+
+add_test(NAME test_soak_gpu COMMAND test_soak_gpu)

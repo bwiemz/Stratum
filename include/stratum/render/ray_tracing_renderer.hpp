@@ -70,6 +70,10 @@ public:
     // Invalidates a mesh's cached BLAS (e.g., on live mesh reimport).
     void invalidate_mesh(uint32_t gpu_mesh_id) noexcept;
 
+    // Destroys cached static BLASes at indices >= new_count (tail-pop eviction) or all BLASes.
+    void truncate_static_blases(size_t new_count) noexcept;
+    void reset_static_blases() noexcept;
+
     // Ensures static compacted BLASes exist for all uploaded static meshes.
     [[nodiscard]] Status sync_static_blases(const rhi::GpuBuffer& vertex_buf,
                                             const rhi::GpuBuffer& index_buf,
