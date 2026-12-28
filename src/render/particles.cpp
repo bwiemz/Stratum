@@ -173,7 +173,7 @@ Status ParticleRenderer::init(const ParticleRendererInit& info) {
         cpci.stage.module = sim_mod;
         cpci.stage.pName = "main";
         cpci.layout = sim_pipe_layout_;
-        if (vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &sim_pipeline_) != VK_SUCCESS) {
+        if (vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &sim_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "ParticleRenderer compute pipeline failed"));
@@ -257,7 +257,7 @@ Status ParticleRenderer::init(const ParticleRendererInit& info) {
         gpci.pDynamicState = &ds;
         gpci.layout = draw_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &out_pipe) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &out_pipe) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "ParticleRenderer graphics pipeline failed"));
         }
         return {};

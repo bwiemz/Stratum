@@ -1,11 +1,13 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_loader.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <span>
@@ -184,6 +186,8 @@ struct VkContextConfig {
     std::vector<const char*> instance_extensions;
     uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL;
     uint64_t slab_bytes = 32ULL * 1024ULL * 1024ULL;
+    std::filesystem::path pipeline_cache_dir;
+    bool enable_pipeline_cache = true;
 };
 
 class VkContext {
@@ -311,6 +315,15 @@ public:
     [[nodiscard]] GpuAllocator& allocator() noexcept { return allocator_; }
     [[nodiscard]] const GpuAllocator& allocator() const noexcept { return allocator_; }
 
+    // Rank 15 Persistent VkPipelineCache
+    [[nodiscard]] VkPipelineCache pipeline_cache() const noexcept { return pipeline_cache_; }
+    [[nodiscard]] const PipelineCacheStats& pipeline_cache_stats() const noexcept {
+        return pipeline_cache_stats_;
+    }
+    [[nodiscard]] uint64_t query_pipeline_cache_bytes() const noexcept;
+    void refresh_pipeline_cache_live_bytes() noexcept;
+    [[nodiscard]] Status flush_pipeline_cache();
+
 private:
     static VkBool32 debug_utils_callback(
         VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -340,6 +353,10 @@ private:
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer immediate_cmd_ = VK_NULL_HANDLE;
     VkFence immediate_fence_ = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    PipelineCacheStats pipeline_cache_stats_{};
+    PipelineCacheDeviceKey pipeline_cache_key_{};
+    std::filesystem::path pipeline_cache_path_;
     GpuAllocator allocator_{};
     bool has_memory_budget_ = false;
     bool has_swapchain_ = false;

@@ -729,11 +729,18 @@ scene "Rank10Arena" {
         auto cap_bad = client.call_tool(id++, "render.capture", std::move(bad_cam), false);
         STRATUM_EXPECT_FALSE(cap_bad.find("ok")->bool_val);
 
-        // 13. Tool #12: profiler.capture (real GPU FrameStats + VRAM + MemoryTracker + RSS!)
+        // 13. Tool #12: profiler.capture (real GPU FrameStats + VRAM + Cache + MemoryTracker + RSS!)
         auto prof_r = client.call_tool(id++, "profiler.capture", parse_ok(R"({"frames": 4, "width": 320, "height": 240})"));
         STRATUM_EXPECT_TRUE(prof_r.find("gpu")->find("gpu_active")->bool_val);
         STRATUM_EXPECT_TRUE(prof_r.find("gpu")->find("vram_used_bytes")->number_val > 0.0);
         STRATUM_EXPECT_TRUE(prof_r.find("process")->find("rss_bytes")->number_val > 0.0);
+        STRATUM_EXPECT_TRUE(prof_r.find("cache") != nullptr && prof_r.find("cache")->is_object());
+        if (const auto* cj = prof_r.find("cache"); cj && cj->is_object()) {
+            STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_warm") && cj->find("pipeline_cache_warm")->is_bool());
+            STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_bytes") && cj->find("pipeline_cache_bytes")->is_number());
+            STRATUM_EXPECT_TRUE(cj->find("shader_cache_hits") && cj->find("shader_cache_hits")->is_number());
+            STRATUM_EXPECT_TRUE(cj->find("shader_cache_misses") && cj->find("shader_cache_misses")->is_number());
+        }
 
         // 13b. Rank 14 diagnostic.snapshot via live stdio JSON-RPC server
         const fs::path diag_path = tmp.path / "mcp_live_diag.stcrash.json";

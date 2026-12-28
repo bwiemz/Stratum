@@ -99,7 +99,7 @@ Status GpuSkinningSystem::init(rhi::VkContext& ctx) {
     cpci.stage.module = shader_mod;
     cpci.stage.pName = "main";
     cpci.layout = pipe_layout_;
-    const VkResult pr = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline_);
+    const VkResult pr = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1, &cpci, nullptr, &pipeline_);
     vk.destroy_shader_module(dev, shader_mod, nullptr);
     if (pr != VK_SUCCESS) {
         shutdown();

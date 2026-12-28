@@ -153,6 +153,10 @@ struct GpuProfileSample {
     uint32_t shadow_draws = 0;
     uint64_t vram_used_bytes = 0;
     uint64_t vram_budget_bytes = 0;
+    bool pipeline_cache_warm = false;
+    uint64_t pipeline_cache_bytes = 0;
+    double pipeline_cache_warm_load_ms = 0.0;
+    bool pipeline_cache_rebuilt = false;
 };
 
 class IMcpGpuBackend {

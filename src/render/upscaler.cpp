@@ -340,7 +340,7 @@ Status NativeTsrUpscaler::create_pipelines() {
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
             VK_SHADER_STAGE_COMPUTE_BIT, *sm, "main", nullptr};
         cpci.layout = prepare_pipe_layout_;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &prepare_pipeline_);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &prepare_pipeline_);
         vk.destroy_shader_module(dev, *sm, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create upscale_prepare pipeline"));
@@ -383,7 +383,7 @@ Status NativeTsrUpscaler::create_pipelines() {
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
             VK_SHADER_STAGE_COMPUTE_BIT, *sm, "main", nullptr};
         cpci.layout = accum_pipe_layout_;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &accum_pipeline_);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &accum_pipeline_);
         vk.destroy_shader_module(dev, *sm, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create upscale_accumulate pipeline"));
@@ -422,7 +422,7 @@ Status NativeTsrUpscaler::create_pipelines() {
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
             VK_SHADER_STAGE_COMPUTE_BIT, *sm, "main", nullptr};
         cpci.layout = rcas_pipe_layout_;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &rcas_pipeline_);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &rcas_pipeline_);
         vk.destroy_shader_module(dev, *sm, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create upscale_rcas pipeline"));

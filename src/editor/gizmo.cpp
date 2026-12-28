@@ -359,7 +359,7 @@ Status TransformGizmo::ensure_pipeline(VkFormat color_format, VkFormat depth_for
         target = VK_NULL_HANDLE;
     }
 
-    const VkResult res = vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &target);
+    const VkResult res = vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1, &gpci, nullptr, &target);
     vk.destroy_shader_module(dev, vert_mod, nullptr);
     vk.destroy_shader_module(dev, frag_mod, nullptr);
 

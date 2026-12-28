@@ -13,6 +13,8 @@
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/queries.hpp"
 #include "stratum/platform/stats.hpp"
+#include "stratum/rhi/pipeline_cache.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_migration.hpp"
@@ -3102,7 +3104,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
         p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
         p.set("export_chrome_trace_path", make_schema_prop("string", "Optional path to export Perfetto/Chrome Trace JSON (.json)"));
-        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, asset residency budgets/stats, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
+        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, asset residency budgets/stats, pipeline & shader cache telemetry, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -5417,6 +5419,11 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     JsonValue out = JsonValue::make_object();
     out.set("frames", frames);
 
+    bool pipeline_cache_warm = false;
+    uint64_t pipeline_cache_bytes = 0u;
+    double pipeline_cache_warm_load_ms = 0.0;
+    bool pipeline_cache_rebuilt = false;
+
     if (gpu_backend_ && include_gpu) {
         ecs::World& w = play_.active ? play_.session.world() : edit_world_;
         assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
@@ -5424,6 +5431,11 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             ? play_.session.ui_context() : &edit_ui_;
         auto gres = gpu_backend_->profile_frames(doc_, w, reg, uictx, frames, width, height, nextgen);
         if (!gres) return std::unexpected(gres.error());
+
+        pipeline_cache_warm = gres->pipeline_cache_warm;
+        pipeline_cache_bytes = gres->pipeline_cache_bytes;
+        pipeline_cache_warm_load_ms = gres->pipeline_cache_warm_load_ms;
+        pipeline_cache_rebuilt = gres->pipeline_cache_rebuilt;
 
         JsonValue gj = JsonValue::make_object();
         gj.set("gpu_active", gres->gpu_active);
@@ -5433,6 +5445,8 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         gj.set("shadow_draw_calls", gres->shadow_draws);
         gj.set("vram_used_bytes", gres->vram_used_bytes);
         gj.set("vram_budget_bytes", gres->vram_budget_bytes);
+        gj.set("pipeline_cache_warm", gres->pipeline_cache_warm);
+        gj.set("pipeline_cache_bytes", gres->pipeline_cache_bytes);
         out.set("gpu", std::move(gj));
     } else {
         // Pure-CPU profile over N UI/transform ticks without mutating play simulation state
@@ -5459,6 +5473,10 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         const auto t1 = std::chrono::steady_clock::now();
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+        const rhi::CacheDirectorySummary disk_cache = rhi::inspect_cache_directory();
+        pipeline_cache_warm = disk_cache.pipeline_cache_warm;
+        pipeline_cache_bytes = disk_cache.pipeline_cache_bytes;
+
         JsonValue gj = JsonValue::make_object();
         gj.set("gpu_active", false);
         gj.set("avg_frame_ms", total_ms / static_cast<double>(frames));
@@ -5467,6 +5485,8 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         gj.set("shadow_draw_calls", 0u);
         gj.set("vram_used_bytes", uint64_t{0});
         gj.set("vram_budget_bytes", uint64_t{0});
+        gj.set("pipeline_cache_warm", pipeline_cache_warm);
+        gj.set("pipeline_cache_bytes", pipeline_cache_bytes);
         out.set("gpu", std::move(gj));
     }
 
@@ -5566,6 +5586,22 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     proc.set("peak_rss_bytes", pm.peak_rss_bytes);
     proc.set("virtual_bytes", pm.virtual_bytes);
     out.set("process", std::move(proc));
+
+    {
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        JsonValue cj = JsonValue::make_object();
+        cj.set("pipeline_cache_warm", pipeline_cache_warm);
+        cj.set("pipeline_cache_bytes", pipeline_cache_bytes);
+        cj.set("pipeline_cache_warm_load_ms", pipeline_cache_warm_load_ms);
+        cj.set("pipeline_cache_rebuilt", pipeline_cache_rebuilt);
+        cj.set("shader_cache_hits", scs.hits);
+        cj.set("shader_cache_misses", scs.misses);
+        cj.set("shader_cache_disk_loads", scs.disk_loads);
+        cj.set("shader_cache_disk_writes", scs.disk_writes);
+        cj.set("shader_cache_corrupt_discards", scs.corrupt_discards);
+        cj.set("shader_cache_cached_bytes", scs.cached_bytes);
+        out.set("cache", std::move(cj));
+    }
 
     {
         const ecs::SystemScheduleReport srep = play_.active

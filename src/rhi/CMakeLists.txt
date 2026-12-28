@@ -1,7 +1,9 @@
 # Pure-CPU RHI core library: ZERO Vulkan, SDL3, or OpenGL link dependencies.
 # Built across ALL CMake presets including cpu-only-release, sanitizers, and WebAssembly.
 set(_rhi_core_sources
+    pipeline_cache.cpp
     rhi_device.cpp
+    shader_cache.cpp
     shader_paths.cpp
     shader_cross.cpp
     software_rhi_backend.cpp

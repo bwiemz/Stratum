@@ -412,6 +412,7 @@ public:
         const auto t1 = std::chrono::steady_clock::now();
 
         const rhi::VramStats vram = renderer.vram_stats();
+        const rhi::PipelineCacheStats pc_stats = renderer.pipeline_cache_stats();
         if (ov_handle != 0u) {
             renderer.remove_overlay_callback(ov_handle);
         }
@@ -428,6 +429,12 @@ public:
         sample.shadow_draws = last_stats.shadow_visible_draws;
         sample.vram_used_bytes = vram.tracked_used_bytes;
         sample.vram_budget_bytes = vram.driver_budget_bytes;
+        sample.pipeline_cache_warm = pc_stats.warm_loaded;
+        sample.pipeline_cache_bytes = std::max(
+            last_stats.pipeline_cache_bytes,
+            std::max(pc_stats.loaded_bytes, pc_stats.live_bytes));
+        sample.pipeline_cache_warm_load_ms = pc_stats.warm_load_ms;
+        sample.pipeline_cache_rebuilt = pc_stats.corrupt_or_mismatched_rebuilt;
         return sample;
     }
 };

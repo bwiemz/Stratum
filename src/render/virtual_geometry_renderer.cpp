@@ -405,7 +405,7 @@ Status VirtualGeometryRenderer::create_pipelines() {
         ci.stage.module = mod;
         ci.stage.pName = "main";
         ci.layout = layout;
-        if (vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &ci, nullptr, &out) != VK_SUCCESS) {
+        if (vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &ci, nullptr, &out) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "VGeo create_compute_pipelines failed"));
         }
         return {};
@@ -504,7 +504,7 @@ Status VirtualGeometryRenderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = indirect_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &indirect_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &indirect_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "VGeo create indirect graphics pipeline failed"));
         }
@@ -532,7 +532,7 @@ Status VirtualGeometryRenderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = mesh_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &mesh_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &mesh_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "VGeo create mesh-shader graphics pipeline failed"));
         }

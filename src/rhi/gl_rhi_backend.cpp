@@ -1,4 +1,5 @@
 #include "stratum/rhi/gl_rhi_backend.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
@@ -1014,6 +1015,19 @@ Status GlRhiBackend::verify_compile_glsl(ShaderStage stage, std::string_view gls
     if (!sh) return std::unexpected(sh.error());
     gl_.delete_shader(*sh);
     return {};
+}
+
+Status GlRhiBackend::verify_compile_spirv(std::span<const uint32_t> spv_words,
+                                          ShaderCache* cache,
+                                          bool* out_cache_hit) {
+    ShaderCrossOptions opts{};
+    opts.target = ShaderTargetLanguage::Glsl460;
+    ShaderCache& active_cache = cache ? *cache : global_shader_cache();
+    auto xres = ShaderCrossCompiler::cross_compile(spv_words, opts, active_cache, out_cache_hit);
+    if (!xres) {
+        return std::unexpected(xres.error());
+    }
+    return verify_compile_glsl(xres->reflection.stage, xres->source);
 }
 
 Result<RhiFrameStats> GlRhiBackend::render_world(

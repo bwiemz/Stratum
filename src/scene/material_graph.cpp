@@ -2,6 +2,7 @@
 
 #include "stratum/core/hash.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2866,6 +2867,15 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
     return compiled;
 }
 
+namespace {
+
+std::atomic<uint64_t> g_material_glslc_invocations{0u};
+
+constexpr uint64_t kMaterialSpvCompileOptionsHash =
+    fnv1a_64("--target-env=vulkan1.3;-O;-fshader-stage=frag");
+
+} // namespace
+
 std::filesystem::path find_glslc_executable() {
     if (const char* env_p = std::getenv("STRATUM_GLSLC"); env_p != nullptr && env_p[0] != '\0') {
         std::filesystem::path cand = core::os_find_executable(env_p);
@@ -2876,12 +2886,42 @@ std::filesystem::path find_glslc_executable() {
     return core::os_find_executable("glslc");
 }
 
+bool has_cached_material_spv(std::string_view glsl_fragment_source, rhi::ShaderCache* cache) {
+    if (glsl_fragment_source.empty()) {
+        return false;
+    }
+    rhi::ShaderCache& active_cache = cache ? *cache : rhi::global_shader_cache();
+    const rhi::ShaderCacheKey key = rhi::make_material_spv_cache_key(
+        glsl_fragment_source, 0u, kMaterialSpvCompileOptionsHash);
+    return active_cache.has_cached_entry(key);
+}
+
+uint64_t material_glslc_invocation_count() noexcept {
+    return g_material_glslc_invocations.load(std::memory_order_acquire);
+}
+
 Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
     std::string_view glsl_fragment_source,
-    std::string_view debug_name) {
+    std::string_view debug_name,
+    rhi::ShaderCache* cache,
+    bool* out_cache_hit) {
+    if (out_cache_hit) {
+        *out_cache_hit = false;
+    }
     if (glsl_fragment_source.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty GLSL fragment source"));
     }
+
+    rhi::ShaderCache& active_cache = cache ? *cache : rhi::global_shader_cache();
+    const rhi::ShaderCacheKey cache_key = rhi::make_material_spv_cache_key(
+        glsl_fragment_source, 0u, kMaterialSpvCompileOptionsHash);
+    if (auto cached_spv = active_cache.lookup_material_spv(cache_key); cached_spv.has_value()) {
+        if (out_cache_hit) {
+            *out_cache_hit = true;
+        }
+        return std::move(*cached_spv);
+    }
+
     const std::filesystem::path glslc = find_glslc_executable();
     if (glslc.empty()) {
         return std::unexpected(make_error(ErrorCode::NotFound, "glslc compiler not found on PATH"));
@@ -2925,6 +2965,7 @@ Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
         "-o",
         spv_path.string(),
     };
+    g_material_glslc_invocations.fetch_add(1u, std::memory_order_acq_rel);
     auto rc = core::os_run_process(glslc, args, &compiler_out);
     if (!rc) {
         return std::unexpected(rc.error());
@@ -2935,7 +2976,11 @@ Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
             std::format("glslc failed for '{}' (exit {}): {}", debug_name, *rc, compiler_out)));
     }
 
-    return load_spirv_words(spv_path);
+    auto spv_res = load_spirv_words(spv_path);
+    if (spv_res) {
+        active_cache.store_material_spv(cache_key, *spv_res);
+    }
+    return spv_res;
 }
 
 Status save_spirv_words(const std::filesystem::path& path,

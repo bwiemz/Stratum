@@ -3,11 +3,13 @@
 #include "stratum/core/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <limits>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace stratum::rhi {
@@ -1313,14 +1315,156 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
                     config_.initial_slab_bytes, config_.slab_bytes);
 
-    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={}, frag_stores={}, sparse_2d={}, rt_as={}, ray_query={}, rt_pipe={})",
+    // Rank 15: Persistent VkPipelineCache load & strict STPC validation
+    pipeline_cache_ = VK_NULL_HANDLE;
+    pipeline_cache_stats_ = PipelineCacheStats{};
+    pipeline_cache_key_ = PipelineCacheDeviceKey{};
+    pipeline_cache_path_.clear();
+
+    if (config_.enable_pipeline_cache && vk_.create_pipeline_cache) {
+        const auto cache_t0 = std::chrono::steady_clock::now();
+        pipeline_cache_key_.vendor_id = device_props_.vendorID;
+        pipeline_cache_key_.device_id = device_props_.deviceID;
+        pipeline_cache_key_.driver_version = device_props_.driverVersion;
+        pipeline_cache_key_.engine_abi_version = kPipelineCacheEngineAbiVersion;
+        std::memcpy(pipeline_cache_key_.pipeline_cache_uuid.data(),
+                    device_props_.pipelineCacheUUID,
+                    kPipelineCacheUuidSize);
+
+        const std::filesystem::path cache_dir = !config_.pipeline_cache_dir.empty()
+            ? config_.pipeline_cache_dir
+            : resolve_default_cache_dir();
+        if (!cache_dir.empty()) {
+            pipeline_cache_path_ = pipeline_cache_file_path(cache_dir, pipeline_cache_key_);
+            pipeline_cache_stats_.cache_path = pipeline_cache_path_.string();
+        }
+
+        std::vector<uint8_t> initial_cache_data;
+        if (!pipeline_cache_path_.empty()) {
+            PipelineCacheLoadResult load_res =
+                load_pipeline_cache_file(pipeline_cache_path_, pipeline_cache_key_);
+            pipeline_cache_stats_.load_status = load_res.status;
+            if (load_res.ok()) {
+                initial_cache_data = std::move(load_res.payload);
+                pipeline_cache_stats_.warm_loaded = true;
+                pipeline_cache_stats_.loaded_bytes = static_cast<uint64_t>(initial_cache_data.size());
+            } else if (load_res.status != PipelineCacheValidationStatus::Missing) {
+                pipeline_cache_stats_.corrupt_or_mismatched_rebuilt = true;
+                core::log_warn("RHI", "Discarding invalid pipeline cache '{}' ({}): {}",
+                               pipeline_cache_path_.string(),
+                               to_string(load_res.status),
+                               load_res.diagnostic);
+                std::error_code rm_ec;
+                std::filesystem::remove(pipeline_cache_path_, rm_ec);
+            }
+        }
+
+        VkPipelineCacheCreateInfo pcci{};
+        pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pcci.initialDataSize = initial_cache_data.size();
+        pcci.pInitialData = initial_cache_data.empty() ? nullptr : initial_cache_data.data();
+
+        VkResult pcr = vk_.create_pipeline_cache(device_, &pcci, nullptr, &pipeline_cache_);
+        if (pcr != VK_SUCCESS && !initial_cache_data.empty()) {
+            core::log_warn("RHI", "vkCreatePipelineCache rejected warm data ({}); rebuilding empty cache",
+                           vk_err_str(pcr));
+            pipeline_cache_stats_.warm_loaded = false;
+            pipeline_cache_stats_.loaded_bytes = 0u;
+            pipeline_cache_stats_.corrupt_or_mismatched_rebuilt = true;
+            pcci.initialDataSize = 0u;
+            pcci.pInitialData = nullptr;
+            pcr = vk_.create_pipeline_cache(device_, &pcci, nullptr, &pipeline_cache_);
+        }
+        if (pcr != VK_SUCCESS) {
+            core::log_warn("RHI", "vkCreatePipelineCache failed ({}); continuing without cache",
+                           vk_err_str(pcr));
+            pipeline_cache_ = VK_NULL_HANDLE;
+        } else {
+            pipeline_cache_stats_.live_bytes = query_pipeline_cache_bytes();
+        }
+        const auto cache_t1 = std::chrono::steady_clock::now();
+        pipeline_cache_stats_.warm_load_ms =
+            std::chrono::duration<double, std::milli>(cache_t1 - cache_t0).count();
+    }
+
+    core::log_info("RHI", "Initialized Vulkan 1.3 device: {} (timestampPeriod={} ns, mesh_shader={}, frag_stores={}, sparse_2d={}, rt_as={}, ray_query={}, rt_pipe={}, pipeline_cache={})",
                    device_props_.deviceName, device_props_.limits.timestampPeriod,
                    has_mesh_shader_ ? "yes" : "no",
                    has_fragment_stores_and_atomics_ ? "yes" : "no",
                    has_sparse_residency_image2d_ ? "yes" : "no",
                    has_acceleration_structure_ ? "yes" : "no",
                    has_ray_query_ ? "yes" : "no",
-                   has_ray_tracing_pipeline_ ? "yes" : "no");
+                   has_ray_tracing_pipeline_ ? "yes" : "no",
+                   pipeline_cache_stats_.warm_loaded ? "warm" : "cold");
+    return {};
+}
+
+uint64_t VkContext::query_pipeline_cache_bytes() const noexcept {
+    if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE || !vk_.get_pipeline_cache_data) {
+        return 0u;
+    }
+    size_t sz = 0u;
+    const VkResult r = vk_.get_pipeline_cache_data(device_, pipeline_cache_, &sz, nullptr);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+        return 0u;
+    }
+    return static_cast<uint64_t>(sz);
+}
+
+void VkContext::refresh_pipeline_cache_live_bytes() noexcept {
+    const uint64_t live = query_pipeline_cache_bytes();
+    if (live > 0u) {
+        pipeline_cache_stats_.live_bytes = live;
+    }
+}
+
+Status VkContext::flush_pipeline_cache() {
+    if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE ||
+        !config_.enable_pipeline_cache || pipeline_cache_path_.empty() ||
+        !vk_.get_pipeline_cache_data) {
+        return {};
+    }
+
+    std::vector<uint8_t> data;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        size_t sz = 0u;
+        VkResult r = vk_.get_pipeline_cache_data(device_, pipeline_cache_, &sz, nullptr);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "vkGetPipelineCacheData(size) failed: " + vk_err_str(r)));
+        }
+        if (sz == 0u) {
+            return {};
+        }
+        data.resize(sz);
+        size_t actual_sz = sz;
+        r = vk_.get_pipeline_cache_data(device_, pipeline_cache_, &actual_sz, data.data());
+        if (r == VK_SUCCESS) {
+            data.resize(actual_sz);
+            break;
+        }
+        if (r != VK_INCOMPLETE) {
+            return std::unexpected(make_error(ErrorCode::VulkanError,
+                                              "vkGetPipelineCacheData(data) failed: " + vk_err_str(r)));
+        }
+        data.clear();
+    }
+
+    if (data.empty()) {
+        return {};
+    }
+
+    pipeline_cache_stats_.live_bytes = static_cast<uint64_t>(data.size());
+    if (auto st = save_pipeline_cache_file(pipeline_cache_path_, pipeline_cache_key_, data); !st) {
+        pipeline_cache_stats_.read_only_skipped = true;
+        core::log_warn("RHI", "Skipping persistent pipeline cache write to '{}': {}",
+                       pipeline_cache_path_.string(), st.error().message);
+        return st;
+    }
+
+    pipeline_cache_stats_.saved_on_shutdown = true;
+    pipeline_cache_stats_.saved_bytes = static_cast<uint64_t>(data.size());
+    pipeline_cache_stats_.read_only_skipped = false;
     return {};
 }
 
@@ -1335,6 +1479,17 @@ void VkContext::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
         if (vk_.device_wait_idle) {
             vk_.device_wait_idle(device_);
+        }
+        if (pipeline_cache_ != VK_NULL_HANDLE) {
+            try {
+                (void)flush_pipeline_cache();
+            } catch (...) {
+                // Shutdown is noexcept; never terminate on filesystem or allocation failure.
+            }
+            if (vk_.destroy_pipeline_cache) {
+                vk_.destroy_pipeline_cache(device_, pipeline_cache_, nullptr);
+            }
+            pipeline_cache_ = VK_NULL_HANDLE;
         }
         if (immediate_fence_ != VK_NULL_HANDLE && vk_.destroy_fence) {
             vk_.destroy_fence(device_, immediate_fence_, nullptr);

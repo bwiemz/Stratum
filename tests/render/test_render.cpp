@@ -26,7 +26,9 @@
 #if defined(STRATUM_ENABLE_OPENGL)
 #include "stratum/rhi/gl_rhi_backend.hpp"
 #endif
+#include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_cross.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -43,6 +45,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -7688,6 +7693,338 @@ STRATUM_TEST(rank13_gpu_continuous_1mesh_per_frame_streaming_no_compaction_starv
 
         renderer.shutdown();
     }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank15_vulkan_pipeline_cache_cold_warm_corrupt_uuid_readonly_and_material_shader_cache) {
+    struct TempCacheDirGuard {
+        std::filesystem::path path;
+        explicit TempCacheDirGuard(std::string_view prefix) {
+            static std::atomic<uint64_t> s_seq{0u};
+            path = core::os_temp_dir() /
+                   (std::string(prefix) + "_" + std::to_string(core::os_pid()) + "_" +
+                    std::to_string(s_seq.fetch_add(1u, std::memory_order_relaxed)));
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            std::filesystem::create_directories(path, ec);
+        }
+        ~TempCacheDirGuard() noexcept {
+            std::error_code ec;
+            std::filesystem::permissions(
+                path, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ec);
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    const bool env_val = std::getenv("STRATUM_REQUIRE_VK_VALIDATION") != nullptr &&
+                         std::string_view(std::getenv("STRATUM_REQUIRE_VK_VALIDATION")) == "1";
+    const bool env_sync = std::getenv("STRATUM_VK_SYNC_VALIDATION") != nullptr &&
+                          std::string_view(std::getenv("STRATUM_VK_SYNC_VALIDATION")) == "1";
+
+    TempCacheDirGuard tmp("stratum_rank15_gpu_cache");
+    const std::filesystem::path pc_dir = tmp.path / "vk_cache";
+    const std::filesystem::path sc_dir = tmp.path / "shader_cache";
+
+    auto make_scene_and_render = [&](const std::filesystem::path& cache_dir,
+                                     std::vector<uint8_t>& out_rgba,
+                                     rhi::PipelineCacheStats& out_init_stats,
+                                     rhi::PipelineCacheStats& out_shutdown_stats,
+                                     render::FrameStats& out_frame_stats,
+                                     bool expect_valid_device_cache = true) {
+        ecs::World world;
+        assets::AssetRegistry reg;
+        auto cube_id = reg.load_mesh("proc://cube");
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+
+        ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent ctf{};
+        ctf.position = {0.0f, 2.4f, 5.2f};
+        ctf.rotation = make_look_at_quat(ctf.position, {0.0f, 0.2f, 0.0f});
+        world.add_component(cam, ctf);
+        world.add_component(cam, ecs::CameraComponent{});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{});
+
+        ecs::Entity box = world.create_entity();
+        ecs::TransformComponent btf{};
+        btf.position = {0.0f, 0.5f, 0.0f};
+        world.add_component(box, btf);
+        ecs::MeshRendererComponent mr{};
+        mr.mesh_asset_id = *cube_id;
+        world.add_component(box, mr);
+        ecs::MaterialComponent mat{};
+        mat.base_color = {0.25f, 0.65f, 0.90f, 1.0f};
+        mat.roughness = 0.35f;
+        world.add_component(box, mat);
+
+        ecs::propagate_transforms(world);
+
+        render::RendererConfig rcfg = render::RendererConfig::nextgen_defaults();
+        rcfg.headless = true;
+        rcfg.width = 256u;
+        rcfg.height = 192u;
+        rcfg.enable_validation = env_val;
+        rcfg.enable_sync_validation = env_sync;
+        rcfg.pipeline_cache_dir = cache_dir;
+        rcfg.enable_pipeline_cache = true;
+
+        render::Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+        if (expect_valid_device_cache) {
+            STRATUM_EXPECT_NE(renderer.context().pipeline_cache(), VK_NULL_HANDLE);
+        }
+        out_init_stats = renderer.pipeline_cache_stats();
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(out_frame_stats).has_value());
+
+        uint32_t rw = 0u, rh = 0u;
+        STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(out_rgba, rw, rh).has_value());
+        STRATUM_EXPECT_EQ(rw, 256u);
+        STRATUM_EXPECT_EQ(rh, 192u);
+
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+
+        renderer.shutdown();
+        out_shutdown_stats = renderer.pipeline_cache_stats();
+    };
+
+    // 1. Cold init -> populates VkPipelineCache and atomically saves STPC file on shutdown
+    std::vector<uint8_t> cold_rgba;
+    rhi::PipelineCacheStats cold_init{}, cold_shutdown{};
+    render::FrameStats cold_fs{};
+    make_scene_and_render(pc_dir, cold_rgba, cold_init, cold_shutdown, cold_fs);
+
+    STRATUM_EXPECT_FALSE(cold_init.warm_loaded);
+    STRATUM_EXPECT_FALSE(cold_init.corrupt_or_mismatched_rebuilt);
+    STRATUM_EXPECT_FALSE(cold_init.cache_path.empty());
+    STRATUM_EXPECT_FALSE(cold_fs.pipeline_cache_warm);
+    STRATUM_EXPECT_TRUE(cold_shutdown.saved_on_shutdown);
+    STRATUM_EXPECT_TRUE(cold_shutdown.saved_bytes > 0u);
+    STRATUM_EXPECT_TRUE(std::filesystem::is_regular_file(cold_shutdown.cache_path));
+    STRATUM_EXPECT_TRUE(std::filesystem::file_size(cold_shutdown.cache_path) ==
+                        rhi::kPipelineCacheHeaderSize + cold_shutdown.saved_bytes);
+
+    // 2. Warm init -> loads valid STPC cache, renders identical frame, 0 VVL+SyncVal errors
+    std::vector<uint8_t> warm_rgba;
+    rhi::PipelineCacheStats warm_init{}, warm_shutdown{};
+    render::FrameStats warm_fs{};
+    make_scene_and_render(pc_dir, warm_rgba, warm_init, warm_shutdown, warm_fs);
+
+    STRATUM_EXPECT_TRUE(warm_init.warm_loaded);
+    STRATUM_EXPECT_FALSE(warm_init.corrupt_or_mismatched_rebuilt);
+    STRATUM_EXPECT_EQ(warm_init.loaded_bytes, cold_shutdown.saved_bytes);
+    STRATUM_EXPECT_TRUE(warm_fs.pipeline_cache_warm);
+    STRATUM_EXPECT_TRUE(warm_fs.pipeline_cache_bytes >= warm_init.loaded_bytes);
+    STRATUM_EXPECT_EQ(warm_rgba.size(), cold_rgba.size());
+    STRATUM_EXPECT_EQ(std::memcmp(warm_rgba.data(), cold_rgba.data(), cold_rgba.size()), 0);
+
+    // 3a. Corrupt payload byte -> detected, discarded, rebuilt cleanly with 0 VVL+SyncVal errors
+    const std::filesystem::path stpc_path(cold_shutdown.cache_path);
+    {
+        std::fstream fs(stpc_path, std::ios::binary | std::ios::in | std::ios::out);
+        STRATUM_EXPECT_TRUE(fs.is_open());
+        fs.seekg(static_cast<std::streamoff>(rhi::kPipelineCacheHeaderSize + 1u));
+        char byte_val = 0;
+        fs.read(&byte_val, 1);
+        byte_val = static_cast<char>(byte_val ^ 0xFF);
+        fs.seekp(static_cast<std::streamoff>(rhi::kPipelineCacheHeaderSize + 1u));
+        fs.write(&byte_val, 1);
+        fs.flush();
+    }
+
+    std::vector<uint8_t> corrupt_rgba;
+    rhi::PipelineCacheStats corrupt_init{}, corrupt_shutdown{};
+    render::FrameStats corrupt_fs{};
+    make_scene_and_render(pc_dir, corrupt_rgba, corrupt_init, corrupt_shutdown, corrupt_fs);
+
+    STRATUM_EXPECT_FALSE(corrupt_init.warm_loaded);
+    STRATUM_EXPECT_TRUE(corrupt_init.corrupt_or_mismatched_rebuilt);
+    STRATUM_EXPECT_EQ(static_cast<uint32_t>(corrupt_init.load_status),
+                      static_cast<uint32_t>(rhi::PipelineCacheValidationStatus::PayloadChecksumMismatch));
+    STRATUM_EXPECT_TRUE(corrupt_shutdown.saved_on_shutdown);
+    STRATUM_EXPECT_TRUE(corrupt_shutdown.saved_bytes > 0u);
+    STRATUM_EXPECT_EQ(std::memcmp(corrupt_rgba.data(), cold_rgba.data(), cold_rgba.size()), 0);
+
+    // 3b. Mismatched pipelineCacheUUID header (with recomputed valid header CRC32!) -> detected & rebuilt
+    {
+        std::ifstream ifs(stpc_path, std::ios::binary);
+        STRATUM_EXPECT_TRUE(ifs.is_open());
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+        STRATUM_EXPECT_TRUE(raw.size() > rhi::kPipelineCacheHeaderSize);
+        // Flip UUID byte at offset 24 and recompute header CRC32 at offset 60..63
+        raw[24u] ^= 0x5Au;
+        const uint32_t new_hcrc = rhi::compute_crc32(raw.data(), 60u);
+        raw[60u] = static_cast<uint8_t>(new_hcrc & 0xFFu);
+        raw[61u] = static_cast<uint8_t>((new_hcrc >> 8u) & 0xFFu);
+        raw[62u] = static_cast<uint8_t>((new_hcrc >> 16u) & 0xFFu);
+        raw[63u] = static_cast<uint8_t>((new_hcrc >> 24u) & 0xFFu);
+        std::ofstream ofs(stpc_path, std::ios::binary | std::ios::trunc);
+        STRATUM_EXPECT_TRUE(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+
+    std::vector<uint8_t> uuid_rgba;
+    rhi::PipelineCacheStats uuid_init{}, uuid_shutdown{};
+    render::FrameStats uuid_fs{};
+    make_scene_and_render(pc_dir, uuid_rgba, uuid_init, uuid_shutdown, uuid_fs);
+
+    STRATUM_EXPECT_FALSE(uuid_init.warm_loaded);
+    STRATUM_EXPECT_TRUE(uuid_init.corrupt_or_mismatched_rebuilt);
+    STRATUM_EXPECT_EQ(static_cast<uint32_t>(uuid_init.load_status),
+                      static_cast<uint32_t>(rhi::PipelineCacheValidationStatus::UuidMismatch));
+    STRATUM_EXPECT_TRUE(uuid_shutdown.saved_on_shutdown);
+    STRATUM_EXPECT_EQ(std::memcmp(uuid_rgba.data(), cold_rgba.data(), cold_rgba.size()), 0);
+
+    // 4. Read-only cache directory -> init/render/shutdown succeed gracefully with read_only_skipped == true
+#if !defined(_WIN32)
+    if (::geteuid() != 0) {
+        const std::filesystem::path ro_dir = tmp.path / "readonly_vk_cache";
+        std::error_code ec;
+        std::filesystem::create_directories(ro_dir, ec);
+        std::filesystem::permissions(
+            ro_dir,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+            std::filesystem::perm_options::replace,
+            ec);
+
+        std::vector<uint8_t> ro_rgba;
+        rhi::PipelineCacheStats ro_init{}, ro_shutdown{};
+        render::FrameStats ro_fs{};
+        make_scene_and_render(ro_dir, ro_rgba, ro_init, ro_shutdown, ro_fs);
+        STRATUM_EXPECT_FALSE(ro_init.warm_loaded);
+        STRATUM_EXPECT_TRUE(ro_shutdown.read_only_skipped);
+        STRATUM_EXPECT_FALSE(ro_shutdown.saved_on_shutdown);
+
+        std::filesystem::permissions(
+            ro_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+    }
+#endif
+
+    // 5. Visual Material Graph (.stmat) ShaderCache cold miss -> warm disk hit skipping glslc!
+    if (!scene::find_glslc_executable().empty()) {
+        scene::MaterialGraph mg = scene::make_default_material_graph("Rank15CachedMat");
+        for (scene::MaterialNode& node : mg.nodes) {
+            if (node.kind == scene::MaterialNodeKind::ConstantColor) {
+                node.vec4_val = {0.15f, 0.85f, 0.65f, 1.0f};
+            }
+        }
+
+        scene::MaterialCompileOptions copts{};
+        copts.bindless_textures = true;
+        copts.nextgen_outputs = true;
+        auto compiled = scene::compile_material_graph(mg, copts);
+        STRATUM_EXPECT_TRUE(compiled.has_value());
+
+        rhi::ShaderCacheConfig scfg{};
+        scfg.cache_dir = sc_dir;
+        scfg.enable_disk_persistence = true;
+
+        std::vector<uint32_t> spv_cold;
+        {
+            rhi::ShaderCache cold_sc(scfg);
+            const uint64_t glslc_before = scene::material_glslc_invocation_count();
+            bool cache_hit = true;
+            auto spv_res = scene::compile_material_glsl_to_spv(
+                compiled->glsl_fragment_source, "rank15_mat.frag", &cold_sc, &cache_hit);
+            STRATUM_EXPECT_TRUE(spv_res.has_value());
+            STRATUM_EXPECT_FALSE(cache_hit);
+            STRATUM_EXPECT_EQ(scene::material_glslc_invocation_count(), glslc_before + 1u);
+            STRATUM_EXPECT_EQ(cold_sc.stats().misses, 1u);
+            STRATUM_EXPECT_EQ(cold_sc.stats().disk_writes, 1u);
+            spv_cold = std::move(*spv_res);
+        }
+
+        // Fresh ShaderCache pointing at same dir -> warm disk hit, ZERO glslc invocations!
+        {
+            rhi::ShaderCache warm_sc(scfg);
+            const uint64_t glslc_before = scene::material_glslc_invocation_count();
+            bool cache_hit = false;
+            auto spv_warm = scene::compile_material_glsl_to_spv(
+                compiled->glsl_fragment_source, "rank15_mat.frag", &warm_sc, &cache_hit);
+            STRATUM_EXPECT_TRUE(spv_warm.has_value());
+            STRATUM_EXPECT_TRUE(cache_hit);
+            STRATUM_EXPECT_EQ(scene::material_glslc_invocation_count(), glslc_before);
+            STRATUM_EXPECT_EQ(warm_sc.stats().hits, 1u);
+            STRATUM_EXPECT_EQ(warm_sc.stats().disk_loads, 1u);
+            STRATUM_EXPECT_EQ(*spv_warm, spv_cold);
+
+            // Register cached SPIR-V into live Vulkan Renderer using VkPipelineCache
+            render::RendererConfig rcfg = render::RendererConfig::nextgen_defaults();
+            rcfg.headless = true;
+            rcfg.width = 256u;
+            rcfg.height = 192u;
+            rcfg.enable_validation = env_val;
+            rcfg.enable_sync_validation = env_sync;
+            rcfg.pipeline_cache_dir = pc_dir;
+            render::Renderer ren;
+            STRATUM_EXPECT_TRUE(ren.init(rcfg).has_value());
+            STRATUM_EXPECT_TRUE(ren.pipeline_cache_stats().warm_loaded);
+            std::vector<uint32_t> spv_to_register = *spv_warm;
+            if (!ren.bindless_textures_active()) {
+                const std::string fb = scene::make_non_bindless_material_glsl(compiled->glsl_fragment_source);
+                auto fb_spv = scene::compile_material_glsl_to_spv(fb, "rank15_mat_fb.frag", &warm_sc);
+                STRATUM_EXPECT_TRUE(fb_spv.has_value());
+                spv_to_register = std::move(*fb_spv);
+            }
+            STRATUM_EXPECT_TRUE(ren.register_custom_material_spv(
+                compiled->graph_hash, spv_to_register, compiled->alpha_blend).has_value());
+            if (ren.context().validation_enabled()) {
+                STRATUM_EXPECT_EQ(ren.context().validation_error_count(), 0ULL);
+                STRATUM_EXPECT_EQ(ren.context().validation_sync_error_count(), 0ULL);
+            }
+            ren.shutdown();
+        }
+    }
+
+#if defined(STRATUM_ENABLE_OPENGL)
+    // 6. GlRhiBackend + ShaderCrossCompiler ShaderCache cold miss -> warm disk hit
+    {
+        rhi::GlRhiBackend gl_dev;
+        rhi::RhiDeviceConfig gcfg{};
+        gcfg.preferred_backend = rhi::RhiBackendKind::OpenGL;
+        gcfg.headless = true;
+        gcfg.width = 64u;
+        gcfg.height = 64u;
+        if (gl_dev.init(gcfg).has_value()) {
+            const std::filesystem::path spv_path = rhi::resolve_shader_directory().directory / "pbr.frag.spv";
+            std::error_code ec;
+            if (!spv_path.empty() && std::filesystem::is_regular_file(spv_path, ec) && !ec) {
+                auto words = rhi::ShaderCrossCompiler::load_spirv_file(spv_path);
+                STRATUM_EXPECT_TRUE(words.has_value());
+                if (words) {
+                    rhi::ShaderCacheConfig gl_scfg{};
+                    gl_scfg.cache_dir = tmp.path / "gl_shader_cache";
+                    gl_scfg.enable_disk_persistence = true;
+                    {
+                        rhi::ShaderCache cold_gl_sc(gl_scfg);
+                        bool hit = true;
+                        STRATUM_EXPECT_TRUE(gl_dev.verify_compile_spirv(*words, &cold_gl_sc, &hit).has_value());
+                        STRATUM_EXPECT_FALSE(hit);
+                        STRATUM_EXPECT_EQ(cold_gl_sc.stats().misses, 1u);
+                        STRATUM_EXPECT_EQ(cold_gl_sc.stats().disk_writes, 1u);
+                    }
+                    {
+                        rhi::ShaderCache warm_gl_sc(gl_scfg);
+                        bool hit = false;
+                        STRATUM_EXPECT_TRUE(gl_dev.verify_compile_spirv(*words, &warm_gl_sc, &hit).has_value());
+                        STRATUM_EXPECT_TRUE(hit);
+                        STRATUM_EXPECT_EQ(warm_gl_sc.stats().hits, 1u);
+                        STRATUM_EXPECT_EQ(warm_gl_sc.stats().disk_loads, 1u);
+                    }
+                }
+            }
+            gl_dev.shutdown();
+        }
+    }
+#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

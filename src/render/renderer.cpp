@@ -1,4 +1,5 @@
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
@@ -195,6 +196,8 @@ Status Renderer::init(const RendererConfig& config) {
     vcfg.enable_surface = !config_.headless;
     vcfg.initial_slab_bytes = 4ULL * 1024ULL * 1024ULL;
     vcfg.slab_bytes = 16ULL * 1024ULL * 1024ULL;
+    vcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
+    vcfg.enable_pipeline_cache = config_.enable_pipeline_cache;
 
     if (!config_.headless && config_.window) {
         vcfg.instance_extensions = config_.window->get_vulkan_instance_extensions();
@@ -479,7 +482,16 @@ Status Renderer::init(const RendererConfig& config) {
     frame_index_ = 0;
     last_submitted_slot_ = 0;
     has_prev_frame_ = false;
+    ctx_.refresh_pipeline_cache_live_bytes();
     last_stats_ = FrameStats{};
+    {
+        const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        last_stats_.pipeline_cache_warm = pcs.warm_loaded;
+        last_stats_.pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
+        last_stats_.shader_cache_hits = scs.hits;
+        last_stats_.shader_cache_misses = scs.misses;
+    }
     initialized_ = true;
     return {};
 }
@@ -1802,7 +1814,7 @@ Status Renderer::create_pipelines() {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = pl;
-        if (vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &out_p) != VK_SUCCESS) {
+        if (vk.create_compute_pipelines(dev, ctx_.pipeline_cache(), 1, &cpci, nullptr, &out_p) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create compute pipeline"));
         }
         return {};
@@ -1909,7 +1921,7 @@ Status Renderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = shadow_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &shadow_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &shadow_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create shadow graphics pipeline"));
         }
@@ -1917,7 +1929,7 @@ Status Renderer::create_pipelines() {
         // Shadow Matrix Graphics Pipeline (CSM cascades + local shadow atlas tiles)
         stage.module = shadow_matrix_vert_mod;
         gpci.layout = shadow_matrix_pipe_layout_;
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &shadow_matrix_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &shadow_matrix_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create shadow matrix graphics pipeline"));
         }
@@ -1985,7 +1997,7 @@ Status Renderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = pbr_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pbr_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create PBR graphics pipeline"));
         }
@@ -2059,7 +2071,7 @@ Status Renderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = pbr_nextgen_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pbr_nextgen_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_nextgen_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Next-Gen PBR graphics pipeline"));
         }
@@ -2138,7 +2150,7 @@ Status Renderer::create_pipelines() {
         gpci.pDynamicState = &dsci;
         gpci.layout = pbr_nextgen_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pbr_transparent_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_transparent_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Transparent PBR graphics pipeline"));
         }
@@ -6947,6 +6959,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.total_gpu_ms = rres->gpu_ms;
         last_stats_.render_width = config_.width;
         last_stats_.render_height = config_.height;
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        last_stats_.pipeline_cache_warm = false;
+        last_stats_.pipeline_cache_bytes = 0u;
+        last_stats_.shader_cache_hits = scs.hits;
+        last_stats_.shader_cache_misses = scs.misses;
         return last_stats_;
     }
 
@@ -8419,6 +8436,14 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     last_stats_.custom_material_draws = custom_draw_count;
     last_stats_.custom_material_pipelines = static_cast<uint32_t>(custom_material_pipelines_.size());
     last_stats_.cpu_record_ms = std::chrono::duration<float, std::milli>(cpu_end - cpu_start).count();
+    {
+        const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        last_stats_.pipeline_cache_warm = pcs.warm_loaded;
+        last_stats_.pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
+        last_stats_.shader_cache_hits = scs.hits;
+        last_stats_.shader_cache_misses = scs.misses;
+    }
     if (ctx_.validation_required()) {
         if (auto vst = ctx_.check_validation_errors(); !vst) {
             return std::unexpected(vst.error());
@@ -8432,6 +8457,11 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
     }
     if (alt_backend_) {
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        last_stats_.pipeline_cache_warm = false;
+        last_stats_.pipeline_cache_bytes = 0u;
+        last_stats_.shader_cache_hits = scs.hits;
+        last_stats_.shader_cache_misses = scs.misses;
         out_stats = last_stats_;
         return {};
     }
@@ -8522,6 +8552,16 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
     } else {
         last_stats_.atmosphere_active = false;
         last_stats_.volumetric_clouds_active = false;
+    }
+
+    {
+        ctx_.refresh_pipeline_cache_live_bytes();
+        const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        last_stats_.pipeline_cache_warm = pcs.warm_loaded;
+        last_stats_.pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
+        last_stats_.shader_cache_hits = scs.hits;
+        last_stats_.shader_cache_misses = scs.misses;
     }
 
     out_stats = last_stats_;
@@ -8893,12 +8933,13 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
     gpci.layout = pbr_nextgen_pipe_layout_;
 
     VkPipeline new_pipe = VK_NULL_HANDLE;
-    const VkResult res = vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &new_pipe);
+    const VkResult res = vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &new_pipe);
     vk.destroy_shader_module(dev, frag_mod, nullptr);
     vk.destroy_shader_module(dev, vert_mod, nullptr);
     if (res != VK_SUCCESS || new_pipe == VK_NULL_HANDLE) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create custom material graphics pipeline"));
     }
+    ctx_.refresh_pipeline_cache_live_bytes();
 
     auto it = custom_material_pipelines_.find(material_id);
     if (it != custom_material_pipelines_.end()) {

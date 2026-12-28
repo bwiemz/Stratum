@@ -76,6 +76,10 @@ struct VkDispatchTable {
     PFN_vkAllocateDescriptorSets allocate_descriptor_sets = nullptr;
     PFN_vkUpdateDescriptorSets update_descriptor_sets = nullptr;
 
+    PFN_vkCreatePipelineCache create_pipeline_cache = nullptr;
+    PFN_vkDestroyPipelineCache destroy_pipeline_cache = nullptr;
+    PFN_vkGetPipelineCacheData get_pipeline_cache_data = nullptr;
+    PFN_vkMergePipelineCaches merge_pipeline_caches = nullptr;
     PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;

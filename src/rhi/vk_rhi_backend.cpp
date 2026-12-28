@@ -183,6 +183,7 @@ RhiBackendInfo probe_vulkan_backend() {
     cfg.app_name = "StratumProbe";
     cfg.enable_validation = false;
     cfg.enable_surface = false;
+    cfg.enable_pipeline_cache = false;
     cfg.initial_slab_bytes = 1024ULL * 1024ULL;
     cfg.slab_bytes = 1024ULL * 1024ULL;
 

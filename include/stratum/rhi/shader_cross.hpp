@@ -183,12 +183,17 @@ struct ShaderCrossResult {
 
 // Pure-CPU SPIR-V binary reflector and multi-target shader cross-compiler.
 // Zero Vulkan / GL / third-party link dependencies.
+class ShaderCache;
+
 class ShaderCrossCompiler {
 public:
     static constexpr uint32_t kSpirvMagic = 0x07230203u;
 
     [[nodiscard]] static Result<std::vector<uint32_t>> load_spirv_file(
         const std::filesystem::path& path);
+
+    [[nodiscard]] static ShaderStage peek_spirv_stage(
+        std::span<const uint32_t> spv_words) noexcept;
 
     [[nodiscard]] static Result<SpirvReflection> reflect_spirv(
         std::span<const uint32_t> spv_words);
@@ -200,6 +205,12 @@ public:
     [[nodiscard]] static Result<ShaderCrossResult> cross_compile(
         std::span<const uint32_t> spv_words,
         const ShaderCrossOptions& opts = {});
+
+    [[nodiscard]] static Result<ShaderCrossResult> cross_compile(
+        std::span<const uint32_t> spv_words,
+        const ShaderCrossOptions& opts,
+        ShaderCache& cache,
+        bool* out_cache_hit = nullptr);
 };
 
 } // namespace stratum::rhi

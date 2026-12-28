@@ -56,6 +56,17 @@ target_link_libraries(test_atmosphere_cpu
 
 add_test(NAME test_atmosphere_cpu COMMAND test_atmosphere_cpu)
 
+add_executable(test_pipeline_cache_cpu
+    test_pipeline_cache_cpu.cpp
+)
+
+target_link_libraries(test_pipeline_cache_cpu
+    PRIVATE
+        stratum_rhi_core
+)
+
+add_test(NAME test_pipeline_cache_cpu COMMAND test_pipeline_cache_cpu)
+
 add_executable(test_rhi_backends_cpu
     test_rhi_backends_cpu.cpp
 )

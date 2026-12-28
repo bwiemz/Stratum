@@ -1,12 +1,21 @@
 #pragma once
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace stratum::test {
 
@@ -96,6 +105,40 @@ inline bool expect_near(double a, double b, double eps, const char* expr_a, cons
 } // namespace detail
 
 inline int run_all_tests() {
+    // Isolate default pipeline/shader cache writes into a per-process temp directory
+    // whenever STRATUM_CACHE_DIR is unset or empty so tests NEVER pollute user home dirs.
+    std::filesystem::path isolated_cache_dir;
+    bool created_isolated_cache = false;
+    const char* env_cd = std::getenv("STRATUM_CACHE_DIR");
+    if (env_cd == nullptr || env_cd[0] == '\0') {
+        std::error_code ec;
+        const std::filesystem::path tmp_root = std::filesystem::temp_directory_path(ec);
+        if (!ec && !tmp_root.empty()) {
+            const auto stamp = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+#if defined(_WIN32)
+            const auto pid = static_cast<unsigned long long>(::_getpid());
+#else
+            const auto pid = static_cast<unsigned long long>(::getpid());
+#endif
+            isolated_cache_dir = tmp_root /
+                ("stratum_test_cache_" + std::to_string(pid) + "_" + std::to_string(stamp));
+            std::filesystem::create_directories(isolated_cache_dir, ec);
+            if (!ec) {
+                const std::string dir_str = isolated_cache_dir.string();
+#if defined(_WIN32)
+                if (::_putenv_s("STRATUM_CACHE_DIR", dir_str.c_str()) == 0) {
+                    created_isolated_cache = true;
+                }
+#else
+                if (::setenv("STRATUM_CACHE_DIR", dir_str.c_str(), 1) == 0) {
+                    created_isolated_cache = true;
+                }
+#endif
+            }
+        }
+    }
+
     uint32_t passed = 0;
     uint32_t failed = 0;
 
@@ -115,6 +158,11 @@ inline int run_all_tests() {
             }
             ++failed;
         }
+    }
+
+    if (created_isolated_cache && !isolated_cache_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(isolated_cache_dir, ec);
     }
 
     std::printf("\nSummary: %u passed, %u failed (%zu total)\n",

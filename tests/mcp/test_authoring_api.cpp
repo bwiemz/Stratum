@@ -2374,6 +2374,18 @@ scene "ResidencyMcpScene" {
                 STRATUM_EXPECT_TRUE(res->find("reloads_total")->number_val >= 1.0);
                 STRATUM_EXPECT_TRUE(res->find("thrash_warnings")->number_val >= 1.0);
             }
+            const auto* cache = prof->find("cache");
+            STRATUM_EXPECT_TRUE(cache != nullptr && cache->is_object());
+            if (cache) {
+                STRATUM_EXPECT_TRUE(cache->find("pipeline_cache_warm") != nullptr &&
+                                    cache->find("pipeline_cache_warm")->is_bool());
+                STRATUM_EXPECT_TRUE(cache->find("pipeline_cache_bytes") != nullptr &&
+                                    cache->find("pipeline_cache_bytes")->is_number());
+                STRATUM_EXPECT_TRUE(cache->find("shader_cache_hits") != nullptr &&
+                                    cache->find("shader_cache_hits")->is_number());
+                STRATUM_EXPECT_TRUE(cache->find("shader_cache_misses") != nullptr &&
+                                    cache->find("shader_cache_misses")->is_number());
+            }
         }
 
         // 2. runtime.inspect MUST include live residency JSON stats!

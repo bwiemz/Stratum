@@ -243,7 +243,7 @@ Status DdgiRenderer::init(const DdgiRendererInit& info) {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = pl;
-        if (vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &out_p) != VK_SUCCESS) {
+        if (vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &out_p) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "DdgiRenderer compute pipeline creation failed"));
         }
         return {};

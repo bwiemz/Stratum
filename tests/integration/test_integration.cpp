@@ -10316,6 +10316,110 @@ STRATUM_TEST(rank14_cli_crash_dump_and_aether_citadel_diagnostic_snapshot) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank15_cli_info_readonly_empty_cache_dir_and_warm_telemetry) {
+    using namespace stratum;
+    const fs::path tmp_dir = core::os_temp_dir() /
+        ("stratum_rank15_info_" + std::to_string(core::os_pid()));
+    const fs::path cache_dir = tmp_dir / "isolated_cache";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(cache_dir, ec);
+    STRATUM_EXPECT_FALSE(ec.operator bool());
+
+    struct TempDirCleanup {
+        fs::path p;
+        ~TempDirCleanup() noexcept {
+            std::error_code rm_ec;
+            fs::remove_all(p, rm_ec);
+        }
+    } cleanup{tmp_dir};
+
+    struct ScopedCacheEnv {
+        bool had_prev = false;
+        std::string prev_val;
+        explicit ScopedCacheEnv(const std::string& val) {
+            if (const char* cur = std::getenv("STRATUM_CACHE_DIR"); cur != nullptr) {
+                had_prev = true;
+                prev_val = cur;
+            }
+#if defined(_WIN32)
+            (void)::_putenv_s("STRATUM_CACHE_DIR", val.c_str());
+#else
+            (void)::setenv("STRATUM_CACHE_DIR", val.c_str(), 1);
+#endif
+        }
+        ~ScopedCacheEnv() noexcept {
+#if defined(_WIN32)
+            (void)::_putenv_s("STRATUM_CACHE_DIR", had_prev ? prev_val.c_str() : "");
+#else
+            if (had_prev) {
+                (void)::setenv("STRATUM_CACHE_DIR", prev_val.c_str(), 1);
+            } else {
+                (void)::unsetenv("STRATUM_CACHE_DIR");
+            }
+#endif
+        }
+    } cache_env{cache_dir.string()};
+
+    auto parse_cli_json = [](const std::string& raw) -> Result<scene::JsonValue> {
+        std::string_view sv(raw);
+        const size_t pos = sv.find('{');
+        if (pos != std::string_view::npos) {
+            sv = sv.substr(pos);
+        }
+        return scene::parse_json(sv);
+    };
+
+    // 1. Read-only `stratum info --json` on an empty STRATUM_CACHE_DIR MUST NOT create files
+    //    and MUST report pipeline_cache_warm == false, pipeline_cache_files == 0, pipeline_cache_bytes == 0.
+    std::string cold_info_out;
+    STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "info", "--json"}, tmp_dir, &cold_info_out), 0);
+    auto cold_json = parse_cli_json(cold_info_out);
+    STRATUM_EXPECT_TRUE(cold_json.has_value() && cold_json->is_object());
+    if (cold_json && cold_json->is_object()) {
+        const auto* cj = cold_json->find("cache");
+        STRATUM_EXPECT_TRUE(cj != nullptr && cj->is_object());
+        if (cj && cj->is_object()) {
+            STRATUM_EXPECT_FALSE(cj->find("pipeline_cache_warm")->bool_val);
+            STRATUM_EXPECT_EQ(cj->find("pipeline_cache_files")->number_val, 0.0);
+            STRATUM_EXPECT_EQ(cj->find("pipeline_cache_bytes")->number_val, 0.0);
+        }
+    }
+    size_t files_after_probe = 0u;
+    for (const auto& entry : fs::recursive_directory_iterator(cache_dir, ec)) {
+        (void)entry;
+        ++files_after_probe;
+    }
+    STRATUM_EXPECT_EQ(files_after_probe, 0u);
+
+    // 2. Run a real scene with Vulkan to populate the cache, then verify `stratum info --json` reports warm!
+    const fs::path foundry_scene = fs::path(STRATUM_SOURCE_DIR) / "samples" / "orbital_foundry" / "scenes" / "foundry.stscene";
+    if (fs::exists(foundry_scene)) {
+        std::string run_out;
+        STRATUM_EXPECT_EQ(run_process({
+            STRATUM_CLI_BIN, "run", foundry_scene.string(),
+            "--headless", "--frames", "2", "--width", "160", "--height", "90"
+        }, tmp_dir, &run_out), 0);
+
+        std::string warm_info_out;
+        STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "info", "--json"}, tmp_dir, &warm_info_out), 0);
+        auto warm_json = parse_cli_json(warm_info_out);
+        STRATUM_EXPECT_TRUE(warm_json.has_value() && warm_json->is_object());
+        if (warm_json && warm_json->is_object()) {
+            const auto* cj = warm_json->find("cache");
+            STRATUM_EXPECT_TRUE(cj != nullptr && cj->is_object());
+            if (cj && cj->is_object()) {
+                STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_warm")->bool_val);
+                STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_files")->number_val >= 1.0);
+                STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_bytes")->number_val > 64.0);
+            }
+            STRATUM_EXPECT_EQ(warm_json->find("live_bytes")->number_val, 0.0);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

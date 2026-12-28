@@ -257,7 +257,7 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = cloth_sim_pipe_layout_;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &cloth_sim_pipeline_);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &cloth_sim_pipeline_);
         vk.destroy_shader_module(dev, mod, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "ClothHairRenderer: cloth_sim pipeline failed"));
@@ -288,7 +288,7 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = hair_sim_pipe_layout_;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &hair_sim_pipeline_);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &hair_sim_pipeline_);
         vk.destroy_shader_module(dev, mod, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "ClothHairRenderer: hair_sim pipeline failed"));
@@ -397,7 +397,7 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
             gpci.pDynamicState = &dyn_ci;
             gpci.layout = hair_draw_pipe_layout_;
 
-            if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &out_pipe) != VK_SUCCESS) {
+            if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &out_pipe) != VK_SUCCESS) {
                 return std::unexpected(make_error(ErrorCode::VulkanError, "ClothHairRenderer: hair graphics pipeline failed"));
             }
             return {};
@@ -495,7 +495,7 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
         gpci.pDynamicState = &dyn_ci;
         gpci.layout = hair_shadow_pipe_layout_;
 
-        const VkResult r = vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &hair_shadow_pipeline_);
+        const VkResult r = vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &hair_shadow_pipeline_);
         vk.destroy_shader_module(dev, vs, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "ClothHairRenderer: hair_shadow pipeline failed"));

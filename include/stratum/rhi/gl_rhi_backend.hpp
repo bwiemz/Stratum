@@ -5,6 +5,7 @@
 #include "stratum/rhi/shader_cross.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +48,11 @@ public:
 
     // Compiles a GLSL 460 Core shader on the live OpenGL driver to validate cross-compiled output.
     [[nodiscard]] Status verify_compile_glsl(ShaderStage stage, std::string_view glsl_source);
+
+    // Cross-compiles SPIR-V to GLSL 460 Core via ShaderCache + ShaderCrossCompiler and validates on GL.
+    [[nodiscard]] Status verify_compile_spirv(std::span<const uint32_t> spv_words,
+                                              ShaderCache* cache = nullptr,
+                                              bool* out_cache_hit = nullptr);
 
     // Invalidates cached GL mesh / texture entries after live asset reload, or evicts all
     // entries removed from AssetRegistry cleanly.

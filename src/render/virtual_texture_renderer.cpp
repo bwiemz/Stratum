@@ -279,7 +279,7 @@ Status VirtualTextureRenderer::init(const VirtualTextureRendererInit& info) {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = resolve_pipe_layout_;
-        const VkResult pres = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &resolve_pipeline_);
+        const VkResult pres = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &resolve_pipeline_);
         vk.destroy_shader_module(dev, mod, nullptr);
         if (pres != VK_SUCCESS) {
             shutdown();

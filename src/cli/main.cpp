@@ -14,7 +14,9 @@
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_rhi_backend.hpp"
@@ -2219,6 +2221,8 @@ int cmd_info(int argc, char** argv) {
     const stratum::rhi::RhiBackendKind auto_resolved =
         stratum::rhi::resolve_rhi_backend_from(stratum::rhi::RhiBackendKind::Auto, backends);
     const stratum::rhi::ShaderDirResolution shader_dir_res = stratum::rhi::resolve_shader_directory();
+    const stratum::rhi::CacheDirectorySummary cache_dir_summary = stratum::rhi::inspect_cache_directory();
+    const stratum::rhi::ShaderCacheStats shader_cache_stats = stratum::rhi::global_shader_cache().stats();
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
 
     if (json_out) {
@@ -2251,6 +2255,23 @@ int cmd_info(int argc, char** argv) {
         root.set("backends", std::move(arr));
         root.set("shader_dir", stratum::scene::JsonValue(shader_dir_res.directory.string()));
         root.set("shader_dir_source", stratum::scene::JsonValue(std::string(stratum::rhi::to_string(shader_dir_res.source))));
+        {
+            stratum::scene::JsonValue cj = stratum::scene::JsonValue::make_object();
+            cj.set("cache_dir", stratum::scene::JsonValue(cache_dir_summary.cache_dir.string()));
+            cj.set("shader_cache_dir", stratum::scene::JsonValue(cache_dir_summary.shader_cache_dir.string()));
+            cj.set("pipeline_cache_warm", stratum::scene::JsonValue(cache_dir_summary.pipeline_cache_warm));
+            cj.set("pipeline_cache_files", stratum::scene::JsonValue(cache_dir_summary.pipeline_cache_files));
+            cj.set("pipeline_cache_bytes", stratum::scene::JsonValue(cache_dir_summary.pipeline_cache_bytes));
+            cj.set("shader_cache_files", stratum::scene::JsonValue(cache_dir_summary.shader_cache_files));
+            cj.set("shader_cache_disk_bytes", stratum::scene::JsonValue(cache_dir_summary.shader_cache_disk_bytes));
+            cj.set("shader_cache_hits", stratum::scene::JsonValue(shader_cache_stats.hits));
+            cj.set("shader_cache_misses", stratum::scene::JsonValue(shader_cache_stats.misses));
+            cj.set("shader_cache_disk_loads", stratum::scene::JsonValue(shader_cache_stats.disk_loads));
+            cj.set("shader_cache_disk_writes", stratum::scene::JsonValue(shader_cache_stats.disk_writes));
+            cj.set("shader_cache_corrupt_discards", stratum::scene::JsonValue(shader_cache_stats.corrupt_discards));
+            cj.set("shader_cache_cached_bytes", stratum::scene::JsonValue(shader_cache_stats.cached_bytes));
+            root.set("cache", std::move(cj));
+        }
         root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
         const std::string out = stratum::scene::dump_json(root, 2);
         std::fwrite(out.data(), 1, out.size(), stdout);
@@ -2268,6 +2289,15 @@ int cmd_info(int argc, char** argv) {
             std::printf("Shaders: %s (source=%s)\n",
                         shader_dir_res.directory.empty() ? "<embedded>" : shader_dir_res.directory.string().c_str(),
                         std::string(stratum::rhi::to_string(shader_dir_res.source)).c_str());
+            std::printf("Cache: %s | pipeline_cache=%s (%llu files, %llu bytes) | shader_cache=%llu files (%llu disk bytes, hits=%llu, misses=%llu)\n",
+                        cache_dir_summary.cache_dir.empty() ? "<disabled>" : cache_dir_summary.cache_dir.string().c_str(),
+                        cache_dir_summary.pipeline_cache_warm ? "warm" : "cold",
+                        static_cast<unsigned long long>(cache_dir_summary.pipeline_cache_files),
+                        static_cast<unsigned long long>(cache_dir_summary.pipeline_cache_bytes),
+                        static_cast<unsigned long long>(cache_dir_summary.shader_cache_files),
+                        static_cast<unsigned long long>(cache_dir_summary.shader_cache_disk_bytes),
+                        static_cast<unsigned long long>(shader_cache_stats.hits),
+                        static_cast<unsigned long long>(shader_cache_stats.misses));
         }
         std::printf("RHI Backends (auto -> %s):\n",
                     std::string(stratum::rhi::to_string(auto_resolved)).c_str());

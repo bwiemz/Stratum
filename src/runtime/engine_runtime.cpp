@@ -148,7 +148,8 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                         spv_words = std::move(*sres);
                     }
                 }
-                if (spv_words.empty() && has_glslc) {
+                if (spv_words.empty() &&
+                    (scene::has_cached_material_spv(comp_res->glsl_fragment_source) || has_glslc)) {
                     auto cres = scene::compile_material_glsl_to_spv(
                         comp_res->glsl_fragment_source, mp.filename().string());
                     if (!cres) {
@@ -329,11 +330,13 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             if (sm.spv_words.empty()) {
                 continue;
             }
-            if (!renderer_.bindless_textures_active() && !scene::find_glslc_executable().empty()) {
+            if (!renderer_.bindless_textures_active()) {
                 const std::string fb_glsl = scene::make_non_bindless_material_glsl(
                     sm.compiled.glsl_fragment_source);
-                if (auto fb_spv = scene::compile_material_glsl_to_spv(fb_glsl, sm.uri)) {
-                    sm.spv_words = std::move(*fb_spv);
+                if (scene::has_cached_material_spv(fb_glsl) || !scene::find_glslc_executable().empty()) {
+                    if (auto fb_spv = scene::compile_material_glsl_to_spv(fb_glsl, sm.uri)) {
+                        sm.spv_words = std::move(*fb_spv);
+                    }
                 }
             }
             if (auto st = renderer_.register_custom_material_spv(
@@ -458,6 +461,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_cloth_hair = config_.enable_cloth_hair;
         rcfg.enable_atmosphere = config_.enable_atmosphere;
         rcfg.enable_volumetric_clouds = config_.enable_volumetric_clouds;
+        rcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
+        rcfg.enable_pipeline_cache = config_.enable_pipeline_cache;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
@@ -1386,7 +1391,8 @@ Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_materia
     }
 
     if (renderer_.is_initialized() && !renderer_.has_custom_material(compiled->graph_hash) &&
-        !scene::find_glslc_executable().empty()) {
+        (scene::has_cached_material_spv(compiled->glsl_fragment_source) ||
+         !scene::find_glslc_executable().empty())) {
         auto spv = scene::compile_material_glsl_to_spv(compiled->glsl_fragment_source, debug_name);
         if (!spv) {
             return std::unexpected(spv.error());

@@ -236,7 +236,7 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
         gpci.pDynamicState = &pdyn;
         gpci.layout = terrain_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &terrain_base_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_base_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer base pipeline failed"));
@@ -291,7 +291,7 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
         gpci.pDynamicState = &pdyn;
         gpci.layout = terrain_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &terrain_nextgen_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_nextgen_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer nextgen pipeline failed"));
@@ -353,7 +353,7 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
         gpci.pDynamicState = &spdyn;
         gpci.layout = shadow_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &terrain_shadow_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &terrain_shadow_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer shadow pipeline failed"));

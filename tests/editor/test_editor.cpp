@@ -2404,6 +2404,11 @@ scene "EditorProfScene" {
             STRATUM_EXPECT_TRUE(cmp->ssim < 0.999);
         }
 
+        // FrameStats + PipelineCache telemetry exposed live in Editor runtime
+        const auto& efs = app.runtime().last_frame_stats();
+        STRATUM_EXPECT_TRUE(efs.pipeline_cache_bytes > 0u ||
+                            app.runtime().renderer().pipeline_cache_stats().live_bytes > 0u);
+
         // Export Chrome Trace JSON directly from EditorApp and validate contents
         STRATUM_EXPECT_TRUE(app.export_profiler_trace(trace_path).has_value());
         STRATUM_EXPECT_EQ(app.last_profiler_trace_path(), trace_path);

@@ -224,7 +224,7 @@ Status FoliageRenderer::init(const FoliageRendererInit& info) {
         cpci.stage.module = cull_mod;
         cpci.stage.pName = "main";
         cpci.layout = cull_pipe_layout_;
-        if (vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &cull_pipeline_) != VK_SUCCESS) {
+        if (vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &cull_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "FoliageRenderer compute cull pipeline failed"));
@@ -324,7 +324,7 @@ Status FoliageRenderer::init(const FoliageRendererInit& info) {
         gpci.pDynamicState = &pdyn;
         gpci.layout = draw_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &draw_base_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &draw_base_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "FoliageRenderer base pipeline failed"));
@@ -379,7 +379,7 @@ Status FoliageRenderer::init(const FoliageRendererInit& info) {
         gpci.pDynamicState = &pdyn;
         gpci.layout = draw_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &draw_nextgen_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &draw_nextgen_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "FoliageRenderer nextgen pipeline failed"));
@@ -431,7 +431,7 @@ Status FoliageRenderer::init(const FoliageRendererInit& info) {
         gpci.pDynamicState = &spdyn;
         gpci.layout = shadow_pipe_layout_;
 
-        if (vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &shadow_pipeline_) != VK_SUCCESS) {
+        if (vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1u, &gpci, nullptr, &shadow_pipeline_) != VK_SUCCESS) {
             cleanup_mods();
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, "FoliageRenderer shadow pipeline failed"));

@@ -496,7 +496,7 @@ Status UiCanvas::ensure_pipeline(VkFormat color_format) {
     gpci.pDynamicState = &dsci;
     gpci.layout = pipe_layout_;
 
-    const VkResult res = vk.create_graphics_pipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline_);
+    const VkResult res = vk.create_graphics_pipelines(dev, ctx_->pipeline_cache(), 1, &gpci, nullptr, &pipeline_);
     vk.destroy_shader_module(dev, vert_mod, nullptr);
     vk.destroy_shader_module(dev, frag_mod, nullptr);
 

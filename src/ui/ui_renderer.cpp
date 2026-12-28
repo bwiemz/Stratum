@@ -425,7 +425,7 @@ Status UiRenderer::ensure_pipeline(VkFormat color_format) {
     gpci.pDynamicState = &ds;
     gpci.layout = pipe_layout_;
 
-    const VkResult res = vk.create_graphics_pipelines(ctx_->device(), VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline_);
+    const VkResult res = vk.create_graphics_pipelines(ctx_->device(), ctx_->pipeline_cache(), 1, &gpci, nullptr, &pipeline_);
     vk.destroy_shader_module(ctx_->device(), vert, nullptr);
     vk.destroy_shader_module(ctx_->device(), frag, nullptr);
     if (res != VK_SUCCESS) {

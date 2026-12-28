@@ -154,6 +154,10 @@ if(NOT _aether_standalone)
         )
     endif()
 
+    set_tests_properties(aether_citadel_completion PROPERTIES
+        ENVIRONMENT "STRATUM_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/ctest_cache_completion"
+    )
+
     add_test(
         NAME aether_citadel_completion_negative
         COMMAND "${CMAKE_COMMAND}"
@@ -161,5 +165,8 @@ if(NOT _aether_standalone)
             "-DAETHER_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DAETHER_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/negative_completion_check"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/verify_negative_completion.cmake"
+    )
+    set_tests_properties(aether_citadel_completion_negative PROPERTIES
+        ENVIRONMENT "STRATUM_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/negative_completion_check/cache"
     )
 endif()

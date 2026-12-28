@@ -343,7 +343,7 @@ Status RayTracingRenderer::init(const RayTracingRendererInit& info) {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = pl;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &out_p);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &out_p);
         vk.destroy_shader_module(dev, mod, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "RayTracingRenderer compute pipeline failed"));
@@ -418,7 +418,7 @@ Status RayTracingRenderer::init(const RayTracingRendererInit& info) {
         rtpci.layout = refl_pipe_layout_;
 
         const VkResult rres = vk.create_ray_tracing_pipelines_khr(
-            dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1u, &rtpci, nullptr, &refl_pipeline_);
+            dev, VK_NULL_HANDLE, ctx_->pipeline_cache(), 1u, &rtpci, nullptr, &refl_pipeline_);
         vk.destroy_shader_module(dev, rchit_mod, nullptr);
         vk.destroy_shader_module(dev, rmiss_mod, nullptr);
         vk.destroy_shader_module(dev, rgen_mod, nullptr);

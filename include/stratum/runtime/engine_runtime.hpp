@@ -50,6 +50,8 @@ struct RuntimeConfig {
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
+    std::filesystem::path pipeline_cache_dir;
+    bool enable_pipeline_cache = true;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
 

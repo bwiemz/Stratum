@@ -130,6 +130,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14,
     VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
+    VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO = 17,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO = 19,
     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO = 20,
@@ -1256,6 +1257,14 @@ typedef struct VkShaderModuleCreateInfo {
     size_t codeSize;
     const uint32_t* pCode;
 } VkShaderModuleCreateInfo;
+
+typedef struct VkPipelineCacheCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkPipelineCacheCreateFlags flags;
+    size_t initialDataSize;
+    const void* pInitialData;
+} VkPipelineCacheCreateInfo;
 
 typedef struct VkDescriptorSetLayoutBinding {
     uint32_t binding;
@@ -2393,6 +2402,10 @@ typedef void (*PFN_vkDestroyDescriptorPool)(VkDevice device, VkDescriptorPool de
 typedef VkResult (*PFN_vkAllocateDescriptorSets)(VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets);
 typedef void (*PFN_vkUpdateDescriptorSets)(VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites, uint32_t descriptorCopyCount, const void* pDescriptorCopies);
 
+typedef VkResult (*PFN_vkCreatePipelineCache)(VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache);
+typedef void (*PFN_vkDestroyPipelineCache)(VkDevice device, VkPipelineCache pipelineCache, const VkAllocationCallbacks* pAllocator);
+typedef VkResult (*PFN_vkGetPipelineCacheData)(VkDevice device, VkPipelineCache pipelineCache, size_t* pDataSize, void* pData);
+typedef VkResult (*PFN_vkMergePipelineCaches)(VkDevice device, VkPipelineCache dstCache, uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
 typedef VkResult (*PFN_vkCreatePipelineLayout)(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout);
 typedef void (*PFN_vkDestroyPipelineLayout)(VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator);
 typedef VkResult (*PFN_vkCreateGraphicsPipelines)(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines);
@@ -2471,4 +2484,9 @@ typedef void (*PFN_vkCmdTraceRaysKHR)(VkCommandBuffer commandBuffer, const VkStr
 
 #ifdef __cplusplus
 }
+static_assert(offsetof(VkPipelineCacheCreateInfo, sType) == 0u);
+static_assert(offsetof(VkPipelineCacheCreateInfo, pNext) == sizeof(void*));
+static_assert(offsetof(VkPipelineCacheCreateInfo, initialDataSize) == (sizeof(void*) == 8u ? 24u : 12u));
+static_assert(offsetof(VkPipelineCacheCreateInfo, pInitialData) == (sizeof(void*) == 8u ? 32u : 16u));
+static_assert(sizeof(VkPipelineCacheCreateInfo) == (sizeof(void*) == 8u ? 40u : 20u));
 #endif

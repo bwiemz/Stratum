@@ -169,6 +169,8 @@ struct RendererConfig {
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
+    std::filesystem::path pipeline_cache_dir;
+    bool enable_pipeline_cache = true;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -257,6 +259,10 @@ struct FrameStats {
     uint32_t active_hair_strands = 0u;
     bool atmosphere_active = false;
     bool volumetric_clouds_active = false;
+    bool pipeline_cache_warm = false;
+    uint64_t pipeline_cache_bytes = 0u;
+    uint64_t shader_cache_hits = 0u;
+    uint64_t shader_cache_misses = 0u;
 };
 
 // M2 Skinning Hook
@@ -496,6 +502,9 @@ public:
     [[nodiscard]] const rhi::IRhiDevice* active_rhi_device() const noexcept { return alt_backend_.get(); }
     [[nodiscard]] const rhi::VkContext& context() const noexcept { return ctx_; }
     [[nodiscard]] rhi::VkContext& context() noexcept { return ctx_; }
+    [[nodiscard]] const rhi::PipelineCacheStats& pipeline_cache_stats() const noexcept {
+        return ctx_.pipeline_cache_stats();
+    }
     [[nodiscard]] uint64_t frame_index() const noexcept { return frame_index_; }
     [[nodiscard]] const FrameStats& last_frame_stats() const noexcept { return last_stats_; }
     [[nodiscard]] const std::filesystem::path& resolved_shader_dir() const noexcept {

@@ -188,6 +188,10 @@ Status VkDispatchTable::load_device(VkDevice device,
         resolve_device_fn(get_device_proc_addr, device, "vkDestroyDescriptorPool", destroy_descriptor_pool, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkAllocateDescriptorSets", allocate_descriptor_sets, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkUpdateDescriptorSets", update_descriptor_sets, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkCreatePipelineCache", create_pipeline_cache, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkDestroyPipelineCache", destroy_pipeline_cache, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkGetPipelineCacheData", get_pipeline_cache_data, true, &missing) &&
+        resolve_device_fn(get_device_proc_addr, device, "vkMergePipelineCaches", merge_pipeline_caches, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCreatePipelineLayout", create_pipeline_layout, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkDestroyPipelineLayout", destroy_pipeline_layout, true, &missing) &&
         resolve_device_fn(get_device_proc_addr, device, "vkCreateGraphicsPipelines", create_graphics_pipelines, true, &missing) &&

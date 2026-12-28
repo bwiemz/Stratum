@@ -451,7 +451,7 @@ Status AtmosphereRenderer::create_pipelines() {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.layout = out_layout;
-        const VkResult r = vk.create_compute_pipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &out_pipe);
+        const VkResult r = vk.create_compute_pipelines(dev, ctx_->pipeline_cache(), 1u, &cpci, nullptr, &out_pipe);
         vk.destroy_shader_module(dev, mod, nullptr);
         if (r != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError,

@@ -8,6 +8,7 @@
 #include "stratum/ecs/components.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/platform/stats.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 
@@ -3017,7 +3018,7 @@ void EditorApp::build_profiler_overlay_ui() {
 
     const UiRect vp = viewport_rect();
     const float pw = std::min(430.0f, std::max(240.0f, vp.w - 16.0f));
-    const float ph = std::min(414.0f, std::max(236.0f, vp.h - 16.0f));
+    const float ph = std::min(430.0f, std::max(250.0f, vp.h - 16.0f));
     const float px = vp.x + std::max(8.0f, vp.w - pw - 8.0f);
     const float py = vp.y + 8.0f;
 
@@ -3087,7 +3088,7 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.add_text(inner_x, y, "CPU Zones (Inc / Self / Calls)", pack_rgba(245, 220, 125, 255), 1.0f);
     y += 14.0f;
     const size_t max_cpu_rows = std::min<size_t>(snap.cpu_zones.size(), 5u);
-    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 114.0f); ++i) {
+    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 128.0f); ++i) {
         const auto& z = snap.cpu_zones[i];
         char row[128]{};
         std::snprintf(row, sizeof(row), "%-24.24s %5.2f / %5.2fms (%llu)",
@@ -3106,7 +3107,7 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.add_text(inner_x, y, "GPU Passes (Vulkan Timestamps)", pack_rgba(125, 225, 255, 255), 1.0f);
     y += 14.0f;
     const size_t max_gpu_rows = std::min<size_t>(snap.gpu_passes.size(), 4u);
-    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 66.0f); ++i) {
+    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 80.0f); ++i) {
         const auto& gp = snap.gpu_passes[i];
         const float frac = std::clamp(static_cast<float>(gp.avg_ms) / 4.0f, 0.02f, 1.0f);
         ui_.add_rect_filled(inner_x, y, inner_w * 0.45f * frac, 11.0f, pack_rgba(45, 125, 195, 120));
@@ -3129,7 +3130,7 @@ void EditorApp::build_profiler_overlay_ui() {
     }
     y += 4.0f;
 
-    // 4. MemoryTracker + VRAM + Process RSS + Asset Residency
+    // 4. MemoryTracker + VRAM + Process RSS + Asset Residency + Pipeline/Shader Cache
     const rhi::VramStats vram = runtime_.renderer().is_initialized()
         ? runtime_.renderer().vram_stats()
         : rhi::VramStats{};
@@ -3140,7 +3141,7 @@ void EditorApp::build_profiler_overlay_ui() {
     char mem_buf[128]{};
     std::snprintf(mem_buf, sizeof(mem_buf), "Mem: Tracked %.2fMB | VRAM %.1fMB | RSS %.1fMB",
                   live_mb, vram_mb, rss_mb);
-    ui_.add_text(inner_x, py + ph - 46.0f, mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
+    ui_.add_text(inner_x, py + ph - 60.0f, mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
 
     const assets::ResidencyStats rstats = runtime_.assets().residency_stats();
     const double r_cpu_mb = static_cast<double>(rstats.cpu_used_bytes) / (1024.0 * 1024.0);
@@ -3165,11 +3166,35 @@ void EditorApp::build_profiler_overlay_ui() {
         r_gpu_lim_s,
         static_cast<unsigned long long>(rstats.evictions_total),
         static_cast<unsigned long long>(rstats.thrash_warnings));
-    ui_.add_text(inner_x, py + ph - 32.0f, res_buf,
+    ui_.add_text(inner_x, py + ph - 46.0f, res_buf,
                  rstats.thrash_warnings > 0ULL
                      ? pack_rgba(245, 185, 85, 255)
                      : pack_rgba(160, 225, 240, 255),
                  1.0f);
+
+    {
+        const render::FrameStats& fstats = runtime_.last_frame_stats();
+        const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
+        const bool pc_warm = runtime_.renderer().is_initialized()
+            ? runtime_.renderer().pipeline_cache_stats().warm_loaded
+            : fstats.pipeline_cache_warm;
+        const uint64_t pc_bytes = fstats.pipeline_cache_bytes > 0u
+            ? fstats.pipeline_cache_bytes
+            : (runtime_.renderer().is_initialized()
+                ? std::max(runtime_.renderer().pipeline_cache_stats().loaded_bytes,
+                           runtime_.renderer().pipeline_cache_stats().live_bytes)
+                : 0u);
+        const double pc_kb = static_cast<double>(pc_bytes) / 1024.0;
+        const std::string cache_buf = std::format(
+            "Cache: PC {} {:.1f}KB | SC h:{} m:{}",
+            pc_warm ? "warm" : "cold",
+            pc_kb,
+            static_cast<unsigned long long>(scs.hits),
+            static_cast<unsigned long long>(scs.misses));
+        ui_.add_text(inner_x, py + ph - 32.0f, cache_buf,
+                     pc_warm ? pack_rgba(145, 240, 175, 255) : pack_rgba(215, 210, 165, 255),
+                     1.0f);
+    }
 
     static constexpr const char* kTagNames[] = {
         "Core", "ECS", "Render", "Phys", "Assets", "Scene", "Temp", "Anim",

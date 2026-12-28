@@ -1,4 +1,5 @@
 #include "stratum/rhi/shader_cross.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -62,13 +63,31 @@ constexpr uint32_t kScStorageBuffer = 12u;
 constexpr uint32_t kExecVertex = 0u;
 constexpr uint32_t kExecFragment = 4u;
 constexpr uint32_t kExecGLCompute = 5u;
+constexpr uint32_t kExecTaskNV = 5267u;
+constexpr uint32_t kExecMeshNV = 5268u;
 constexpr uint32_t kExecRayGenerationKHR = 5313u;
-constexpr uint32_t kExecClosestHitKHR = 5315u;
-constexpr uint32_t kExecMissKHR = 5316u;
+constexpr uint32_t kExecClosestHitKHR = 5316u;
+constexpr uint32_t kExecMissKHR = 5317u;
 constexpr uint32_t kExecTaskEXT = 5364u;
 constexpr uint32_t kExecMeshEXT = 5365u;
 
 constexpr uint32_t kExecModeLocalSize = 17u;
+
+[[nodiscard]] ShaderStage execution_model_to_stage(uint32_t exec_model) noexcept {
+    switch (exec_model) {
+        case kExecVertex:           return ShaderStage::Vertex;
+        case kExecFragment:         return ShaderStage::Fragment;
+        case kExecGLCompute:        return ShaderStage::Compute;
+        case kExecTaskNV:
+        case kExecTaskEXT:          return ShaderStage::Task;
+        case kExecMeshNV:
+        case kExecMeshEXT:          return ShaderStage::Mesh;
+        case kExecRayGenerationKHR: return ShaderStage::RayGen;
+        case kExecClosestHitKHR:    return ShaderStage::ClosestHit;
+        case kExecMissKHR:          return ShaderStage::Miss;
+        default:                    return ShaderStage::Unknown;
+    }
+}
 
 std::string read_spv_string(std::span<const uint32_t> words, size_t start_word, size_t max_words) {
     std::string out;
@@ -1116,18 +1135,7 @@ Result<SpirvReflection> ShaderCrossCompiler::reflect_spirv(std::span<const uint3
 
             case kSpvOpEntryPoint:
                 if (word_count >= 4u) {
-                    const uint32_t model = insn[1];
-                    switch (model) {
-                        case kExecVertex:           refl.stage = ShaderStage::Vertex; break;
-                        case kExecFragment:         refl.stage = ShaderStage::Fragment; break;
-                        case kExecGLCompute:        refl.stage = ShaderStage::Compute; break;
-                        case kExecTaskEXT:          refl.stage = ShaderStage::Task; break;
-                        case kExecMeshEXT:          refl.stage = ShaderStage::Mesh; break;
-                        case kExecRayGenerationKHR: refl.stage = ShaderStage::RayGen; break;
-                        case kExecMissKHR:          refl.stage = ShaderStage::Miss; break;
-                        case kExecClosestHitKHR:    refl.stage = ShaderStage::ClosestHit; break;
-                        default:                    refl.stage = ShaderStage::Unknown; break;
-                    }
+                    refl.stage = execution_model_to_stage(insn[1]);
                     refl.entry_point = read_spv_string(insn, 3u, word_count);
                     const size_t name_words = (refl.entry_point.size() / 4u) + 1u;
                     for (size_t i = 3u + name_words; i < word_count; ++i) {
@@ -1490,14 +1498,68 @@ Result<ShaderCrossResult> ShaderCrossCompiler::transpile_from_reflection(
     return out;
 }
 
+ShaderStage ShaderCrossCompiler::peek_spirv_stage(std::span<const uint32_t> spv_words) noexcept {
+    if (spv_words.size() < 5u || spv_words[0] != kSpirvMagic) {
+        return ShaderStage::Unknown;
+    }
+    size_t idx = 5u;
+    while (idx < spv_words.size()) {
+        const uint32_t instr = spv_words[idx];
+        const uint32_t word_count = instr >> 16u;
+        const uint32_t opcode = instr & 0xFFFFu;
+        if (word_count == 0u || idx + word_count > spv_words.size()) {
+            break;
+        }
+        // OpEntryPoint = 15: operand 1 is ExecutionModel
+        if (opcode == kSpvOpEntryPoint && word_count >= 4u) {
+            return execution_model_to_stage(spv_words[idx + 1u]);
+        }
+        // OpFunction = 54: entry points always appear before function definitions
+        if (opcode == 54u) {
+            break;
+        }
+        idx += word_count;
+    }
+    return ShaderStage::Unknown;
+}
+
 Result<ShaderCrossResult> ShaderCrossCompiler::cross_compile(
     std::span<const uint32_t> spv_words,
-    const ShaderCrossOptions& opts) {
+    const ShaderCrossOptions& opts,
+    ShaderCache& cache,
+    bool* out_cache_hit) {
+    if (out_cache_hit) {
+        *out_cache_hit = false;
+    }
+    if (spv_words.size() < 5u || spv_words[0] != kSpirvMagic) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid SPIR-V binary"));
+    }
+
+    const ShaderStage stage = peek_spirv_stage(spv_words);
+    const ShaderCacheKey key = make_shader_cross_cache_key(spv_words, stage, opts);
+    if (auto cached = cache.lookup_cross_compiled(key); cached.has_value()) {
+        if (out_cache_hit) {
+            *out_cache_hit = true;
+        }
+        return std::move(*cached);
+    }
+
     auto refl = reflect_spirv(spv_words);
     if (!refl) {
         return std::unexpected(refl.error());
     }
-    return transpile_from_reflection(*refl, opts);
+    auto compiled = transpile_from_reflection(*refl, opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    cache.store_cross_compiled(key, *compiled);
+    return compiled;
+}
+
+Result<ShaderCrossResult> ShaderCrossCompiler::cross_compile(
+    std::span<const uint32_t> spv_words,
+    const ShaderCrossOptions& opts) {
+    return cross_compile(spv_words, opts, global_shader_cache(), nullptr);
 }
 
 } // namespace stratum::rhi

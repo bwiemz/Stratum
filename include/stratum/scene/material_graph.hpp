@@ -16,6 +16,10 @@
 #include <string_view>
 #include <vector>
 
+namespace stratum::rhi {
+class ShaderCache;
+} // namespace stratum::rhi
+
 namespace stratum::scene {
 
 inline constexpr uint32_t kCurrentMaterialGraphVersion = 1u;
@@ -238,11 +242,18 @@ private:
 [[nodiscard]] std::string make_non_bindless_material_glsl(std::string_view bindless_glsl);
 
 // Optional SPIR-V compilation via external `glslc` (portable POSIX/Win32, zero Vulkan deps)
-// and binary .spv I/O for packaged builds.
+// and binary .spv I/O for packaged builds. Automatically consults `cache` (or global_shader_cache()
+// when null) so warm restarts skip invoking `glslc`.
 [[nodiscard]] std::filesystem::path find_glslc_executable();
+[[nodiscard]] bool has_cached_material_spv(
+    std::string_view glsl_fragment_source,
+    rhi::ShaderCache* cache = nullptr);
+[[nodiscard]] uint64_t material_glslc_invocation_count() noexcept;
 [[nodiscard]] Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
     std::string_view glsl_fragment_source,
-    std::string_view debug_name = "custom_material.frag");
+    std::string_view debug_name = "custom_material.frag",
+    rhi::ShaderCache* cache = nullptr,
+    bool* out_cache_hit = nullptr);
 [[nodiscard]] Status save_spirv_words(const std::filesystem::path& path,
                                       const std::vector<uint32_t>& spv_words);
 [[nodiscard]] Result<std::vector<uint32_t>> load_spirv_words(const std::filesystem::path& path);
