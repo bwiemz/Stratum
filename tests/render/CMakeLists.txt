@@ -75,6 +75,24 @@ endif()
 
 add_test(NAME test_rhi_backends_cpu COMMAND test_rhi_backends_cpu)
 
+add_executable(test_visual_regression_cpu
+    test_visual_regression_cpu.cpp
+)
+
+target_compile_features(test_visual_regression_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_visual_regression_cpu
+    PRIVATE
+        stratum_runtime_cpu
+)
+
+target_compile_definitions(test_visual_regression_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME test_visual_regression_cpu COMMAND test_visual_regression_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp
@@ -89,4 +107,26 @@ if(NOT STRATUM_NO_VULKAN)
     )
 
     add_test(NAME test_render COMMAND test_render)
+
+    add_executable(test_visual_regression_gpu
+        test_visual_regression_gpu.cpp
+    )
+
+    target_compile_features(test_visual_regression_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_visual_regression_gpu
+        PRIVATE
+            stratum_runtime
+    )
+
+    target_compile_definitions(test_visual_regression_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+    )
+
+    add_dependencies(test_visual_regression_gpu stratum_cli)
+
+    add_test(NAME test_visual_regression_gpu COMMAND test_visual_regression_gpu)
 endif()

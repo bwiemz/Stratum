@@ -20,6 +20,7 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
+#include "stratum/test/visual_regression.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -74,6 +75,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  soak --scene <path> [options]          Run long-duration stability & memory leak soak\n"
         "      [--frames N] [--warmup W] [--backend auto|vulkan|opengl|software] [--p3-all]\n"
         "      [--max-rss-growth-mb M] [--max-rss-slope-kb-per-1k K] [--json <path|->]\n"
+        "  visual-test --manifest <path> [opts]   Run golden visual regression & GPU sync validation suite\n"
+        "      [--case <name>] [--update-golden] [--diff-dir <dir>]\n"
+        "      [--backend auto|vulkan|opengl|software] [--sync-validation] [--json <path|->]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
@@ -136,6 +140,26 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  --max-mem-ratio <R>                         Max RSS/VRAM ratio (default: 1.25)\n"
         "  --max-regression-pct <P>                    Max regression percent for frame & mem\n"
         "  -h, --help                                  Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+void print_visual_test_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s visual-test --manifest <manifest.json> [options]\n"
+        "  --manifest <path>       Golden visual manifest JSON path (also accepts positional path)\n"
+        "  --case <name>           Run only the single named case from the manifest\n"
+        "  --update-golden         Write rendered frames back to the manifest golden paths\n"
+        "  --diff-dir <dir>        Write actual, side-by-side diff, and heatmap PPMs into <dir>\n"
+        "  --backend <name>        auto|vulkan|opengl|software (default: auto)\n"
+        "  --sync-validation       Enable Vulkan VK_EXT_validation_features Synchronization Validation\n"
+        "  --best-practices        Enable Vulkan Best-Practices validation checks\n"
+        "  --gpu-assisted          Enable Vulkan GPU-Assisted validation checks\n"
+        "  --allow-vuid <vuid>     Allowlist a known benign Vulkan VUID pattern (repeatable)\n"
+        "  --amplify <N>           Diff heatmap amplification factor (default: 4)\n"
+        "  --json <path|->         Write JSON report to <path>, or '-' for stdout\n"
+        "  --plugin <path>         Load Stratum plugin shared library (repeatable)\n"
+        "  --no-auto-plugins       Disable automatic sibling project plugin discovery\n"
+        "  -h, --help              Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -1782,6 +1806,382 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     return 0;
 }
 
+int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    std::filesystem::path manifest_path;
+    std::string case_filter;
+    std::filesystem::path diff_dir;
+    std::string json_out;
+    stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    bool update_golden = false;
+    bool sync_validation = false;
+    bool best_practices = false;
+    bool gpu_assisted = false;
+    bool no_auto_plugins = false;
+    uint32_t diff_amplify = 4u;
+    std::vector<std::string> allowed_vuids;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_visual_test_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--manifest") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            manifest_path = v;
+        } else if (arg == "--case") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            case_filter = v;
+        } else if (arg == "--update-golden") {
+            update_golden = true;
+        } else if (arg == "--diff-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            diff_dir = v;
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
+                return 2;
+            }
+        } else if (arg == "--sync-validation") {
+            sync_validation = true;
+        } else if (arg == "--best-practices") {
+            best_practices = true;
+        } else if (arg == "--gpu-assisted") {
+            gpu_assisted = true;
+        } else if (arg == "--allow-vuid") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            allowed_vuids.emplace_back(v);
+        } else if (arg == "--amplify") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, diff_amplify) || diff_amplify == 0u || diff_amplify > 32u) {
+                std::fprintf(stderr, "Invalid --amplify value (expected 1..32)\n");
+                return 2;
+            }
+        } else if (arg == "--json") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            json_out = v;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
+        } else if (arg == "--no-auto-plugins") {
+            no_auto_plugins = true;
+        } else if (!arg.starts_with("-") && manifest_path.empty()) {
+            manifest_path = arg;
+        } else {
+            std::fprintf(stderr, "Unknown visual-test option: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_visual_test_usage(stderr, argv0);
+            return 2;
+        }
+    }
+
+    if (manifest_path.empty()) {
+        std::fprintf(stderr, "Missing required --manifest <path>\n");
+        print_visual_test_usage(stderr, argv0);
+        return 2;
+    }
+
+    const bool json_to_stdout = (json_out == "-");
+    if (json_to_stdout) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto manifest_res = stratum::test::load_golden_manifest(manifest_path);
+    if (!manifest_res) {
+        std::fprintf(stderr, "Failed loading golden manifest '%s': %s\n",
+                     manifest_path.string().c_str(), manifest_res.error().message.c_str());
+        return 1;
+    }
+
+    const stratum::test::GoldenManifest& manifest = *manifest_res;
+    const std::filesystem::path manifest_dir = manifest_path.has_parent_path()
+        ? manifest_path.parent_path()
+        : std::filesystem::current_path();
+
+    stratum::test::VisualEvalOptions eval_opts{};
+    eval_opts.diff_dir = diff_dir;
+    eval_opts.update_golden = update_golden;
+    eval_opts.always_write_diffs = !diff_dir.empty();
+    eval_opts.diff_amplify = diff_amplify;
+    eval_opts.plugin_paths = plugin_paths;
+    eval_opts.auto_discover_plugins = !no_auto_plugins;
+
+    stratum::test::VisualTestReport report{};
+    report.manifest_path = manifest_path.string();
+    report.backend = std::string(stratum::rhi::to_string(backend));
+    report.sync_validation_requested = sync_validation;
+    report.update_golden = update_golden;
+
+    if (backend == stratum::rhi::RhiBackendKind::Software) {
+        report = stratum::test::run_golden_manifest_software(
+            manifest, manifest_dir, eval_opts, case_filter);
+        report.manifest_path = manifest_path.string();
+        report.sync_validation_requested = sync_validation;
+    } else {
+        const std::string requested_backend_str = (backend == stratum::rhi::RhiBackendKind::Auto)
+            ? std::string("auto")
+            : std::string(stratum::rhi::to_string(backend));
+
+        for (const stratum::test::GoldenCaseSpec& spec : manifest.cases) {
+            if (!case_filter.empty() && spec.name != case_filter) {
+                continue;
+            }
+            if (spec.backend != "all" &&
+                requested_backend_str != "auto" &&
+                spec.backend != requested_backend_str) {
+                continue;
+            }
+
+            stratum::scene::SceneDocument doc{};
+            std::filesystem::path base_dir = manifest_dir;
+            if (auto st = stratum::test::resolve_golden_case_scene(spec, manifest_dir, doc, base_dir); !st) {
+                stratum::test::VisualCaseResult cr{};
+                cr.name = spec.name;
+                cr.backend = requested_backend_str;
+                cr.width = spec.width;
+                cr.height = spec.height;
+                cr.golden_path = stratum::test::resolve_golden_image_path(
+                    spec, manifest_dir, requested_backend_str).string();
+                cr.passed = false;
+                cr.failure_reasons.push_back("Scene load failed: " + st.error().message);
+                report.cases.push_back(std::move(cr));
+                continue;
+            }
+
+            std::vector<std::filesystem::path> case_plugins = plugin_paths;
+            if (case_plugins.empty() && !no_auto_plugins && spec.scene_type == "file" && !base_dir.empty()) {
+                case_plugins = discover_soak_project_plugins(base_dir / "scene.stscene");
+            }
+
+            stratum::test::PpmImage frame1{};
+            stratum::test::PpmImage frame2{};
+            bool have_frame1 = false;
+            bool have_frame2 = false;
+            std::string active_backend_str = requested_backend_str;
+            stratum::rhi::ValidationReport vrep{};
+            std::string run_err;
+
+            {
+                stratum::runtime::EngineRuntime rt;
+                stratum::runtime::RuntimeConfig rcfg{};
+                rcfg.backend = backend;
+                rcfg.headless = true;
+                rcfg.enable_renderer = true;
+                rcfg.width = spec.width;
+                rcfg.height = spec.height;
+                rcfg.enable_validation = true;
+                rcfg.enable_sync_validation = sync_validation;
+                rcfg.enable_best_practices = best_practices;
+                rcfg.enable_gpu_assisted = gpu_assisted;
+                rcfg.allowed_validation_vuids = allowed_vuids;
+                rcfg.nextgen = spec.enable_nextgen;
+                rcfg.shadow_map_size = 1024u;
+                rcfg.enable_audio = false;
+                rcfg.enable_animation = true;
+                rcfg.enable_ai = false;
+                rcfg.enable_scripts = false;
+                rcfg.enable_particles = true;
+                rcfg.enable_ui = spec.enable_ui_overlay;
+                rcfg.start_paused = true;
+                rcfg.plugin_paths = case_plugins;
+
+                if (auto st = rt.init(rcfg); !st) {
+                    run_err = "EngineRuntime init failed: " + st.error().message;
+                } else {
+                    active_backend_str = std::string(rt.renderer().active_backend_name());
+                    if (auto lst = rt.load_scene_document(doc, base_dir); !lst) {
+                        run_err = "Scene staging failed: " + lst.error().message;
+                    } else {
+                        if (spec.enable_ui_overlay) {
+                            if (auto ust = stratum::test::populate_golden_ui_overlay(
+                                    rt.ui(), spec.width, spec.height); !ust) {
+                                run_err = "UI overlay build failed: " + ust.error().message;
+                            }
+                        }
+
+                        const auto capture_frame = [&](stratum::test::PpmImage& out_img) -> bool {
+                            if (auto sres = rt.step_frame(0.0f); !sres) {
+                                run_err = "step_frame failed: " + sres.error().message;
+                                return false;
+                            }
+                            stratum::render::FrameStats fstats{};
+                            (void)rt.flush_and_readback_stats(fstats);
+                            std::vector<uint8_t> rgba8;
+                            uint32_t rw = 0u, rh = 0u;
+                            if (auto rst = rt.renderer().readback_ldr_rgba8(rgba8, rw, rh); !rst) {
+                                run_err = "readback_ldr_rgba8 failed: " + rst.error().message;
+                                return false;
+                            }
+                            auto ppm_res = stratum::test::ppm_from_rgba8(rgba8, rw, rh);
+                            if (!ppm_res) {
+                                run_err = "ppm_from_rgba8 failed: " + ppm_res.error().message;
+                                return false;
+                            }
+                            out_img = std::move(*ppm_res);
+                            if (spec.enable_ui_overlay &&
+                                rt.renderer().active_backend() != stratum::rhi::RhiBackendKind::Vulkan) {
+                                if (auto cst = stratum::test::composite_ui_draw_list_cpu(
+                                        out_img, rt.ui().draw_list(), rt.ui().font(), &rt.assets()); !cst) {
+                                    run_err = "CPU UI composite failed: " + cst.error().message;
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
+
+                        const uint32_t warm_frames = (spec.frames > 1u) ? (spec.frames - 1u) : 0u;
+                        for (uint32_t wf = 0u; wf < warm_frames && run_err.empty(); ++wf) {
+                            if (auto sres = rt.step_frame(0.0f); !sres) {
+                                run_err = "warmup step_frame failed: " + sres.error().message;
+                                break;
+                            }
+                        }
+                        if (run_err.empty() && capture_frame(frame1)) {
+                            have_frame1 = true;
+                            if (capture_frame(frame2)) {
+                                have_frame2 = true;
+                            }
+                        }
+                    }
+                }
+
+                rt.shutdown();
+                vrep = rt.renderer().context().validation_report();
+            }
+
+            if (report.backend == "auto" && !active_backend_str.empty()) {
+                report.backend = active_backend_str;
+            }
+
+            if (!run_err.empty() || !have_frame1) {
+                stratum::test::VisualCaseResult cr{};
+                cr.name = spec.name;
+                cr.backend = active_backend_str;
+                cr.width = spec.width;
+                cr.height = spec.height;
+                cr.golden_path = stratum::test::resolve_golden_image_path(
+                    spec, manifest_dir, active_backend_str).string();
+                cr.vk_validation_errors = vrep.error_count;
+                cr.vk_sync_errors = vrep.sync_error_count;
+                cr.vk_validation_warnings = vrep.warning_count;
+                cr.vk_validation_enabled = vrep.validation_enabled;
+                cr.vk_sync_validation_enabled = vrep.sync_validation_enabled;
+                cr.passed = false;
+                cr.failure_reasons.push_back(run_err.empty() ? "No rendered frame captured" : run_err);
+                report.cases.push_back(std::move(cr));
+            } else {
+                stratum::test::VisualEvalOptions case_opts = eval_opts;
+                case_opts.use_gpu_thresholds = (active_backend_str != "software");
+                stratum::test::VisualCaseResult cr = stratum::test::evaluate_visual_case(
+                    spec,
+                    manifest_dir,
+                    active_backend_str,
+                    frame1,
+                    case_opts,
+                    vrep.error_count,
+                    vrep.sync_error_count,
+                    vrep.warning_count,
+                    vrep.validation_enabled,
+                    vrep.sync_validation_enabled,
+                    have_frame2 ? &frame2 : nullptr);
+                report.cases.push_back(std::move(cr));
+            }
+        }
+
+        report.total_cases = static_cast<uint32_t>(report.cases.size());
+        for (const auto& cr : report.cases) {
+            if (cr.passed) {
+                ++report.passed_cases;
+            } else {
+                ++report.failed_cases;
+            }
+            report.total_vk_validation_errors += cr.vk_validation_errors;
+            report.total_vk_sync_errors += cr.vk_sync_errors;
+        }
+        report.leaked_bytes_after_teardown = stratum::MemoryTracker::total_live_bytes();
+        report.passed =
+            (report.total_cases > 0u) &&
+            (report.failed_cases == 0u) &&
+            (report.total_vk_validation_errors == 0ULL) &&
+            (report.total_vk_sync_errors == 0ULL) &&
+            (report.leaked_bytes_after_teardown == 0ULL);
+    }
+
+    if (json_to_stdout) {
+        const std::string payload = stratum::test::format_visual_report_json(report, 2);
+        std::fwrite(payload.data(), 1u, payload.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    } else {
+        if (!json_out.empty()) {
+            if (auto wst = stratum::test::write_visual_report_json(json_out, report); !wst) {
+                std::fprintf(stderr, "Failed writing visual report JSON: %s\n", wst.error().message.c_str());
+                return 1;
+            }
+        }
+        for (const auto& cr : report.cases) {
+            const double psnr_print = std::isfinite(cr.metrics.psnr_db) ? cr.metrics.psnr_db : 999.0;
+            std::printf(
+                "  [%s] %-32s | backend=%-8s | psnr=%6.2fdB | ssim=%.5f | rmse=%5.2f | max_d=%3u | vk_err=%llu | sync_err=%llu\n",
+                cr.passed ? "PASS" : "FAIL",
+                cr.name.c_str(),
+                cr.backend.c_str(),
+                psnr_print,
+                cr.metrics.ssim,
+                cr.metrics.rmse,
+                static_cast<unsigned>(cr.metrics.max_channel_delta),
+                static_cast<unsigned long long>(cr.vk_validation_errors),
+                static_cast<unsigned long long>(cr.vk_sync_errors));
+            if (!cr.passed) {
+                for (const std::string& reason : cr.failure_reasons) {
+                    std::fprintf(stderr, "    [FAIL] %s: %s\n", cr.name.c_str(), reason.c_str());
+                }
+                if (!cr.diff_path.empty()) {
+                    std::fprintf(stderr, "    [DIFF] %s\n", cr.diff_path.c_str());
+                }
+            }
+        }
+        std::printf(
+            "StratumVisualTest | manifest=%s | backend=%s | cases=%u/%u | vk_err=%llu | sync_err=%llu | leaked=%llu | status=%s\n",
+            report.manifest_path.c_str(),
+            report.backend.c_str(),
+            report.passed_cases,
+            report.total_cases,
+            static_cast<unsigned long long>(report.total_vk_validation_errors),
+            static_cast<unsigned long long>(report.total_vk_sync_errors),
+            static_cast<unsigned long long>(report.leaked_bytes_after_teardown),
+            report.passed ? "PASS" : "FAIL");
+    }
+
+    if (report.total_cases == 0u) {
+        std::fprintf(stderr, "StratumVisualTest FAILED: no manifest cases matched filter\n");
+        return 1;
+    }
+    if (report.leaked_bytes_after_teardown != 0ULL) {
+        std::fprintf(stderr, "StratumVisualTest FAILED: memory leak detected (%llu live bytes)\n",
+                     static_cast<unsigned long long>(report.leaked_bytes_after_teardown));
+        return 1;
+    }
+    return report.passed ? 0 : 1;
+}
+
 int cmd_info(int argc, char** argv) {
     bool json_out = false;
     bool backends_only = false;
@@ -1965,6 +2365,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "soak") {
         return cmd_soak(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "visual-test") {
+        return cmd_visual_test(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "mcp") {

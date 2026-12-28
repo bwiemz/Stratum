@@ -10,6 +10,7 @@ add_library(stratum_scene STATIC
     scene_revision.cpp
     scene_transaction.cpp
     sequence.cpp
+    visual_regression.cpp
     world_partition.cpp
 )
 

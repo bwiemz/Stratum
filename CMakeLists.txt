@@ -245,6 +245,19 @@ endif()
 
 if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/aether_citadel/CMakeLists.txt")
     add_subdirectory("samples/aether_citadel")
+    if(TARGET aether_game_plugin)
+        foreach(_aether_dep_target IN ITEMS
+            test_visual_regression_cpu
+            test_visual_regression_gpu
+            test_soak_stability
+            test_soak_gpu
+            stratum_cli
+        )
+            if(TARGET ${_aether_dep_target})
+                add_dependencies(${_aether_dep_target} aether_game_plugin)
+            endif()
+        endforeach()
+    endif()
 endif()
 
 configure_package_config_file(

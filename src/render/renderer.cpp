@@ -168,6 +168,10 @@ Status Renderer::init(const RendererConfig& config) {
     rhi::VkContextConfig vcfg{};
     vcfg.app_name = "Stratum";
     vcfg.enable_validation = config_.enable_validation;
+    vcfg.enable_sync_validation = config_.enable_sync_validation;
+    vcfg.enable_best_practices = config_.enable_best_practices;
+    vcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
+    vcfg.allowed_vuids = config_.allowed_validation_vuids;
     vcfg.enable_surface = !config_.headless;
     vcfg.initial_slab_bytes = 4ULL * 1024ULL * 1024ULL;
     vcfg.slab_bytes = 16ULL * 1024ULL * 1024ULL;

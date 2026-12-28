@@ -29,6 +29,10 @@ struct RuntimeConfig {
     std::string title;
     bool resizable = true;
     bool enable_validation = false;
+    bool enable_sync_validation = false;
+    bool enable_best_practices = false;
+    bool enable_gpu_assisted = false;
+    std::vector<std::string> allowed_validation_vuids;
     bool nextgen = false;
     bool enable_ddgi = false;
     bool enable_virtual_geometry = false;

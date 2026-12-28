@@ -434,6 +434,10 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.width = config_.width;
         rcfg.height = config_.height;
         rcfg.enable_validation = config_.enable_validation;
+        rcfg.enable_sync_validation = config_.enable_sync_validation;
+        rcfg.enable_best_practices = config_.enable_best_practices;
+        rcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
+        rcfg.allowed_validation_vuids = config_.allowed_validation_vuids;
         rcfg.shadow_map_size = config_.shadow_map_size;
         rcfg.exposure = config_.exposure;
         rcfg.enable_particles = config_.enable_particles;

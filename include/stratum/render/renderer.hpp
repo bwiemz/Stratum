@@ -121,6 +121,10 @@ struct RendererConfig {
     uint32_t width = 1280;
     uint32_t height = 720;
     bool enable_validation = false;
+    bool enable_sync_validation = false;
+    bool enable_best_practices = false;
+    bool enable_gpu_assisted = false;
+    std::vector<std::string> allowed_validation_vuids;
     uint32_t shadow_map_size = 2048;
     uint32_t csm_shadow_map_size = 1024;
     float exposure = 1.0f;
@@ -480,6 +484,7 @@ public:
     [[nodiscard]] std::string_view active_backend_name() const noexcept { return rhi::to_string(active_backend_); }
     [[nodiscard]] const rhi::IRhiDevice* active_rhi_device() const noexcept { return alt_backend_.get(); }
     [[nodiscard]] const rhi::VkContext& context() const noexcept { return ctx_; }
+    [[nodiscard]] rhi::VkContext& context() noexcept { return ctx_; }
     [[nodiscard]] uint64_t frame_index() const noexcept { return frame_index_; }
     [[nodiscard]] const FrameStats& last_frame_stats() const noexcept { return last_stats_; }
     [[nodiscard]] uint64_t last_render_graph_alias_savings_bytes() const noexcept {

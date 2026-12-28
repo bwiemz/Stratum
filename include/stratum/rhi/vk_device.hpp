@@ -138,10 +138,48 @@ struct ImageMipCopy {
     size_t data_size = 0;
 };
 
+enum class ValidationSeverity : uint8_t {
+    Info = 0,
+    Warning = 1,
+    Error = 2,
+};
+
+struct ValidationMessage {
+    ValidationSeverity severity = ValidationSeverity::Error;
+    bool is_sync_hazard = false;
+    int32_t message_id_number = 0;
+    std::string vuid;
+    std::string message_id;
+    std::string message;
+};
+
+struct ValidationReport {
+    bool validation_enabled = false;
+    bool sync_validation_enabled = false;
+    bool best_practices_enabled = false;
+    bool gpu_assisted_enabled = false;
+    uint64_t error_count = 0;
+    uint64_t sync_error_count = 0;
+    uint64_t warning_count = 0;
+    uint64_t filtered_count = 0;
+    std::vector<ValidationMessage> recent_messages;
+};
+
+[[nodiscard]] std::string extract_vulkan_vuid(std::string_view message_id,
+                                              std::string_view message);
+[[nodiscard]] bool is_vulkan_sync_hazard(std::string_view vuid,
+                                         std::string_view message_id,
+                                         std::string_view message) noexcept;
+
 struct VkContextConfig {
     std::string app_name = "Stratum";
     bool enable_validation = false;
     bool require_validation = false;
+    bool enable_sync_validation = false;
+    bool enable_best_practices = false;
+    bool enable_gpu_assisted = false;
+    std::vector<std::string> allowed_vuids;
+    uint32_t max_validation_messages = 64u;
     bool enable_surface = false;
     std::vector<const char*> instance_extensions;
     uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL;
@@ -242,13 +280,32 @@ public:
     }
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
     [[nodiscard]] bool validation_required() const noexcept { return validation_required_; }
+    [[nodiscard]] bool sync_validation_enabled() const noexcept { return sync_validation_enabled_; }
+    [[nodiscard]] bool best_practices_enabled() const noexcept { return best_practices_enabled_; }
+    [[nodiscard]] bool gpu_assisted_enabled() const noexcept { return gpu_assisted_enabled_; }
     [[nodiscard]] uint64_t validation_error_count() const noexcept {
         return validation_error_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t validation_sync_error_count() const noexcept {
+        return validation_sync_error_count_.load(std::memory_order_acquire);
     }
     [[nodiscard]] uint64_t validation_warning_count() const noexcept {
         return validation_warning_count_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t validation_filtered_count() const noexcept {
+        return validation_filtered_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::string last_validation_error() const;
+    [[nodiscard]] ValidationReport validation_report() const;
+    void clear_validation_report() noexcept;
+    void set_allowed_vuids(std::vector<std::string> vuids);
+    void add_allowed_vuid(std::string vuid);
+    void clear_allowed_vuids();
+    [[nodiscard]] bool is_vuid_allowed(std::string_view vuid) const;
+    void record_validation_event_for_test(ValidationSeverity severity,
+                                          std::string_view message_id,
+                                          int32_t message_id_number,
+                                          std::string_view message);
     [[nodiscard]] Status check_validation_errors() const;
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE; }
     [[nodiscard]] GpuAllocator& allocator() noexcept { return allocator_; }
@@ -260,6 +317,13 @@ private:
         VkDebugUtilsMessageTypeFlagsEXT types,
         const VkDebugUtilsMessengerCallbackDataEXT* data,
         void* user_data);
+
+    void record_validation_message(ValidationSeverity severity,
+                                   std::string_view message_id,
+                                   int32_t message_id_number,
+                                   std::string_view message);
+    [[nodiscard]] bool is_vuid_allowed_locked(std::string_view vuid,
+                                              std::string_view message_id) const noexcept;
 
     VkDispatchTable vk_{};
     VkContextConfig config_{};
@@ -291,10 +355,18 @@ private:
     std::vector<std::string> enabled_device_extensions_;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
+    bool sync_validation_enabled_ = false;
+    bool best_practices_enabled_ = false;
+    bool gpu_assisted_enabled_ = false;
+    uint32_t max_validation_messages_ = 64u;
     std::atomic<uint64_t> validation_error_count_{0};
+    std::atomic<uint64_t> validation_sync_error_count_{0};
     std::atomic<uint64_t> validation_warning_count_{0};
+    std::atomic<uint64_t> validation_filtered_count_{0};
     mutable std::mutex validation_mutex_{};
     std::string last_validation_error_;
+    std::vector<ValidationMessage> validation_messages_;
+    std::vector<std::string> allowed_vuids_;
 };
 
 } // namespace stratum::rhi

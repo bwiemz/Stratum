@@ -1,0 +1,284 @@
+{
+  "version": 1,
+  "description": "Stratum Production Visual Regression Golden Manifest (5 canonical scenes with per-backend Software + Vulkan goldens and calibrated OpenGL parity thresholds)",
+  "cases": [
+    {
+      "name": "pbr_materials_shadows",
+      "scene_type": "procedural",
+      "scene_id": "pbr_materials_shadows",
+      "seed": 9001,
+      "width": 320,
+      "height": 180,
+      "frames": 1,
+      "backend": "all",
+      "enable_ui_overlay": false,
+      "enable_nextgen": false,
+      "golden_path": "software/pbr_materials_shadows.ppm",
+      "vulkan_golden_path": "vulkan/pbr_materials_shadows.ppm",
+      "camera": {
+        "pos": [0.0, 3.6, 8.2],
+        "look_at": [0.0, 1.0, 0.0],
+        "fov": 48.0,
+        "near": 0.1,
+        "far": 120.0
+      },
+      "thresholds": {
+        "min_psnr_db": 40.0,
+        "min_ssim": 0.99,
+        "max_rmse": 2.5,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 4,
+        "max_outlier_pixel_fraction": 0.01,
+        "min_mean_luma": 10.0
+      },
+      "vulkan_thresholds": {
+        "min_psnr_db": 28.0,
+        "min_ssim": 0.95,
+        "max_rmse": 11.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 8,
+        "max_outlier_pixel_fraction": 0.05,
+        "min_mean_luma": 10.0
+      },
+      "gpu_thresholds": {
+        "min_psnr_db": 18.0,
+        "min_ssim": 0.78,
+        "max_rmse": 30.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 24,
+        "max_outlier_pixel_fraction": 1.0,
+        "min_mean_luma": 10.0
+      },
+      "rois": [
+        {
+          "name": "hero_spheres_and_shadows",
+          "x": 32,
+          "y": 36,
+          "width": 256,
+          "height": 124
+        }
+      ]
+    },
+    {
+      "name": "clustered_lights_emissive_glass",
+      "scene_type": "procedural",
+      "scene_id": "clustered_lights_emissive_glass",
+      "seed": 9002,
+      "width": 320,
+      "height": 180,
+      "frames": 1,
+      "backend": "all",
+      "enable_ui_overlay": false,
+      "enable_nextgen": false,
+      "golden_path": "software/clustered_lights_emissive_glass.ppm",
+      "vulkan_golden_path": "vulkan/clustered_lights_emissive_glass.ppm",
+      "camera": {
+        "pos": [0.0, 2.9, 8.6],
+        "look_at": [0.0, 1.35, -0.4],
+        "fov": 50.0,
+        "near": 0.1,
+        "far": 120.0
+      },
+      "thresholds": {
+        "min_psnr_db": 40.0,
+        "min_ssim": 0.99,
+        "max_rmse": 2.5,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 4,
+        "max_outlier_pixel_fraction": 0.01,
+        "min_mean_luma": 8.0
+      },
+      "vulkan_thresholds": {
+        "min_psnr_db": 28.0,
+        "min_ssim": 0.95,
+        "max_rmse": 11.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 8,
+        "max_outlier_pixel_fraction": 0.05,
+        "min_mean_luma": 8.0
+      },
+      "gpu_thresholds": {
+        "min_psnr_db": 32.0,
+        "min_ssim": 0.96,
+        "max_rmse": 8.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 24,
+        "max_outlier_pixel_fraction": 1.0,
+        "min_mean_luma": 8.0
+      },
+      "rois": [
+        {
+          "name": "emissive_and_glass_center",
+          "x": 36,
+          "y": 28,
+          "width": 248,
+          "height": 132
+        }
+      ]
+    },
+    {
+      "name": "terrain_foliage",
+      "scene_type": "procedural",
+      "scene_id": "terrain_foliage",
+      "seed": 9031,
+      "width": 320,
+      "height": 180,
+      "frames": 1,
+      "backend": "all",
+      "enable_ui_overlay": false,
+      "enable_nextgen": false,
+      "golden_path": "software/terrain_foliage.ppm",
+      "vulkan_golden_path": "vulkan/terrain_foliage.ppm",
+      "camera": {
+        "pos": [0.0, 9.5, 21.0],
+        "look_at": [0.0, 3.2, -4.0],
+        "fov": 52.0,
+        "near": 0.1,
+        "far": 220.0
+      },
+      "thresholds": {
+        "min_psnr_db": 40.0,
+        "min_ssim": 0.99,
+        "max_rmse": 2.5,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 4,
+        "max_outlier_pixel_fraction": 0.01,
+        "min_mean_luma": 10.0
+      },
+      "vulkan_thresholds": {
+        "min_psnr_db": 26.0,
+        "min_ssim": 0.93,
+        "max_rmse": 13.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 8,
+        "max_outlier_pixel_fraction": 0.06,
+        "min_mean_luma": 10.0
+      },
+      "gpu_thresholds": {
+        "min_psnr_db": 28.0,
+        "min_ssim": 0.94,
+        "max_rmse": 12.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 24,
+        "max_outlier_pixel_fraction": 1.0,
+        "min_mean_luma": 10.0
+      },
+      "rois": [
+        {
+          "name": "terrain_horizon_and_trees",
+          "x": 24,
+          "y": 36,
+          "width": 272,
+          "height": 124
+        }
+      ]
+    },
+    {
+      "name": "ui_overlay",
+      "scene_type": "procedural",
+      "scene_id": "ui_overlay",
+      "seed": 9004,
+      "width": 320,
+      "height": 180,
+      "frames": 1,
+      "backend": "all",
+      "enable_ui_overlay": true,
+      "enable_nextgen": false,
+      "golden_path": "software/ui_overlay.ppm",
+      "vulkan_golden_path": "vulkan/ui_overlay.ppm",
+      "camera": {
+        "pos": [0.0, 3.2, 7.6],
+        "look_at": [0.0, 1.1, 0.0],
+        "fov": 48.0,
+        "near": 0.1,
+        "far": 120.0
+      },
+      "thresholds": {
+        "min_psnr_db": 40.0,
+        "min_ssim": 0.99,
+        "max_rmse": 2.5,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 4,
+        "max_outlier_pixel_fraction": 0.01,
+        "min_mean_luma": 10.0
+      },
+      "vulkan_thresholds": {
+        "min_psnr_db": 26.0,
+        "min_ssim": 0.93,
+        "max_rmse": 13.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 10,
+        "max_outlier_pixel_fraction": 0.06,
+        "min_mean_luma": 10.0
+      },
+      "gpu_thresholds": {
+        "min_psnr_db": 22.0,
+        "min_ssim": 0.88,
+        "max_rmse": 20.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 24,
+        "max_outlier_pixel_fraction": 1.0,
+        "min_mean_luma": 10.0
+      },
+      "rois": [
+        {
+          "name": "hud_header_and_bars",
+          "x": 8,
+          "y": 6,
+          "width": 304,
+          "height": 64
+        }
+      ]
+    },
+    {
+      "name": "aether_citadel_courtyard",
+      "scene_type": "file",
+      "scene_path": "samples/aether_citadel/scenes/level1_courtyard.stscene",
+      "seed": 9005,
+      "width": 320,
+      "height": 180,
+      "frames": 1,
+      "backend": "all",
+      "enable_ui_overlay": false,
+      "enable_nextgen": false,
+      "golden_path": "software/aether_citadel_courtyard.ppm",
+      "vulkan_golden_path": "vulkan/aether_citadel_courtyard.ppm",
+      "thresholds": {
+        "min_psnr_db": 40.0,
+        "min_ssim": 0.99,
+        "max_rmse": 2.5,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 4,
+        "max_outlier_pixel_fraction": 0.01,
+        "min_mean_luma": 8.0
+      },
+      "vulkan_thresholds": {
+        "min_psnr_db": 26.0,
+        "min_ssim": 0.93,
+        "max_rmse": 13.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 8,
+        "max_outlier_pixel_fraction": 0.06,
+        "min_mean_luma": 8.0
+      },
+      "gpu_thresholds": {
+        "min_psnr_db": 24.0,
+        "min_ssim": 0.90,
+        "max_rmse": 18.0,
+        "max_channel_delta": 255,
+        "outlier_channel_threshold": 24,
+        "max_outlier_pixel_fraction": 1.0,
+        "min_mean_luma": 8.0
+      },
+      "rois": [
+        {
+          "name": "courtyard_center",
+          "x": 40,
+          "y": 30,
+          "width": 240,
+          "height": 120
+        }
+      ]
+    }
+  ]
+}

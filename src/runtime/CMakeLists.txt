@@ -6,6 +6,7 @@ add_library(stratum_runtime_cpu STATIC
     simulation_save.cpp
     simulation_session.cpp
     soak_harness.cpp
+    visual_regression_software.cpp
     world_streamer.cpp
 )
 
@@ -25,6 +26,7 @@ target_link_libraries(stratum_runtime_cpu
         stratum_platform
         stratum_assets
         stratum_terrain_core
+        stratum_rhi_core
         stratum_physics
         stratum_scene
         stratum_particles_core

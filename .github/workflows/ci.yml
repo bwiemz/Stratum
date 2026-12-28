@@ -71,14 +71,31 @@ jobs:
             fi
           done
 
-      - name: Run CPU-only test suite (includes deterministic replay, Aether Citadel completion & soak)
+      - name: Run CPU-only test suite (includes deterministic replay, Aether Citadel completion, soak & visual regression)
         env:
           CXX: ${{ matrix.compiler }}
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
+          STRATUM_VISUAL_DIFF_DIR: build-cpu/visual-diffs-cpu
         run: |
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
+          ctest --test-dir build-cpu -N | grep -q "test_visual_regression_cpu"
           ctest --test-dir build-cpu --output-on-failure
+
+      - name: Run CPU-only visual regression gate (Software RHI)
+        run: |
+          ./build-cpu/tests/render/test_visual_regression_cpu \
+            --manifest tests/golden/manifest.json \
+            --diff-dir build-cpu/visual-diffs-cpu \
+            --json build-cpu/visual-diffs-cpu/report.json
+
+      - name: Upload visual regression diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs-cpu-${{ matrix.compiler }}-${{ matrix.build_type }}
+          path: build-cpu/visual-diffs-cpu
+          if-no-files-found: ignore
 
   sanitizers:
     name: Sanitizer (${{ matrix.preset }})
@@ -110,12 +127,13 @@ jobs:
       - name: Lower ASLR entropy for Sanitizer compatibility on Linux 6.8+
         run: sudo sysctl -w vm.mmap_rnd_bits=28
 
-      - name: Run ${{ matrix.preset }} tests (includes Aether Citadel completion & bounded soak)
+      - name: Run ${{ matrix.preset }} tests (includes Aether Citadel completion, bounded soak & visual regression)
         env:
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
         run: |
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}"
 
   gpu-vulkan-validation:
@@ -214,6 +232,7 @@ jobs:
           EGL_PLATFORM: surfaceless
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
           STRATUM_SOAK_GPU_FRAMES: ${{ github.event.inputs.soak_gpu_frames }}
+          STRATUM_VISUAL_DIFF_DIR: build-${{ matrix.preset }}/visual-diffs-ctest
         run: |
           if [ "${{ matrix.preset }}" = "clang-release" ]; then
             export CXX=clang++
@@ -222,7 +241,41 @@ jobs:
           fi
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_gpu"
           ctest --preset "${{ matrix.preset }}"
+
+      - name: Run CLI visual regression & Vulkan sync-validation gate
+        env:
+          STRATUM_REQUIRE_VK_VALIDATION: "1"
+          STRATUM_VK_SYNC_VALIDATION: "1"
+          STRATUM_SOFTWARE_GPU: "1"
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: |
+          ./build-${{ matrix.preset }}/src/cli/stratum visual-test \
+            --manifest tests/golden/manifest.json \
+            --backend vulkan \
+            --sync-validation \
+            --diff-dir build-${{ matrix.preset }}/visual-diffs-vulkan \
+            --json build-${{ matrix.preset }}/visual-diffs-vulkan/report.json
+          ./build-${{ matrix.preset }}/src/cli/stratum visual-test \
+            --manifest tests/golden/manifest.json \
+            --backend software \
+            --diff-dir build-${{ matrix.preset }}/visual-diffs-software \
+            --json build-${{ matrix.preset }}/visual-diffs-software/report.json
+
+      - name: Upload visual regression diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs-gpu-${{ matrix.preset }}
+          path: |
+            build-${{ matrix.preset }}/visual-diffs-ctest
+            build-${{ matrix.preset }}/visual-diffs-vulkan
+            build-${{ matrix.preset }}/visual-diffs-software
+          if-no-files-found: ignore
 
       - name: Run headless performance regression gate (Release)
         if: matrix.preset == 'gcc-release'
@@ -268,11 +321,26 @@ jobs:
         shell: cmd
         run: cmake --build --preset msvc-cpu-only-release -j
 
-      - name: Run Windows MSVC CPU-Only test suite (includes Aether Citadel completion & soak)
+      - name: Run Windows MSVC CPU-Only test suite (includes Aether Citadel completion, soak & visual regression)
         shell: cmd
         env:
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
+          STRATUM_VISUAL_DIFF_DIR: build-msvc-cpu-only-release/visual-diffs-windows
         run: |
           ctest --preset msvc-cpu-only-release -N | findstr /C:"aether_citadel_completion"
           ctest --preset msvc-cpu-only-release -N | findstr /C:"test_soak_stability"
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_visual_regression_cpu"
           ctest --preset msvc-cpu-only-release
+
+      - name: Run Windows MSVC visual regression gate (Software RHI)
+        shell: cmd
+        run: |
+          build-msvc-cpu-only-release\tests\render\test_visual_regression_cpu.exe --manifest tests\golden\manifest.json --diff-dir build-msvc-cpu-only-release\visual-diffs-windows --json build-msvc-cpu-only-release\visual-diffs-windows\report.json
+
+      - name: Upload visual regression diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs-windows-msvc
+          path: build-msvc-cpu-only-release/visual-diffs-windows
+          if-no-files-found: ignore

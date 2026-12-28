@@ -170,6 +170,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO = 1000161003,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000,
     VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1000244001,
+    VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT = 1000247000,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 = 1000314000,
     VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 = 1000314001,
     VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 = 1000314002,
@@ -2213,6 +2214,37 @@ typedef struct VkDebugUtilsMessengerCreateInfoEXT {
     void* pUserData;
 } VkDebugUtilsMessengerCreateInfoEXT;
 
+// VK_EXT_validation_features (exact Khronos C ABI)
+#define VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME "VK_EXT_validation_features"
+
+typedef enum VkValidationFeatureEnableEXT {
+    VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT = 0,
+    VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT = 1,
+    VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT = 2,
+    VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT = 3,
+    VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT = 4,
+} VkValidationFeatureEnableEXT;
+
+typedef enum VkValidationFeatureDisableEXT {
+    VK_VALIDATION_FEATURE_DISABLE_ALL_EXT = 0,
+    VK_VALIDATION_FEATURE_DISABLE_SHADERS_EXT = 1,
+    VK_VALIDATION_FEATURE_DISABLE_THREAD_SAFETY_EXT = 2,
+    VK_VALIDATION_FEATURE_DISABLE_API_PARAMETERS_EXT = 3,
+    VK_VALIDATION_FEATURE_DISABLE_OBJECT_LIFETIMES_EXT = 4,
+    VK_VALIDATION_FEATURE_DISABLE_CORE_CHECKS_EXT = 5,
+    VK_VALIDATION_FEATURE_DISABLE_UNIQUE_HANDLES_EXT = 6,
+    VK_VALIDATION_FEATURE_DISABLE_SHADER_VALIDATION_CACHE_EXT = 7,
+} VkValidationFeatureDisableEXT;
+
+typedef struct VkValidationFeaturesEXT {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t enabledValidationFeatureCount;
+    const VkValidationFeatureEnableEXT* pEnabledValidationFeatures;
+    uint32_t disabledValidationFeatureCount;
+    const VkValidationFeatureDisableEXT* pDisabledValidationFeatures;
+} VkValidationFeaturesEXT;
+
 // ABI Size & Alignment Verification
 static_assert(sizeof(VkInstance) == 8);
 static_assert(sizeof(VkBuffer) == 8);
@@ -2243,6 +2275,11 @@ static_assert(sizeof(VkPhysicalDeviceLimits) == 504);
 static_assert(sizeof(VkPhysicalDeviceProperties) == 824);
 static_assert(sizeof(VkDebugUtilsMessengerCallbackDataEXT) == 96);
 static_assert(sizeof(VkDebugUtilsMessengerCreateInfoEXT) == 48);
+static_assert(sizeof(VkValidationFeaturesEXT) == 48);
+static_assert(offsetof(VkValidationFeaturesEXT, enabledValidationFeatureCount) == 16);
+static_assert(offsetof(VkValidationFeaturesEXT, pEnabledValidationFeatures) == 24);
+static_assert(offsetof(VkValidationFeaturesEXT, disabledValidationFeatureCount) == 32);
+static_assert(offsetof(VkValidationFeaturesEXT, pDisabledValidationFeatures) == 40);
 static_assert(sizeof(VkAccelerationStructureKHR) == 8);
 static_assert(sizeof(VkDeferredOperationKHR) == 8);
 static_assert(sizeof(VkTransformMatrixKHR) == 48);

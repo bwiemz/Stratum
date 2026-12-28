@@ -36,7 +36,117 @@ bool contains_cstr(const std::vector<const char*>& list, const char* needle) {
     return false;
 }
 
+bool has_extension_prop(const std::vector<VkExtensionProperties>& props, std::string_view name) noexcept {
+    for (const VkExtensionProperties& ep : props) {
+        if (std::string_view(ep.extensionName) == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_vuid_char(char c) noexcept {
+    const unsigned char u = static_cast<unsigned char>(c);
+    return (u >= 'A' && u <= 'Z') ||
+           (u >= 'a' && u <= 'z') ||
+           (u >= '0' && u <= '9') ||
+           c == '-' || c == '_' || c == ':' || c == '.';
+}
+
+std::string trim_sv(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return std::string(sv);
+}
+
+bool ascii_contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) {
+        return false;
+    }
+    auto lower_ascii = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (lower_ascii(haystack[i + j]) != lower_ascii(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+std::string extract_vulkan_vuid(std::string_view message_id, std::string_view message) {
+    constexpr std::string_view kPrefixes[] = {
+        "VUID-", "SYNC-", "BestPractices-", "UNASSIGNED-", "WARNING-", "GPUAV-"
+    };
+    auto find_in = [&](std::string_view text) -> std::string {
+        for (std::string_view prefix : kPrefixes) {
+            const size_t pos = text.find(prefix);
+            if (pos != std::string_view::npos) {
+                size_t end = pos;
+                while (end < text.size() && is_vuid_char(text[end])) {
+                    ++end;
+                }
+                while (end > pos && (text[end - 1] == ':' || text[end - 1] == '.' || text[end - 1] == '-')) {
+                    --end;
+                }
+                if (end > pos) {
+                    return std::string(text.substr(pos, end - pos));
+                }
+            }
+        }
+        return {};
+    };
+
+    if (std::string v = find_in(message_id); !v.empty()) {
+        return v;
+    }
+    if (std::string v = find_in(message); !v.empty()) {
+        return v;
+    }
+    // Check bracketed token like "[ MyVuid ]"
+    const size_t lb = message.find('[');
+    if (lb != std::string_view::npos) {
+        const size_t rb = message.find(']', lb + 1);
+        if (rb != std::string_view::npos && rb > lb + 1 && (rb - lb) <= 160u) {
+            std::string tok = trim_sv(message.substr(lb + 1, rb - lb - 1));
+            if (!tok.empty() && tok.find(' ') == std::string::npos) {
+                return tok;
+            }
+        }
+    }
+    return trim_sv(message_id.empty() ? std::string_view("VULKAN") : message_id);
+}
+
+bool is_vulkan_sync_hazard(std::string_view vuid,
+                           std::string_view message_id,
+                           std::string_view message) noexcept {
+    if (vuid.starts_with("SYNC-") || message_id.starts_with("SYNC-")) {
+        return true;
+    }
+    if (ascii_contains_ci(vuid, "sync-hazard") ||
+        ascii_contains_ci(message_id, "sync-hazard") ||
+        ascii_contains_ci(vuid, "synchronization")) {
+        return true;
+    }
+    if (message.find("[ SYNC-") != std::string_view::npos ||
+        message.find("[SYNC-") != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
 
 // --- GpuAllocator ---
 
@@ -350,6 +460,83 @@ VkContext::~VkContext() {
     shutdown();
 }
 
+bool VkContext::is_vuid_allowed_locked(std::string_view vuid,
+                                       std::string_view message_id) const noexcept {
+    for (const std::string& pattern : allowed_vuids_) {
+        if (pattern.empty()) {
+            continue;
+        }
+        if (pattern.back() == '*') {
+            const std::string_view prefix(pattern.data(), pattern.size() - 1u);
+            if (vuid.starts_with(prefix) || message_id.starts_with(prefix)) {
+                return true;
+            }
+        } else if (vuid == pattern || message_id == pattern) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VkContext::record_validation_message(ValidationSeverity severity,
+                                          std::string_view message_id,
+                                          int32_t message_id_number,
+                                          std::string_view message) {
+    const std::string_view safe_id = message_id.empty() ? std::string_view("VULKAN") : message_id;
+    const std::string_view safe_msg = message.empty() ? std::string_view("(null validation message)") : message;
+    const std::string vuid = extract_vulkan_vuid(safe_id, safe_msg);
+    const bool sync_hazard = is_vulkan_sync_hazard(vuid, safe_id, safe_msg);
+
+    bool filtered = false;
+    {
+        std::lock_guard<std::mutex> lock(validation_mutex_);
+        filtered = is_vuid_allowed_locked(vuid, safe_id);
+        if (!filtered) {
+            if (severity == ValidationSeverity::Error) {
+                last_validation_error_ = std::string(safe_id) + ": " + std::string(safe_msg);
+            }
+            if (max_validation_messages_ > 0u) {
+                if (validation_messages_.size() >= max_validation_messages_) {
+                    validation_messages_.erase(validation_messages_.begin());
+                }
+                constexpr size_t kMaxMsgChars = 1024u;
+                std::string bounded_msg(safe_msg.substr(0, std::min(safe_msg.size(), kMaxMsgChars)));
+                validation_messages_.push_back(ValidationMessage{
+                    severity,
+                    sync_hazard,
+                    message_id_number,
+                    vuid,
+                    std::string(safe_id),
+                    std::move(bounded_msg)
+                });
+            }
+        }
+    }
+
+    if (filtered) {
+        validation_filtered_count_.fetch_add(1, std::memory_order_acq_rel);
+        return;
+    }
+
+    if (severity == ValidationSeverity::Error) {
+        validation_error_count_.fetch_add(1, std::memory_order_acq_rel);
+        if (sync_hazard) {
+            validation_sync_error_count_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        core::log_error("VulkanValidation", "[{}] {}", safe_id, safe_msg);
+    } else if (severity == ValidationSeverity::Warning) {
+        validation_warning_count_.fetch_add(1, std::memory_order_acq_rel);
+        core::log_warn("VulkanValidation", "[{}] {}", safe_id, safe_msg);
+    }
+}
+
+void VkContext::record_validation_event_for_test(ValidationSeverity severity,
+                                                 std::string_view message_id,
+                                                 int32_t message_id_number,
+                                                 std::string_view message) {
+    record_validation_message(severity, message_id, message_id_number, message);
+}
+
 VkBool32 VkContext::debug_utils_callback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT /*types*/,
@@ -358,18 +545,22 @@ VkBool32 VkContext::debug_utils_callback(
     auto* self = static_cast<VkContext*>(user_data);
     const char* msg = (data && data->pMessage) ? data->pMessage : "(null validation message)";
     const char* id = (data && data->pMessageIdName) ? data->pMessageIdName : "VULKAN";
+    const int32_t id_num = data ? data->messageIdNumber : 0;
 
+    ValidationSeverity sev = ValidationSeverity::Info;
     if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
-        if (self) {
-            self->validation_error_count_.fetch_add(1, std::memory_order_acq_rel);
-            std::lock_guard<std::mutex> lock(self->validation_mutex_);
-            self->last_validation_error_ = std::string(id) + ": " + msg;
-        }
-        core::log_error("VulkanValidation", "[{}] {}", id, msg);
+        sev = ValidationSeverity::Error;
     } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0) {
-        if (self) {
-            self->validation_warning_count_.fetch_add(1, std::memory_order_acq_rel);
+        sev = ValidationSeverity::Warning;
+    }
+
+    if (self) {
+        if (sev != ValidationSeverity::Info) {
+            self->record_validation_message(sev, id, id_num, msg);
         }
+    } else if (sev == ValidationSeverity::Error) {
+        core::log_error("VulkanValidation", "[{}] {}", id, msg);
+    } else if (sev == ValidationSeverity::Warning) {
         core::log_warn("VulkanValidation", "[{}] {}", id, msg);
     }
     return VK_FALSE;
@@ -380,6 +571,66 @@ std::string VkContext::last_validation_error() const {
     return last_validation_error_;
 }
 
+ValidationReport VkContext::validation_report() const {
+    ValidationReport rep{};
+    rep.validation_enabled = validation_enabled_;
+    rep.sync_validation_enabled = sync_validation_enabled_;
+    rep.best_practices_enabled = best_practices_enabled_;
+    rep.gpu_assisted_enabled = gpu_assisted_enabled_;
+    rep.error_count = validation_error_count();
+    rep.sync_error_count = validation_sync_error_count();
+    rep.warning_count = validation_warning_count();
+    rep.filtered_count = validation_filtered_count();
+    {
+        std::lock_guard<std::mutex> lock(validation_mutex_);
+        rep.recent_messages = validation_messages_;
+    }
+    return rep;
+}
+
+void VkContext::clear_validation_report() noexcept {
+    validation_error_count_.store(0, std::memory_order_release);
+    validation_sync_error_count_.store(0, std::memory_order_release);
+    validation_warning_count_.store(0, std::memory_order_release);
+    validation_filtered_count_.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    last_validation_error_.clear();
+    validation_messages_.clear();
+}
+
+void VkContext::set_allowed_vuids(std::vector<std::string> vuids) {
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    allowed_vuids_.clear();
+    allowed_vuids_.reserve(vuids.size());
+    for (std::string& v : vuids) {
+        std::string trimmed = trim_sv(v);
+        if (!trimmed.empty()) {
+            allowed_vuids_.push_back(std::move(trimmed));
+        }
+    }
+}
+
+void VkContext::add_allowed_vuid(std::string vuid) {
+    std::string trimmed = trim_sv(vuid);
+    if (trimmed.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    if (std::find(allowed_vuids_.begin(), allowed_vuids_.end(), trimmed) == allowed_vuids_.end()) {
+        allowed_vuids_.push_back(std::move(trimmed));
+    }
+}
+
+void VkContext::clear_allowed_vuids() {
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    allowed_vuids_.clear();
+}
+
+bool VkContext::is_vuid_allowed(std::string_view vuid) const {
+    std::lock_guard<std::mutex> lock(validation_mutex_);
+    return is_vuid_allowed_locked(vuid, vuid);
+}
+
 Status VkContext::check_validation_errors() const {
     const uint64_t errs = validation_error_count();
     if (errs == 0) {
@@ -387,20 +638,45 @@ Status VkContext::check_validation_errors() const {
     }
     return std::unexpected(make_error(
         ErrorCode::VulkanError,
-        std::format("Vulkan validation reported {} error(s): {}", errs, last_validation_error())));
+        std::format("Vulkan validation reported {} error(s) ({} sync): {}",
+                    errs, validation_sync_error_count(), last_validation_error())));
 }
 
 Status VkContext::init_instance(const VkContextConfig& config) {
     shutdown();
     config_ = config;
     validation_enabled_ = false;
+    sync_validation_enabled_ = false;
+    best_practices_enabled_ = false;
+    gpu_assisted_enabled_ = false;
+    max_validation_messages_ = config_.max_validation_messages;
+
+    const bool want_sync = config_.enable_sync_validation ||
+                           env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
+    const bool want_best_practices = config_.enable_best_practices ||
+                                     env_flag_enabled("STRATUM_VK_BEST_PRACTICES");
+    const bool want_gpu_assisted = config_.enable_gpu_assisted ||
+                                   env_flag_enabled("STRATUM_VK_GPU_ASSISTED");
     validation_required_ = config_.require_validation || env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION");
-    const bool want_validation = config_.enable_validation || validation_required_;
-    validation_error_count_.store(0, std::memory_order_release);
-    validation_warning_count_.store(0, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(validation_mutex_);
-        last_validation_error_.clear();
+    const bool want_validation = config_.enable_validation ||
+                                 validation_required_ ||
+                                 want_sync ||
+                                 want_best_practices ||
+                                 want_gpu_assisted;
+
+    clear_validation_report();
+    set_allowed_vuids(config_.allowed_vuids);
+    if (const char* env_allow = std::getenv("STRATUM_VK_ALLOW_VUIDS"); env_allow && env_allow[0] != '\0') {
+        std::string_view rest(env_allow);
+        while (!rest.empty()) {
+            const size_t sep = rest.find(',');
+            const std::string_view tok = (sep == std::string_view::npos) ? rest : rest.substr(0, sep);
+            add_allowed_vuid(std::string(tok));
+            if (sep == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(sep + 1);
+        }
     }
 
     if (auto st = vk_.load_global(); !st) {
@@ -414,9 +690,9 @@ Status VkContext::init_instance(const VkContextConfig& config) {
         vk_.enumerate_instance_layer_properties(&layer_count, avail_layers.data());
     }
 
+    constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
     std::vector<const char*> enabled_layers;
     if (want_validation) {
-        constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
         bool found = false;
         for (const VkLayerProperties& lp : avail_layers) {
             if (std::string_view(lp.layerName) == kValidationLayer) {
@@ -444,6 +720,19 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     if (ext_count > 0) {
         vk_.enumerate_instance_extension_properties(nullptr, &ext_count, avail_exts.data());
     }
+    if (validation_enabled_) {
+        uint32_t layer_ext_count = 0;
+        vk_.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, nullptr);
+        if (layer_ext_count > 0) {
+            std::vector<VkExtensionProperties> layer_exts(layer_ext_count);
+            vk_.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, layer_exts.data());
+            for (const VkExtensionProperties& ep : layer_exts) {
+                if (!has_extension_prop(avail_exts, ep.extensionName)) {
+                    avail_exts.push_back(ep);
+                }
+            }
+        }
+    }
 
     std::vector<const char*> enabled_exts;
     for (const char* req : config_.instance_extensions) {
@@ -456,41 +745,58 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
 
     bool enable_debug_utils = false;
+    std::vector<VkValidationFeatureEnableEXT> enabled_val_features;
     if (validation_enabled_) {
         constexpr const char* kDebugUtilsExt = "VK_EXT_debug_utils";
-        for (const VkExtensionProperties& ep : avail_exts) {
-            if (std::string_view(ep.extensionName) == kDebugUtilsExt) {
-                if (!contains_cstr(enabled_exts, kDebugUtilsExt)) {
-                    enabled_exts.push_back(kDebugUtilsExt);
-                }
-                enable_debug_utils = true;
-                break;
+        if (has_extension_prop(avail_exts, kDebugUtilsExt)) {
+            if (!contains_cstr(enabled_exts, kDebugUtilsExt)) {
+                enabled_exts.push_back(kDebugUtilsExt);
             }
+            enable_debug_utils = true;
+        }
+
+        if (want_sync || want_best_practices || want_gpu_assisted) {
+            if (has_extension_prop(avail_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+                if (want_sync) {
+                    enabled_val_features.push_back(
+                        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT);
+                    sync_validation_enabled_ = true;
+                }
+                if (want_best_practices) {
+                    enabled_val_features.push_back(
+                        VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT);
+                    best_practices_enabled_ = true;
+                }
+                if (want_gpu_assisted) {
+                    enabled_val_features.push_back(
+                        VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT);
+                    gpu_assisted_enabled_ = true;
+                }
+                if (!enabled_val_features.empty() &&
+                    !contains_cstr(enabled_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+                    enabled_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                }
+            } else {
+                core::log_warn("RHI", "VK_EXT_validation_features unavailable; skipping extra validation features");
+            }
+        }
+        if (env_flag_enabled("VK_KHRONOS_VALIDATION_VALIDATE_SYNC")) {
+            sync_validation_enabled_ = true;
         }
     }
 
     // Enable optional promoted instance extension queried by external runtimes (e.g. NGX).
     {
         constexpr const char* kGetPhysDevProps2Ext = "VK_KHR_get_physical_device_properties2";
-        for (const VkExtensionProperties& ep : avail_exts) {
-            if (std::string_view(ep.extensionName) == kGetPhysDevProps2Ext) {
-                if (!contains_cstr(enabled_exts, kGetPhysDevProps2Ext)) {
-                    enabled_exts.push_back(kGetPhysDevProps2Ext);
-                }
-                break;
+        if (has_extension_prop(avail_exts, kGetPhysDevProps2Ext)) {
+            if (!contains_cstr(enabled_exts, kGetPhysDevProps2Ext)) {
+                enabled_exts.push_back(kGetPhysDevProps2Ext);
             }
         }
     }
 
     for (const char* req : enabled_exts) {
-        bool found = false;
-        for (const VkExtensionProperties& ep : avail_exts) {
-            if (std::string_view(ep.extensionName) == req) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (!has_extension_prop(avail_exts, req)) {
             return std::unexpected(make_error(ErrorCode::Unsupported,
                                               std::string("Missing required Vulkan instance extension: ") + req));
         }
@@ -515,6 +821,7 @@ Status VkContext::init_instance(const VkContextConfig& config) {
 
     VkDebugUtilsMessengerCreateInfoEXT dbg_ci{};
     dbg_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    dbg_ci.pNext = nullptr;
     dbg_ci.messageSeverity =
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
@@ -525,9 +832,22 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     dbg_ci.pfnUserCallback = &VkContext::debug_utils_callback;
     dbg_ci.pUserData = this;
 
+    VkValidationFeaturesEXT val_features{};
+    val_features.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    val_features.pNext = enable_debug_utils ? &dbg_ci : nullptr;
+    val_features.enabledValidationFeatureCount = static_cast<uint32_t>(enabled_val_features.size());
+    val_features.pEnabledValidationFeatures =
+        enabled_val_features.empty() ? nullptr : enabled_val_features.data();
+
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ci.pNext = enable_debug_utils ? &dbg_ci : nullptr;
+    if (!enabled_val_features.empty()) {
+        ci.pNext = &val_features;
+    } else if (enable_debug_utils) {
+        ci.pNext = &dbg_ci;
+    } else {
+        ci.pNext = nullptr;
+    }
     ci.pApplicationInfo = &app_info;
     ci.enabledLayerCount = static_cast<uint32_t>(enabled_layers.size());
     ci.ppEnabledLayerNames = enabled_layers.empty() ? nullptr : enabled_layers.data();
