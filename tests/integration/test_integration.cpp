@@ -10538,6 +10538,715 @@ STRATUM_TEST(rank17_cross_platform_standalone_deploy_verify_aether_citadel) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(chained_production_readiness_e2e) {
+    using namespace stratum;
+    TempDir tmp("prod_readiness_all17_e2e");
+    const fs::path unrelated_cwd = core::os_temp_dir();
+    const fs::path src_dir(STRATUM_SOURCE_DIR);
+    const fs::path bin_dir(STRATUM_BINARY_DIR);
+    const fs::path cmake_exe = core::os_find_executable("cmake");
+    STRATUM_EXPECT_FALSE(cmake_exe.empty());
+    if (cmake_exe.empty()) {
+        return;
+    }
+
+    auto parse_cli_json = [](const std::string& raw) -> Result<scene::JsonValue> {
+        std::string_view sv(raw);
+        if (const size_t pos = sv.find('{'); pos != std::string_view::npos) {
+            sv = sv.substr(pos);
+        }
+        return scene::parse_json(sv);
+    };
+
+    auto contains_path_token = [](std::string_view haystack, const fs::path& forbidden) -> bool {
+        if (forbidden.empty()) return false;
+        std::string native = forbidden.string();
+        std::string generic = native;
+        for (char& ch : generic) {
+            if (ch == '\\') ch = '/';
+        }
+        while (generic.size() > 1u && generic.back() == '/') {
+            generic.pop_back();
+        }
+        return (!native.empty() && haystack.find(native) != std::string_view::npos) ||
+               (!generic.empty() && haystack.find(generic) != std::string_view::npos);
+    };
+
+    // ========================================================================
+    // STAGE 1 (Rank 10): Relocatable SDK Install -> Move -> Audit -> External Aether Citadel Build
+    // ========================================================================
+    const fs::path sdk_orig = tmp.path / "sdk_orig";
+    const fs::path sdk_moved = tmp.path / "sdk_relocated";
+    {
+        std::vector<std::string> inst_args = {
+            "--install", bin_dir.string(),
+            "--prefix", sdk_orig.string()
+        };
+#if defined(STRATUM_TEST_BUILD_CONFIG)
+        if constexpr (!std::string_view(STRATUM_TEST_BUILD_CONFIG).empty()) {
+            inst_args.push_back("--config");
+            inst_args.emplace_back(STRATUM_TEST_BUILD_CONFIG);
+        }
+#endif
+        std::string inst_out;
+        auto inst_rc = core::os_run_process(cmake_exe, inst_args, &inst_out, unrelated_cwd);
+        if (!inst_rc.has_value() || *inst_rc != 0) {
+            std::fprintf(stderr, "ProdE2E SDK install failed:\n%s\n", inst_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(inst_rc.has_value() && *inst_rc == 0);
+
+        std::error_code ec;
+        fs::rename(sdk_orig, sdk_moved, ec);
+        STRATUM_EXPECT_FALSE(ec.operator bool());
+        STRATUM_EXPECT_FALSE(fs::exists(sdk_orig, ec));
+    }
+
+    fs::path sdk_cmake_dir = sdk_moved / "lib" / "cmake" / "Stratum";
+    if (!fs::exists(sdk_cmake_dir / "StratumConfig.cmake")) {
+        sdk_cmake_dir = sdk_moved / "lib64" / "cmake" / "Stratum";
+    }
+    STRATUM_EXPECT_TRUE(fs::exists(sdk_cmake_dir / "StratumConfig.cmake"));
+    {
+        std::error_code ec;
+        size_t cmake_count = 0u;
+        for (const auto& entry : fs::recursive_directory_iterator(sdk_cmake_dir, ec)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".cmake") continue;
+            ++cmake_count;
+            const std::string txt = read_file_text(entry.path());
+            STRATUM_EXPECT_FALSE(contains_path_token(txt, src_dir));
+            STRATUM_EXPECT_FALSE(contains_path_token(txt, bin_dir));
+            STRATUM_EXPECT_FALSE(contains_path_token(txt, sdk_orig));
+        }
+        STRATUM_EXPECT_TRUE(cmake_count >= 3u);
+    }
+
+    // Copy samples/aether_citadel into an isolated temp directory (0 source-tree pollution!)
+    const fs::path aether_copy = tmp.path / "src_copy" / "aether_citadel";
+    const fs::path aether_build = tmp.path / "ext_aether_build";
+    const fs::path aether_scene = aether_copy / "scenes" / "level1_courtyard.stscene";
+    {
+        std::error_code ec;
+        fs::create_directories(aether_copy.parent_path(), ec);
+        fs::copy(src_dir / "samples" / "aether_citadel", aether_copy, fs::copy_options::recursive, ec);
+        STRATUM_EXPECT_FALSE(ec.operator bool());
+
+        std::vector<std::string> cfg_args = {
+            "-S", aether_copy.string(),
+            "-B", aether_build.string(),
+            "-DStratum_DIR=" + sdk_cmake_dir.string()
+        };
+#if defined(STRATUM_TEST_CMAKE_GENERATOR)
+        if constexpr (!std::string_view(STRATUM_TEST_CMAKE_GENERATOR).empty()) {
+            cfg_args.push_back("-G");
+            cfg_args.emplace_back(STRATUM_TEST_CMAKE_GENERATOR);
+        }
+#endif
+#if defined(STRATUM_TEST_BUILD_CONFIG)
+        if constexpr (!std::string_view(STRATUM_TEST_BUILD_CONFIG).empty()) {
+            cfg_args.push_back(std::string("-DCMAKE_BUILD_TYPE=") + STRATUM_TEST_BUILD_CONFIG);
+        } else {
+            cfg_args.push_back("-DCMAKE_BUILD_TYPE=Release");
+        }
+#else
+        cfg_args.push_back("-DCMAKE_BUILD_TYPE=Release");
+#endif
+        append_cmake_cxx_compiler(cfg_args);
+        std::string cfg_out;
+        auto cfg_rc = core::os_run_process(cmake_exe, cfg_args, &cfg_out, unrelated_cwd);
+        if (!cfg_rc.has_value() || *cfg_rc != 0) {
+            std::fprintf(stderr, "ProdE2E external Aether configure failed:\n%s\n", cfg_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(cfg_rc.has_value() && *cfg_rc == 0);
+
+        std::vector<std::string> bld_args = {"--build", aether_build.string(), "-j"};
+#if defined(STRATUM_TEST_BUILD_CONFIG)
+        if constexpr (!std::string_view(STRATUM_TEST_BUILD_CONFIG).empty()) {
+            bld_args.push_back("--config");
+            bld_args.emplace_back(STRATUM_TEST_BUILD_CONFIG);
+        }
+#endif
+        std::string bld_out;
+        auto bld_rc = core::os_run_process(cmake_exe, bld_args, &bld_out, unrelated_cwd);
+        if (!bld_rc.has_value() || *bld_rc != 0) {
+            std::fprintf(stderr, "ProdE2E external Aether build failed:\n%s\n", bld_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(bld_rc.has_value() && *bld_rc == 0);
+    }
+
+    const std::string exe_ext(core::os_executable_extension());
+    const std::string lib_ext(core::os_shared_library_extension());
+    const fs::path reloc_cli = sdk_moved / "bin" / ("stratum" + exe_ext);
+    fs::path ext_game_exe = aether_build / ("aether_citadel" + exe_ext);
+    if (!fs::exists(ext_game_exe)) {
+        ext_game_exe = aether_build / "Release" / ("aether_citadel" + exe_ext);
+    }
+    fs::path ext_plugin = ext_game_exe.parent_path() / "plugins" / ("libaether_game_plugin" + lib_ext);
+    if (!fs::exists(ext_plugin)) {
+        ext_plugin = ext_game_exe.parent_path() / "plugins" / ("aether_game_plugin" + lib_ext);
+    }
+    STRATUM_EXPECT_TRUE(fs::is_regular_file(reloc_cli));
+    STRATUM_EXPECT_TRUE(fs::is_regular_file(ext_game_exe));
+    STRATUM_EXPECT_TRUE(fs::is_regular_file(ext_plugin));
+
+    // ========================================================================
+    // STAGE 2 (Ranks 2, 4, 11, 14): Concurrent MCP + CLI Revision CAS / 3-Way Merge /
+    //         Conflict Rejection / Unwritable MCP Save Rollback + Plugin Reflection + Snapshot
+    // ========================================================================
+    {
+        const fs::path concurrent_scene = aether_copy / "scenes" / "concurrent_e2e.stscene";
+        {
+            std::error_code ec;
+            fs::copy_file(aether_scene, concurrent_scene, fs::copy_options::overwrite_existing, ec);
+            STRATUM_EXPECT_FALSE(ec.operator bool());
+        }
+        struct ConcurrentCleanup {
+            fs::path p;
+            ~ConcurrentCleanup() {
+                std::error_code ec;
+                fs::remove(p, ec);
+            }
+        } cleanup_concurrent{concurrent_scene};
+
+        plugin::PluginManager pm;
+        STRATUM_EXPECT_TRUE(pm.load_plugin(ext_plugin).has_value());
+
+        mcp::AuthoringSession sess;
+        sess.set_plugin_manager(&pm);
+        mcp::AuthoringSessionConfig scfg{};
+        scfg.project_dir = aether_copy;
+        scfg.scene_path = concurrent_scene;
+        scfg.auto_save = false;
+        auto init_st = sess.init(scfg);
+        if (!init_st) {
+            std::fprintf(stderr, "ProdE2E Stage 2 AuthoringSession::init failed: %s\n",
+                         init_st.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_st.has_value());
+
+        // 2a. Query initial revision
+        auto q0 = sess.call_tool("scene.query", scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q0.has_value() && q0->find("revision") != nullptr);
+        const std::string rev0 = (q0 && q0->find("revision")) ? q0->find("revision")->string_val : std::string{};
+        STRATUM_EXPECT_FALSE(rev0.empty());
+
+        // 2b. External CLI disjoint edit on SouthArchWall -> MCP detects disk_diverged
+        std::string set_out;
+        STRATUM_EXPECT_EQ(run_process({
+            reloc_cli.string(), "set", concurrent_scene.string(),
+            "SouthArchWall", "pos", "4.5,3.25,8.5"
+        }, unrelated_cwd, &set_out), 0);
+
+        auto q_div = sess.call_tool("scene.query", scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q_div.has_value() && q_div->find("disk_diverged") &&
+                            q_div->find("disk_diverged")->bool_val);
+
+        auto make_pos_patch = [](std::string_view ent, double x, double y, double z,
+                                 std::string_view exp_rev, std::string_view policy, bool do_save) {
+            scene::JsonValue args = scene::JsonValue::make_object();
+            scene::JsonValue ops = scene::JsonValue::make_array();
+            scene::JsonValue op = scene::JsonValue::make_object();
+            op.set("op", "set");
+            op.set("entity", ent);
+            op.set("field", "pos");
+            scene::JsonValue arr = scene::JsonValue::make_array();
+            arr.push_back(x);
+            arr.push_back(y);
+            arr.push_back(z);
+            op.set("value", std::move(arr));
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            if (!exp_rev.empty()) args.set("expected_revision", exp_rev);
+            if (!policy.empty()) args.set("conflict_policy", policy);
+            args.set("save", do_save);
+            return args;
+        };
+
+        // 2c. Stale expected_revision with conflict_policy="fail" -> Conflict, 0 mutation
+        auto c_fail = sess.call_tool("scene.patch", make_pos_patch("NorthArchWall", -4.5, 3.5, -8.5, rev0, "fail", true));
+        STRATUM_EXPECT_TRUE(c_fail.has_value() && c_fail->find("ok") && c_fail->find("code"));
+        if (c_fail && c_fail->find("ok") && c_fail->find("code")) {
+            STRATUM_EXPECT_FALSE(c_fail->find("ok")->bool_val);
+            STRATUM_EXPECT_EQ(c_fail->find("code")->string_val, std::string("conflict"));
+        }
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 0u);
+
+        // 2d. Disjoint 3-way merge succeeds atomically & preserves BOTH CLI + MCP edits!
+        auto c_merge = sess.call_tool("scene.patch", make_pos_patch("NorthArchWall", -4.5, 3.5, -8.5, rev0, "merge", true));
+        STRATUM_EXPECT_TRUE(c_merge.has_value() && c_merge->find("ok") && c_merge->find("merged") && c_merge->find("revision"));
+        std::string rev_after_merge;
+        if (c_merge && c_merge->find("ok") && c_merge->find("merged") && c_merge->find("revision")) {
+            STRATUM_EXPECT_TRUE(c_merge->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(c_merge->find("merged")->bool_val);
+            rev_after_merge = c_merge->find("revision")->string_val;
+        }
+        auto merged_doc = scene::load_stscene(concurrent_scene);
+        STRATUM_EXPECT_TRUE(merged_doc.has_value());
+        if (merged_doc) {
+            for (const auto& e : merged_doc->entities) {
+                if (e.name == "SouthArchWall") STRATUM_EXPECT_NEAR(e.pos.y, 3.25f, 1e-4f);
+                if (e.name == "NorthArchWall") STRATUM_EXPECT_NEAR(e.pos.y, 3.5f, 1e-4f);
+            }
+        }
+
+        // 2e. Rank 4: Unwritable MCP save rolls back memory, revision, and UndoStack atomically!
+#if !defined(_WIN32)
+        {
+            const size_t undo_before = sess.undo_stack().undo_count();
+            const std::string doc_before = scene::format_stscene(sess.scene_doc());
+            std::error_code pec;
+            constexpr auto kW = fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+            struct PermRestoreGuard {
+                fs::path dir;
+                fs::path file;
+                ~PermRestoreGuard() {
+                    std::error_code ec;
+                    fs::permissions(dir, fs::perms::owner_write, fs::perm_options::add, ec);
+                    fs::permissions(file, fs::perms::owner_write, fs::perm_options::add, ec);
+                }
+            } perm_guard{concurrent_scene.parent_path(), concurrent_scene};
+            fs::permissions(concurrent_scene.parent_path(), kW, fs::perm_options::remove, pec);
+            fs::permissions(concurrent_scene, kW, fs::perm_options::remove, pec);
+
+            auto ro_res = sess.call_tool(
+                "scene.patch", make_pos_patch("NorthArchWall", -9.0, 9.0, -9.0, rev_after_merge, "fail", true));
+            STRATUM_EXPECT_FALSE(ro_res.has_value());
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), undo_before);
+            STRATUM_EXPECT_EQ(sess.current_revision().token, rev_after_merge);
+            STRATUM_EXPECT_EQ(scene::format_stscene(sess.scene_doc()), doc_before);
+        }
+#endif
+
+        // 2f. Rank 11: Declarative reflection `schema.components` exposes built-ins + `AetherRelicCharge` plugin component!
+        auto schema_res = sess.call_tool("schema.components", scene::JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(schema_res.has_value() && schema_res->is_object());
+        if (schema_res) {
+            const auto* comps = schema_res->find("components");
+            STRATUM_EXPECT_TRUE(comps && comps->is_array() && comps->array_val.size() >= 20u);
+            bool found_relic = false;
+            if (comps && comps->is_array()) {
+                for (const auto& c : comps->array_val) {
+                    if (const auto* n = c.find("name"); n && n->is_string() && n->string_val == "AetherRelicCharge") {
+                        found_relic = true;
+                        const auto* props = c.find("properties");
+                        STRATUM_EXPECT_TRUE(props && props->is_array() && props->array_val.size() >= 5u);
+                    }
+                }
+            }
+            STRATUM_EXPECT_TRUE(found_relic);
+        }
+
+        // 2g. Rank 14: MCP `diagnostic.snapshot` writes valid atomic `.stcrash.json`
+        const fs::path mcp_snap_path = tmp.path / "mcp_prod_snapshot.stcrash.json";
+        scene::JsonValue snap_args = scene::JsonValue::make_object();
+        snap_args.set("out_path", mcp_snap_path.string());
+        snap_args.set("reason", "prod_e2e_mcp_snapshot");
+        auto snap_res = sess.call_tool("diagnostic.snapshot", snap_args);
+        STRATUM_EXPECT_TRUE(snap_res.has_value() && fs::is_regular_file(mcp_snap_path));
+        auto parsed_snap = scene::parse_json(read_file_text(mcp_snap_path));
+        STRATUM_EXPECT_TRUE(parsed_snap.has_value() && parsed_snap->is_object());
+        if (parsed_snap) {
+            STRATUM_EXPECT_FALSE(parsed_snap->find("fatal")->bool_val);
+        }
+
+        sess.set_plugin_manager(nullptr);
+        sess.shutdown();
+        pm.unload_all();
+    }
+
+    // ========================================================================
+    // STAGE 3 (Ranks 3, 5, 6, 12, 13, 16): 3-Way Simulation Parity (EngineRuntime /
+    //         EditorApp Play / MCP Play) + Parallel ECS Scheduler + AssetResidencyManager +
+    //         Transactional Save Fault Injection + Complete 60->30->120 FPS Replay
+    // ========================================================================
+    {
+        const fs::path parity_scene = tmp.path / "parity_prod.stscene";
+        {
+            std::ofstream ofs(parity_scene, std::ios::binary | std::ios::trunc);
+            ofs << R"stscene(
+scene "ProdParityScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.15, 0.18, 0.22] }
+  camera "MainCam" { pos: [0, 4, 11], look_at: [0, 1, 0], fov: 58, near: 0.1, far: 200, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.35], color: [1, 0.96, 0.9], intensity: 2.8 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [20, 1, 20]
+    mesh: "proc://cube"
+    material: { albedo: [0.3, 0.34, 0.4, 1.0], roughness: 0.65, metallic: 0.05 }
+    physics: { body: static, shape: box, half_extents: [10, 0.5, 10] }
+  }
+  entity "DynBox" {
+    pos: [-1.5, 2.5, 0], scale: [1, 1, 1]
+    mesh: "proc://cube"
+    material: { albedo: [0.85, 0.32, 0.18, 1.0], roughness: 0.35, metallic: 0.2 }
+    physics: { body: dynamic, shape: box, half_extents: [0.5, 0.5, 0.5], mass: 2.0, restitution: 0.2, friction: 0.6 }
+  }
+  entity "DynSphere" {
+    pos: [1.5, 3.0, 0], scale: [1, 1, 1]
+    mesh: "proc://sphere"
+    material: { albedo: [0.22, 0.65, 0.92, 1.0], roughness: 0.3, metallic: 0.3 }
+    physics: { body: dynamic, shape: sphere, radius: 0.5, mass: 1.5, restitution: 0.25, friction: 0.5 }
+  }
+}
+)stscene";
+        }
+
+        const fs::path replay_path = tmp.path / "prod_60fps.streplay";
+        const fs::path slot_path = tmp.path / "prod_slot.stsave";
+        uint64_t hash_standalone = 0ULL;
+        uint64_t hash_editor = 0ULL;
+        uint64_t hash_mcp = 0ULL;
+
+        // 3a. Standalone EngineRuntime (Parallel Scheduler + Residency Budgets + Replay Record + Transactional Save Fault Injection)
+        {
+            runtime::EngineRuntime rt;
+            runtime::RuntimeConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.enable_renderer = true;
+            rcfg.width = 160;
+            rcfg.height = 90;
+            rcfg.enable_audio = false;
+            rcfg.enable_job_system = true; // Rank 12 parallel ECS SystemScheduler!
+            rcfg.scene_path = parity_scene;
+            STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+            rt.set_rng_seed(0ULL);
+
+            // Rank 13: Enforce AssetResidencyManager budget under active references (pin scene meshes, evict unreferenced extra mesh)
+            auto extra_mesh_id = rt.assets().load_mesh("proc://plane");
+            STRATUM_EXPECT_TRUE(extra_mesh_id.has_value());
+            assets::ResidencyBudgetConfig bcfg{};
+            bcfg.cpu_soft_budget_bytes = 1024u;
+            bcfg.cpu_hard_budget_bytes = 2048u;
+            bcfg.min_frames_before_evict = 0u;
+            rt.assets().set_residency_budget(bcfg);
+            const std::unordered_set<uint64_t> active_meshes = {
+                rt.world().get<ecs::MeshRendererComponent>(rt.entity_map().entities.at("Floor"))->mesh_asset_id,
+                rt.world().get<ecs::MeshRendererComponent>(rt.entity_map().entities.at("DynBox"))->mesh_asset_id,
+                rt.world().get<ecs::MeshRendererComponent>(rt.entity_map().entities.at("DynSphere"))->mesh_asset_id
+            };
+            const std::unordered_set<uint64_t> active_tex{};
+            const auto ev_res = rt.assets().enforce_residency_budget(10ULL, active_meshes, active_tex);
+            const auto rstats = rt.assets().residency_stats();
+            STRATUM_EXPECT_TRUE(rstats.tracked_count >= 3u);
+            STRATUM_EXPECT_TRUE(ev_res.evicted_meshes >= 1u);
+            STRATUM_EXPECT_TRUE(ev_res.freed_cpu_bytes > 0ULL);
+            // Reset budget unlimited before deterministic replay/save checks
+            rt.assets().set_residency_budget(assets::ResidencyBudgetConfig{});
+
+            // Rank 5: Record 30 fixed ticks at 60 FPS with checkpoint every tick
+            runtime::ReplayRecorder rec;
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+            for (int f = 0; f < 30; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            rec.finish();
+            STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+            hash_standalone = rt.compute_simulation_state_hash();
+            STRATUM_EXPECT_NE(hash_standalone, 0ULL);
+
+            // Rank 3: Save valid slot -> step further -> inject corrupt save fault -> assert live state bit-exact unchanged -> restore valid slot!
+            STRATUM_EXPECT_TRUE(rt.save_to_slot(slot_path).has_value());
+            for (int f = 0; f < 10; ++f) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            const uint64_t hash_post_step = rt.compute_simulation_state_hash();
+            STRATUM_EXPECT_NE(hash_post_step, hash_standalone);
+
+            const fs::path corrupt_save_path = tmp.path / "corrupt_slot.stsave";
+            {
+                std::ofstream ofs(corrupt_save_path, std::ios::binary | std::ios::trunc);
+                ofs << "CORRUPT_STSAVE_PAYLOAD_FOR_TRANSACTIONAL_ROLLBACK";
+            }
+            STRATUM_EXPECT_FALSE(rt.load_from_slot(corrupt_save_path).has_value());
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), hash_post_step); // Live world 100% untouched!
+
+            STRATUM_EXPECT_TRUE(rt.load_from_slot(slot_path).has_value());
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), hash_standalone);
+
+            rt.shutdown();
+        }
+
+        // 3b. EditorApp Play mode + Rank 16 DebugViewMode + Scheduler DAG + Entity Watch -> bit-exact parity!
+        {
+            editor::EditorApp app;
+            editor::EditorConfig ecfg{};
+            ecfg.headless = true;
+            ecfg.width = 160;
+            ecfg.height = 90;
+            ecfg.auto_save = false;
+            ecfg.poll_disk = false;
+            ecfg.scene_path = parity_scene;
+            STRATUM_EXPECT_TRUE(app.init(ecfg).has_value());
+
+            app.set_debug_view_mode(editor::DebugViewMode::Normals);
+            app.add_watched_entity("DynBox");
+            STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+            for (int f = 0; f < 30; ++f) {
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            }
+            hash_editor = app.runtime().compute_simulation_state_hash();
+            STRATUM_EXPECT_FALSE(app.sample_entity_watch().empty());
+            STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+            app.shutdown();
+        }
+
+        // 3c. MCP AuthoringSession Play mode (`runtime.play` + `runtime.step`) -> bit-exact parity!
+        {
+            mcp::AuthoringSession sess;
+            mcp::AuthoringSessionConfig mcfg{};
+            mcfg.project_dir = tmp.path;
+            mcfg.scene_path = parity_scene;
+            mcfg.auto_save = false;
+            STRATUM_EXPECT_TRUE(sess.init(mcfg).has_value());
+
+            scene::JsonValue play_args = scene::JsonValue::make_object();
+            play_args.set("seed", static_cast<uint64_t>(0ULL));
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", play_args).has_value());
+
+            scene::JsonValue step_args = scene::JsonValue::make_object();
+            step_args.set("ticks", static_cast<uint64_t>(30u));
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres && sres->find("state_hash") && sres->find("state_hash")->is_string()) {
+                const std::string& hex_s = sres->find("state_hash")->string_val;
+                std::string_view sv(hex_s);
+                if (sv.starts_with("0x") || sv.starts_with("0X")) sv.remove_prefix(2);
+                uint64_t parsed_h = 0ULL;
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed_h, 16);
+                STRATUM_EXPECT_TRUE(ec == std::errc{} && ptr == sv.data() + sv.size());
+                hash_mcp = parsed_h;
+            }
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", *scene::parse_json(R"({"stop": true})")).has_value());
+            sess.shutdown();
+        }
+
+        // Bit-identical 3-way simulation state hash across Standalone, Editor Play, and MCP Play!
+        STRATUM_EXPECT_EQ(hash_standalone, hash_editor);
+        STRATUM_EXPECT_EQ(hash_standalone, hash_mcp);
+
+        // 3d. Rank 5: Strict 60->30->120 FPS complete replay verification (`verify_active_replay_complete`)
+        for (const int fps : {30, 120}) {
+            runtime::ReplayPlayer player;
+            STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+
+            runtime::SimulationSession sim;
+            runtime::SimulationSessionConfig scfg{};
+            scfg.enable_audio = false;
+            scfg.enable_job_system = true;
+            scfg.rng_seed = 0ULL;
+            scfg.scene_path = parity_scene;
+            STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+            STRATUM_EXPECT_TRUE(sim.start_replay_playback(&player).has_value());
+
+            const float dt = 1.0f / static_cast<float>(fps);
+            const int frames_needed = (fps == 30) ? 15 : 60;
+            for (int f = 0; f < frames_needed; ++f) {
+                STRATUM_EXPECT_TRUE(sim.step_frame_simulation(dt).has_value());
+            }
+            STRATUM_EXPECT_TRUE(sim.verify_active_replay_complete(false).has_value());
+            STRATUM_EXPECT_TRUE(player.verify_result().verified);
+            STRATUM_EXPECT_EQ(player.verify_result().missing_checkpoints, 0u);
+            STRATUM_EXPECT_EQ(player.verify_result().checkpoints_checked, 30u);
+            STRATUM_EXPECT_EQ(sim.compute_simulation_state_hash(), hash_standalone);
+            sim.shutdown();
+        }
+    }
+
+    // ========================================================================
+    // STAGE 4 (Ranks 7, 10, 15, 17): Relocated Aether Citadel P3 Completion with Warm
+    //         STPC VkPipelineCache + STSC ShaderCache -> Standalone Deploy Bundle ->
+    //         Relocated `stratum deploy verify --target all --relocate --smoke-frames 20`
+    // ========================================================================
+    const fs::path prod_cache_dir = tmp.path / "prod_pipeline_cache";
+    fs::create_directories(prod_cache_dir);
+    const std::vector<std::pair<std::string, std::string>> cache_env = {
+        {"STRATUM_CACHE_DIR", prod_cache_dir.string()}
+    };
+    {
+        const fs::path completion_json = tmp.path / "aether_prod_completion.json";
+        std::string game_out;
+        const int grc = run_process({
+            ext_game_exe.string(),
+            "--headless", "--p3-all",
+            "--sim-ticks", "180",
+            "--width", "640", "--height", "360",
+            "--verify-completion",
+            "--verify-save-reload",
+            "--verify-pause-menu",
+            "--multiplayer-test",
+            "--json-report", completion_json.string()
+        }, unrelated_cwd, &game_out, cache_env);
+        if (grc != 0) {
+            std::fprintf(stderr, "ProdE2E relocated Aether Citadel P3 completion failed (rc=%d):\n%s\n",
+                         grc, game_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(grc, 0);
+        STRATUM_EXPECT_TRUE(game_out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(game_out.find("relics=3/3") != std::string::npos);
+        STRATUM_EXPECT_TRUE(game_out.find("completion_verified=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(game_out.find("live_bytes=0") != std::string::npos);
+
+        // Verify warm STPC VkPipelineCache persisted cleanly & reported by `reloc_cli info --json`
+        std::string info_out;
+        STRATUM_EXPECT_EQ(run_process({reloc_cli.string(), "info", "--json"}, unrelated_cwd, &info_out, cache_env), 0);
+        auto info_j = parse_cli_json(info_out);
+        STRATUM_EXPECT_TRUE(info_j.has_value() && info_j->is_object());
+        if (info_j && info_j->find("cache") && info_j->find("cache")->is_object()) {
+            const auto* cj = info_j->find("cache");
+            STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_warm")->bool_val);
+            STRATUM_EXPECT_TRUE(cj->find("pipeline_cache_files")->number_val >= 1.0);
+        }
+    }
+
+    // Package standalone bundle via relocated CLI -> DELETE temp source copy -> verify Vulkan + Software from /tmp!
+    const fs::path bundle_dir = tmp.path / "aether_standalone_deploy";
+    {
+        std::string bld_out;
+        const int brc = run_process({
+            reloc_cli.string(), "build", aether_scene.string(),
+            "--out", bundle_dir.string(),
+            "--cache", (tmp.path / "deploy_cook_cache").string(),
+            "--plugin", ext_plugin.string(),
+            "--deploy", "--target", "all"
+        }, unrelated_cwd, &bld_out, cache_env);
+        if (brc != 0) {
+            std::fprintf(stderr, "ProdE2E deploy build failed (rc=%d):\n%s\n", brc, bld_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(brc, 0);
+
+        std::error_code ec;
+        fs::remove_all(tmp.path / "src_copy", ec);
+        STRATUM_EXPECT_FALSE(fs::exists(aether_copy));
+
+        for (const char* be : {"vulkan", "software"}) {
+            std::string v_out;
+            const int vrc = run_process({
+                reloc_cli.string(), "deploy", "verify", bundle_dir.string(),
+                "--target", "all",
+                "--relocate",
+                "--smoke-frames", "20",
+                "--backend", be,
+                "--forbidden-path", src_dir.string(),
+                "--forbidden-path", bin_dir.string(),
+                "--json"
+            }, unrelated_cwd, &v_out, cache_env);
+            if (vrc != 0) {
+                std::fprintf(stderr, "ProdE2E deploy verify (%s) failed (rc=%d):\n%s\n", be, vrc, v_out.c_str());
+            }
+            STRATUM_EXPECT_EQ(vrc, 0);
+            auto vj = parse_cli_json(v_out);
+            STRATUM_EXPECT_TRUE(vj.has_value() && vj->is_object());
+            if (vj && vj->is_object()) {
+                STRATUM_EXPECT_TRUE(vj->find("passed")->bool_val);
+                STRATUM_EXPECT_EQ(vj->find("smoke_exit_code")->number_val, 0.0);
+                STRATUM_EXPECT_EQ(vj->find("smoke_live_bytes")->number_val, 0.0);
+                STRATUM_EXPECT_EQ(vj->find("live_bytes")->number_val, 0.0);
+                STRATUM_EXPECT_TRUE(vj->find("smoke_ppm_verified")->bool_val);
+            }
+        }
+    }
+
+    // ========================================================================
+    // STAGE 5 (Ranks 8, 9, 13, 14): Production Quality Gates via Relocated CLI:
+    //         `visual-test --sync-validation`, `soak`, `crash-dump --json`
+    // ========================================================================
+    {
+        const fs::path golden_manifest = src_dir / "tests" / "golden" / "manifest.json";
+        std::string vt_out;
+        const int vtrc = run_process({
+            reloc_cli.string(), "visual-test",
+            "--manifest", golden_manifest.string(),
+            "--plugin", ext_plugin.string(),
+            "--backend", "vulkan",
+            "--sync-validation",
+            "--json", "-"
+        }, unrelated_cwd, &vt_out, cache_env);
+        if (vtrc != 0) {
+            std::fprintf(stderr, "ProdE2E visual-test failed (rc=%d):\n%s\n", vtrc, vt_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(vtrc, 0);
+        auto vtj = parse_cli_json(vt_out);
+        STRATUM_EXPECT_TRUE(vtj.has_value() && vtj->is_object());
+        if (vtj && vtj->is_object()) {
+            STRATUM_EXPECT_TRUE(vtj->find("passed") && vtj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(vtj->find("total_vk_validation_errors") &&
+                                vtj->find("total_vk_validation_errors")->number_val == 0.0);
+            STRATUM_EXPECT_TRUE(vtj->find("total_vk_sync_errors") &&
+                                vtj->find("total_vk_sync_errors")->number_val == 0.0);
+            STRATUM_EXPECT_TRUE(vtj->find("leaked_bytes_after_teardown") &&
+                                vtj->find("leaked_bytes_after_teardown")->number_val == 0.0);
+        }
+
+        const auto env_truthy = [](const char* key) -> bool {
+            const char* val = std::getenv(key);
+            return val != nullptr && val[0] != '\0' &&
+                   std::string_view(val) != "0" &&
+                   std::string_view(val) != "false";
+        };
+        const bool sw_vk = is_software_vulkan_env();
+        const bool vvl_or_sw = sw_vk ||
+                               env_truthy("STRATUM_REQUIRE_VK_VALIDATION") ||
+                               env_truthy("STRATUM_VK_SYNC_VALIDATION") ||
+                               env_truthy("VK_KHRONOS_VALIDATION_VALIDATE_SYNC") ||
+                               env_truthy("VK_INSTANCE_LAYERS");
+        const uint32_t soak_frames = sw_vk ? 120u : 450u;
+        const uint32_t soak_warmup = sw_vk ? 40u : 150u;
+        const uint32_t soak_sample_interval = sw_vk ? 20u : 25u;
+        std::vector<std::string> soak_args = {
+            reloc_cli.string(), "soak",
+            "--scene", (bundle_dir / "main.stscene").string(),
+            "--frames", std::to_string(soak_frames),
+            "--warmup", std::to_string(soak_warmup),
+            "--sample-interval", std::to_string(soak_sample_interval),
+            "--width", "320", "--height", "180",
+            "--max-rss-growth-mb", "48",
+            "--backend", "vulkan",
+            "--json", "-"
+        };
+        if (vvl_or_sw) {
+            // Khronos VVL+SyncVal internal host tracking tables and Lavapipe software rasterizer
+            // can step RSS slightly during steady-state runs while tracked/VRAM/leaked stay 0.
+            soak_args.push_back("--max-rss-slope-kb-per-1k");
+            soak_args.push_back("24576");
+        }
+        std::string soak_out;
+        const int skrc = run_process(soak_args, unrelated_cwd, &soak_out, cache_env);
+        if (skrc != 0) {
+            std::fprintf(stderr, "ProdE2E soak failed (rc=%d):\n%s\n", skrc, soak_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(skrc, 0);
+        auto skj = parse_cli_json(soak_out);
+        STRATUM_EXPECT_TRUE(skj.has_value() && skj->is_object());
+        if (skj && skj->is_object()) {
+            STRATUM_EXPECT_TRUE(skj->find("passed") && skj->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(skj->find("leaked_bytes_after_teardown") &&
+                                skj->find("leaked_bytes_after_teardown")->number_val == 0.0);
+            STRATUM_EXPECT_TRUE(skj->find("nan_count") &&
+                                skj->find("nan_count")->number_val == 0.0);
+        }
+
+        const fs::path cli_snap_path = tmp.path / "cli_prod_snap.stcrash.json";
+        std::string cd_out;
+        const int cdrc = run_process({
+            reloc_cli.string(), "crash-dump",
+            "--out", cli_snap_path.string(),
+            "--reason", "prod_readiness_e2e",
+            "--json"
+        }, unrelated_cwd, &cd_out, cache_env);
+        STRATUM_EXPECT_EQ(cdrc, 0);
+        auto cdj = parse_cli_json(cd_out);
+        STRATUM_EXPECT_TRUE(cdj.has_value() && cdj->is_object());
+        if (cdj && cdj->is_object()) {
+            STRATUM_EXPECT_TRUE(cdj->find("ok") && cdj->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(cdj->find("fatal") && !cdj->find("fatal")->bool_val);
+            STRATUM_EXPECT_TRUE(cdj->find("live_bytes") &&
+                                cdj->find("live_bytes")->number_val == 0.0);
+        }
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(cli_snap_path));
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

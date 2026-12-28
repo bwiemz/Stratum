@@ -22,6 +22,8 @@ target_compile_definitions(test_integration
         STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
         STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_TEST_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
+        STRATUM_TEST_BUILD_CONFIG="$<CONFIG>"
 )
 
 add_dependencies(test_integration stratum_cli orbital_foundry stratum_demo stratum_bench sample_plugin)

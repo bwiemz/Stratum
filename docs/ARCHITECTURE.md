@@ -156,3 +156,24 @@ All GLSL 460 shaders are compiled to SPIR-V at build time by `glslc` via `cmake/
 - **Multi-Backend RHI & Cross-Shader Compiler (`stratum_rhi_core`, `gl_rhi_backend`, `software_rhi_backend`, `d3d12_rhi_backend`, `metal_rhi_backend`)**:
   - Pure-CPU `stratum_rhi_core` (`0` Vulkan/SDL3/GL link deps) housing `IRhiDevice`, backend capability registry, `ShaderCrossCompiler` (binary SPIR-V reflector + `GLSL 460`, `HLSL SM 6.0`, `MSL 2.3`, `WGSL` emitters), and CPU `SoftwareRhiBackend` PBR rasterizer.
   - Dynamic `dlopen` OpenGL 4.6 Core / EGL 1.5 Surfaceless backend (`0` link-time GL/EGL deps), thin zero-overhead `VkRhiBackend`, OS-guarded Direct3D 12 & Apple Metal backends with always-compiled CPU translation helpers, and `PlatformCaps` across Linux, Windows, macOS, Android, iOS, and WebAssembly.
+
+---
+
+## 8. Production Engineering Architecture (P0–P1, Ranks 1–17)
+
+- **Concurrent Revisioned Authoring & Atomic Rollback (`scene_revision`, `stratum_mcp_core`)**:
+  - Content-addressed `SceneRevision` tokens (`expected_revision`) backed by cross-process file locking (`flock`/`LockFileEx`) and atomic temp-file swap (`os_atomic_replace_file`), supporting `fail` / 3-way `merge` / `force` conflict policies across CLI, Editor, and MCP.
+  - All mutating MCP tools execute transactionally: if disk persistence fails, in-memory `SceneDocument`, `UndoStack`, and `SceneRevision` roll back bit-for-bit cleanly.
+- **Canonical 3-Way Simulation Parity, Transactional Saves & Complete Replays (`stratum_runtime_cpu`)**:
+  - Standalone `EngineRuntime`, `EditorApp` Play mode, and MCP `AuthoringSession` all drive the single canonical pure-CPU `SimulationSession` pipeline, guaranteeing bit-identical `compute_simulation_state_hash()` outputs.
+  - `load_from_slot()` stages full scene/subsystem restoration before committing, leaving the live runtime untouched on corrupt or mid-restore failures; `ReplayPlayer::verify_active_replay_complete()` enforces 100%-checkpoint verification across 30/60/120 FPS.
+- **Declarative Component Reflection & Parallel ECS Scheduler (`stratum_ecs`)**:
+  - `TypeRegistry` provides declarative property metadata (type, range, enum, flags, defaults) for 20+ built-in components and plugin-registered components via `STRATUM_PLUGIN_API_VERSION = 1` additive extensions, driving Editor Inspector, serialization, and MCP `schema.components`.
+  - `SystemScheduler` compiles declared component/resource read/write access sets into parallel execution waves dispatched over `JobSystem` (with Graphviz DOT export and TSan-verified data-race freedom).
+- **Asset Residency Budgets & Persistent Shader/Pipeline Caches (`stratum_assets`, `stratum_rhi_core`, `stratum_render`)**:
+  - `AssetResidencyManager` enforces soft/hard CPU & GPU LRU residency budgets with pinned-set protection, deferred GPU eviction, and thrash telemetry.
+  - `VkPipelineCache` persists hardware/UUID/CRC32-validated `STPC` blobs across runs (`0` `VK_NULL_HANDLE` pipelines), paired with content-addressed `STSC` `ShaderCache` disk/LRU caching.
+- **Diagnostics, Editor Debug Visualization, Quality Gates & Standalone Deployment (`stratum_core`, `stratum_editor`, `stratum_scene`, `stratum_cli`)**:
+  - Async-signal-safe crash handler (`sigaltstack` + lock-free log ring + atomic `MemoryTracker` + POSIX syscalls / Win32 SEH) emits atomic `.stcrash.json` reports; non-fatal snapshots are exposed via `stratum crash-dump`, Editor, and MCP `diagnostic.snapshot`.
+  - `EditorApp` provides `DebugDrawBatch`, 11 `DebugViewMode`s (`Lit`, `Wireframe`, `Normals`, `Roughness`, `Metallic`, `Albedo`, `Depth`, `ShadowCascades`, `Overdraw`, `MeshletClusters`, `DdgiProbes`), plus live Scheduler DAG and Entity Watch overlays.
+  - Relocatable `cmake --install` SDK (`cmake/StratumInstall.cmake`, `$ORIGIN`-relative `stratum` CLI available in both GPU and pure-CPU builds) pairs with `stratum visual-test`, `stratum soak`, and the 4-stage pure-CPU `DeployVerifier` (`stratum deploy verify --relocate`: SHA-256/FNV-1a64 checksums, cross-platform launcher audit, native ELF64/PE/`ldd` + plugin ABI inspection, and isolated relocated smoke launch).
