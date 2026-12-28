@@ -4,6 +4,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/scene/deploy_verifier.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/world_partition.hpp"
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace stratum::cli {
 
@@ -40,7 +42,13 @@ struct BuildOptions {
     std::optional<assets::TextureCompression> compression_override;
     bool force_recook = false;
     bool deploy = false;
-    std::string target_platform = "auto"; // "auto" | "linux" | "windows" | "all"
+    std::string target_platform = "auto"; // "auto" | "linux" | "windows" | "macos" | "all"
+    std::filesystem::path runtime_binary;
+    std::filesystem::path shader_dir;
+    std::vector<std::filesystem::path> plugin_paths;
+    bool bundle_runtime = true;
+    bool bundle_shaders = true;
+    bool bundle_plugins = true;
 };
 
 [[nodiscard]] Status cmd_init(const std::filesystem::path& dir,
@@ -70,6 +78,9 @@ struct BuildOptions {
                                const std::filesystem::path& out_dir = {});
 [[nodiscard]] Status cmd_build(const std::filesystem::path& scene_path,
                                const BuildOptions& options);
+
+[[nodiscard]] scene::DeployVerifyReport cmd_deploy_verify(
+    const scene::DeployVerifyOptions& options);
 
 [[nodiscard]] Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
                                                   const assets::CookOptions& options = {});

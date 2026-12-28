@@ -10420,6 +10420,124 @@ STRATUM_TEST(rank15_cli_info_readonly_empty_cache_dir_and_warm_telemetry) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank17_cross_platform_standalone_deploy_verify_aether_citadel) {
+    using namespace stratum;
+    TempDir tmp("rank17_aether_deploy");
+    const fs::path unrelated_cwd = core::os_temp_dir();
+    const fs::path aether_root = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+    STRATUM_EXPECT_TRUE(fs::exists(aether_root / "scenes" / "level1_courtyard.stscene"));
+
+    const fs::path src_copy = tmp.path / "src_copy" / "aether_citadel";
+    std::error_code copy_ec;
+    fs::create_directories(src_copy.parent_path(), copy_ec);
+    fs::copy(aether_root, src_copy, fs::copy_options::recursive, copy_ec);
+    STRATUM_EXPECT_FALSE(copy_ec.operator bool());
+
+    const fs::path aether_scene = src_copy / "scenes" / "level1_courtyard.stscene";
+    const fs::path bundle_dir = tmp.path / "aether_citadel_bundle";
+
+    // 1. Package standalone Aether Citadel deployment bundle (`--deploy --target all`)
+    {
+        std::string build_out;
+        const int build_rc = run_process({
+            STRATUM_CLI_BIN, "build", aether_scene.string(),
+            "--out", bundle_dir.string(),
+            "--cache", (tmp.path / "aether_cook_cache").string(),
+            "--deploy", "--target", "all"
+        }, unrelated_cwd, &build_out);
+        if (build_rc != 0) {
+            std::fprintf(stderr, "Rank 17 Aether Citadel build --deploy failed (rc=%d):\n%s\n",
+                         build_rc, build_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(build_rc, 0);
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "main.stscene"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "manifest.json"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "run.bat"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "run.command"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "shaders"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "plugins"));
+        STRATUM_EXPECT_TRUE(fs::exists(bundle_dir / "bin"));
+
+        // Delete the temp source copy before verification so source paths cannot be reached
+        fs::remove_all(tmp.path / "src_copy", copy_ec);
+        STRATUM_EXPECT_FALSE(fs::exists(src_copy));
+    }
+
+    auto verify_backend = [&](std::string_view backend_name) {
+        std::string out;
+        const int rc = run_process({
+            STRATUM_CLI_BIN, "deploy", "verify", bundle_dir.string(),
+            "--target", "all",
+            "--relocate",
+            "--smoke-frames", "30",
+            "--backend", std::string(backend_name),
+            "--forbidden-path", STRATUM_SOURCE_DIR,
+            "--forbidden-path", STRATUM_BINARY_DIR,
+            "--json"
+        }, unrelated_cwd, &out);
+        if (rc != 0) {
+            std::fprintf(stderr, "Rank 17 deploy verify (%.*s) FAILED (rc=%d):\n%s\n",
+                         static_cast<int>(backend_name.size()), backend_name.data(), rc, out.c_str());
+        }
+        STRATUM_EXPECT_EQ(rc, 0);
+        auto parsed = scene::parse_json(out);
+        if (!parsed.has_value()) {
+            std::fprintf(stderr, "Rank 17 deploy verify (%.*s) non-JSON stdout:\n%s\n",
+                         static_cast<int>(backend_name.size()), backend_name.data(), out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed && parsed->is_object()) {
+            STRATUM_EXPECT_TRUE(parsed->find("passed")->bool_val);
+            STRATUM_EXPECT_EQ(parsed->find("smoke_exit_code")->number_val, 0.0);
+            STRATUM_EXPECT_EQ(parsed->find("smoke_live_bytes")->number_val, 0.0);
+            STRATUM_EXPECT_EQ(parsed->find("live_bytes")->number_val, 0.0);
+            STRATUM_EXPECT_TRUE(parsed->find("smoke_ppm_verified")->bool_val);
+            STRATUM_EXPECT_TRUE(parsed->find("assets_verified")->number_val >= 5.0);
+            STRATUM_EXPECT_TRUE(parsed->find("shaders_verified")->number_val >= 10.0);
+            STRATUM_EXPECT_TRUE(parsed->find("plugins_verified")->number_val >= 1.0);
+            STRATUM_EXPECT_EQ(parsed->find("binaries_verified")->number_val, 1.0);
+            STRATUM_EXPECT_EQ(parsed->find("launchers_verified")->number_val, 3.0);
+            STRATUM_EXPECT_TRUE(parsed->find("issues")->array_val.empty());
+        }
+    };
+
+    // 2. Relocated verification under BOTH Vulkan and Software backends from unrelated CWD!
+    verify_backend("vulkan");
+    verify_backend("software");
+
+    // 3. Negative tamper verification via CLI: flip 1 byte in a bundled asset -> non-zero exit + JSON passed=false + live_bytes=0
+    {
+        auto mf = scene::parse_json(read_file_text(bundle_dir / "manifest.json"));
+        STRATUM_EXPECT_TRUE(mf.has_value());
+        const std::string asset_rel = mf->find("assets")->array_val[0].find("packed_path")->string_val;
+        const fs::path asset_path = bundle_dir / asset_rel;
+        std::string raw = read_file_text(asset_path);
+        STRATUM_EXPECT_FALSE(raw.empty());
+        raw[0] = static_cast<char>(raw[0] ^ 0x55);
+        {
+            std::ofstream ofs(asset_path, std::ios::binary | std::ios::trunc);
+            ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        }
+
+        std::string neg_out;
+        const int neg_rc = run_process({
+            STRATUM_CLI_BIN, "deploy", "verify", bundle_dir.string(),
+            "--target", "all", "--json"
+        }, unrelated_cwd, &neg_out);
+        STRATUM_EXPECT_NE(neg_rc, 0);
+        auto parsed = scene::parse_json(neg_out);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed && parsed->is_object()) {
+            STRATUM_EXPECT_FALSE(parsed->find("passed")->bool_val);
+            STRATUM_EXPECT_EQ(parsed->find("live_bytes")->number_val, 0.0);
+            STRATUM_EXPECT_FALSE(parsed->find("issues")->array_val.empty());
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

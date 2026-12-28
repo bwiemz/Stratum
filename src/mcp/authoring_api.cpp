@@ -15,6 +15,7 @@
 #include "stratum/platform/stats.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/scene/deploy_verifier.hpp"
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_migration.hpp"
@@ -3121,7 +3122,13 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("out_dir", make_schema_prop("string", "Output directory for relocatable standalone bundle"));
         p.set("compression", make_schema_prop("string", "Texture compression override: none | bc1 | bc3 | bc5"));
         p.set("force_recook", make_schema_prop("boolean", "Force recooking all assets"));
-        defs.push_back({"project.package", "Build a relocatable standalone bundle via cmd_build and return manifest summary", make_tool_schema(std::move(p), {"out_dir"})});
+        p.set("deploy", make_schema_prop("boolean", "Emit standalone deployment bundle with launchers, checksums, shaders, plugins & binary (default true)"));
+        p.set("target", make_schema_prop("string", "Target platform launchers: auto | linux | windows | macos | all (default auto)"));
+        p.set("smoke_launch", make_schema_prop("boolean", "Run headless smoke launch during deployment verification (default false)"));
+        p.set("relocate_before_smoke", make_schema_prop("boolean", "Relocate bundle into isolated temp dir before smoke launch (default false)"));
+        p.set("smoke_frames", make_schema_prop("integer", "Number of smoke launch frames when smoke_launch/relocate_before_smoke is enabled (default 10)"));
+        p.set("smoke_backend", make_schema_prop("string", "Smoke launch RHI backend: auto | vulkan | opengl | software (default auto)"));
+        defs.push_back({"project.package", "Build a relocatable standalone bundle via cmd_build, run automated deployment verification, and return manifest & verification checklist", make_tool_schema(std::move(p), {"out_dir"})});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -5775,7 +5782,9 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
 
     cli::BuildOptions bopts{};
     bopts.out_dir = out_dir_str;
-    std::string comp_str, cache_str;
+    bopts.deploy = true;
+    bopts.target_platform = "auto";
+    std::string comp_str, cache_str, target_str;
     if (try_get_str(args.find("compression"), comp_str) && !comp_str.empty()) {
         assets::TextureCompression c = assets::TextureCompression::None;
         if (!parse_compression(comp_str, c)) {
@@ -5787,6 +5796,10 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
         bopts.cache_dir = cache_str;
     }
     (void)try_get_bool(args.find("force_recook"), bopts.force_recook);
+    (void)try_get_bool(args.find("deploy"), bopts.deploy);
+    if (try_get_str(args.find("target"), target_str) && !target_str.empty()) {
+        bopts.target_platform = target_str;
+    }
 
     if (auto st = cli::cmd_build(target_scene, bopts); !st) {
         return std::unexpected(st.error());
@@ -5805,38 +5818,35 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
     auto manifest_json = scene::parse_json(ss.str());
     if (!manifest_json) return std::unexpected(manifest_json.error());
 
-    // Verify relocatable bundle invariants (all asset entries use relative paths inside out_dir and exist on disk)
-    bool relocatable = true;
-    if (const auto* assets_arr = manifest_json->find("assets"); assets_arr && assets_arr->is_array()) {
-        for (const auto& entry : assets_arr->array_val) {
-            const JsonValue* bp = entry.find("packed_path");
-            if (!bp) bp = entry.find("bundle_path");
-            if (bp && bp->is_string()) {
-                const std::filesystem::path rel_p(bp->string_val);
-                if (rel_p.is_absolute()) {
-                    relocatable = false;
-                    break;
-                }
-                bool escapes = false;
-                for (const auto& part : rel_p) {
-                    if (part == "..") {
-                        escapes = true;
-                        break;
-                    }
-                }
-                if (escapes || !std::filesystem::exists(out_dir / rel_p)) {
-                    relocatable = false;
-                    break;
-                }
-            }
-        }
+    // Run full deployment verification checklist (manifest, checksums, relative paths, launchers, dynamic deps, plugin ABI, optional smoke launch)
+    scene::DeployVerifyOptions vopts{};
+    vopts.bundle_dir = out_dir;
+    vopts.target_platform = bopts.target_platform;
+    vopts.check_checksums = true;
+    vopts.check_launchers = bopts.deploy;
+    vopts.check_dynamic_deps = true;
+    (void)try_get_bool(args.find("smoke_launch"), vopts.smoke_launch);
+    (void)try_get_bool(args.find("relocate_before_smoke"), vopts.relocate_before_smoke);
+    if (vopts.relocate_before_smoke) {
+        vopts.smoke_launch = true;
     }
+    uint32_t smoke_frames_u = vopts.smoke_frames;
+    if (try_get_u32(args.find("smoke_frames"), smoke_frames_u) && smoke_frames_u >= 1u) {
+        vopts.smoke_frames = smoke_frames_u;
+    }
+    std::string smoke_backend_str;
+    if (try_get_str(args.find("smoke_backend"), smoke_backend_str) && !smoke_backend_str.empty()) {
+        vopts.smoke_backend = smoke_backend_str;
+    }
+
+    const scene::DeployVerifyReport verify_report = scene::verify_deployment_bundle(vopts);
 
     JsonValue out = JsonValue::make_object();
     out.set("out_dir", out_dir.string());
     out.set("scene_output", main_scene.string());
     out.set("manifest_path", manifest_path.string());
-    out.set("relocatable", relocatable);
+    out.set("relocatable", verify_report.passed);
+    out.set("verification", scene::deploy_verify_report_to_json(verify_report));
     out.set("manifest", std::move(*manifest_json));
     return out;
 }

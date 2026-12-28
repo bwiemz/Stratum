@@ -8,7 +8,12 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/job_system.hpp"
+#include "stratum/core/log.hpp"
+#include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/plugin/plugin_abi.hpp"
+#include "stratum/rhi/shader_paths.hpp"
+#include "stratum/scene/deploy_verifier.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -21,12 +26,15 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::cli {
@@ -911,10 +919,10 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         ? std::string("auto")
         : to_lower_ascii(options.target_platform);
     if (target_norm != "auto" && target_norm != "linux" &&
-        target_norm != "windows" && target_norm != "all") {
+        target_norm != "windows" && target_norm != "macos" && target_norm != "all") {
         return std::unexpected(make_error(
             ErrorCode::InvalidArgument,
-            "Invalid build --target (expected auto|linux|windows|all): " + options.target_platform));
+            "Invalid build --target (expected auto|linux|windows|macos|all): " + options.target_platform));
     }
 
     auto doc_res = scene::load_stscene(scene_path);
@@ -954,8 +962,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     db.set_material_dependency_extractor([](const std::filesystem::path& mp) {
         return scene::extract_material_dependencies(mp);
     });
+    const bool do_deploy = options.deploy || (target_norm != "auto");
     if (!project_root.empty() && std::filesystem::exists(project_root, ec)) {
-        if (auto st = db.scan(project_root, true, {out_dir, cache_dir}); !st) {
+        if (auto st = db.scan(project_root, !do_deploy, {out_dir, cache_dir}); !st) {
             return st;
         }
     }
@@ -1812,14 +1821,44 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         }
     }
 
-    if (auto st = scene::save_stscene(out_dir / "main.stscene", doc); !st) {
+    const std::filesystem::path main_scene_out = out_dir / "main.stscene";
+    if (auto st = scene::save_stscene(main_scene_out, doc); !st) {
         return st;
     }
+
+    auto populate_file_checksums = [](const std::filesystem::path& file_path,
+                                      scene::JsonValue& obj,
+                                      std::string_view size_key = "byte_size",
+                                      std::string_view sha_key = "sha256",
+                                      std::string_view fnv_key = "fnv1a64") -> Status {
+        std::error_code f_ec;
+        const uint64_t f_sz = std::filesystem::file_size(file_path, f_ec);
+        if (f_ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError, "Failed to query bundled file size '" + file_path.string() + "': " + f_ec.message()));
+        }
+        auto sha_res = scene::compute_file_sha256_hex(file_path);
+        if (!sha_res) {
+            return std::unexpected(sha_res.error());
+        }
+        auto fnv_res = scene::compute_file_fnv1a64(file_path);
+        if (!fnv_res) {
+            return std::unexpected(fnv_res.error());
+        }
+        obj.set(size_key, f_sz);
+        obj.set(sha_key, *sha_res);
+        obj.set(fnv_key, std::format("{:016x}", *fnv_res));
+        return {};
+    };
 
     scene::JsonValue manifest = scene::JsonValue::make_object();
     manifest.set("scene", doc.name);
     manifest.set("schema_version", doc.schema_version);
     manifest.set("main_scene", "main.stscene");
+    if (auto st = populate_file_checksums(
+            main_scene_out, manifest, "main_scene_size", "main_scene_sha256", "main_scene_fnv1a64"); !st) {
+        return st;
+    }
     manifest.set("entity_count", static_cast<uint64_t>(doc.entities.size()));
     manifest.set("prefab_instance_count", static_cast<uint64_t>(doc.prefab_instances.size()));
     manifest.set("camera_count", static_cast<uint64_t>(doc.cameras.size()));
@@ -1863,73 +1902,393 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         if (a.type == "mesh") {
             item.set("vertex_count", a.vertex_count);
             item.set("index_count", a.index_count);
-            item.set("byte_size", a.byte_size);
         } else if (a.type == "texture") {
             item.set("width", a.width);
             item.set("height", a.height);
             item.set("mip_levels", a.mip_levels);
             item.set("srgb", a.srgb);
-            item.set("byte_size", a.byte_size);
-        } else {
-            item.set("byte_size", a.byte_size);
+        }
+        if (auto st = populate_file_checksums(out_dir / a.packed_rel_path, item); !st) {
+            return st;
         }
         assets_arr.push_back(std::move(item));
     }
     manifest.set("assets", std::move(assets_arr));
 
-    const bool do_deploy = options.deploy || (target_norm != "auto");
     if (do_deploy) {
+        // 1. Discover & bundle runtime executable (bin/stratum or bin/stratum.exe)
+        std::filesystem::path resolved_runtime_bin;
+        if (options.bundle_runtime) {
+            if (!options.runtime_binary.empty()) {
+                std::error_code r_ec;
+                if (!std::filesystem::is_regular_file(options.runtime_binary, r_ec) || r_ec) {
+                    return std::unexpected(make_error(
+                        ErrorCode::NotFound,
+                        "Specified --runtime-bin does not exist: " + options.runtime_binary.string()));
+                }
+                resolved_runtime_bin = options.runtime_binary;
+            } else {
+                const std::string exe_name = std::string("stratum") + std::string(core::os_executable_extension());
+                const std::filesystem::path self_exe = core::os_executable_path();
+                std::vector<std::filesystem::path> bin_candidates;
+                if (!self_exe.empty() && to_lower_ascii(self_exe.stem().string()) == "stratum") {
+                    bin_candidates.push_back(self_exe);
+                }
+                if (const char* env_bin = std::getenv("STRATUM_BIN"); env_bin != nullptr && env_bin[0] != '\0') {
+                    bin_candidates.emplace_back(env_bin);
+                }
+                if (!self_exe.empty() && self_exe.has_parent_path()) {
+                    const std::filesystem::path ed = self_exe.parent_path();
+                    bin_candidates.push_back(ed / exe_name);
+                    if (ed.has_parent_path()) {
+                        const std::filesystem::path p1 = ed.parent_path();
+                        bin_candidates.push_back(p1 / "cli" / exe_name);
+                        bin_candidates.push_back(p1 / "bin" / exe_name);
+                        if (p1.has_parent_path()) {
+                            const std::filesystem::path p2 = p1.parent_path();
+                            bin_candidates.push_back(p2 / "src" / "cli" / exe_name);
+                            bin_candidates.push_back(p2 / "src" / "cli" / ed.filename() / exe_name);
+                            bin_candidates.push_back(p2 / "bin" / exe_name);
+                            if (p2.has_parent_path()) {
+                                const std::filesystem::path p3 = p2.parent_path();
+                                bin_candidates.push_back(p3 / "src" / "cli" / exe_name);
+                                bin_candidates.push_back(p3 / "src" / "cli" / ed.filename() / exe_name);
+                            }
+                        }
+                    }
+                }
+                const std::filesystem::path path_found = core::os_find_executable("stratum");
+                if (!path_found.empty()) {
+                    bin_candidates.push_back(path_found);
+                }
+                for (const std::filesystem::path& cand : bin_candidates) {
+                    std::error_code c_ec;
+                    if (!cand.empty() && std::filesystem::is_regular_file(cand, c_ec) && !c_ec) {
+                        resolved_runtime_bin = cand;
+                        break;
+                    }
+                }
+            }
+        }
+
+        scene::JsonValue binaries_arr = scene::JsonValue::make_array();
+        if (!resolved_runtime_bin.empty()) {
+            const std::filesystem::path bin_out_dir = out_dir / "bin";
+            std::error_code b_ec;
+            std::filesystem::create_directories(bin_out_dir, b_ec);
+            if (b_ec) {
+                return std::unexpected(make_error(
+                    ErrorCode::IoError, "Failed to create bundle bin directory: " + b_ec.message()));
+            }
+            const std::string bin_fname = resolved_runtime_bin.filename().string();
+            const std::filesystem::path dst_bin = bin_out_dir / bin_fname;
+            if (auto sz = copy_packed_file(resolved_runtime_bin, dst_bin); !sz) {
+                return std::unexpected(sz.error());
+            }
+            if (auto st = core::os_set_executable_permission(dst_bin); !st) {
+                return st;
+            }
+            scene::JsonValue bitem = scene::JsonValue::make_object();
+            bitem.set("path", "bin/" + bin_fname);
+            bitem.set("role", "runtime");
+            bitem.set("platform", std::string(core::os_platform_name()));
+            if (auto st = populate_file_checksums(dst_bin, bitem); !st) {
+                return st;
+            }
+            binaries_arr.push_back(std::move(bitem));
+        }
+        manifest.set("binaries", std::move(binaries_arr));
+
+        // 2. Discover & bundle compiled SPIR-V shaders (shaders/*.spv)
+        scene::JsonValue shaders_arr = scene::JsonValue::make_array();
+        if (options.bundle_shaders) {
+            std::filesystem::path src_shader_dir;
+            if (!options.shader_dir.empty()) {
+                std::error_code s_ec;
+                if (!std::filesystem::is_directory(options.shader_dir, s_ec) || s_ec) {
+                    return std::unexpected(make_error(
+                        ErrorCode::NotFound,
+                        "Specified --shader-dir does not exist: " + options.shader_dir.string()));
+                }
+                src_shader_dir = options.shader_dir;
+            } else {
+                rhi::ShaderDiscoveryOptions sopt{};
+                if (!resolved_runtime_bin.empty()) {
+                    sopt.executable_path = resolved_runtime_bin;
+                }
+                const rhi::ShaderDirResolution sres = rhi::resolve_shader_directory(sopt, {}, true);
+                src_shader_dir = sres.directory;
+            }
+
+            if (!src_shader_dir.empty()) {
+                std::vector<std::filesystem::path> spv_files;
+                std::error_code s_ec;
+                for (const auto& entry : std::filesystem::directory_iterator(src_shader_dir, s_ec)) {
+                    if (s_ec) break;
+                    std::error_code fe;
+                    if (entry.is_regular_file(fe) && !fe && entry.path().extension() == ".spv") {
+                        spv_files.push_back(entry.path());
+                    }
+                }
+                std::sort(spv_files.begin(), spv_files.end(), [](const auto& lhs, const auto& rhs) {
+                    return lhs.filename().string() < rhs.filename().string();
+                });
+
+                if (!spv_files.empty()) {
+                    const std::filesystem::path out_shader_dir = out_dir / "shaders";
+                    std::filesystem::create_directories(out_shader_dir, s_ec);
+                    if (s_ec) {
+                        return std::unexpected(make_error(
+                            ErrorCode::IoError, "Failed to create bundle shaders directory: " + s_ec.message()));
+                    }
+                    for (const std::filesystem::path& spv : spv_files) {
+                        const std::string fname = spv.filename().string();
+                        const std::filesystem::path dst_spv = out_shader_dir / fname;
+                        if (auto sz = copy_packed_file(spv, dst_spv); !sz) {
+                            return std::unexpected(sz.error());
+                        }
+                        scene::JsonValue sitem = scene::JsonValue::make_object();
+                        sitem.set("path", "shaders/" + fname);
+                        sitem.set("format", "spv");
+                        if (auto st = populate_file_checksums(dst_spv, sitem); !st) {
+                            return st;
+                        }
+                        shaders_arr.push_back(std::move(sitem));
+                    }
+                }
+            }
+        }
+        manifest.set("shaders", std::move(shaders_arr));
+
+        // 3. Discover & bundle native plugins (plugins/*<shared_ext>) with ABI metadata
+        scene::JsonValue plugins_arr = scene::JsonValue::make_array();
+        if (options.bundle_plugins) {
+            std::vector<std::filesystem::path> plugin_sources;
+            std::unordered_set<std::string> seen_plugin_names;
+            const std::string host_ext = to_lower_ascii(core::os_shared_library_extension());
+
+            auto add_plugin_candidate = [&](const std::filesystem::path& p) {
+                std::error_code p_ec;
+                if (p.empty() || !std::filesystem::is_regular_file(p, p_ec) || p_ec) {
+                    return;
+                }
+                const std::string fname = p.filename().string();
+                if (seen_plugin_names.insert(fname).second) {
+                    plugin_sources.push_back(p);
+                }
+            };
+
+            for (const std::filesystem::path& explicit_p : options.plugin_paths) {
+                std::error_code p_ec;
+                if (!std::filesystem::is_regular_file(explicit_p, p_ec) || p_ec) {
+                    return std::unexpected(make_error(
+                        ErrorCode::NotFound,
+                        "Specified plugin does not exist: " + explicit_p.string()));
+                }
+                add_plugin_candidate(explicit_p);
+            }
+
+            auto scan_plugins_dir = [&](const std::filesystem::path& dir) {
+                std::error_code d_ec;
+                if (dir.empty() || !std::filesystem::is_directory(dir, d_ec) || d_ec) {
+                    return;
+                }
+                std::vector<std::filesystem::path> hits;
+                for (const auto& entry : std::filesystem::directory_iterator(dir, d_ec)) {
+                    if (d_ec) break;
+                    std::error_code f_ec;
+                    if (entry.is_regular_file(f_ec) && !f_ec &&
+                        to_lower_ascii(entry.path().extension().string()) == host_ext) {
+                        hits.push_back(entry.path());
+                    }
+                }
+                std::sort(hits.begin(), hits.end(), [](const auto& lhs, const auto& rhs) {
+                    return lhs.filename().string() < rhs.filename().string();
+                });
+                for (const auto& h : hits) {
+                    add_plugin_candidate(h);
+                }
+            };
+
+            scan_plugins_dir(base_dir / "plugins");
+            scan_plugins_dir(project_root / "plugins");
+            if (plugin_sources.empty() && !project_root.empty()) {
+                const std::string proj_leaf = project_root.filename().string();
+                if (!proj_leaf.empty()) {
+                    const std::filesystem::path probe_seeds[2] = {resolved_runtime_bin, core::os_executable_path()};
+                    for (const std::filesystem::path& seed : probe_seeds) {
+                        if (seed.empty() || !seed.has_parent_path()) continue;
+                        std::filesystem::path probe = seed.parent_path();
+                        for (int up = 0; up < 5 && !probe.empty(); ++up) {
+                            scan_plugins_dir(probe / "samples" / proj_leaf / "plugins");
+                            if (plugin_sources.empty()) {
+                                scan_plugins_dir(probe / "samples" / proj_leaf);
+                            }
+                            if (!plugin_sources.empty() || probe == probe.parent_path()) {
+                                break;
+                            }
+                            probe = probe.parent_path();
+                        }
+                        if (!plugin_sources.empty()) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!plugin_sources.empty()) {
+                const std::filesystem::path out_plugins_dir = out_dir / "plugins";
+                std::error_code p_ec;
+                std::filesystem::create_directories(out_plugins_dir, p_ec);
+                if (p_ec) {
+                    return std::unexpected(make_error(
+                        ErrorCode::IoError, "Failed to create bundle plugins directory: " + p_ec.message()));
+                }
+                for (const std::filesystem::path& src_p : plugin_sources) {
+                    const std::string fname = src_p.filename().string();
+                    const std::filesystem::path dst_p = out_plugins_dir / fname;
+                    if (auto sz = copy_packed_file(src_p, dst_p); !sz) {
+                        return std::unexpected(sz.error());
+                    }
+
+                    std::string plug_name = src_p.stem().string();
+                    std::string plug_ver = "1.0.0";
+                    uint32_t api_ver = STRATUM_PLUGIN_API_VERSION;
+
+                    if (to_lower_ascii(dst_p.extension().string()) == host_ext) {
+                        if (auto lib = core::os_load_library(dst_p); lib.has_value()) {
+                            struct UnloadGuard {
+                                void* h = nullptr;
+                                ~UnloadGuard() { core::os_unload_library(h); }
+                            } ug{*lib};
+                            if (auto sym = core::os_get_symbol(*lib, "stratum_plugin_get_descriptor"); sym.has_value()) {
+                                StratumPluginGetDescriptorFn get_desc = nullptr;
+                                std::memcpy(&get_desc, &(*sym), sizeof(get_desc));
+                                if (get_desc != nullptr) {
+                                    if (const StratumPluginDesc* desc = get_desc(); desc != nullptr) {
+                                        api_ver = desc->api_version;
+                                        if (desc->name && desc->name[0] != '\0') {
+                                            plug_name = desc->name;
+                                        }
+                                        if (desc->version && desc->version[0] != '\0') {
+                                            plug_ver = desc->version;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    scene::JsonValue pitem = scene::JsonValue::make_object();
+                    pitem.set("path", "plugins/" + fname);
+                    pitem.set("name", plug_name);
+                    pitem.set("version", plug_ver);
+                    pitem.set("api_version", static_cast<uint64_t>(api_ver));
+                    pitem.set("platform", std::string(core::os_platform_name()));
+                    if (auto st = populate_file_checksums(dst_p, pitem); !st) {
+                        return st;
+                    }
+                    plugins_arr.push_back(std::move(pitem));
+                }
+            }
+        }
+        manifest.set("plugins", std::move(plugins_arr));
+
+        // 4. Emit cross-platform relocatable launchers (run.sh, run.bat, run.command)
         const bool emit_linux = (target_norm == "auto" || target_norm == "linux" || target_norm == "all");
         const bool emit_windows = (target_norm == "auto" || target_norm == "windows" || target_norm == "all");
+        const bool emit_macos = (target_norm == "macos" || target_norm == "all");
+
+        constexpr std::string_view kPosixLauncher =
+            "#!/usr/bin/env sh\n"
+            "set -eu\n"
+            "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+            "if [ -d \"$SCRIPT_DIR/shaders\" ]; then\n"
+            "    export STRATUM_SHADER_DIR=\"$SCRIPT_DIR/shaders\"\n"
+            "fi\n"
+            "if [ -x \"$SCRIPT_DIR/bin/stratum\" ]; then\n"
+            "    RUNNER=\"$SCRIPT_DIR/bin/stratum\"\n"
+            "elif [ -x \"$SCRIPT_DIR/stratum\" ]; then\n"
+            "    RUNNER=\"$SCRIPT_DIR/stratum\"\n"
+            "elif [ -n \"${STRATUM_BIN:-}\" ]; then\n"
+            "    RUNNER=\"$STRATUM_BIN\"\n"
+            "elif command -v stratum >/dev/null 2>&1; then\n"
+            "    RUNNER=\"$(command -v stratum)\"\n"
+            "else\n"
+            "    echo \"Error: stratum executable not found. Set STRATUM_BIN or add stratum to PATH.\" >&2\n"
+            "    exit 1\n"
+            "fi\n"
+            "exec \"$RUNNER\" run \"$SCRIPT_DIR/main.stscene\" \"$@\"\n";
+
+        constexpr std::string_view kRunBat =
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "set \"SCRIPT_DIR=%~dp0\"\r\n"
+            "if exist \"%SCRIPT_DIR%shaders\" (\r\n"
+            "    set \"STRATUM_SHADER_DIR=%SCRIPT_DIR%shaders\"\r\n"
+            ")\r\n"
+            "if exist \"%SCRIPT_DIR%bin\\stratum.exe\" (\r\n"
+            "    set \"RUNNER=%SCRIPT_DIR%bin\\stratum.exe\"\r\n"
+            ") else if exist \"%SCRIPT_DIR%stratum.exe\" (\r\n"
+            "    set \"RUNNER=%SCRIPT_DIR%stratum.exe\"\r\n"
+            ") else if defined STRATUM_BIN (\r\n"
+            "    set \"RUNNER=%STRATUM_BIN%\"\r\n"
+            ") else (\r\n"
+            "    set \"RUNNER=stratum.exe\"\r\n"
+            ")\r\n"
+            "\"%RUNNER%\" run \"%SCRIPT_DIR%main.stscene\" %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n";
 
         scene::JsonValue launchers = scene::JsonValue::make_array();
+        scene::JsonValue launcher_entries = scene::JsonValue::make_array();
+
         if (emit_linux) {
-            constexpr std::string_view kRunSh =
-                "#!/usr/bin/env sh\n"
-                "set -eu\n"
-                "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
-                "if [ -n \"${STRATUM_BIN:-}\" ]; then\n"
-                "    RUNNER=\"$STRATUM_BIN\"\n"
-                "elif [ -x \"$SCRIPT_DIR/bin/stratum\" ]; then\n"
-                "    RUNNER=\"$SCRIPT_DIR/bin/stratum\"\n"
-                "elif [ -x \"$SCRIPT_DIR/stratum\" ]; then\n"
-                "    RUNNER=\"$SCRIPT_DIR/stratum\"\n"
-                "elif command -v stratum >/dev/null 2>&1; then\n"
-                "    RUNNER=\"$(command -v stratum)\"\n"
-                "else\n"
-                "    echo \"Error: stratum executable not found. Set STRATUM_BIN or add stratum to PATH.\" >&2\n"
-                "    exit 1\n"
-                "fi\n"
-                "exec \"$RUNNER\" run \"$SCRIPT_DIR/main.stscene\" \"$@\"\n";
             const std::filesystem::path sh_path = out_dir / "run.sh";
-            if (auto st = write_text_file(sh_path, kRunSh); !st) {
+            if (auto st = write_text_file(sh_path, kPosixLauncher); !st) {
                 return st;
             }
             if (auto st = core::os_set_executable_permission(sh_path); !st) {
                 return st;
             }
             launchers.push_back("run.sh");
+            scene::JsonValue le = scene::JsonValue::make_object();
+            le.set("path", "run.sh");
+            le.set("platform", "linux");
+            if (auto st = populate_file_checksums(sh_path, le); !st) {
+                return st;
+            }
+            launcher_entries.push_back(std::move(le));
         }
         if (emit_windows) {
-            constexpr std::string_view kRunBat =
-                "@echo off\r\n"
-                "setlocal\r\n"
-                "set \"SCRIPT_DIR=%~dp0\"\r\n"
-                "if defined STRATUM_BIN (\r\n"
-                "    set \"RUNNER=%STRATUM_BIN%\"\r\n"
-                ") else if exist \"%SCRIPT_DIR%bin\\stratum.exe\" (\r\n"
-                "    set \"RUNNER=%SCRIPT_DIR%bin\\stratum.exe\"\r\n"
-                ") else if exist \"%SCRIPT_DIR%stratum.exe\" (\r\n"
-                "    set \"RUNNER=%SCRIPT_DIR%stratum.exe\"\r\n"
-                ") else (\r\n"
-                "    set \"RUNNER=stratum.exe\"\r\n"
-                ")\r\n"
-                "\"%RUNNER%\" run \"%SCRIPT_DIR%main.stscene\" %*\r\n"
-                "exit /b %ERRORLEVEL%\r\n";
-            if (auto st = write_text_file(out_dir / "run.bat", kRunBat); !st) {
+            const std::filesystem::path bat_path = out_dir / "run.bat";
+            if (auto st = write_text_file(bat_path, kRunBat); !st) {
                 return st;
             }
             launchers.push_back("run.bat");
+            scene::JsonValue le = scene::JsonValue::make_object();
+            le.set("path", "run.bat");
+            le.set("platform", "windows");
+            if (auto st = populate_file_checksums(bat_path, le); !st) {
+                return st;
+            }
+            launcher_entries.push_back(std::move(le));
+        }
+        if (emit_macos) {
+            const std::filesystem::path cmd_path = out_dir / "run.command";
+            if (auto st = write_text_file(cmd_path, kPosixLauncher); !st) {
+                return st;
+            }
+            if (auto st = core::os_set_executable_permission(cmd_path); !st) {
+                return st;
+            }
+            launchers.push_back("run.command");
+            scene::JsonValue le = scene::JsonValue::make_object();
+            le.set("path", "run.command");
+            le.set("platform", "macos");
+            if (auto st = populate_file_checksums(cmd_path, le); !st) {
+                return st;
+            }
+            launcher_entries.push_back(std::move(le));
         }
 
         scene::JsonValue deploy_obj = scene::JsonValue::make_object();
@@ -1937,11 +2296,17 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         deploy_obj.set("host_platform", std::string(core::os_platform_name()));
         deploy_obj.set("target", target_norm);
         deploy_obj.set("relocatable", true);
+        deploy_obj.set("checksum_algorithm", "sha256+fnv1a64");
         deploy_obj.set("launchers", std::move(launchers));
+        deploy_obj.set("launcher_entries", std::move(launcher_entries));
         manifest.set("deployment", std::move(deploy_obj));
     }
 
     return write_text_file(out_dir / "manifest.json", scene::dump_json(manifest, 2));
+}
+
+scene::DeployVerifyReport cmd_deploy_verify(const scene::DeployVerifyOptions& options) {
+    return scene::verify_deployment_bundle(options);
 }
 
 Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
@@ -2377,7 +2742,8 @@ int run_authoring_cli(int argc, char** argv) {
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
             "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
-            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|all]\n");
+            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|macos|all]\n"
+            "  deploy verify <bundle_dir> [--target auto|linux|windows|macos|all] [--smoke-frames N] [--backend auto|vulkan|opengl|software] [--relocate] [--json]\n");
         return 1;
     }
 
@@ -2392,7 +2758,8 @@ int run_authoring_cli(int argc, char** argv) {
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
             "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
-            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|all]\n");
+            "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|macos|all]\n"
+            "  deploy verify <bundle_dir> [--target auto|linux|windows|macos|all] [--smoke-frames N] [--backend auto|vulkan|opengl|software] [--relocate] [--json]\n");
         return 0;
     }
 
@@ -2711,6 +3078,20 @@ int run_authoring_cli(int argc, char** argv) {
             } else if (flag == "--target") {
                 std::fprintf(stderr, "Missing value for --target\n");
                 return 1;
+            } else if (flag == "--runtime-bin" && i + 1 < argc) {
+                opts.runtime_binary = argv[++i];
+                opts.deploy = true;
+            } else if (flag == "--shader-dir" && i + 1 < argc) {
+                opts.shader_dir = argv[++i];
+                opts.deploy = true;
+            } else if (flag == "--plugin" && i + 1 < argc) {
+                opts.plugin_paths.emplace_back(argv[++i]);
+            } else if (flag == "--no-bundle-runtime") {
+                opts.bundle_runtime = false;
+            } else if (flag == "--no-bundle-shaders") {
+                opts.bundle_shaders = false;
+            } else if (flag == "--no-bundle-plugins") {
+                opts.bundle_plugins = false;
             } else {
                 std::fprintf(stderr, "Unknown flag for build: %.*s\n",
                              static_cast<int>(flag.size()), flag.data());
@@ -3280,6 +3661,196 @@ int run_authoring_cli(int argc, char** argv) {
                         res->base_entities_count);
         }
         return 0;
+    }
+
+    if (cmd == "deploy") {
+        bool json_out = false;
+        for (int i = 2; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--json") {
+                json_out = true;
+                break;
+            }
+        }
+        if (json_out) {
+            set_log_stderr_only(true);
+        }
+
+        auto emit_deploy_json_err = [](std::string_view msg) {
+            const uint64_t live = MemoryTracker::total_live_bytes();
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("passed", false);
+            root.set("error", msg);
+            root.set("live_bytes", live);
+            const std::string out = scene::dump_json(root, 2);
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fputc('\n', stdout);
+        };
+
+        auto print_deploy_usage = [](FILE* stream) {
+            std::fprintf(stream,
+                "Usage: stratum deploy verify <bundle_dir> [options]\n"
+                "  --target <auto|linux|windows|macos|all>      Target platform launchers to verify (default: auto)\n"
+                "  --smoke-frames <N>                           Enable smoke launch and execute N frames\n"
+                "  --backend <auto|vulkan|opengl|software>      Smoke launch RHI backend (default: auto)\n"
+                "  --relocate                                   Copy bundle to isolated temp dir and smoke-launch from unrelated CWD\n"
+                "  --smoke-launch                               Enable smoke launch without relocating\n"
+                "  --no-checksums                               Skip SHA-256/FNV-1a64 verification\n"
+                "  --no-launchers                               Skip cross-platform launcher audit\n"
+                "  --no-dynamic-deps                            Skip ELF/ldd/PE and plugin ABI audit\n"
+                "  --no-ppm                                     Skip rendered PPM output verification during smoke launch\n"
+                "  --forbidden-path <substr>                    Reject any path/script/RPATH containing <substr> (repeatable)\n"
+                "  --extra-arg <arg>                            Additional argument forwarded to launcher during smoke launch\n"
+                "  --json                                       Output structured RFC-8259 JSON report to stdout\n"
+                "  -h, --help                                   Show this help message\n");
+        };
+
+        if (argc < 3) {
+            if (json_out) {
+                emit_deploy_json_err("deploy requires subcommand 'verify <bundle_dir>'");
+            } else {
+                print_deploy_usage(stderr);
+            }
+            return 2;
+        }
+
+        const std::string_view subcmd(argv[2]);
+        if (subcmd == "--help" || subcmd == "-h" || subcmd == "help") {
+            print_deploy_usage(stdout);
+            return 0;
+        }
+        if (subcmd != "verify") {
+            const std::string msg = "Unknown deploy subcommand (expected 'verify'): " + std::string(subcmd);
+            if (json_out) {
+                emit_deploy_json_err(msg);
+            } else {
+                std::fprintf(stderr, "%s\n", msg.c_str());
+                print_deploy_usage(stderr);
+            }
+            return 2;
+        }
+
+        scene::DeployVerifyOptions vopts{};
+        std::string parse_err;
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            auto need_v = [&](std::string_view fl) -> const char* {
+                if (i + 1 >= argc) {
+                    parse_err = "Missing value for " + std::string(fl);
+                    return nullptr;
+                }
+                return argv[++i];
+            };
+            if (arg == "--help" || arg == "-h") {
+                print_deploy_usage(stdout);
+                return 0;
+            } else if (arg == "--json") {
+                json_out = true;
+            } else if (arg == "--relocate") {
+                vopts.relocate_before_smoke = true;
+                vopts.smoke_launch = true;
+            } else if (arg == "--smoke-launch" || arg == "--smoke") {
+                vopts.smoke_launch = true;
+            } else if (arg == "--no-checksums") {
+                vopts.check_checksums = false;
+            } else if (arg == "--no-launchers") {
+                vopts.check_launchers = false;
+            } else if (arg == "--no-dynamic-deps") {
+                vopts.check_dynamic_deps = false;
+            } else if (arg == "--no-ppm") {
+                vopts.require_nonblank_ppm = false;
+            } else if (arg == "--target") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                vopts.target_platform = v;
+            } else if (arg == "--smoke-frames") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                uint32_t nf = 0u;
+                const std::string_view sv(v);
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), nf);
+                if (ec != std::errc{} || ptr != sv.data() + sv.size() || nf == 0u) {
+                    parse_err = "Invalid --smoke-frames value (expected positive integer): " + std::string(sv);
+                    break;
+                }
+                vopts.smoke_frames = nf;
+                vopts.smoke_launch = true;
+            } else if (arg == "--backend") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                vopts.smoke_backend = v;
+            } else if (arg == "--forbidden-path") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                vopts.forbidden_path_substrings.emplace_back(v);
+            } else if (arg == "--extra-arg") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                vopts.extra_args.emplace_back(v);
+            } else if (arg == "--bundle") {
+                const char* v = need_v(arg);
+                if (!v) break;
+                vopts.bundle_dir = v;
+            } else if (!arg.empty() && arg.front() == '-') {
+                parse_err = "Unknown flag for deploy verify: " + std::string(arg);
+                break;
+            } else if (vopts.bundle_dir.empty()) {
+                vopts.bundle_dir = arg;
+            } else {
+                parse_err = "Unexpected positional argument for deploy verify: " + std::string(arg);
+                break;
+            }
+        }
+
+        if (parse_err.empty() && vopts.bundle_dir.empty()) {
+            parse_err = "deploy verify requires <bundle_dir>";
+        }
+        if (!parse_err.empty()) {
+            if (json_out) {
+                emit_deploy_json_err(parse_err);
+            } else {
+                std::fprintf(stderr, "deploy verify failed: %s\n", parse_err.c_str());
+                print_deploy_usage(stderr);
+            }
+            return 2;
+        }
+
+        const scene::DeployVerifyReport report = cmd_deploy_verify(vopts);
+        const uint64_t live_bytes = MemoryTracker::total_live_bytes();
+        const bool overall_pass = report.passed && (live_bytes == 0ULL);
+
+        if (json_out) {
+            scene::JsonValue root = scene::deploy_verify_report_to_json(report);
+            root.set("live_bytes", live_bytes);
+            if (live_bytes != 0ULL) {
+                root.set("passed", false);
+            }
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf("DeployVerify | passed=%s | checks=%u/%u | target=%s | assets=%u | shaders=%u | plugins=%u | binaries=%u | launchers=%u | smoke_rc=%d | smoke_live_bytes=%llu | live_bytes=%llu\n",
+                        overall_pass ? "true" : "false",
+                        report.checks_passed,
+                        report.checks_total,
+                        report.target_platform.c_str(),
+                        report.assets_verified,
+                        report.shaders_verified,
+                        report.plugins_verified,
+                        report.binaries_verified,
+                        report.launchers_verified,
+                        report.smoke_exit_code,
+                        static_cast<unsigned long long>(report.smoke_live_bytes),
+                        static_cast<unsigned long long>(live_bytes));
+            for (const scene::DeployVerifyIssue& iss : report.issues) {
+                std::fprintf(stderr, "  [%.*s] (%s) %s: %s\n",
+                             static_cast<int>(scene::to_string(iss.severity).size()),
+                             scene::to_string(iss.severity).data(),
+                             iss.category.c_str(),
+                             iss.path.empty() ? "<bundle>" : iss.path.c_str(),
+                             iss.message.c_str());
+            }
+        }
+        return overall_pass ? 0 : 1;
     }
 
     if (cmd == "plugin") {

@@ -1,4 +1,5 @@
 add_library(stratum_scene STATIC
+    deploy_verifier.cpp
     gltf_import.cpp
     json.cpp
     material_graph.cpp

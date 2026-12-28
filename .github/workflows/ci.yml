@@ -60,9 +60,9 @@ jobs:
       - name: Build CPU-only targets
         run: cmake --build build-cpu -j
 
-      - name: Verify CPU-only Aether Citadel binaries have zero Vulkan/SDL3/GL/EGL deps
+      - name: Verify CPU-only Aether Citadel and CLI binaries have zero Vulkan/SDL3/GL/EGL deps
         run: |
-          for bin in build-cpu/samples/aether_citadel/aether_citadel build-cpu/samples/aether_citadel/plugins/libaether_game_plugin.so; do
+          for bin in build-cpu/src/cli/stratum build-cpu/samples/aether_citadel/aether_citadel build-cpu/samples/aether_citadel/plugins/libaether_game_plugin.so; do
             test -f "$bin"
             echo "Checking ldd: $bin"
             if ldd "$bin" | grep -Ei 'vulkan|sdl3|libgl\.|libegl'; then
@@ -71,7 +71,7 @@ jobs:
             fi
           done
 
-      - name: Run CPU-only test suite (includes deterministic replay, Aether Citadel completion, soak & visual regression)
+      - name: Run CPU-only test suite (includes deterministic replay, Aether Citadel completion, soak, visual regression & deploy verification)
         env:
           CXX: ${{ matrix.compiler }}
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
@@ -81,7 +81,18 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_visual_regression_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_sdk_relocation_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_deploy_verification"
           ctest --test-dir build-cpu --output-on-failure
+
+      - name: Run CPU-only standalone deployment verification gate (Aether Citadel, relocated Software RHI)
+        run: |
+          ./build-cpu/src/cli/stratum build samples/aether_citadel/scenes/level1_courtyard.stscene \
+            --out build-cpu/deploy-aether-cpu \
+            --cache build-cpu/deploy-aether-cache \
+            --deploy --target all
+          ./build-cpu/src/cli/stratum deploy verify build-cpu/deploy-aether-cpu \
+            --target all --relocate --smoke-frames 20 --backend software --json
+          rm -rf build-cpu/deploy-aether-cpu build-cpu/deploy-aether-cache
 
       - name: Run CPU-only visual regression gate (Software RHI)
         run: |
@@ -136,6 +147,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
           ctest --preset "${{ matrix.preset }}"
 
   gpu-vulkan-validation:
@@ -247,7 +259,26 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
           ctest --preset "${{ matrix.preset }}"
+
+      - name: Run standalone deployment verification gate (Aether Citadel, relocated Vulkan + Software)
+        env:
+          STRATUM_REQUIRE_VK_VALIDATION: "1"
+          STRATUM_SOFTWARE_GPU: "1"
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: |
+          ./build-${{ matrix.preset }}/src/cli/stratum build samples/aether_citadel/scenes/level1_courtyard.stscene \
+            --out build-${{ matrix.preset }}/deploy-aether \
+            --cache build-${{ matrix.preset }}/deploy-aether-cache \
+            --deploy --target all
+          ./build-${{ matrix.preset }}/src/cli/stratum deploy verify build-${{ matrix.preset }}/deploy-aether \
+            --target all --relocate --smoke-frames 20 --backend vulkan --json
+          ./build-${{ matrix.preset }}/src/cli/stratum deploy verify build-${{ matrix.preset }}/deploy-aether \
+            --target all --relocate --smoke-frames 20 --backend software --json
+          rm -rf build-${{ matrix.preset }}/deploy-aether build-${{ matrix.preset }}/deploy-aether-cache
 
       - name: Run CLI visual regression & Vulkan sync-validation gate
         env:
@@ -331,11 +362,21 @@ jobs:
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
           STRATUM_VISUAL_DIFF_DIR: build-msvc-cpu-only-release/visual-diffs-windows
         run: |
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"aether_citadel_completion"
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_soak_stability"
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_visual_regression_cpu"
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_sdk_relocation_cpu"
-          ctest --preset msvc-cpu-only-release
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"aether_citadel_completion" || exit /b 1
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_soak_stability" || exit /b 1
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_visual_regression_cpu" || exit /b 1
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_sdk_relocation_cpu" || exit /b 1
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_deploy_verification" || exit /b 1
+          ctest --preset msvc-cpu-only-release || exit /b 1
+
+      - name: Run Windows MSVC standalone deployment verification gate (Aether Citadel, relocated Software RHI)
+        shell: cmd
+        run: |
+          build-msvc-cpu-only-release\src\cli\stratum.exe build samples\aether_citadel\scenes\level1_courtyard.stscene --out build-msvc-cpu-only-release\deploy-aether-win --cache build-msvc-cpu-only-release\deploy-aether-cache --deploy --target all || exit /b 1
+          build-msvc-cpu-only-release\src\cli\stratum.exe deploy verify build-msvc-cpu-only-release\deploy-aether-win --target all --relocate --smoke-frames 20 --backend software --json
+          set RC=%ERRORLEVEL%
+          rmdir /s /q build-msvc-cpu-only-release\deploy-aether-win build-msvc-cpu-only-release\deploy-aether-cache
+          exit /b %RC%
 
       - name: Run Windows MSVC visual regression gate (Software RHI)
         shell: cmd

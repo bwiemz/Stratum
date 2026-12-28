@@ -112,6 +112,7 @@ set(_stratum_subdirs
     src/runtime
     src/editor
     src/mcp
+    src/cli
     samples/sample_plugin
 )
 
@@ -264,6 +265,7 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
             test_authoring_api
             test_mcp_server
             test_editor
+            test_deploy_verification
             stratum_cli
         )
             if(TARGET ${_aether_dep_target})

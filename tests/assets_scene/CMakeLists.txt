@@ -159,3 +159,23 @@ target_compile_definitions(test_sdk_relocation_cpu
 )
 
 add_test(NAME test_sdk_relocation_cpu COMMAND test_sdk_relocation_cpu)
+
+add_executable(test_deploy_verification
+    test_deploy_verification.cpp
+)
+
+target_link_libraries(test_deploy_verification
+    PRIVATE
+        stratum_scene_cli
+)
+
+target_compile_definitions(test_deploy_verification
+    PRIVATE
+        STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_dependencies(test_deploy_verification stratum_cli)
+
+add_test(NAME test_deploy_verification COMMAND test_deploy_verification)

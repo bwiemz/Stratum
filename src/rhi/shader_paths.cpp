@@ -100,6 +100,9 @@ ShaderDirResolution resolve_shader_directory(const ShaderDiscoveryOptions& opts,
         }
         if (exe_dir.has_parent_path()) {
             const std::filesystem::path parent1 = exe_dir.parent_path();
+            if (try_candidate(parent1 / "shaders", ShaderSearchSource::ExecutableLocal)) {
+                return res;
+            }
             if (try_candidate(parent1 / "share" / "stratum" / "shaders",
                               ShaderSearchSource::InstallShareRelative)) {
                 return res;

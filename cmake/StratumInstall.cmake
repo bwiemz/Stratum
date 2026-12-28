@@ -163,11 +163,13 @@ endif()
 if(_stratum_install_bins)
     if(APPLE)
         set_target_properties(${_stratum_install_bins} PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "@executable_path/../${CMAKE_INSTALL_LIBDIR}"
             INSTALL_RPATH_USE_LINK_PATH FALSE
         )
     elseif(NOT WIN32)
         set_target_properties(${_stratum_install_bins} PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
             INSTALL_RPATH_USE_LINK_PATH FALSE
         )

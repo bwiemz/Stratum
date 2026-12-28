@@ -1,27 +1,30 @@
+#if !defined(STRATUM_NO_VULKAN)
 #include "stratum/bench/benchmark_suite.hpp"
 #include "stratum/bench/perf_regression.hpp"
+#include "stratum/editor/editor_app.hpp"
+#include "stratum/mcp/gpu_backend.hpp"
+#include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_rhi_backend.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
+#endif
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
-#include "stratum/editor/editor_app.hpp"
 #include "stratum/mcp/authoring_api.hpp"
-#include "stratum/mcp/gpu_backend.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
-#include "stratum/render/renderer.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
-#include "stratum/rhi/vk_rhi_backend.hpp"
-#include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
@@ -63,8 +66,11 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "                            [--unload-radius <m>] [--hlod-radius <m>] [--json]\n"
         "                                         Split scene into spatial grid cells + HLOD .stpartition\n"
         "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
-        "                        [--deploy] [--target auto|linux|windows|all]\n"
-        "                                         Build relocatable standalone bundle with cooked assets\n"
+        "                        [--deploy] [--target auto|linux|windows|macos|all]\n"
+        "                                         Build relocatable standalone bundle with cooked assets & checksums\n"
+        "  deploy verify <bundle_dir> [options]   Verify standalone deployment bundle (checksums, launchers, deps, relocated smoke)\n"
+        "      [--target auto|linux|windows|macos|all] [--smoke-frames N]\n"
+        "      [--backend auto|vulkan|opengl|software] [--relocate] [--json]\n"
         "  plugin new <name> [--dir <path>]       Scaffold a C++23 plugin linking StratumPluginAPI\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
@@ -113,10 +119,12 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --replay-in <path>          Alias for --playback-replay <path>\n"
         "  --verify-replay             Require complete replay verification (default on playback)\n"
         "  --plugin <path>             Load a Stratum plugin shared library (repeatable)\n"
+        "  --no-auto-plugins           Disable automatic sibling bundle plugin discovery\n"
         "  -h, --help                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
+#if !defined(STRATUM_NO_VULKAN)
 void print_editor_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s editor [scene.stscene] [options]\n"
@@ -148,6 +156,7 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  -h, --help                                  Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
+#endif
 
 void print_visual_test_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
@@ -242,7 +251,52 @@ bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
            cmd == "build" || cmd == "cook" || cmd == "assets" ||
-           cmd == "import" || cmd == "partition" || cmd == "plugin";
+           cmd == "import" || cmd == "partition" || cmd == "plugin" ||
+           cmd == "deploy";
+}
+
+std::vector<std::filesystem::path> discover_bundle_plugins(
+    const std::filesystem::path& scene_path,
+    const std::vector<std::filesystem::path>& existing_plugins) {
+    std::vector<std::filesystem::path> result = existing_plugins;
+    if (scene_path.empty()) {
+        return result;
+    }
+    std::error_code ec;
+    const std::filesystem::path abs_scene = std::filesystem::weakly_canonical(scene_path, ec);
+    const std::filesystem::path sdir = (!ec ? abs_scene : scene_path).parent_path();
+    const std::string ext(stratum::core::os_shared_library_extension());
+
+    auto scan_dir = [&](const std::filesystem::path& dir) {
+        std::error_code lec;
+        if (dir.empty() || !std::filesystem::is_directory(dir, lec) || lec) {
+            return;
+        }
+        std::vector<std::filesystem::path> hits;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, lec)) {
+            if (lec) break;
+            std::error_code fec;
+            if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ext) {
+                hits.push_back(entry.path());
+            }
+        }
+        std::sort(hits.begin(), hits.end());
+        for (const auto& h : hits) {
+            const auto fname = h.filename();
+            const bool dup = std::any_of(result.begin(), result.end(), [&](const std::filesystem::path& ex) {
+                return ex == h || ex.filename() == fname;
+            });
+            if (!dup) {
+                result.push_back(h);
+            }
+        }
+    };
+
+    scan_dir(sdir / "plugins");
+    if (sdir.filename() == "scenes" && sdir.has_parent_path()) {
+        scan_dir(sdir.parent_path() / "plugins");
+    }
+    return result;
 }
 
 int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
@@ -259,6 +313,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
     bool verify_replay = false;
+    bool no_auto_plugins = false;
     std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
@@ -322,6 +377,8 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             const char* v = need_val(arg);
             if (!v) return 2;
             plugin_paths.emplace_back(v);
+        } else if (arg == "--no-auto-plugins") {
+            no_auto_plugins = true;
         } else if (!arg.empty() && arg.front() == '-') {
             std::fprintf(stderr, "Unknown option for run: %.*s\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -368,6 +425,10 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     }
     const bool has_frame_limit = headless || frames_specified;
 
+    if (!no_auto_plugins) {
+        plugin_paths = discover_bundle_plugins(scene_path, plugin_paths);
+    }
+
     int exit_code = 0;
     uint32_t entity_count = 0;
     uint32_t executed_frames = 0;
@@ -378,6 +439,121 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     bool replay_verified = !replay_player.is_loaded();
     uint32_t replay_checkpoints = 0;
 
+#if defined(STRATUM_NO_VULKAN)
+    (void)nextgen;
+    if (backend != stratum::rhi::RhiBackendKind::Auto &&
+        backend != stratum::rhi::RhiBackendKind::Software) {
+        std::fprintf(stderr,
+                     "CPU-only build only supports '--backend software' or '--backend auto' (requested '%.*s')\n",
+                     static_cast<int>(stratum::rhi::to_string(backend).size()),
+                     stratum::rhi::to_string(backend).data());
+        return 2;
+    }
+    {
+        stratum::runtime::SimulationSession sim;
+        stratum::runtime::SimulationSessionConfig scfg{};
+        scfg.enable_audio = false;
+        scfg.enable_animation = true;
+        scfg.enable_scripts = true;
+        scfg.scene_path = scene_path;
+        scfg.plugin_paths = plugin_paths;
+
+        if (auto st = sim.init(scfg); !st) {
+            std::fprintf(stderr, "Failed to run scene '%s': %s\n",
+                         scene_path.string().c_str(), st.error().message.c_str());
+            return 1;
+        }
+
+        if (!record_replay_path.empty()) {
+            if (auto st = sim.start_replay_recording(&replay_recorder, 1u); !st) {
+                std::fprintf(stderr, "Failed to start replay recording: %s\n", st.error().message.c_str());
+                sim.shutdown();
+                return 1;
+            }
+        } else if (replay_player.is_loaded()) {
+            if (auto st = sim.start_replay_playback(&replay_player); !st) {
+                std::fprintf(stderr, "Replay header validation FAILED: %s\n", st.error().message.c_str());
+                sim.shutdown();
+                return 1;
+            }
+        }
+
+        stratum::rhi::SoftwareRhiBackend sw_rhi;
+        stratum::rhi::RhiDeviceConfig sw_cfg{};
+        sw_cfg.preferred_backend = stratum::rhi::RhiBackendKind::Software;
+        sw_cfg.headless = true;
+        sw_cfg.width = width;
+        sw_cfg.height = height;
+        sw_cfg.shadow_map_size = 256u;
+        if (auto st = sw_rhi.init(sw_cfg); !st) {
+            std::fprintf(stderr, "Software RHI init failed: %s\n", st.error().message.c_str());
+            sim.shutdown();
+            return 1;
+        }
+
+        scene_name = sim.scene_doc().name;
+        entity_count = static_cast<uint32_t>(sim.entity_map().entities.size());
+        const uint32_t target_frames = has_frame_limit ? frames : 60u;
+        constexpr float kFixedDt = 1.0f / 60.0f;
+
+        const auto loop_start = std::chrono::steady_clock::now();
+        for (uint32_t f = 0u; f < target_frames; ++f) {
+            if (auto sres = sim.step_frame_simulation(kFixedDt); !sres) {
+                std::fprintf(stderr, "Simulation step failed: %s\n", sres.error().message.c_str());
+                exit_code = 1;
+                break;
+            }
+            if (f + 1u == target_frames || (f % 10u) == 0u) {
+                if (auto rres = sw_rhi.render_world(sim.world(), sim.assets()); !rres) {
+                    std::fprintf(stderr, "Software RHI render failed: %s\n", rres.error().message.c_str());
+                    exit_code = 1;
+                    break;
+                }
+            }
+            ++executed_frames;
+        }
+        const auto loop_end = std::chrono::steady_clock::now();
+        const double total_ms = std::chrono::duration<double, std::milli>(loop_end - loop_start).count();
+        avg_frame_ms = executed_frames > 0u ? (total_ms / static_cast<double>(executed_frames)) : 0.0;
+
+        if (exit_code == 0 && !record_replay_path.empty()) {
+            replay_recorder.finish();
+            if (auto st = replay_recorder.save(record_replay_path); !st) {
+                std::fprintf(stderr, "Failed to save replay '%s': %s\n",
+                             record_replay_path.string().c_str(), st.error().message.c_str());
+                exit_code = 1;
+            }
+            replay_checkpoints = static_cast<uint32_t>(replay_recorder.data().checkpoints.size());
+        }
+
+        if (exit_code == 0 && replay_player.is_loaded()) {
+            (void)verify_replay;
+            auto vst = sim.verify_active_replay_complete(false);
+            const auto& vr = replay_player.verify_result();
+            replay_checkpoints = vr.checkpoints_checked;
+            replay_verified = vst.has_value() && vr.verified;
+            if (!replay_verified) {
+                std::fprintf(stderr, "Replay verification FAILED: %s\n",
+                             vst ? vr.mismatch_reason.c_str() : vst.error().message.c_str());
+                exit_code = 1;
+            }
+        }
+
+        if (exit_code == 0 && !dump_ppm_path.empty()) {
+            if (executed_frames == 0u) {
+                (void)sw_rhi.render_world(sim.world(), sim.assets());
+            }
+            if (auto st = sw_rhi.dump_ppm(dump_ppm_path); !st) {
+                std::fprintf(stderr, "Failed to dump PPM '%s': %s\n",
+                             dump_ppm_path.string().c_str(), st.error().message.c_str());
+                exit_code = 1;
+            }
+        }
+
+        sw_rhi.shutdown();
+        sim.shutdown();
+    }
+#else
     {
         stratum::runtime::EngineRuntime rt;
         stratum::runtime::RuntimeConfig cfg{};
@@ -493,6 +669,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
 
         rt.shutdown();
     }
+#endif
 
     replay_recorder.clear();
     replay_player.clear();
@@ -531,6 +708,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     return exit_code;
 }
 
+#if !defined(STRATUM_NO_VULKAN)
 int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     std::filesystem::path scene_path;
@@ -867,6 +1045,17 @@ int cmd_bench(int argc, char** argv) {
 
     return 0;
 }
+#else
+int cmd_editor(int /*argc*/, char** /*argv*/, const std::vector<std::filesystem::path>& /*global_plugins*/) {
+    std::fprintf(stderr, "Stratum Editor is unavailable in STRATUM_NO_VULKAN / CPU-only builds.\n");
+    return 1;
+}
+
+int cmd_bench(int /*argc*/, char** /*argv*/) {
+    std::fprintf(stderr, "Stratum GPU Benchmark suite is unavailable in STRATUM_NO_VULKAN / CPU-only builds.\n");
+    return 1;
+}
+#endif
 
 void print_mcp_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
@@ -951,7 +1140,9 @@ int cmd_mcp(int argc, char** argv, const std::vector<std::filesystem::path>& glo
 
         stratum::mcp::AuthoringSession session;
         session.set_plugin_manager(&pm);
+#if !defined(STRATUM_NO_VULKAN)
         session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+#endif
         if (auto st = session.init(cfg); !st) {
             std::fprintf(stderr, "MCP session init failed: %s\n", st.error().message.c_str());
             pm.unload_all();
@@ -1103,7 +1294,9 @@ int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& gl
 
         stratum::mcp::AuthoringSession session;
         session.set_plugin_manager(&pm);
+#if !defined(STRATUM_NO_VULKAN)
         session.set_gpu_backend(stratum::mcp::create_vulkan_mcp_backend());
+#endif
         if (auto st = session.init(cfg); !st) {
             std::fprintf(stderr, "Session init failed: %s\n", st.error().message.c_str());
             pm.unload_all();
@@ -1385,6 +1578,9 @@ std::vector<std::filesystem::path> discover_soak_project_plugins(const std::file
             const std::string proj_name = pdir.filename().string();
             if (!proj_name.empty()) {
                 scan_dir(build_root / "samples" / proj_name / "plugins");
+                if (found.empty()) {
+                    scan_dir(build_root / "samples" / proj_name);
+                }
             }
         }
     }
@@ -1554,6 +1750,16 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
 
     stratum::test::SoakReport rep{};
 
+#if defined(STRATUM_NO_VULKAN)
+    (void)p3_all;
+    if (backend != stratum::rhi::RhiBackendKind::Auto &&
+        backend != stratum::rhi::RhiBackendKind::Software) {
+        std::fprintf(stderr, "CPU-only soak only supports '--backend software' or '--backend auto'\n");
+        return 2;
+    }
+    backend = stratum::rhi::RhiBackendKind::Software;
+#endif
+
     if (backend == stratum::rhi::RhiBackendKind::Software) {
         cfg.backend_name = "software";
         cfg.check_vram = false;
@@ -1588,6 +1794,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
         }
         rep = std::move(*res);
     } else {
+#if !defined(STRATUM_NO_VULKAN)
         cfg.backend_name = (backend == stratum::rhi::RhiBackendKind::Auto)
             ? std::string("vulkan")
             : std::string(stratum::rhi::to_string(backend));
@@ -1760,6 +1967,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             analyzer.add_violation(run_error);
         }
         rep = analyzer.finalize(stratum::MemoryTracker::total_live_bytes());
+#endif
     }
 
     if (json_to_stdout) {
@@ -1935,12 +2143,25 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     report.sync_validation_requested = sync_validation;
     report.update_golden = update_golden;
 
+#if defined(STRATUM_NO_VULKAN)
+    (void)best_practices;
+    (void)gpu_assisted;
+    (void)allowed_vuids;
+    if (backend != stratum::rhi::RhiBackendKind::Auto &&
+        backend != stratum::rhi::RhiBackendKind::Software) {
+        std::fprintf(stderr, "CPU-only visual-test only supports '--backend software' or '--backend auto'\n");
+        return 2;
+    }
+    backend = stratum::rhi::RhiBackendKind::Software;
+#endif
+
     if (backend == stratum::rhi::RhiBackendKind::Software) {
         report = stratum::test::run_golden_manifest_software(
             manifest, manifest_dir, eval_opts, case_filter);
         report.manifest_path = manifest_path.string();
         report.sync_validation_requested = sync_validation;
     } else {
+#if !defined(STRATUM_NO_VULKAN)
         const std::string requested_backend_str = (backend == stratum::rhi::RhiBackendKind::Auto)
             ? std::string("auto")
             : std::string(stratum::rhi::to_string(backend));
@@ -2128,6 +2349,7 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
             (report.total_vk_validation_errors == 0ULL) &&
             (report.total_vk_sync_errors == 0ULL) &&
             (report.leaked_bytes_after_teardown == 0ULL);
+#endif
     }
 
     if (json_to_stdout) {
@@ -2215,7 +2437,9 @@ int cmd_info(int argc, char** argv) {
         stratum::set_log_stderr_only(true);
     }
 
+#if !defined(STRATUM_NO_VULKAN)
     stratum::rhi::register_gpu_rhi_backends();
+#endif
     const stratum::platform::PlatformCapabilities pcaps = stratum::platform::query_platform_capabilities();
     const std::vector<stratum::rhi::RhiBackendInfo> backends = stratum::rhi::enumerate_rhi_backends();
     const stratum::rhi::RhiBackendKind auto_resolved =
@@ -2501,13 +2725,31 @@ int main(int argc, char** argv) {
     }
 
     if (is_authoring_command(cmd)) {
-        if (global_plugins.empty()) {
+        std::vector<std::filesystem::path> authoring_plugins = global_plugins;
+        if (cmd == "build") {
+            std::filesystem::path build_scene_path;
+            for (int i = 2; i < sub_argc; ++i) {
+                const std::string_view a(sub_argv[i]);
+                if (a == "--plugin" && i + 1 < sub_argc) {
+                    authoring_plugins.emplace_back(sub_argv[++i]);
+                } else if (a == "--out" || a == "--cache" || a == "--compress" ||
+                           a == "--target" || a == "--runtime-bin" || a == "--shader-dir") {
+                    ++i;
+                } else if (!a.starts_with("-") && build_scene_path.empty()) {
+                    build_scene_path = a;
+                }
+            }
+            if (authoring_plugins.empty() && !build_scene_path.empty()) {
+                authoring_plugins = discover_soak_project_plugins(build_scene_path);
+            }
+        }
+        if (authoring_plugins.empty()) {
             return stratum::cli::run_authoring_cli(sub_argc, sub_argv);
         }
         int rc = 1;
         {
             stratum::plugin::PluginManager pm;
-            for (const std::filesystem::path& pp : global_plugins) {
+            for (const std::filesystem::path& pp : authoring_plugins) {
                 if (auto pres = pm.load_plugin(pp); !pres) {
                     std::fprintf(stderr, "Failed loading plugin '%s': %s\n",
                                  pp.string().c_str(), pres.error().message.c_str());

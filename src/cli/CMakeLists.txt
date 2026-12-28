@@ -8,12 +8,24 @@ set_target_properties(stratum_cli PROPERTIES
 
 target_compile_features(stratum_cli PRIVATE cxx_std_23)
 
-target_link_libraries(stratum_cli
-    PRIVATE
-        stratum_scene_cli
-        stratum_plugin
-        stratum_runtime
-        stratum_editor
-        stratum_mcp
-        stratum_bench_lib
-)
+if(STRATUM_NO_VULKAN)
+    target_compile_definitions(stratum_cli PRIVATE STRATUM_NO_VULKAN=1)
+    target_link_libraries(stratum_cli
+        PRIVATE
+            stratum_scene_cli
+            stratum_plugin
+            stratum_runtime_cpu
+            stratum_mcp_core
+            stratum_network
+    )
+else()
+    target_link_libraries(stratum_cli
+        PRIVATE
+            stratum_scene_cli
+            stratum_plugin
+            stratum_runtime
+            stratum_editor
+            stratum_mcp
+            stratum_bench_lib
+    )
+endif()

@@ -601,14 +601,29 @@ scene "PlayArena" {
         STRATUM_EXPECT_TRUE(stop_res->find("replay_saved")->bool_val);
         STRATUM_EXPECT_TRUE(fs::exists(replay_path));
 
-        // 9. project.package -> relocatable standalone bundle!
+        // 9. project.package -> relocatable standalone bundle + automated deployment verification checklist!
         JsonValue pkg_args = JsonValue::make_object();
         pkg_args.set("out_dir", dist_dir.string());
         auto pkg = sess.call_tool("project.package", pkg_args);
         STRATUM_EXPECT_TRUE(pkg.has_value());
         STRATUM_EXPECT_TRUE(pkg->find("relocatable")->bool_val);
+        const auto* verification = pkg->find("verification");
+        STRATUM_EXPECT_TRUE(verification != nullptr && verification->is_object());
+        if (verification && verification->is_object()) {
+            STRATUM_EXPECT_TRUE(verification->find("passed") && verification->find("passed")->bool_val);
+            STRATUM_EXPECT_TRUE(verification->find("checks_total") &&
+                                verification->find("checks_total")->number_val > 0.0);
+            STRATUM_EXPECT_EQ(verification->find("checks_passed")->number_val,
+                              verification->find("checks_total")->number_val);
+            STRATUM_EXPECT_TRUE(verification->find("launchers_verified") &&
+                                verification->find("launchers_verified")->number_val >= 2.0);
+            STRATUM_EXPECT_TRUE(verification->find("issues") &&
+                                verification->find("issues")->array_val.empty());
+        }
         STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "main.stscene"));
         STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "manifest.json"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "run.sh"));
+        STRATUM_EXPECT_TRUE(fs::exists(dist_dir / "run.bat"));
 
         sess.shutdown();
     }
