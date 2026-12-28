@@ -12,6 +12,7 @@ add_library(Stratum::stratum_scripting ALIAS stratum_scripting)
 target_include_directories(stratum_scripting
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_scripting PUBLIC cxx_std_23)

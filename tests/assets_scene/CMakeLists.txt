@@ -127,3 +127,23 @@ target_link_libraries(test_virtual_texture_cpu
 )
 
 add_test(NAME test_virtual_texture_cpu COMMAND test_virtual_texture_cpu)
+
+add_executable(test_sdk_relocation_cpu
+    test_sdk_relocation_cpu.cpp
+)
+
+target_link_libraries(test_sdk_relocation_cpu
+    PRIVATE
+        stratum_rhi_core
+)
+
+target_compile_definitions(test_sdk_relocation_cpu
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_TEST_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
+        STRATUM_TEST_BUILD_CONFIG="$<CONFIG>"
+)
+
+add_test(NAME test_sdk_relocation_cpu COMMAND test_sdk_relocation_cpu)

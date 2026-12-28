@@ -78,7 +78,9 @@ function(stratum_compile_shaders)
     endif()
 
     set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+    set(_staged_spv_dir "${CMAKE_BINARY_DIR}/share/stratum/shaders")
     file(MAKE_DIRECTORY "${_spv_dir}")
+    file(MAKE_DIRECTORY "${_staged_spv_dir}")
 
     set(_spv_outputs "")
     set(_spv_pairs "")
@@ -106,15 +108,18 @@ function(stratum_compile_shaders)
         endif()
 
         set(_spv_out "${_spv_dir}/${_shader_name}.spv")
+        set(_staged_spv_out "${_staged_spv_dir}/${_shader_name}.spv")
         add_custom_command(
-            OUTPUT "${_spv_out}"
+            OUTPUT "${_spv_out}" "${_staged_spv_out}"
             COMMAND "${STRATUM_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${_stage_flag} "${_abs_shader}" -o "${_spv_out}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_spv_out}" "${_staged_spv_out}"
             DEPENDS "${_abs_shader}"
             COMMENT "Compiling GLSL shader ${_shader_name} -> SPIR-V"
             VERBATIM
         )
-        list(APPEND _spv_outputs "${_spv_out}")
+        list(APPEND _spv_outputs "${_spv_out}" "${_staged_spv_out}")
         list(APPEND _spv_pairs "${_ident}=${_spv_out}")
+        set_property(GLOBAL APPEND PROPERTY STRATUM_COMPILED_SPV_FILES "${_spv_out}")
     endforeach()
 
     string(JOIN "|" _spv_pairs_joined ${_spv_pairs})

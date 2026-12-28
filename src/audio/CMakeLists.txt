@@ -15,6 +15,7 @@ add_library(Stratum::stratum_audio ALIAS stratum_audio)
 target_include_directories(stratum_audio
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_audio PUBLIC cxx_std_23)

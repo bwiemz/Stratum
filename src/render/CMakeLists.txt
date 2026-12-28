@@ -11,6 +11,7 @@ add_library(Stratum::stratum_lighting_core ALIAS stratum_lighting_core)
 target_include_directories(stratum_lighting_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_lighting_core PUBLIC cxx_std_23)
@@ -60,6 +61,7 @@ if(NOT STRATUM_NO_VULKAN)
     target_include_directories(stratum_render
         PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     )
 
     target_compile_features(stratum_render PUBLIC cxx_std_23)

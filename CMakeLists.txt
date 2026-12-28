@@ -7,6 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
+
 option(STRATUM_HEADLESS_CPU_ONLY "Build only CPU libraries and tests (forces STRATUM_NO_VULKAN and STRATUM_NO_SDL3)" OFF)
 option(STRATUM_NO_VULKAN "Disable Vulkan/GPU libraries, shaders, and GPU tests" OFF)
 option(STRATUM_NO_SDL3 "Disable SDL3 windowing and audio device backend" OFF)
@@ -182,9 +184,11 @@ endforeach()
 # so samples/aether_citadel builds identically both in-tree and out-of-tree.
 add_library(StratumEngine INTERFACE)
 add_library(Stratum::Engine ALIAS StratumEngine)
+set_target_properties(StratumEngine PROPERTIES EXPORT_NAME Engine)
 target_include_directories(StratumEngine
     INTERFACE
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 target_compile_features(StratumEngine INTERFACE cxx_std_23)
 if(STRATUM_NO_VULKAN)
@@ -243,6 +247,12 @@ if(STRATUM_NO_SDL3)
     target_compile_definitions(StratumEngine INTERFACE STRATUM_NO_SDL3=1)
 endif()
 
+if(NOT STRATUM_NO_VULKAN)
+    set(Stratum_SHADER_DIR "${CMAKE_BINARY_DIR}/share/stratum/shaders")
+else()
+    set(Stratum_SHADER_DIR "")
+endif()
+
 if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/aether_citadel/CMakeLists.txt")
     add_subdirectory("samples/aether_citadel")
     if(TARGET aether_game_plugin)
@@ -260,16 +270,4 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
     endif()
 endif()
 
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StratumConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/StratumConfig.cmake"
-    INSTALL_DESTINATION "${CMAKE_CURRENT_BINARY_DIR}"
-    NO_SET_AND_CHECK_MACRO
-    NO_CHECK_REQUIRED_COMPONENTS_MACRO
-)
-
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/StratumConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/StratumInstall.cmake")

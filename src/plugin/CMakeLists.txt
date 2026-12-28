@@ -1,10 +1,12 @@
 # Header-only ABI target for external & in-tree plugins (ZERO engine archive deps)
 add_library(StratumPluginAPI INTERFACE)
 add_library(Stratum::PluginAPI ALIAS StratumPluginAPI)
+set_target_properties(StratumPluginAPI PROPERTIES EXPORT_NAME PluginAPI)
 
 target_include_directories(StratumPluginAPI
     INTERFACE
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(StratumPluginAPI INTERFACE cxx_std_23)
@@ -19,6 +21,7 @@ add_library(Stratum::stratum_plugin ALIAS stratum_plugin)
 target_include_directories(stratum_plugin
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_plugin PUBLIC cxx_std_23)

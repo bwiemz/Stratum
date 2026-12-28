@@ -112,9 +112,11 @@ void os_set_stdio_binary() noexcept;
 
 // Spawns a child process directly (no shell interpolation) and returns its exit code.
 // Captures combined stdout/stderr into `out_output` if non-null.
+// When `working_dir` is non-empty, executes the child with `working_dir` as its CWD.
 [[nodiscard]] Result<int> os_run_process(const std::filesystem::path& executable,
                                          const std::vector<std::string>& args,
-                                         std::string* out_output = nullptr);
+                                         std::string* out_output = nullptr,
+                                         const std::filesystem::path& working_dir = {});
 
 // Searches PATH (and optional extra candidate paths) for an executable binary.
 [[nodiscard]] std::filesystem::path os_find_executable(std::string_view name);

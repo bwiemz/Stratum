@@ -17,6 +17,7 @@ add_library(Stratum::stratum_assets ALIAS stratum_assets)
 target_include_directories(stratum_assets
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_assets PUBLIC cxx_std_23)

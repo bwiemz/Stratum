@@ -21,6 +21,7 @@
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -487,6 +488,15 @@ public:
     [[nodiscard]] rhi::VkContext& context() noexcept { return ctx_; }
     [[nodiscard]] uint64_t frame_index() const noexcept { return frame_index_; }
     [[nodiscard]] const FrameStats& last_frame_stats() const noexcept { return last_stats_; }
+    [[nodiscard]] const std::filesystem::path& resolved_shader_dir() const noexcept {
+        return resolved_shader_dir_;
+    }
+    [[nodiscard]] rhi::ShaderSearchSource resolved_shader_source() const noexcept {
+        return resolved_shader_source_;
+    }
+    [[nodiscard]] uint32_t external_shaders_loaded() const noexcept {
+        return external_shaders_loaded_;
+    }
     [[nodiscard]] uint64_t last_render_graph_alias_savings_bytes() const noexcept {
         return last_alias_savings_bytes_;
     }
@@ -688,8 +698,14 @@ private:
                                              size_t meshlet_count);
 
     [[nodiscard]] VkShaderModule create_shader_module(const uint32_t* code, size_t size_bytes);
+    [[nodiscard]] VkShaderModule create_shader_module_named(std::string_view spv_filename,
+                                                            const uint32_t* embedded_code,
+                                                            size_t embedded_size_bytes);
 
     RendererConfig config_{};
+    std::filesystem::path resolved_shader_dir_;
+    rhi::ShaderSearchSource resolved_shader_source_ = rhi::ShaderSearchSource::None;
+    uint32_t external_shaders_loaded_ = 0u;
     rhi::RhiBackendKind active_backend_ = rhi::RhiBackendKind::Vulkan;
     std::unique_ptr<rhi::IRhiDevice> alt_backend_;
     rhi::VkContext ctx_{};

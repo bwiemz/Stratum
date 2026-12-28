@@ -432,6 +432,14 @@ add_custom_command(TARGET {0} POST_BUILD
         "${{CMAKE_CURRENT_SOURCE_DIR}}/scenes/main.stscene"
         "$<TARGET_FILE_DIR:{0}>/scenes/main.stscene"
 )
+if(DEFINED Stratum_SHADER_DIR AND EXISTS "${{Stratum_SHADER_DIR}}")
+    add_custom_command(TARGET {0} POST_BUILD
+        COMMAND ${{CMAKE_COMMAND}} -E make_directory "$<TARGET_FILE_DIR:{0}>/shaders"
+        COMMAND ${{CMAKE_COMMAND}} -E copy_directory
+            "${{Stratum_SHADER_DIR}}"
+            "$<TARGET_FILE_DIR:{0}>/shaders"
+    )
+endif()
 )", target_name);
 
     auto scene_res = scene::SceneBuilder(raw_name)

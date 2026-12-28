@@ -2,6 +2,7 @@
 # Built across ALL CMake presets including cpu-only-release, sanitizers, and WebAssembly.
 set(_rhi_core_sources
     rhi_device.cpp
+    shader_paths.cpp
     shader_cross.cpp
     software_rhi_backend.cpp
     d3d12_rhi_backend.cpp
@@ -19,6 +20,7 @@ add_library(Stratum::stratum_rhi_core ALIAS stratum_rhi_core)
 target_include_directories(stratum_rhi_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_rhi_core PUBLIC cxx_std_23)

@@ -11,6 +11,7 @@
 #include "stratum/rhi/metal_rhi_backend.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_cross.hpp"
+#include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -499,27 +500,31 @@ STRATUM_TEST(ShaderCrossCompiler_ReflectionAndAllFourTargetEmitters) {
         STRATUM_EXPECT_TRUE(mr->source.find("layout(binding = 0, r32ui) uniform uimage2D") != std::string::npos);
     }
 
+    ShaderDiscoveryOptions shader_opts{};
 #if defined(STRATUM_COMPILED_SHADERS_DIR)
-    // When built alongside compiled Vulkan shaders, also test directly against Stratum's real .spv files!
-    const std::filesystem::path spv_dir(STRATUM_COMPILED_SHADERS_DIR);
-    const char* real_spvs[] = {"pbr.vert.spv", "pbr.frag.spv", "tonemap.comp.spv", "cull.comp.spv"};
-    std::error_code ec;
-    for (const char* fname : real_spvs) {
-        const std::filesystem::path p = spv_dir / fname;
-        if (!std::filesystem::exists(p, ec)) continue;
-        auto words = ShaderCrossCompiler::load_spirv_file(p);
-        STRATUM_EXPECT_TRUE(words.has_value());
-        auto r = ShaderCrossCompiler::reflect_spirv(*words);
-        STRATUM_EXPECT_TRUE(r.has_value());
-        STRATUM_EXPECT_TRUE(r->stage != ShaderStage::Unknown);
-        STRATUM_EXPECT_TRUE(!r->bindings.empty());
-        for (ShaderTargetLanguage lang : targets) {
-            auto xc = ShaderCrossCompiler::transpile_from_reflection(*r, ShaderCrossOptions{lang});
-            STRATUM_EXPECT_TRUE(xc.has_value());
-            STRATUM_EXPECT_TRUE(!xc->source.empty());
+    shader_opts.fallback_dir = STRATUM_COMPILED_SHADERS_DIR;
+#endif
+    const ShaderDirResolution shader_dir_res = resolve_shader_directory(shader_opts);
+    if (!shader_dir_res.directory.empty()) {
+        // When built alongside compiled Vulkan shaders, test directly against Stratum's real .spv files!
+        const char* real_spvs[] = {"pbr.vert.spv", "pbr.frag.spv", "tonemap.comp.spv", "cull.comp.spv"};
+        std::error_code ec;
+        for (const char* fname : real_spvs) {
+            const std::filesystem::path p = shader_dir_res.directory / fname;
+            if (!std::filesystem::exists(p, ec)) continue;
+            auto words = ShaderCrossCompiler::load_spirv_file(p);
+            STRATUM_EXPECT_TRUE(words.has_value());
+            auto r = ShaderCrossCompiler::reflect_spirv(*words);
+            STRATUM_EXPECT_TRUE(r.has_value());
+            STRATUM_EXPECT_TRUE(r->stage != ShaderStage::Unknown);
+            STRATUM_EXPECT_TRUE(!r->bindings.empty());
+            for (ShaderTargetLanguage lang : targets) {
+                auto xc = ShaderCrossCompiler::transpile_from_reflection(*r, ShaderCrossOptions{lang});
+                STRATUM_EXPECT_TRUE(xc.has_value());
+                STRATUM_EXPECT_TRUE(!xc->source.empty());
+            }
         }
     }
-#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

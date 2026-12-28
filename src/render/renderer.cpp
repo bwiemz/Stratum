@@ -95,6 +95,26 @@ VkShaderModule Renderer::create_shader_module(const uint32_t* code, size_t size_
     return mod;
 }
 
+VkShaderModule Renderer::create_shader_module_named(std::string_view spv_filename,
+                                                    const uint32_t* embedded_code,
+                                                    size_t embedded_size_bytes) {
+    if (!resolved_shader_dir_.empty() && !spv_filename.empty()) {
+        const std::filesystem::path candidate = resolved_shader_dir_ / spv_filename;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+            if (auto loaded = rhi::load_spirv_binary(candidate); loaded.has_value()) {
+                VkShaderModule mod = create_shader_module(
+                    loaded->data(), loaded->size() * sizeof(uint32_t));
+                if (mod != VK_NULL_HANDLE) {
+                    ++external_shaders_loaded_;
+                    return mod;
+                }
+            }
+        }
+    }
+    return create_shader_module(embedded_code, embedded_size_bytes);
+}
+
 Status Renderer::init(const RendererConfig& config) {
     shutdown();
 
@@ -231,6 +251,13 @@ Status Renderer::init(const RendererConfig& config) {
         return st;
     }
     active_backend_ = rhi::RhiBackendKind::Vulkan;
+
+    {
+        const rhi::ShaderDirResolution shader_res = rhi::resolve_shader_directory();
+        resolved_shader_dir_ = shader_res.directory;
+        resolved_shader_source_ = shader_res.source;
+        external_shaders_loaded_ = 0u;
+    }
 
     max_tex_slots_ = ctx_.has_bindless_textures() ? kMaxBindlessTextures : kFallbackTextureSlots;
     next_bindless_slot_ = 4;
@@ -1703,31 +1730,31 @@ Status Renderer::create_pipelines() {
     }
     if (auto st = make_pipe_layout(&tonemap_set_layout_, 1, nullptr, 0, tonemap_pipe_layout_); !st) return st;
 
-    // Shader modules
-    VkShaderModule cull_mod = create_shader_module(shaders::cull_comp_spv, shaders::cull_comp_spv_size);
-    VkShaderModule meshlet_cull_mod = create_shader_module(shaders::meshlet_cull_comp_spv, shaders::meshlet_cull_comp_spv_size);
-    VkShaderModule light_cluster_mod = create_shader_module(shaders::light_cluster_comp_spv, shaders::light_cluster_comp_spv_size);
-    VkShaderModule ibl_prefilter_mod = create_shader_module(shaders::ibl_prefilter_comp_spv, shaders::ibl_prefilter_comp_spv_size);
-    VkShaderModule shadow_vert_mod = create_shader_module(shaders::shadow_vert_spv, shaders::shadow_vert_spv_size);
-    VkShaderModule shadow_matrix_vert_mod = create_shader_module(shaders::shadow_matrix_vert_spv, shaders::shadow_matrix_vert_spv_size);
-    VkShaderModule pbr_vert_mod = create_shader_module(shaders::pbr_vert_spv, shaders::pbr_vert_spv_size);
-    VkShaderModule pbr_frag_mod = create_shader_module(shaders::pbr_frag_spv, shaders::pbr_frag_spv_size);
-    VkShaderModule pbr_ng_vert_mod = create_shader_module(shaders::pbr_nextgen_vert_spv, shaders::pbr_nextgen_vert_spv_size);
+    // Shader modules (prefer relocated runtime .spv directory, seamlessly fall back to embedded SPIR-V)
+    VkShaderModule cull_mod = create_shader_module_named("cull.comp.spv", shaders::cull_comp_spv, shaders::cull_comp_spv_size);
+    VkShaderModule meshlet_cull_mod = create_shader_module_named("meshlet_cull.comp.spv", shaders::meshlet_cull_comp_spv, shaders::meshlet_cull_comp_spv_size);
+    VkShaderModule light_cluster_mod = create_shader_module_named("light_cluster.comp.spv", shaders::light_cluster_comp_spv, shaders::light_cluster_comp_spv_size);
+    VkShaderModule ibl_prefilter_mod = create_shader_module_named("ibl_prefilter.comp.spv", shaders::ibl_prefilter_comp_spv, shaders::ibl_prefilter_comp_spv_size);
+    VkShaderModule shadow_vert_mod = create_shader_module_named("shadow.vert.spv", shaders::shadow_vert_spv, shaders::shadow_vert_spv_size);
+    VkShaderModule shadow_matrix_vert_mod = create_shader_module_named("shadow_matrix.vert.spv", shaders::shadow_matrix_vert_spv, shaders::shadow_matrix_vert_spv_size);
+    VkShaderModule pbr_vert_mod = create_shader_module_named("pbr.vert.spv", shaders::pbr_vert_spv, shaders::pbr_vert_spv_size);
+    VkShaderModule pbr_frag_mod = create_shader_module_named("pbr.frag.spv", shaders::pbr_frag_spv, shaders::pbr_frag_spv_size);
+    VkShaderModule pbr_ng_vert_mod = create_shader_module_named("pbr_nextgen.vert.spv", shaders::pbr_nextgen_vert_spv, shaders::pbr_nextgen_vert_spv_size);
     VkShaderModule pbr_ng_frag_mod = ctx_.has_bindless_textures()
-        ? create_shader_module(shaders::pbr_nextgen_frag_spv, shaders::pbr_nextgen_frag_spv_size)
-        : create_shader_module(shaders::pbr_nextgen_fallback_frag_spv, shaders::pbr_nextgen_fallback_frag_spv_size);
-    VkShaderModule pbr_tr_vert_mod = create_shader_module(shaders::pbr_transparent_vert_spv, shaders::pbr_transparent_vert_spv_size);
+        ? create_shader_module_named("pbr_nextgen.frag.spv", shaders::pbr_nextgen_frag_spv, shaders::pbr_nextgen_frag_spv_size)
+        : create_shader_module_named("pbr_nextgen_fallback.frag.spv", shaders::pbr_nextgen_fallback_frag_spv, shaders::pbr_nextgen_fallback_frag_spv_size);
+    VkShaderModule pbr_tr_vert_mod = create_shader_module_named("pbr_transparent.vert.spv", shaders::pbr_transparent_vert_spv, shaders::pbr_transparent_vert_spv_size);
     VkShaderModule pbr_tr_frag_mod = ctx_.has_bindless_textures()
-        ? create_shader_module(shaders::pbr_transparent_frag_spv, shaders::pbr_transparent_frag_spv_size)
-        : create_shader_module(shaders::pbr_transparent_fallback_frag_spv, shaders::pbr_transparent_fallback_frag_spv_size);
-    VkShaderModule gi_mod = create_shader_module(shaders::gi_probe_comp_spv, shaders::gi_probe_comp_spv_size);
-    VkShaderModule ssr_mod = create_shader_module(shaders::ssr_comp_spv, shaders::ssr_comp_spv_size);
-    VkShaderModule ssao_mod = create_shader_module(shaders::ssao_comp_spv, shaders::ssao_comp_spv_size);
-    VkShaderModule ssao_blur_mod = create_shader_module(shaders::ssao_blur_comp_spv, shaders::ssao_blur_comp_spv_size);
-    VkShaderModule bloom_down_mod = create_shader_module(shaders::bloom_downsample_comp_spv, shaders::bloom_downsample_comp_spv_size);
-    VkShaderModule bloom_up_mod = create_shader_module(shaders::bloom_upsample_comp_spv, shaders::bloom_upsample_comp_spv_size);
-    VkShaderModule taa_mod = create_shader_module(shaders::taa_comp_spv, shaders::taa_comp_spv_size);
-    VkShaderModule tonemap_mod = create_shader_module(shaders::tonemap_comp_spv, shaders::tonemap_comp_spv_size);
+        ? create_shader_module_named("pbr_transparent.frag.spv", shaders::pbr_transparent_frag_spv, shaders::pbr_transparent_frag_spv_size)
+        : create_shader_module_named("pbr_transparent_fallback.frag.spv", shaders::pbr_transparent_fallback_frag_spv, shaders::pbr_transparent_fallback_frag_spv_size);
+    VkShaderModule gi_mod = create_shader_module_named("gi_probe.comp.spv", shaders::gi_probe_comp_spv, shaders::gi_probe_comp_spv_size);
+    VkShaderModule ssr_mod = create_shader_module_named("ssr.comp.spv", shaders::ssr_comp_spv, shaders::ssr_comp_spv_size);
+    VkShaderModule ssao_mod = create_shader_module_named("ssao.comp.spv", shaders::ssao_comp_spv, shaders::ssao_comp_spv_size);
+    VkShaderModule ssao_blur_mod = create_shader_module_named("ssao_blur.comp.spv", shaders::ssao_blur_comp_spv, shaders::ssao_blur_comp_spv_size);
+    VkShaderModule bloom_down_mod = create_shader_module_named("bloom_downsample.comp.spv", shaders::bloom_downsample_comp_spv, shaders::bloom_downsample_comp_spv_size);
+    VkShaderModule bloom_up_mod = create_shader_module_named("bloom_upsample.comp.spv", shaders::bloom_upsample_comp_spv, shaders::bloom_upsample_comp_spv_size);
+    VkShaderModule taa_mod = create_shader_module_named("taa.comp.spv", shaders::taa_comp_spv, shaders::taa_comp_spv_size);
+    VkShaderModule tonemap_mod = create_shader_module_named("tonemap.comp.spv", shaders::tonemap_comp_spv, shaders::tonemap_comp_spv_size);
 
     auto cleanup_mods = [&]() {
         const VkShaderModule mods[] = {
@@ -8157,8 +8184,8 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         }
     }
 
-    VkShaderModule vert_mod = create_shader_module(
-        shaders::pbr_custom_vert_spv, shaders::pbr_custom_vert_spv_size);
+    VkShaderModule vert_mod = create_shader_module_named(
+        "pbr_custom.vert.spv", shaders::pbr_custom_vert_spv, shaders::pbr_custom_vert_spv_size);
     if (vert_mod == VK_NULL_HANDLE) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create custom material vertex shader module"));
     }
@@ -8478,6 +8505,9 @@ void Renderer::shutdown() noexcept {
     last_alias_savings_bytes_ = 0;
     last_aliased_bytes_ = 0;
     last_unaliased_bytes_ = 0;
+    resolved_shader_dir_.clear();
+    resolved_shader_source_ = rhi::ShaderSearchSource::None;
+    external_shaders_loaded_ = 0u;
     clear_overlay_callbacks();
     initialized_ = false;
 }

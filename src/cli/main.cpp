@@ -14,6 +14,7 @@
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
@@ -2214,6 +2215,7 @@ int cmd_info(int argc, char** argv) {
     const std::vector<stratum::rhi::RhiBackendInfo> backends = stratum::rhi::enumerate_rhi_backends();
     const stratum::rhi::RhiBackendKind auto_resolved =
         stratum::rhi::resolve_rhi_backend_from(stratum::rhi::RhiBackendKind::Auto, backends);
+    const stratum::rhi::ShaderDirResolution shader_dir_res = stratum::rhi::resolve_shader_directory();
     const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
 
     if (json_out) {
@@ -2244,6 +2246,8 @@ int cmd_info(int argc, char** argv) {
             arr.array_val.push_back(std::move(bj));
         }
         root.set("backends", std::move(arr));
+        root.set("shader_dir", stratum::scene::JsonValue(shader_dir_res.directory.string()));
+        root.set("shader_dir_source", stratum::scene::JsonValue(std::string(stratum::rhi::to_string(shader_dir_res.source))));
         root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
         const std::string out = stratum::scene::dump_json(root, 2);
         std::fwrite(out.data(), 1, out.size(), stdout);
@@ -2258,6 +2262,9 @@ int cmd_info(int argc, char** argv) {
                         pcaps.is_headless_env ? "true" : "false",
                         pcaps.recommended_backend.c_str(),
                         std::string(stratum::rhi::to_string(auto_resolved)).c_str());
+            std::printf("Shaders: %s (source=%s)\n",
+                        shader_dir_res.directory.empty() ? "<embedded>" : shader_dir_res.directory.string().c_str(),
+                        std::string(stratum::rhi::to_string(shader_dir_res.source)).c_str());
         }
         std::printf("RHI Backends (auto -> %s):\n",
                     std::string(stratum::rhi::to_string(auto_resolved)).c_str());

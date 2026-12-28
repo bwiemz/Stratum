@@ -7,6 +7,7 @@ add_library(Stratum::stratum_particles_core ALIAS stratum_particles_core)
 target_include_directories(stratum_particles_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_particles_core PUBLIC cxx_std_23)

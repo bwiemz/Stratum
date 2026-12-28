@@ -10,6 +10,7 @@ add_library(Stratum::stratum_terrain_core ALIAS stratum_terrain_core)
 target_include_directories(stratum_terrain_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_terrain_core PUBLIC cxx_std_23)

@@ -10,6 +10,7 @@ add_library(Stratum::stratum_nav ALIAS stratum_nav)
 target_include_directories(stratum_nav
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_nav PUBLIC cxx_std_23)

@@ -696,6 +696,9 @@ int main(int argc, char** argv) {
         ? std::string("vulkan")
         : std::string(rhi::to_string(opts.backend));
 #endif
+    std::string shader_dir_str;
+    std::string shader_dir_source = "none";
+    uint32_t external_shaders_loaded = 0u;
     std::string runtime_error_msg;
 
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -2508,6 +2511,9 @@ int main(int argc, char** argv) {
             if (rt.renderer().is_initialized()) {
                 render::FrameStats fs{};
                 (void)rt.flush_and_readback_stats(fs);
+                shader_dir_str = rt.renderer().resolved_shader_dir().string();
+                shader_dir_source = std::string(rhi::to_string(rt.renderer().resolved_shader_source()));
+                external_shaders_loaded = rt.renderer().external_shaders_loaded();
                 if (current_level == 1u) {
                     terrain_chunks = rt.renderer().terrain_gpu_stats().active_chunks;
                     const auto fstats = rt.renderer().foliage_gpu_stats();
@@ -2836,6 +2842,9 @@ int main(int argc, char** argv) {
         metrics.set("replay_ok", replay_ok);
         metrics.set("mp_test", opts.multiplayer_test);
         metrics.set("mp_ok", mp_ok);
+        metrics.set("shader_dir", shader_dir_str);
+        metrics.set("shader_dir_source", shader_dir_source);
+        metrics.set("external_shaders_loaded", static_cast<uint64_t>(external_shaders_loaded));
         root.set("metrics", std::move(metrics));
 
         scene::JsonValue checks_arr = scene::JsonValue::make_array();

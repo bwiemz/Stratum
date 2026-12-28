@@ -177,7 +177,8 @@ std::wstring quote_win32_arg(const std::wstring& arg) {
 
 Result<int> os_run_process(const std::filesystem::path& executable,
                            const std::vector<std::string>& args,
-                           std::string* out_output) {
+                           std::string* out_output,
+                           const std::filesystem::path& working_dir) {
     if (out_output) {
         out_output->clear();
     }
@@ -190,6 +191,7 @@ Result<int> os_run_process(const std::filesystem::path& executable,
         cmdline.push_back(L' ');
         cmdline += quote_win32_arg(std::filesystem::path(a).wstring());
     }
+    const std::wstring wworkdir = working_dir.empty() ? std::wstring{} : working_dir.wstring();
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -222,7 +224,7 @@ Result<int> os_run_process(const std::filesystem::path& executable,
         TRUE,
         CREATE_NO_WINDOW,
         nullptr,
-        nullptr,
+        wworkdir.empty() ? nullptr : wworkdir.c_str(),
         &si,
         &pi);
     ::CloseHandle(pipe_write);
@@ -371,7 +373,8 @@ Status os_set_executable_permission(const std::filesystem::path& path) {
 
 Result<int> os_run_process(const std::filesystem::path& executable,
                            const std::vector<std::string>& args,
-                           std::string* out_output) {
+                           std::string* out_output,
+                           const std::filesystem::path& working_dir) {
     if (out_output) {
         out_output->clear();
     }
@@ -385,6 +388,7 @@ Result<int> os_run_process(const std::filesystem::path& executable,
     }
 
     const std::string exe_str = executable.string();
+    const std::string workdir_str = working_dir.empty() ? std::string{} : working_dir.string();
     std::vector<std::string> argv_storage;
     argv_storage.reserve(args.size() + 1u);
     argv_storage.push_back(exe_str);
@@ -410,6 +414,9 @@ Result<int> os_run_process(const std::filesystem::path& executable,
         (void)::dup2(pipe_fds[1], STDOUT_FILENO);
         (void)::dup2(pipe_fds[1], STDERR_FILENO);
         ::close(pipe_fds[1]);
+        if (!workdir_str.empty() && ::chdir(workdir_str.c_str()) != 0) {
+            ::_exit(126);
+        }
         ::execvp(exe_str.c_str(), argv_ptrs.data());
         ::_exit(127);
     }

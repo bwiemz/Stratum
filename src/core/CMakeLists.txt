@@ -11,11 +11,12 @@ add_library(Stratum::stratum_core ALIAS stratum_core)
 target_include_directories(stratum_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_core PUBLIC cxx_std_23)
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT STRATUM_TARGET_WASM)
     if(MSVC)
         target_compile_options(stratum_core PUBLIC /arch:AVX2)
     else()
@@ -23,6 +24,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     endif()
 endif()
 
-if(NOT WIN32)
+if(WIN32)
+    target_compile_definitions(stratum_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+else()
     target_link_libraries(stratum_core PUBLIC pthread dl m)
+endif()
+
+if(_stratum_sanitizer STREQUAL "asan_ubsan")
+    if(MSVC)
+        target_compile_options(stratum_core INTERFACE /fsanitize=address)
+    else()
+        target_compile_options(stratum_core INTERFACE -fsanitize=address,undefined)
+        target_link_options(stratum_core INTERFACE -fsanitize=address,undefined)
+    endif()
+elseif(_stratum_sanitizer STREQUAL "tsan")
+    target_compile_options(stratum_core INTERFACE -fsanitize=thread)
+    target_link_options(stratum_core INTERFACE -fsanitize=thread)
 endif()

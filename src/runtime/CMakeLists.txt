@@ -15,6 +15,7 @@ add_library(Stratum::stratum_runtime_cpu ALIAS stratum_runtime_cpu)
 target_include_directories(stratum_runtime_cpu
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_runtime_cpu PUBLIC cxx_std_23)
@@ -49,6 +50,7 @@ if(NOT STRATUM_NO_VULKAN)
     target_include_directories(stratum_runtime
         PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     )
 
     target_compile_features(stratum_runtime PUBLIC cxx_std_23)

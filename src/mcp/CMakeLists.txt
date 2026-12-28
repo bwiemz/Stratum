@@ -8,6 +8,7 @@ add_library(Stratum::stratum_mcp_core ALIAS stratum_mcp_core)
 target_include_directories(stratum_mcp_core
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_mcp_core PUBLIC cxx_std_23)
@@ -38,6 +39,7 @@ if(NOT STRATUM_NO_VULKAN)
     target_include_directories(stratum_mcp
         PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     )
 
     target_compile_features(stratum_mcp PUBLIC cxx_std_23)

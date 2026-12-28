@@ -80,6 +80,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_visual_regression_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_sdk_relocation_cpu"
           ctest --test-dir build-cpu --output-on-failure
 
       - name: Run CPU-only visual regression gate (Software RHI)
@@ -134,6 +135,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
           ctest --preset "${{ matrix.preset }}"
 
   gpu-vulkan-validation:
@@ -243,6 +245,8 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_gpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation"
           ctest --preset "${{ matrix.preset }}"
 
       - name: Run CLI visual regression & Vulkan sync-validation gate
@@ -330,6 +334,7 @@ jobs:
           ctest --preset msvc-cpu-only-release -N | findstr /C:"aether_citadel_completion"
           ctest --preset msvc-cpu-only-release -N | findstr /C:"test_soak_stability"
           ctest --preset msvc-cpu-only-release -N | findstr /C:"test_visual_regression_cpu"
+          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_sdk_relocation_cpu"
           ctest --preset msvc-cpu-only-release
 
       - name: Run Windows MSVC visual regression gate (Software RHI)

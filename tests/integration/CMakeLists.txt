@@ -49,3 +49,26 @@ target_compile_definitions(test_soak_gpu
 add_dependencies(test_soak_gpu stratum_cli)
 
 add_test(NAME test_soak_gpu COMMAND test_soak_gpu)
+
+add_executable(test_sdk_relocation
+    test_sdk_relocation.cpp
+)
+
+target_compile_features(test_sdk_relocation PRIVATE cxx_std_23)
+
+target_link_libraries(test_sdk_relocation
+    PRIVATE
+        stratum_scene
+        stratum_rhi_core
+)
+
+target_compile_definitions(test_sdk_relocation
+    PRIVATE
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_TEST_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
+        STRATUM_TEST_BUILD_CONFIG="$<CONFIG>"
+)
+
+add_test(NAME test_sdk_relocation COMMAND test_sdk_relocation)

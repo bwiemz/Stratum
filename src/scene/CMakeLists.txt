@@ -19,6 +19,7 @@ add_library(Stratum::stratum_scene ALIAS stratum_scene)
 target_include_directories(stratum_scene
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_scene PUBLIC cxx_std_23)
@@ -39,6 +40,7 @@ add_library(Stratum::stratum_scene_cli ALIAS stratum_scene_cli)
 target_include_directories(stratum_scene_cli
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 
 target_compile_features(stratum_scene_cli PUBLIC cxx_std_23)

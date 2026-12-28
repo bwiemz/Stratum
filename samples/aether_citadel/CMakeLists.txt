@@ -99,6 +99,18 @@ add_custom_command(
     COMMENT "Staging Aether Citadel: Relic Run standalone assets and game plugin"
 )
 
+if(NOT STRATUM_NO_VULKAN AND DEFINED Stratum_SHADER_DIR AND NOT Stratum_SHADER_DIR STREQUAL "")
+    add_custom_command(
+        TARGET aether_citadel
+        POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:aether_citadel>/shaders"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${Stratum_SHADER_DIR}"
+            "$<TARGET_FILE_DIR:aether_citadel>/shaders"
+        COMMENT "Staging compiled Stratum SPIR-V shaders from ${Stratum_SHADER_DIR}"
+    )
+endif()
+
 # Portable Linux/macOS run.sh (LF) & Windows run.bat (CRLF) launchers
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/run.sh"
     "#!/usr/bin/env sh\nset -e\nSCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexec \"$SCRIPT_DIR/aether_citadel\" \"$@\"\n")

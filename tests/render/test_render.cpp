@@ -7276,9 +7276,12 @@ STRATUM_TEST(Rank35_MultiBackendRhi_VulkanOpenGLSoftwareParityAndCrossCompile) {
             STRATUM_EXPECT_TRUE(gl_compiler.init(dcfg).has_value());
 
             std::error_code ec;
-            std::filesystem::path spv_dir =
+            rhi::ShaderDiscoveryOptions s_opts{};
+            s_opts.fallback_dir =
                 core::os_executable_path().parent_path().parent_path().parent_path() / "src" / "render" / "shaders";
-            if (!std::filesystem::exists(spv_dir, ec)) {
+            const rhi::ShaderDirResolution s_res = rhi::resolve_shader_directory(s_opts, "pbr.vert.spv");
+            std::filesystem::path spv_dir = s_res.directory;
+            if (spv_dir.empty()) {
                 spv_dir = std::filesystem::current_path() / "build" / "src" / "render" / "shaders";
             }
             STRATUM_EXPECT_TRUE(std::filesystem::exists(spv_dir, ec));
