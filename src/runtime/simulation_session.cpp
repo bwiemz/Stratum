@@ -2,6 +2,7 @@
 
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/audio/audio_stream.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
@@ -1881,6 +1882,7 @@ Result<SimulationStepStats> SimulationSession::step_frame_simulation(
     (void)clock_.step(raw_dt, [&](float fixed_dt) {
         execute_fixed_substep(fixed_dt, stats.fixed_ticks_executed, impulses_applied, cbs, step_error, stats);
     });
+    core::set_crash_breadcrumb_tick(clock_.fixed_tick());
     active_fixed_substep_index_ = 0u;
     physics_.clear_pending_frame_forces();
 
@@ -1930,6 +1932,7 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
             (void)clock_.step_exact_ticks(1u, [&](float fixed_dt) {
                 execute_fixed_substep(fixed_dt, 0u, impulses_applied, cbs, step_error, stats);
             });
+            core::set_crash_breadcrumb_tick(clock_.fixed_tick());
             physics_.clear_pending_frame_forces();
             if (step_error.has_value()) {
                 active_fixed_substep_index_ = 0u;

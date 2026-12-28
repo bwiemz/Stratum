@@ -2,6 +2,7 @@
 
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/audio/audio_stream.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
@@ -519,11 +520,22 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     }
 
     initialized_ = true;
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::Backend,
+        (config_.enable_renderer && renderer_.is_initialized())
+            ? renderer_.active_backend_name()
+            : std::string_view("none"));
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "engine.init");
 
     if (have_initial_scene) {
         sim_.scene_doc() = initial_staged.document();
         sim_.scene_path_mut() = initial_staged.source_path();
         sim_.scene_base_dir_mut() = initial_staged.base_dir();
+        core::set_crash_breadcrumb(
+            core::CrashBreadcrumbField::ScenePath,
+            !initial_staged.source_path().empty()
+                ? initial_staged.source_path().string()
+                : initial_staged.document().name);
         sim_.base_scene_entity_ids().clear();
         sim_.base_scene_entity_ids().reserve(initial_staged.expanded_document().entities.size());
         for (const scene::SceneEntity& se : initial_staged.expanded_document().entities) {
@@ -1050,6 +1062,11 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         db_restore.armed = false;
     }
 
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::ScenePath,
+        !sim_.scene_path().empty() ? sim_.scene_path().string() : sim_.scene_doc().name);
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "scene.load");
+
     if (hooks_.on_scene_loaded) {
         hooks_.on_scene_loaded(*this);
     }
@@ -1182,6 +1199,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             return std::unexpected(sim_res.error());
         }
         const SimulationStepStats sim_stats = *sim_res;
+        core::set_crash_breadcrumb_tick(sim_.clock().fixed_tick());
+        core::set_crash_breadcrumb_frame(
+            renderer_.is_initialized() ? renderer_.frame_index() : sim_.clock().render_frame());
 
         // 4. GPU Render & UI overlay presentation
         if (config_.enable_renderer && renderer_.is_initialized()) {
@@ -1240,6 +1260,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 return std::unexpected(rres.error());
             }
             stats = *rres;
+            core::set_crash_breadcrumb_frame(renderer_.frame_index());
             renderer_.sync_residency_gpu_usage(sim_.assets());
             if (sim_.assets().residency_budget().has_any_budget()) {
                 std::unordered_set<uint64_t> keep_meshes;

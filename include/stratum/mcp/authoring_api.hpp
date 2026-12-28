@@ -343,6 +343,7 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_edit(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_compile(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_schema_components(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_diagnostic_snapshot(const scene::JsonValue& args);
 
     bool initialized_ = false;
     bool auto_save_ = false;

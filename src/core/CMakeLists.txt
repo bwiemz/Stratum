@@ -1,4 +1,5 @@
 add_library(stratum_core STATIC
+    crash_reporter.cpp
     log.cpp
     memory.cpp
     job_system.cpp
@@ -15,6 +16,10 @@ target_include_directories(stratum_core
 )
 
 target_compile_features(stratum_core PUBLIC cxx_std_23)
+target_compile_definitions(stratum_core PRIVATE
+    STRATUM_ENGINE_VERSION="${PROJECT_VERSION}"
+    STRATUM_BUILD_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Unknown>"
+)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT STRATUM_TARGET_WASM)
     if(MSVC)
@@ -26,6 +31,7 @@ endif()
 
 if(WIN32)
     target_compile_definitions(stratum_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(stratum_core PUBLIC psapi)
 else()
     target_link_libraries(stratum_core PUBLIC pthread dl m)
 endif()

@@ -1,4 +1,5 @@
 #include "stratum/mcp/authoring_api.hpp"
+#include "stratum/core/crash_reporter.hpp"
 
 #include "stratum/assets/asset_cooker.hpp"
 #include "stratum/scripting/blueprint_compiler.hpp"
@@ -2980,7 +2981,7 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
 
 std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     std::vector<ToolDefinition> defs;
-    defs.reserve(18u);
+    defs.reserve(20u);
 
     {
         JsonValue p = JsonValue::make_object();
@@ -3155,18 +3156,25 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_assets", make_schema_prop("boolean", "Include per-asset residency records array (default true)"));
         defs.push_back({"asset.query", "Inspect AssetRegistry residency budgets, CPU/GPU byte usage, evictions, reloads, thrash warnings, and per-asset residency records", make_tool_schema(std::move(p))});
     }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("out_path", make_schema_prop("string", "Optional output .stcrash.json path (defaults to project/temp snapshot_<ts>_<pid>.stcrash.json)"));
+        p.set("reason", make_schema_prop("string", "Diagnostic snapshot reason label (default mcp.diagnostic.snapshot)"));
+        p.set("include_report", make_schema_prop("boolean", "Embed parsed snapshot JSON object in tool response (default false)"));
+        defs.push_back({"diagnostic.snapshot", "Capture an atomic non-fatal .stcrash.json diagnostic snapshot with stack frames, crash breadcrumbs, MemoryTracker per-tag stats, process RSS, profiler summary, and recent logs", make_tool_schema(std::move(p))});
+    }
 
     return defs;
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 19> kTools = {
+    static constexpr std::array<std::string_view, 20> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
-        "schema.components"
+        "schema.components", "diagnostic.snapshot"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
 }
@@ -3192,6 +3200,16 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (!initialized_) {
         if (auto st = init(); !st) return std::unexpected(st.error());
     }
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastMcpTool, tool_name);
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "mcp.call_tool");
+    if (!scene_path_.empty()) {
+        core::set_crash_breadcrumb(core::CrashBreadcrumbField::ScenePath, scene_path_.string());
+    } else if (!doc_.name.empty()) {
+        core::set_crash_breadcrumb(core::CrashBreadcrumbField::ScenePath, doc_.name);
+    }
+    if (play_.active) {
+        core::set_crash_breadcrumb_tick(play_.session.clock().fixed_tick());
+    }
     const JsonValue empty = JsonValue::make_object();
     const JsonValue& a = args.is_object() ? args : empty;
 
@@ -3214,6 +3232,7 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "blueprint.edit") return tool_blueprint_edit(a);
     if (tool_name == "blueprint.compile") return tool_blueprint_compile(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
+    if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
 
     if (plugin_manager_ && plugin_manager_->has_mcp_tool(tool_name)) {
         return plugin_manager_->call_mcp_tool(tool_name, a);
@@ -6226,6 +6245,94 @@ Result<JsonValue> AuthoringSession::tool_asset_query(const JsonValue& args) {
             arr.push_back(std::move(aj));
         }
         out.set("assets", std::move(arr));
+    }
+
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_diagnostic_snapshot(const JsonValue& args) {
+    std::string out_path_str;
+    std::string reason = "mcp.diagnostic.snapshot";
+    bool include_report = false;
+
+    if (const auto* ov = args.find("out_path")) {
+        if (!try_get_str(ov, out_path_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'out_path' (expected string)"));
+        }
+    }
+    if (const auto* rv = args.find("reason")) {
+        if (!try_get_str(rv, reason) || reason.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'reason' (expected non-empty string)"));
+        }
+    }
+    if (const auto* iv = args.find("include_report")) {
+        if (!try_get_bool(iv, include_report)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'include_report' (expected boolean)"));
+        }
+    }
+
+    std::filesystem::path out_path;
+    if (!out_path_str.empty()) {
+        out_path = std::filesystem::path(out_path_str);
+        if (out_path.is_relative()) {
+            out_path = resolve_base_dir() / out_path;
+        }
+    } else {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::filesystem::path base = !project_dir_.empty()
+            ? project_dir_
+            : core::crash_reporter_dir();
+        out_path = base / ("snapshot_" + std::to_string(static_cast<uint64_t>(now_ms)) +
+                           "_" + std::to_string(core::os_pid()) + ".stcrash.json");
+    }
+
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::Backend,
+        gpu_backend_ ? std::string_view("vulkan") : std::string_view("cpu"));
+
+    auto snap_res = core::capture_diagnostic_snapshot(out_path, reason);
+    if (!snap_res) {
+        return std::unexpected(snap_res.error());
+    }
+
+    const core::CrashContext bc = core::get_crash_breadcrumbs();
+    JsonValue bc_json = JsonValue::make_object();
+    bc_json.set("scene_path", bc.scene_path);
+    bc_json.set("fixed_tick", bc.fixed_tick);
+    bc_json.set("frame_index", bc.frame_index);
+    bc_json.set("backend", bc.backend);
+    bc_json.set("last_mcp_tool", bc.last_mcp_tool);
+    bc_json.set("last_action", bc.last_action);
+    bc_json.set("build_config", bc.build_config);
+    bc_json.set("engine_version", bc.engine_version);
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("output_path", snap_res->output_path.string());
+    out.set("reason", reason);
+    out.set("fatal", false);
+    out.set("pid", snap_res->pid);
+    out.set("timestamp_unix_ms", snap_res->timestamp_unix_ms);
+    out.set("stack_frame_count", static_cast<uint64_t>(snap_res->stack_frame_count));
+    out.set("log_entry_count", static_cast<uint64_t>(snap_res->log_entry_count));
+    out.set("total_live_bytes", snap_res->total_live_bytes);
+    out.set("process_rss_bytes", snap_res->process_rss_bytes);
+    out.set("profiler_included", snap_res->profiler_included);
+    out.set("breadcrumbs", std::move(bc_json));
+
+    if (include_report) {
+        std::ifstream ifs(snap_res->output_path, std::ios::binary);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            if (auto parsed = scene::parse_json(ss.str())) {
+                out.set("snapshot", std::move(*parsed));
+            }
+        }
     }
 
     return out;

@@ -317,7 +317,7 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
             const auto* tools = list_resp->find("result") ? list_resp->find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
             if (tools) {
-                STRATUM_EXPECT_EQ(tools->array_val.size(), 20u); // 19 built-in + 1 plugin tool!
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 21u); // 20 built-in + 1 plugin tool!
                 for (const auto& t : tools->array_val) {
                     if (t.find("name") && t.find("name")->string_val == "plugin.status") {
                         found_plugin_tool = true;
@@ -383,7 +383,7 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
         STRATUM_EXPECT_TRUE(list_after.has_value());
         if (list_after) {
             const auto* tools = list_after->find("result")->find("tools");
-            STRATUM_EXPECT_EQ(tools->array_val.size(), 19u);
+            STRATUM_EXPECT_EQ(tools->array_val.size(), 20u);
         }
 
         // Re-load after unload succeeds cleanly
@@ -683,8 +683,8 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
             STRATUM_EXPECT_TRUE(post_rb.has_value());
         }
 
-        // Verify AuthoringSession built-in tool list stays 100% synced (17 built-in tools)
-        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 19u);
+        // Verify AuthoringSession built-in tool list stays 100% synced (20 built-in tools)
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 20u);
 
         pm.detach_bt_registry(&bt_reg);
         pm.unload_all();

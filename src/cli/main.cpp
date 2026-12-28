@@ -1,6 +1,7 @@
 #include "stratum/bench/benchmark_suite.hpp"
 #include "stratum/bench/perf_regression.hpp"
 #include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -85,7 +86,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n"
         "  server [options]                       Run headless multi-shard dedicated multiplayer server\n"
         "      [--port P] [--shards N] [--max-clients N] [--tick-rate Hz] [--ticks N]\n"
-        "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R] [--json]\n\n"
+        "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R] [--json]\n"
+        "  crash-dump [options]                   Capture atomic .stcrash.json diagnostic snapshot or test crash handler\n"
+        "      [--out <path>] [--crash-dir <dir>] [--reason <text>] [--test-signal abort|segv] [--json]\n\n"
         "Global Options:\n"
         "  --plugin <path>                        Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                             Show this help message\n",
@@ -2282,9 +2285,146 @@ int cmd_info(int argc, char** argv) {
     return live_bytes == 0ULL ? 0 : 1;
 }
 
+int cmd_crash_dump(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    std::filesystem::path out_path;
+    std::filesystem::path crash_dir;
+    std::filesystem::path scene_breadcrumb;
+    std::string reason = "cli.crash_dump";
+    std::string test_signal;
+    bool json_out = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            std::fprintf(stdout,
+                         "Usage: %.*s crash-dump [options]\n"
+                         "  --out <path>                Output .stcrash.json path for non-fatal diagnostic snapshot\n"
+                         "  --crash-dir <dir>           Override directory for fatal crash reports (default STRATUM_CRASH_DIR or temp)\n"
+                         "  --reason <text>             Diagnostic snapshot reason string (default cli.crash_dump)\n"
+                         "  --scene <path>              Optional scene breadcrumb to record before capture/signal\n"
+                         "  --test-signal <abort|segv>  Trigger a controlled fatal signal to verify crash handler\n"
+                         "  --json                      Output structured RFC-8259 JSON summary to stdout\n"
+                         "  -h, --help                  Show this help message\n",
+                         static_cast<int>(argv0.size()), argv0.data());
+            return 0;
+        } else if (arg == "--out") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            out_path = v;
+        } else if (arg == "--crash-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            crash_dir = v;
+        } else if (arg == "--reason") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            reason = v;
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            scene_breadcrumb = v;
+        } else if (arg == "--test-signal") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            test_signal = v;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else {
+            std::fprintf(stderr, "Unknown option for crash-dump: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    if (json_out) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    if (!crash_dir.empty()) {
+        stratum::core::CrashReporterConfig crcfg{};
+        crcfg.crash_dir = crash_dir;
+        if (auto st = stratum::core::install_crash_reporter(crcfg); !st) {
+            std::fprintf(stderr, "Failed configuring crash reporter dir: %s\n", st.error().message.c_str());
+            return 1;
+        }
+    }
+
+    if (!scene_breadcrumb.empty()) {
+        stratum::core::set_crash_breadcrumb(stratum::core::CrashBreadcrumbField::ScenePath, scene_breadcrumb.string());
+    }
+    stratum::core::set_crash_breadcrumb(stratum::core::CrashBreadcrumbField::Backend, "cli");
+
+    if (!test_signal.empty()) {
+        stratum::core::set_crash_breadcrumb(stratum::core::CrashBreadcrumbField::LastAction, "cli.crash-dump.test-signal");
+        stratum::core::log_warn("CrashDump", "Triggering controlled test crash signal: {}", test_signal);
+        auto sig_st = stratum::core::trigger_test_crash_signal(test_signal);
+        if (!sig_st) {
+            std::fprintf(stderr, "crash-dump --test-signal failed: %s\n", sig_st.error().message.c_str());
+            return 2;
+        }
+        return 1;
+    }
+
+    stratum::core::set_crash_breadcrumb(stratum::core::CrashBreadcrumbField::LastAction, "cli.crash-dump.snapshot");
+    if (out_path.empty()) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::filesystem::path dir = !crash_dir.empty()
+            ? crash_dir
+            : stratum::core::crash_reporter_dir();
+        out_path = dir / ("snapshot_" + std::to_string(static_cast<uint64_t>(now_ms)) +
+                          "_" + std::to_string(stratum::core::os_pid()) + ".stcrash.json");
+    }
+
+    stratum::core::log_info("CrashDump", "Capturing non-fatal diagnostic snapshot: {}", out_path.string());
+    auto snap_res = stratum::core::capture_diagnostic_snapshot(out_path, reason);
+    if (!snap_res) {
+        std::fprintf(stderr, "Diagnostic snapshot failed: %s\n", snap_res.error().message.c_str());
+        return 1;
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (json_out) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("ok", stratum::scene::JsonValue(live_bytes == 0ULL));
+        root.set("output_path", stratum::scene::JsonValue(snap_res->output_path.string()));
+        root.set("reason", stratum::scene::JsonValue(reason));
+        root.set("fatal", stratum::scene::JsonValue(false));
+        root.set("pid", stratum::scene::JsonValue(snap_res->pid));
+        root.set("timestamp_unix_ms", stratum::scene::JsonValue(snap_res->timestamp_unix_ms));
+        root.set("stack_frame_count", stratum::scene::JsonValue(static_cast<uint64_t>(snap_res->stack_frame_count)));
+        root.set("log_entry_count", stratum::scene::JsonValue(static_cast<uint64_t>(snap_res->log_entry_count)));
+        root.set("total_live_bytes", stratum::scene::JsonValue(snap_res->total_live_bytes));
+        root.set("process_rss_bytes", stratum::scene::JsonValue(snap_res->process_rss_bytes));
+        root.set("profiler_included", stratum::scene::JsonValue(snap_res->profiler_included));
+        root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
+        const std::string out = stratum::scene::dump_json(root, 2);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+    } else {
+        std::printf("StratumCrashDump | out=%s | fatal=false | frames=%u | logs=%u | rss=%llu | live_bytes=%llu\n",
+                    snap_res->output_path.string().c_str(),
+                    snap_res->stack_frame_count,
+                    snap_res->log_entry_count,
+                    static_cast<unsigned long long>(snap_res->process_rss_bytes),
+                    static_cast<unsigned long long>(live_bytes));
+    }
+    return live_bytes == 0ULL ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    stratum::core::ScopedCrashReporter crash_guard{};
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     if (argc < 2) {
         print_root_usage(stderr, argv0);
@@ -2322,6 +2462,9 @@ int main(int argc, char** argv) {
     }
 
     const std::string_view cmd(sub_argv[1]);
+    stratum::core::set_crash_breadcrumb(
+        stratum::core::CrashBreadcrumbField::LastAction,
+        std::string("cli.") + std::string(cmd));
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         print_root_usage(stdout, argv0);
         return 0;
@@ -2388,6 +2531,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "server") {
         return cmd_server(sub_argc, sub_argv);
+    }
+
+    if (cmd == "crash-dump") {
+        return cmd_crash_dump(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

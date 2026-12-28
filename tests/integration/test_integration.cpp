@@ -4,6 +4,7 @@
 #include "stratum/assets/gltf_scene.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/world.hpp"
@@ -7977,7 +7978,7 @@ STRATUM_TEST(chained_rank25_plugin_sdk_demo_mcp_cli_editor_and_full_engine) {
             const auto* tools = responses[1].find("result") ? responses[1].find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
             if (tools) {
-                STRATUM_EXPECT_EQ(tools->array_val.size(), 20u);
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 21u);
                 bool has_plugin_status = false;
                 for (const auto& t : tools->array_val) {
                     if (t.find("name") && t.find("name")->string_val == "plugin.status") {
@@ -8671,7 +8672,7 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_EQ(resps.size(), 12u);
         if (resps.size() == 12u) {
             const auto* tools = resps[1].find("result") ? resps[1].find("result")->find("tools") : nullptr;
-            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 20u);
+            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 21u);
 
             const auto* insp_sc = resps[5].find("result") ? resps[5].find("result")->find("structuredContent") : nullptr;
             STRATUM_EXPECT_TRUE(insp_sc != nullptr && insp_sc->find("plugins") != nullptr);
@@ -10141,6 +10142,176 @@ STRATUM_TEST(rank6_three_way_simulation_parity_aether_citadel_courtyard) {
     STRATUM_EXPECT_NE(mcp_h[0], mcp_h[1]);
     STRATUM_EXPECT_NE(mcp_h[1], mcp_h[2]);
     STRATUM_EXPECT_NE(mcp_h[2], mcp_h[3]);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank14_cli_crash_dump_and_aether_citadel_diagnostic_snapshot) {
+    using namespace stratum;
+    using namespace stratum::runtime;
+    using stratum::scene::JsonValue;
+
+    const fs::path tmp_dir = core::os_temp_dir() /
+        ("stratum_rank14_integ_" + std::to_string(core::os_pid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() {
+            std::error_code rm_ec;
+            fs::remove_all(p, rm_ec);
+        }
+    } cleanup{tmp_dir};
+
+    // 1. CLI `stratum crash-dump --out ... --reason ... --json` -> clean RFC-8259 stdout + valid .stcrash.json
+    {
+        const fs::path cli_snap = tmp_dir / "cli_diag.stcrash.json";
+        std::string cli_out;
+        auto rc = core::os_run_process(
+            fs::path(STRATUM_CLI_BIN),
+            {"crash-dump", "--out", cli_snap.string(), "--reason", "integration_cli_probe",
+             "--scene", "citadel_cli_probe.stscene", "--json"},
+            &cli_out);
+        STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+        STRATUM_EXPECT_TRUE(fs::exists(cli_snap));
+
+        // Note: os_run_process merges stderr logs into cli_out; find the JSON object in stdout or parse file directly.
+        const size_t jpos = cli_out.find('{');
+        STRATUM_EXPECT_TRUE(jpos != std::string::npos);
+        if (jpos != std::string::npos) {
+            auto parsed_stdout = scene::parse_json(cli_out.substr(jpos));
+            STRATUM_EXPECT_TRUE(parsed_stdout.has_value() && parsed_stdout->is_object());
+            if (parsed_stdout && parsed_stdout->is_object()) {
+                STRATUM_EXPECT_TRUE(parsed_stdout->find("ok")->bool_val);
+                STRATUM_EXPECT_FALSE(parsed_stdout->find("fatal")->bool_val);
+                STRATUM_EXPECT_EQ(parsed_stdout->find("live_bytes")->number_val, 0.0);
+                STRATUM_EXPECT_TRUE(parsed_stdout->find("stack_frame_count")->number_val > 0.0);
+            }
+        }
+
+        std::ifstream ifs(cli_snap, std::ios::binary);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        auto parsed_file = scene::parse_json(ss.str());
+        STRATUM_EXPECT_TRUE(parsed_file.has_value() && parsed_file->is_object());
+        if (parsed_file && parsed_file->is_object()) {
+            STRATUM_EXPECT_FALSE(parsed_file->find("fatal")->bool_val);
+            STRATUM_EXPECT_EQ(parsed_file->find("reason")->string_val, std::string("integration_cli_probe"));
+            STRATUM_EXPECT_EQ(parsed_file->find("breadcrumbs")->find("scene_path")->string_val,
+                              std::string("citadel_cli_probe.stscene"));
+            STRATUM_EXPECT_TRUE(parsed_file->find("stack_frames")->is_array() &&
+                                !parsed_file->find("stack_frames")->array_val.empty());
+        }
+    }
+
+    // 2. CLI live child-process crash proof (`stratum crash-dump --test-signal abort|segv`) when non-sanitizer
+    if constexpr (!core::is_compiled_with_sanitizer()) {
+        for (const auto& [sig_arg, expected_sig] : std::array<std::pair<const char*, const char*>, 2>{
+                 std::pair{"abort", "SIGABRT"}, std::pair{"segv", "SIGSEGV"}}) {
+            const fs::path crash_dir = tmp_dir / (std::string("cli_crash_") + sig_arg);
+            fs::create_directories(crash_dir, ec);
+            std::string crash_out;
+            auto rc = core::os_run_process(
+                fs::path(STRATUM_CLI_BIN),
+                {"crash-dump", "--crash-dir", crash_dir.string(),
+                 "--scene", "citadel_crash_cli.stscene",
+                 "--test-signal", sig_arg},
+                &crash_out);
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc != 0);
+
+            fs::path found_report;
+            for (const auto& entry : fs::directory_iterator(crash_dir)) {
+                const std::string fn = entry.path().filename().string();
+                if (fn.starts_with("crash_") && fn.ends_with(".stcrash.json")) {
+                    found_report = entry.path();
+                }
+            }
+            STRATUM_EXPECT_TRUE(!found_report.empty() && fs::exists(found_report));
+            if (!found_report.empty()) {
+                std::ifstream ifs(found_report, std::ios::binary);
+                std::ostringstream ss;
+                ss << ifs.rdbuf();
+                auto parsed = scene::parse_json(ss.str());
+                STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+                if (parsed && parsed->is_object()) {
+                    STRATUM_EXPECT_TRUE(parsed->find("fatal")->bool_val);
+                    STRATUM_EXPECT_EQ(parsed->find("signal_name")->string_val, std::string(expected_sig));
+                    STRATUM_EXPECT_EQ(parsed->find("breadcrumbs")->find("scene_path")->string_val,
+                                      std::string("citadel_crash_cli.stscene"));
+                    STRATUM_EXPECT_TRUE(parsed->find("stack_frames")->is_array() &&
+                                        !parsed->find("stack_frames")->array_val.empty());
+                }
+            }
+        }
+    }
+
+    // 3. Live Aether Citadel EngineRuntime breadcrumb diagnostic snapshot (0 live bytes after teardown)
+    {
+        const fs::path citadel_root = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+        const fs::path scene_path = citadel_root / "scenes" / "level1_courtyard.stscene";
+        STRATUM_EXPECT_TRUE(fs::exists(scene_path));
+
+        struct ScopedRelicGlow {
+            bool owned = false;
+            ScopedRelicGlow() {
+                auto& reg = scene::global_custom_material_node_registry();
+                if (!reg.has_node("AetherRelicGlow")) {
+                    owned = reg.register_node(
+                        "AetherRelicGlow",
+                        [](const scene::CustomMaterialNodeEvalInput& in)
+                            -> Result<scene::CustomMaterialNodeEvalOutput> {
+                            scene::CustomMaterialNodeEvalOutput out{};
+                            out.output_type = scene::MaterialPinType::Vec3;
+                            out.glsl_expr = in.input_b_glsl.empty() ? "vec3(0.32, 0.98, 1.00)" : in.input_b_glsl;
+                            out.cpu_rgb = in.cpu_b;
+                            return out;
+                        });
+                }
+            }
+            ~ScopedRelicGlow() {
+                if (owned) {
+                    (void)scene::global_custom_material_node_registry().unregister_node("AetherRelicGlow");
+                }
+            }
+        } relic_glow_guard{};
+
+        EngineRuntime rt;
+        RuntimeConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = 320;
+        rcfg.height = 180;
+        rcfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(rcfg).has_value());
+
+        for (int i = 0; i < 6; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        const fs::path citadel_snap = tmp_dir / "citadel_live.stcrash.json";
+        auto snap = core::capture_diagnostic_snapshot(citadel_snap, "aether_citadel_live_probe");
+        STRATUM_EXPECT_TRUE(snap.has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(citadel_snap));
+
+        std::ifstream ifs(citadel_snap, std::ios::binary);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        auto parsed = scene::parse_json(ss.str());
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed && parsed->is_object()) {
+            const auto* bc = parsed->find("breadcrumbs");
+            STRATUM_EXPECT_TRUE(bc && bc->is_object());
+            if (bc) {
+                STRATUM_EXPECT_TRUE(bc->find("scene_path")->string_val.find("level1_courtyard.stscene") != std::string::npos);
+                STRATUM_EXPECT_TRUE(bc->find("fixed_tick")->number_val >= 5.0);
+                STRATUM_EXPECT_TRUE(bc->find("frame_index")->number_val >= 6.0);
+                STRATUM_EXPECT_FALSE(bc->find("backend")->string_val.empty());
+            }
+        }
+
+        rt.shutdown();
+    }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

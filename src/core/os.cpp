@@ -446,6 +446,9 @@ Result<int> os_run_process(const std::filesystem::path& executable,
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
     return -1;
 }
 

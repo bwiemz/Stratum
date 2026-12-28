@@ -1,4 +1,5 @@
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -3977,6 +3978,62 @@ STRATUM_TEST(rank11_editor_reflection_inspector_builtin_plugin_undo_reset_and_vi
         STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
         STRATUM_EXPECT_FALSE(app.set_selected_reflected_property("MaterialComponent", "roughness", scene::JsonValue(0.9)).has_value());
         STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank14_editor_diagnostic_snapshot_and_breadcrumbs) {
+    TempDirGuard tmp("editor_diag_snap");
+    const fs::path scene_path = tmp.path / "editor_diag.stscene";
+    write_text(scene_path, R"stscene(
+scene "EditorDiagScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Hero" { pos: [0, 1, 0] mesh: "proc://cube" }
+}
+)stscene");
+
+    const fs::path snap_path = tmp.path / "editor_diag.stcrash.json";
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        app.set_profiler_overlay_visible(true);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        auto snap = app.capture_diagnostic_snapshot(snap_path, "editor_test_snapshot");
+        STRATUM_EXPECT_TRUE(snap.has_value());
+        STRATUM_EXPECT_EQ(app.last_diagnostic_snapshot_path(), snap_path);
+        STRATUM_EXPECT_TRUE(fs::exists(snap_path));
+
+        const std::string raw = read_text(snap_path);
+        auto parsed = scene::parse_json(raw);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed && parsed->is_object()) {
+            STRATUM_EXPECT_TRUE(parsed->find("fatal") && !parsed->find("fatal")->bool_val);
+            STRATUM_EXPECT_EQ(parsed->find("reason")->string_val, std::string("editor_test_snapshot"));
+            const auto* bc = parsed->find("breadcrumbs");
+            STRATUM_EXPECT_TRUE(bc && bc->is_object());
+            if (bc) {
+                STRATUM_EXPECT_TRUE(bc->find("scene_path")->string_val.find("editor_diag.stscene") != std::string::npos);
+                STRATUM_EXPECT_EQ(bc->find("last_action")->string_val, std::string("editor.diagnostic_snapshot"));
+                STRATUM_EXPECT_TRUE(bc->find("frame_index")->number_val >= 2.0);
+                STRATUM_EXPECT_FALSE(bc->find("backend")->string_val.empty());
+            }
+            const auto* frames = parsed->find("stack_frames");
+            STRATUM_EXPECT_TRUE(frames && frames->is_array() && !frames->array_val.empty());
+        }
 
         app.shutdown();
     }

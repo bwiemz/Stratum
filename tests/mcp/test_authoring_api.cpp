@@ -648,9 +648,9 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 19 exact tools with object inputSchema!
+        // tools/list MUST expose all 20 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 19u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 20u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
@@ -661,7 +661,7 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
                                 "runtime.assert", "render.capture", "physics.debug",
                                 "profiler.capture", "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",
-                                "schema.components"}) {
+                                "schema.components", "diagnostic.snapshot"}) {
             STRATUM_EXPECT_TRUE(names.contains(req));
         }
         // Standard JSON-RPC 2.0 error codes
@@ -2398,6 +2398,71 @@ scene "ResidencyMcpScene" {
                 STRATUM_EXPECT_EQ(arr->array_val[0].find("state")->string_val, std::string("Pinned"));
                 STRATUM_EXPECT_EQ(arr->array_val[0].find("kind")->string_val, std::string("texture"));
             }
+        }
+
+        sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank14_mcp_diagnostic_snapshot_tool) {
+    TempDir tmp("mcp_diag_snap");
+    const fs::path scene_path = tmp.path / "diag_scene.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "DiagMcpScene" {
+  version: 2
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Anchor" { pos: [0, 0.5, 0] mesh: "proc://cube" }
+}
+)stscene");
+
+    const fs::path snap_path = tmp.path / "mcp_diag.stcrash.json";
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        JsonValue args = JsonValue::make_object();
+        args.set("out_path", snap_path.string());
+        args.set("reason", "mcp_unit_diagnostic");
+        args.set("include_report", true);
+        auto res = sess.call_tool("diagnostic.snapshot", args);
+        STRATUM_EXPECT_TRUE(res.has_value());
+        if (res) {
+            STRATUM_EXPECT_TRUE(res->find("ok") && res->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(res->find("fatal") && !res->find("fatal")->bool_val);
+            STRATUM_EXPECT_EQ(res->find("reason")->string_val, std::string("mcp_unit_diagnostic"));
+            STRATUM_EXPECT_TRUE(res->find("stack_frame_count")->number_val > 0.0);
+            const auto* bc = res->find("breadcrumbs");
+            STRATUM_EXPECT_TRUE(bc && bc->is_object());
+            if (bc) {
+                STRATUM_EXPECT_EQ(bc->find("last_mcp_tool")->string_val, std::string("diagnostic.snapshot"));
+                STRATUM_EXPECT_TRUE(bc->find("scene_path")->string_val.find("diag_scene.stscene") != std::string::npos);
+            }
+            const auto* embedded = res->find("snapshot");
+            STRATUM_EXPECT_TRUE(embedded && embedded->is_object());
+            if (embedded) {
+                STRATUM_EXPECT_TRUE(embedded->find("fatal") && !embedded->find("fatal")->bool_val);
+                STRATUM_EXPECT_TRUE(embedded->find("memory_tracker") && embedded->find("memory_tracker")->is_object());
+                STRATUM_EXPECT_TRUE(embedded->find("stack_frames") && embedded->find("stack_frames")->is_array() &&
+                                    !embedded->find("stack_frames")->array_val.empty());
+            }
+        }
+
+        STRATUM_EXPECT_TRUE(fs::exists(snap_path));
+        std::ifstream ifs(snap_path, std::ios::binary);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        auto parsed_disk = scene::parse_json(ss.str());
+        STRATUM_EXPECT_TRUE(parsed_disk.has_value() && parsed_disk->is_object());
+        if (parsed_disk && parsed_disk->is_object()) {
+            STRATUM_EXPECT_EQ(parsed_disk->find("signal_name")->string_val, std::string("NONE"));
+            STRATUM_EXPECT_EQ(parsed_disk->find("breadcrumbs")->find("last_mcp_tool")->string_val,
+                              std::string("diagnostic.snapshot"));
         }
 
         sess.shutdown();

@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 19 tools exist!
+        // 2. tools/list -> assert all 20 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 19u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 20u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -735,6 +735,27 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_TRUE(prof_r.find("gpu")->find("vram_used_bytes")->number_val > 0.0);
         STRATUM_EXPECT_TRUE(prof_r.find("process")->find("rss_bytes")->number_val > 0.0);
 
+        // 13b. Rank 14 diagnostic.snapshot via live stdio JSON-RPC server
+        const fs::path diag_path = tmp.path / "mcp_live_diag.stcrash.json";
+        JsonValue diag_args = JsonValue::make_object();
+        diag_args.set("out_path", diag_path.string());
+        diag_args.set("reason", "mcp_stdio_diag_probe");
+        auto diag_r = client.call_tool(id++, "diagnostic.snapshot", std::move(diag_args));
+        STRATUM_EXPECT_TRUE(diag_r.find("ok") && diag_r.find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(diag_path));
+        {
+            std::ifstream difs(diag_path, std::ios::binary);
+            std::ostringstream dss;
+            dss << difs.rdbuf();
+            auto dp = scene::parse_json(dss.str());
+            STRATUM_EXPECT_TRUE(dp.has_value() && dp->is_object());
+            if (dp && dp->is_object()) {
+                STRATUM_EXPECT_TRUE(dp->find("fatal") && !dp->find("fatal")->bool_val);
+                STRATUM_EXPECT_EQ(dp->find("breadcrumbs")->find("last_mcp_tool")->string_val,
+                                  std::string("diagnostic.snapshot"));
+            }
+        }
+
         // 14. Stop Play mode (Rank 5 isolation) + scene.rollback restore + project.package (Rank 3)!
         auto stop_r = client.call_tool(id++, "runtime.play", parse_ok(R"({"stop": true})"));
         STRATUM_EXPECT_FALSE(stop_r.find("playing")->bool_val);
@@ -798,7 +819,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 19u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 20u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({

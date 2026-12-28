@@ -4,6 +4,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/reflection.hpp"
@@ -240,6 +241,14 @@ public:
     [[nodiscard]] Status export_profiler_trace(const std::filesystem::path& out_path);
     [[nodiscard]] const std::filesystem::path& last_profiler_trace_path() const noexcept {
         return last_profiler_trace_path_;
+    }
+
+    // Rank 14 Diagnostic Snapshot capture (atomic .stcrash.json with breadcrumbs, stack, memory, profiler, logs)
+    [[nodiscard]] Result<core::DiagnosticSnapshotResult> capture_diagnostic_snapshot(
+        const std::filesystem::path& out_path = {},
+        std::string_view reason = "editor_diagnostic_snapshot");
+    [[nodiscard]] const std::filesystem::path& last_diagnostic_snapshot_path() const noexcept {
+        return last_diagnostic_snapshot_path_;
     }
 
     // Rank 17 Terrain Sculpt & Splat Paint Brushes (routed through UndoStack with live physics/GPU refresh)
@@ -558,7 +567,9 @@ private:
 
     bool profiler_owned_enable_ = false;
     bool profiler_used_by_editor_ = false;
+    bool crash_reporter_owned_ = false;
     std::filesystem::path last_profiler_trace_path_;
+    std::filesystem::path last_diagnostic_snapshot_path_;
     uint64_t plugin_panels_drawn_count_ = 0ULL;
     bool initialized_ = false;
 };

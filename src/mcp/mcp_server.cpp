@@ -1,4 +1,5 @@
 #include "stratum/mcp/mcp_server.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/os.hpp"
 
 #include <algorithm>
@@ -254,6 +255,7 @@ std::optional<scene::JsonValue> McpServer::handle_message(const scene::JsonValue
         if (!session_.is_known_tool_in_session(tool_name)) {
             return make_error(id, kJsonRpcInvalidParams, "Unknown tool: " + tool_name);
         }
+        core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastMcpTool, tool_name);
 
         scene::JsonValue tool_args = scene::JsonValue::make_object();
         if (const scene::JsonValue* args_ptr = params->find("arguments")) {

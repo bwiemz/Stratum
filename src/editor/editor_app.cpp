@@ -1,5 +1,6 @@
 #include "stratum/editor/editor_app.hpp"
 #include "stratum/assets/texture_compress.hpp"
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -261,6 +262,20 @@ Status EditorApp::init(const EditorConfig& config) {
     play_snapshot_ = PlayModeSnapshot{};
     frame_count_ = 0;
     status_message_ = pending_recovery_doc_.has_value() ? "Autosave recovery available" : "Ready";
+    if (!core::is_crash_reporter_installed()) {
+        core::CrashReporterConfig crcfg{};
+        if (core::install_crash_reporter(crcfg).has_value()) {
+            crash_reporter_owned_ = true;
+        }
+    }
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::ScenePath,
+        !config_.scene_path.empty() ? config_.scene_path.string() : runtime_.scene_doc().name);
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::Backend,
+        runtime_.renderer().is_initialized() ? runtime_.renderer().active_backend_name() : std::string_view("none"));
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "editor.init");
+    core::set_crash_breadcrumb_frame(0ULL);
     initialized_ = true;
     return {};
 }
@@ -2839,6 +2854,39 @@ Status EditorApp::export_profiler_trace(const std::filesystem::path& out_path) {
     return {};
 }
 
+Result<core::DiagnosticSnapshotResult> EditorApp::capture_diagnostic_snapshot(
+    const std::filesystem::path& out_path,
+    std::string_view reason) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp not initialized"));
+    }
+    std::filesystem::path target = out_path;
+    if (target.empty()) {
+        const std::filesystem::path base = !config_.scene_path.empty()
+            ? config_.scene_path.parent_path()
+            : core::crash_reporter_dir();
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        target = base / ("editor_snapshot_" + std::to_string(static_cast<uint64_t>(now_ms)) +
+                         "_" + std::to_string(core::os_pid()) + ".stcrash.json");
+    }
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::ScenePath,
+        !config_.scene_path.empty() ? config_.scene_path.string() : runtime_.scene_doc().name);
+    core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "editor.diagnostic_snapshot");
+    core::set_crash_breadcrumb_frame(frame_count_);
+    core::set_crash_breadcrumb_tick(runtime_.clock().fixed_tick());
+
+    auto res = core::capture_diagnostic_snapshot(target, reason);
+    if (!res) {
+        status_message_ = "Snapshot failed: " + res.error().message;
+        return std::unexpected(res.error());
+    }
+    last_diagnostic_snapshot_path_ = res->output_path;
+    status_message_ = "Captured snapshot: " + res->output_path.filename().string();
+    return res;
+}
+
 Status EditorApp::apply_terrain_brush(std::string_view entity_name,
                                       Vec3 world_hit_pos,
                                       const terrain::TerrainBrushParams& params,
@@ -2979,18 +3027,29 @@ void EditorApp::build_profiler_overlay_ui() {
     const float inner_x = px + 8.0f;
     const float inner_w = pw - 16.0f;
 
-    // Action row: [Export Trace] [Clear] ... [X]
+    // Action row: [Export Trace] [Clear] [Snapshot] ... [X]
     if (ui_.button("prof_export", "Export Trace", inner_x, y, 108.0f, 22.0f, false)) {
         const std::filesystem::path base = !config_.scene_path.empty()
             ? config_.scene_path.parent_path()
             : core::os_temp_dir();
         (void)export_profiler_trace(base / "stratum_profile.json");
     }
-    if (ui_.button("prof_clear", "Clear", inner_x + 114.0f, y, 56.0f, 22.0f, false)) {
+    if (ui_.button("prof_clear", "Clear", inner_x + 114.0f, y, 52.0f, 22.0f, false)) {
         core::Profiler::clear();
         status_message_ = "Profiler history cleared";
     }
-    if (ui_.button("prof_close", "X", px + pw - 30.0f, y, 22.0f, 22.0f, false)) {
+    const float snap_x = inner_x + 172.0f;
+    const float close_x = px + pw - 30.0f;
+    if (snap_x + 76.0f + 4.0f <= close_x) {
+        if (ui_.button("prof_snap", "Snapshot", snap_x, y, 76.0f, 22.0f, false)) {
+            const std::filesystem::path base = !config_.scene_path.empty()
+                ? config_.scene_path.parent_path()
+                : core::crash_reporter_dir();
+            (void)capture_diagnostic_snapshot(base / "stratum_diagnostic.stcrash.json",
+                                              "editor_profiler_snapshot");
+        }
+    }
+    if (ui_.button("prof_close", "X", close_x, y, 22.0f, 22.0f, false)) {
         set_profiler_overlay_visible(false);
     }
     y += 26.0f;
@@ -3431,6 +3490,10 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
     }
 
     ++frame_count_;
+    core::set_crash_breadcrumb_frame(frame_count_);
+    core::set_crash_breadcrumb(
+        core::CrashBreadcrumbField::LastAction,
+        is_in_play_mode() ? std::string_view("editor.play_step") : std::string_view("editor.edit_step"));
     return rres;
 }
 
@@ -3534,6 +3597,11 @@ void EditorApp::shutdown() noexcept {
     runtime_.shutdown();
     asset_db_.clear();
     sync_.reset();
+    if (crash_reporter_owned_) {
+        core::shutdown_crash_reporter();
+        crash_reporter_owned_ = false;
+    }
+    last_diagnostic_snapshot_path_.clear();
 
     undo_stack_.clear();
     undo_stack_.set_locked(false);
