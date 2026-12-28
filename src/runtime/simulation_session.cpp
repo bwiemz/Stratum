@@ -782,6 +782,10 @@ Status SimulationSession::init(const SimulationSessionConfig& config) {
     }
 
     initialized_ = true;
+    if (auto sst = rebuild_scheduler(); !sst) {
+        shutdown();
+        return sst;
+    }
 
     if (!config_.scene_path.empty()) {
         if (auto st = load_scene_transactional(config_.scene_path, SceneTransitionMode::ReplaceWorld); !st) {
@@ -888,6 +892,11 @@ void SimulationSession::shutdown() noexcept {
     }
 
     job_system_.reset();
+    scheduler_.clear();
+    active_step_ = ActiveStepState{};
+    synced_plugin_manager_ptr_ = nullptr;
+    synced_plugin_systems_rev_ = 0ULL;
+    scheduler_built_ = false;
 
     scene_doc_ = scene::SceneDocument{};
     entity_map_ = scene::EntityMap{};
@@ -1253,6 +1262,451 @@ void SimulationSession::mix_headless_audio(float fixed_dt) noexcept {
     }
 }
 
+Status SimulationSession::ensure_scheduler_synced() {
+    const plugin::PluginManager* pm = &plugin_manager();
+    const uint64_t rev = pm->systems_revision();
+    if (!scheduler_built_ || synced_plugin_manager_ptr_ != pm || synced_plugin_systems_rev_ != rev) {
+        return rebuild_scheduler();
+    }
+    return {};
+}
+
+Status SimulationSession::rebuild_scheduler() {
+    ecs::SystemScheduler next;
+    auto reg = [&](ecs::SystemDesc d) -> Status {
+        return next.add_system(std::move(d));
+    };
+
+    const auto plugin_systems = plugin_manager().registered_systems();
+    auto add_plugin_systems_for_phase = [&](ecs::SystemPhase phase,
+                                            bool legacy_only,
+                                            bool scheduled_only) -> Status {
+        for (const plugin::RegisteredPluginSystemInfo& ps : plugin_systems) {
+            if (ps.phase != phase || !ps.fn) continue;
+            if (legacy_only && !ps.exclusive) continue;
+            if (scheduled_only && ps.exclusive) continue;
+
+            ecs::SystemDesc pd{};
+            pd.name = ps.name;
+            pd.phase = ps.phase;
+            pd.read_components = ps.read_components;
+            pd.write_components = ps.write_components;
+            pd.read_resources = ps.read_resources;
+            pd.write_resources = ps.write_resources;
+            pd.component_labels = ps.component_labels;
+            pd.resource_labels = ps.resource_labels;
+            pd.before = ps.before;
+            pd.after = ps.after;
+            pd.main_thread_only = ps.main_thread_only;
+            pd.exclusive = ps.exclusive;
+            StratumPluginSystemFn fn = ps.fn;
+            void* ud = ps.user_data;
+            pd.execute_fn = [this, fn, ud](ecs::SystemContext& ctx) {
+                StratumPluginSystemContext sctx{};
+                sctx.dt = ctx.dt;
+                sctx.sim_time = ctx.sim_time;
+                sctx.fixed_tick = ctx.tick;
+                sctx.entity_count = active_step_.step_entity_count;
+                sctx.runtime_opaque = active_step_.plugin_host;
+                fn(&sctx, ud);
+            };
+            if (auto st = reg(std::move(pd)); !st) {
+                return st;
+            }
+        }
+        return {};
+    };
+
+    // ==================== Phase 0: FixedPrePhysics ====================
+    if (auto st = reg(ecs::SystemBuilder("SequencePlayer", ecs::SystemPhase::FixedPrePhysics)
+            .writes<ecs::TransformComponent>()
+            .write_resource("SequencePlayer")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (sequence_player_.is_active()) {
+                    sequence_player_.step(ctx.dt, world_, entity_map_, false, 1.0f);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("AnimationUpdate", ecs::SystemPhase::FixedPrePhysics)
+            .writes<ecs::SkinnedMeshComponent, ecs::TransformComponent>()
+            .write_resource("AnimationSystem")
+            .after("SequencePlayer")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (anim_) {
+                    anim_->update(world_, ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("ScriptUpdate", ecs::SystemPhase::FixedPrePhysics)
+            .writes<ecs::TransformComponent, ecs::ScriptComponent>()
+            .read_resource("Input")
+            .write_resource("ScriptSystem")
+            .write_resource("PhysicsWorld")
+            .write_resource("AudioSystem")
+            .after("AnimationUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (scripts_) {
+                    scripts_->update(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("AiUpdate", ecs::SystemPhase::FixedPrePhysics)
+            .writes<ecs::AiAgentComponent, ecs::TransformComponent>()
+            .write_resource("AiSystem")
+            .write_resource("PhysicsWorld")
+            .write_resource("CrowdManager")
+            .after("ScriptUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (ai_) {
+                    ai_->update(world_, &physics_, crowd_, ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    // Plugin FixedPrePhysics systems (legacy v1 exclusive systems preserve exact step-2e slot;
+    // scheduled plugin systems with disjoint access sets parallelize automatically!)
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPrePhysics, true, false); !st) return st;
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPrePhysics, false, true); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("EntityDrives", ecs::SystemPhase::FixedPrePhysics)
+            .reads<ecs::RigidBodyDescComponent>()
+            .read_resource("Input")
+            .write_resource("PhysicsWorld")
+            .after("AiUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                if (!pending_drives_.empty() && active_step_.impulses_applied != nullptr) {
+                    for (const auto& d : pending_drives_) {
+                        if (!d.has_force && !d.has_impulse) continue;
+                        auto eit = entity_map_.entities.find(d.entity);
+                        if (eit == entity_map_.entities.end() || !world_.is_alive(eit->second)) continue;
+                        const auto* rb = world_.get<ecs::RigidBodyDescComponent>(eit->second);
+                        if (!rb || rb->body_handle == physics::kInvalidBody) continue;
+                        if (d.has_force) {
+                            physics_.apply_force(rb->body_handle, Vec3(d.force));
+                        }
+                        if (d.has_impulse && !(*active_step_.impulses_applied)) {
+                            physics_.apply_impulse(rb->body_handle, Vec3(d.impulse));
+                        }
+                    }
+                    *active_step_.impulses_applied = true;
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("CharacterControllers", ecs::SystemPhase::FixedPrePhysics)
+            .writes<ecs::CharacterControllerComponent, ecs::TransformComponent>()
+            .write_resource("PhysicsWorld")
+            .after("EntityDrives")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (config_.auto_step_character_controllers) {
+                    step_managed_character_controllers(ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("HostFixedUpdate", ecs::SystemPhase::FixedPrePhysics)
+            .write_resource("PhysicsWorld")
+            .write_resource("HostCallbacks")
+            .after("CharacterControllers")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (active_step_.cbs && active_step_.cbs->on_fixed_update) {
+                    active_step_.cbs->on_fixed_update(ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("PhysicsSyncFromEcs", ecs::SystemPhase::FixedPrePhysics)
+            .reads<ecs::TransformComponent, ecs::RigidBodyDescComponent, ecs::ColliderDescComponent>()
+            .write_resource("PhysicsWorld")
+            .after("HostFixedUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                physics_.sync_from_ecs(world_);
+            }).build()); !st) return st;
+
+    // ==================== Phase 1: FixedPhysics ====================
+    if (auto st = reg(ecs::SystemBuilder("PhysicsSyncToEcs", ecs::SystemPhase::FixedPhysics)
+            .writes<ecs::TransformComponent, ecs::RigidBodyDescComponent>()
+            .read_resource("PhysicsWorld")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                physics_.sync_to_ecs(world_);
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("ScriptContactEvents", ecs::SystemPhase::FixedPhysics)
+            .writes<ecs::TransformComponent, ecs::ScriptComponent>()
+            .read_resource("PhysicsWorld")
+            .write_resource("ScriptSystem")
+            .write_resource("AudioSystem")
+            .after("PhysicsSyncToEcs")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (!scripts_) return;
+                auto dispatch_ev = [&](const physics::ContactEvent& ev) {
+                    if (ev.type != physics::ContactEventType::Enter) return;
+                    if (ev.is_trigger) {
+                        if (ev.entity_a.is_valid()) {
+                            scripts_->dispatch_trigger_enter(
+                                world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
+                                ev.entity_a, ev.entity_b, ctx.dt);
+                        }
+                        if (ev.entity_b.is_valid()) {
+                            scripts_->dispatch_trigger_enter(
+                                world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
+                                ev.entity_b, ev.entity_a, ctx.dt);
+                        }
+                    } else {
+                        if (ev.entity_a.is_valid()) {
+                            scripts_->dispatch_collision(
+                                world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
+                                ev.entity_a, ev.entity_b, ev.impulse, ctx.dt);
+                        }
+                        if (ev.entity_b.is_valid()) {
+                            scripts_->dispatch_collision(
+                                world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
+                                ev.entity_b, ev.entity_a, ev.impulse, ctx.dt);
+                        }
+                    }
+                };
+                for (const physics::ContactEvent& ev : physics_.last_step_events()) {
+                    dispatch_ev(ev);
+                }
+                if (config_.auto_step_character_controllers && !controllers_.empty()) {
+                    std::vector<std::string> cc_names;
+                    cc_names.reserve(controllers_.size());
+                    for (const auto& [name, _] : controllers_) cc_names.push_back(name);
+                    std::sort(cc_names.begin(), cc_names.end());
+                    for (const std::string& cname : cc_names) {
+                        const auto& cc = controllers_.at(cname);
+                        if (cc.proxy_body() != physics::kInvalidBody && physics_.is_valid_body(cc.proxy_body())) {
+                            continue;
+                        }
+                        for (const physics::ContactEvent& ev : cc.last_trigger_events()) {
+                            dispatch_ev(ev);
+                        }
+                    }
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("HostPostPhysics", ecs::SystemPhase::FixedPhysics)
+            .write_resource("HostCallbacks")
+            .write_resource("PhysicsWorld")
+            .after("ScriptContactEvents")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (active_step_.cbs && active_step_.cbs->on_post_physics) {
+                    active_step_.cbs->on_post_physics(ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPhysics, false, false); !st) return st;
+
+    // ==================== Phase 2: FixedPostPhysics ====================
+    if (auto st = reg(ecs::SystemBuilder("TransformPropagation", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::HierarchyComponent>()
+            .writes<ecs::TransformComponent>()
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                ecs::propagate_transforms(world_);
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("AnimationPostPhysicsRefresh", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent>()
+            .writes<ecs::SkinnedMeshComponent>()
+            .write_resource("AnimationSystem")
+            .after("TransformPropagation")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                if (anim_) {
+                    anim_->refresh_ik_and_skin_matrices(world_);
+                }
+            }).build()); !st) return st;
+
+    // Parallel Wave in FixedPostPhysics: ClothSim || HairSim || ParticleSim
+    // All three read immutable post-propagation Transforms/Hierarchy/Skeletons and mutate disjoint targets!
+    if (auto st = reg(ecs::SystemBuilder("ClothSim", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent, ecs::HierarchyComponent, ecs::NameComponent, ecs::SkinnedMeshComponent>()
+            .writes<ecs::ClothComponent>()
+            .read_resource("PhysicsWorld")
+            .read_resource("AnimationSystem")
+            .after("AnimationPostPhysicsRefresh")
+            .main_thread_only(false)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (config_.enable_cloth_hair) {
+                    physics::step_world_cloth(world_, &physics_, ctx.dt,
+                                              Vec3(scene_doc_.settings.gravity),
+                                              active_step_.cloth_bone_lookup,
+                                              active_step_.cloth_bone_index_lookup);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("HairSim", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent, ecs::HierarchyComponent, ecs::NameComponent, ecs::SkinnedMeshComponent>()
+            .writes<ecs::HairComponent>()
+            .read_resource("AnimationSystem")
+            .after("AnimationPostPhysicsRefresh")
+            .main_thread_only(false)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (config_.enable_cloth_hair) {
+                    physics::step_world_hair(world_, ctx.dt,
+                                             Vec3(scene_doc_.settings.gravity),
+                                             active_step_.cloth_bone_lookup,
+                                             active_step_.cloth_bone_index_lookup);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("ParticleSim", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent, ecs::HierarchyComponent, ecs::NameComponent, ecs::ParticleEmitterComponent>()
+            .write_resource("ParticleSystem")
+            .after("AnimationPostPhysicsRefresh")
+            .main_thread_only(false)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (config_.enable_particles) {
+                    particles_.step(world_, ctx.dt, Vec3(scene_doc_.settings.gravity));
+                }
+            }).build()); !st) return st;
+
+    // CrowdUpdate writes TransformComponent -> scheduler automatically serializes AFTER parallel Cloth/Hair/Particle wave!
+    if (auto st = reg(ecs::SystemBuilder("CrowdUpdate", ecs::SystemPhase::FixedPostPhysics)
+            .writes<ecs::NavAgentComponent, ecs::TransformComponent>()
+            .write_resource("CrowdManager")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (crowd_ && config_.auto_step_crowd) {
+                    crowd_->update(ctx.dt);
+                    crowd_->sync_to_ecs(world_);
+                }
+            }).build()); !st) return st;
+
+    // AudioUpdate reads TransformComponent -> scheduler automatically serializes AFTER CrowdUpdate!
+    if (auto st = reg(ecs::SystemBuilder("AudioUpdate", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent, ecs::NameComponent>()
+            .writes<ecs::AudioSourceComponent>()
+            .write_resource("AudioSystem")
+            .write_resource("AiSystem")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (audio_ && audio_->is_initialized()) {
+                    audio_->update(world_, ctx.dt);
+                    if (audio_->is_headless()) {
+                        mix_headless_audio(ctx.dt);
+                    }
+                }
+            }).build()); !st) return st;
+
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPostPhysics, false, false); !st) return st;
+
+    // ==================== Phase 3: VariableUpdate ====================
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::VariableUpdate, true, false); !st) return st;
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::VariableUpdate, false, true); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("HostVariableUpdate", ecs::SystemPhase::VariableUpdate)
+            .write_resource("HostCallbacks")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (active_step_.cbs && active_step_.cbs->on_variable_update) {
+                    active_step_.cbs->on_variable_update(ctx.dt, clock_.interpolation_alpha());
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("WorldStreamerUpdate", ecs::SystemPhase::VariableUpdate)
+            .reads<ecs::TransformComponent, ecs::CameraComponent>()
+            .write_resource("WorldStreamer")
+            .after("HostVariableUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                if (streamer_ && streamer_->is_initialized()) {
+                    if (streamer_->sources().empty()) {
+                        Vec3 cam_pos = Vec3::zero();
+                        bool found_cam = false;
+                        world_.each<ecs::TransformComponent, ecs::CameraComponent>(
+                            [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::CameraComponent& cam) {
+                                if (!found_cam || cam.primary) {
+                                    cam_pos = Vec3(tf.position);
+                                    found_cam = true;
+                                }
+                            });
+                        if (found_cam) {
+                            streamer_->set_primary_source(cam_pos);
+                        }
+                    }
+                    if (auto sst = streamer_->update(); !sst) {
+                        if (active_step_.out_error && !active_step_.out_error->has_value()) {
+                            *active_step_.out_error = sst.error();
+                        }
+                    }
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("UiUpdate", ecs::SystemPhase::VariableUpdate)
+            .read_resource("Input")
+            .write_resource("UiContext")
+            .after("WorldStreamerUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (ui_ && ui_->is_initialized()) {
+                    const uint32_t ui_w = (active_step_.cbs && active_step_.cbs->ui_width > 0u)
+                        ? active_step_.cbs->ui_width
+                        : std::max(1u, config_.ui_width);
+                    const uint32_t ui_h = (active_step_.cbs && active_step_.cbs->ui_height > 0u)
+                        ? active_step_.cbs->ui_height
+                        : std::max(1u, config_.ui_height);
+                    ui_->update(input_, ui_w, ui_h, active_step_.vis_dt, ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    // ==================== Phase 4: RenderPrep ====================
+    if (auto st = reg(ecs::SystemBuilder("AnimationRenderPrep", ecs::SystemPhase::RenderPrep)
+            .reads<ecs::TransformComponent>()
+            .writes<ecs::SkinnedMeshComponent>()
+            .write_resource("AnimationSystem")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                if (anim_ && active_step_.fixed_ticks_executed == 0u) {
+                    anim_->refresh_ik_and_skin_matrices(world_);
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("TransformRenderPrep", ecs::SystemPhase::RenderPrep)
+            .reads<ecs::HierarchyComponent>()
+            .writes<ecs::TransformComponent>()
+            .after("AnimationRenderPrep")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                ecs::propagate_transforms(world_);
+            }).build()); !st) return st;
+
+    if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::RenderPrep, false, false); !st) return st;
+
+    auto compiled = next.build_schedule();
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    scheduler_ = std::move(next);
+    synced_plugin_manager_ptr_ = &plugin_manager();
+    synced_plugin_systems_rev_ = synced_plugin_manager_ptr_->systems_revision();
+    scheduler_built_ = true;
+    return {};
+}
+
+ecs::SystemScheduleReport SimulationSession::schedule_report() const {
+    return scheduler_.schedule_report();
+}
+
+ecs::SystemScheduleReport SimulationSession::build_canonical_schedule_report(
+    const plugin::PluginManager* plugins) {
+    SimulationSession temp;
+    temp.set_external_plugin_manager(const_cast<plugin::PluginManager*>(plugins));
+    if (auto st = temp.rebuild_scheduler(); st) {
+        return temp.schedule_report();
+    }
+    return ecs::SystemScheduleReport{};
+}
+
 void SimulationSession::execute_fixed_substep(float fixed_dt,
                                               uint32_t substep_index,
                                               bool& impulses_applied,
@@ -1263,9 +1717,15 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         return;
     }
     STRATUM_PROFILE_CAT("SimulationSession::FixedStep", "runtime");
+    if (auto sync_st = ensure_scheduler_synced(); !sync_st) {
+        out_error = sync_st.error();
+        return;
+    }
+
     active_fixed_substep_index_ = substep_index;
     input_buffer_.begin_fixed_step(fixed_dt);
     const uint64_t tick = clock_.fixed_tick();
+    const double sim_time = clock_.sim_time();
 
     // 1. ReplayInput
     if (replay_player_ && replay_player_->is_loaded()) {
@@ -1274,170 +1734,70 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         replay_recorder_->record_tick_input(tick, input_buffer_);
     }
 
-    physics::BoneMatrixLookupFn cloth_bone_lookup;
-    physics::BoneIndexLookupFn cloth_bone_index_lookup;
+    active_step_.cbs = &cbs;
+    active_step_.plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
+    active_step_.impulses_applied = &impulses_applied;
+    active_step_.out_error = &out_error;
+    active_step_.out_stats = &out_stats;
+    active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
     if (anim_) {
-        cloth_bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
+        active_step_.cloth_bone_lookup = [this](ecs::Entity sk, std::vector<Mat4>& out_m) {
             return anim_->compute_entity_joint_world_matrices(sk, world_, out_m);
         };
-        cloth_bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
+        active_step_.cloth_bone_index_lookup = [this](ecs::Entity sk, std::string_view jn) {
             return anim_->find_entity_joint_index(sk, jn);
         };
+    } else {
+        active_step_.cloth_bone_lookup = nullptr;
+        active_step_.cloth_bone_index_lookup = nullptr;
     }
 
-    void* const plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
-
-    // 2. Fixed-step simulation callback + PhysicsWorld integration
+    // 2. FixedPrePhysics (inside PhysicsWorld fixed-step guard) + PhysicsWorld solver integration
     physics_.step_fixed_with_callback(fixed_dt, [&](float step_dt) {
-        // 2a. SequencePlayer
-        if (sequence_player_.is_active()) {
-            sequence_player_.step(step_dt, world_, entity_map_, false, 1.0f);
+        if (auto st = scheduler_.run_phase(ecs::SystemPhase::FixedPrePhysics,
+                                           world_, step_dt, job_system_.get(), sim_time, tick); !st) {
+            out_error = st.error();
         }
-        // 2b. AnimationSystemCpu (clips, state machines, layers, AnimGraph, IK, root motion, events)
-        if (anim_) {
-            anim_->update(world_, step_dt);
-        }
-        // 2c. ScriptSystem (VM + Blueprints + native modules)
-        if (scripts_) {
-            scripts_->update(world_, physics_, input_buffer_.fixed_step_input(), audio_.get(), step_dt);
-        }
-        // 2d. AiSystem (Behavior Trees + perception + blackboard)
-        if (ai_) {
-            ai_->update(world_, &physics_, crowd_, step_dt);
-        }
-        // 2e. PluginManager fixed update
-        if (plugin_manager().plugin_count() > 0u) {
-            plugin_manager().tick_systems(
-                STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
-                step_dt,
-                clock_.sim_time(),
-                tick,
-                static_cast<uint32_t>(world_.alive_count()),
-                plugin_host);
-        }
-        // 2f. Explicit entity drives (forces & one-shot impulses on rigid bodies)
-        if (!pending_drives_.empty()) {
-            for (const auto& d : pending_drives_) {
-                if (!d.has_force && !d.has_impulse) continue;
-                auto eit = entity_map_.entities.find(d.entity);
-                if (eit == entity_map_.entities.end() || !world_.is_alive(eit->second)) continue;
-                const auto* rb = world_.get<ecs::RigidBodyDescComponent>(eit->second);
-                if (!rb || rb->body_handle == physics::kInvalidBody) continue;
-                if (d.has_force) {
-                    physics_.apply_force(rb->body_handle, Vec3(d.force));
-                }
-                if (d.has_impulse && !impulses_applied) {
-                    physics_.apply_impulse(rb->body_handle, Vec3(d.impulse));
-                }
-            }
-            impulses_applied = true;
-        }
-        // 2g. Managed CharacterControllers (when auto_step_character_controllers is active)
-        if (config_.auto_step_character_controllers) {
-            step_managed_character_controllers(step_dt);
-        }
-        // 2h. Optional host hook (EngineRuntime::hooks_.on_fixed_update)
-        if (cbs.on_fixed_update) {
-            cbs.on_fixed_update(step_dt);
-        }
-        // 2i. Sync ECS -> PhysicsWorld before solver integration
-        physics_.sync_from_ecs(world_);
     });
 
-    // 3. Sync PhysicsWorld -> ECS
-    physics_.sync_to_ecs(world_);
-
-    // 4. Dispatch Contact & Trigger Enter events to ScriptSystem (from PhysicsWorld & managed CCs)
-    if (scripts_) {
-        auto dispatch_ev = [&](const physics::ContactEvent& ev) {
-            if (ev.type != physics::ContactEventType::Enter) return;
-            if (ev.is_trigger) {
-                if (ev.entity_a.is_valid()) {
-                    scripts_->dispatch_trigger_enter(
-                        world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
-                        ev.entity_a, ev.entity_b, fixed_dt);
-                }
-                if (ev.entity_b.is_valid()) {
-                    scripts_->dispatch_trigger_enter(
-                        world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
-                        ev.entity_b, ev.entity_a, fixed_dt);
-                }
-            } else {
-                if (ev.entity_a.is_valid()) {
-                    scripts_->dispatch_collision(
-                        world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
-                        ev.entity_a, ev.entity_b, ev.impulse, fixed_dt);
-                }
-                if (ev.entity_b.is_valid()) {
-                    scripts_->dispatch_collision(
-                        world_, physics_, input_buffer_.fixed_step_input(), audio_.get(),
-                        ev.entity_b, ev.entity_a, ev.impulse, fixed_dt);
-                }
-            }
-        };
-        for (const physics::ContactEvent& ev : physics_.last_step_events()) {
-            dispatch_ev(ev);
+    // 3. FixedPhysics (PhysicsSyncToEcs -> ScriptContactEvents -> HostPostPhysics)
+    if (!out_error.has_value()) {
+        active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
+        if (auto st = scheduler_.run_phase(ecs::SystemPhase::FixedPhysics,
+                                           world_, fixed_dt, job_system_.get(), sim_time, tick); !st) {
+            out_error = st.error();
         }
-        if (config_.auto_step_character_controllers && !controllers_.empty()) {
-            std::vector<std::string> cc_names;
-            cc_names.reserve(controllers_.size());
-            for (const auto& [name, _] : controllers_) cc_names.push_back(name);
-            std::sort(cc_names.begin(), cc_names.end());
-            for (const std::string& cname : cc_names) {
-                const auto& cc = controllers_.at(cname);
-                // Proxy-body CCs already appear in physics_.last_step_events(); only dispatch
-                // non-proxy CCs here so on_trigger_enter fires exactly once per trigger pair.
-                if (cc.proxy_body() != physics::kInvalidBody && physics_.is_valid_body(cc.proxy_body())) {
-                    continue;
-                }
-                for (const physics::ContactEvent& ev : cc.last_trigger_events()) {
-                    dispatch_ev(ev);
-                }
+    }
+
+    // 4. FixedPostPhysics (TransformPropagation -> AnimationRefresh -> [Cloth || Hair || Particles] -> Crowd -> Audio)
+    if (!out_error.has_value()) {
+        active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
+        if (auto st = scheduler_.run_phase(ecs::SystemPhase::FixedPostPhysics,
+                                           world_, fixed_dt, job_system_.get(), sim_time, tick); !st) {
+            out_error = st.error();
+        } else {
+            if (config_.enable_cloth_hair) {
+                ++out_stats.cloth_hair_ticks;
+            }
+            if (config_.enable_particles) {
+                ++out_stats.particle_ticks;
             }
         }
     }
 
-    // 5. Optional host post-physics hook (EngineRuntime::hooks_.on_post_physics)
-    if (cbs.on_post_physics) {
-        cbs.on_post_physics(fixed_dt);
+    active_step_.cbs = nullptr;
+    active_step_.impulses_applied = nullptr;
+    active_step_.out_error = nullptr;
+    active_step_.out_stats = nullptr;
+    active_step_.cloth_bone_lookup = nullptr;
+    active_step_.cloth_bone_index_lookup = nullptr;
+
+    if (out_error.has_value()) {
+        input_buffer_.end_fixed_step();
+        return;
     }
 
-    // 6. Propagate transforms + post-physics IK & skin matrix refresh
-    ecs::propagate_transforms(world_);
-    if (anim_) {
-        anim_->refresh_ik_and_skin_matrices(world_);
-    }
-
-    // 7. Cloth & Hair CPU XPBD simulation
-    if (config_.enable_cloth_hair) {
-        physics::step_world_cloth(world_, &physics_, fixed_dt, Vec3(scene_doc_.settings.gravity),
-                                  cloth_bone_lookup, cloth_bone_index_lookup);
-        physics::step_world_hair(world_, fixed_dt, Vec3(scene_doc_.settings.gravity),
-                                 cloth_bone_lookup, cloth_bone_index_lookup);
-        ++out_stats.cloth_hair_ticks;
-    }
-
-    // 8. ParticleSystemCpu
-    if (config_.enable_particles) {
-        particles_.step(world_, fixed_dt, Vec3(scene_doc_.settings.gravity));
-        ++out_stats.particle_ticks;
-    }
-
-    // 9. Optional automatic Nav / CrowdManager stepping
-    if (crowd_ && config_.auto_step_crowd) {
-        crowd_->update(fixed_dt);
-        crowd_->sync_to_ecs(world_);
-    }
-
-    // 10. AudioSystem (ECS listener/source sync + AI hearing sound stimuli + headless mix)
-    if (audio_ && audio_->is_initialized()) {
-        audio_->update(world_, fixed_dt);
-        if (audio_->is_headless()) {
-            mix_headless_audio(fixed_dt);
-        }
-    }
-
-    // 11. ReplayCheckpointRecord / ReplayCheckpointVerify
+    // 5. ReplayCheckpointRecord / ReplayCheckpointVerify
     if (replay_recorder_ && replay_recorder_->is_recording()) {
         replay_recorder_->record_checkpoint_if_due(tick, simulation_state_hash_context());
     }
@@ -1461,47 +1821,38 @@ Status SimulationSession::run_variable_update(float raw_dt,
                                               float vis_dt,
                                               const SimulationStepCallbacks& cbs,
                                               uint32_t fixed_ticks_executed) {
-    void* const plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
-    if (plugin_manager().plugin_count() > 0u) {
-        plugin_manager().tick_systems(
-            STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE,
-            raw_dt,
-            clock_.sim_time(),
-            clock_.fixed_tick(),
-            static_cast<uint32_t>(world_.alive_count()),
-            plugin_host);
+    if (auto sync_st = ensure_scheduler_synced(); !sync_st) {
+        return sync_st;
     }
-    if (cbs.on_variable_update) {
-        cbs.on_variable_update(raw_dt, clock_.interpolation_alpha());
+
+    std::optional<Error> var_error;
+    active_step_.cbs = &cbs;
+    active_step_.plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
+    active_step_.out_error = &var_error;
+    active_step_.vis_dt = vis_dt;
+    active_step_.fixed_ticks_executed = fixed_ticks_executed;
+    active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
+
+    const double sim_time = clock_.sim_time();
+    const uint64_t tick = clock_.fixed_tick();
+
+    Status st = scheduler_.run_phase(ecs::SystemPhase::VariableUpdate,
+                                     world_, raw_dt, job_system_.get(), sim_time, tick);
+    if (st && !var_error.has_value()) {
+        active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
+        st = scheduler_.run_phase(ecs::SystemPhase::RenderPrep,
+                                  world_, raw_dt, job_system_.get(), sim_time, tick);
     }
-    if (streamer_ && streamer_->is_initialized()) {
-        if (streamer_->sources().empty()) {
-            Vec3 cam_pos = Vec3::zero();
-            bool found_cam = false;
-            world_.each<ecs::TransformComponent, ecs::CameraComponent>(
-                [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::CameraComponent& cam) {
-                    if (!found_cam || cam.primary) {
-                        cam_pos = Vec3(tf.position);
-                        found_cam = true;
-                    }
-                });
-            if (found_cam) {
-                streamer_->set_primary_source(cam_pos);
-            }
-        }
-        if (auto sst = streamer_->update(); !sst) {
-            return sst;
-        }
+
+    active_step_.cbs = nullptr;
+    active_step_.out_error = nullptr;
+
+    if (!st) {
+        return st;
     }
-    if (ui_ && ui_->is_initialized()) {
-        const uint32_t ui_w = (cbs.ui_width > 0u) ? cbs.ui_width : std::max(1u, config_.ui_width);
-        const uint32_t ui_h = (cbs.ui_height > 0u) ? cbs.ui_height : std::max(1u, config_.ui_height);
-        ui_->update(input_, ui_w, ui_h, vis_dt, raw_dt);
+    if (var_error.has_value()) {
+        return std::unexpected(std::move(*var_error));
     }
-    if (anim_ && fixed_ticks_executed == 0u) {
-        anim_->refresh_ik_and_skin_matrices(world_);
-    }
-    ecs::propagate_transforms(world_);
     return {};
 }
 
@@ -2212,22 +2563,58 @@ void SimulationSession::detach_world_partition() noexcept {
 
 Result<plugin::LoadedPluginInfo> SimulationSession::load_plugin(const std::filesystem::path& library_path) {
     auto res = plugin_manager().load_plugin(library_path);
-    if (res && ai_) {
-        plugin_manager().attach_bt_registry(&ai_->leaf_registry());
+    if (res) {
+        if (ai_) {
+            plugin_manager().attach_bt_registry(&ai_->leaf_registry());
+        }
+        if (initialized_) {
+            if (auto sst = rebuild_scheduler(); !sst) {
+                (void)plugin_manager().unload_plugin(res->name);
+                (void)rebuild_scheduler();
+                return std::unexpected(sst.error());
+            }
+        }
     }
     return res;
 }
 
 Status SimulationSession::unload_plugin(std::string_view plugin_name) {
-    return plugin_manager().unload_plugin(plugin_name);
+    auto st = plugin_manager().unload_plugin(plugin_name);
+    if (st && initialized_) {
+        (void)rebuild_scheduler();
+    }
+    return st;
 }
 
 Result<plugin::LoadedPluginInfo> SimulationSession::reload_plugin(
     std::string_view plugin_name,
     const std::filesystem::path& new_library_path) {
+    const auto prev_info = plugin_manager().find_plugin(plugin_name);
     auto res = plugin_manager().reload_plugin(plugin_name, new_library_path);
-    if (res && ai_) {
-        plugin_manager().attach_bt_registry(&ai_->leaf_registry());
+    if (res) {
+        if (ai_) {
+            plugin_manager().attach_bt_registry(&ai_->leaf_registry());
+        }
+        if (initialized_) {
+            if (auto sst = rebuild_scheduler(); !sst) {
+                bool restored = false;
+                if (prev_info && !prev_info->source_path.empty() &&
+                    prev_info->source_path != res->source_path) {
+                    if (auto restore_res = plugin_manager().reload_plugin(res->name, prev_info->source_path);
+                        restore_res) {
+                        if (ai_) {
+                            plugin_manager().attach_bt_registry(&ai_->leaf_registry());
+                        }
+                        restored = rebuild_scheduler().has_value();
+                    }
+                }
+                if (!restored) {
+                    (void)plugin_manager().unload_plugin(res->name);
+                    (void)rebuild_scheduler();
+                }
+                return std::unexpected(sst.error());
+            }
+        }
     }
     return res;
 }

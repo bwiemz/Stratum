@@ -9,6 +9,7 @@
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/test/test_harness.hpp"
@@ -574,6 +575,7 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
                 STRATUM_EXPECT_TRUE(rep->find("post_load_all_rejected")->bool_val);
                 STRATUM_EXPECT_TRUE(rep->find("invalid_refl_ranges_rejected")->bool_val);
                 STRATUM_EXPECT_TRUE(rep->find("invalid_refl_defaults_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("invalid_sched_sys_rejected")->bool_val);
                 STRATUM_EXPECT_EQ(static_cast<uint64_t>(rep->find("tick_count")->number_val), 1ULL);
             }
             // Rank 11 hardening: verify natural C ABI alignment in build_plugin_component_type_from_schema()
@@ -819,12 +821,117 @@ STRATUM_TEST(rank11_plugin_reflection_mirroring_and_unload_cleanup) {
                 STRATUM_EXPECT_TRUE(got.has_value() && std::abs(got->as_float() - 4.5f) < 1e-5f);
             }
 
+            // Verify legacy v1 SamplePlugin systems safely default to main_thread_only + exclusive!
+            const auto psys = pm.registered_systems();
+            STRATUM_EXPECT_TRUE(psys.size() >= 1u);
+            for (const auto& s : psys) {
+                STRATUM_EXPECT_TRUE(s.main_thread_only);
+                STRATUM_EXPECT_TRUE(s.exclusive);
+            }
+
             // Unload cleanly unregisters from TypeRegistry with 0 stale pointers
             STRATUM_EXPECT_TRUE(pm.unload_plugin("SamplePlugin").has_value());
             STRATUM_EXPECT_FALSE(reg.has_type("CitadelPluginBeacon"));
+            STRATUM_EXPECT_TRUE(pm.registered_systems().empty());
         }
     }
 
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank12_simulation_session_plugin_reload_scheduler_rollback) {
+#if !defined(_WIN32)
+    bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    under_sanitizer = true;
+#endif
+#endif
+    if (!under_sanitizer) {
+        TempDir tmp("r12_reload_rollback");
+        const fs::path compiler = !core::os_find_executable("c++").empty()
+            ? core::os_find_executable("c++")
+            : core::os_find_executable("g++");
+        if (!compiler.empty()) {
+            const fs::path bad_cpp = tmp.path / "bad_sched_plugin.cpp";
+            {
+                std::ofstream ofs(bad_cpp);
+                ofs << R"cpp(
+#include "stratum/plugin/plugin_abi.hpp"
+namespace {
+void noop_sys(const StratumPluginSystemContext*, void*) {}
+int32_t bad_on_load(const StratumPluginHost* host, StratumPluginContext* ctx) {
+    if (!host || !host->register_scheduled_system) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    const char* missing_after[1] = {"NonExistentEngineSystem"};
+    StratumPluginSystemScheduleDesc sd{};
+    sd.struct_size = static_cast<uint32_t>(sizeof(sd));
+    sd.name = "bad_reload_sched_sys";
+    sd.phase = STRATUM_PLUGIN_SCHED_FIXED_PRE_PHYSICS;
+    sd.fn = &noop_sys;
+    sd.after = missing_after;
+    sd.after_count = 1u;
+    return host->register_scheduled_system(ctx, &sd);
+}
+void bad_on_unload(StratumPluginContext*) {}
+const StratumPluginDesc kDesc{
+    STRATUM_PLUGIN_API_VERSION, "SamplePlugin", "9.9.9", &bad_on_load, &bad_on_unload
+};
+}
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void);
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void) {
+    return &kDesc;
+}
+)cpp";
+            }
+            const fs::path bad_so = tmp.path / ("libbad_sched" + std::string(core::os_shared_library_extension()));
+            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
+            std::string comp_out;
+            auto rc = core::os_run_process(compiler, {
+                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-I" + inc_dir.string(),
+                bad_cpp.string(),
+                "-o", bad_so.string()
+            }, &comp_out);
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            if (rc && *rc == 0) {
+                runtime::SimulationSession sess;
+                runtime::SimulationSessionConfig cfg{};
+                cfg.headless_audio = true;
+                cfg.enable_audio = false;
+                STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+                // 1. Direct load_plugin of broken-schedule plugin fails and leaves scheduler clean
+                auto bad_load = sess.load_plugin(bad_so);
+                STRATUM_EXPECT_FALSE(bad_load.has_value());
+                STRATUM_EXPECT_EQ(bad_load.error().code, ErrorCode::ValidationError);
+                STRATUM_EXPECT_EQ(sess.plugin_manager().plugin_count(), 0u);
+                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+
+                // 2. Load valid SamplePlugin, then reload_plugin with broken-schedule plugin -> rolls back!
+                auto good_load = sess.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+                STRATUM_EXPECT_TRUE(good_load.has_value());
+                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+
+                auto bad_reload = sess.reload_plugin("SamplePlugin", bad_so);
+                STRATUM_EXPECT_FALSE(bad_reload.has_value());
+                STRATUM_EXPECT_EQ(bad_reload.error().code, ErrorCode::ValidationError);
+
+                // Verify previous valid SamplePlugin was restored and simulation keeps stepping cleanly!
+                auto restored = sess.plugin_manager().find_plugin("SamplePlugin");
+                STRATUM_EXPECT_TRUE(restored.has_value());
+                if (restored) {
+                    STRATUM_EXPECT_EQ(restored->source_path, fs::path(STRATUM_SAMPLE_PLUGIN_PATH));
+                }
+                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+
+                sess.shutdown();
+            }
+        }
+    }
+#endif
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

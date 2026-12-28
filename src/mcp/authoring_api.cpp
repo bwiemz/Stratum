@@ -3057,7 +3057,9 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_physics", make_schema_prop("boolean", "Include physics stats and contact/trigger events (default true)"));
         p.set("include_ui", make_schema_prop("boolean", "Include runtime UI tree & draw stats (default true)"));
         p.set("include_memory", make_schema_prop("boolean", "Include MemoryTracker per-tag bytes (default true)"));
-        defs.push_back({"runtime.inspect", "Inspect live ECS transforms/velocities/components, physics events, UI state, and MemoryTracker bytes", make_tool_schema(std::move(p))});
+        p.set("include_scheduler", make_schema_prop("boolean", "Include ECS SystemScheduler DAG phases, parallel waves, access sets, and timings (default true)"));
+        p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
+        defs.push_back({"runtime.inspect", "Inspect live ECS transforms/velocities/components, scheduler DAG, physics events, UI state, and MemoryTracker bytes", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -3096,8 +3098,9 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("height", make_schema_prop("integer", "GPU profile render height (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active"));
         p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
+        p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
         p.set("export_chrome_trace_path", make_schema_prop("string", "Optional path to export Perfetto/Chrome Trace JSON (.json)"));
-        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
+        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -4424,10 +4427,14 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
     bool include_physics = true;
     bool include_ui = true;
     bool include_memory = true;
+    bool include_scheduler = true;
+    bool include_scheduler_dot = false;
     (void)try_get_str(args.find("entity"), entity_filter);
     (void)try_get_bool(args.find("include_physics"), include_physics);
     (void)try_get_bool(args.find("include_ui"), include_ui);
     (void)try_get_bool(args.find("include_memory"), include_memory);
+    (void)try_get_bool(args.find("include_scheduler"), include_scheduler);
+    (void)try_get_bool(args.find("include_scheduler_dot"), include_scheduler_dot);
 
     const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
     const physics::PhysicsWorld& phys = play_.active ? play_.session.physics() : edit_physics_;
@@ -4795,6 +4802,19 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         pj.set("names", std::move(pnames));
         pj.set("tools", std::move(ptools));
         out.set("plugins", std::move(pj));
+    }
+
+    if (include_scheduler) {
+        const ecs::SystemScheduleReport srep = play_.active
+            ? play_.session.schedule_report()
+            : runtime::SimulationSession::build_canonical_schedule_report(plugin_manager_);
+        if (auto parsed_sched = scene::parse_json(srep.to_json())) {
+            JsonValue sj = std::move(*parsed_sched);
+            if (include_scheduler_dot) {
+                sj.set("dot", srep.to_dot());
+            }
+            out.set("scheduler", std::move(sj));
+        }
     }
 
     return out;
@@ -5303,12 +5323,14 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     uint32_t height = 480u;
     bool nextgen = false;
     bool include_gpu = true;
+    bool include_scheduler_dot = false;
     std::string export_trace_path_str;
     (void)try_get_u32(args.find("frames"), frames);
     (void)try_get_u32(args.find("width"), width);
     (void)try_get_u32(args.find("height"), height);
     (void)try_get_bool(args.find("nextgen"), nextgen);
     (void)try_get_bool(args.find("include_gpu"), include_gpu);
+    (void)try_get_bool(args.find("include_scheduler_dot"), include_scheduler_dot);
     if (const auto* tp = args.find("export_chrome_trace_path")) {
         if (!try_get_str(tp, export_trace_path_str) || export_trace_path_str.empty()) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument,
@@ -5454,6 +5476,19 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     proc.set("peak_rss_bytes", pm.peak_rss_bytes);
     proc.set("virtual_bytes", pm.virtual_bytes);
     out.set("process", std::move(proc));
+
+    {
+        const ecs::SystemScheduleReport srep = play_.active
+            ? play_.session.schedule_report()
+            : runtime::SimulationSession::build_canonical_schedule_report(plugin_manager_);
+        if (auto parsed_sched = scene::parse_json(srep.to_json())) {
+            JsonValue sj = std::move(*parsed_sched);
+            if (include_scheduler_dot) {
+                sj.set("dot", srep.to_dot());
+            }
+            out.set("scheduler", std::move(sj));
+        }
+    }
 
     return out;
 }

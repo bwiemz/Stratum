@@ -2179,9 +2179,126 @@ STRATUM_TEST(rank11_scene_entity_no_silent_noop_and_unsupported_rejection) {
                     }
                 }
             }
-            STRATUM_EXPECT_TRUE(saw_visible_writable);
-            STRATUM_EXPECT_TRUE(saw_cast_shadows_non_writable);
+        STRATUM_EXPECT_TRUE(saw_visible_writable);
+        STRATUM_EXPECT_TRUE(saw_cast_shadows_non_writable);
         }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank12_mcp_scheduler_introspection_and_play_execution) {
+    {
+        TempDir tmp("mcp_r12_sched");
+        const fs::path sp = tmp.path / "sched.stscene";
+        {
+            std::ofstream ofs(sp);
+            ofs << R"stscene(scene "SchedulerMcpTest" {
+  version: 2
+  camera "Main" { pos: [0, 2, 6], look_at: [0, 0, 0], fov: 60, primary: true }
+  entity "Cube" {
+    pos: [0, 2, 0], mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5] }
+    particle_emitter: { seed: 7, max_particles: 32, spawn_rate: 12.0 }
+  }
+}
+)stscene";
+        }
+
+        plugin::PluginManager pm;
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+        if (fs::exists(STRATUM_AETHER_PLUGIN_PATH)) {
+            STRATUM_EXPECT_TRUE(pm.load_plugin(STRATUM_AETHER_PLUGIN_PATH).has_value());
+        }
+#endif
+
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = sp;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+        if (pm.plugin_count() > 0u) {
+            sess.set_plugin_manager(&pm);
+        }
+
+        // 1. Edit-mode runtime.inspect exposes canonical scheduler DAG + Graphviz DOT
+        auto edit_insp = sess.call_tool("runtime.inspect", parse_ok(R"({"include_scheduler": true, "include_scheduler_dot": true})"));
+        STRATUM_EXPECT_TRUE(edit_insp.has_value());
+        if (edit_insp) {
+            const auto* sched = edit_insp->find("scheduler");
+            STRATUM_EXPECT_TRUE(sched != nullptr && sched->is_object());
+            if (sched) {
+                STRATUM_EXPECT_TRUE(sched->find("total_systems")->number_val >= 20.0);
+                STRATUM_EXPECT_TRUE(sched->find("max_parallel_width")->number_val >= 3.0);
+                const auto* dot = sched->find("dot");
+                STRATUM_EXPECT_TRUE(dot != nullptr && dot->is_string() &&
+                                    dot->string_val.find("digraph StratumSystemSchedule") != std::string::npos);
+            }
+        }
+
+        // 2. Play mode + 4 fixed steps -> live scheduler reports execution_count == 4 for FixedPostPhysics systems
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({})")).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("runtime.step", parse_ok(R"({"ticks": 4})")).has_value());
+
+        auto play_insp = sess.call_tool("runtime.inspect", parse_ok(R"({"include_scheduler": true})"));
+        STRATUM_EXPECT_TRUE(play_insp.has_value());
+        if (play_insp && play_insp->find("scheduler")) {
+            const auto* sched = play_insp->find("scheduler");
+            const auto* syss = sched->find("systems");
+            STRATUM_EXPECT_TRUE(syss != nullptr && syss->is_array());
+            bool saw_particle_sim_ran = false;
+            bool saw_aether_ticker = false;
+            bool cloth_reads_hierarchy = false;
+            bool hair_reads_hierarchy = false;
+            bool particle_reads_hierarchy = false;
+            auto has_read_comp = [](const JsonValue& sj, std::string_view comp_name) {
+                const auto* rc = sj.find("reads_components");
+                if (!rc || !rc->is_array()) return false;
+                for (const auto& item : rc->array_val) {
+                    if (item.is_string() && item.string_val == comp_name) return true;
+                }
+                return false;
+            };
+            if (syss) {
+                for (const auto& sj : syss->array_val) {
+                    const std::string nm = sj.find("name")->string_val;
+                    const double cnt = sj.find("execution_count")->number_val;
+                    if (nm == "ClothSim") cloth_reads_hierarchy = has_read_comp(sj, "HierarchyComponent");
+                    if (nm == "HairSim") hair_reads_hierarchy = has_read_comp(sj, "HierarchyComponent");
+                    if (nm == "ParticleSim") {
+                        particle_reads_hierarchy = has_read_comp(sj, "HierarchyComponent");
+                        if (cnt == 4.0) saw_particle_sim_ran = true;
+                    }
+                    if (nm == "aether_score_ticker" && cnt == 4.0 && !sj.find("main_thread_only")->bool_val) {
+                        saw_aether_ticker = true;
+                    }
+                }
+            }
+            STRATUM_EXPECT_TRUE(cloth_reads_hierarchy);
+            STRATUM_EXPECT_TRUE(hair_reads_hierarchy);
+            STRATUM_EXPECT_TRUE(particle_reads_hierarchy);
+            STRATUM_EXPECT_TRUE(saw_particle_sim_ran);
+            if (pm.plugin_count() > 0u) {
+                STRATUM_EXPECT_TRUE(saw_aether_ticker);
+            }
+        }
+
+        // 3. profiler.capture includes live scheduler DAG report
+        auto prof = sess.call_tool("profiler.capture", parse_ok(R"({"frames": 2, "include_gpu": false, "include_scheduler_dot": true})"));
+        STRATUM_EXPECT_TRUE(prof.has_value());
+        if (prof) {
+            const auto* sched = prof->find("scheduler");
+            STRATUM_EXPECT_TRUE(sched != nullptr && sched->is_object());
+            if (sched) {
+                STRATUM_EXPECT_TRUE(sched->find("total_systems")->number_val >= 20.0);
+                STRATUM_EXPECT_TRUE(sched->find("dot") != nullptr && sched->find("dot")->is_string());
+            }
+        }
+
+        sess.set_plugin_manager(nullptr);
+        sess.shutdown();
+        pm.unload_all();
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

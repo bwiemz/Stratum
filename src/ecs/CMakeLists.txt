@@ -3,6 +3,7 @@ add_library(stratum_ecs STATIC
     world.cpp
     components.cpp
     reflection.cpp
+    scheduler.cpp
 )
 
 add_library(Stratum::stratum_ecs ALIAS stratum_ecs)

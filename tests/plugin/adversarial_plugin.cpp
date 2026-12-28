@@ -24,6 +24,7 @@ struct AdvState {
     bool post_load_all_rejected = false;
     bool invalid_refl_ranges_rejected = false;
     bool invalid_refl_defaults_rejected = false;
+    bool invalid_sched_sys_rejected = false;
     std::atomic<uint64_t> tick_count{0ULL};
 };
 
@@ -108,6 +109,7 @@ int32_t adv_mcp_report(StratumPluginMcpCallContext* call_ctx, void* ud) {
         ",\"post_load_all_rejected\":" + (st->post_load_all_rejected ? "true" : "false") +
         ",\"invalid_refl_ranges_rejected\":" + (st->invalid_refl_ranges_rejected ? "true" : "false") +
         ",\"invalid_refl_defaults_rejected\":" + (st->invalid_refl_defaults_rejected ? "true" : "false") +
+        ",\"invalid_sched_sys_rejected\":" + (st->invalid_sched_sys_rejected ? "true" : "false") +
         ",\"tick_count\":" + std::to_string(st->tick_count.load(std::memory_order_relaxed)) + "}";
     if (out.size() >= call_ctx->out_json_cap) {
         return STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL;
@@ -251,6 +253,43 @@ int32_t adv_on_load(const StratumPluginHost* host, StratumPluginContext* ctx) {
         st->invalid_refl_defaults_rejected =
             (try_reg(oob_i64) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
             (try_reg(oob_u64) == STRATUM_PLUGIN_ERR_INVALID_ARG);
+    }
+
+    if (host->register_scheduled_system) {
+        StratumPluginSystemScheduleDesc bad_size{};
+        bad_size.struct_size = 4u;
+        bad_size.name = "bad_size_sys";
+        bad_size.phase = STRATUM_PLUGIN_SCHED_FIXED_PRE_PHYSICS;
+        bad_size.fn = &dummy_sys;
+
+        StratumPluginSystemScheduleDesc bad_phase{};
+        bad_phase.struct_size = static_cast<uint32_t>(sizeof(bad_phase));
+        bad_phase.name = "bad_phase_sys";
+        bad_phase.phase = 99u;
+        bad_phase.fn = &dummy_sys;
+
+        const char* self_arr[1] = {"self_cyc_sys"};
+        StratumPluginSystemScheduleDesc self_cyc{};
+        self_cyc.struct_size = static_cast<uint32_t>(sizeof(self_cyc));
+        self_cyc.name = "self_cyc_sys";
+        self_cyc.phase = STRATUM_PLUGIN_SCHED_FIXED_POST_PHYSICS;
+        self_cyc.fn = &dummy_sys;
+        self_cyc.before = self_arr;
+        self_cyc.before_count = 1u;
+
+        StratumPluginSystemScheduleDesc null_arr{};
+        null_arr.struct_size = static_cast<uint32_t>(sizeof(null_arr));
+        null_arr.name = "null_arr_sys";
+        null_arr.phase = STRATUM_PLUGIN_SCHED_VARIABLE_UPDATE;
+        null_arr.fn = &dummy_sys;
+        null_arr.read_components = nullptr;
+        null_arr.read_component_count = 2u;
+
+        st->invalid_sched_sys_rejected =
+            (host->register_scheduled_system(ctx, &bad_size) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (host->register_scheduled_system(ctx, &bad_phase) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (host->register_scheduled_system(ctx, &self_cyc) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (host->register_scheduled_system(ctx, &null_arr) == STRATUM_PLUGIN_ERR_INVALID_ARG);
     }
 
     if (host->register_system(ctx, "adv_post_load_probe", STRATUM_PLUGIN_PHASE_FIXED_UPDATE, &adv_fixed_tick, st) != STRATUM_PLUGIN_OK ||

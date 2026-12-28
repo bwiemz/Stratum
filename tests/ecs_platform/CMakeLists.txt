@@ -20,3 +20,14 @@ target_link_libraries(test_reflection
 )
 
 add_test(NAME test_reflection COMMAND test_reflection)
+
+add_executable(test_scheduler
+    test_scheduler.cpp
+)
+
+target_link_libraries(test_scheduler
+    PRIVATE
+        stratum_ecs
+)
+
+add_test(NAME test_scheduler COMMAND test_scheduler)

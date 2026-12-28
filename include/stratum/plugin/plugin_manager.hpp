@@ -3,6 +3,7 @@
 #include "stratum/ai/behavior_tree.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/ecs/scheduler.hpp"
 #include "stratum/plugin/plugin_abi.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
@@ -24,6 +25,25 @@ struct RegisteredComponentInfo {
     uint32_t data_size = 0u;
     uint32_t data_align = 1u;
     std::string schema_json;
+};
+
+struct RegisteredPluginSystemInfo {
+    std::string plugin_name;
+    std::string name;
+    ecs::SystemPhase phase = ecs::SystemPhase::FixedPrePhysics;
+    StratumPluginPhase legacy_phase = STRATUM_PLUGIN_PHASE_FIXED_UPDATE;
+    StratumPluginSystemFn fn = nullptr;
+    void* user_data = nullptr;
+    std::vector<ecs::ComponentId> read_components;
+    std::vector<ecs::ComponentId> write_components;
+    std::vector<ecs::ResourceId> read_resources;
+    std::vector<ecs::ResourceId> write_resources;
+    std::vector<std::pair<ecs::ComponentId, std::string>> component_labels;
+    std::vector<std::pair<ecs::ResourceId, std::string>> resource_labels;
+    std::vector<std::string> before;
+    std::vector<std::string> after;
+    bool main_thread_only = true;
+    bool exclusive = true;
 };
 
 struct RegisteredCliCommandInfo {
@@ -112,6 +132,10 @@ public:
                       uint32_t entity_count,
                       void* runtime_opaque = nullptr);
 
+    // Scheduled system inspection (Rank 12 ECS SystemScheduler integration).
+    [[nodiscard]] std::vector<RegisteredPluginSystemInfo> registered_systems() const;
+    [[nodiscard]] uint64_t systems_revision() const noexcept { return systems_revision_; }
+
     // Attach / detach Rank 22 BtLeafRegistry instances so plugin BT leaves sync automatically.
     void attach_bt_registry(ai::BtLeafRegistry* registry);
     void detach_bt_registry(ai::BtLeafRegistry* registry) noexcept;
@@ -173,6 +197,8 @@ private:
                                         uint32_t phase,
                                         StratumPluginSystemFn fn,
                                         void* user_data);
+    static int32_t host_register_scheduled_system(StratumPluginContext* ctx,
+                                                  const StratumPluginSystemScheduleDesc* desc);
     static int32_t host_register_asset_importer(StratumPluginContext* ctx,
                                                 const char* extension,
                                                 StratumPluginAssetImportFn fn,
@@ -209,6 +235,7 @@ private:
     StratumPluginHost host_vtable_{};
     std::vector<std::unique_ptr<LoadedPlugin>> plugins_;
     std::vector<ai::BtLeafRegistry*> attached_bt_registries_;
+    uint64_t systems_revision_ = 1ULL;
 };
 
 } // namespace stratum::plugin

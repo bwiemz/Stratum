@@ -42,6 +42,15 @@ enum StratumPluginPhase {
     STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE = 1
 };
 
+/* Additive v1 schedule phases (Rank 12 ECS SystemScheduler integration) */
+enum StratumPluginSchedulePhase {
+    STRATUM_PLUGIN_SCHED_FIXED_PRE_PHYSICS  = 0,
+    STRATUM_PLUGIN_SCHED_FIXED_PHYSICS      = 1,
+    STRATUM_PLUGIN_SCHED_FIXED_POST_PHYSICS = 2,
+    STRATUM_PLUGIN_SCHED_VARIABLE_UPDATE    = 3,
+    STRATUM_PLUGIN_SCHED_RENDER_PREP        = 4
+};
+
 enum StratumPluginBtStatus {
     STRATUM_PLUGIN_BT_SUCCESS = 0,
     STRATUM_PLUGIN_BT_FAILURE = 1,
@@ -129,6 +138,31 @@ typedef struct StratumPluginSystemContext {
 } StratumPluginSystemContext;
 
 typedef void (*StratumPluginSystemFn)(const StratumPluginSystemContext* sys_ctx, void* user_data);
+
+/* 2b. Optional Dependency-Scheduled System Descriptor (additive v1 extension).
+ * Legacy v1 plugins calling host->register_system() continue to default safely to
+ * main_thread_only = 1 (exclusive barrier). Plugins using register_scheduled_system()
+ * declare explicit component/resource read/write access sets for parallel wave scheduling. */
+typedef struct StratumPluginSystemScheduleDesc {
+    uint32_t struct_size;
+    const char* name;
+    uint32_t phase; /* StratumPluginSchedulePhase */
+    StratumPluginSystemFn fn;
+    void* user_data;
+    const char* const* read_components;
+    uint32_t read_component_count;
+    const char* const* write_components;
+    uint32_t write_component_count;
+    const char* const* read_resources;
+    uint32_t read_resource_count;
+    const char* const* write_resources;
+    uint32_t write_resource_count;
+    const char* const* before;
+    uint32_t before_count;
+    const char* const* after;
+    uint32_t after_count;
+    uint8_t main_thread_only;
+} StratumPluginSystemScheduleDesc;
 
 /* 3. Custom Asset Importer Callback (hooks into AssetDatabase / AssetCooker) */
 typedef struct StratumPluginImportContext {
@@ -337,6 +371,10 @@ typedef struct StratumPluginHost {
     /* Additive v1 extension (Rank 11 declarative component reflection metadata) */
     int32_t (*register_component_properties)(StratumPluginContext* ctx,
                                              const StratumPluginComponentReflectionDesc* desc);
+
+    /* Additive v1 extension (Rank 12 dependency-scheduled plugin systems with access metadata) */
+    int32_t (*register_scheduled_system)(StratumPluginContext* ctx,
+                                         const StratumPluginSystemScheduleDesc* desc);
 } StratumPluginHost;
 
 typedef int32_t (*StratumPluginOnLoadFn)(const StratumPluginHost* host, StratumPluginContext* ctx);

@@ -468,10 +468,6 @@ int32_t aether_on_load(const StratumPluginHost* host, StratumPluginContext* ctx)
         "}}";
 
     if (host->register_component(ctx, &comp) != STRATUM_PLUGIN_OK ||
-        host->register_system(ctx, "aether_score_ticker", STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
-                              &aether_fixed_scoring_system, g_state) != STRATUM_PLUGIN_OK ||
-        host->register_system(ctx, "aether_var_telemetry", STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE,
-                              &aether_variable_system, g_state) != STRATUM_PLUGIN_OK ||
         host->register_bt_node(ctx, "AetherGuardScan", &aether_bt_guard_scan, g_state) != STRATUM_PLUGIN_OK ||
         host->register_material_node(ctx, "AetherRelicGlow", &aether_material_relic_glow, g_state) != STRATUM_PLUGIN_OK ||
         host->register_asset_importer(ctx, ".stquest", &aether_import_quest, g_state) != STRATUM_PLUGIN_OK ||
@@ -484,6 +480,48 @@ int32_t aether_on_load(const StratumPluginHost* host, StratumPluginContext* ctx)
         host->register_editor_panel(ctx, "Aether Citadel Quest", &aether_editor_panel, g_state) != STRATUM_PLUGIN_OK) {
         cleanup_state(ctx);
         return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
+
+    // Register plugin systems with explicit Rank 12 access metadata when host supports it
+    // (preserves full v1 backward compatibility with legacy register_system fallback).
+    const size_t sched_fn_end =
+        offsetof(StratumPluginHost, register_scheduled_system) + sizeof(host->register_scheduled_system);
+    if (host->struct_size >= sched_fn_end && host->register_scheduled_system) {
+        const char* score_res[1] = {"AetherPluginScore"};
+        StratumPluginSystemScheduleDesc fixed_sys{};
+        fixed_sys.struct_size = static_cast<uint32_t>(sizeof(StratumPluginSystemScheduleDesc));
+        fixed_sys.name = "aether_score_ticker";
+        fixed_sys.phase = STRATUM_PLUGIN_SCHED_FIXED_PRE_PHYSICS;
+        fixed_sys.fn = &aether_fixed_scoring_system;
+        fixed_sys.user_data = g_state;
+        fixed_sys.write_resources = score_res;
+        fixed_sys.write_resource_count = 1u;
+        fixed_sys.main_thread_only = 0u;
+
+        const char* telem_res[1] = {"AetherPluginTelemetry"};
+        StratumPluginSystemScheduleDesc var_sys{};
+        var_sys.struct_size = static_cast<uint32_t>(sizeof(StratumPluginSystemScheduleDesc));
+        var_sys.name = "aether_var_telemetry";
+        var_sys.phase = STRATUM_PLUGIN_SCHED_VARIABLE_UPDATE;
+        var_sys.fn = &aether_variable_system;
+        var_sys.user_data = g_state;
+        var_sys.write_resources = telem_res;
+        var_sys.write_resource_count = 1u;
+        var_sys.main_thread_only = 0u;
+
+        if (host->register_scheduled_system(ctx, &fixed_sys) != STRATUM_PLUGIN_OK ||
+            host->register_scheduled_system(ctx, &var_sys) != STRATUM_PLUGIN_OK) {
+            cleanup_state(ctx);
+            return STRATUM_PLUGIN_ERR_INTERNAL;
+        }
+    } else {
+        if (host->register_system(ctx, "aether_score_ticker", STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
+                                  &aether_fixed_scoring_system, g_state) != STRATUM_PLUGIN_OK ||
+            host->register_system(ctx, "aether_var_telemetry", STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE,
+                                  &aether_variable_system, g_state) != STRATUM_PLUGIN_OK) {
+            cleanup_state(ctx);
+            return STRATUM_PLUGIN_ERR_INTERNAL;
+        }
     }
 
     // Register typed declarative reflection properties (additive v1 extension)

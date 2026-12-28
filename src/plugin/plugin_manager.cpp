@@ -762,9 +762,20 @@ void cli_write_stderr(const char* text, size_t len, void* stream_ctx) {
 struct PluginManager::LoadedPlugin {
     struct RegisteredSystem {
         std::string name;
+        ecs::SystemPhase sched_phase = ecs::SystemPhase::FixedPrePhysics;
         StratumPluginPhase phase = STRATUM_PLUGIN_PHASE_FIXED_UPDATE;
         StratumPluginSystemFn fn = nullptr;
         void* user_data = nullptr;
+        std::vector<ecs::ComponentId> read_components;
+        std::vector<ecs::ComponentId> write_components;
+        std::vector<ecs::ResourceId> read_resources;
+        std::vector<ecs::ResourceId> write_resources;
+        std::vector<std::pair<ecs::ComponentId, std::string>> component_labels;
+        std::vector<std::pair<ecs::ResourceId, std::string>> resource_labels;
+        std::vector<std::string> before;
+        std::vector<std::string> after;
+        bool main_thread_only = true;
+        bool exclusive = true;
     };
 
     struct RegisteredCli {
@@ -844,6 +855,7 @@ PluginManager::PluginManager() {
     host_vtable_.free = &PluginManager::host_free;
     host_vtable_.register_upscaler_provider = &PluginManager::host_register_upscaler_provider;
     host_vtable_.register_component_properties = &PluginManager::host_register_component_properties;
+    host_vtable_.register_scheduled_system = &PluginManager::host_register_scheduled_system;
 }
 
 PluginManager::~PluginManager() {
@@ -1131,6 +1143,7 @@ Result<LoadedPluginInfo> PluginManager::activate_staged_library(
 
     const LoadedPluginInfo info = summarize(*plugin);
     plugins_.push_back(std::move(plugin));
+    ++systems_revision_;
     return info;
 }
 
@@ -1154,6 +1167,7 @@ Status PluginManager::unload_plugin(std::string_view plugin_name) {
 
     std::unique_ptr<LoadedPlugin> owned = std::move(*it);
     plugins_.erase(it);
+    ++systems_revision_;
     destroy_plugin_instance(*owned, true);
     return {};
 }
@@ -1236,6 +1250,9 @@ Result<LoadedPluginInfo> PluginManager::reload_plugin(
 }
 
 void PluginManager::unload_all() noexcept {
+    if (!plugins_.empty()) {
+        ++systems_revision_;
+    }
     while (!plugins_.empty()) {
         std::unique_ptr<LoadedPlugin> owned = std::move(plugins_.back());
         plugins_.pop_back();
@@ -1243,6 +1260,35 @@ void PluginManager::unload_all() noexcept {
             destroy_plugin_instance(*owned, true);
         }
     }
+}
+
+std::vector<RegisteredPluginSystemInfo> PluginManager::registered_systems() const {
+    std::vector<RegisteredPluginSystemInfo> out;
+    for (const auto& plugin : plugins_) {
+        if (!plugin) continue;
+        for (const auto& sys : plugin->systems) {
+            if (!sys.fn) continue;
+            RegisteredPluginSystemInfo info{};
+            info.plugin_name = plugin->name;
+            info.name = sys.name;
+            info.phase = sys.sched_phase;
+            info.legacy_phase = sys.phase;
+            info.fn = sys.fn;
+            info.user_data = sys.user_data;
+            info.read_components = sys.read_components;
+            info.write_components = sys.write_components;
+            info.read_resources = sys.read_resources;
+            info.write_resources = sys.write_resources;
+            info.component_labels = sys.component_labels;
+            info.resource_labels = sys.resource_labels;
+            info.before = sys.before;
+            info.after = sys.after;
+            info.main_thread_only = sys.main_thread_only;
+            info.exclusive = sys.exclusive;
+            out.push_back(std::move(info));
+        }
+    }
+    return out;
 }
 
 void PluginManager::tick_systems(StratumPluginPhase phase,
@@ -1745,12 +1791,130 @@ int32_t PluginManager::host_register_system(StratumPluginContext* ctx,
             return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
         }
     }
-    plugin->systems.push_back(LoadedPlugin::RegisteredSystem{
-        std::string(name),
-        static_cast<StratumPluginPhase>(phase),
-        fn,
-        user_data
-    });
+    for (const auto& existing_plugin : ctx->manager->plugins_) {
+        if (!existing_plugin) continue;
+        for (const auto& s : existing_plugin->systems) {
+            if (s.name == name) {
+                return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+            }
+        }
+    }
+
+    LoadedPlugin::RegisteredSystem reg{};
+    reg.name = name;
+    reg.phase = static_cast<StratumPluginPhase>(phase);
+    reg.sched_phase = (phase == STRATUM_PLUGIN_PHASE_FIXED_UPDATE)
+        ? ecs::SystemPhase::FixedPrePhysics
+        : ecs::SystemPhase::VariableUpdate;
+    reg.fn = fn;
+    reg.user_data = user_data;
+    reg.main_thread_only = true;
+    reg.exclusive = true;
+    plugin->systems.push_back(std::move(reg));
+    return STRATUM_PLUGIN_OK;
+}
+
+int32_t PluginManager::host_register_scheduled_system(
+    StratumPluginContext* ctx,
+    const StratumPluginSystemScheduleDesc* desc) {
+    if (!ctx || !ctx->manager || !ctx->plugin_ptr || !desc ||
+        desc->struct_size < sizeof(StratumPluginSystemScheduleDesc) ||
+        !desc->name || desc->name[0] == '\0' || !desc->fn) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    if (desc->phase > STRATUM_PLUGIN_SCHED_RENDER_PREP) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    auto* plugin = static_cast<LoadedPlugin*>(ctx->plugin_ptr);
+    if (!plugin->in_on_load) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    for (const auto& s : plugin->systems) {
+        if (s.name == desc->name) {
+            return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+        }
+    }
+    for (const auto& existing_plugin : ctx->manager->plugins_) {
+        if (!existing_plugin) continue;
+        for (const auto& s : existing_plugin->systems) {
+            if (s.name == desc->name) {
+                return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+            }
+        }
+    }
+
+    auto validate_str_list = [](const char* const* arr, uint32_t cnt) -> bool {
+        if (cnt > 0u && !arr) return false;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (!arr[i] || arr[i][0] == '\0') return false;
+        }
+        return true;
+    };
+    if (!validate_str_list(desc->read_components, desc->read_component_count) ||
+        !validate_str_list(desc->write_components, desc->write_component_count) ||
+        !validate_str_list(desc->read_resources, desc->read_resource_count) ||
+        !validate_str_list(desc->write_resources, desc->write_resource_count) ||
+        !validate_str_list(desc->before, desc->before_count) ||
+        !validate_str_list(desc->after, desc->after_count)) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+
+    const std::string_view self_name(desc->name);
+    for (uint32_t i = 0u; i < desc->before_count; ++i) {
+        if (self_name == desc->before[i]) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < desc->after_count; ++i) {
+        if (self_name == desc->after[i]) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+
+    auto resolve_comp = [](std::string_view cname) -> std::pair<ecs::ComponentId, std::string> {
+        if (auto cdesc = ecs::TypeRegistry::instance().find_by_name(cname)) {
+            return {cdesc->component_type_id, cdesc->name};
+        }
+        return {ecs::resource_id(cname), std::string(cname)};
+    };
+
+    LoadedPlugin::RegisteredSystem reg{};
+    reg.name = desc->name;
+    reg.sched_phase = static_cast<ecs::SystemPhase>(desc->phase);
+    reg.phase = (desc->phase <= STRATUM_PLUGIN_SCHED_FIXED_POST_PHYSICS)
+        ? STRATUM_PLUGIN_PHASE_FIXED_UPDATE
+        : STRATUM_PLUGIN_PHASE_VARIABLE_UPDATE;
+    reg.fn = desc->fn;
+    reg.user_data = desc->user_data;
+    reg.main_thread_only = (desc->main_thread_only != 0u);
+    reg.exclusive = false;
+
+    for (uint32_t i = 0u; i < desc->read_component_count; ++i) {
+        auto [cid, lbl] = resolve_comp(desc->read_components[i]);
+        reg.read_components.push_back(cid);
+        reg.component_labels.emplace_back(cid, std::move(lbl));
+    }
+    for (uint32_t i = 0u; i < desc->write_component_count; ++i) {
+        auto [cid, lbl] = resolve_comp(desc->write_components[i]);
+        reg.write_components.push_back(cid);
+        reg.component_labels.emplace_back(cid, std::move(lbl));
+    }
+    for (uint32_t i = 0u; i < desc->read_resource_count; ++i) {
+        const std::string_view rname(desc->read_resources[i]);
+        const ecs::ResourceId rid = ecs::resource_id(rname);
+        reg.read_resources.push_back(rid);
+        reg.resource_labels.emplace_back(rid, std::string(rname));
+    }
+    for (uint32_t i = 0u; i < desc->write_resource_count; ++i) {
+        const std::string_view rname(desc->write_resources[i]);
+        const ecs::ResourceId rid = ecs::resource_id(rname);
+        reg.write_resources.push_back(rid);
+        reg.resource_labels.emplace_back(rid, std::string(rname));
+    }
+    for (uint32_t i = 0u; i < desc->before_count; ++i) {
+        reg.before.emplace_back(desc->before[i]);
+    }
+    for (uint32_t i = 0u; i < desc->after_count; ++i) {
+        reg.after.emplace_back(desc->after[i]);
+    }
+
+    plugin->systems.push_back(std::move(reg));
     return STRATUM_PLUGIN_OK;
 }
 

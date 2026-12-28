@@ -111,6 +111,9 @@ public:
 
     [[nodiscard]] SimulationSession& sim_session() noexcept { return sim_; }
     [[nodiscard]] const SimulationSession& sim_session() const noexcept { return sim_; }
+    [[nodiscard]] ecs::SystemScheduler& scheduler() noexcept { return sim_.scheduler(); }
+    [[nodiscard]] const ecs::SystemScheduler& scheduler() const noexcept { return sim_.scheduler(); }
+    [[nodiscard]] ecs::SystemScheduleReport schedule_report() const { return sim_.schedule_report(); }
 
     void set_replay_recorder(ReplayRecorder* recorder) noexcept { sim_.set_replay_recorder(recorder); }
     [[nodiscard]] ReplayRecorder* replay_recorder() noexcept { return sim_.replay_recorder(); }

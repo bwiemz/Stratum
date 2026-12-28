@@ -8,10 +8,12 @@
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
+#include "stratum/ecs/scheduler.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/nav/crowd.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/character_controller.hpp"
+#include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
@@ -195,7 +197,11 @@ public:
     // Optional host customization hooks (e.g. EngineRuntime supplies GPU-capable AnimationSystem
     // factory and GPU particle-burst / texture-eviction observers).
     void set_animation_factory(AnimationFactory factory) noexcept { anim_factory_ = std::move(factory); }
-    void set_external_plugin_manager(plugin::PluginManager* mgr) noexcept { external_plugin_manager_ = mgr; }
+    void set_external_plugin_manager(plugin::PluginManager* mgr) noexcept {
+        external_plugin_manager_ = mgr;
+        synced_plugin_manager_ptr_ = nullptr;
+        synced_plugin_systems_rev_ = 0ULL;
+    }
     void set_physics_event_observer(PhysicsEventObserver observer);
     void set_particle_burst_observer(ParticleBurstObserver observer) noexcept {
         particle_burst_observer_ = std::move(observer);
@@ -439,6 +445,14 @@ public:
     [[nodiscard]] core::JobSystem* job_system() noexcept { return job_system_.get(); }
     [[nodiscard]] std::unique_ptr<core::JobSystem>& job_system_storage() noexcept { return job_system_; }
 
+    // Rank 12 Dependency-Based ECS System Scheduler & Introspection
+    [[nodiscard]] ecs::SystemScheduler& scheduler() noexcept { return scheduler_; }
+    [[nodiscard]] const ecs::SystemScheduler& scheduler() const noexcept { return scheduler_; }
+    [[nodiscard]] Status rebuild_scheduler();
+    [[nodiscard]] ecs::SystemScheduleReport schedule_report() const;
+    [[nodiscard]] static ecs::SystemScheduleReport build_canonical_schedule_report(
+        const plugin::PluginManager* plugins = nullptr);
+
     // Managed CharacterControllers (keyed by entity name)
     [[nodiscard]] const std::unordered_map<std::string, physics::CharacterController>&
     character_controllers() const noexcept {
@@ -468,6 +482,20 @@ public:
                                                          const std::filesystem::path& base_dir) const;
 
 private:
+    struct ActiveStepState {
+        const SimulationStepCallbacks* cbs = nullptr;
+        void* plugin_host = nullptr;
+        bool* impulses_applied = nullptr;
+        std::optional<Error>* out_error = nullptr;
+        SimulationStepStats* out_stats = nullptr;
+        physics::BoneMatrixLookupFn cloth_bone_lookup;
+        physics::BoneIndexLookupFn cloth_bone_index_lookup;
+        float vis_dt = 0.0f;
+        uint32_t fixed_ticks_executed = 0u;
+        uint32_t step_entity_count = 0u;
+    };
+
+    [[nodiscard]] Status ensure_scheduler_synced();
     [[nodiscard]] std::unique_ptr<animation::AnimationSystemCpu> create_animation_system() const;
     [[nodiscard]] Status ensure_replay_playback_validated();
     void execute_fixed_substep(float fixed_dt,
@@ -492,6 +520,11 @@ private:
     bool replay_playback_active_ = false;
 
     std::unique_ptr<core::JobSystem> job_system_;
+    ecs::SystemScheduler scheduler_{};
+    ActiveStepState active_step_{};
+    const plugin::PluginManager* synced_plugin_manager_ptr_ = nullptr;
+    uint64_t synced_plugin_systems_rev_ = 0ULL;
+    bool scheduler_built_ = false;
     platform::InputSystem input_{};
     assets::AssetDatabase owned_asset_db_{};
     bool using_owned_asset_db_ = false;
