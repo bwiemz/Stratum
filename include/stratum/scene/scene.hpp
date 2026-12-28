@@ -5,6 +5,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/reflection.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene_migration.hpp"
@@ -547,6 +548,44 @@ struct SceneEntity {
     std::optional<SceneHair> hair;
     std::optional<SceneAtmosphere> atmosphere;
     std::optional<SceneVolumetricClouds> volumetric_clouds;
+    // Reflected custom / plugin component property bags keyed by canonical component name (sorted).
+    std::vector<std::pair<std::string, JsonValue>> custom_components;
+
+    [[nodiscard]] const JsonValue* find_custom_component(std::string_view comp_name) const noexcept {
+        for (const auto& [k, v] : custom_components) {
+            if (k == comp_name) return &v;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] JsonValue* find_custom_component(std::string_view comp_name) noexcept {
+        for (auto& [k, v] : custom_components) {
+            if (k == comp_name) return &v;
+        }
+        return nullptr;
+    }
+
+    void set_custom_component(std::string comp_name, JsonValue obj) {
+        for (auto& [k, v] : custom_components) {
+            if (k == comp_name) {
+                v = std::move(obj);
+                return;
+            }
+        }
+        custom_components.emplace_back(std::move(comp_name), std::move(obj));
+        std::sort(custom_components.begin(), custom_components.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    bool remove_custom_component(std::string_view comp_name) noexcept {
+        for (auto it = custom_components.begin(); it != custom_components.end(); ++it) {
+            if (it->first == comp_name) {
+                custom_components.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool operator==(const SceneEntity&) const = default;
 };
@@ -631,5 +670,80 @@ void collect_world_asset_refs(const ecs::World& world,
 // Extracts all non-virtual external asset URIs referenced by a SceneDocument or .stscene file.
 [[nodiscard]] std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc);
 [[nodiscard]] Result<std::vector<std::string>> extract_scene_dependencies(const std::filesystem::path& scene_path);
+
+// --- Rank 11 Reflection Bridge (ECS TypeRegistry <-> SceneDocument / JsonValue) ---
+
+[[nodiscard]] JsonValue property_value_to_json(const ecs::PropertyValue& val,
+                                               const ecs::PropertyMeta* meta = nullptr);
+
+[[nodiscard]] Result<ecs::PropertyValue> property_value_from_json(
+    const JsonValue& j,
+    ecs::PropertyType expected_type,
+    const ecs::PropertyMeta* meta = nullptr);
+
+[[nodiscard]] JsonValue component_desc_to_schema_json(const ecs::ComponentTypeDesc& desc);
+
+[[nodiscard]] bool entity_has_reflected_component(const SceneEntity& entity,
+                                                  std::string_view component_name) noexcept;
+
+// Returns true iff `component_name.property_name` is writable AND genuinely backed by
+// SceneEntity persistence (false for read-only fields, runtime-only asset/velocity IDs,
+// NameComponent, and document-level Camera/Light components).
+[[nodiscard]] bool is_entity_reflected_property_writable(std::string_view component_name,
+                                                         std::string_view property_name) noexcept;
+
+[[nodiscard]] Status attach_entity_reflected_component(SceneEntity& entity,
+                                                       std::string_view component_name);
+
+[[nodiscard]] Status remove_entity_reflected_component(SceneEntity& entity,
+                                                       std::string_view component_name);
+
+[[nodiscard]] Result<JsonValue> get_entity_reflected_property(const SceneEntity& entity,
+                                                              std::string_view component_name,
+                                                              std::string_view property_name);
+
+[[nodiscard]] Status set_entity_reflected_property(
+    SceneEntity& entity,
+    std::string_view component_name,
+    std::string_view property_name,
+    const JsonValue& value,
+    ecs::RangePolicy range_policy = ecs::RangePolicy::Reject);
+
+[[nodiscard]] Status reset_entity_reflected_property(SceneEntity& entity,
+                                                     std::string_view component_name,
+                                                     std::string_view property_name);
+
+[[nodiscard]] Status reset_entity_reflected_component(SceneEntity& entity,
+                                                      std::string_view component_name);
+
+[[nodiscard]] Result<JsonValue> serialize_entity_reflected_component(
+    const SceneEntity& entity,
+    std::string_view component_name,
+    bool include_read_only = true);
+
+[[nodiscard]] Status apply_reflected_component_json(
+    SceneEntity& entity,
+    std::string_view component_name,
+    const JsonValue& props_obj,
+    ecs::RangePolicy range_policy = ecs::RangePolicy::Reject);
+
+[[nodiscard]] Result<JsonValue> get_world_component_property_json(
+    const ecs::World& world,
+    ecs::Entity entity,
+    std::string_view component_name,
+    std::string_view property_name);
+
+[[nodiscard]] Status set_world_component_property_json(
+    ecs::World& world,
+    ecs::Entity entity,
+    std::string_view component_name,
+    std::string_view property_name,
+    const JsonValue& value,
+    ecs::RangePolicy range_policy = ecs::RangePolicy::Clamp);
+
+[[nodiscard]] Result<JsonValue> inspect_world_entity_reflected_components(
+    const ecs::World& world,
+    ecs::Entity entity,
+    bool include_read_only = true);
 
 } // namespace stratum::scene

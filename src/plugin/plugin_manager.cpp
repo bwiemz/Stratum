@@ -3,16 +3,19 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/ecs/reflection.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -47,11 +50,13 @@ constexpr size_t kGlslBufCapBytes = 16384u;
 }
 
 [[nodiscard]] bool is_reserved_builtin_mcp_tool(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 14> kReservedMcp = {
+    static constexpr std::array<std::string_view, 18> kReservedMcp = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
-        "editor.undo", "project.package"
+        "editor.undo", "project.package",
+        "blueprint.inspect", "blueprint.edit", "blueprint.compile",
+        "schema.components"
     };
     return std::find(kReservedMcp.begin(), kReservedMcp.end(), name) != kReservedMcp.end();
 }
@@ -63,6 +68,564 @@ constexpr size_t kGlslBufCapBytes = 16384u;
         ++n;
     }
     return n;
+}
+
+[[nodiscard]] std::optional<ecs::PropertyType> plugin_prop_type_to_ecs(uint32_t t) noexcept {
+    switch (t) {
+        case STRATUM_PLUGIN_PROP_BOOL:      return ecs::PropertyType::Bool;
+        case STRATUM_PLUGIN_PROP_INT32:     return ecs::PropertyType::Int32;
+        case STRATUM_PLUGIN_PROP_UINT32:    return ecs::PropertyType::UInt32;
+        case STRATUM_PLUGIN_PROP_INT64:     return ecs::PropertyType::Int64;
+        case STRATUM_PLUGIN_PROP_UINT64:    return ecs::PropertyType::UInt64;
+        case STRATUM_PLUGIN_PROP_FLOAT:     return ecs::PropertyType::Float;
+        case STRATUM_PLUGIN_PROP_DOUBLE:    return ecs::PropertyType::Double;
+        case STRATUM_PLUGIN_PROP_FLOAT2:    return ecs::PropertyType::Float2;
+        case STRATUM_PLUGIN_PROP_FLOAT3:    return ecs::PropertyType::Float3;
+        case STRATUM_PLUGIN_PROP_FLOAT4:    return ecs::PropertyType::Float4;
+        case STRATUM_PLUGIN_PROP_QUAT:      return ecs::PropertyType::Quat;
+        case STRATUM_PLUGIN_PROP_STRING:    return ecs::PropertyType::String;
+        case STRATUM_PLUGIN_PROP_ASSET_URI: return ecs::PropertyType::AssetUri;
+        case STRATUM_PLUGIN_PROP_ENUM:      return ecs::PropertyType::Enum;
+        case STRATUM_PLUGIN_PROP_FLAGS:     return ecs::PropertyType::Flags;
+        default:                            return std::nullopt;
+    }
+}
+
+[[nodiscard]] bool parse_plugin_json_default(const scene::JsonValue& j,
+                                             ecs::PropertyType type,
+                                             const std::vector<ecs::EnumEntry>& enums,
+                                             ecs::PropertyValue& out) {
+    const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+    switch (type) {
+        case ecs::PropertyType::Bool:
+            if (!j.is_bool()) return false;
+            out = ecs::PropertyValue::make_bool(j.bool_val);
+            return true;
+        case ecs::PropertyType::Int32:
+            if (!j.is_number() || !std::isfinite(j.number_val) ||
+                j.number_val < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+                j.number_val > static_cast<double>(std::numeric_limits<int32_t>::max())) return false;
+            out = ecs::PropertyValue::make_int32(static_cast<int32_t>(std::llround(j.number_val)));
+            return true;
+        case ecs::PropertyType::UInt32:
+            if (!j.is_number() || !std::isfinite(j.number_val) ||
+                j.number_val < 0.0 ||
+                j.number_val > static_cast<double>(std::numeric_limits<uint32_t>::max())) return false;
+            out = ecs::PropertyValue::make_uint32(static_cast<uint32_t>(std::llround(j.number_val)));
+            return true;
+        case ecs::PropertyType::Int64:
+            if (!j.is_number() || !std::isfinite(j.number_val) ||
+                j.number_val < -0x1p63 || j.number_val >= 0x1p63) return false;
+            out = ecs::PropertyValue::make_int64(static_cast<int64_t>(std::round(j.number_val)));
+            return true;
+        case ecs::PropertyType::UInt64:
+            if (!j.is_number() || !std::isfinite(j.number_val) ||
+                j.number_val < 0.0 || j.number_val >= 0x1p64) return false;
+            out = ecs::PropertyValue::make_uint64(static_cast<uint64_t>(std::round(j.number_val)));
+            return true;
+        case ecs::PropertyType::Float:
+            if (!j.is_number() || !std::isfinite(j.number_val) || std::fabs(j.number_val) > fmax) return false;
+            out = ecs::PropertyValue::make_float(static_cast<float>(j.number_val));
+            return true;
+        case ecs::PropertyType::Double:
+            if (!j.is_number() || !std::isfinite(j.number_val)) return false;
+            out = ecs::PropertyValue::make_double(j.number_val);
+            return true;
+        case ecs::PropertyType::Float2:
+            if (!j.is_array() || j.array_val.size() != 2u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax) return false;
+            out = ecs::PropertyValue::make_float2(Float2{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val)});
+            return true;
+        case ecs::PropertyType::Float3:
+            if (!j.is_array() || j.array_val.size() != 3u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !j.array_val[2].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax) return false;
+            out = ecs::PropertyValue::make_float3(Float3{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val)});
+            return true;
+        case ecs::PropertyType::Float4:
+            if (!j.is_array() || j.array_val.size() != 4u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !j.array_val[2].is_number() || !j.array_val[3].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) || !std::isfinite(j.array_val[3].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax || std::fabs(j.array_val[3].number_val) > fmax) return false;
+            out = ecs::PropertyValue::make_float4(Float4{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val),
+                static_cast<float>(j.array_val[3].number_val)});
+            return true;
+        case ecs::PropertyType::Quat:
+            if (!j.is_array() || j.array_val.size() != 4u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !j.array_val[2].is_number() || !j.array_val[3].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) || !std::isfinite(j.array_val[3].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax || std::fabs(j.array_val[3].number_val) > fmax) return false;
+            out = ecs::PropertyValue::make_quat(Quat{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val),
+                static_cast<float>(j.array_val[3].number_val)});
+            return true;
+        case ecs::PropertyType::String:
+            if (!j.is_string()) return false;
+            out = ecs::PropertyValue::make_string(j.string_val);
+            return true;
+        case ecs::PropertyType::AssetUri:
+            if (!j.is_string()) return false;
+            out = ecs::PropertyValue::make_asset_uri(j.string_val);
+            return true;
+        case ecs::PropertyType::Enum:
+            if (j.is_string()) {
+                for (const auto& e : enums) {
+                    if (e.name == j.string_val) {
+                        out = ecs::PropertyValue::make_enum(e.value, e.name);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (j.is_number() && std::isfinite(j.number_val) &&
+                j.number_val >= -0x1p63 && j.number_val < 0x1p63) {
+                const int64_t ev = static_cast<int64_t>(std::round(j.number_val));
+                std::string ename;
+                for (const auto& e : enums) {
+                    if (e.value == ev) {
+                        ename = e.name;
+                        break;
+                    }
+                }
+                out = ecs::PropertyValue::make_enum(ev, std::move(ename));
+                return true;
+            }
+            return false;
+        case ecs::PropertyType::Flags:
+            if (j.is_number() && std::isfinite(j.number_val) &&
+                j.number_val >= 0.0 && j.number_val < 0x1p64) {
+                out = ecs::PropertyValue::make_flags(static_cast<uint64_t>(std::round(j.number_val)));
+                return true;
+            }
+            return false;
+    }
+    return false;
+}
+
+[[nodiscard]] ecs::PropertyValue default_value_for_type(ecs::PropertyType type,
+                                                        const std::vector<ecs::EnumEntry>& enums) {
+    switch (type) {
+        case ecs::PropertyType::Bool:     return ecs::PropertyValue::make_bool(false);
+        case ecs::PropertyType::Int32:    return ecs::PropertyValue::make_int32(0);
+        case ecs::PropertyType::UInt32:   return ecs::PropertyValue::make_uint32(0u);
+        case ecs::PropertyType::Int64:    return ecs::PropertyValue::make_int64(0);
+        case ecs::PropertyType::UInt64:   return ecs::PropertyValue::make_uint64(0u);
+        case ecs::PropertyType::Float:    return ecs::PropertyValue::make_float(0.0f);
+        case ecs::PropertyType::Double:   return ecs::PropertyValue::make_double(0.0);
+        case ecs::PropertyType::Float2:   return ecs::PropertyValue::make_float2(Float2{0.0f, 0.0f});
+        case ecs::PropertyType::Float3:   return ecs::PropertyValue::make_float3(Float3{0.0f, 0.0f, 0.0f});
+        case ecs::PropertyType::Float4:   return ecs::PropertyValue::make_float4(Float4{0.0f, 0.0f, 0.0f, 1.0f});
+        case ecs::PropertyType::Quat:     return ecs::PropertyValue::make_quat(Quat::identity());
+        case ecs::PropertyType::String:   return ecs::PropertyValue::make_string({});
+        case ecs::PropertyType::AssetUri: return ecs::PropertyValue::make_asset_uri({});
+        case ecs::PropertyType::Enum:
+            if (!enums.empty()) {
+                return ecs::PropertyValue::make_enum(enums.front().value, enums.front().name);
+            }
+            return ecs::PropertyValue::make_enum(0);
+        case ecs::PropertyType::Flags:    return ecs::PropertyValue::make_flags(0u);
+    }
+    return ecs::PropertyValue{};
+}
+
+void wire_raw_buffer_property_accessors(ecs::PropertyMeta& meta, uint32_t data_size) {
+    if (meta.size == 0u || meta.offset + meta.size > static_cast<size_t>(data_size)) {
+        return;
+    }
+    const size_t off = meta.offset;
+    const size_t sz = meta.size;
+    const ecs::PropertyType ptype = meta.type;
+
+    meta.getter = [off, sz, ptype](const void* comp) -> Result<ecs::PropertyValue> {
+        if (!comp) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Null plugin component buffer"));
+        const auto* base = static_cast<const uint8_t*>(comp) + off;
+        switch (ptype) {
+            case ecs::PropertyType::Bool: {
+                uint8_t b = 0u;
+                std::memcpy(&b, base, 1u);
+                return ecs::PropertyValue::make_bool(b != 0u);
+            }
+            case ecs::PropertyType::Int32: {
+                int32_t v = 0;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Int32 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_int32(v);
+            }
+            case ecs::PropertyType::UInt32: {
+                uint32_t v = 0u;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid UInt32 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_uint32(v);
+            }
+            case ecs::PropertyType::Int64: {
+                int64_t v = 0;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Int64 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_int64(v);
+            }
+            case ecs::PropertyType::UInt64: {
+                uint64_t v = 0u;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid UInt64 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_uint64(v);
+            }
+            case ecs::PropertyType::Float: {
+                float v = 0.0f;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_float(v);
+            }
+            case ecs::PropertyType::Double: {
+                double v = 0.0;
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Double size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_double(v);
+            }
+            case ecs::PropertyType::Float2: {
+                Float2 v{};
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float2 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_float2(v);
+            }
+            case ecs::PropertyType::Float3: {
+                Float3 v{};
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float3 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_float3(v);
+            }
+            case ecs::PropertyType::Float4: {
+                Float4 v{};
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float4 size"));
+                std::memcpy(&v, base, sizeof(v));
+                return ecs::PropertyValue::make_float4(v);
+            }
+            case ecs::PropertyType::Quat: {
+                Quat q{};
+                if (sz < sizeof(q)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Quat size"));
+                std::memcpy(&q, base, sizeof(q));
+                return ecs::PropertyValue::make_quat(q);
+            }
+            case ecs::PropertyType::String:
+            case ecs::PropertyType::AssetUri: {
+                const char* cstr = reinterpret_cast<const char*>(base);
+                const size_t len = safe_cstr_len(cstr, sz);
+                std::string s(cstr, len);
+                return (ptype == ecs::PropertyType::AssetUri)
+                    ? ecs::PropertyValue::make_asset_uri(std::move(s))
+                    : ecs::PropertyValue::make_string(std::move(s));
+            }
+            case ecs::PropertyType::Enum: {
+                int64_t ev = 0;
+                if (sz == 1u) { uint8_t x = 0; std::memcpy(&x, base, 1u); ev = static_cast<int64_t>(x); }
+                else if (sz == 2u) { int16_t x = 0; std::memcpy(&x, base, 2u); ev = static_cast<int64_t>(x); }
+                else if (sz == 4u) { int32_t x = 0; std::memcpy(&x, base, 4u); ev = static_cast<int64_t>(x); }
+                else if (sz == 8u) { std::memcpy(&ev, base, 8u); }
+                else return std::unexpected(make_error(ErrorCode::Internal, "Unsupported Enum storage size"));
+                return ecs::PropertyValue::make_enum(ev);
+            }
+            case ecs::PropertyType::Flags: {
+                uint64_t fv = 0u;
+                if (sz == 1u) { uint8_t x = 0; std::memcpy(&x, base, 1u); fv = x; }
+                else if (sz == 2u) { uint16_t x = 0; std::memcpy(&x, base, 2u); fv = x; }
+                else if (sz == 4u) { uint32_t x = 0; std::memcpy(&x, base, 4u); fv = x; }
+                else if (sz == 8u) { std::memcpy(&fv, base, 8u); }
+                else return std::unexpected(make_error(ErrorCode::Internal, "Unsupported Flags storage size"));
+                return ecs::PropertyValue::make_flags(fv);
+            }
+        }
+        return std::unexpected(make_error(ErrorCode::Internal, "Unsupported plugin property type"));
+    };
+
+    meta.setter = [off, sz, ptype](void* comp, const ecs::PropertyValue& val) -> Status {
+        if (!comp) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Null plugin component buffer"));
+        auto* base = static_cast<uint8_t*>(comp) + off;
+        switch (ptype) {
+            case ecs::PropertyType::Bool: {
+                const uint8_t b = val.as_bool() ? 1u : 0u;
+                std::memcpy(base, &b, 1u);
+                return {};
+            }
+            case ecs::PropertyType::Int32: {
+                const int32_t v = val.as_int32();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Int32 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::UInt32: {
+                const uint32_t v = val.as_uint32();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid UInt32 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Int64: {
+                const int64_t v = val.as_int64();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Int64 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::UInt64: {
+                const uint64_t v = val.as_uint64();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid UInt64 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Float: {
+                const float v = val.as_float();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Double: {
+                const double v = val.as_double();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Double size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Float2: {
+                const Float2 v = val.as_float2();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float2 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Float3: {
+                const Float3 v = val.as_float3();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float3 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Float4: {
+                const Float4 v = val.as_float4();
+                if (sz < sizeof(v)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Float4 size"));
+                std::memcpy(base, &v, sizeof(v));
+                return {};
+            }
+            case ecs::PropertyType::Quat: {
+                const Quat q = val.as_quat();
+                if (sz < sizeof(q)) return std::unexpected(make_error(ErrorCode::Internal, "Invalid Quat size"));
+                std::memcpy(base, &q, sizeof(q));
+                return {};
+            }
+            case ecs::PropertyType::String:
+            case ecs::PropertyType::AssetUri: {
+                const std::string& s = val.as_string();
+                const size_t n = std::min(s.size(), sz - 1u);
+                if (n > 0u) std::memcpy(base, s.data(), n);
+                std::memset(base + n, 0, sz - n);
+                return {};
+            }
+            case ecs::PropertyType::Enum: {
+                const int64_t ev = val.as_int64();
+                if (sz == 1u) { const uint8_t x = static_cast<uint8_t>(ev); std::memcpy(base, &x, 1u); }
+                else if (sz == 2u) { const int16_t x = static_cast<int16_t>(ev); std::memcpy(base, &x, 2u); }
+                else if (sz == 4u) { const int32_t x = static_cast<int32_t>(ev); std::memcpy(base, &x, 4u); }
+                else if (sz == 8u) { std::memcpy(base, &ev, 8u); }
+                else return std::unexpected(make_error(ErrorCode::Internal, "Unsupported Enum storage size"));
+                return {};
+            }
+            case ecs::PropertyType::Flags: {
+                const uint64_t fv = val.as_uint64();
+                if (sz == 1u) { const uint8_t x = static_cast<uint8_t>(fv); std::memcpy(base, &x, 1u); }
+                else if (sz == 2u) { const uint16_t x = static_cast<uint16_t>(fv); std::memcpy(base, &x, 2u); }
+                else if (sz == 4u) { const uint32_t x = static_cast<uint32_t>(fv); std::memcpy(base, &x, 4u); }
+                else if (sz == 8u) { std::memcpy(base, &fv, 8u); }
+                else return std::unexpected(make_error(ErrorCode::Internal, "Unsupported Flags storage size"));
+                return {};
+            }
+        }
+        return std::unexpected(make_error(ErrorCode::Internal, "Unsupported plugin property type"));
+    };
+}
+
+ecs::ComponentTypeDesc build_plugin_component_type_from_schema(const RegisteredComponentInfo& info) {
+    ecs::ComponentTypeDesc td{};
+    td.name = info.name;
+    td.display_name = info.name;
+    td.category = "Plugin";
+    td.version = 1u;
+    td.is_plugin_component = true;
+    td.plugin_name = info.plugin_name;
+    td.schema_json = info.schema_json;
+    td.component_meta.size = info.data_size;
+    td.component_meta.align = std::max<uint32_t>(info.data_align, 1u);
+
+    auto parsed = scene::parse_json(info.schema_json);
+    if (parsed && parsed->is_object()) {
+        if (const auto* dn = parsed->find("title"); dn && dn->is_string() && !dn->string_val.empty()) {
+            td.display_name = dn->string_val;
+        }
+        if (const auto* cat = parsed->find("x-category"); cat && cat->is_string() && !cat->string_val.empty()) {
+            td.category = cat->string_val;
+        }
+        if (const auto* props = parsed->find("properties"); props && props->is_object()) {
+            size_t cursor_off = 0u;
+            for (const auto& [pname, pschema] : props->object_val) {
+                if (!pschema.is_object()) continue;
+                ecs::PropertyMeta pm{};
+                pm.name = pname;
+                pm.display_name = pname;
+                pm.category = td.category;
+                pm.serializable = true;
+                pm.inspectable = true;
+
+                if (const auto* dn = pschema.find("x-display-name"); dn && dn->is_string() && !dn->string_val.empty()) {
+                    pm.display_name = dn->string_val;
+                } else if (const auto* dn2 = pschema.find("title"); dn2 && dn2->is_string() && !dn2->string_val.empty()) {
+                    pm.display_name = dn2->string_val;
+                }
+                if (const auto* cat = pschema.find("x-category"); cat && cat->is_string() && !cat->string_val.empty()) {
+                    pm.category = cat->string_val;
+                }
+                if (const auto* tip = pschema.find("description"); tip && tip->is_string()) {
+                    pm.tooltip = tip->string_val;
+                }
+                if (const auto* ro = pschema.find("readOnly"); ro && ro->is_bool()) {
+                    pm.read_only = ro->bool_val;
+                }
+                if (const auto* rep = pschema.find("x-replicated"); rep && rep->is_bool()) {
+                    pm.replicated = rep->bool_val;
+                }
+                if (const auto* af = pschema.find("x-asset-filter"); af && af->is_string()) {
+                    pm.asset_filter = af->string_val;
+                }
+
+                // Infer PropertyType
+                pm.type = ecs::PropertyType::Float;
+                if (const auto* xtype = pschema.find("x-stratum-type"); xtype && xtype->is_string()) {
+                    if (auto pt = ecs::property_type_from_string(xtype->string_val)) {
+                        pm.type = *pt;
+                    }
+                } else if (const auto* jtype = pschema.find("type"); jtype && jtype->is_string()) {
+                    if (jtype->string_val == "boolean") pm.type = ecs::PropertyType::Bool;
+                    else if (jtype->string_val == "integer") pm.type = ecs::PropertyType::Int32;
+                    else if (jtype->string_val == "number") pm.type = ecs::PropertyType::Float;
+                    else if (jtype->string_val == "string") pm.type = ecs::PropertyType::String;
+                    else if (jtype->string_val == "array") pm.type = ecs::PropertyType::Float3;
+                }
+
+                // Parse JSON Schema enum array
+                if (const auto* en = pschema.find("enum"); en && en->is_array() && !en->array_val.empty()) {
+                    pm.type = ecs::PropertyType::Enum;
+                    int64_t idx = 0;
+                    for (const auto& ev : en->array_val) {
+                        if (ev.is_string()) {
+                            pm.enum_entries.push_back(ecs::EnumEntry{ev.string_val, idx, ev.string_val});
+                        } else if (ev.is_number() && std::isfinite(ev.number_val) &&
+                                   ev.number_val >= -0x1p63 && ev.number_val < 0x1p63) {
+                            const int64_t v = static_cast<int64_t>(std::round(ev.number_val));
+                            pm.enum_entries.push_back(ecs::EnumEntry{std::to_string(v), v, std::to_string(v)});
+                        }
+                        ++idx;
+                    }
+                }
+
+                // Range (guard non-finite or inverted bounds)
+                const auto* mn = pschema.find("minimum");
+                const auto* mx = pschema.find("maximum");
+                if (mn && mn->is_number() && mx && mx->is_number() &&
+                    std::isfinite(mn->number_val) && std::isfinite(mx->number_val) &&
+                    mn->number_val <= mx->number_val) {
+                    pm.has_range = true;
+                    pm.min_val = mn->number_val;
+                    pm.max_val = mx->number_val;
+                }
+                if (const auto* st = pschema.find("x-step");
+                    st && st->is_number() && std::isfinite(st->number_val) && st->number_val > 0.0) {
+                    pm.step = st->number_val;
+                }
+
+                // Default value
+                pm.has_default = true;
+                if (const auto* dv = pschema.find("default"); dv != nullptr) {
+                    if (!parse_plugin_json_default(*dv, pm.type, pm.enum_entries, pm.default_value)) {
+                        pm.default_value = default_value_for_type(pm.type, pm.enum_entries);
+                    }
+                } else {
+                    pm.default_value = default_value_for_type(pm.type, pm.enum_entries);
+                }
+
+                // Assign naturally-aligned offset/size matching C struct ABI when buffer fits
+                size_t psz = 4u;
+                size_t palign = 4u;
+                switch (pm.type) {
+                    case ecs::PropertyType::Bool:
+                        psz = 1u; palign = 1u; break;
+                    case ecs::PropertyType::Int32:
+                    case ecs::PropertyType::UInt32:
+                    case ecs::PropertyType::Float:
+                    case ecs::PropertyType::Enum:
+                    case ecs::PropertyType::Flags:
+                        psz = 4u; palign = 4u; break;
+                    case ecs::PropertyType::Int64:
+                    case ecs::PropertyType::UInt64:
+                    case ecs::PropertyType::Double:
+                        psz = 8u; palign = 8u; break;
+                    case ecs::PropertyType::Float2:
+                        psz = 8u; palign = 4u; break;
+                    case ecs::PropertyType::Float3:
+                        psz = 12u; palign = 4u; break;
+                    case ecs::PropertyType::Float4:
+                    case ecs::PropertyType::Quat:
+                        psz = 16u; palign = 4u; break;
+                    case ecs::PropertyType::String:
+                    case ecs::PropertyType::AssetUri:
+                        psz = 0u; palign = 1u; break;
+                }
+                const size_t aligned_off = (palign > 1u)
+                    ? ((cursor_off + palign - 1u) & ~(palign - 1u))
+                    : cursor_off;
+                if (psz > 0u && aligned_off + psz <= static_cast<size_t>(info.data_size)) {
+                    pm.offset = aligned_off;
+                    pm.size = psz;
+                    cursor_off = aligned_off + psz;
+                    wire_raw_buffer_property_accessors(pm, info.data_size);
+                }
+
+                td.properties.push_back(std::move(pm));
+            }
+        }
+    }
+
+    const uint32_t dsize = info.data_size;
+    std::vector<std::pair<ecs::PropertySetterFn, ecs::PropertyValue>> default_writers;
+    for (const auto& p : td.properties) {
+        if (p.setter && p.has_default) {
+            default_writers.emplace_back(p.setter, p.default_value);
+        }
+    }
+    td.reset_defaults = [dsize, writers = std::move(default_writers)](void* comp) {
+        if (!comp) return;
+        if (dsize > 0u) {
+            std::memset(comp, 0, dsize);
+        }
+        for (const auto& [setter, def_val] : writers) {
+            if (setter) {
+                (void)setter(comp, def_val);
+            }
+        }
+    };
+    return td;
 }
 
 std::filesystem::path make_unique_plugin_temp_path(const std::filesystem::path& src_path) {
@@ -280,6 +843,7 @@ PluginManager::PluginManager() {
     host_vtable_.alloc = &PluginManager::host_alloc;
     host_vtable_.free = &PluginManager::host_free;
     host_vtable_.register_upscaler_provider = &PluginManager::host_register_upscaler_provider;
+    host_vtable_.register_component_properties = &PluginManager::host_register_component_properties;
 }
 
 PluginManager::~PluginManager() {
@@ -364,7 +928,15 @@ void PluginManager::unregister_plugin_hooks(LoadedPlugin& plugin) noexcept {
     }
     plugin.bt_nodes.clear();
 
-    // 4. Clear manager-local hooks so no dangling callback pointers remain
+    // 4. Unregister reflected plugin components from global ecs::TypeRegistry
+    for (const auto& comp : plugin.components) {
+        if (auto existing = ecs::TypeRegistry::instance().find_by_name(comp.name);
+            existing && existing->is_plugin_component && existing->plugin_name == plugin.name) {
+            (void)ecs::TypeRegistry::instance().unregister_type(comp.name);
+        }
+    }
+
+    // 5. Clear manager-local hooks so no dangling callback pointers remain
     plugin.systems.clear();
     plugin.cli_commands.clear();
     plugin.editor_panels.clear();
@@ -971,13 +1543,184 @@ int32_t PluginManager::host_register_component(StratumPluginContext* ctx,
         }
     }
 
+    if (auto existing = ecs::TypeRegistry::instance().find_by_name(desc->name);
+        existing && (!existing->is_plugin_component || existing->plugin_name != plugin->name)) {
+        return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+    }
+
     RegisteredComponentInfo info{};
     info.plugin_name = plugin->name;
     info.name = desc->name;
     info.data_size = desc->data_size;
     info.data_align = std::max<uint32_t>(desc->data_align, 1u);
     info.schema_json = desc->schema_json ? desc->schema_json : "{}";
+
+    ecs::ComponentTypeDesc reflected = build_plugin_component_type_from_schema(info);
+    if (auto reg_st = ecs::TypeRegistry::instance().register_type(std::move(reflected), true); !reg_st) {
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
+
     plugin->components.push_back(std::move(info));
+    return STRATUM_PLUGIN_OK;
+}
+
+int32_t PluginManager::host_register_component_properties(
+    StratumPluginContext* ctx,
+    const StratumPluginComponentReflectionDesc* desc) {
+    if (!ctx || !ctx->manager || !ctx->plugin_ptr || !desc ||
+        desc->struct_size < sizeof(StratumPluginComponentReflectionDesc) ||
+        !desc->component_name || desc->component_name[0] == '\0') {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    auto* plugin = static_cast<LoadedPlugin*>(ctx->plugin_ptr);
+    if (!plugin->in_on_load) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    if (desc->property_count > 0u && !desc->properties) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+
+    const RegisteredComponentInfo* comp_info = nullptr;
+    for (const auto& c : plugin->components) {
+        if (c.name == desc->component_name) {
+            comp_info = &c;
+            break;
+        }
+    }
+    if (!comp_info) {
+        return STRATUM_PLUGIN_ERR_NOT_FOUND;
+    }
+
+    ecs::ComponentTypeDesc td{};
+    td.name = comp_info->name;
+    td.display_name = (desc->display_name && desc->display_name[0] != '\0')
+        ? std::string(desc->display_name)
+        : comp_info->name;
+    td.category = (desc->category && desc->category[0] != '\0')
+        ? std::string(desc->category)
+        : std::string("Plugin");
+    td.version = (desc->version == 0u) ? 1u : desc->version;
+    td.is_plugin_component = true;
+    td.plugin_name = plugin->name;
+    td.schema_json = comp_info->schema_json;
+    td.component_meta.size = comp_info->data_size;
+    td.component_meta.align = std::max<uint32_t>(comp_info->data_align, 1u);
+
+    td.properties.reserve(desc->property_count);
+    for (uint32_t i = 0u; i < desc->property_count; ++i) {
+        const StratumPluginPropertyDesc& pd = desc->properties[i];
+        if (!pd.name || pd.name[0] == '\0') {
+            return STRATUM_PLUGIN_ERR_INVALID_ARG;
+        }
+        auto ptype = plugin_prop_type_to_ecs(pd.type);
+        if (!ptype) {
+            return STRATUM_PLUGIN_ERR_INVALID_ARG;
+        }
+        if (pd.size > 0u &&
+            (static_cast<uint64_t>(pd.offset) + static_cast<uint64_t>(pd.size) >
+             static_cast<uint64_t>(comp_info->data_size))) {
+            return STRATUM_PLUGIN_ERR_INVALID_ARG;
+        }
+        for (const auto& existing_p : td.properties) {
+            if (existing_p.name == pd.name) {
+                return STRATUM_PLUGIN_ERR_ALREADY_EXISTS;
+            }
+        }
+
+        ecs::PropertyMeta pm{};
+        pm.name = pd.name;
+        pm.display_name = (pd.display_name && pd.display_name[0] != '\0')
+            ? std::string(pd.display_name)
+            : pm.name;
+        pm.category = (pd.category && pd.category[0] != '\0')
+            ? std::string(pd.category)
+            : td.category;
+        pm.tooltip = pd.tooltip ? std::string(pd.tooltip) : std::string{};
+        pm.type = *ptype;
+        pm.offset = pd.offset;
+        pm.size = pd.size;
+        const uint32_t flags = (pd.flags == 0u)
+            ? (STRATUM_PLUGIN_PROP_FLAG_SERIALIZABLE | STRATUM_PLUGIN_PROP_FLAG_INSPECTABLE)
+            : pd.flags;
+        pm.read_only = (flags & STRATUM_PLUGIN_PROP_FLAG_READ_ONLY) != 0u;
+        pm.serializable = (flags & STRATUM_PLUGIN_PROP_FLAG_SERIALIZABLE) != 0u;
+        pm.inspectable = (flags & STRATUM_PLUGIN_PROP_FLAG_INSPECTABLE) != 0u;
+        pm.replicated = (flags & STRATUM_PLUGIN_PROP_FLAG_REPLICATED) != 0u;
+        if (pd.has_range != 0u &&
+            (!std::isfinite(pd.min_val) || !std::isfinite(pd.max_val) || pd.min_val > pd.max_val)) {
+            return STRATUM_PLUGIN_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(pd.step) || pd.step < 0.0) {
+            return STRATUM_PLUGIN_ERR_INVALID_ARG;
+        }
+        pm.has_range = (pd.has_range != 0u);
+        pm.min_val = pd.min_val;
+        pm.max_val = pd.max_val;
+        pm.step = (pd.step > 0.0) ? pd.step : 0.1;
+        pm.asset_filter = pd.asset_filter ? std::string(pd.asset_filter) : std::string{};
+
+        if (pd.enum_entries_json && pd.enum_entries_json[0] != '\0') {
+            auto parsed_en = scene::parse_json(pd.enum_entries_json);
+            if (!parsed_en || !parsed_en->is_array()) {
+                return STRATUM_PLUGIN_ERR_INVALID_ARG;
+            }
+            for (const auto& item : parsed_en->array_val) {
+                if (!item.is_object()) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+                const auto* nm = item.find("name");
+                const auto* vl = item.find("value");
+                if (!nm || !nm->is_string() || nm->string_val.empty() ||
+                    !vl || !vl->is_number() || !std::isfinite(vl->number_val) ||
+                    vl->number_val < -0x1p63 || vl->number_val >= 0x1p63) {
+                    return STRATUM_PLUGIN_ERR_INVALID_ARG;
+                }
+                std::string dn = nm->string_val;
+                if (const auto* dnv = item.find("display_name"); dnv && dnv->is_string() && !dnv->string_val.empty()) {
+                    dn = dnv->string_val;
+                }
+                pm.enum_entries.push_back(ecs::EnumEntry{
+                    nm->string_val,
+                    static_cast<int64_t>(std::round(vl->number_val)),
+                    std::move(dn)
+                });
+            }
+        }
+
+        pm.has_default = true;
+        if (pd.default_value_json && pd.default_value_json[0] != '\0') {
+            auto parsed_def = scene::parse_json(pd.default_value_json);
+            if (!parsed_def || !parse_plugin_json_default(*parsed_def, pm.type, pm.enum_entries, pm.default_value)) {
+                return STRATUM_PLUGIN_ERR_INVALID_ARG;
+            }
+        } else {
+            pm.default_value = default_value_for_type(pm.type, pm.enum_entries);
+        }
+
+        wire_raw_buffer_property_accessors(pm, comp_info->data_size);
+        td.properties.push_back(std::move(pm));
+    }
+
+    const uint32_t dsize = comp_info->data_size;
+    std::vector<std::pair<ecs::PropertySetterFn, ecs::PropertyValue>> default_writers;
+    for (const auto& p : td.properties) {
+        if (p.setter && p.has_default) {
+            default_writers.emplace_back(p.setter, p.default_value);
+        }
+    }
+    td.reset_defaults = [dsize, writers = std::move(default_writers)](void* comp) {
+        if (!comp) return;
+        if (dsize > 0u) {
+            std::memset(comp, 0, dsize);
+        }
+        for (const auto& [setter, def_val] : writers) {
+            if (setter) {
+                (void)setter(comp, def_val);
+            }
+        }
+    };
+
+    if (auto reg_st = ecs::TypeRegistry::instance().register_type(std::move(td), true); !reg_st) {
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
     return STRATUM_PLUGIN_OK;
 }
 

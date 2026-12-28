@@ -166,6 +166,8 @@ private:
 
     // Host vtable trampolines (extern "C" compatible static functions)
     static int32_t host_register_component(StratumPluginContext* ctx, const StratumPluginComponentDesc* desc);
+    static int32_t host_register_component_properties(StratumPluginContext* ctx,
+                                                      const StratumPluginComponentReflectionDesc* desc);
     static int32_t host_register_system(StratumPluginContext* ctx,
                                         const char* name,
                                         uint32_t phase,

@@ -648,9 +648,9 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 17 exact tools with object inputSchema!
+        // tools/list MUST expose all 18 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 17u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 18u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
@@ -660,7 +660,8 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
                                 "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
                                 "runtime.assert", "render.capture", "physics.debug",
                                 "profiler.capture", "editor.undo", "project.package",
-                                "blueprint.inspect", "blueprint.edit", "blueprint.compile"}) {
+                                "blueprint.inspect", "blueprint.edit", "blueprint.compile",
+                                "schema.components"}) {
             STRATUM_EXPECT_TRUE(names.contains(req));
         }
         // Standard JSON-RPC 2.0 error codes
@@ -1717,6 +1718,470 @@ scene "Rank6McpFullSim" {
 
         STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", parse_ok(R"({"stop": true})")).has_value());
         sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_reflection_schema_query_patch_undo_redo_and_validation) {
+    TempDir tmp("stratum_rank11_mcp_refl");
+    const fs::path scene_path = tmp.path / "refl_scene.stscene";
+    {
+        std::ofstream ofs(scene_path);
+        ofs << R"stscene(scene "ReflScene" {
+  version: 2
+  camera "Main" { pos: [0, 2, 6], look_at: [0, 0, 0], fov: 60, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Hero" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.6, 0.5, 0.4, 1], metallic: 0.2, roughness: 0.5, emissive: 0.1 }
+  }
+}
+)stscene";
+    }
+
+    {
+        plugin::PluginManager pm;
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+        const char* plugin_path = STRATUM_AETHER_PLUGIN_PATH;
+        const std::string expected_plugin_comp = "AetherRelicCharge";
+#elif defined(STRATUM_SAMPLE_PLUGIN_PATH)
+        const char* plugin_path = STRATUM_SAMPLE_PLUGIN_PATH;
+        const std::string expected_plugin_comp = "CitadelPluginBeacon";
+#else
+        const char* plugin_path = nullptr;
+        const std::string expected_plugin_comp;
+#endif
+        if (plugin_path != nullptr && fs::exists(plugin_path)) {
+            STRATUM_EXPECT_TRUE(pm.load_plugin(plugin_path).has_value());
+        }
+
+        AuthoringSession sess;
+        sess.set_plugin_manager(&pm);
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. schema.components returns all 20+ built-ins + loaded plugin component
+        auto sc = sess.call_tool("schema.components", parse_ok(R"({})"));
+        STRATUM_EXPECT_TRUE(sc.has_value());
+        if (sc) {
+            STRATUM_EXPECT_TRUE(sc->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(sc->find("builtin_count")->number_val >= 21.0);
+            if (!expected_plugin_comp.empty() && pm.plugin_count() > 0u) {
+                STRATUM_EXPECT_TRUE(sc->find("plugin_count")->number_val >= 1.0);
+            }
+        }
+
+        // Filter single built-in component (MaterialComponent) and verify range/enum metadata
+        auto mat_sc = sess.call_tool("schema.components", parse_ok(R"({"component": "MaterialComponent"})"));
+        STRATUM_EXPECT_TRUE(mat_sc.has_value());
+        if (mat_sc) {
+            const auto* comps = mat_sc->find("components");
+            STRATUM_EXPECT_TRUE(comps && comps->is_array() && comps->array_val.size() == 1u);
+            if (comps && comps->array_val.size() == 1u) {
+                const auto* props = comps->array_val[0].find("properties");
+                STRATUM_EXPECT_TRUE(props && props->is_array() && props->array_val.size() >= 15u);
+                bool found_alpha_enum = false;
+                bool found_roughness_range = false;
+                for (const auto& p : props->array_val) {
+                    const std::string pn = p.find("name")->string_val;
+                    if (pn == "alpha_mode") {
+                        found_alpha_enum = (p.find("type")->string_val == "Enum") &&
+                                           (p.find("enum_entries") != nullptr && p.find("enum_entries")->array_val.size() == 3u);
+                    }
+                    if (pn == "roughness") {
+                        found_roughness_range = p.find("has_range")->bool_val &&
+                                                p.find("min_val")->number_val == 0.01 &&
+                                                p.find("max_val")->number_val == 1.0;
+                    }
+                }
+                STRATUM_EXPECT_TRUE(found_alpha_enum);
+                STRATUM_EXPECT_TRUE(found_roughness_range);
+            }
+        }
+
+        // Unknown component filter returns NotFound error
+        auto unk_sc = sess.call_tool("schema.components", parse_ok(R"({"component": "DoesNotExistComp"})"));
+        STRATUM_EXPECT_FALSE(unk_sc.has_value());
+        STRATUM_EXPECT_EQ(unk_sc.error().code, ErrorCode::NotFound);
+
+        // 2. Patch built-in reflected properties (MaterialComponent.roughness, alpha_mode) + Undo/Redo!
+        auto patch_ok = sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "ReflectedMaterialPatch",
+            "save": true,
+            "ops": [
+                {"op": "set_property", "entity": "Hero", "component": "MaterialComponent", "property": "roughness", "value": 0.15},
+                {"op": "set_property", "entity": "Hero", "component": "MaterialComponent", "property": "alpha_mode", "value": "Mask"}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(patch_ok.has_value());
+        STRATUM_EXPECT_NEAR(sess.scene_doc().entities[0].material->roughness, 0.15f, 1e-5f);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities[0].material->alpha_mode, 1u);
+
+        // Reject out-of-range, invalid enum, read-only, and unknown reflected properties cleanly!
+        const size_t undo_before_invalid = sess.undo_stack().undo_count();
+        auto bad_range = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Hero", "component": "MaterialComponent", "property": "roughness", "value": 5.0}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_range.has_value());
+        STRATUM_EXPECT_EQ(bad_range.error().code, ErrorCode::ValidationError);
+
+        auto bad_enum = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Hero", "component": "MaterialComponent", "property": "alpha_mode", "value": "BogusMode"}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_enum.has_value());
+        STRATUM_EXPECT_EQ(bad_enum.error().code, ErrorCode::ValidationError);
+
+        auto bad_ro = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Hero", "component": "TransformComponent", "property": "dirty", "value": false}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_ro.has_value());
+        STRATUM_EXPECT_EQ(bad_ro.error().code, ErrorCode::ValidationError);
+
+        auto bad_field = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Hero", "component": "MaterialComponent", "property": "no_such_prop", "value": 1.0}]
+        })"));
+        STRATUM_EXPECT_FALSE(bad_field.has_value());
+        STRATUM_EXPECT_EQ(bad_field.error().code, ErrorCode::ValidationError);
+
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), undo_before_invalid);
+        STRATUM_EXPECT_NEAR(sess.scene_doc().entities[0].material->roughness, 0.15f, 1e-5f);
+
+        // Undo & Redo work cleanly on reflected patches
+        STRATUM_EXPECT_TRUE(sess.call_tool("editor.undo", parse_ok(R"({"direction": "undo"})")).has_value());
+        STRATUM_EXPECT_NEAR(sess.scene_doc().entities[0].material->roughness, 0.5f, 1e-5f);
+        STRATUM_EXPECT_EQ(sess.scene_doc().entities[0].material->alpha_mode, 0u);
+        STRATUM_EXPECT_TRUE(sess.call_tool("editor.undo", parse_ok(R"({"direction": "redo"})")).has_value());
+        STRATUM_EXPECT_NEAR(sess.scene_doc().entities[0].material->roughness, 0.15f, 1e-5f);
+
+        // 3. Attach, query, patch, validate, reset, save/reload, and undo/redo plugin component!
+        if (pm.plugin_count() > 0u && expected_plugin_comp == "AetherRelicCharge") {
+            auto add_p = sess.call_tool("scene.patch", parse_ok(R"({
+                "label": "AttachAetherRelic",
+                "save": true,
+                "ops": [
+                    {"op": "add_component", "entity": "Hero", "component": "AetherRelicCharge",
+                     "data": {"charge": 72.5, "resonance_mode": "Overcharged", "relic_tier": 3}}
+                ]
+            })"));
+            STRATUM_EXPECT_TRUE(add_p.has_value());
+
+            // Reject out-of-range charge (>100) and read-only relic_id!
+            auto plug_oob = sess.call_tool("scene.patch", parse_ok(R"({
+                "ops": [{"op": "set_property", "entity": "Hero", "component": "AetherRelicCharge", "property": "charge", "value": 999.0}]
+            })"));
+            STRATUM_EXPECT_FALSE(plug_oob.has_value());
+            STRATUM_EXPECT_EQ(plug_oob.error().code, ErrorCode::ValidationError);
+
+            auto plug_ro = sess.call_tool("scene.patch", parse_ok(R"({
+                "ops": [{"op": "set_property", "entity": "Hero", "component": "AetherRelicCharge", "property": "relic_id", "value": "hacked"}]
+            })"));
+            STRATUM_EXPECT_FALSE(plug_ro.has_value());
+            STRATUM_EXPECT_EQ(plug_ro.error().code, ErrorCode::ValidationError);
+
+            // Query with include_reflected=true and component filter
+            auto q = sess.call_tool("scene.query", parse_ok(R"({"component": "AetherRelicCharge", "include_reflected": true})"));
+            STRATUM_EXPECT_TRUE(q.has_value());
+            if (q) {
+                STRATUM_EXPECT_EQ(q->find("entity_count")->number_val, 1.0);
+                const auto& ej = q->find("entities")->array_val[0];
+                const auto* rc = ej.find("reflected_components");
+                STRATUM_EXPECT_TRUE(rc != nullptr && rc->find("AetherRelicCharge") != nullptr);
+                if (rc && rc->find("AetherRelicCharge")) {
+                    const auto* ac = rc->find("AetherRelicCharge");
+                    STRATUM_EXPECT_NEAR(ac->find("charge")->number_val, 72.5, 1e-4);
+                    STRATUM_EXPECT_EQ(ac->find("resonance_mode")->string_val, std::string("Overcharged"));
+                    STRATUM_EXPECT_EQ(ac->find("relic_tier")->number_val, 3.0);
+                }
+            }
+
+            // Disk roundtrip preserves custom_components cleanly
+            auto reloaded = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(reloaded.has_value());
+            if (reloaded) {
+                auto gv = scene::get_entity_reflected_property(reloaded->entities[0], "AetherRelicCharge", "charge");
+                STRATUM_EXPECT_TRUE(gv.has_value() && std::abs(gv->number_val - 72.5) < 1e-4);
+            }
+
+            // reset_property restores charge to default 25.0
+            auto rst_p = sess.call_tool("scene.patch", parse_ok(R"({
+                "ops": [{"op": "reset_property", "entity": "Hero", "component": "AetherRelicCharge", "property": "charge"}]
+            })"));
+            STRATUM_EXPECT_TRUE(rst_p.has_value());
+            auto gv2 = scene::get_entity_reflected_property(sess.scene_doc().entities[0], "AetherRelicCharge", "charge");
+            STRATUM_EXPECT_TRUE(gv2.has_value() && std::abs(gv2->number_val - 25.0) < 1e-4);
+        }
+
+        sess.set_plugin_manager(nullptr);
+        sess.shutdown();
+        pm.unload_all();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_scene_entity_no_silent_noop_and_unsupported_rejection) {
+    {
+        // Populate a SceneEntity with EVERY SceneEntity-attachable built-in component
+        scene::SceneEntity ent{};
+        ent.name = "FullCoverageEntity";
+        ent.mesh = "proc://cube";
+        ent.material = scene::SceneMaterial{};
+        ent.physics = scene::ScenePhysics{};
+        ent.character_controller = scene::SceneCharacterController{};
+        ent.audio = scene::SceneAudio{};
+        ent.script = scene::SceneScript{};
+        ent.nav_agent = scene::SceneNavAgent{};
+        ent.ai_agent = scene::SceneAiAgent{};
+        ent.particle_emitter = scene::SceneParticleEmitter{};
+        ent.cloth = scene::SceneCloth{};
+        ent.hair = scene::SceneHair{};
+        ent.atmosphere = scene::SceneAtmosphere{};
+        ent.volumetric_clouds = scene::SceneVolumetricClouds{};
+        ent.network = scene::SceneNetwork{};
+
+        // 1. All 15 unbacked runtime properties + NameComponent.name MUST return ErrorCode::Unsupported
+        struct UnbackedCase {
+            const char* comp;
+            const char* prop;
+            JsonValue val;
+        };
+        const std::vector<UnbackedCase> unbacked_cases = {
+            {"NameComponent", "name", JsonValue("Renamed")},
+            {"MeshRendererComponent", "mesh_asset_id", JsonValue(99)},
+            {"MeshRendererComponent", "lod_bias", JsonValue(2)},
+            {"MeshRendererComponent", "cast_shadows", JsonValue(false)},
+            {"MaterialComponent", "albedo_tex_id", JsonValue(7)},
+            {"MaterialComponent", "normal_tex_id", JsonValue(8)},
+            {"MaterialComponent", "orm_tex_id", JsonValue(9)},
+            {"MaterialComponent", "emissive_tex_id", JsonValue(10)},
+            {"MaterialComponent", "custom_material_id", JsonValue(11)},
+            {"MaterialComponent", "virtual_tex_id", JsonValue(12)},
+            {"RigidBodyDescComponent", "linear_velocity", parse_ok("[1,2,3]")},
+            {"RigidBodyDescComponent", "angular_velocity", parse_ok("[0,1,0]")},
+            {"CharacterControllerComponent", "velocity", parse_ok("[1,0,0]")},
+            {"AudioSourceComponent", "clip_id", JsonValue(55)},
+            {"ScriptComponent", "script_id", JsonValue(66)},
+            {"AiAgentComponent", "bt_asset_id", JsonValue(77)}
+        };
+        for (const auto& uc : unbacked_cases) {
+            STRATUM_EXPECT_FALSE(scene::is_entity_reflected_property_writable(uc.comp, uc.prop));
+            auto st_set = scene::set_entity_reflected_property(ent, uc.comp, uc.prop, uc.val, ecs::RangePolicy::Clamp);
+            STRATUM_EXPECT_FALSE(st_set.has_value());
+            STRATUM_EXPECT_EQ(st_set.error().code, ErrorCode::Unsupported);
+
+            auto st_rst = scene::reset_entity_reflected_property(ent, uc.comp, uc.prop);
+            STRATUM_EXPECT_FALSE(st_rst.has_value());
+            STRATUM_EXPECT_EQ(st_rst.error().code, ErrorCode::Unsupported);
+        }
+        auto st_rst_name_comp = scene::reset_entity_reflected_component(ent, "NameComponent");
+        STRATUM_EXPECT_FALSE(st_rst_name_comp.has_value());
+        STRATUM_EXPECT_EQ(st_rst_name_comp.error().code, ErrorCode::Unsupported);
+
+        // 2. Exhaustive ZERO-silent-no-op check across ALL 21 built-in components and EVERY property!
+        uint32_t verified_writable_props = 0u;
+        for (const auto& desc : ecs::TypeRegistry::instance().builtin_types()) {
+            if (!desc || !scene::entity_has_reflected_component(ent, desc->name)) {
+                continue;
+            }
+            for (const ecs::PropertyMeta& pm : desc->properties) {
+                if (pm.read_only || !scene::is_entity_reflected_property_writable(desc->name, pm.name)) {
+                    continue;
+                }
+                auto before_val = scene::get_entity_reflected_property(ent, desc->name, pm.name);
+                STRATUM_EXPECT_TRUE(before_val.has_value());
+                if (!before_val) continue;
+
+                // Construct a valid distinct mutation value for this PropertyType + range/enum
+                JsonValue mutated = JsonValue::make_null();
+                switch (pm.type) {
+                    case ecs::PropertyType::Bool:
+                        mutated = JsonValue(!before_val->bool_val);
+                        break;
+                    case ecs::PropertyType::Int32:
+                    case ecs::PropertyType::UInt32:
+                    case ecs::PropertyType::Int64:
+                    case ecs::PropertyType::UInt64: {
+                        const double cur = before_val->number_val;
+                        double nxt = cur + 1.0;
+                        if (pm.has_range && nxt > pm.max_val) nxt = std::max(pm.min_val, cur - 1.0);
+                        mutated = JsonValue(nxt);
+                        break;
+                    }
+                    case ecs::PropertyType::Float:
+                    case ecs::PropertyType::Double: {
+                        const double cur = before_val->number_val;
+                        const double delta = (pm.has_range && (pm.max_val - pm.min_val) < 0.2) ? 0.005 : 0.05;
+                        double nxt = cur + delta;
+                        if (pm.has_range && nxt > pm.max_val) nxt = cur - delta;
+                        mutated = JsonValue(nxt);
+                        break;
+                    }
+                    case ecs::PropertyType::Float2: {
+                        double x = before_val->array_val[0].number_val + 0.1;
+                        if (pm.has_range && x > pm.max_val) x = pm.min_val;
+                        mutated = JsonValue::make_array();
+                        mutated.push_back(x);
+                        mutated.push_back(before_val->array_val[1].number_val);
+                        break;
+                    }
+                    case ecs::PropertyType::Float3: {
+                        double x = before_val->array_val[0].number_val + 0.05;
+                        if (pm.has_range && x > pm.max_val) x = pm.min_val;
+                        mutated = JsonValue::make_array();
+                        mutated.push_back(x);
+                        mutated.push_back(before_val->array_val[1].number_val);
+                        mutated.push_back(before_val->array_val[2].number_val);
+                        break;
+                    }
+                    case ecs::PropertyType::Float4: {
+                        double x = before_val->array_val[0].number_val + 0.05;
+                        if (pm.has_range && x > pm.max_val) x = pm.min_val;
+                        mutated = JsonValue::make_array();
+                        mutated.push_back(x);
+                        mutated.push_back(before_val->array_val[1].number_val);
+                        mutated.push_back(before_val->array_val[2].number_val);
+                        mutated.push_back(before_val->array_val[3].number_val);
+                        break;
+                    }
+                    case ecs::PropertyType::Quat: {
+                        const Quat q = Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), radians(45.0f));
+                        mutated = JsonValue::make_array();
+                        mutated.push_back(q.x);
+                        mutated.push_back(q.y);
+                        mutated.push_back(q.z);
+                        mutated.push_back(q.w);
+                        break;
+                    }
+                    case ecs::PropertyType::String:
+                    case ecs::PropertyType::AssetUri:
+                        mutated = JsonValue(before_val->string_val + "_mut");
+                        break;
+                    case ecs::PropertyType::Enum: {
+                        std::string next_en = pm.enum_entries.front().name;
+                        for (const auto& ee : pm.enum_entries) {
+                            if (ee.name != before_val->string_val) {
+                                next_en = ee.name;
+                                break;
+                            }
+                        }
+                        mutated = JsonValue(next_en);
+                        break;
+                    }
+                    case ecs::PropertyType::Flags:
+                        mutated = JsonValue(static_cast<uint64_t>(static_cast<uint64_t>(before_val->number_val) ^ uint64_t{1}));
+                        break;
+                }
+
+                auto st = scene::set_entity_reflected_property(ent, desc->name, pm.name, mutated, ecs::RangePolicy::Clamp);
+                STRATUM_EXPECT_TRUE(st.has_value());
+                auto after_val = scene::get_entity_reflected_property(ent, desc->name, pm.name);
+                STRATUM_EXPECT_TRUE(after_val.has_value());
+                if (after_val) {
+                    // Prove the mutation ACTUALLY persisted (zero silent no-ops!)
+                    STRATUM_EXPECT_TRUE(scene::dump_json(*after_val, 0) != scene::dump_json(*before_val, 0));
+                }
+                ++verified_writable_props;
+            }
+
+            // Roundtrip serialize(include_read_only=false) -> apply_reflected_component_json MUST succeed!
+            auto ser = scene::serialize_entity_reflected_component(ent, desc->name, false);
+            STRATUM_EXPECT_TRUE(ser.has_value());
+            if (ser && desc->name != "NameComponent") {
+                scene::SceneEntity copy = ent;
+                auto app_st = scene::apply_reflected_component_json(copy, desc->name, *ser, ecs::RangePolicy::Reject);
+                STRATUM_EXPECT_TRUE(app_st.has_value());
+            }
+        }
+        STRATUM_EXPECT_TRUE(verified_writable_props >= 140u);
+
+        // 3. scene.patch rejects unbacked properties cleanly without polluting UndoStack
+        TempDir tmp("mcp_r11_unbacked");
+        const fs::path sp = tmp.path / "unbacked.stscene";
+        {
+            std::ofstream ofs(sp);
+            ofs << R"stscene(scene "UnbackedTest" {
+  version: 2
+  camera "Main" { pos: [0, 2, 6], look_at: [0, 0, 0], fov: 60, primary: true }
+  entity "Box" {
+    pos: [0, 0, 0], mesh: "proc://cube"
+    material: { albedo: [0.5, 0.5, 0.5, 1.0], roughness: 0.5 }
+  }
+}
+)stscene";
+        }
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = sp;
+        cfg.headless = true;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        auto p_cast = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Box", "component": "MeshRendererComponent", "property": "cast_shadows", "value": false}]
+        })"));
+        STRATUM_EXPECT_FALSE(p_cast.has_value());
+        STRATUM_EXPECT_EQ(p_cast.error().code, ErrorCode::Unsupported);
+
+        auto p_tex = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Box", "component": "MaterialComponent", "property": "albedo_tex_id", "value": 99}]
+        })"));
+        STRATUM_EXPECT_FALSE(p_tex.has_value());
+        STRATUM_EXPECT_EQ(p_tex.error().code, ErrorCode::Unsupported);
+
+        auto p_name = sess.call_tool("scene.patch", parse_ok(R"({
+            "ops": [{"op": "set_property", "entity": "Box", "component": "NameComponent", "property": "name", "value": "Other"}]
+        })"));
+        STRATUM_EXPECT_FALSE(p_name.has_value());
+        STRATUM_EXPECT_EQ(p_name.error().code, ErrorCode::Unsupported);
+
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 0u);
+        sess.shutdown();
+
+        // 4. Out-of-bounds double -> Enum/Flags rejected safely & exact typed conversion for in-bounds numbers
+        auto oob_enum = scene::property_value_from_json(JsonValue(1e30), ecs::PropertyType::Enum);
+        STRATUM_EXPECT_FALSE(oob_enum.has_value());
+        STRATUM_EXPECT_EQ(oob_enum.error().code, ErrorCode::ValidationError);
+
+        auto oob_flags = scene::property_value_from_json(JsonValue(1e30), ecs::PropertyType::Flags);
+        STRATUM_EXPECT_FALSE(oob_flags.has_value());
+        STRATUM_EXPECT_EQ(oob_flags.error().code, ErrorCode::ValidationError);
+
+        auto ok_i32 = scene::property_value_from_json(JsonValue(42), ecs::PropertyType::Int32);
+        STRATUM_EXPECT_TRUE(ok_i32.has_value() && ok_i32->type == ecs::PropertyType::Int32 && ok_i32->as_int32() == 42);
+        auto ok_i64 = scene::property_value_from_json(JsonValue(int64_t{10000000000LL}), ecs::PropertyType::Int64);
+        STRATUM_EXPECT_TRUE(ok_i64.has_value() && ok_i64->type == ecs::PropertyType::Int64 && ok_i64->as_int64() == 10000000000LL);
+        auto ok_u64 = scene::property_value_from_json(JsonValue(uint64_t{10000000000ULL}), ecs::PropertyType::UInt64);
+        STRATUM_EXPECT_TRUE(ok_u64.has_value() && ok_u64->type == ecs::PropertyType::UInt64 && ok_u64->as_uint64() == 10000000000ULL);
+        auto ok_f32 = scene::property_value_from_json(JsonValue(0.25), ecs::PropertyType::Float);
+        STRATUM_EXPECT_TRUE(ok_f32.has_value() && ok_f32->type == ecs::PropertyType::Float && std::abs(ok_f32->as_float() - 0.25f) < 1e-6f);
+
+        // 5. schema.components accurately reports scene_entity_writable per property
+        auto mesh_desc = ecs::TypeRegistry::instance().find_by_name("MeshRendererComponent");
+        STRATUM_EXPECT_TRUE(mesh_desc != nullptr);
+        if (mesh_desc) {
+            const JsonValue sj = scene::component_desc_to_schema_json(*mesh_desc);
+            const auto* props = sj.find("properties");
+            STRATUM_EXPECT_TRUE(props != nullptr && props->is_array());
+            bool saw_visible_writable = false;
+            bool saw_cast_shadows_non_writable = false;
+            if (props) {
+                for (const auto& pj : props->array_val) {
+                    const auto* nm = pj.find("name");
+                    const auto* sw = pj.find("scene_entity_writable");
+                    if (nm && sw && sw->is_bool()) {
+                        if (nm->string_val == "visible" && sw->bool_val) saw_visible_writable = true;
+                        if (nm->string_val == "cast_shadows" && !sw->bool_val) saw_cast_shadows_non_writable = true;
+                    }
+                }
+            }
+            STRATUM_EXPECT_TRUE(saw_visible_writable);
+            STRATUM_EXPECT_TRUE(saw_cast_shadows_non_writable);
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

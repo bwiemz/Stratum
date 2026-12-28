@@ -6,6 +6,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/reflection.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/editor_commands.hpp"
 #include "stratum/editor/editor_ui.hpp"
@@ -127,6 +128,29 @@ public:
     [[nodiscard]] Status remove_component_from_selected(ComponentKind kind);
     [[nodiscard]] Status reset_selected_transform();
     [[nodiscard]] Status reset_selected_component(ComponentKind kind);
+
+    // Rank 11 Reflection-Driven Inspector API (built-in & plugin components, all Undo/Redo-backed)
+    [[nodiscard]] std::vector<std::shared_ptr<const ecs::ComponentTypeDesc>> inspected_reflected_components() const;
+    [[nodiscard]] Status attach_reflected_component_to_selected(std::string_view component_name);
+    [[nodiscard]] Status detach_reflected_component_from_selected(std::string_view component_name);
+    [[nodiscard]] Result<scene::JsonValue> get_selected_reflected_property(
+        std::string_view component_name, std::string_view property_name) const;
+    [[nodiscard]] Status set_selected_reflected_property(
+        std::string_view component_name,
+        std::string_view property_name,
+        const scene::JsonValue& value,
+        uint64_t merge_token = 0u);
+    [[nodiscard]] Status reset_selected_reflected_property(
+        std::string_view component_name, std::string_view property_name);
+    [[nodiscard]] Status reset_selected_reflected_component(std::string_view component_name);
+    void set_inspector_scroll_y(float scroll_y) noexcept {
+        inspector_scroll_y_ = std::max(0.0f, scroll_y);
+    }
+    [[nodiscard]] float inspector_scroll_y() const noexcept { return inspector_scroll_y_; }
+    [[nodiscard]] float inspector_content_height() const noexcept { return inspector_last_content_h_; }
+    [[nodiscard]] uint32_t inspector_reflected_property_count() const noexcept {
+        return inspector_reflected_prop_count_;
+    }
     [[nodiscard]] Status add_scene_camera(const scene::SceneCamera& cam);
     [[nodiscard]] Status remove_scene_camera(std::string_view name);
     [[nodiscard]] Status add_scene_light(const scene::SceneLight& light);
@@ -484,6 +508,8 @@ private:
 
     float hierarchy_scroll_y_ = 0.0f;
     float inspector_scroll_y_ = 0.0f;
+    float inspector_last_content_h_ = 680.0f;
+    uint32_t inspector_reflected_prop_count_ = 0u;
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;

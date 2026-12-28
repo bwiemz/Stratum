@@ -1280,6 +1280,181 @@ Status EditorApp::reset_selected_component(ComponentKind kind) {
             std::string("Reset ") + component_kind_label(kind)));
 }
 
+std::vector<std::shared_ptr<const ecs::ComponentTypeDesc>> EditorApp::inspected_reflected_components() const {
+    std::vector<std::shared_ptr<const ecs::ComponentTypeDesc>> out;
+    if (selected_entity_name_.empty()) {
+        return out;
+    }
+    const auto& ents = runtime_.scene_doc().entities;
+    const scene::SceneEntity* se = nullptr;
+    for (const auto& e : ents) {
+        if (e.name == selected_entity_name_) {
+            se = &e;
+            break;
+        }
+    }
+    if (!se) {
+        return out;
+    }
+
+    const auto all = ecs::TypeRegistry::instance().all_types();
+    // Place attached plugin components first for prominent visibility, followed by built-ins
+    for (const auto& desc : all) {
+        if (desc && desc->is_plugin_component &&
+            scene::entity_has_reflected_component(*se, desc->name)) {
+            out.push_back(desc);
+        }
+    }
+    for (const auto& desc : all) {
+        if (desc && !desc->is_plugin_component &&
+            desc->name != "NameComponent" &&
+            scene::entity_has_reflected_component(*se, desc->name)) {
+            out.push_back(desc);
+        }
+    }
+    return out;
+}
+
+Status EditorApp::attach_reflected_component_to_selected(std::string_view component_name) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot edit components during Play mode"));
+    }
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    const scene::SceneEntity* cur = find_doc_entity(selected_entity_name_);
+    if (!cur) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+    }
+    scene::SceneEntity after = *cur;
+    if (auto st = scene::attach_entity_reflected_component(after, component_name); !st) {
+        return st;
+    }
+    if (after == *cur) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyEntityCommand>(
+            cur->name, *cur, std::move(after),
+            "Attach " + std::string(component_name)));
+}
+
+Status EditorApp::detach_reflected_component_from_selected(std::string_view component_name) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot edit components during Play mode"));
+    }
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    const scene::SceneEntity* cur = find_doc_entity(selected_entity_name_);
+    if (!cur) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+    }
+    scene::SceneEntity after = *cur;
+    if (auto st = scene::remove_entity_reflected_component(after, component_name); !st) {
+        return st;
+    }
+    if (after == *cur) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyEntityCommand>(
+            cur->name, *cur, std::move(after),
+            "Detach " + std::string(component_name)));
+}
+
+Result<scene::JsonValue> EditorApp::get_selected_reflected_property(
+    std::string_view component_name,
+    std::string_view property_name) const {
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    for (const auto& e : runtime_.scene_doc().entities) {
+        if (e.name == selected_entity_name_) {
+            return scene::get_entity_reflected_property(e, component_name, property_name);
+        }
+    }
+    return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+}
+
+Status EditorApp::set_selected_reflected_property(std::string_view component_name,
+                                                  std::string_view property_name,
+                                                  const scene::JsonValue& value,
+                                                  uint64_t merge_token) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot edit properties during Play mode"));
+    }
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    const scene::SceneEntity* cur = find_doc_entity(selected_entity_name_);
+    if (!cur) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+    }
+    scene::SceneEntity after = *cur;
+    if (auto st = scene::set_entity_reflected_property(
+            after, component_name, property_name, value, ecs::RangePolicy::Clamp); !st) {
+        return st;
+    }
+    if (after == *cur) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyEntityCommand>(
+            cur->name, *cur, std::move(after),
+            std::format("Set {}.{}", component_name, property_name),
+            merge_token));
+}
+
+Status EditorApp::reset_selected_reflected_property(std::string_view component_name,
+                                                    std::string_view property_name) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot reset properties during Play mode"));
+    }
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    const scene::SceneEntity* cur = find_doc_entity(selected_entity_name_);
+    if (!cur) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+    }
+    scene::SceneEntity after = *cur;
+    if (auto st = scene::reset_entity_reflected_property(after, component_name, property_name); !st) {
+        return st;
+    }
+    if (after == *cur) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyEntityCommand>(
+            cur->name, *cur, std::move(after),
+            std::format("Reset {}.{}", component_name, property_name)));
+}
+
+Status EditorApp::reset_selected_reflected_component(std::string_view component_name) {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "Cannot reset component during Play mode"));
+    }
+    if (selected_entity_name_.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No entity selected"));
+    }
+    const scene::SceneEntity* cur = find_doc_entity(selected_entity_name_);
+    if (!cur) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Selected entity missing"));
+    }
+    scene::SceneEntity after = *cur;
+    if (auto st = scene::reset_entity_reflected_component(after, component_name); !st) {
+        return st;
+    }
+    if (after == *cur) {
+        return {};
+    }
+    return execute_undoable(
+        std::make_unique<ModifyEntityCommand>(
+            cur->name, *cur, std::move(after),
+            "Reset " + std::string(component_name)));
+}
+
 Status EditorApp::add_scene_camera(const scene::SceneCamera& cam) {
     auto after_cams = runtime_.scene_doc().cameras;
     scene::SceneCamera added = cam;
@@ -2011,9 +2186,54 @@ void EditorApp::build_inspector_ui() {
     const scene::SceneEntity before = *se_ptr;
     scene::SceneEntity edited = before;
 
+    // Gather reflected components attached to this entity + unattached plugin components
+    const auto reflected_comps = inspected_reflected_components();
+    std::vector<std::shared_ptr<const ecs::ComponentTypeDesc>> unattached_plugins;
+    for (const auto& desc : ecs::TypeRegistry::instance().plugin_types()) {
+        if (desc && !scene::entity_has_reflected_component(edited, desc->name)) {
+            unattached_plugins.push_back(desc);
+        }
+    }
+
+    auto estimate_reflected_height = [&]() -> float {
+        float h = 32.0f; // "Reflected Properties" divider + header
+        for (const auto& desc : reflected_comps) {
+            if (!desc) continue;
+            h += 24.0f; // Component header bar
+            for (const ecs::PropertyMeta& pm : desc->properties) {
+                if (!pm.inspectable) continue;
+                const bool effectively_ro =
+                    pm.read_only || !scene::is_entity_reflected_property_writable(desc->name, pm.name);
+                if (effectively_ro) {
+                    h += 22.0f;
+                } else if (pm.type == ecs::PropertyType::Float2 ||
+                           pm.type == ecs::PropertyType::Float3) {
+                    h += 42.0f;
+                } else if (pm.type == ecs::PropertyType::Float4 ||
+                           pm.type == ecs::PropertyType::Quat) {
+                    h += 66.0f;
+                } else {
+                    h += 24.0f;
+                }
+            }
+            h += 8.0f;
+        }
+        if (!unattached_plugins.empty()) {
+            h += 24.0f + static_cast<float>(unattached_plugins.size()) * 24.0f + 8.0f;
+        }
+        return h;
+    };
+
+    float base_top_h = 330.0f;
+    if (!edited.parent.empty()) base_top_h += 16.0f;
+    if (edited.material) base_top_h += 148.0f;
+    if (edited.physics) base_top_h += 104.0f;
+
     const float view_y = kToolbarHeight + 28.0f;
     const float view_h = std::max(32.0f, (kToolbarHeight + panel_h) - view_y - 6.0f);
-    const float content_h = 680.0f;
+    const float content_h = std::max(680.0f, base_top_h + estimate_reflected_height() + 24.0f);
+    inspector_last_content_h_ = content_h;
+    inspector_reflected_prop_count_ = 0u;
     ui_.begin_scroll_region("insp_scroll", px + 4.0f, view_y, kInspectorWidth - 8.0f, view_h,
                             inspector_scroll_y_, content_h);
 
@@ -2146,6 +2366,286 @@ void EditorApp::build_inspector_ui() {
         ui_.end_scroll_region();
         ui_.end_panel();
         return;
+    }
+
+    // --- Rank 11 Reflection-Driven Inspector Section (Plugin + Built-In Reflected Components) ---
+    auto fit_label = [](std::string_view text, float max_px) -> std::string {
+        const size_t max_chars = static_cast<size_t>(std::max(1.0f, std::floor(max_px / 8.0f)));
+        if (text.size() <= max_chars) {
+            return std::string(text);
+        }
+        if (max_chars <= 2u) {
+            return std::string(text.substr(0u, max_chars));
+        }
+        return std::string(text.substr(0u, max_chars - 2u)) + "..";
+    };
+
+    y += 6.0f;
+    ui_.add_rect_filled(x, y, full_w, 1.0f, pack_rgba(72, 84, 106, 220));
+    y += 6.0f;
+    ui_.add_text(x, y, fit_label(std::format("Reflected ({})", reflected_comps.size()), full_w),
+                 pack_rgba(155, 220, 255, 255), 1.0f);
+    y += 18.0f;
+
+    const float rst_btn_w = 24.0f;
+    const float field_gap = 4.0f;
+    const float field_w = full_w - rst_btn_w - field_gap;
+
+    for (const auto& desc : reflected_comps) {
+        if (!desc) continue;
+        const std::string& cname = desc->name;
+        const bool is_plug = desc->is_plugin_component;
+
+        // Component header bar with [Rst] and optional [X] buttons (budgeted width -> 0 clipping)
+        const uint32_t hdr_bg = is_plug ? pack_rgba(44, 58, 86, 235) : pack_rgba(36, 44, 58, 225);
+        ui_.add_rect_filled(x, y, full_w, 20.0f, hdr_bg);
+        const float btns_w = is_plug ? 66.0f : 40.0f;
+        const std::string hdr_title = is_plug ? ("[P] " + desc->display_name) : desc->display_name;
+        ui_.add_text(x + 4.0f, y + 6.0f, fit_label(hdr_title, full_w - btns_w - 8.0f),
+                     is_plug ? pack_rgba(145, 235, 255, 255) : pack_rgba(210, 225, 245, 255), 1.0f);
+        if (is_plug) {
+            if (ui_.button("refl_rst_" + cname, "Rst", x + full_w - 64.0f, y + 1.0f, 36.0f, 18.0f)) {
+                (void)reset_selected_reflected_component(cname);
+                ui_.end_scroll_region();
+                ui_.end_panel();
+                return;
+            }
+            if (ui_.button("refl_rm_" + cname, "X", x + full_w - 24.0f, y + 1.0f, 22.0f, 18.0f)) {
+                (void)detach_reflected_component_from_selected(cname);
+                ui_.end_scroll_region();
+                ui_.end_panel();
+                return;
+            }
+        } else {
+            if (ui_.button("refl_rst_" + cname, "Rst", x + full_w - 38.0f, y + 1.0f, 36.0f, 18.0f)) {
+                (void)reset_selected_reflected_component(cname);
+                ui_.end_scroll_region();
+                ui_.end_panel();
+                return;
+            }
+        }
+        y += 24.0f;
+
+        for (const ecs::PropertyMeta& pm : desc->properties) {
+            if (!pm.inspectable) continue;
+            ++inspector_reflected_prop_count_;
+
+            auto val_res = scene::get_entity_reflected_property(edited, cname, pm.name);
+            const scene::JsonValue cur_val = val_res ? *val_res : scene::JsonValue::make_null();
+            const std::string wid = "refl_" + cname + "_" + pm.name;
+
+            const bool effectively_ro =
+                pm.read_only || !scene::is_entity_reflected_property_writable(cname, pm.name);
+            if (effectively_ro) {
+                ui_.add_rect_filled(x, y, full_w, 19.0f, pack_rgba(30, 34, 42, 210));
+                std::string val_txt;
+                if (cur_val.is_bool()) val_txt = cur_val.bool_val ? "true" : "false";
+                else if (cur_val.is_string()) val_txt = cur_val.string_val;
+                else if (cur_val.is_number()) val_txt = std::format("{:.3g}", cur_val.number_val);
+                else val_txt = scene::dump_json(cur_val, 0);
+                const std::string line = "[RO] " + pm.display_name + ": " + val_txt;
+                ui_.add_text(x + 4.0f, y + 5.0f, fit_label(line, full_w - 8.0f),
+                             pack_rgba(155, 165, 182, 255), 1.0f);
+                y += 22.0f;
+                continue;
+            }
+
+            if (pm.type == ecs::PropertyType::Bool) {
+                bool bval = cur_val.is_bool() ? cur_val.bool_val : false;
+                if (ui_.checkbox(wid, fit_label(pm.display_name, field_w - 28.0f), x, y, field_w, 20.0f, bval)) {
+                    if (scene::set_entity_reflected_property(edited, cname, pm.name, scene::JsonValue(bval), ecs::RangePolicy::Clamp)) {
+                        discrete_mutated = true;
+                    }
+                }
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            } else if (pm.type == ecs::PropertyType::Float || pm.type == ecs::PropertyType::Double) {
+                float fval = cur_val.is_number() ? static_cast<float>(cur_val.number_val) : 0.0f;
+                bool changed = false;
+                const std::string lbl = fit_label(pm.display_name, field_w * 0.56f);
+                if (pm.has_range) {
+                    changed = ui_.slider_float(wid, lbl, x, y, field_w, 20.0f, fval,
+                                               static_cast<float>(pm.min_val), static_cast<float>(pm.max_val));
+                } else {
+                    changed = ui_.drag_float(wid, lbl, x, y, field_w, 20.0f, fval,
+                                             static_cast<float>(pm.step), 0.0f, 0.0f);
+                }
+                if (changed) {
+                    if (scene::set_entity_reflected_property(edited, cname, pm.name, scene::JsonValue(static_cast<double>(fval)), ecs::RangePolicy::Clamp)) {
+                        continuous_mutated = true;
+                    }
+                }
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            } else if (pm.type == ecs::PropertyType::Int32 || pm.type == ecs::PropertyType::UInt32 ||
+                       pm.type == ecs::PropertyType::Int64 || pm.type == ecs::PropertyType::UInt64) {
+                float fval = cur_val.is_number() ? static_cast<float>(cur_val.number_val) : 0.0f;
+                const float min_v = pm.has_range ? static_cast<float>(pm.min_val) : 0.0f;
+                const float max_v = pm.has_range ? static_cast<float>(pm.max_val) : 0.0f;
+                const float spd = static_cast<float>(std::max(0.25, pm.step));
+                if (ui_.drag_float(wid, fit_label(pm.display_name, field_w * 0.56f), x, y, field_w, 20.0f, fval, spd, min_v, max_v)) {
+                    const double rounded = std::round(static_cast<double>(fval));
+                    if (scene::set_entity_reflected_property(edited, cname, pm.name, scene::JsonValue(rounded), ecs::RangePolicy::Clamp)) {
+                        continuous_mutated = true;
+                    }
+                }
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            } else if (pm.type == ecs::PropertyType::Enum) {
+                std::string cur_en = cur_val.is_string() ? cur_val.string_val : std::string("0");
+                if (cur_val.is_number() && std::isfinite(cur_val.number_val) &&
+                    cur_val.number_val >= -0x1p63 && cur_val.number_val < 0x1p63) {
+                    const auto ev = static_cast<int64_t>(std::round(cur_val.number_val));
+                    const std::string_view nm = pm.enum_name_for(ev);
+                    cur_en = nm.empty() ? std::to_string(ev) : std::string(nm);
+                }
+                const std::string btn_lbl = fit_label(pm.display_name + ": " + cur_en, field_w - 8.0f);
+                if (ui_.button(wid, btn_lbl, x, y, field_w, 20.0f) && !pm.enum_entries.empty()) {
+                    size_t next_idx = 0u;
+                    for (size_t ei = 0u; ei < pm.enum_entries.size(); ++ei) {
+                        if (pm.enum_entries[ei].name == cur_en) {
+                            next_idx = (ei + 1u) % pm.enum_entries.size();
+                            break;
+                        }
+                    }
+                    if (scene::set_entity_reflected_property(
+                            edited, cname, pm.name,
+                            scene::JsonValue(pm.enum_entries[next_idx].name),
+                            ecs::RangePolicy::Clamp)) {
+                        discrete_mutated = true;
+                    }
+                }
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            } else if (pm.type == ecs::PropertyType::Float2 || pm.type == ecs::PropertyType::Float3 ||
+                       pm.type == ecs::PropertyType::Float4 || pm.type == ecs::PropertyType::Quat) {
+                const size_t ncomp = (pm.type == ecs::PropertyType::Float2) ? 2u
+                    : ((pm.type == ecs::PropertyType::Float3) ? 3u : 4u);
+                float vals[4]{0.0f, 0.0f, 0.0f, 1.0f};
+                if (cur_val.is_array()) {
+                    for (size_t ci = 0u; ci < std::min(ncomp, cur_val.array_val.size()); ++ci) {
+                        if (cur_val.array_val[ci].is_number()) {
+                            vals[ci] = static_cast<float>(cur_val.array_val[ci].number_val);
+                        }
+                    }
+                }
+                ui_.add_text(x + 2.0f, y + 4.0f, fit_label(pm.display_name, field_w - 4.0f),
+                             pack_rgba(185, 200, 220, 255), 1.0f);
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 16.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 18.0f;
+                const float cell_gap = 4.0f;
+                const float min_v = pm.has_range ? static_cast<float>(pm.min_val) : 0.0f;
+                const float max_v = pm.has_range ? static_cast<float>(pm.max_val) : 0.0f;
+                static constexpr const char* kAxisLbl[4] = {"X", "Y", "Z", "W"};
+                bool vec_changed = false;
+                if (ncomp == 4u) {
+                    const float cell_w = (full_w - cell_gap) * 0.5f;
+                    for (size_t ci = 0u; ci < 2u; ++ci) {
+                        const float cx = x + static_cast<float>(ci) * (cell_w + cell_gap);
+                        vec_changed |= ui_.drag_float(wid + "_" + std::to_string(ci), kAxisLbl[ci],
+                                                      cx, y, cell_w, 20.0f, vals[ci],
+                                                      static_cast<float>(pm.step), min_v, max_v);
+                    }
+                    y += 24.0f;
+                    for (size_t ci = 2u; ci < 4u; ++ci) {
+                        const float cx = x + static_cast<float>(ci - 2u) * (cell_w + cell_gap);
+                        vec_changed |= ui_.drag_float(wid + "_" + std::to_string(ci), kAxisLbl[ci],
+                                                      cx, y, cell_w, 20.0f, vals[ci],
+                                                      static_cast<float>(pm.step), min_v, max_v);
+                    }
+                    y += 24.0f;
+                } else {
+                    const float cell_w = (full_w - cell_gap * static_cast<float>(ncomp - 1u)) / static_cast<float>(ncomp);
+                    for (size_t ci = 0u; ci < ncomp; ++ci) {
+                        const float cx = x + static_cast<float>(ci) * (cell_w + cell_gap);
+                        vec_changed |= ui_.drag_float(wid + "_" + std::to_string(ci), kAxisLbl[ci],
+                                                      cx, y, cell_w, 20.0f, vals[ci],
+                                                      static_cast<float>(pm.step), min_v, max_v);
+                    }
+                    y += 24.0f;
+                }
+                if (vec_changed) {
+                    scene::JsonValue arr = scene::JsonValue::make_array();
+                    for (size_t ci = 0u; ci < ncomp; ++ci) arr.push_back(vals[ci]);
+                    if (scene::set_entity_reflected_property(edited, cname, pm.name, arr, ecs::RangePolicy::Clamp)) {
+                        continuous_mutated = true;
+                    }
+                }
+            } else if (pm.type == ecs::PropertyType::String || pm.type == ecs::PropertyType::AssetUri) {
+                std::string sval = cur_val.is_string() ? cur_val.string_val : std::string{};
+                if (ui_.text_input(wid, fit_label(pm.display_name, field_w * 0.42f), x, y, field_w, 20.0f, sval)) {
+                    if (scene::set_entity_reflected_property(edited, cname, pm.name, scene::JsonValue(sval), ecs::RangePolicy::Clamp)) {
+                        discrete_mutated = true;
+                    }
+                }
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            } else {
+                // Flags bitmask
+                const uint64_t mask = (cur_val.is_number() && std::isfinite(cur_val.number_val) &&
+                                       cur_val.number_val >= 0.0 && cur_val.number_val < 0x1p64)
+                    ? static_cast<uint64_t>(std::round(cur_val.number_val))
+                    : 0ULL;
+                ui_.add_rect_filled(x, y, field_w, 20.0f, pack_rgba(32, 37, 47, 230));
+                const std::string fline = std::format("{}: 0x{:X}", pm.display_name, mask);
+                ui_.add_text(x + 4.0f, y + 6.0f, fit_label(fline, field_w - 8.0f),
+                             pack_rgba(215, 222, 235, 255), 1.0f);
+                if (ui_.button(wid + "_r", "R", x + field_w + field_gap, y, rst_btn_w, 20.0f)) {
+                    (void)reset_selected_reflected_property(cname, pm.name);
+                    ui_.end_scroll_region();
+                    ui_.end_panel();
+                    return;
+                }
+                y += 24.0f;
+            }
+        }
+        y += 8.0f;
+    }
+
+    if (!unattached_plugins.empty()) {
+        ui_.add_text(x, y + 2.0f, "Add Plugin Component", pack_rgba(145, 235, 255, 255), 1.0f);
+        y += 20.0f;
+        for (const auto& pdesc : unattached_plugins) {
+            if (!pdesc) continue;
+            const std::string lbl = fit_label("+ " + pdesc->display_name, full_w - 10.0f);
+            if (ui_.button("refl_add_plug_" + pdesc->name, lbl, x, y, full_w, 20.0f)) {
+                (void)attach_reflected_component_to_selected(pdesc->name);
+                ui_.end_scroll_region();
+                ui_.end_panel();
+                return;
+            }
+            y += 24.0f;
+        }
     }
 
     // Discrete click edits (checkbox / body-type cycle button) NEVER coalesce; continuous
@@ -2527,7 +3027,10 @@ void EditorApp::build_profiler_overlay_ui() {
         const auto& fs = runtime_.last_frame_stats();
         char row[128]{};
         std::snprintf(row, sizeof(row), "GPU %.3fms (PBR %.3f Shd %.3f TM %.3f)",
-                      fs.total_gpu_ms, fs.pbr_ms, fs.shadow_ms, fs.tonemap_ms);
+                      static_cast<double>(fs.total_gpu_ms),
+                      static_cast<double>(fs.pbr_ms),
+                      static_cast<double>(fs.shadow_ms),
+                      static_cast<double>(fs.tonemap_ms));
         ui_.add_text(inner_x + 2.0f, y, row, pack_rgba(170, 215, 240, 255), 1.0f);
         y += 13.0f;
     }

@@ -543,6 +543,11 @@ void merge_entity_3way(const SceneEntity& b,
     merge_optional_component_3way(b.hair, l.hair, r.hair, out.hair, owner, "hair", conflicts);
     merge_optional_component_3way(b.atmosphere, l.atmosphere, r.atmosphere, out.atmosphere, owner, "atmosphere", conflicts);
     merge_optional_component_3way(b.volumetric_clouds, l.volumetric_clouds, r.volumetric_clouds, out.volumetric_clouds, owner, "volumetric_clouds", conflicts);
+    auto fmt_custom_comps = [](const std::vector<std::pair<std::string, JsonValue>>& cc) -> std::string {
+        return std::format("{} custom component(s)", cc.size());
+    };
+    merge_field_3way(b.custom_components, l.custom_components, r.custom_components, out.custom_components,
+                     owner, "custom_components", fmt_custom_comps, conflicts);
 }
 
 void merge_prefab_instance_3way(const ScenePrefabInstance& b,

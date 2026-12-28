@@ -3834,6 +3834,156 @@ scene "EditorRank6Play" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank11_editor_reflection_inspector_builtin_plugin_undo_reset_and_visual_capture) {
+    TempDirGuard tmp("stratum_rank11_editor_refl");
+    const fs::path scene_path = tmp.path / "editor_refl.stscene";
+    {
+        std::ofstream ofs(scene_path);
+        ofs << R"stscene(scene "EditorReflTest" {
+  version: 2
+  camera "Main" { pos: [0, 2.5, 6.0], look_at: [0, 0.8, 0], fov: 60, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 0.96, 0.9], intensity: 3.5 }
+  entity "RelicPedestal" {
+    pos: [0, 0.8, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.22, 0.56, 0.88, 1.0], metallic: 0.35, roughness: 0.40, clearcoat: 0.15 }
+    particle_emitter: { seed: 42, max_particles: 128, spawn_rate: 18.0, lifetime_min: 0.5, lifetime_max: 1.2, shape: cone, cone_angle_deg: 20.0 }
+  }
+}
+)stscene";
+    }
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = true;
+        cfg.poll_disk = false;
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+        if (fs::exists(STRATUM_AETHER_PLUGIN_PATH)) {
+            cfg.plugin_paths.emplace_back(STRATUM_AETHER_PLUGIN_PATH);
+        }
+#elif defined(STRATUM_SAMPLE_PLUGIN_PATH)
+        if (fs::exists(STRATUM_SAMPLE_PLUGIN_PATH)) {
+            cfg.plugin_paths.emplace_back(STRATUM_SAMPLE_PLUGIN_PATH);
+        }
+#endif
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        app.select_entity("RelicPedestal");
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        // 1. Built-in reflected components appear in Inspector with editable metadata
+        const auto comps_before = app.inspected_reflected_components();
+        STRATUM_EXPECT_TRUE(comps_before.size() >= 4u); // Transform, MeshRenderer, Material, ParticleEmitter
+        STRATUM_EXPECT_TRUE(app.inspector_reflected_property_count() >= 20u);
+
+        // Edit built-in reflected properties with range clamping, Undo/Redo, and per-property reset
+        STRATUM_EXPECT_TRUE(app.set_selected_reflected_property("MaterialComponent", "clearcoat", scene::JsonValue(0.85)).has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->clearcoat, 0.85f, 1e-5f);
+
+        // Out-of-range clamps cleanly under Inspector Clamp policy
+        STRATUM_EXPECT_TRUE(app.set_selected_reflected_property("MaterialComponent", "clearcoat", scene::JsonValue(5.0)).has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->clearcoat, 1.0f, 1e-5f);
+
+        // Read-only property rejected cleanly
+        STRATUM_EXPECT_FALSE(app.set_selected_reflected_property("TransformComponent", "dirty", scene::JsonValue(false)).has_value());
+
+        // Unbacked runtime-only properties rejected with Unsupported (never silent no-op!)
+        auto unbacked_cast = app.set_selected_reflected_property("MeshRendererComponent", "cast_shadows", scene::JsonValue(false));
+        STRATUM_EXPECT_FALSE(unbacked_cast.has_value());
+        STRATUM_EXPECT_EQ(unbacked_cast.error().code, ErrorCode::Unsupported);
+
+        auto unbacked_tex = app.set_selected_reflected_property("MaterialComponent", "albedo_tex_id", scene::JsonValue(42));
+        STRATUM_EXPECT_FALSE(unbacked_tex.has_value());
+        STRATUM_EXPECT_EQ(unbacked_tex.error().code, ErrorCode::Unsupported);
+
+        // Per-property reset restores clearcoat to default (0.0) and is undoable!
+        STRATUM_EXPECT_TRUE(app.reset_selected_reflected_property("MaterialComponent", "clearcoat").has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->clearcoat, 0.0f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->clearcoat, 1.0f, 1e-5f);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_NEAR(app.scene_doc().entities[0].material->clearcoat, 0.0f, 1e-5f);
+
+        // 2. Attach & edit custom plugin component (AetherRelicCharge) with Undo/Redo + Reset!
+        const bool has_aether = ecs::TypeRegistry::instance().has_type("AetherRelicCharge");
+        if (has_aether) {
+            STRATUM_EXPECT_TRUE(app.attach_reflected_component_to_selected("AetherRelicCharge").has_value());
+            STRATUM_EXPECT_TRUE(app.set_selected_reflected_property("AetherRelicCharge", "charge", scene::JsonValue(68.5)).has_value());
+            STRATUM_EXPECT_TRUE(app.set_selected_reflected_property("AetherRelicCharge", "resonance_mode", scene::JsonValue("Overcharged")).has_value());
+            STRATUM_EXPECT_TRUE(app.set_selected_reflected_property("AetherRelicCharge", "relic_tier", scene::JsonValue(4)).has_value());
+            // Read-only plugin property rejected
+            STRATUM_EXPECT_FALSE(app.set_selected_reflected_property("AetherRelicCharge", "relic_id", scene::JsonValue("bad")).has_value());
+
+            auto got_charge = app.get_selected_reflected_property("AetherRelicCharge", "charge");
+            STRATUM_EXPECT_TRUE(got_charge.has_value() && std::abs(got_charge->number_val - 68.5) < 1e-4);
+            auto got_mode = app.get_selected_reflected_property("AetherRelicCharge", "resonance_mode");
+            STRATUM_EXPECT_TRUE(got_mode.has_value() && got_mode->string_val == "Overcharged");
+
+            // Whole-component reset_defaults restores all plugin properties & is Undoable!
+            STRATUM_EXPECT_TRUE(app.reset_selected_reflected_component("AetherRelicCharge").has_value());
+            auto got_rst = app.get_selected_reflected_property("AetherRelicCharge", "charge");
+            STRATUM_EXPECT_TRUE(got_rst.has_value() && std::abs(got_rst->number_val - 25.0) < 1e-4);
+            auto got_rst_mode = app.get_selected_reflected_property("AetherRelicCharge", "resonance_mode");
+            STRATUM_EXPECT_TRUE(got_rst_mode.has_value() && got_rst_mode->string_val == "Charging");
+
+            // Undo brings back customized values so visual capture shows rich live values
+            STRATUM_EXPECT_TRUE(app.undo().has_value());
+            auto got_back = app.get_selected_reflected_property("AetherRelicCharge", "charge");
+            STRATUM_EXPECT_TRUE(got_back.has_value() && std::abs(got_back->number_val - 68.5) < 1e-4);
+        }
+
+        // 3. Scroll Inspector to the Reflected Components section & render visual capture!
+        app.set_inspector_scroll_y(440.0f);
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        const fs::path ppm_path = tmp.path / "editor_inspector_reflected.ppm";
+        STRATUM_EXPECT_TRUE(app.dump_ppm(ppm_path).has_value());
+        STRATUM_EXPECT_TRUE(fs::exists(ppm_path) && fs::file_size(ppm_path) > 1280u * 720u * 3u);
+
+        // Verify Inspector region (x in [1000..1279], y in [60..540]) contains rendered widgets/text (non-uniform pixels)
+        {
+            std::ifstream ifs(ppm_path, std::ios::binary);
+            std::string magic;
+            uint32_t pw = 0, ph = 0, pmax = 0;
+            ifs >> magic >> pw >> ph >> pmax;
+            ifs.get();
+            STRATUM_EXPECT_EQ(magic, std::string("P6"));
+            STRATUM_EXPECT_EQ(pw, 1280u);
+            STRATUM_EXPECT_EQ(ph, 720u);
+            std::vector<uint8_t> rgb(static_cast<size_t>(pw) * ph * 3u);
+            ifs.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+            uint32_t bright_ui_pixels = 0u;
+            uint32_t accent_header_pixels = 0u;
+            for (uint32_t py = 64u; py < 520u; ++py) {
+                for (uint32_t px = 1008u; px < 1268u; ++px) {
+                    const size_t idx = (static_cast<size_t>(py) * pw + px) * 3u;
+                    const uint8_t r = rgb[idx + 0u];
+                    const uint8_t g = rgb[idx + 1u];
+                    const uint8_t b = rgb[idx + 2u];
+                    if (r > 130u || g > 170u || b > 190u) ++bright_ui_pixels;
+                    if (b > r + 15u && b > 50u) ++accent_header_pixels;
+                }
+            }
+            STRATUM_EXPECT_TRUE(bright_ui_pixels > 400u);
+            STRATUM_EXPECT_TRUE(accent_header_pixels > 1000u);
+        }
+
+        // 4. Play mode blocks reflected edits cleanly
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_FALSE(app.set_selected_reflected_property("MaterialComponent", "roughness", scene::JsonValue(0.9)).has_value());
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

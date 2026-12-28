@@ -261,10 +261,20 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
             test_visual_regression_gpu
             test_soak_stability
             test_soak_gpu
+            test_authoring_api
+            test_mcp_server
+            test_editor
             stratum_cli
         )
             if(TARGET ${_aether_dep_target})
                 add_dependencies(${_aether_dep_target} aether_game_plugin)
+            endif()
+        endforeach()
+        foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor)
+            if(TARGET ${_aether_refl_test})
+                target_compile_definitions(${_aether_refl_test} PRIVATE
+                    STRATUM_AETHER_PLUGIN_PATH="$<TARGET_FILE:aether_game_plugin>"
+                )
             endif()
         endforeach()
     endif()

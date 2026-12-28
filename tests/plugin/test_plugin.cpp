@@ -5,6 +5,7 @@
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/ecs/reflection.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
@@ -315,7 +316,7 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
             const auto* tools = list_resp->find("result") ? list_resp->find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
             if (tools) {
-                STRATUM_EXPECT_EQ(tools->array_val.size(), 18u); // 17 built-in + 1 plugin tool!
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 19u); // 18 built-in + 1 plugin tool!
                 for (const auto& t : tools->array_val) {
                     if (t.find("name") && t.find("name")->string_val == "plugin.status") {
                         found_plugin_tool = true;
@@ -376,12 +377,12 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
         STRATUM_EXPECT_FALSE(scene::compile_material_graph(mg).has_value());
         // BT CustomLeaf after unload returns Failure safely
         STRATUM_EXPECT_EQ(bt_inst.tick(1.0f / 60.0f, bt_ctx), ai::BtStatus::Failure);
-        // MCP tools/list returns to exact 17 built-in tools
+        // MCP tools/list returns to exact 18 built-in tools
         auto list_after = server.handle_raw(R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
         STRATUM_EXPECT_TRUE(list_after.has_value());
         if (list_after) {
             const auto* tools = list_after->find("result")->find("tools");
-            STRATUM_EXPECT_EQ(tools->array_val.size(), 17u);
+            STRATUM_EXPECT_EQ(tools->array_val.size(), 18u);
         }
 
         // Re-load after unload succeeds cleanly
@@ -571,7 +572,38 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
                 STRATUM_EXPECT_EQ(static_cast<int32_t>(rep->find("dup_panel_rc")->number_val),
                                   static_cast<int32_t>(STRATUM_PLUGIN_ERR_ALREADY_EXISTS));
                 STRATUM_EXPECT_TRUE(rep->find("post_load_all_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("invalid_refl_ranges_rejected")->bool_val);
+                STRATUM_EXPECT_TRUE(rep->find("invalid_refl_defaults_rejected")->bool_val);
                 STRATUM_EXPECT_EQ(static_cast<uint64_t>(rep->find("tick_count")->number_val), 1ULL);
+            }
+            // Rank 11 hardening: verify natural C ABI alignment in build_plugin_component_type_from_schema()
+            {
+                auto adesc = ecs::TypeRegistry::instance().find_by_name("AdvAlignedSchemaComp");
+                STRATUM_EXPECT_TRUE(adesc != nullptr);
+                if (adesc) {
+                    struct AlignedLayout {
+                        uint8_t flag;
+                        float weight;
+                        int64_t big_id;
+                        uint64_t big_u64;
+                    };
+                    static_assert(sizeof(AlignedLayout) == 24u);
+                    const auto* pf = adesc->find_property("flag");
+                    const auto* pw = adesc->find_property("weight");
+                    const auto* pi = adesc->find_property("big_id");
+                    const auto* pu = adesc->find_property("big_u64");
+                    STRATUM_EXPECT_TRUE(pf != nullptr && pf->offset == offsetof(AlignedLayout, flag) && pf->size == 1u);
+                    STRATUM_EXPECT_TRUE(pw != nullptr && pw->offset == offsetof(AlignedLayout, weight) && pw->size == 4u);
+                    STRATUM_EXPECT_TRUE(pi != nullptr && pi->offset == offsetof(AlignedLayout, big_id) && pi->size == 8u);
+                    STRATUM_EXPECT_TRUE(pu != nullptr && pu->offset == offsetof(AlignedLayout, big_u64) && pu->size == 8u);
+
+                    AlignedLayout buf{};
+                    adesc->reset_defaults(&buf);
+                    STRATUM_EXPECT_EQ(buf.flag, 1u);
+                    STRATUM_EXPECT_NEAR(buf.weight, 2.5f, 1e-5f);
+                    STRATUM_EXPECT_EQ(buf.big_id, 42LL);
+                    STRATUM_EXPECT_EQ(buf.big_u64, 99ULL);
+                }
             }
             // Verify zero post-tick hooks leaked into registries
             STRATUM_EXPECT_FALSE(pm.has_component("posttickComp"));
@@ -625,6 +657,7 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
             STRATUM_EXPECT_FALSE(scene::global_custom_material_node_registry().has_node("zombieMatNode"));
             STRATUM_EXPECT_FALSE(bt_reg.has_leaf_node("zombieBtLeaf"));
             STRATUM_EXPECT_FALSE(pm.has_component("zombieComp"));
+            STRATUM_EXPECT_FALSE(ecs::TypeRegistry::instance().has_type("AdvAlignedSchemaComp"));
             STRATUM_EXPECT_FALSE(pm.has_cli_command("zombie-cmd"));
             STRATUM_EXPECT_FALSE(pm.has_mcp_tool("zombie.tool"));
         }
@@ -649,7 +682,7 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
         }
 
         // Verify AuthoringSession built-in tool list stays 100% synced (17 built-in tools)
-        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 17u);
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 18u);
 
         pm.detach_bt_registry(&bt_reg);
         pm.unload_all();
@@ -750,6 +783,46 @@ STRATUM_TEST(rank30_plugin_upscaler_provider_priority_validation_and_unload) {
         STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerActive"));
         STRATUM_EXPECT_FALSE(pm.has_upscaler_provider("TestUpscalerUnsupported"));
         STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_plugin_reflection_mirroring_and_unload_cleanup) {
+    {
+        auto& reg = ecs::TypeRegistry::instance();
+        STRATUM_EXPECT_FALSE(reg.has_type("CitadelPluginBeacon"));
+        STRATUM_EXPECT_FALSE(reg.has_type("PartialComp"));
+
+        plugin::PluginManager pm;
+        // 1. Failing load plugin must roll back PartialComp from TypeRegistry!
+        auto fail_res = pm.load_plugin(STRATUM_FAILING_LOAD_PLUGIN_PATH);
+        STRATUM_EXPECT_FALSE(fail_res.has_value());
+        STRATUM_EXPECT_FALSE(reg.has_type("PartialComp"));
+
+        // 2. Loading SamplePlugin mirrors CitadelPluginBeacon automatically into TypeRegistry
+        auto loaded = pm.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (loaded) {
+            auto desc = reg.find_by_name("CitadelPluginBeacon");
+            STRATUM_EXPECT_TRUE(desc != nullptr);
+            if (desc) {
+                STRATUM_EXPECT_TRUE(desc->is_plugin_component);
+                STRATUM_EXPECT_EQ(desc->plugin_name, std::string("SamplePlugin"));
+                const auto* p = desc->find_property("pulse_hz");
+                STRATUM_EXPECT_TRUE(p != nullptr && p->type == ecs::PropertyType::Float);
+                alignas(4) uint8_t buf[16]{};
+                desc->reset_defaults(buf);
+                STRATUM_EXPECT_TRUE(desc->set_property(buf, "pulse_hz", ecs::PropertyValue::make_float(4.5f)).has_value());
+                auto got = desc->get_property(buf, "pulse_hz");
+                STRATUM_EXPECT_TRUE(got.has_value() && std::abs(got->as_float() - 4.5f) < 1e-5f);
+            }
+
+            // Unload cleanly unregisters from TypeRegistry with 0 stale pointers
+            STRATUM_EXPECT_TRUE(pm.unload_plugin("SamplePlugin").has_value());
+            STRATUM_EXPECT_FALSE(reg.has_type("CitadelPluginBeacon"));
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);

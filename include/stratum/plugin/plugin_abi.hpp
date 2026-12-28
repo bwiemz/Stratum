@@ -53,6 +53,32 @@ enum StratumPluginMaterialPinType {
     STRATUM_PLUGIN_MAT_PIN_VEC3 = 2
 };
 
+enum StratumPluginPropertyType {
+    STRATUM_PLUGIN_PROP_BOOL = 0,
+    STRATUM_PLUGIN_PROP_INT32 = 1,
+    STRATUM_PLUGIN_PROP_UINT32 = 2,
+    STRATUM_PLUGIN_PROP_INT64 = 3,
+    STRATUM_PLUGIN_PROP_UINT64 = 4,
+    STRATUM_PLUGIN_PROP_FLOAT = 5,
+    STRATUM_PLUGIN_PROP_DOUBLE = 6,
+    STRATUM_PLUGIN_PROP_FLOAT2 = 7,
+    STRATUM_PLUGIN_PROP_FLOAT3 = 8,
+    STRATUM_PLUGIN_PROP_FLOAT4 = 9,
+    STRATUM_PLUGIN_PROP_QUAT = 10,
+    STRATUM_PLUGIN_PROP_STRING = 11,
+    STRATUM_PLUGIN_PROP_ASSET_URI = 12,
+    STRATUM_PLUGIN_PROP_ENUM = 13,
+    STRATUM_PLUGIN_PROP_FLAGS = 14
+};
+
+enum StratumPluginPropertyFlagBits {
+    STRATUM_PLUGIN_PROP_FLAG_NONE = 0u,
+    STRATUM_PLUGIN_PROP_FLAG_READ_ONLY = 1u << 0,
+    STRATUM_PLUGIN_PROP_FLAG_SERIALIZABLE = 1u << 1,
+    STRATUM_PLUGIN_PROP_FLAG_INSPECTABLE = 1u << 2,
+    STRATUM_PLUGIN_PROP_FLAG_REPLICATED = 1u << 3
+};
+
 /* Opaque per-plugin context handle owned by the Stratum host. */
 typedef struct StratumPluginContext StratumPluginContext;
 
@@ -63,6 +89,35 @@ typedef struct StratumPluginComponentDesc {
     uint32_t data_align;
     const char* schema_json;
 } StratumPluginComponentDesc;
+
+/* 1b. Optional Declarative Property Reflection Descriptor (additive v1 extension) */
+typedef struct StratumPluginPropertyDesc {
+    const char* name;
+    const char* display_name;
+    const char* category;
+    const char* tooltip;
+    uint32_t type;        /* StratumPluginPropertyType */
+    uint32_t offset;
+    uint32_t size;
+    uint32_t flags;       /* StratumPluginPropertyFlagBits */
+    uint8_t has_range;
+    double min_val;
+    double max_val;
+    double step;
+    const char* enum_entries_json;   /* Optional JSON array: [{"name":"Idle","value":0},...] */
+    const char* default_value_json;  /* Optional JSON value literal, e.g. "25.0", "true", "\"v1\"" */
+    const char* asset_filter;
+} StratumPluginPropertyDesc;
+
+typedef struct StratumPluginComponentReflectionDesc {
+    uint32_t struct_size;
+    const char* component_name;
+    const char* display_name;
+    const char* category;
+    uint32_t version;
+    const StratumPluginPropertyDesc* properties;
+    uint32_t property_count;
+} StratumPluginComponentReflectionDesc;
 
 /* 2. Deterministic Fixed/Variable System Callback */
 typedef struct StratumPluginSystemContext {
@@ -278,6 +333,10 @@ typedef struct StratumPluginHost {
     /* Additive v1 extension (check host->struct_size >= sizeof(StratumPluginHost)) */
     int32_t (*register_upscaler_provider)(StratumPluginContext* ctx,
                                           const StratumPluginUpscalerProviderDesc* desc);
+
+    /* Additive v1 extension (Rank 11 declarative component reflection metadata) */
+    int32_t (*register_component_properties)(StratumPluginContext* ctx,
+                                             const StratumPluginComponentReflectionDesc* desc);
 } StratumPluginHost;
 
 typedef int32_t (*StratumPluginOnLoadFn)(const StratumPluginHost* host, StratumPluginContext* ctx);

@@ -25,6 +25,12 @@ if(NOT STRATUM_NO_VULKAN)
         PRIVATE
             STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
+    if(TARGET sample_plugin)
+        target_compile_definitions(test_editor PRIVATE
+            STRATUM_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:sample_plugin>"
+        )
+        add_dependencies(test_editor sample_plugin)
+    endif()
 
     add_test(NAME test_editor COMMAND test_editor)
 endif()

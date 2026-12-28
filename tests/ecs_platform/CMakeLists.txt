@@ -9,3 +9,14 @@ target_link_libraries(test_ecs_platform
 )
 
 add_test(NAME test_ecs_platform COMMAND test_ecs_platform)
+
+add_executable(test_reflection
+    test_reflection.cpp
+)
+
+target_link_libraries(test_reflection
+    PRIVATE
+        stratum_ecs
+)
+
+add_test(NAME test_reflection COMMAND test_reflection)

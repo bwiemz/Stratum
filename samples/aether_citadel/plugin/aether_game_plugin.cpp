@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +16,15 @@
 namespace {
 
 constexpr size_t kScratchBytes = 256u;
+
+struct AetherRelicChargeData {
+    float charge = 25.0f;
+    float max_charge = 100.0f;
+    int32_t relic_tier = 1;
+    uint32_t resonance_mode = 1u; // 0=Dormant, 1=Charging, 2=Overcharged
+    uint8_t active = 1u;
+    char relic_id[32] = "aether_relic_v1";
+};
 
 struct AetherPluginState {
     const StratumPluginHost* host = nullptr;
@@ -444,9 +454,18 @@ int32_t aether_on_load(const StratumPluginHost* host, StratumPluginContext* ctx)
 
     StratumPluginComponentDesc comp{};
     comp.name = "AetherRelicCharge";
-    comp.data_size = 16u;
-    comp.data_align = 4u;
-    comp.schema_json = "{\"type\":\"object\",\"properties\":{\"charge\":{\"type\":\"number\"}}}";
+    comp.data_size = static_cast<uint32_t>(sizeof(AetherRelicChargeData));
+    comp.data_align = static_cast<uint32_t>(alignof(AetherRelicChargeData));
+    comp.schema_json =
+        "{\"type\":\"object\",\"title\":\"Aether Relic Charge\",\"x-category\":\"Aether Gameplay\","
+        "\"properties\":{"
+        "\"charge\":{\"type\":\"number\",\"minimum\":0,\"maximum\":100,\"default\":25,\"description\":\"Current aether resonance charge\"},"
+        "\"max_charge\":{\"type\":\"number\",\"minimum\":10,\"maximum\":500,\"default\":100,\"description\":\"Maximum charge capacity\"},"
+        "\"relic_tier\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5,\"default\":1,\"description\":\"Relic resonance tier multiplier\"},"
+        "\"resonance_mode\":{\"type\":\"string\",\"enum\":[\"Dormant\",\"Charging\",\"Overcharged\"],\"default\":\"Charging\",\"description\":\"Current resonance state\"},"
+        "\"active\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Enable relic resonance charging\"},"
+        "\"relic_id\":{\"type\":\"string\",\"readOnly\":true,\"default\":\"aether_relic_v1\",\"description\":\"Immutable relic signature\"}"
+        "}}";
 
     if (host->register_component(ctx, &comp) != STRATUM_PLUGIN_OK ||
         host->register_system(ctx, "aether_score_ticker", STRATUM_PLUGIN_PHASE_FIXED_UPDATE,
@@ -465,6 +484,77 @@ int32_t aether_on_load(const StratumPluginHost* host, StratumPluginContext* ctx)
         host->register_editor_panel(ctx, "Aether Citadel Quest", &aether_editor_panel, g_state) != STRATUM_PLUGIN_OK) {
         cleanup_state(ctx);
         return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
+
+    // Register typed declarative reflection properties (additive v1 extension)
+    const size_t refl_fn_end =
+        offsetof(StratumPluginHost, register_component_properties) + sizeof(host->register_component_properties);
+    if (host->struct_size >= refl_fn_end && host->register_component_properties) {
+        const uint32_t kRwFlags =
+            STRATUM_PLUGIN_PROP_FLAG_SERIALIZABLE | STRATUM_PLUGIN_PROP_FLAG_INSPECTABLE;
+        const uint32_t kRepFlags = kRwFlags | STRATUM_PLUGIN_PROP_FLAG_REPLICATED;
+        const uint32_t kRoFlags =
+            STRATUM_PLUGIN_PROP_FLAG_READ_ONLY | STRATUM_PLUGIN_PROP_FLAG_INSPECTABLE;
+
+        const StratumPluginPropertyDesc props[6] = {
+            {
+                "charge", "Charge", "Resonance", "Current aether resonance charge level",
+                STRATUM_PLUGIN_PROP_FLOAT,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, charge)),
+                static_cast<uint32_t>(sizeof(float)),
+                kRepFlags, 1u, 0.0, 100.0, 1.0, nullptr, "25.0", nullptr
+            },
+            {
+                "max_charge", "Max Charge", "Resonance", "Maximum relic charge capacity",
+                STRATUM_PLUGIN_PROP_FLOAT,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, max_charge)),
+                static_cast<uint32_t>(sizeof(float)),
+                kRwFlags, 1u, 10.0, 500.0, 5.0, nullptr, "100.0", nullptr
+            },
+            {
+                "relic_tier", "Relic Tier", "Gameplay", "Relic tier score multiplier",
+                STRATUM_PLUGIN_PROP_INT32,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, relic_tier)),
+                static_cast<uint32_t>(sizeof(int32_t)),
+                kRepFlags, 1u, 1.0, 5.0, 1.0, nullptr, "1", nullptr
+            },
+            {
+                "resonance_mode", "Resonance Mode", "Resonance", "Current relic resonance state",
+                STRATUM_PLUGIN_PROP_ENUM,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, resonance_mode)),
+                static_cast<uint32_t>(sizeof(uint32_t)),
+                kRepFlags, 0u, 0.0, 0.0, 1.0,
+                "[{\"name\":\"Dormant\",\"value\":0},{\"name\":\"Charging\",\"value\":1},{\"name\":\"Overcharged\",\"value\":2}]",
+                "\"Charging\"", nullptr
+            },
+            {
+                "active", "Active", "Gameplay", "Whether relic resonance charging is enabled",
+                STRATUM_PLUGIN_PROP_BOOL,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, active)),
+                static_cast<uint32_t>(sizeof(uint8_t)),
+                kRwFlags, 0u, 0.0, 0.0, 1.0, nullptr, "true", nullptr
+            },
+            {
+                "relic_id", "Relic ID", "Identity", "Immutable relic signature identifier",
+                STRATUM_PLUGIN_PROP_STRING,
+                static_cast<uint32_t>(offsetof(AetherRelicChargeData, relic_id)),
+                static_cast<uint32_t>(sizeof(AetherRelicChargeData::relic_id)),
+                kRoFlags, 0u, 0.0, 0.0, 1.0, nullptr, "\"aether_relic_v1\"", nullptr
+            }
+        };
+
+        StratumPluginComponentReflectionDesc rdesc{};
+        rdesc.struct_size = static_cast<uint32_t>(sizeof(StratumPluginComponentReflectionDesc));
+        rdesc.component_name = "AetherRelicCharge";
+        rdesc.display_name = "Aether Relic Charge";
+        rdesc.category = "Aether Gameplay";
+        rdesc.version = 1u;
+        rdesc.properties = props;
+        rdesc.property_count = 6u;
+        if (host->register_component_properties(ctx, &rdesc) != STRATUM_PLUGIN_OK) {
+            cleanup_state(ctx);
+            return STRATUM_PLUGIN_ERR_INTERNAL;
+        }
     }
 
     if (host->log) {
@@ -490,6 +580,8 @@ const StratumPluginDesc kAetherDescriptor{
 };
 
 } // namespace
+
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void);
 
 extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void) {
     return &kAetherDescriptor;

@@ -22,6 +22,8 @@ struct AdvState {
     bool reserved_cli_all_rejected = false;
     int32_t dup_panel_rc = STRATUM_PLUGIN_OK;
     bool post_load_all_rejected = false;
+    bool invalid_refl_ranges_rejected = false;
+    bool invalid_refl_defaults_rejected = false;
     std::atomic<uint64_t> tick_count{0ULL};
 };
 
@@ -104,6 +106,8 @@ int32_t adv_mcp_report(StratumPluginMcpCallContext* call_ctx, void* ud) {
         ",\"reserved_cli_all_rejected\":" + (st->reserved_cli_all_rejected ? "true" : "false") +
         ",\"dup_panel_rc\":" + std::to_string(st->dup_panel_rc) +
         ",\"post_load_all_rejected\":" + (st->post_load_all_rejected ? "true" : "false") +
+        ",\"invalid_refl_ranges_rejected\":" + (st->invalid_refl_ranges_rejected ? "true" : "false") +
+        ",\"invalid_refl_defaults_rejected\":" + (st->invalid_refl_defaults_rejected ? "true" : "false") +
         ",\"tick_count\":" + std::to_string(st->tick_count.load(std::memory_order_relaxed)) + "}";
     if (out.size() >= call_ctx->out_json_cap) {
         return STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL;
@@ -178,6 +182,77 @@ int32_t adv_on_load(const StratumPluginHost* host, StratumPluginContext* ctx) {
     // Fix 5: cross-plugin duplicate editor panel title (collides when SamplePlugin is loaded)
     st->dup_panel_rc = host->register_editor_panel(ctx, "Sample Plugin", &dummy_panel, nullptr);
 
+    // Rank 11 hardening: schema-inferred natural alignment + invalid range/step/default rejection
+    const char* aligned_schema =
+        "{\"title\":\"Aligned Schema\",\"properties\":{"
+        "\"flag\":{\"type\":\"boolean\",\"default\":true},"
+        "\"weight\":{\"type\":\"number\",\"default\":2.5},"
+        "\"big_id\":{\"x-stratum-type\":\"Int64\",\"default\":42},"
+        "\"big_u64\":{\"x-stratum-type\":\"UInt64\",\"default\":99}"
+        "}}";
+    StratumPluginComponentDesc aligned_desc{"AdvAlignedSchemaComp", 24u, 8u, aligned_schema};
+    if (host->register_component(ctx, &aligned_desc) != STRATUM_PLUGIN_OK) {
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
+
+    if (host->register_component_properties) {
+        StratumPluginPropertyDesc inv_range{};
+        inv_range.name = "x";
+        inv_range.type = STRATUM_PLUGIN_PROP_FLOAT;
+        inv_range.offset = 4u;
+        inv_range.size = 4u;
+        inv_range.has_range = 1u;
+        inv_range.min_val = 10.0;
+        inv_range.max_val = 2.0;
+        inv_range.step = 0.1;
+
+        StratumPluginPropertyDesc nan_range = inv_range;
+        nan_range.min_val = std::numeric_limits<double>::quiet_NaN();
+        nan_range.max_val = 1.0;
+
+        StratumPluginPropertyDesc inf_range = inv_range;
+        inf_range.min_val = 0.0;
+        inf_range.max_val = std::numeric_limits<double>::infinity();
+
+        StratumPluginPropertyDesc bad_step = inv_range;
+        bad_step.has_range = 0u;
+        bad_step.step = -1.0;
+
+        auto try_reg = [&](const StratumPluginPropertyDesc& pd) -> int32_t {
+            StratumPluginComponentReflectionDesc rdesc{};
+            rdesc.struct_size = static_cast<uint32_t>(sizeof(rdesc));
+            rdesc.component_name = "AdvAlignedSchemaComp";
+            rdesc.properties = &pd;
+            rdesc.property_count = 1u;
+            return host->register_component_properties(ctx, &rdesc);
+        };
+        st->invalid_refl_ranges_rejected =
+            (try_reg(inv_range) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (try_reg(nan_range) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (try_reg(inf_range) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (try_reg(bad_step) == STRATUM_PLUGIN_ERR_INVALID_ARG);
+
+        StratumPluginPropertyDesc oob_i64{};
+        oob_i64.name = "big_id";
+        oob_i64.type = STRATUM_PLUGIN_PROP_INT64;
+        oob_i64.offset = 8u;
+        oob_i64.size = 8u;
+        oob_i64.step = 1.0;
+        oob_i64.default_value_json = "1e30";
+
+        StratumPluginPropertyDesc oob_u64{};
+        oob_u64.name = "big_u64";
+        oob_u64.type = STRATUM_PLUGIN_PROP_UINT64;
+        oob_u64.offset = 16u;
+        oob_u64.size = 8u;
+        oob_u64.step = 1.0;
+        oob_u64.default_value_json = "-5";
+
+        st->invalid_refl_defaults_rejected =
+            (try_reg(oob_i64) == STRATUM_PLUGIN_ERR_INVALID_ARG) &&
+            (try_reg(oob_u64) == STRATUM_PLUGIN_ERR_INVALID_ARG);
+    }
+
     if (host->register_system(ctx, "adv_post_load_probe", STRATUM_PLUGIN_PHASE_FIXED_UPDATE, &adv_fixed_tick, st) != STRATUM_PLUGIN_OK ||
         host->register_asset_importer(ctx, ".stmissing", &import_missing_file, st) != STRATUM_PLUGIN_OK ||
         host->register_asset_importer(ctx, ".stdir", &import_returns_dir, st) != STRATUM_PLUGIN_OK ||
@@ -214,6 +289,8 @@ const StratumPluginDesc kAdvDescriptor{
 };
 
 } // namespace
+
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void);
 
 extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void) {
     return &kAdvDescriptor;

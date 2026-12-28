@@ -1410,6 +1410,15 @@ Status apply_single_field_set(scene::SceneDocument& doc,
         }
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unsupported skeleton field: " + std::string(field)));
     }
+    // Generic reflected component property path: "<ComponentName>.<property_name>"
+    if (const size_t dot = field.find('.'); dot != std::string_view::npos && dot > 0u && dot + 1u < field.size()) {
+        const std::string_view comp_name = field.substr(0u, dot);
+        const std::string_view prop_name = field.substr(dot + 1u);
+        if (auto desc = ecs::TypeRegistry::instance().find_by_name(comp_name)) {
+            return scene::set_entity_reflected_property(
+                e, desc->name, prop_name, val, ecs::RangePolicy::Reject);
+        }
+    }
     return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                       "Unsupported set field: " + std::string(field)));
 }
@@ -1431,7 +1440,12 @@ bool entity_has_component(const scene::SceneEntity& e, std::string_view comp) no
     if (comp == "audio") return e.audio.has_value();
     if (comp == "script") return e.script.has_value();
     if (comp == "network") return e.network.has_value();
-    return false;
+    if (comp == "cloth") return e.cloth.has_value();
+    if (comp == "hair") return e.hair.has_value();
+    if (comp == "atmosphere") return e.atmosphere.has_value();
+    if (comp == "volumetric_clouds") return e.volumetric_clouds.has_value();
+    if (e.find_custom_component(comp) != nullptr) return true;
+    return scene::entity_has_reflected_component(e, comp);
 }
 
 JsonValue entity_component_names_json(const scene::SceneEntity& e) {
@@ -1455,6 +1469,13 @@ JsonValue entity_component_names_json(const scene::SceneEntity& e) {
     if (e.audio) arr.push_back("audio");
     if (e.script) arr.push_back("script");
     if (e.network) arr.push_back("network");
+    if (e.cloth) arr.push_back("cloth");
+    if (e.hair) arr.push_back("hair");
+    if (e.atmosphere) arr.push_back("atmosphere");
+    if (e.volumetric_clouds) arr.push_back("volumetric_clouds");
+    for (const auto& [cname, _] : e.custom_components) {
+        arr.push_back(cname);
+    }
     return arr;
 }
 
@@ -1643,6 +1664,7 @@ Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
     bool include_lights = true;
     bool include_prefabs = true;
     bool include_hierarchy = true;
+    bool include_reflected = false;
 
     if (args.is_object()) {
         (void)try_get_str(args.find("name"), filter_name);
@@ -1654,6 +1676,7 @@ Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
         (void)try_get_bool(args.find("include_lights"), include_lights);
         (void)try_get_bool(args.find("include_prefabs"), include_prefabs);
         (void)try_get_bool(args.find("include_hierarchy"), include_hierarchy);
+        (void)try_get_bool(args.find("include_reflected"), include_reflected);
         const auto* bmin = args.find("bounds_min");
         const auto* bmax = args.find("bounds_max");
         if (!bmin && !bmax) {
@@ -1713,6 +1736,26 @@ Result<JsonValue> query_scene_document(const scene::SceneDocument& doc,
 
         JsonValue ej = scene::entity_to_json(se);
         ej.set("components", entity_component_names_json(se));
+        if (include_reflected) {
+            JsonValue refl = JsonValue::make_object();
+            if (live_world && live_map) {
+                if (auto it = live_map->entities.find(se.name); it != live_map->entities.end()) {
+                    if (auto live_refl = scene::inspect_world_entity_reflected_components(*live_world, it->second, true)) {
+                        refl = std::move(*live_refl);
+                    }
+                }
+            }
+            for (const auto& desc : ecs::TypeRegistry::instance().all_types()) {
+                if (!desc) continue;
+                if (!scene::entity_has_reflected_component(se, desc->name)) continue;
+                if (desc->is_plugin_component || !refl.find(desc->name)) {
+                    if (auto ser = scene::serialize_entity_reflected_component(se, desc->name, true)) {
+                        refl.set(desc->name, std::move(*ser));
+                    }
+                }
+            }
+            ej.set("reflected_components", std::move(refl));
+        }
         entities_arr.push_back(std::move(ej));
     }
 
@@ -1841,6 +1884,11 @@ JsonValue diff_scene_documents(const scene::SceneDocument& before,
             if (prev.audio != e.audio) fields.push_back("audio");
             if (prev.script != e.script) fields.push_back("script");
             if (prev.network != e.network) fields.push_back("network");
+            if (prev.cloth != e.cloth) fields.push_back("cloth");
+            if (prev.hair != e.hair) fields.push_back("hair");
+            if (prev.atmosphere != e.atmosphere) fields.push_back("atmosphere");
+            if (prev.volumetric_clouds != e.volumetric_clouds) fields.push_back("volumetric_clouds");
+            if (prev.custom_components != e.custom_components) fields.push_back("custom_components");
 
             if (!fields.array_val.empty()) {
                 JsonValue m = JsonValue::make_object();
@@ -2235,6 +2283,18 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
                     if (!try_get_bool(v, net.replicated)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid network.replicated"));
                 }
                 target->network = net;
+            } else if (auto rdesc = ecs::TypeRegistry::instance().find_by_name(comp)) {
+                if (auto ast = scene::attach_entity_reflected_component(*target, rdesc->name); !ast) {
+                    return std::unexpected(ast.error());
+                }
+                if (!data.object_val.empty()) {
+                    bool clamp_val = false;
+                    (void)try_get_bool(opj.find("clamp"), clamp_val);
+                    const ecs::RangePolicy rp = clamp_val ? ecs::RangePolicy::Clamp : ecs::RangePolicy::Reject;
+                    if (auto pst = scene::apply_reflected_component_json(*target, rdesc->name, data, rp); !pst) {
+                        return std::unexpected(pst.error());
+                    }
+                }
             } else {
                 return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown component kind: " + comp));
             }
@@ -2266,7 +2326,90 @@ Result<PatchBuildResult> build_scene_patch(const scene::SceneDocument& current_d
             else if (comp == "audio") target->audio.reset();
             else if (comp == "script") target->script.reset();
             else if (comp == "network") target->network.reset();
-            else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown component kind: " + comp));
+            else if (comp == "cloth") target->cloth.reset();
+            else if (comp == "hair") target->hair.reset();
+            else if (comp == "atmosphere") target->atmosphere.reset();
+            else if (comp == "volumetric_clouds") target->volumetric_clouds.reset();
+            else if (auto rm_st = scene::remove_entity_reflected_component(*target, comp); !rm_st) {
+                if (rm_st.error().code == ErrorCode::Unsupported) {
+                    return std::unexpected(rm_st.error());
+                }
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown component kind: " + comp));
+            }
+            ++res.ops_applied;
+        } else if (op == "set_property") {
+            std::string name, id_str, comp;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (!try_get_str(opj.find("component"), comp) || comp.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Patch 'set_property' requires 'component'"));
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for set_property"));
+            }
+            bool clamp_val = false;
+            (void)try_get_bool(opj.find("clamp"), clamp_val);
+            const ecs::RangePolicy rp = clamp_val ? ecs::RangePolicy::Clamp : ecs::RangePolicy::Reject;
+
+            bool did_any = false;
+            if (const auto* pv = opj.find("property")) {
+                std::string prop_name;
+                if (!try_get_str(pv, prop_name) || prop_name.empty() || !opj.find("value")) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                      "Patch 'set_property' with 'property' requires 'value'"));
+                }
+                if (auto st = scene::set_entity_reflected_property(*target, comp, prop_name, *opj.find("value"), rp); !st) {
+                    return std::unexpected(st.error());
+                }
+                did_any = true;
+            }
+            if (const auto* pobj = opj.find("properties"); pobj && pobj->is_object()) {
+                if (auto st = scene::apply_reflected_component_json(*target, comp, *pobj, rp); !st) {
+                    return std::unexpected(st.error());
+                }
+                did_any = true;
+            }
+            if (!did_any) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Patch 'set_property' requires 'property'+'value' or 'properties' object"));
+            }
+            ++res.ops_applied;
+        } else if (op == "reset_property") {
+            std::string name, id_str, comp, prop_name;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (!try_get_str(opj.find("component"), comp) || comp.empty() ||
+                !try_get_str(opj.find("property"), prop_name) || prop_name.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Patch 'reset_property' requires 'component' and 'property'"));
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for reset_property"));
+            }
+            if (auto st = scene::reset_entity_reflected_property(*target, comp, prop_name); !st) {
+                return std::unexpected(st.error());
+            }
+            ++res.ops_applied;
+        } else if (op == "reset_component") {
+            std::string name, id_str, comp;
+            (void)try_get_str(opj.find("entity"), name);
+            if (name.empty()) (void)try_get_str(opj.find("name"), name);
+            (void)try_get_str(opj.find("id"), id_str);
+            if (!try_get_str(opj.find("component"), comp) || comp.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "Patch 'reset_component' requires 'component'"));
+            }
+            scene::SceneEntity* target = find_entity_mut(res.candidate_doc, name, id_str);
+            if (!target) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "Entity not found for reset_component"));
+            }
+            if (auto st = scene::reset_entity_reflected_component(*target, comp); !st) {
+                return std::unexpected(st.error());
+            }
             ++res.ops_applied;
         } else if (op == "reparent") {
             std::string name, id_str, new_parent;
@@ -2837,25 +2980,26 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
 
 std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     std::vector<ToolDefinition> defs;
-    defs.reserve(17u);
+    defs.reserve(18u);
 
     {
         JsonValue p = JsonValue::make_object();
         p.set("name", make_schema_prop("string", "Exact entity or prefab instance name filter"));
         p.set("name_contains", make_schema_prop("string", "Substring filter on entity/prefab name"));
         p.set("id", make_schema_prop("string", "Persistent EntityId UUID filter"));
-        p.set("component", make_schema_prop("string", "Component filter (mesh|material|physics|character_controller|nav_agent|nav_obstacle|particle_emitter|terrain|foliage|skeleton|audio|script|network|ai_agent)"));
+        p.set("component", make_schema_prop("string", "Component filter (built-in or reflected plugin component name)"));
         p.set("prefab", make_schema_prop("string", "Prefab instance name or URI substring filter"));
         p.set("bounds_min", make_schema_prop("array", "Minimum [x,y,z] world bounds filter"));
         p.set("bounds_max", make_schema_prop("array", "Maximum [x,y,z] world bounds filter"));
         p.set("include_cameras", make_schema_prop("boolean", "Include scene cameras (default true)"));
         p.set("include_lights", make_schema_prop("boolean", "Include scene lights (default true)"));
         p.set("include_hierarchy", make_schema_prop("boolean", "Include parent->children hierarchy map (default true)"));
+        p.set("include_reflected", make_schema_prop("boolean", "Include reflected built-in and plugin component properties per entity (default false)"));
         defs.push_back({"scene.query", "Query entities, components, cameras, lights, prefabs, and hierarchy in the current scene", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
-        p.set("ops", make_schema_prop("array", "Atomic batch of patch operations (add, remove, set, add_component, remove_component, reparent, add_prefab_instance, remove_prefab_instance, set_prefab_override, add_camera, remove_camera, add_light, remove_light, set_settings, add_ui, remove_ui, clear_ui)"));
+        p.set("ops", make_schema_prop("array", "Atomic batch of patch operations (add, remove, set, set_property, reset_property, reset_component, add_component, remove_component, reparent, add_prefab_instance, remove_prefab_instance, set_prefab_override, add_camera, remove_camera, add_light, remove_light, set_settings, add_ui, remove_ui, clear_ui)"));
         p.set("label", make_schema_prop("string", "UndoStack command label"));
         p.set("dry_run", make_schema_prop("boolean", "Validate and stage patch without mutating live scene or UndoStack"));
         p.set("save", make_schema_prop("boolean", "Save scene to disk after successful commit"));
@@ -2992,17 +3136,26 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("source", make_schema_prop("string", "Optional inline .stbp DSL or Blueprint JSON source text"));
         defs.push_back({"blueprint.compile", "Validate and compile a .stbp Blueprint into ScriptVm register bytecode and report stats/source-map", make_tool_schema(std::move(p))});
     }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("component", make_schema_prop("string", "Optional exact component name or short_name filter"));
+        p.set("category", make_schema_prop("string", "Optional component category filter (e.g. Core, Rendering, Physics, Lighting, Plugin)"));
+        p.set("plugin_only", make_schema_prop("boolean", "Return only dynamically registered plugin components (default false)"));
+        p.set("builtin_only", make_schema_prop("boolean", "Return only built-in core engine components (default false)"));
+        defs.push_back({"schema.components", "Return declarative reflection metadata for built-in and loaded plugin ECS components (types, ranges, enums, flags, tooltips, defaults)", make_tool_schema(std::move(p))});
+    }
 
     return defs;
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 17> kTools = {
+    static constexpr std::array<std::string_view, 18> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
         "editor.undo", "project.package",
-        "blueprint.inspect", "blueprint.edit", "blueprint.compile"
+        "blueprint.inspect", "blueprint.edit", "blueprint.compile",
+        "schema.components"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
 }
@@ -3048,6 +3201,7 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "blueprint.inspect") return tool_blueprint_inspect(a);
     if (tool_name == "blueprint.edit") return tool_blueprint_edit(a);
     if (tool_name == "blueprint.compile") return tool_blueprint_compile(a);
+    if (tool_name == "schema.components") return tool_schema_components(a);
 
     if (plugin_manager_ && plugin_manager_->has_mcp_tool(tool_name)) {
         return plugin_manager_->call_mcp_tool(tool_name, a);
@@ -5800,6 +5954,78 @@ Result<JsonValue> AuthoringSession::tool_blueprint_compile(const JsonValue& args
     out.set("action_hook_count", static_cast<uint64_t>(cres->action_hooks.size()));
     out.set("custom_event_count", static_cast<uint64_t>(cres->custom_event_hooks.size()));
     out.set("source_hash", cres->source_hash);
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_schema_components(const JsonValue& args) {
+    std::string filter_component;
+    std::string filter_category;
+    bool plugin_only = false;
+    bool builtin_only = false;
+
+    if (const auto* v = args.find("component")) {
+        if (!try_get_str(v, filter_component)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'component' (expected string)"));
+        }
+    }
+    if (const auto* v = args.find("category")) {
+        if (!try_get_str(v, filter_category)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'category' (expected string)"));
+        }
+    }
+    if (const auto* v = args.find("plugin_only")) {
+        if (!try_get_bool(v, plugin_only)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'plugin_only' (expected boolean)"));
+        }
+    }
+    if (const auto* v = args.find("builtin_only")) {
+        if (!try_get_bool(v, builtin_only)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'builtin_only' (expected boolean)"));
+        }
+    }
+    if (plugin_only && builtin_only) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot set both 'plugin_only' and 'builtin_only' to true"));
+    }
+
+    const auto& registry = ecs::TypeRegistry::instance();
+    std::vector<std::shared_ptr<const ecs::ComponentTypeDesc>> matched;
+    if (!filter_component.empty()) {
+        auto desc = registry.find_by_name(filter_component);
+        if (!desc) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Reflected component not found: " + filter_component));
+        }
+        if ((!plugin_only || desc->is_plugin_component) &&
+            (!builtin_only || !desc->is_plugin_component) &&
+            (filter_category.empty() || desc->category == filter_category)) {
+            matched.push_back(std::move(desc));
+        }
+    } else {
+        for (const auto& desc : registry.all_types()) {
+            if (!desc) continue;
+            if (plugin_only && !desc->is_plugin_component) continue;
+            if (builtin_only && desc->is_plugin_component) continue;
+            if (!filter_category.empty() && desc->category != filter_category) continue;
+            matched.push_back(desc);
+        }
+    }
+
+    JsonValue arr = JsonValue::make_array();
+    uint64_t builtin_count = 0u;
+    uint64_t plugin_count = 0u;
+    for (const auto& desc : matched) {
+        if (desc->is_plugin_component) ++plugin_count;
+        else ++builtin_count;
+        arr.push_back(scene::component_desc_to_schema_json(*desc));
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("component_count", static_cast<uint64_t>(arr.array_val.size()));
+    out.set("builtin_count", builtin_count);
+    out.set("plugin_count", plugin_count);
+    out.set("components", std::move(arr));
     return out;
 }
 

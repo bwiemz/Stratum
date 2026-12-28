@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 17 tools exist!
+        // 2. tools/list -> assert all 18 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 17u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 18u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -798,7 +798,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 17u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 18u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({
@@ -1188,6 +1188,130 @@ STRATUM_TEST(rank4_subprocess_mcp_failed_save_rollback_aether_citadel_stdio) {
         STRATUM_EXPECT_EQ(redo_r.find("revision")->string_val, rev_after_p2);
         STRATUM_EXPECT_EQ(redo_r.find("undo_count")->number_val, 2.0);
         STRATUM_EXPECT_EQ(redo_r.find("redo_count")->number_val, 0.0);
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank11_mcp_server_schema_components_and_reflected_patch_e2e) {
+    TempDir tmp("stratum_rank11_mcp_subproc");
+    const fs::path proj_dir = tmp.path / "proj";
+    const fs::path scene_path = proj_dir / "scenes" / "refl_rpc.stscene";
+    write_text_file(scene_path, R"stscene(scene "ReflRpc" {
+  version: 2
+  camera "Main" { pos: [0, 3, 8], look_at: [0, 0, 0], fov: 60 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "RelicAltar" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.3, 0.7, 0.9, 1], roughness: 0.4, metallic: 0.2 }
+  }
+}
+)stscene");
+
+    std::vector<std::string> launch_args = {
+        STRATUM_CLI_BIN, "mcp",
+        "--project", proj_dir.string(),
+        "--scene", scene_path.string(),
+        "--headless"
+    };
+    bool has_aether_plugin = false;
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+    if (fs::exists(STRATUM_AETHER_PLUGIN_PATH)) {
+        launch_args.push_back("--plugin");
+        launch_args.push_back(STRATUM_AETHER_PLUGIN_PATH);
+        has_aether_plugin = true;
+    }
+#endif
+
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start(launch_args));
+        (void)client.rpc_content_length(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        client.notify_ndjson("notifications/initialized");
+
+        // 1. schema.components roundtrip over live JSON-RPC
+        auto sc = client.call_tool(id++, "schema.components", parse_ok(R"({})"));
+        STRATUM_EXPECT_TRUE(sc.find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(sc.find("builtin_count")->number_val >= 21.0);
+        if (has_aether_plugin) {
+            STRATUM_EXPECT_TRUE(sc.find("plugin_count")->number_val >= 1.0);
+            auto aether_sc = client.call_tool(id++, "schema.components", parse_ok(R"({"component": "AetherRelicCharge"})"));
+            const auto* comps = aether_sc.find("components");
+            STRATUM_EXPECT_TRUE(comps && comps->is_array() && comps->array_val.size() == 1u);
+            if (comps && comps->array_val.size() == 1u) {
+                STRATUM_EXPECT_EQ(comps->array_val[0].find("display_name")->string_val, std::string("Aether Relic Charge"));
+                STRATUM_EXPECT_EQ(comps->array_val[0].find("property_count")->number_val, 6.0);
+            }
+        }
+
+        // 2. Patch built-in reflected property + Undo/Redo
+        auto p1 = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "label": "RpcMaterialRoughness",
+            "save": true,
+            "ops": [
+                {"op": "set_property", "entity": "RelicAltar", "component": "MaterialComponent", "property": "clearcoat", "value": 0.75}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(p1.find("applied")->bool_val);
+
+        // 3. Invalid range & read-only rejection over JSON-RPC
+        auto bad_rng = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "ops": [
+                {"op": "set_property", "entity": "RelicAltar", "component": "MaterialComponent", "property": "clearcoat", "value": 42.0}
+            ]
+        })"), /*expect_ok=*/false);
+        STRATUM_EXPECT_FALSE(bad_rng.find("ok")->bool_val);
+
+        auto bad_ro = client.call_tool(id++, "scene.patch", parse_ok(R"({
+            "ops": [
+                {"op": "set_property", "entity": "RelicAltar", "component": "TransformComponent", "property": "dirty", "value": false}
+            ]
+        })"), /*expect_ok=*/false);
+        STRATUM_EXPECT_FALSE(bad_ro.find("ok")->bool_val);
+
+        // 4. Attach & patch plugin component + verify query + Undo/Redo
+        if (has_aether_plugin) {
+            auto p2 = client.call_tool(id++, "scene.patch", parse_ok(R"({
+                "label": "RpcAttachRelicCharge",
+                "save": true,
+                "ops": [
+                    {"op": "add_component", "entity": "RelicAltar", "component": "AetherRelicCharge",
+                     "data": {"charge": 88.0, "resonance_mode": "Overcharged", "relic_tier": 4}}
+                ]
+            })"));
+            STRATUM_EXPECT_TRUE(p2.find("applied")->bool_val);
+
+            auto bad_plug_rng = client.call_tool(id++, "scene.patch", parse_ok(R"({
+                "ops": [
+                    {"op": "set_property", "entity": "RelicAltar", "component": "AetherRelicCharge", "property": "charge", "value": -5.0}
+                ]
+            })"), /*expect_ok=*/false);
+            STRATUM_EXPECT_FALSE(bad_plug_rng.find("ok")->bool_val);
+
+            auto q = client.call_tool(id++, "scene.query", parse_ok(R"({"name": "RelicAltar", "include_reflected": true})"));
+            const auto& ej = q.find("entities")->array_val[0];
+            const auto* rc = ej.find("reflected_components");
+            STRATUM_EXPECT_TRUE(rc && rc->find("AetherRelicCharge") && rc->find("MaterialComponent"));
+            if (rc && rc->find("AetherRelicCharge")) {
+                STRATUM_EXPECT_NEAR(rc->find("AetherRelicCharge")->find("charge")->number_val, 88.0, 1e-4);
+                STRATUM_EXPECT_EQ(rc->find("AetherRelicCharge")->find("resonance_mode")->string_val, std::string("Overcharged"));
+            }
+
+            // Undo removes AetherRelicCharge; Redo restores it
+            (void)client.call_tool(id++, "editor.undo", parse_ok(R"({"direction": "undo", "save": true})"));
+            auto q_undo = client.call_tool(id++, "scene.query", parse_ok(R"({"component": "AetherRelicCharge"})"));
+            STRATUM_EXPECT_EQ(q_undo.find("entity_count")->number_val, 0.0);
+
+            (void)client.call_tool(id++, "editor.undo", parse_ok(R"({"direction": "redo", "save": true})"));
+            auto q_redo = client.call_tool(id++, "scene.query", parse_ok(R"({"component": "AetherRelicCharge"})"));
+            STRATUM_EXPECT_EQ(q_redo.find("entity_count")->number_val, 1.0);
+        }
 
         const int rc = client.close_and_wait(&server_stderr);
         STRATUM_EXPECT_EQ(rc, 0);

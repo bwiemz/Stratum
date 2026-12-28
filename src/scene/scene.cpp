@@ -2391,6 +2391,18 @@ private:
                 SceneNetwork net;
                 if (auto st = parse_network(net); !st) return st;
                 ent.network = net;
+            } else if (key == "custom_components") {
+                auto cc_val = parse_dsl_json_value();
+                if (!cc_val) return std::unexpected(cc_val.error());
+                if (!cc_val->is_object()) {
+                    return fail("custom_components must be an object mapping component names to property objects");
+                }
+                for (auto& [cname, cprops] : cc_val->object_val) {
+                    if (!cprops.is_object()) {
+                        return fail("custom_components entry '" + cname + "' must be an object");
+                    }
+                    ent.set_custom_component(cname, std::move(cprops));
+                }
             } else {
                 return fail("Unknown entity field: " + key);
             }
@@ -3244,6 +3256,13 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
             << ", replicated: " << (net.replicated ? "true" : "false")
             << " }\n";
     }
+    if (!e.custom_components.empty()) {
+        JsonValue cc_obj = JsonValue::make_object();
+        for (const auto& [cname, cprops] : e.custom_components) {
+            cc_obj.set(cname, cprops);
+        }
+        out << inner << "custom_components: " << dump_json(cc_obj, 0) << "\n";
+    }
     out << ind << "}\n";
 }
 
@@ -3909,6 +3928,13 @@ JsonValue entity_to_json(const SceneEntity& e) {
         nj.set("authority", static_cast<uint32_t>(e.network->authority));
         nj.set("replicated", e.network->replicated);
         ej.set("network", std::move(nj));
+    }
+    if (!e.custom_components.empty()) {
+        JsonValue ccj = JsonValue::make_object();
+        for (const auto& [cname, cprops] : e.custom_components) {
+            ccj.set(cname, cprops);
+        }
+        ej.set("custom_components", std::move(ccj));
     }
     return ej;
 }
@@ -4856,6 +4882,16 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = nj->find("authority"); v && v->is_number()) net.authority = static_cast<uint8_t>(std::clamp(v->number_val, 0.0, 255.0));
         if (const auto* v = nj->find("replicated"); v && v->is_bool()) net.replicated = v->bool_val;
         e.network = net;
+    }
+    if (const auto* ccj = ej.find("custom_components"); ccj && ccj->is_object()) {
+        for (const auto& [cname, cprops] : ccj->object_val) {
+            if (!cprops.is_object()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ParseError,
+                    "custom_components entry '" + cname + "' must be an object"));
+            }
+            e.set_custom_component(cname, cprops);
+        }
     }
     return e;
 }
@@ -5904,6 +5940,30 @@ Status validate_scene(const SceneDocument& doc) {
                 }
             }
         }
+        for (const auto& [cname, cprops] : e.custom_components) {
+            if (!cprops.is_object()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Custom component '" + cname + "' on entity '" + e.name + "' must be an object"));
+            }
+            if (auto desc = ecs::TypeRegistry::instance().find_by_name(cname);
+                desc && desc->is_plugin_component) {
+                for (const auto& [pname, pval] : cprops.object_val) {
+                    const ecs::PropertyMeta* pm = desc->find_property(pname);
+                    if (!pm) {
+                        return std::unexpected(make_error(
+                            ErrorCode::ValidationError,
+                            "Unknown custom component property '" + cname + "." + pname + "' on entity '" + e.name + "'"));
+                    }
+                    if (!pm->read_only) {
+                        auto pv = property_value_from_json(pval, pm->type, pm);
+                        if (!pv) return std::unexpected(pv.error());
+                        auto validated = ecs::validate_and_coerce_property_value(*pm, *pv, ecs::RangePolicy::Reject, true);
+                        if (!validated) return std::unexpected(validated.error());
+                    }
+                }
+            }
+        }
     }
 
     // Validate prefab instances and include them in the shared name/parent namespace
@@ -6130,6 +6190,1633 @@ Result<std::vector<std::string>> extract_scene_dependencies(const std::filesyste
         return std::unexpected(doc.error());
     }
     return extract_scene_dependencies(*doc);
+}
+
+// ============================================================================
+// Rank 11 Reflection Bridge (ECS TypeRegistry <-> SceneDocument / JsonValue)
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] Float3 quat_to_euler_xyz_deg(Quat q) noexcept {
+    // Normalize quaternion defensively
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len > 1e-6f) {
+        q.x /= len; q.y /= len; q.z /= len; q.w /= len;
+    }
+    const float sinr_cosp = 2.0f * (q.w * q.x + q.y * q.z);
+    const float cosr_cosp = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+    const float roll = std::atan2(sinr_cosp, cosr_cosp);
+
+    const float sinp = std::clamp(2.0f * (q.w * q.y - q.z * q.x), -1.0f, 1.0f);
+    const float pitch = std::asin(sinp);
+
+    const float siny_cosp = 2.0f * (q.w * q.z + q.x * q.y);
+    const float cosy_cosp = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+    const float yaw = std::atan2(siny_cosp, cosy_cosp);
+
+    return Float3{degrees(roll), degrees(pitch), degrees(yaw)};
+}
+
+[[nodiscard]] ecs::TransformComponent entity_to_ecs_transform(const SceneEntity& e) noexcept {
+    ecs::TransformComponent tf{};
+    tf.position = e.pos;
+    tf.rotation = Quat::from_euler_xyz(radians(e.rot.x), radians(e.rot.y), radians(e.rot.z));
+    tf.scale = e.scale;
+    tf.dirty = true;
+    return tf;
+}
+
+void ecs_transform_to_entity(const ecs::TransformComponent& tf, SceneEntity& e) noexcept {
+    e.pos = tf.position;
+    e.rot = quat_to_euler_xyz_deg(tf.rotation);
+    e.scale = tf.scale;
+}
+
+[[nodiscard]] ecs::MaterialComponent scene_mat_to_ecs(const SceneMaterial& m) noexcept {
+    ecs::MaterialComponent c{};
+    c.base_color = m.albedo;
+    c.metallic = m.metallic;
+    c.roughness = m.roughness;
+    c.emissive = m.emissive;
+    c.flags = m.flags;
+    c.clearcoat = m.clearcoat;
+    c.clearcoat_roughness = m.clearcoat_roughness;
+    c.sheen = m.sheen;
+    c.sheen_color = m.sheen_color;
+    c.subsurface = m.subsurface;
+    c.subsurface_color = m.subsurface_color;
+    c.alpha_mode = m.alpha_mode;
+    c.alpha_cutoff = m.alpha_cutoff;
+    return c;
+}
+
+void ecs_mat_to_scene(const ecs::MaterialComponent& c, SceneMaterial& m) noexcept {
+    m.albedo = c.base_color;
+    m.metallic = c.metallic;
+    m.roughness = c.roughness;
+    m.emissive = c.emissive;
+    m.flags = c.flags;
+    m.clearcoat = c.clearcoat;
+    m.clearcoat_roughness = c.clearcoat_roughness;
+    m.sheen = c.sheen;
+    m.sheen_color = c.sheen_color;
+    m.subsurface = c.subsurface;
+    m.subsurface_color = c.subsurface_color;
+    m.alpha_mode = c.alpha_mode;
+    m.alpha_cutoff = c.alpha_cutoff;
+}
+
+[[nodiscard]] ecs::RigidBodyDescComponent scene_phys_to_rb(const ScenePhysics& p) noexcept {
+    ecs::RigidBodyDescComponent rb{};
+    rb.type = p.body;
+    rb.mass = p.mass;
+    rb.restitution = p.restitution;
+    rb.friction = p.friction;
+    rb.linear_damping = p.linear_damping;
+    rb.angular_damping = p.angular_damping;
+    return rb;
+}
+
+void rb_to_scene_phys(const ecs::RigidBodyDescComponent& rb, ScenePhysics& p) noexcept {
+    p.body = rb.type;
+    p.mass = rb.mass;
+    p.restitution = rb.restitution;
+    p.friction = rb.friction;
+    p.linear_damping = rb.linear_damping;
+    p.angular_damping = rb.angular_damping;
+}
+
+[[nodiscard]] ecs::ColliderDescComponent scene_phys_to_col(const ScenePhysics& p) noexcept {
+    ecs::ColliderDescComponent col{};
+    col.shape = p.shape;
+    col.half_extents = p.half_extents;
+    col.radius = p.radius;
+    col.half_height = p.half_height;
+    col.plane_normal = p.plane_normal;
+    col.plane_offset = p.plane_offset;
+    col.collision_layer = p.collision_layer;
+    col.collision_mask = p.collision_mask;
+    col.is_trigger = p.is_trigger;
+    col.enable_ccd = p.enable_ccd;
+    return col;
+}
+
+void col_to_scene_phys(const ecs::ColliderDescComponent& col, ScenePhysics& p) noexcept {
+    p.shape = col.shape;
+    p.half_extents = col.half_extents;
+    p.radius = col.radius;
+    p.half_height = col.half_height;
+    p.plane_normal = col.plane_normal;
+    p.plane_offset = col.plane_offset;
+    p.collision_layer = col.collision_layer;
+    p.collision_mask = col.collision_mask;
+    p.is_trigger = col.is_trigger;
+    p.enable_ccd = col.enable_ccd;
+}
+
+[[nodiscard]] ecs::CharacterControllerComponent scene_cc_to_ecs(const SceneCharacterController& s) noexcept {
+    ecs::CharacterControllerComponent c{};
+    c.radius = s.radius;
+    c.half_height = s.half_height;
+    c.max_slope_deg = s.max_slope_deg;
+    c.step_height = s.step_height;
+    c.skin_width = s.skin_width;
+    c.collision_layer = s.collision_layer;
+    c.collision_mask = s.collision_mask;
+    return c;
+}
+
+void ecs_cc_to_scene(const ecs::CharacterControllerComponent& c, SceneCharacterController& s) noexcept {
+    s.radius = c.radius;
+    s.half_height = c.half_height;
+    s.max_slope_deg = c.max_slope_deg;
+    s.step_height = c.step_height;
+    s.skin_width = c.skin_width;
+    s.collision_layer = c.collision_layer;
+    s.collision_mask = c.collision_mask;
+}
+
+[[nodiscard]] ecs::AudioSourceComponent scene_audio_to_ecs(const SceneAudio& a) noexcept {
+    ecs::AudioSourceComponent c{};
+    c.volume = a.volume;
+    c.pitch = a.pitch;
+    c.min_distance = a.min_distance;
+    c.max_distance = a.max_distance;
+    c.looping = a.looping;
+    c.spatial = a.spatial;
+    c.playing = a.playing;
+    c.streamed = a.streamed;
+    return c;
+}
+
+void ecs_audio_to_scene(const ecs::AudioSourceComponent& c, SceneAudio& a) noexcept {
+    a.volume = c.volume;
+    a.pitch = c.pitch;
+    a.min_distance = c.min_distance;
+    a.max_distance = c.max_distance;
+    a.looping = c.looping;
+    a.spatial = c.spatial;
+    a.playing = c.playing;
+    a.streamed = c.streamed;
+}
+
+[[nodiscard]] ecs::NavAgentComponent scene_nav_to_ecs(const SceneNavAgent& n) noexcept {
+    ecs::NavAgentComponent c{};
+    c.radius = n.radius;
+    c.height = n.height;
+    c.max_speed = n.max_speed;
+    c.max_acceleration = n.max_acceleration;
+    c.target = n.target;
+    c.has_target = n.has_target;
+    c.enabled = n.enabled;
+    return c;
+}
+
+void ecs_nav_to_scene(const ecs::NavAgentComponent& c, SceneNavAgent& n) noexcept {
+    n.radius = c.radius;
+    n.height = c.height;
+    n.max_speed = c.max_speed;
+    n.max_acceleration = c.max_acceleration;
+    n.target = c.target;
+    n.has_target = c.has_target;
+    n.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::AiAgentComponent scene_ai_to_ecs(const SceneAiAgent& a) noexcept {
+    ecs::AiAgentComponent c{};
+    c.sight_range = a.sight_range;
+    c.fov_deg = a.fov_deg;
+    c.eye_height = a.eye_height;
+    c.hearing_range = a.hearing_range;
+    c.hearing_threshold = a.hearing_threshold;
+    c.memory_duration_sec = a.memory_duration_sec;
+    c.los_collision_mask = a.los_collision_mask;
+    c.team_id = a.team_id;
+    c.patrol_a = a.patrol_a;
+    c.patrol_b = a.patrol_b;
+    c.has_patrol = a.has_patrol;
+    c.enabled = a.enabled;
+    return c;
+}
+
+void ecs_ai_to_scene(const ecs::AiAgentComponent& c, SceneAiAgent& a) noexcept {
+    a.sight_range = c.sight_range;
+    a.fov_deg = c.fov_deg;
+    a.eye_height = c.eye_height;
+    a.hearing_range = c.hearing_range;
+    a.hearing_threshold = c.hearing_threshold;
+    a.memory_duration_sec = c.memory_duration_sec;
+    a.los_collision_mask = c.los_collision_mask;
+    a.team_id = c.team_id;
+    a.patrol_a = c.patrol_a;
+    a.patrol_b = c.patrol_b;
+    a.has_patrol = c.has_patrol;
+    a.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::ParticleEmitterComponent scene_pe_to_ecs(const SceneParticleEmitter& s) {
+    ecs::ParticleEmitterComponent c{};
+    c.seed = s.seed;
+    c.max_particles = s.max_particles;
+    c.spawn_rate = s.spawn_rate;
+    c.burst_count = s.burst_count;
+    c.burst_interval = s.burst_interval;
+    c.lifetime_min = s.lifetime_min;
+    c.lifetime_max = s.lifetime_max;
+    c.shape = s.shape;
+    c.shape_radius = s.shape_radius;
+    c.cone_angle_deg = s.cone_angle_deg;
+    c.box_extents = s.box_extents;
+    c.emit_direction = s.emit_direction;
+    c.speed_min = s.speed_min;
+    c.speed_max = s.speed_max;
+    c.spread_deg = s.spread_deg;
+    c.gravity_scale = s.gravity_scale;
+    c.drag = s.drag;
+    c.space = s.space;
+    c.blend_mode = s.blend_mode;
+    c.soft_fade_dist = s.soft_fade_dist;
+    c.sub_emitter_trigger = s.sub_emitter_trigger;
+    c.sub_emitter_count = s.sub_emitter_count;
+    c.sub_emitter_target = s.sub_emitter_target;
+    c.ribbon_enabled = s.ribbon_enabled;
+    c.ribbon_max_points = s.ribbon_max_points;
+    c.ribbon_lifetime = s.ribbon_lifetime;
+    c.texture_uri = s.texture_uri;
+    c.looping = s.looping;
+    c.enabled = s.enabled;
+    c.use_gpu_compute = s.use_gpu_compute;
+    return c;
+}
+
+void ecs_pe_to_scene(const ecs::ParticleEmitterComponent& c, SceneParticleEmitter& s) {
+    s.seed = c.seed;
+    s.max_particles = c.max_particles;
+    s.spawn_rate = c.spawn_rate;
+    s.burst_count = c.burst_count;
+    s.burst_interval = c.burst_interval;
+    s.lifetime_min = c.lifetime_min;
+    s.lifetime_max = c.lifetime_max;
+    s.shape = c.shape;
+    s.shape_radius = c.shape_radius;
+    s.cone_angle_deg = c.cone_angle_deg;
+    s.box_extents = c.box_extents;
+    s.emit_direction = c.emit_direction;
+    s.speed_min = c.speed_min;
+    s.speed_max = c.speed_max;
+    s.spread_deg = c.spread_deg;
+    s.gravity_scale = c.gravity_scale;
+    s.drag = c.drag;
+    s.space = c.space;
+    s.blend_mode = c.blend_mode;
+    s.soft_fade_dist = c.soft_fade_dist;
+    s.sub_emitter_trigger = c.sub_emitter_trigger;
+    s.sub_emitter_count = c.sub_emitter_count;
+    s.sub_emitter_target = c.sub_emitter_target;
+    s.ribbon_enabled = c.ribbon_enabled;
+    s.ribbon_max_points = c.ribbon_max_points;
+    s.ribbon_lifetime = c.ribbon_lifetime;
+    s.texture_uri = c.texture_uri;
+    s.looping = c.looping;
+    s.enabled = c.enabled;
+    s.use_gpu_compute = c.use_gpu_compute;
+}
+
+[[nodiscard]] ecs::ClothComponent scene_cloth_to_ecs(const SceneCloth& s) {
+    ecs::ClothComponent c{};
+    c.cols = s.cols;
+    c.rows = s.rows;
+    c.width = s.width;
+    c.height = s.height;
+    c.bottom_width = s.bottom_width;
+    c.pin_mode = s.pin_mode;
+    c.stretch_compliance = s.stretch_compliance;
+    c.shear_compliance = s.shear_compliance;
+    c.bend_compliance = s.bend_compliance;
+    c.damping = s.damping;
+    c.drag_coeff = s.drag_coeff;
+    c.lift_coeff = s.lift_coeff;
+    c.wind_velocity = s.wind_velocity;
+    c.wind_turbulence = s.wind_turbulence;
+    c.gravity_scale = s.gravity_scale;
+    c.substeps = s.substeps;
+    c.solver_iterations = s.solver_iterations;
+    c.enable_self_collision = s.enable_self_collision;
+    c.enable_tearing = s.enable_tearing;
+    c.skeleton_entity_name = s.skeleton_entity;
+    c.attach_bone_name = s.attach_bone;
+    c.collide_with_ground = s.collide_with_ground;
+    c.ground_y = s.ground_y;
+    c.visible = s.visible;
+    c.cast_shadows = s.cast_shadows;
+    c.enabled = s.enabled;
+    return c;
+}
+
+void ecs_cloth_to_scene(const ecs::ClothComponent& c, SceneCloth& s) {
+    s.cols = c.cols;
+    s.rows = c.rows;
+    s.width = c.width;
+    s.height = c.height;
+    s.bottom_width = c.bottom_width;
+    s.pin_mode = c.pin_mode;
+    s.stretch_compliance = c.stretch_compliance;
+    s.shear_compliance = c.shear_compliance;
+    s.bend_compliance = c.bend_compliance;
+    s.damping = c.damping;
+    s.drag_coeff = c.drag_coeff;
+    s.lift_coeff = c.lift_coeff;
+    s.wind_velocity = c.wind_velocity;
+    s.wind_turbulence = c.wind_turbulence;
+    s.gravity_scale = c.gravity_scale;
+    s.substeps = c.substeps;
+    s.solver_iterations = c.solver_iterations;
+    s.enable_self_collision = c.enable_self_collision;
+    s.enable_tearing = c.enable_tearing;
+    s.skeleton_entity = c.skeleton_entity_name;
+    s.attach_bone = c.attach_bone_name;
+    s.collide_with_ground = c.collide_with_ground;
+    s.ground_y = c.ground_y;
+    s.visible = c.visible;
+    s.cast_shadows = c.cast_shadows;
+    s.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::HairComponent scene_hair_to_ecs(const SceneHair& s) {
+    ecs::HairComponent c{};
+    c.guide_strand_count = s.guide_strand_count;
+    c.points_per_strand = s.points_per_strand;
+    c.child_strands_per_guide = s.child_strands_per_guide;
+    c.strand_length = s.strand_length;
+    c.root_width = s.root_width;
+    c.tip_width = s.tip_width;
+    c.damping = s.damping;
+    c.wind_velocity = s.wind_velocity;
+    c.wind_turbulence = s.wind_turbulence;
+    c.gravity_scale = s.gravity_scale;
+    c.substeps = s.substeps;
+    c.solver_iterations = s.solver_iterations;
+    c.root_color = s.root_color;
+    c.tip_color = s.tip_color;
+    c.roughness = s.roughness;
+    c.specular_intensity = s.specular_intensity;
+    c.skeleton_entity_name = s.skeleton_entity;
+    c.scalp_bone_name = s.scalp_bone;
+    c.visible = s.visible;
+    c.cast_shadows = s.cast_shadows;
+    c.enabled = s.enabled;
+    return c;
+}
+
+void ecs_hair_to_scene(const ecs::HairComponent& c, SceneHair& s) {
+    s.guide_strand_count = c.guide_strand_count;
+    s.points_per_strand = c.points_per_strand;
+    s.child_strands_per_guide = c.child_strands_per_guide;
+    s.strand_length = c.strand_length;
+    s.root_width = c.root_width;
+    s.tip_width = c.tip_width;
+    s.damping = c.damping;
+    s.wind_velocity = c.wind_velocity;
+    s.wind_turbulence = c.wind_turbulence;
+    s.gravity_scale = c.gravity_scale;
+    s.substeps = c.substeps;
+    s.solver_iterations = c.solver_iterations;
+    s.root_color = c.root_color;
+    s.tip_color = c.tip_color;
+    s.roughness = c.roughness;
+    s.specular_intensity = c.specular_intensity;
+    s.skeleton_entity = c.skeleton_entity_name;
+    s.scalp_bone = c.scalp_bone_name;
+    s.visible = c.visible;
+    s.cast_shadows = c.cast_shadows;
+    s.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::AtmosphereComponent scene_atmo_to_ecs(const SceneAtmosphere& s) noexcept {
+    ecs::AtmosphereComponent c{};
+    c.planet_radius_km = s.planet_radius_km;
+    c.atmosphere_height_km = s.atmosphere_height_km;
+    c.rayleigh_scattering_km = s.rayleigh_scattering_km;
+    c.rayleigh_scale_height_km = s.rayleigh_scale_height_km;
+    c.mie_scattering_km = s.mie_scattering_km;
+    c.mie_absorption_km = s.mie_absorption_km;
+    c.mie_scale_height_km = s.mie_scale_height_km;
+    c.mie_anisotropy = s.mie_anisotropy;
+    c.ozone_absorption_km = s.ozone_absorption_km;
+    c.ground_albedo = s.ground_albedo;
+    c.sun_illuminance = s.sun_illuminance;
+    c.aerial_perspective_strength = s.aerial_perspective_strength;
+    c.multi_scattering_factor = s.multi_scattering_factor;
+    c.sun_elevation_deg = s.sun_elevation_deg;
+    c.sun_azimuth_deg = s.sun_azimuth_deg;
+    c.drive_directional_sun = s.drive_directional_sun;
+    c.enabled = s.enabled;
+    return c;
+}
+
+void ecs_atmo_to_scene(const ecs::AtmosphereComponent& c, SceneAtmosphere& s) noexcept {
+    s.planet_radius_km = c.planet_radius_km;
+    s.atmosphere_height_km = c.atmosphere_height_km;
+    s.rayleigh_scattering_km = c.rayleigh_scattering_km;
+    s.rayleigh_scale_height_km = c.rayleigh_scale_height_km;
+    s.mie_scattering_km = c.mie_scattering_km;
+    s.mie_absorption_km = c.mie_absorption_km;
+    s.mie_scale_height_km = c.mie_scale_height_km;
+    s.mie_anisotropy = c.mie_anisotropy;
+    s.ozone_absorption_km = c.ozone_absorption_km;
+    s.ground_albedo = c.ground_albedo;
+    s.sun_illuminance = c.sun_illuminance;
+    s.aerial_perspective_strength = c.aerial_perspective_strength;
+    s.multi_scattering_factor = c.multi_scattering_factor;
+    s.sun_elevation_deg = c.sun_elevation_deg;
+    s.sun_azimuth_deg = c.sun_azimuth_deg;
+    s.drive_directional_sun = c.drive_directional_sun;
+    s.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::VolumetricCloudComponent scene_clouds_to_ecs(const SceneVolumetricClouds& s) noexcept {
+    ecs::VolumetricCloudComponent c{};
+    c.altitude_bottom_m = s.altitude_bottom_m;
+    c.altitude_top_m = s.altitude_top_m;
+    c.coverage = s.coverage;
+    c.density = s.density;
+    c.silver_lining_g0 = s.silver_lining_g0;
+    c.silver_lining_g1 = s.silver_lining_g1;
+    c.phase_blend = s.phase_blend;
+    c.powder_strength = s.powder_strength;
+    c.wind_velocity = s.wind_velocity;
+    c.shadow_strength = s.shadow_strength;
+    c.shape_scale = s.shape_scale;
+    c.detail_scale = s.detail_scale;
+    c.temporal_blend = s.temporal_blend;
+    c.noise_seed = s.noise_seed;
+    c.enabled = s.enabled;
+    return c;
+}
+
+void ecs_clouds_to_scene(const ecs::VolumetricCloudComponent& c, SceneVolumetricClouds& s) noexcept {
+    s.altitude_bottom_m = c.altitude_bottom_m;
+    s.altitude_top_m = c.altitude_top_m;
+    s.coverage = c.coverage;
+    s.density = c.density;
+    s.silver_lining_g0 = c.silver_lining_g0;
+    s.silver_lining_g1 = c.silver_lining_g1;
+    s.phase_blend = c.phase_blend;
+    s.powder_strength = c.powder_strength;
+    s.wind_velocity = c.wind_velocity;
+    s.shadow_strength = c.shadow_strength;
+    s.shape_scale = c.shape_scale;
+    s.detail_scale = c.detail_scale;
+    s.temporal_blend = c.temporal_blend;
+    s.noise_seed = c.noise_seed;
+    s.enabled = c.enabled;
+}
+
+[[nodiscard]] ecs::NetworkIdentityComponent scene_net_to_ecs(const SceneNetwork& n) noexcept {
+    ecs::NetworkIdentityComponent c{};
+    c.net_id = n.net_id;
+    c.owner_client_id = n.owner_client_id;
+    c.interest_radius = n.interest_radius;
+    c.authority = n.authority;
+    c.replicated = n.replicated;
+    return c;
+}
+
+void ecs_net_to_scene(const ecs::NetworkIdentityComponent& c, SceneNetwork& n) noexcept {
+    n.net_id = c.net_id;
+    n.owner_client_id = c.owner_client_id;
+    n.interest_radius = c.interest_radius;
+    n.authority = c.authority;
+    n.replicated = c.replicated;
+}
+
+[[nodiscard]] JsonValue make_default_plugin_component_json(const ecs::ComponentTypeDesc& desc) {
+    JsonValue obj = JsonValue::make_object();
+    for (const ecs::PropertyMeta& p : desc.properties) {
+        if (p.has_default) {
+            obj.set(p.name, property_value_to_json(p.default_value, &p));
+        }
+    }
+    return obj;
+}
+
+template <typename EcsComp, typename ToEcsFn, typename FromEcsFn>
+[[nodiscard]] Status mutate_builtin_component_prop(
+    const ecs::ComponentTypeDesc& desc,
+    std::string_view prop_name,
+    const JsonValue& val,
+    ecs::RangePolicy range_policy,
+    ToEcsFn&& to_ecs,
+    FromEcsFn&& from_ecs) {
+    const ecs::PropertyMeta* pm = desc.find_property(prop_name);
+    if (!pm) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Unknown property '" + std::string(prop_name) + "' on component '" + desc.name + "'"));
+    }
+    if (pm->read_only) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Property '" + desc.name + "." + pm->name + "' is read-only"));
+    }
+    auto pv = property_value_from_json(val, pm->type, pm);
+    if (!pv) return std::unexpected(pv.error());
+    EcsComp tmp = to_ecs();
+    if (auto st = desc.set_property(&tmp, prop_name, *pv, range_policy); !st) {
+        return st;
+    }
+    from_ecs(tmp);
+    return {};
+}
+
+template <typename EcsComp, typename ToEcsFn, typename FromEcsFn>
+[[nodiscard]] Status reset_builtin_component_prop(
+    const ecs::ComponentTypeDesc& desc,
+    std::string_view prop_name,
+    ToEcsFn&& to_ecs,
+    FromEcsFn&& from_ecs) {
+    EcsComp tmp = to_ecs();
+    if (auto st = desc.reset_property(&tmp, prop_name); !st) {
+        return st;
+    }
+    from_ecs(tmp);
+    return {};
+}
+
+} // namespace
+
+JsonValue property_value_to_json(const ecs::PropertyValue& val,
+                                 const ecs::PropertyMeta* meta) {
+    switch (val.type) {
+        case ecs::PropertyType::Bool:     return JsonValue(val.as_bool());
+        case ecs::PropertyType::Int32:    return JsonValue(static_cast<int64_t>(val.as_int32()));
+        case ecs::PropertyType::UInt32:   return JsonValue(val.as_uint32());
+        case ecs::PropertyType::Int64:    return JsonValue(val.as_int64());
+        case ecs::PropertyType::UInt64:   return JsonValue(val.as_uint64());
+        case ecs::PropertyType::Float:    return JsonValue(val.as_float());
+        case ecs::PropertyType::Double:   return JsonValue(val.as_double());
+        case ecs::PropertyType::Float2: {
+            const Float2 v = val.as_float2();
+            JsonValue a = JsonValue::make_array();
+            a.push_back(v.x);
+            a.push_back(v.y);
+            return a;
+        }
+        case ecs::PropertyType::Float3: {
+            const Float3 v = val.as_float3();
+            JsonValue a = JsonValue::make_array();
+            a.push_back(v.x);
+            a.push_back(v.y);
+            a.push_back(v.z);
+            return a;
+        }
+        case ecs::PropertyType::Float4: {
+            const Float4 v = val.as_float4();
+            JsonValue a = JsonValue::make_array();
+            a.push_back(v.x);
+            a.push_back(v.y);
+            a.push_back(v.z);
+            a.push_back(v.w);
+            return a;
+        }
+        case ecs::PropertyType::Quat: {
+            const Quat q = val.as_quat();
+            JsonValue a = JsonValue::make_array();
+            a.push_back(q.x);
+            a.push_back(q.y);
+            a.push_back(q.z);
+            a.push_back(q.w);
+            return a;
+        }
+        case ecs::PropertyType::String:
+        case ecs::PropertyType::AssetUri:
+            return JsonValue(val.as_string());
+        case ecs::PropertyType::Enum: {
+            if (!val.string_val.empty()) {
+                return JsonValue(val.string_val);
+            }
+            if (meta) {
+                const std::string_view en = meta->enum_name_for(val.as_int64());
+                if (!en.empty()) {
+                    return JsonValue(std::string(en));
+                }
+            }
+            return JsonValue(val.as_int64());
+        }
+        case ecs::PropertyType::Flags:
+            return JsonValue(val.as_uint64());
+    }
+    return JsonValue::make_null();
+}
+
+Result<ecs::PropertyValue> property_value_from_json(const JsonValue& j,
+                                                    ecs::PropertyType expected_type,
+                                                    const ecs::PropertyMeta* meta) {
+    const std::string pname = meta ? meta->name : std::string("<property>");
+    switch (expected_type) {
+        case ecs::PropertyType::Bool:
+            if (!j.is_bool()) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects boolean"));
+            }
+            return ecs::PropertyValue::make_bool(j.bool_val);
+        case ecs::PropertyType::Int32:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite Int32"));
+            }
+            if (j.number_val >= static_cast<double>(std::numeric_limits<int32_t>::min()) &&
+                j.number_val <= static_cast<double>(std::numeric_limits<int32_t>::max()) &&
+                std::trunc(j.number_val) == j.number_val) {
+                return ecs::PropertyValue::make_int32(static_cast<int32_t>(j.number_val));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::UInt32:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite UInt32"));
+            }
+            if (j.number_val >= 0.0 &&
+                j.number_val <= static_cast<double>(std::numeric_limits<uint32_t>::max()) &&
+                std::trunc(j.number_val) == j.number_val) {
+                return ecs::PropertyValue::make_uint32(static_cast<uint32_t>(j.number_val));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::Int64:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite Int64"));
+            }
+            if (j.number_val >= -0x1p63 && j.number_val < 0x1p63 &&
+                std::trunc(j.number_val) == j.number_val) {
+                return ecs::PropertyValue::make_int64(static_cast<int64_t>(j.number_val));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::UInt64:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite UInt64"));
+            }
+            if (j.number_val >= 0.0 && j.number_val < 0x1p64 &&
+                std::trunc(j.number_val) == j.number_val) {
+                return ecs::PropertyValue::make_uint64(static_cast<uint64_t>(j.number_val));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::Float:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite Float"));
+            }
+            if (std::fabs(j.number_val) <= static_cast<double>(std::numeric_limits<float>::max())) {
+                return ecs::PropertyValue::make_float(static_cast<float>(j.number_val));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::Double:
+            if (!j.is_number() || !std::isfinite(j.number_val)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite Double"));
+            }
+            return ecs::PropertyValue::make_double(j.number_val);
+        case ecs::PropertyType::Float2: {
+            const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+            if (!j.is_array() || j.array_val.size() != 2u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite [x,y]"));
+            }
+            return ecs::PropertyValue::make_float2(Float2{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val)});
+        }
+        case ecs::PropertyType::Float3: {
+            const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+            if (!j.is_array() || j.array_val.size() != 3u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() || !j.array_val[2].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite [x,y,z]"));
+            }
+            return ecs::PropertyValue::make_float3(Float3{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val)});
+        }
+        case ecs::PropertyType::Float4: {
+            const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+            if (!j.is_array() || j.array_val.size() != 4u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !j.array_val[2].is_number() || !j.array_val[3].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) || !std::isfinite(j.array_val[3].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax || std::fabs(j.array_val[3].number_val) > fmax) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite [x,y,z,w]"));
+            }
+            return ecs::PropertyValue::make_float4(Float4{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val),
+                static_cast<float>(j.array_val[3].number_val)});
+        }
+        case ecs::PropertyType::Quat: {
+            const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+            if (!j.is_array() || j.array_val.size() != 4u ||
+                !j.array_val[0].is_number() || !j.array_val[1].is_number() ||
+                !j.array_val[2].is_number() || !j.array_val[3].is_number() ||
+                !std::isfinite(j.array_val[0].number_val) || !std::isfinite(j.array_val[1].number_val) ||
+                !std::isfinite(j.array_val[2].number_val) || !std::isfinite(j.array_val[3].number_val) ||
+                std::fabs(j.array_val[0].number_val) > fmax || std::fabs(j.array_val[1].number_val) > fmax ||
+                std::fabs(j.array_val[2].number_val) > fmax || std::fabs(j.array_val[3].number_val) > fmax) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects finite quat [x,y,z,w]"));
+            }
+            return ecs::PropertyValue::make_quat(Quat{
+                static_cast<float>(j.array_val[0].number_val),
+                static_cast<float>(j.array_val[1].number_val),
+                static_cast<float>(j.array_val[2].number_val),
+                static_cast<float>(j.array_val[3].number_val)});
+        }
+        case ecs::PropertyType::String:
+            if (!j.is_string()) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects string"));
+            }
+            return ecs::PropertyValue::make_string(j.string_val);
+        case ecs::PropertyType::AssetUri:
+            if (!j.is_string()) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects AssetUri string"));
+            }
+            return ecs::PropertyValue::make_asset_uri(j.string_val);
+        case ecs::PropertyType::Enum:
+            if (j.is_string()) {
+                return ecs::PropertyValue::make_string(j.string_val);
+            }
+            if (j.is_number() && std::isfinite(j.number_val)) {
+                if (j.number_val < -0x1p63 || j.number_val >= 0x1p63) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' Enum value out of Int64 range"));
+                }
+                return ecs::PropertyValue::make_enum(static_cast<int64_t>(std::round(j.number_val)));
+            }
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects Enum string or integer"));
+        case ecs::PropertyType::Flags:
+            if (j.is_string()) {
+                return ecs::PropertyValue::make_string(j.string_val);
+            }
+            if (j.is_number() && std::isfinite(j.number_val)) {
+                if (j.number_val < 0.0 || j.number_val >= 0x1p64) {
+                    return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' flags out of UInt64 range"));
+                }
+                return ecs::PropertyValue::make_flags(static_cast<uint64_t>(std::round(j.number_val)));
+            }
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Property '" + pname + "' expects Flags bitmask or string"));
+    }
+    return std::unexpected(make_error(ErrorCode::ValidationError, "Unsupported PropertyType"));
+}
+
+JsonValue component_desc_to_schema_json(const ecs::ComponentTypeDesc& desc) {
+    JsonValue out = JsonValue::make_object();
+    out.set("name", desc.name);
+    if (!desc.short_name.empty()) {
+        out.set("short_name", desc.short_name);
+    }
+    out.set("display_name", desc.display_name);
+    out.set("category", desc.category);
+    out.set("version", desc.version);
+    out.set("component_type_id", desc.component_type_id);
+    out.set("is_plugin_component", desc.is_plugin_component);
+    if (desc.is_plugin_component && !desc.plugin_name.empty()) {
+        out.set("plugin_name", desc.plugin_name);
+    }
+    out.set("data_size", desc.component_meta.size);
+    out.set("data_align", desc.component_meta.align);
+
+    JsonValue props_arr = JsonValue::make_array();
+    for (const ecs::PropertyMeta& p : desc.properties) {
+        JsonValue pj = JsonValue::make_object();
+        pj.set("name", p.name);
+        pj.set("display_name", p.display_name);
+        pj.set("category", p.category);
+        pj.set("type", std::string(ecs::property_type_to_string(p.type)));
+        pj.set("offset", static_cast<uint64_t>(p.offset));
+        pj.set("size", static_cast<uint64_t>(p.size));
+        pj.set("read_only", p.read_only);
+        pj.set("scene_entity_writable", is_entity_reflected_property_writable(desc.name, p.name));
+        pj.set("serializable", p.serializable);
+        pj.set("inspectable", p.inspectable);
+        pj.set("replicated", p.replicated);
+        pj.set("has_range", p.has_range);
+        if (p.has_range) {
+            pj.set("min_val", p.min_val);
+            pj.set("max_val", p.max_val);
+        }
+        pj.set("step", p.step);
+        if (!p.tooltip.empty()) {
+            pj.set("tooltip", p.tooltip);
+        }
+        if (!p.asset_filter.empty()) {
+            pj.set("asset_filter", p.asset_filter);
+        }
+        if (!p.enum_entries.empty()) {
+            JsonValue earr = JsonValue::make_array();
+            for (const ecs::EnumEntry& e : p.enum_entries) {
+                JsonValue ej = JsonValue::make_object();
+                ej.set("name", e.name);
+                ej.set("value", e.value);
+                if (!e.display_name.empty()) {
+                    ej.set("display_name", e.display_name);
+                }
+                earr.push_back(std::move(ej));
+            }
+            pj.set("enum_entries", std::move(earr));
+        }
+        if (p.has_default) {
+            pj.set("default_value", property_value_to_json(p.default_value, &p));
+        }
+        props_arr.push_back(std::move(pj));
+    }
+    out.set("property_count", static_cast<uint64_t>(props_arr.array_val.size()));
+    out.set("properties", std::move(props_arr));
+    return out;
+}
+
+bool entity_has_reflected_component(const SceneEntity& entity,
+                                    std::string_view component_name) noexcept {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return entity.find_custom_component(component_name) != nullptr;
+    }
+    if (desc->is_plugin_component) {
+        return entity.find_custom_component(desc->name) != nullptr;
+    }
+    const std::string_view cn = desc->name;
+    if (cn == "TransformComponent" || cn == "NameComponent") return true;
+    if (cn == "MeshRendererComponent") return !entity.mesh.empty();
+    if (cn == "MaterialComponent") return entity.material.has_value();
+    if (cn == "RigidBodyDescComponent" || cn == "ColliderDescComponent") return entity.physics.has_value();
+    if (cn == "CharacterControllerComponent") return entity.character_controller.has_value();
+    if (cn == "AudioSourceComponent") return entity.audio.has_value();
+    if (cn == "ScriptComponent") return entity.script.has_value();
+    if (cn == "NavAgentComponent") return entity.nav_agent.has_value();
+    if (cn == "AiAgentComponent") return entity.ai_agent.has_value();
+    if (cn == "ParticleEmitterComponent") return entity.particle_emitter.has_value();
+    if (cn == "ClothComponent") return entity.cloth.has_value();
+    if (cn == "HairComponent") return entity.hair.has_value();
+    if (cn == "AtmosphereComponent") return entity.atmosphere.has_value();
+    if (cn == "VolumetricCloudComponent") return entity.volumetric_clouds.has_value();
+    if (cn == "NetworkIdentityComponent") return entity.network.has_value();
+    return false;
+}
+
+bool is_entity_reflected_property_writable(std::string_view component_name,
+                                           std::string_view property_name) noexcept {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return false;
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm || pm->read_only) {
+        return false;
+    }
+    if (desc->is_plugin_component) {
+        return true;
+    }
+    const std::string_view cn = desc->name;
+    const std::string_view pn = pm->name;
+    if (cn == "NameComponent" ||
+        cn == "CameraComponent" ||
+        cn == "DirectionalLightComponent" ||
+        cn == "PointLightComponent" ||
+        cn == "SpotLightComponent") {
+        return false;
+    }
+    if (cn == "MeshRendererComponent") {
+        return pn == "visible";
+    }
+    if (cn == "MaterialComponent") {
+        return pn != "albedo_tex_id" &&
+               pn != "normal_tex_id" &&
+               pn != "orm_tex_id" &&
+               pn != "emissive_tex_id" &&
+               pn != "custom_material_id" &&
+               pn != "virtual_tex_id";
+    }
+    if (cn == "RigidBodyDescComponent") {
+        return pn != "linear_velocity" && pn != "angular_velocity";
+    }
+    if (cn == "CharacterControllerComponent") {
+        return pn != "velocity";
+    }
+    if (cn == "AudioSourceComponent") {
+        return pn != "clip_id";
+    }
+    if (cn == "ScriptComponent") {
+        return pn != "script_id";
+    }
+    if (cn == "AiAgentComponent") {
+        return pn != "bt_asset_id";
+    }
+    return cn == "TransformComponent" ||
+           cn == "ColliderDescComponent" ||
+           cn == "NavAgentComponent" ||
+           cn == "ParticleEmitterComponent" ||
+           cn == "ClothComponent" ||
+           cn == "HairComponent" ||
+           cn == "AtmosphereComponent" ||
+           cn == "VolumetricCloudComponent" ||
+           cn == "NetworkIdentityComponent";
+}
+
+Status attach_entity_reflected_component(SceneEntity& entity,
+                                         std::string_view component_name) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "Unknown reflected component type: " + std::string(component_name)));
+    }
+    if (desc->is_plugin_component) {
+        if (!entity.find_custom_component(desc->name)) {
+            entity.set_custom_component(desc->name, make_default_plugin_component_json(*desc));
+        }
+        return {};
+    }
+    const std::string_view cn = desc->name;
+    if (cn == "TransformComponent" || cn == "NameComponent") return {};
+    if (cn == "MeshRendererComponent") { if (entity.mesh.empty()) entity.mesh = "proc://cube"; return {}; }
+    if (cn == "MaterialComponent") { if (!entity.material) entity.material = SceneMaterial{}; return {}; }
+    if (cn == "RigidBodyDescComponent" || cn == "ColliderDescComponent") { if (!entity.physics) entity.physics = ScenePhysics{}; return {}; }
+    if (cn == "CharacterControllerComponent") { if (!entity.character_controller) entity.character_controller = SceneCharacterController{}; return {}; }
+    if (cn == "AudioSourceComponent") { if (!entity.audio) entity.audio = SceneAudio{}; return {}; }
+    if (cn == "ScriptComponent") { if (!entity.script) entity.script = SceneScript{}; return {}; }
+    if (cn == "NavAgentComponent") { if (!entity.nav_agent) entity.nav_agent = SceneNavAgent{}; return {}; }
+    if (cn == "AiAgentComponent") { if (!entity.ai_agent) entity.ai_agent = SceneAiAgent{}; return {}; }
+    if (cn == "ParticleEmitterComponent") { if (!entity.particle_emitter) entity.particle_emitter = SceneParticleEmitter{}; return {}; }
+    if (cn == "ClothComponent") { if (!entity.cloth) entity.cloth = SceneCloth{}; return {}; }
+    if (cn == "HairComponent") { if (!entity.hair) entity.hair = SceneHair{}; return {}; }
+    if (cn == "AtmosphereComponent") { if (!entity.atmosphere) entity.atmosphere = SceneAtmosphere{}; return {}; }
+    if (cn == "VolumetricCloudComponent") { if (!entity.volumetric_clouds) entity.volumetric_clouds = SceneVolumetricClouds{}; return {}; }
+    if (cn == "NetworkIdentityComponent") { if (!entity.network) entity.network = SceneNetwork{}; return {}; }
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "Component '" + desc->name + "' cannot be attached directly to a SceneEntity"));
+}
+
+Status remove_entity_reflected_component(SceneEntity& entity,
+                                         std::string_view component_name) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        if (entity.remove_custom_component(component_name)) {
+            return {};
+        }
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "Unknown reflected component type: " + std::string(component_name)));
+    }
+    if (desc->is_plugin_component) {
+        entity.remove_custom_component(desc->name);
+        return {};
+    }
+    const std::string_view cn = desc->name;
+    if (cn == "MeshRendererComponent") { entity.mesh.clear(); return {}; }
+    if (cn == "MaterialComponent") { entity.material.reset(); return {}; }
+    if (cn == "RigidBodyDescComponent" || cn == "ColliderDescComponent") { entity.physics.reset(); return {}; }
+    if (cn == "CharacterControllerComponent") { entity.character_controller.reset(); return {}; }
+    if (cn == "AudioSourceComponent") { entity.audio.reset(); return {}; }
+    if (cn == "ScriptComponent") { entity.script.reset(); return {}; }
+    if (cn == "NavAgentComponent") { entity.nav_agent.reset(); return {}; }
+    if (cn == "AiAgentComponent") { entity.ai_agent.reset(); return {}; }
+    if (cn == "ParticleEmitterComponent") { entity.particle_emitter.reset(); return {}; }
+    if (cn == "ClothComponent") { entity.cloth.reset(); return {}; }
+    if (cn == "HairComponent") { entity.hair.reset(); return {}; }
+    if (cn == "AtmosphereComponent") { entity.atmosphere.reset(); return {}; }
+    if (cn == "VolumetricCloudComponent") { entity.volumetric_clouds.reset(); return {}; }
+    if (cn == "NetworkIdentityComponent") { entity.network.reset(); return {}; }
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "Component '" + desc->name + "' cannot be removed from a SceneEntity"));
+}
+
+Result<JsonValue> get_entity_reflected_property(const SceneEntity& entity,
+                                                std::string_view component_name,
+                                                std::string_view property_name) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "Unknown reflected component: " + std::string(component_name)));
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "Unknown property '" + std::string(property_name) + "' on component '" + desc->name + "'"));
+    }
+
+    if (desc->is_plugin_component) {
+        const JsonValue* bag = entity.find_custom_component(desc->name);
+        if (!bag || !bag->is_object()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Entity '" + entity.name + "' does not have component '" + desc->name + "'"));
+        }
+        if (const JsonValue* existing = bag->find(pm->name)) {
+            return *existing;
+        }
+        if (pm->has_default) {
+            return property_value_to_json(pm->default_value, pm);
+        }
+        return JsonValue::make_null();
+    }
+
+    auto read_from = [&](const auto& comp_val) -> Result<JsonValue> {
+        auto pv = desc->get_property(&comp_val, property_name);
+        if (!pv) return std::unexpected(pv.error());
+        return property_value_to_json(*pv, pm);
+    };
+
+    const std::string_view cn = desc->name;
+    if (cn == "NameComponent") {
+        ecs::NameComponent nc{};
+        nc.set_name(entity.name);
+        return read_from(nc);
+    }
+    if (cn == "TransformComponent") {
+        return read_from(entity_to_ecs_transform(entity));
+    }
+    if (cn == "MeshRendererComponent") {
+        if (entity.mesh.empty()) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MeshRendererComponent"));
+        }
+        ecs::MeshRendererComponent mc{};
+        mc.visible = entity.visible;
+        return read_from(mc);
+    }
+    if (cn == "MaterialComponent") {
+        if (!entity.material) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MaterialComponent"));
+        return read_from(scene_mat_to_ecs(*entity.material));
+    }
+    if (cn == "RigidBodyDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no RigidBodyDescComponent"));
+        return read_from(scene_phys_to_rb(*entity.physics));
+    }
+    if (cn == "ColliderDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ColliderDescComponent"));
+        return read_from(scene_phys_to_col(*entity.physics));
+    }
+    if (cn == "CharacterControllerComponent") {
+        if (!entity.character_controller) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no CharacterControllerComponent"));
+        return read_from(scene_cc_to_ecs(*entity.character_controller));
+    }
+    if (cn == "AudioSourceComponent") {
+        if (!entity.audio) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AudioSourceComponent"));
+        return read_from(scene_audio_to_ecs(*entity.audio));
+    }
+    if (cn == "ScriptComponent") {
+        if (!entity.script) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ScriptComponent"));
+        ecs::ScriptComponent sc{};
+        sc.enabled = entity.script->enabled;
+        return read_from(sc);
+    }
+    if (cn == "NavAgentComponent") {
+        if (!entity.nav_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NavAgentComponent"));
+        return read_from(scene_nav_to_ecs(*entity.nav_agent));
+    }
+    if (cn == "AiAgentComponent") {
+        if (!entity.ai_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AiAgentComponent"));
+        return read_from(scene_ai_to_ecs(*entity.ai_agent));
+    }
+    if (cn == "ParticleEmitterComponent") {
+        if (!entity.particle_emitter) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ParticleEmitterComponent"));
+        return read_from(scene_pe_to_ecs(*entity.particle_emitter));
+    }
+    if (cn == "ClothComponent") {
+        if (!entity.cloth) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ClothComponent"));
+        return read_from(scene_cloth_to_ecs(*entity.cloth));
+    }
+    if (cn == "HairComponent") {
+        if (!entity.hair) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no HairComponent"));
+        return read_from(scene_hair_to_ecs(*entity.hair));
+    }
+    if (cn == "AtmosphereComponent") {
+        if (!entity.atmosphere) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AtmosphereComponent"));
+        return read_from(scene_atmo_to_ecs(*entity.atmosphere));
+    }
+    if (cn == "VolumetricCloudComponent") {
+        if (!entity.volumetric_clouds) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no VolumetricCloudComponent"));
+        return read_from(scene_clouds_to_ecs(*entity.volumetric_clouds));
+    }
+    if (cn == "NetworkIdentityComponent") {
+        if (!entity.network) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NetworkIdentityComponent"));
+        return read_from(scene_net_to_ecs(*entity.network));
+    }
+    return std::unexpected(make_error(ErrorCode::NotFound, "Component not present on SceneEntity: " + desc->name));
+}
+
+Status set_entity_reflected_property(SceneEntity& entity,
+                                     std::string_view component_name,
+                                     std::string_view property_name,
+                                     const JsonValue& value,
+                                     ecs::RangePolicy range_policy) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "Unknown reflected component: " + std::string(component_name)));
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Unknown property '" + std::string(property_name) + "' on component '" + desc->name + "'"));
+    }
+    if (pm->read_only) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Property '" + desc->name + "." + pm->name + "' is read-only"));
+    }
+    if (!is_entity_reflected_property_writable(desc->name, pm->name)) {
+        return std::unexpected(make_error(
+            ErrorCode::Unsupported,
+            "Property '" + desc->name + "." + pm->name + "' is runtime-only and not directly writable on SceneEntity"));
+    }
+
+    if (desc->is_plugin_component) {
+        JsonValue* bag = entity.find_custom_component(desc->name);
+        if (!bag || !bag->is_object()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Entity '" + entity.name + "' does not have component '" + desc->name + "'"));
+        }
+        auto pv = property_value_from_json(value, pm->type, pm);
+        if (!pv) return std::unexpected(pv.error());
+        auto validated = ecs::validate_and_coerce_property_value(*pm, *pv, range_policy, true);
+        if (!validated) return std::unexpected(validated.error());
+        bag->set(pm->name, property_value_to_json(*validated, pm));
+        return {};
+    }
+
+    const std::string_view cn = desc->name;
+    if (cn == "TransformComponent") {
+        return mutate_builtin_component_prop<ecs::TransformComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return entity_to_ecs_transform(entity); },
+            [&](const ecs::TransformComponent& tf) { ecs_transform_to_entity(tf, entity); });
+    }
+    if (cn == "MeshRendererComponent") {
+        if (entity.mesh.empty()) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MeshRendererComponent"));
+        return mutate_builtin_component_prop<ecs::MeshRendererComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { ecs::MeshRendererComponent m{}; m.visible = entity.visible; return m; },
+            [&](const ecs::MeshRendererComponent& m) { entity.visible = m.visible; });
+    }
+    if (cn == "MaterialComponent") {
+        if (!entity.material) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MaterialComponent"));
+        return mutate_builtin_component_prop<ecs::MaterialComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_mat_to_ecs(*entity.material); },
+            [&](const ecs::MaterialComponent& c) { ecs_mat_to_scene(c, *entity.material); });
+    }
+    if (cn == "RigidBodyDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no RigidBodyDescComponent"));
+        return mutate_builtin_component_prop<ecs::RigidBodyDescComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_phys_to_rb(*entity.physics); },
+            [&](const ecs::RigidBodyDescComponent& rb) { rb_to_scene_phys(rb, *entity.physics); });
+    }
+    if (cn == "ColliderDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ColliderDescComponent"));
+        return mutate_builtin_component_prop<ecs::ColliderDescComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_phys_to_col(*entity.physics); },
+            [&](const ecs::ColliderDescComponent& col) { col_to_scene_phys(col, *entity.physics); });
+    }
+    if (cn == "CharacterControllerComponent") {
+        if (!entity.character_controller) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no CharacterControllerComponent"));
+        return mutate_builtin_component_prop<ecs::CharacterControllerComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_cc_to_ecs(*entity.character_controller); },
+            [&](const ecs::CharacterControllerComponent& c) { ecs_cc_to_scene(c, *entity.character_controller); });
+    }
+    if (cn == "AudioSourceComponent") {
+        if (!entity.audio) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AudioSourceComponent"));
+        return mutate_builtin_component_prop<ecs::AudioSourceComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_audio_to_ecs(*entity.audio); },
+            [&](const ecs::AudioSourceComponent& c) { ecs_audio_to_scene(c, *entity.audio); });
+    }
+    if (cn == "ScriptComponent") {
+        if (!entity.script) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ScriptComponent"));
+        return mutate_builtin_component_prop<ecs::ScriptComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { ecs::ScriptComponent sc{}; sc.enabled = entity.script->enabled; return sc; },
+            [&](const ecs::ScriptComponent& sc) { entity.script->enabled = sc.enabled; });
+    }
+    if (cn == "NavAgentComponent") {
+        if (!entity.nav_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NavAgentComponent"));
+        return mutate_builtin_component_prop<ecs::NavAgentComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_nav_to_ecs(*entity.nav_agent); },
+            [&](const ecs::NavAgentComponent& c) { ecs_nav_to_scene(c, *entity.nav_agent); });
+    }
+    if (cn == "AiAgentComponent") {
+        if (!entity.ai_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AiAgentComponent"));
+        return mutate_builtin_component_prop<ecs::AiAgentComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_ai_to_ecs(*entity.ai_agent); },
+            [&](const ecs::AiAgentComponent& c) { ecs_ai_to_scene(c, *entity.ai_agent); });
+    }
+    if (cn == "ParticleEmitterComponent") {
+        if (!entity.particle_emitter) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ParticleEmitterComponent"));
+        return mutate_builtin_component_prop<ecs::ParticleEmitterComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_pe_to_ecs(*entity.particle_emitter); },
+            [&](const ecs::ParticleEmitterComponent& c) { ecs_pe_to_scene(c, *entity.particle_emitter); });
+    }
+    if (cn == "ClothComponent") {
+        if (!entity.cloth) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ClothComponent"));
+        return mutate_builtin_component_prop<ecs::ClothComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_cloth_to_ecs(*entity.cloth); },
+            [&](const ecs::ClothComponent& c) { ecs_cloth_to_scene(c, *entity.cloth); });
+    }
+    if (cn == "HairComponent") {
+        if (!entity.hair) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no HairComponent"));
+        return mutate_builtin_component_prop<ecs::HairComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_hair_to_ecs(*entity.hair); },
+            [&](const ecs::HairComponent& c) { ecs_hair_to_scene(c, *entity.hair); });
+    }
+    if (cn == "AtmosphereComponent") {
+        if (!entity.atmosphere) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AtmosphereComponent"));
+        return mutate_builtin_component_prop<ecs::AtmosphereComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_atmo_to_ecs(*entity.atmosphere); },
+            [&](const ecs::AtmosphereComponent& c) { ecs_atmo_to_scene(c, *entity.atmosphere); });
+    }
+    if (cn == "VolumetricCloudComponent") {
+        if (!entity.volumetric_clouds) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no VolumetricCloudComponent"));
+        return mutate_builtin_component_prop<ecs::VolumetricCloudComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_clouds_to_ecs(*entity.volumetric_clouds); },
+            [&](const ecs::VolumetricCloudComponent& c) { ecs_clouds_to_scene(c, *entity.volumetric_clouds); });
+    }
+    if (cn == "NetworkIdentityComponent") {
+        if (!entity.network) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NetworkIdentityComponent"));
+        return mutate_builtin_component_prop<ecs::NetworkIdentityComponent>(
+            *desc, property_name, value, range_policy,
+            [&]() { return scene_net_to_ecs(*entity.network); },
+            [&](const ecs::NetworkIdentityComponent& c) { ecs_net_to_scene(c, *entity.network); });
+    }
+    return std::unexpected(make_error(ErrorCode::NotFound, "Component not present on SceneEntity: " + desc->name));
+}
+
+Status reset_entity_reflected_property(SceneEntity& entity,
+                                       std::string_view component_name,
+                                       std::string_view property_name) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Unknown reflected component: " + std::string(component_name)));
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "Unknown property '" + std::string(property_name) + "' on component '" + desc->name + "'"));
+    }
+    if (pm->read_only) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "Cannot reset read-only property '" + desc->name + "." + pm->name + "'"));
+    }
+    if (!is_entity_reflected_property_writable(desc->name, pm->name)) {
+        return std::unexpected(make_error(
+            ErrorCode::Unsupported,
+            "Property '" + desc->name + "." + pm->name + "' cannot be reset on SceneEntity"));
+    }
+    if (desc->is_plugin_component) {
+        JsonValue* bag = entity.find_custom_component(desc->name);
+        if (!bag || !bag->is_object()) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Entity '" + entity.name + "' does not have component '" + desc->name + "'"));
+        }
+        if (pm->has_default) {
+            bag->set(pm->name, property_value_to_json(pm->default_value, pm));
+        }
+        return {};
+    }
+    const std::string_view cn = desc->name;
+    if (cn == "TransformComponent") {
+        return reset_builtin_component_prop<ecs::TransformComponent>(
+            *desc, property_name,
+            [&]() { return entity_to_ecs_transform(entity); },
+            [&](const ecs::TransformComponent& tf) { ecs_transform_to_entity(tf, entity); });
+    }
+    if (cn == "MeshRendererComponent") {
+        if (entity.mesh.empty()) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MeshRendererComponent"));
+        return reset_builtin_component_prop<ecs::MeshRendererComponent>(
+            *desc, property_name,
+            [&]() { ecs::MeshRendererComponent m{}; m.visible = entity.visible; return m; },
+            [&](const ecs::MeshRendererComponent& m) { entity.visible = m.visible; });
+    }
+    if (cn == "MaterialComponent") {
+        if (!entity.material) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no MaterialComponent"));
+        return reset_builtin_component_prop<ecs::MaterialComponent>(
+            *desc, property_name,
+            [&]() { return scene_mat_to_ecs(*entity.material); },
+            [&](const ecs::MaterialComponent& c) { ecs_mat_to_scene(c, *entity.material); });
+    }
+    if (cn == "RigidBodyDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no RigidBodyDescComponent"));
+        return reset_builtin_component_prop<ecs::RigidBodyDescComponent>(
+            *desc, property_name,
+            [&]() { return scene_phys_to_rb(*entity.physics); },
+            [&](const ecs::RigidBodyDescComponent& rb) { rb_to_scene_phys(rb, *entity.physics); });
+    }
+    if (cn == "ColliderDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ColliderDescComponent"));
+        return reset_builtin_component_prop<ecs::ColliderDescComponent>(
+            *desc, property_name,
+            [&]() { return scene_phys_to_col(*entity.physics); },
+            [&](const ecs::ColliderDescComponent& col) { col_to_scene_phys(col, *entity.physics); });
+    }
+    if (cn == "CharacterControllerComponent") {
+        if (!entity.character_controller) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no CharacterControllerComponent"));
+        return reset_builtin_component_prop<ecs::CharacterControllerComponent>(
+            *desc, property_name,
+            [&]() { return scene_cc_to_ecs(*entity.character_controller); },
+            [&](const ecs::CharacterControllerComponent& c) { ecs_cc_to_scene(c, *entity.character_controller); });
+    }
+    if (cn == "AudioSourceComponent") {
+        if (!entity.audio) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AudioSourceComponent"));
+        return reset_builtin_component_prop<ecs::AudioSourceComponent>(
+            *desc, property_name,
+            [&]() { return scene_audio_to_ecs(*entity.audio); },
+            [&](const ecs::AudioSourceComponent& c) { ecs_audio_to_scene(c, *entity.audio); });
+    }
+    if (cn == "ScriptComponent") {
+        if (!entity.script) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ScriptComponent"));
+        return reset_builtin_component_prop<ecs::ScriptComponent>(
+            *desc, property_name,
+            [&]() { ecs::ScriptComponent sc{}; sc.enabled = entity.script->enabled; return sc; },
+            [&](const ecs::ScriptComponent& sc) { entity.script->enabled = sc.enabled; });
+    }
+    if (cn == "NavAgentComponent") {
+        if (!entity.nav_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NavAgentComponent"));
+        return reset_builtin_component_prop<ecs::NavAgentComponent>(
+            *desc, property_name,
+            [&]() { return scene_nav_to_ecs(*entity.nav_agent); },
+            [&](const ecs::NavAgentComponent& c) { ecs_nav_to_scene(c, *entity.nav_agent); });
+    }
+    if (cn == "AiAgentComponent") {
+        if (!entity.ai_agent) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AiAgentComponent"));
+        return reset_builtin_component_prop<ecs::AiAgentComponent>(
+            *desc, property_name,
+            [&]() { return scene_ai_to_ecs(*entity.ai_agent); },
+            [&](const ecs::AiAgentComponent& c) { ecs_ai_to_scene(c, *entity.ai_agent); });
+    }
+    if (cn == "ParticleEmitterComponent") {
+        if (!entity.particle_emitter) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ParticleEmitterComponent"));
+        return reset_builtin_component_prop<ecs::ParticleEmitterComponent>(
+            *desc, property_name,
+            [&]() { return scene_pe_to_ecs(*entity.particle_emitter); },
+            [&](const ecs::ParticleEmitterComponent& c) { ecs_pe_to_scene(c, *entity.particle_emitter); });
+    }
+    if (cn == "ClothComponent") {
+        if (!entity.cloth) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no ClothComponent"));
+        return reset_builtin_component_prop<ecs::ClothComponent>(
+            *desc, property_name,
+            [&]() { return scene_cloth_to_ecs(*entity.cloth); },
+            [&](const ecs::ClothComponent& c) { ecs_cloth_to_scene(c, *entity.cloth); });
+    }
+    if (cn == "HairComponent") {
+        if (!entity.hair) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no HairComponent"));
+        return reset_builtin_component_prop<ecs::HairComponent>(
+            *desc, property_name,
+            [&]() { return scene_hair_to_ecs(*entity.hair); },
+            [&](const ecs::HairComponent& c) { ecs_hair_to_scene(c, *entity.hair); });
+    }
+    if (cn == "AtmosphereComponent") {
+        if (!entity.atmosphere) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no AtmosphereComponent"));
+        return reset_builtin_component_prop<ecs::AtmosphereComponent>(
+            *desc, property_name,
+            [&]() { return scene_atmo_to_ecs(*entity.atmosphere); },
+            [&](const ecs::AtmosphereComponent& c) { ecs_atmo_to_scene(c, *entity.atmosphere); });
+    }
+    if (cn == "VolumetricCloudComponent") {
+        if (!entity.volumetric_clouds) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no VolumetricCloudComponent"));
+        return reset_builtin_component_prop<ecs::VolumetricCloudComponent>(
+            *desc, property_name,
+            [&]() { return scene_clouds_to_ecs(*entity.volumetric_clouds); },
+            [&](const ecs::VolumetricCloudComponent& c) { ecs_clouds_to_scene(c, *entity.volumetric_clouds); });
+    }
+    if (cn == "NetworkIdentityComponent") {
+        if (!entity.network) return std::unexpected(make_error(ErrorCode::NotFound, "Entity has no NetworkIdentityComponent"));
+        return reset_builtin_component_prop<ecs::NetworkIdentityComponent>(
+            *desc, property_name,
+            [&]() { return scene_net_to_ecs(*entity.network); },
+            [&](const ecs::NetworkIdentityComponent& c) { ecs_net_to_scene(c, *entity.network); });
+    }
+    return std::unexpected(make_error(ErrorCode::NotFound, "Component not present on SceneEntity: " + desc->name));
+}
+
+Status reset_entity_reflected_component(SceneEntity& entity,
+                                        std::string_view component_name) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Unknown reflected component: " + std::string(component_name)));
+    }
+    if (desc->is_plugin_component) {
+        if (!entity.find_custom_component(desc->name)) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Entity '" + entity.name + "' does not have component '" + desc->name + "'"));
+        }
+        entity.set_custom_component(desc->name, make_default_plugin_component_json(*desc));
+        return {};
+    }
+    const std::string_view cn = desc->name;
+    if (cn == "NameComponent" ||
+        cn == "CameraComponent" ||
+        cn == "DirectionalLightComponent" ||
+        cn == "PointLightComponent" ||
+        cn == "SpotLightComponent") {
+        return std::unexpected(make_error(
+            ErrorCode::Unsupported,
+            "Component '" + desc->name + "' cannot be reset directly on SceneEntity"));
+    }
+    if (cn == "TransformComponent") {
+        entity.pos = Float3{0.0f, 0.0f, 0.0f};
+        entity.rot = Float3{0.0f, 0.0f, 0.0f};
+        entity.scale = Float3{1.0f, 1.0f, 1.0f};
+        return {};
+    }
+    if (cn == "MeshRendererComponent") {
+        if (entity.mesh.empty()) return std::unexpected(make_error(ErrorCode::NotFound, "No MeshRendererComponent"));
+        entity.visible = true;
+        return {};
+    }
+    if (cn == "MaterialComponent") { if (!entity.material) return std::unexpected(make_error(ErrorCode::NotFound, "No MaterialComponent")); entity.material = SceneMaterial{}; return {}; }
+    if (cn == "RigidBodyDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "No RigidBodyDescComponent"));
+        rb_to_scene_phys(ecs::RigidBodyDescComponent{}, *entity.physics);
+        return {};
+    }
+    if (cn == "ColliderDescComponent") {
+        if (!entity.physics) return std::unexpected(make_error(ErrorCode::NotFound, "No ColliderDescComponent"));
+        col_to_scene_phys(ecs::ColliderDescComponent{}, *entity.physics);
+        return {};
+    }
+    if (cn == "CharacterControllerComponent") { if (!entity.character_controller) return std::unexpected(make_error(ErrorCode::NotFound, "No CharacterControllerComponent")); entity.character_controller = SceneCharacterController{}; return {}; }
+    if (cn == "AudioSourceComponent") {
+        if (!entity.audio) return std::unexpected(make_error(ErrorCode::NotFound, "No AudioSourceComponent"));
+        const std::string uri = entity.audio->uri;
+        entity.audio = SceneAudio{};
+        entity.audio->uri = uri;
+        return {};
+    }
+    if (cn == "ScriptComponent") {
+        if (!entity.script) return std::unexpected(make_error(ErrorCode::NotFound, "No ScriptComponent"));
+        entity.script->enabled = true;
+        return {};
+    }
+    if (cn == "NavAgentComponent") { if (!entity.nav_agent) return std::unexpected(make_error(ErrorCode::NotFound, "No NavAgentComponent")); entity.nav_agent = SceneNavAgent{}; return {}; }
+    if (cn == "AiAgentComponent") {
+        if (!entity.ai_agent) return std::unexpected(make_error(ErrorCode::NotFound, "No AiAgentComponent"));
+        const std::string bt = entity.ai_agent->behavior_tree_uri;
+        entity.ai_agent = SceneAiAgent{};
+        entity.ai_agent->behavior_tree_uri = bt;
+        return {};
+    }
+    if (cn == "ParticleEmitterComponent") { if (!entity.particle_emitter) return std::unexpected(make_error(ErrorCode::NotFound, "No ParticleEmitterComponent")); entity.particle_emitter = SceneParticleEmitter{}; return {}; }
+    if (cn == "ClothComponent") { if (!entity.cloth) return std::unexpected(make_error(ErrorCode::NotFound, "No ClothComponent")); entity.cloth = SceneCloth{}; return {}; }
+    if (cn == "HairComponent") { if (!entity.hair) return std::unexpected(make_error(ErrorCode::NotFound, "No HairComponent")); entity.hair = SceneHair{}; return {}; }
+    if (cn == "AtmosphereComponent") { if (!entity.atmosphere) return std::unexpected(make_error(ErrorCode::NotFound, "No AtmosphereComponent")); entity.atmosphere = SceneAtmosphere{}; return {}; }
+    if (cn == "VolumetricCloudComponent") { if (!entity.volumetric_clouds) return std::unexpected(make_error(ErrorCode::NotFound, "No VolumetricCloudComponent")); entity.volumetric_clouds = SceneVolumetricClouds{}; return {}; }
+    if (cn == "NetworkIdentityComponent") { if (!entity.network) return std::unexpected(make_error(ErrorCode::NotFound, "No NetworkIdentityComponent")); entity.network = SceneNetwork{}; return {}; }
+    return std::unexpected(make_error(ErrorCode::NotFound, "Component not present on SceneEntity: " + desc->name));
+}
+
+Result<JsonValue> serialize_entity_reflected_component(const SceneEntity& entity,
+                                                       std::string_view component_name,
+                                                       bool include_read_only) {
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Unknown reflected component: " + std::string(component_name)));
+    }
+    if (!entity_has_reflected_component(entity, desc->name)) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Entity '" + entity.name + "' does not have component '" + desc->name + "'"));
+    }
+    JsonValue obj = JsonValue::make_object();
+    for (const ecs::PropertyMeta& pm : desc->properties) {
+        if (!include_read_only &&
+            (!pm.serializable || pm.read_only ||
+             !is_entity_reflected_property_writable(desc->name, pm.name))) {
+            continue;
+        }
+        auto val = get_entity_reflected_property(entity, desc->name, pm.name);
+        if (val) {
+            obj.set(pm.name, std::move(*val));
+        }
+    }
+    return obj;
+}
+
+Status apply_reflected_component_json(SceneEntity& entity,
+                                      std::string_view component_name,
+                                      const JsonValue& props_obj,
+                                      ecs::RangePolicy range_policy) {
+    if (!props_obj.is_object()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Reflected component properties must be a JSON object"));
+    }
+    SceneEntity staged = entity;
+    for (const auto& [k, v] : props_obj.object_val) {
+        if (auto st = set_entity_reflected_property(staged, component_name, k, v, range_policy); !st) {
+            return st;
+        }
+    }
+    entity = std::move(staged);
+    return {};
+}
+
+Result<JsonValue> get_world_component_property_json(const ecs::World& world,
+                                                    ecs::Entity entity,
+                                                    std::string_view component_name,
+                                                    std::string_view property_name) {
+    if (!world.is_alive(entity)) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "ECS entity is not alive"));
+    }
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Unknown reflected component: " + std::string(component_name)));
+    }
+    if (!desc->get_const_on_entity) {
+        return std::unexpected(make_error(ErrorCode::Unsupported, "Component has no live World accessor: " + desc->name));
+    }
+    const void* comp = desc->get_const_on_entity(world, entity);
+    if (!comp) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Entity does not have component: " + desc->name));
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm) {
+        return std::unexpected(make_error(ErrorCode::NotFound,
+                                          "Unknown property '" + std::string(property_name) + "' on component '" + desc->name + "'"));
+    }
+    auto pv = desc->get_property(comp, property_name);
+    if (!pv) return std::unexpected(pv.error());
+    return property_value_to_json(*pv, pm);
+}
+
+Status set_world_component_property_json(ecs::World& world,
+                                         ecs::Entity entity,
+                                         std::string_view component_name,
+                                         std::string_view property_name,
+                                         const JsonValue& value,
+                                         ecs::RangePolicy range_policy) {
+    if (!world.is_alive(entity)) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "ECS entity is not alive"));
+    }
+    auto desc = ecs::TypeRegistry::instance().find_by_name(component_name);
+    if (!desc) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Unknown reflected component: " + std::string(component_name)));
+    }
+    if (!desc->get_mut_on_entity) {
+        return std::unexpected(make_error(ErrorCode::Unsupported, "Component has no live World mutator: " + desc->name));
+    }
+    void* comp = desc->get_mut_on_entity(world, entity);
+    if (!comp) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Entity does not have component: " + desc->name));
+    }
+    const ecs::PropertyMeta* pm = desc->find_property(property_name);
+    if (!pm) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "Unknown property '" + std::string(property_name) + "' on component '" + desc->name + "'"));
+    }
+    if (pm->read_only) {
+        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                          "Property '" + desc->name + "." + pm->name + "' is read-only"));
+    }
+    auto pv = property_value_from_json(value, pm->type, pm);
+    if (!pv) return std::unexpected(pv.error());
+    return desc->set_property(comp, property_name, *pv, range_policy);
+}
+
+Result<JsonValue> inspect_world_entity_reflected_components(const ecs::World& world,
+                                                            ecs::Entity entity,
+                                                            bool include_read_only) {
+    if (!world.is_alive(entity)) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "ECS entity is not alive"));
+    }
+    JsonValue out = JsonValue::make_object();
+    for (const auto& desc : ecs::TypeRegistry::instance().all_types()) {
+        if (!desc || !desc->get_const_on_entity) continue;
+        const void* comp = desc->get_const_on_entity(world, entity);
+        if (!comp) continue;
+        JsonValue cj = JsonValue::make_object();
+        for (const ecs::PropertyMeta& pm : desc->properties) {
+            if (!include_read_only && (!pm.serializable || pm.read_only)) {
+                continue;
+            }
+            if (auto pv = desc->get_property(comp, pm.name)) {
+                cj.set(pm.name, property_value_to_json(*pv, &pm));
+            }
+        }
+        out.set(desc->name, std::move(cj));
+    }
+    return out;
 }
 
 } // namespace stratum::scene

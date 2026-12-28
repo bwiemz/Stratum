@@ -2,6 +2,7 @@ add_library(stratum_ecs STATIC
     archetype.cpp
     world.cpp
     components.cpp
+    reflection.cpp
 )
 
 add_library(Stratum::stratum_ecs ALIAS stratum_ecs)
