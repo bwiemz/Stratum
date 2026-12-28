@@ -61,37 +61,18 @@ DiskFileSnapshot capture_disk_file_snapshot(const std::filesystem::path& path) {
     return snap;
 }
 
-void restore_disk_file_snapshot(const std::filesystem::path& path, const DiskFileSnapshot& snap) noexcept {
-    if (path.empty()) {
+void restore_disk_file_snapshot_locked(const scene::SceneFileLock& held_lock,
+                                       const std::filesystem::path& path,
+                                       const DiskFileSnapshot& snap) noexcept {
+    if (path.empty() || !held_lock.is_locked() || !held_lock.matches_path(path)) {
         return;
     }
-    auto lock = scene::SceneFileLock::acquire(path);
-    (void)lock;
     std::error_code ec;
     if (!snap.existed) {
         std::filesystem::remove(path, ec);
         return;
     }
-    static std::atomic<uint64_t> s_restore_seq{0u};
-    const uint64_t seq = s_restore_seq.fetch_add(1u, std::memory_order_relaxed);
-    std::filesystem::path tmp = path;
-    tmp += std::format(".restore.{}.{}", core::os_pid(), seq);
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return;
-        }
-        ofs.write(snap.bytes.data(), static_cast<std::streamsize>(snap.bytes.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            std::filesystem::remove(tmp, ec);
-            return;
-        }
-    }
-    if (!core::os_atomic_replace_file(tmp, path)) {
-        std::filesystem::remove(tmp, ec);
-    }
+    (void)core::os_write_file_atomic_durable(path, snap.bytes, "restore");
 }
 
 Status verify_scene_target_parent_exists(const std::filesystem::path& target) {
@@ -2968,7 +2949,7 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
         eff_expected = base_revision_.token;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic(target, doc_, eff_expected, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic(target, doc_, eff_expected, &new_rev, nullptr, lock_options_); !st) {
         return st;
     }
     scene_path_ = target;
@@ -3383,9 +3364,33 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         return out;
     };
 
+    const bool will_save = (!dry_run && save && !scene_path_.empty());
+    if (!dry_run && save && save_explicit && scene_path_.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Cannot save scene.patch: no scene_path configured"));
+    }
+    if (will_save) {
+        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+            return std::unexpected(pst.error());
+        }
+    }
+
+    // Acquire SceneFileLock across the FULL read-disk -> revision-check -> 3-way-merge ->
+    // stage -> atomic-write -> in-memory-commit window (eliminating all TOCTOU races).
+    std::optional<scene::SceneFileLock> held_lock;
+    if (will_save) {
+        auto lock_res = scene::SceneFileLock::acquire(scene_path_, lock_options_);
+        if (!lock_res) {
+            return std::unexpected(lock_res.error());
+        }
+        held_lock.emplace(std::move(*lock_res));
+    }
+
     const std::string mem_rev = scene::compute_scene_revision(doc_).token;
     std::optional<scene::SceneDocument> disk_doc;
     std::string disk_rev;
+    DiskFileSnapshot prev_disk{};
     bool scene_path_is_dir = false;
     if (!scene_path_.empty()) {
         std::error_code ec;
@@ -3393,6 +3398,9 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
             if (std::filesystem::is_directory(scene_path_, ec) && !ec) {
                 scene_path_is_dir = true;
             } else {
+                if (will_save) {
+                    prev_disk = capture_disk_file_snapshot(scene_path_);
+                }
                 auto ddoc = scene::load_stscene(scene_path_);
                 if (ddoc) {
                     disk_rev = scene::compute_scene_revision(*ddoc).token;
@@ -3408,23 +3416,15 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
             ErrorCode::IoError,
             "Target scene path is a directory: " + scene_path_.string()));
     }
-    if (!dry_run && save && save_explicit && scene_path_.empty()) {
-        return std::unexpected(make_error(
-            ErrorCode::InvalidArgument,
-            "Cannot save scene.patch: no scene_path configured"));
-    }
-    if (!dry_run && save && !scene_path_.empty()) {
-        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
-            return std::unexpected(pst.error());
-        }
-    }
 
     const bool mem_mismatch = (!expected_norm.empty() && expected_norm != mem_rev);
+    const bool disk_unparseable = (disk_rev == "<unparseable>");
     const bool external_disk_changed =
         !disk_rev.empty() &&
-        (base_revision_.valid()
-             ? (disk_rev != base_revision_.token)
-             : (!expected_norm.empty() && disk_rev != expected_norm));
+        (disk_unparseable ||
+         (base_revision_.valid()
+              ? (disk_rev != base_revision_.token)
+              : (!expected_norm.empty() && disk_rev != expected_norm)));
     const std::string effective_expected_disk =
         base_revision_.valid() ? base_revision_.token : expected_norm;
     const bool disk_diverged =
@@ -3452,6 +3452,9 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                 const scene::SceneDocument& merge_base = has_base_doc_ ? base_doc_ : doc_;
                 auto probe_merge = scene::merge_scene_documents(merge_base, probe_local, *disk_doc);
                 probe_conflicts = std::move(probe_merge.conflicts);
+            } else if (disk_unparseable) {
+                probe_conflicts.push_back(scene::SceneMergeConflict{
+                    "<scene>", "disk", effective_expected_disk, mem_rev, disk_rev});
             }
             return make_conflict_response(
                 effective_expected_disk,
@@ -3473,7 +3476,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     bool merged_with_disk = false;
 
     if (conflict_policy == "merge") {
-        if (mem_mismatch && !disk_diverged) {
+        if (mem_mismatch) {
             JsonValue diff_val = disk_doc ? diff_scene_documents(doc_, *disk_doc) : JsonValue::make_object();
             return make_conflict_response(
                 expected_norm,
@@ -3550,17 +3553,15 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                                           "UndoStack is locked during Play mode"));
     }
 
-    // Perform atomic CAS disk write BEFORE mutating live session/UndoStack so any conflict or I/O
-    // failure leaves in-memory state, UI, physics, and BOTH undo & redo stacks 100% untouched.
-    // Capture prior raw disk bytes so even an unexpected post-save in-memory failure restores disk.
-    DiskFileSnapshot prev_disk{};
+    // Perform atomic CAS disk write under the SAME held_lock BEFORE mutating live session/UndoStack
+    // so any conflict or I/O failure leaves in-memory state, UI, physics, and BOTH undo & redo stacks
+    // 100% untouched. Keep held_lock until in-memory commit completes so rollback is invisible to peers.
     scene::SceneRevision saved_rev{};
     bool did_save = false;
-    if (save && !scene_path_.empty()) {
-        prev_disk = capture_disk_file_snapshot(scene_path_);
+    if (will_save) {
         std::string_view cas_expected{};
         if (conflict_policy != "force") {
-            if (!disk_rev.empty()) {
+            if (!disk_rev.empty() && !disk_unparseable) {
                 cas_expected = disk_rev;
             } else if (!expected_norm.empty()) {
                 cas_expected = expected_norm;
@@ -3569,7 +3570,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
             }
         }
         scene::SaveConflictInfo cinfo{};
-        if (auto st = scene::save_stscene_atomic(scene_path_, target_doc, cas_expected, &saved_rev, &cinfo); !st) {
+        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, target_doc, cas_expected, &saved_rev, &cinfo); !st) {
             if (st.error().code == ErrorCode::Conflict) {
                 return make_conflict_response(
                     cinfo.expected_revision,
@@ -3611,12 +3612,13 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     auto undo_tx = undo_stack_.begin_transaction(&ctx);
     if (auto st = undo_tx.execute_and_push(std::move(cmd), ctx); !st) {
         undo_tx.rollback();
-        if (did_save) {
-            restore_disk_file_snapshot(scene_path_, prev_disk);
+        if (did_save && held_lock) {
+            restore_disk_file_snapshot_locked(*held_lock, scene_path_, prev_disk);
         }
         return std::unexpected(st.error());
     }
     undo_tx.commit();
+    held_lock.reset();
 
     const scene::SceneRevision final_rev = did_save ? saved_rev : scene::compute_scene_revision(doc_);
     if (did_save) {
@@ -3789,7 +3791,8 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
         }
         probe->rollback();
 
-        // Phase 2: Persist atomically to disk BEFORE mutating live session or clearing UndoStack!
+        // Phase 2: Acquire SceneFileLock and persist atomically BEFORE mutating live session or UndoStack!
+        std::optional<scene::SceneFileLock> held_lock;
         DiskFileSnapshot prev_disk{};
         scene::SceneRevision saved_rev{};
         bool did_save = false;
@@ -3797,24 +3800,30 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
             if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
                 return std::unexpected(pst.error());
             }
+            auto lock_res = scene::SceneFileLock::acquire(scene_path_, lock_options_);
+            if (!lock_res) {
+                return std::unexpected(lock_res.error());
+            }
+            held_lock.emplace(std::move(*lock_res));
             prev_disk = capture_disk_file_snapshot(scene_path_);
             const std::string_view expected_disk = base_revision_.valid()
                 ? std::string_view(base_revision_.token)
                 : std::string_view{};
-            if (auto st = scene::save_stscene_atomic(scene_path_, it->second.doc, expected_disk, &saved_rev); !st) {
+            if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, it->second.doc, expected_disk, &saved_rev); !st) {
                 return std::unexpected(st.error());
             }
             did_save = true;
         }
 
-        // Phase 3: Commit in-memory world, UI, and clear UndoStack (restoring disk if commit fails).
+        // Phase 3: Commit in-memory world, UI, and clear UndoStack (restoring disk under same lock if commit fails).
         const JsonValue diff = diff_scene_documents(doc_, it->second.doc);
         if (auto st = rebuild_edit_world_from_doc(it->second.doc, it->second.verify_external_deps); !st) {
-            if (did_save) {
-                restore_disk_file_snapshot(scene_path_, prev_disk);
+            if (did_save && held_lock) {
+                restore_disk_file_snapshot_locked(*held_lock, scene_path_, prev_disk);
             }
             return std::unexpected(st.error());
         }
+        held_lock.reset();
         ui_specs_ = it->second.ui_specs;
         rebuild_ui_context(edit_ui_, edit_assets_, ui_specs_);
         undo_stack_.clear();
@@ -5700,6 +5709,19 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
                                           "Cannot save editor.undo: no scene_path configured"));
     }
 
+    const bool has_steps = (dir == "undo") ? undo_stack_.can_undo() : undo_stack_.can_redo();
+    std::optional<scene::SceneFileLock> held_lock;
+    if (has_steps && save && !scene_path_.empty()) {
+        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+            return std::unexpected(pst.error());
+        }
+        auto lock_res = scene::SceneFileLock::acquire(scene_path_, lock_options_);
+        if (!lock_res) {
+            return std::unexpected(lock_res.error());
+        }
+        held_lock.emplace(std::move(*lock_res));
+    }
+
     editor::EditorCommandContext ctx = make_command_context();
     auto undo_tx = undo_stack_.begin_transaction(&ctx);
     uint32_t executed = 0u;
@@ -5722,15 +5744,11 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
 
     bool did_save = false;
     if (executed > 0u && save && !scene_path_.empty()) {
-        if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
-            undo_tx.rollback();
-            return std::unexpected(pst.error());
-        }
         const std::string_view expected_disk = base_revision_.valid()
             ? std::string_view(base_revision_.token)
             : std::string_view{};
         scene::SceneRevision saved_rev{};
-        if (auto st = scene::save_stscene_atomic(scene_path_, doc_, expected_disk, &saved_rev); !st) {
+        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, doc_, expected_disk, &saved_rev); !st) {
             undo_tx.rollback();
             return std::unexpected(st.error());
         }
@@ -5740,6 +5758,7 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
         did_save = true;
     }
     undo_tx.commit();
+    held_lock.reset();
 
     JsonValue out = JsonValue::make_object();
     out.set("ok", true);

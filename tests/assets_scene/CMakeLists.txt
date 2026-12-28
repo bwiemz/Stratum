@@ -90,6 +90,14 @@ target_link_libraries(test_scene_revision
         stratum_scene_cli
 )
 
+target_compile_definitions(test_scene_revision
+    PRIVATE
+        STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_dependencies(test_scene_revision stratum_cli)
+
 add_test(NAME test_scene_revision COMMAND test_scene_revision)
 
 add_executable(test_material_graph

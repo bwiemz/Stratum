@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -51,8 +52,9 @@ struct SceneMergeResult {
     [[nodiscard]] bool has_conflicts() const noexcept { return !conflicts.empty(); }
 };
 
-// RAII advisory sidecar lock (`<scene_path>.lock`) using atomic exclusive creation,
-// stale-PID/timeout recovery, and in-process timed mutex serialization.
+// RAII OS-kernel advisory sidecar lock (`<scene_path>.lock`) using POSIX `flock` + inode
+// verification (Win32 `LockFileEx` + file-ID verification), PID/host/timestamp/token ownership
+// verification, race-free stale lock recovery, and per-path in-process timed mutex serialization.
 class SceneFileLock {
 public:
     SceneFileLock() = default;
@@ -68,18 +70,28 @@ public:
 
     [[nodiscard]] bool is_locked() const noexcept { return file_locked_; }
     [[nodiscard]] const std::filesystem::path& lock_path() const noexcept { return lock_path_; }
+    [[nodiscard]] const std::string& owner_token() const noexcept { return owner_token_; }
+    [[nodiscard]] bool matches_path(const std::filesystem::path& scene_path) const;
 
     [[nodiscard]] static std::filesystem::path lock_path_for(const std::filesystem::path& scene_path);
     [[nodiscard]] static Result<SceneFileLock> acquire(const std::filesystem::path& scene_path,
                                                        const SceneLockOptions& opts = {});
 
 private:
+    // Note: inproc_mutex_ MUST precede inproc_lock_ so inproc_lock_ unlocks before mutex release.
+    std::shared_ptr<std::timed_mutex> inproc_mutex_;
     std::unique_lock<std::timed_mutex> inproc_lock_;
     std::filesystem::path lock_path_;
+    std::string canonical_scene_key_;
+    std::string owner_token_;
+    int native_fd_ = -1;
+    void* native_handle_ = nullptr;
+    uint64_t lock_dev_ = 0u;
+    uint64_t lock_ino_ = 0u;
     bool file_locked_ = false;
 };
 
-// Computes the canonical deterministic content revision ("rev:<16-hex>") from formatted `.stscene`.
+// Computes the canonical deterministic content revision ("rev:<16-hex>") from canonicalized `.stscene`.
 [[nodiscard]] SceneRevision compute_scene_revision(const SceneDocument& doc);
 [[nodiscard]] SceneRevision compute_scene_revision_from_canonical_text(std::string_view canonical_text);
 
@@ -89,8 +101,22 @@ private:
 // Reads, parses, migrates, and computes the canonical SceneRevision of a `.stscene` file on disk.
 [[nodiscard]] Result<SceneRevision> read_scene_revision(const std::filesystem::path& path);
 
+// Sweeps orphaned dead-PID temporary files (`.tmp.<pid>.*`, `.restore.<pid>.*`,
+// `.lock.stale.<pid>.*`) belonging to `scene_path`. Safe to call while holding SceneFileLock.
+void cleanup_orphaned_scene_temps(const std::filesystem::path& scene_path) noexcept;
+
+// Performs a CAS-checked durable atomic save using a caller-held SceneFileLock covering a wider
+// read-modify-write critical section (eliminating TOCTOU between read/check/merge and save).
+[[nodiscard]] Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
+                                                const std::filesystem::path& path,
+                                                const SceneDocument& doc,
+                                                std::string_view expected_disk_rev = {},
+                                                SceneRevision* out_new_rev = nullptr,
+                                                SaveConflictInfo* out_conflict = nullptr,
+                                                std::string* out_written_text = nullptr);
+
 // Acquires advisory lock -> optionally verifies on-disk revision matches `expected_disk_rev` ->
-// writes temp file `<path>.tmp.<pid>.<seq>` -> atomically replaces `path`.
+// writes collision-proof durable fsync'd temp file -> atomically replaces `path` (with parent dir fsync).
 // On revision mismatch, returns ErrorCode::Conflict without modifying disk.
 [[nodiscard]] Status save_stscene_atomic(const std::filesystem::path& path,
                                          const SceneDocument& doc,

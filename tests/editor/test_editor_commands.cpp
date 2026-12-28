@@ -422,6 +422,39 @@ STRATUM_TEST(rank4_undo_stack_transaction_guard_preserves_undo_redo_and_evicted_
         STRATUM_EXPECT_FALSE(emap.entities.contains("Edit1Box"));
         STRATUM_EXPECT_EQ(stack.redo_count(), UndoStack::kMaxUndoDepth);
 
+        // 7. Multi-step coalesced drag inside TransactionGuard + rollback(&ctx):
+        //    coalesces in-place within the transaction (undo_count grows by 1, not N)
+        //    and rollback(&ctx) restores doc, undo_stack_, redo_stack_, and merge tokens!
+        STRATUM_EXPECT_TRUE(stack.redo(ctx).has_value());
+        const scene::SceneDocument pre_drag_doc = doc;
+        const size_t pre_drag_undo = stack.undo_count();
+        const size_t pre_drag_redo = stack.redo_count();
+        STRATUM_EXPECT_TRUE(pre_drag_redo > 0u);
+        {
+            auto drag_tx = stack.begin_transaction(nullptr);
+            const uint64_t tok = stack.begin_merge_group();
+            const Float3 start_pos = doc.entities[0].pos;
+            for (int step = 1; step <= 5; ++step) {
+                const Float3 step_pos{start_pos.x + static_cast<float>(step) * 0.5f, start_pos.y, start_pos.z};
+                std::vector<EntityTransformDelta> d = {
+                    EntityTransformDelta{"RootA", start_pos, doc.entities[0].rot, doc.entities[0].scale,
+                                         step_pos, doc.entities[0].rot, doc.entities[0].scale}
+                };
+                STRATUM_EXPECT_TRUE(drag_tx.execute_and_push(
+                    std::make_unique<TransformCommand>(std::move(d), tok, "Gizmo Drag"), ctx).has_value());
+                // All 5 frames coalesce into a single undo entry inside the transaction!
+                STRATUM_EXPECT_EQ(stack.undo_count(), pre_drag_undo + 1u);
+            }
+            STRATUM_EXPECT_NEAR(doc.entities[0].pos.x, start_pos.x + 2.5f, 1e-4f);
+            STRATUM_EXPECT_EQ(stack.redo_count(), 0u);
+            stack.end_merge_group();
+            drag_tx.rollback(&ctx);
+        }
+        STRATUM_EXPECT_TRUE(doc == pre_drag_doc);
+        STRATUM_EXPECT_EQ(stack.undo_count(), pre_drag_undo);
+        STRATUM_EXPECT_EQ(stack.redo_count(), pre_drag_redo);
+        STRATUM_EXPECT_EQ(stack.active_merge_token(), 0u);
+
         stack.clear();
     }
 

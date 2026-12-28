@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -25,25 +27,19 @@ namespace stratum::editor {
 
 namespace {
 
-struct TempFileGuard {
-    std::filesystem::path path;
-    bool armed = true;
-
-    explicit TempFileGuard(std::filesystem::path p) : path(std::move(p)) {}
-    ~TempFileGuard() {
-        if (armed && !path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
-    }
-    TempFileGuard(const TempFileGuard&) = delete;
-    TempFileGuard& operator=(const TempFileGuard&) = delete;
-
-    void release() noexcept { armed = false; }
-};
-
 Result<std::string> read_file_bytes(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
+#if defined(_WIN32)
+    for (int attempt = 0; !ifs.is_open() && attempt < 15; ++attempt) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ifs.clear();
+        ifs.open(path, std::ios::binary);
+    }
+#endif
     if (!ifs.is_open()) {
         return std::unexpected(make_error(ErrorCode::IoError, "Unable to open file: " + path.string()));
     }
@@ -81,7 +77,8 @@ Status validate_document_subsystems(const scene::SceneDocument& doc,
     std::unordered_map<std::string, bool> seen_scripts;
 
     auto is_native_script = [](std::string_view kind, const std::filesystem::path& p) noexcept {
-        if (kind == "vm" || kind == "script" || kind == "stscript") {
+        if (kind == "vm" || kind == "script" || kind == "stscript" ||
+            kind == "blueprint" || kind == "stbp") {
             return false;
         }
         return kind == "module" || kind == "native" ||
@@ -173,9 +170,9 @@ void LiveSceneSync::reset() noexcept {
 // referenced .stprefab file, and every file-backed mesh/texture asset referenced by them
 // (tolerant of partial/broken writes so editing a broken file or reimporting a GLB texture/mesh
 // always changes the hash for live reload & anti-thrash recovery!).
-uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
-                                 const std::string& scene_bytes,
-                                 const assets::AssetDatabase* db) {
+static uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
+                                        const std::string& scene_bytes,
+                                        const assets::AssetDatabase* db) {
     uint64_t h = fnv1a_64(scene_bytes);
     auto parsed = scene::parse_stscene(scene_bytes);
     if (!parsed) {
@@ -279,8 +276,10 @@ uint64_t compute_scene_tree_hash(const std::filesystem::path& scene_path,
 
 Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
     const assets::AssetDatabase* preserved_db = asset_db_;
+    const scene::SceneLockOptions preserved_opts = lock_options_;
     reset();
     asset_db_ = preserved_db;
+    lock_options_ = preserved_opts;
     bound_path_ = path;
     if (path.empty()) {
         return {};
@@ -306,10 +305,82 @@ Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
     return {};
 }
 
+Status LiveSceneSync::bind_loaded_document(const std::filesystem::path& path,
+                                           const scene::SceneDocument& loaded_doc) {
+    const assets::AssetDatabase* preserved_db = asset_db_;
+    const scene::SceneLockOptions preserved_opts = lock_options_;
+    reset();
+    asset_db_ = preserved_db;
+    lock_options_ = preserved_opts;
+    bound_path_ = path;
+    base_doc_ = loaded_doc;
+    base_revision_ = scene::compute_scene_revision(loaded_doc);
+    has_base_doc_ = true;
+
+    if (path.empty()) {
+        return {};
+    }
+
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !ec) {
+        last_mtime_ = std::filesystem::last_write_time(path, ec);
+        has_mtime_ = !ec;
+        if (auto bytes = read_file_bytes(path)) {
+            if (auto parsed = scene::parse_stscene(*bytes)) {
+                if (auto mst = scene::migrate_scene_document(*parsed); mst) {
+                    const scene::SceneRevision disk_rev = scene::compute_scene_revision(*parsed);
+                    if (disk_rev == base_revision_) {
+                        const uint64_t h = compute_scene_tree_hash(path, *bytes, asset_db_);
+                        last_loaded_hash_ = h;
+                        last_written_hash_ = h;
+                    }
+                }
+            }
+        }
+    }
+    return {};
+}
+
 void LiveSceneSync::sync_base_snapshot(const scene::SceneDocument& doc) {
     base_doc_ = doc;
     base_revision_ = scene::compute_scene_revision(doc);
     has_base_doc_ = true;
+}
+
+LiveSceneSync::StateSnapshot LiveSceneSync::snapshot_state() const {
+    StateSnapshot snap{};
+    snap.bound_path = bound_path_;
+    snap.last_mtime = last_mtime_;
+    snap.has_mtime = has_mtime_;
+    snap.last_written_hash = last_written_hash_;
+    snap.last_loaded_hash = last_loaded_hash_;
+    snap.last_failed_hash = last_failed_hash_;
+    snap.conflict_disk_hash = conflict_disk_hash_;
+    snap.last_error = last_error_;
+    snap.dirty = dirty_;
+    snap.has_base_doc = has_base_doc_;
+    snap.last_poll_merged = last_poll_merged_;
+    snap.base_doc = base_doc_;
+    snap.base_revision = base_revision_;
+    snap.conflict = conflict_;
+    return snap;
+}
+
+void LiveSceneSync::restore_state(const StateSnapshot& snap) {
+    bound_path_ = snap.bound_path;
+    last_mtime_ = snap.last_mtime;
+    has_mtime_ = snap.has_mtime;
+    last_written_hash_ = snap.last_written_hash;
+    last_loaded_hash_ = snap.last_loaded_hash;
+    last_failed_hash_ = snap.last_failed_hash;
+    conflict_disk_hash_ = snap.conflict_disk_hash;
+    last_error_ = snap.last_error;
+    dirty_ = snap.dirty;
+    has_base_doc_ = snap.has_base_doc;
+    last_poll_merged_ = snap.last_poll_merged;
+    base_doc_ = snap.base_doc;
+    base_revision_ = snap.base_revision;
+    conflict_ = snap.conflict;
 }
 
 void LiveSceneSync::accept_disk_as_base(const scene::SceneDocument& disk_doc,
@@ -365,12 +436,22 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
         expected_rev = base_revision_.token;
     }
 
+    // Hold ONE SceneFileLock across CAS verification, conflict snapshot capture (on mismatch),
+    // and durable atomic replace so no external write can slip in between conflict detection and load.
+    auto lock_res = scene::SceneFileLock::acquire(path, lock_options_);
+    if (!lock_res) {
+        last_error_ = lock_res.error().message;
+        return std::unexpected(lock_res.error());
+    }
+
     scene::SceneRevision new_rev{};
     scene::SaveConflictInfo conflict_info{};
-    if (auto st = scene::save_stscene_atomic(path, doc, expected_rev, &new_rev, &conflict_info); !st) {
+    std::string written_text;
+    if (auto st = scene::save_stscene_atomic_locked(
+            *lock_res, path, doc, expected_rev, &new_rev, &conflict_info, &written_text); !st) {
         if (st.error().code == ErrorCode::Conflict) {
+            const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
             if (auto disk_doc = scene::load_stscene(path)) {
-                const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
                 const scene::SceneRevision disk_rev = scene::compute_scene_revision(*disk_doc);
                 scene::SceneMergeResult merge{};
                 if (has_base_doc_) {
@@ -390,6 +471,18 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
                 if (auto bytes = read_file_bytes(path)) {
                     conflict_disk_hash_ = compute_scene_tree_hash(path, *bytes, asset_db_);
                 }
+            } else {
+                conflict_.active = true;
+                conflict_.base_revision = base_revision_.token;
+                conflict_.local_revision = local_rev.token;
+                conflict_.disk_revision = conflict_info.actual_revision.empty()
+                    ? std::string("<missing>")
+                    : conflict_info.actual_revision;
+                conflict_.disk_doc = {};
+                conflict_.merged_doc = doc;
+                conflict_.conflicts = {scene::SceneMergeConflict{
+                    "<scene>", "disk", conflict_info.expected_revision, local_rev.token, conflict_.disk_revision}};
+                conflict_disk_hash_ = 0u;
             }
             last_error_ = st.error().message;
         }
@@ -399,8 +492,7 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
     // Clean explicit save supersedes any crash-recovery autosave sidecar
     remove_autosave(path);
 
-    const std::string text = scene::format_stscene(doc);
-    const uint64_t hash = compute_scene_tree_hash(path, text, asset_db_);
+    const uint64_t hash = compute_scene_tree_hash(path, written_text, asset_db_);
     bound_path_ = path;
     base_doc_ = doc;
     base_revision_ = new_rev;
@@ -438,41 +530,12 @@ Status LiveSceneSync::write_autosave(const std::filesystem::path& scene_path,
         return vst;
     }
 
-    if (auto_path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(auto_path.parent_path(), ec);
-        if (ec) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to create directory for autosave: " + ec.message()));
-        }
-    }
-
+    scene::cleanup_orphaned_scene_temps(scene_path);
     const std::string text = scene::format_stscene(doc);
-    static std::atomic<uint64_t> s_auto_tmp_seq{0};
-    const uint64_t seq = s_auto_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-    std::filesystem::path tmp_path = auto_path;
-    tmp_path += std::format(".{}.{}.tmp", core::os_pid(), seq);
-    TempFileGuard tmp_guard(tmp_path);
-
-    {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to open temp autosave file: " + tmp_path.string()));
-        }
-        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed writing temp autosave file: " + tmp_path.string()));
-        }
-    }
-
-    if (auto st = core::os_atomic_replace_file(tmp_path, auto_path); !st) {
+    if (auto st = core::os_write_file_atomic_durable(auto_path, text, "tmp"); !st) {
         return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Atomic autosave rename failed: " + st.error().message));
+                                          "Atomic autosave write failed: " + st.error().message));
     }
-    tmp_guard.release();
     return {};
 }
 
@@ -729,6 +792,15 @@ Status LiveSceneSync::apply_editor_mutation(scene::SceneDocument& doc,
         return sub_st;
     }
 
+    // Phase 1B: If persisting to disk, perform CAS save BEFORE committing ECS changes so
+    // any Conflict or lock timeout leaves live ECS world & assets 100% untouched!
+    if (save_to_disk && !scene_path.empty()) {
+        if (auto save_st = save_cas(scene_path, doc, false); !save_st) {
+            staged->rollback();
+            return save_st;
+        }
+    }
+
     // Phase 2: Infallible ECS commit for matching existing entities (expanded entities).
     const auto& resolved_list = staged->resolved_entities();
     const auto& expanded_ents = staged->expanded_document().entities;
@@ -742,10 +814,8 @@ Status LiveSceneSync::apply_editor_mutation(scene::SceneDocument& doc,
     }
     ecs::propagate_transforms(world);
     staged->mark_committed();
-    dirty_ = true;
-
-    if (save_to_disk && !scene_path.empty()) {
-        return save_atomic(scene_path, doc);
+    if (!save_to_disk || scene_path.empty()) {
+        dirty_ = true;
     }
     return {};
 }
@@ -813,7 +883,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
 
     if (dirty_) {
         const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
-        if (local_rev == disk_rev) {
+        if (local_rev == disk_rev && doc.prefab_instances.empty()) {
             base_doc_ = *parsed;
             base_revision_ = disk_rev;
             has_base_doc_ = true;
@@ -973,7 +1043,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     if (dirty_) {
         const scene::SceneDocument& local_doc = runtime.scene_doc();
         const scene::SceneRevision local_rev = scene::compute_scene_revision(local_doc);
-        if (local_rev == disk_rev) {
+        if (local_rev == disk_rev && local_doc.prefab_instances.empty()) {
             base_doc_ = *parsed;
             base_revision_ = disk_rev;
             has_base_doc_ = true;

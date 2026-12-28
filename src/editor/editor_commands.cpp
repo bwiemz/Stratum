@@ -232,6 +232,14 @@ Status UndoStack::TransactionGuard::execute_and_push(std::unique_ptr<IEditorComm
         return st;
     }
 
+    // Coalesce consecutive mergeable commands pushed within THIS SAME transaction
+    // (preserving the transaction's initial pre-state on rollback and preventing unbounded
+    // stack growth / eviction during multi-frame drags).
+    if (!log_.empty() && log_.back().kind == OpKind::Push &&
+        !stack_->undo_stack_.empty() && stack_->undo_stack_.back()->try_merge(*cmd)) {
+        return {};
+    }
+
     StepRecord rec{};
     rec.kind = OpKind::Push;
     rec.saved_redo = std::move(stack_->redo_stack_);
@@ -340,9 +348,14 @@ void UndoStack::TransactionGuard::commit() noexcept {
 }
 
 void UndoStack::TransactionGuard::rollback() noexcept {
+    rollback(ctx_);
+}
+
+void UndoStack::TransactionGuard::rollback(EditorCommandContext* override_ctx) noexcept {
     if (!active_ || !stack_) {
         return;
     }
+    EditorCommandContext* const eff_ctx = override_ctx ? override_ctx : ctx_;
     for (auto it = log_.rbegin(); it != log_.rend(); ++it) {
         StepRecord& rec = *it;
         switch (rec.kind) {
@@ -350,8 +363,8 @@ void UndoStack::TransactionGuard::rollback() noexcept {
                 if (!stack_->undo_stack_.empty()) {
                     std::unique_ptr<IEditorCommand> cmd = std::move(stack_->undo_stack_.back());
                     stack_->undo_stack_.pop_back();
-                    if (ctx_ != nullptr && cmd) {
-                        (void)cmd->undo(*ctx_);
+                    if (eff_ctx != nullptr && cmd) {
+                        (void)cmd->undo(*eff_ctx);
                     }
                 }
                 if (rec.evicted_oldest) {
@@ -365,8 +378,8 @@ void UndoStack::TransactionGuard::rollback() noexcept {
                 if (!stack_->redo_stack_.empty()) {
                     std::unique_ptr<IEditorCommand> cmd = std::move(stack_->redo_stack_.back());
                     stack_->redo_stack_.pop_back();
-                    if (ctx_ != nullptr && cmd) {
-                        (void)cmd->execute(*ctx_);
+                    if (eff_ctx != nullptr && cmd) {
+                        (void)cmd->execute(*eff_ctx);
                     }
                     stack_->undo_stack_.push_back(std::move(cmd));
                 }
@@ -376,8 +389,8 @@ void UndoStack::TransactionGuard::rollback() noexcept {
                 if (!stack_->undo_stack_.empty()) {
                     std::unique_ptr<IEditorCommand> cmd = std::move(stack_->undo_stack_.back());
                     stack_->undo_stack_.pop_back();
-                    if (ctx_ != nullptr && cmd) {
-                        (void)cmd->undo(*ctx_);
+                    if (eff_ctx != nullptr && cmd) {
+                        (void)cmd->undo(*eff_ctx);
                     }
                     stack_->redo_stack_.push_back(std::move(cmd));
                 }

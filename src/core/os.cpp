@@ -1,9 +1,15 @@
 #include "stratum/core/os.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
+#include <functional>
+#include <limits>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -109,8 +115,142 @@ Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
         "MoveFileExW failed replacing '" + dst_path.string() + "': " + format_win32_error(last_err)));
 }
 
+Status os_sync_directory(const std::filesystem::path& /*dir_path*/) {
+    // Win32 MoveFileExW(..., MOVEFILE_WRITE_THROUGH) handles directory metadata durability.
+    return {};
+}
+
+Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
+                                    std::string_view bytes,
+                                    std::string_view tmp_tag) {
+    if (dst_path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_write_file_atomic_durable: empty path"));
+    }
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(dst_path, ec) && !ec &&
+            std::filesystem::is_directory(dst_path, ec) && !ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target path is a directory: " + dst_path.string()));
+        }
+    }
+    if (dst_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst_path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed to create parent directory for '" + dst_path.string() + "': " + ec.message()));
+        }
+    }
+
+    static std::atomic<uint64_t> s_atomic_write_seq{0u};
+    const uint64_t pid = os_pid();
+    const uint64_t tid_hash = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const std::string_view tag = tmp_tag.empty() ? std::string_view("tmp") : tmp_tag;
+
+    std::filesystem::path tmp_path;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD last_err = 0;
+    for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+        const uint64_t seq = s_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
+        const uint64_t nonce = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()) ^ (tid_hash << 1u) ^ seq;
+        tmp_path = dst_path;
+        tmp_path += std::format(".{}.{}.{:x}.{}.{:x}", tag, pid, tid_hash & 0xFFFFFFFFULL, seq, nonce & 0xFFFFFFFFULL);
+        const std::wstring wtmp = tmp_path.wstring();
+        h = ::CreateFileW(
+            wtmp.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        last_err = ::GetLastError();
+        if (last_err != ERROR_FILE_EXISTS && last_err != ERROR_ALREADY_EXISTS) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "CreateFileW failed for temp file '" + tmp_path.string() + "': " + format_win32_error(last_err)));
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed creating unique temp file for '" + dst_path.string() + "': " + format_win32_error(last_err)));
+    }
+
+    struct WinTempCleanup {
+        std::filesystem::path p;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        bool remove_on_exit = true;
+
+        ~WinTempCleanup() noexcept {
+            if (handle != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
+            }
+            if (remove_on_exit && !p.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        }
+    } cleanup{tmp_path, h, true};
+
+    size_t offset = 0u;
+    while (offset < bytes.size()) {
+        const size_t remaining = bytes.size() - offset;
+        const DWORD chunk = remaining > static_cast<size_t>(std::numeric_limits<DWORD>::max())
+            ? std::numeric_limits<DWORD>::max()
+            : static_cast<DWORD>(remaining);
+        DWORD written = 0u;
+        if (!::WriteFile(cleanup.handle, bytes.data() + offset, chunk, &written, nullptr) || written == 0u) {
+            const DWORD err = ::GetLastError();
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "WriteFile failed for temp file '" + tmp_path.string() + "': " + format_win32_error(err)));
+        }
+        offset += static_cast<size_t>(written);
+    }
+
+    if (!::FlushFileBuffers(cleanup.handle)) {
+        const DWORD err = ::GetLastError();
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "FlushFileBuffers failed for temp file '" + tmp_path.string() + "': " + format_win32_error(err)));
+    }
+
+    if (!::CloseHandle(cleanup.handle)) {
+        const DWORD err = ::GetLastError();
+        cleanup.handle = INVALID_HANDLE_VALUE;
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "CloseHandle failed for temp file '" + tmp_path.string() + "': " + format_win32_error(err)));
+    }
+    cleanup.handle = INVALID_HANDLE_VALUE;
+
+    if (auto st = os_atomic_replace_file(tmp_path, dst_path); !st) {
+        return st;
+    }
+    cleanup.remove_on_exit = false;
+    return {};
+}
+
 uint64_t os_pid() noexcept {
     return static_cast<uint64_t>(::GetCurrentProcessId());
+}
+
+std::string os_hostname() {
+    char buf[256]{};
+    DWORD len = static_cast<DWORD>(sizeof(buf));
+    if (::GetComputerNameA(buf, &len) && len > 0u) {
+        return std::string(buf, static_cast<size_t>(len));
+    }
+    return "unknown";
 }
 
 std::filesystem::path os_executable_path() {
@@ -316,6 +456,42 @@ void os_unload_library(void* lib_handle) noexcept {
     }
 }
 
+Status os_sync_directory(const std::filesystem::path& dir_path) {
+    const std::filesystem::path target = dir_path.empty() ? std::filesystem::path(".") : dir_path;
+    int flags = O_RDONLY | O_CLOEXEC;
+#if defined(O_DIRECTORY)
+    flags |= O_DIRECTORY;
+#endif
+    int fd = -1;
+    do {
+        fd = ::open(target.c_str(), flags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == EINVAL || err == EROFS || err == EACCES || err == EPERM || err == ENOTSUP) {
+            return {};
+        }
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "open() failed syncing directory '" + target.string() + "': " +
+                std::error_code(err, std::generic_category()).message()));
+    }
+
+    int rc = 0;
+    do {
+        rc = ::fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    const int sync_err = (rc < 0) ? errno : 0;
+    ::close(fd);
+    if (rc < 0 && sync_err != EINVAL && sync_err != EROFS && sync_err != EBADF && sync_err != ENOTSUP) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "fsync() failed on directory '" + target.string() + "': " +
+                std::error_code(sync_err, std::generic_category()).message()));
+    }
+    return {};
+}
+
 Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
                               const std::filesystem::path& dst_path) {
     std::error_code ec;
@@ -325,11 +501,166 @@ Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
             ErrorCode::IoError,
             "Atomic rename failed replacing '" + dst_path.string() + "': " + ec.message()));
     }
+    const std::filesystem::path parent = dst_path.has_parent_path()
+        ? dst_path.parent_path()
+        : std::filesystem::path(".");
+    if (auto sync_st = os_sync_directory(parent); !sync_st) {
+        return sync_st;
+    }
+    return {};
+}
+
+Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
+                                    std::string_view bytes,
+                                    std::string_view tmp_tag) {
+    if (dst_path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_write_file_atomic_durable: empty path"));
+    }
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(dst_path, ec) && !ec &&
+            std::filesystem::is_directory(dst_path, ec) && !ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target path is a directory: " + dst_path.string()));
+        }
+    }
+    if (dst_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst_path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed to create parent directory for '" + dst_path.string() + "': " + ec.message()));
+        }
+    }
+
+    static std::atomic<uint64_t> s_atomic_write_seq{0u};
+    const uint64_t pid = os_pid();
+    const uint64_t tid_hash = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const std::string_view tag = tmp_tag.empty() ? std::string_view("tmp") : tmp_tag;
+
+    std::filesystem::path tmp_path;
+    int fd = -1;
+    int last_err = 0;
+    for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+        const uint64_t seq = s_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
+        const uint64_t nonce = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()) ^ (tid_hash << 1u) ^ seq;
+        tmp_path = dst_path;
+        tmp_path += std::format(".{}.{}.{:x}.{}.{:x}", tag, pid, tid_hash & 0xFFFFFFFFULL, seq, nonce & 0xFFFFFFFFULL);
+        do {
+            fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            break;
+        }
+        last_err = errno;
+        if (last_err != EEXIST) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "open(O_CREAT|O_EXCL) failed for temp file '" + tmp_path.string() + "': " +
+                    std::error_code(last_err, std::generic_category()).message()));
+        }
+    }
+    if (fd < 0) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed creating unique temp file for '" + dst_path.string() + "': " +
+                std::error_code(last_err, std::generic_category()).message()));
+    }
+
+    struct PosixTempCleanup {
+        std::filesystem::path p;
+        int file_fd = -1;
+        bool remove_on_exit = true;
+
+        ~PosixTempCleanup() noexcept {
+            if (file_fd >= 0) {
+                ::close(file_fd);
+                file_fd = -1;
+            }
+            if (remove_on_exit && !p.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        }
+    } cleanup{tmp_path, fd, true};
+
+    size_t written_total = 0u;
+    while (written_total < bytes.size()) {
+        const ssize_t n = ::write(cleanup.file_fd, bytes.data() + written_total, bytes.size() - written_total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int err = errno;
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "write() failed for temp file '" + tmp_path.string() + "': " +
+                    std::error_code(err, std::generic_category()).message()));
+        }
+        if (n == 0) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Short zero write to temp file '" + tmp_path.string() + "'"));
+        }
+        written_total += static_cast<size_t>(n);
+    }
+
+    int sync_rc = 0;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    sync_rc = ::fcntl(cleanup.file_fd, F_FULLFSYNC);
+    if (sync_rc < 0) {
+        do {
+            sync_rc = ::fsync(cleanup.file_fd);
+        } while (sync_rc < 0 && errno == EINTR);
+    }
+#else
+    do {
+        sync_rc = ::fsync(cleanup.file_fd);
+    } while (sync_rc < 0 && errno == EINTR);
+#endif
+    if (sync_rc < 0) {
+        const int err = errno;
+        if (err != EINVAL && err != EROFS && err != ENOTSUP) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "fsync() failed for temp file '" + tmp_path.string() + "': " +
+                    std::error_code(err, std::generic_category()).message()));
+        }
+    }
+
+    const int close_rc = ::close(cleanup.file_fd);
+    cleanup.file_fd = -1;
+    if (close_rc < 0 && errno != EINTR) {
+        const int err = errno;
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "close() failed for temp file '" + tmp_path.string() + "': " +
+                std::error_code(err, std::generic_category()).message()));
+    }
+
+    if (auto st = os_atomic_replace_file(tmp_path, dst_path); !st) {
+        return st;
+    }
+    cleanup.remove_on_exit = false;
     return {};
 }
 
 uint64_t os_pid() noexcept {
     return static_cast<uint64_t>(::getpid());
+}
+
+std::string os_hostname() {
+    char buf[256]{};
+    if (::gethostname(buf, sizeof(buf) - 1u) == 0) {
+        buf[sizeof(buf) - 1u] = '\0';
+        if (buf[0] != '\0') {
+            return std::string(buf);
+        }
+    }
+    return "unknown";
 }
 
 std::filesystem::path os_executable_path() {

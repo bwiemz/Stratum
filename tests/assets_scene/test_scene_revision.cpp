@@ -11,12 +11,29 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#else
+    #include <cerrno>
+    #include <signal.h>
+    #include <sys/wait.h>
+    #include <unistd.h>
+#endif
 
 namespace {
 
@@ -90,6 +107,252 @@ SceneEntity* find_entity_mut(SceneDocument& doc, std::string_view name) {
         }
     }
     return nullptr;
+}
+
+// Portable concurrent child OS process handle (must be spawned from single-threaded parent
+// so fork()+exec() is 100% TSan/ASan-clean on POSIX).
+struct SpawnedProcess {
+#if defined(_WIN32)
+    HANDLE process_handle = nullptr;
+    HANDLE thread_handle = nullptr;
+    uint64_t child_pid = 0u;
+#else
+    pid_t child_pid = -1;
+#endif
+
+    SpawnedProcess() = default;
+    ~SpawnedProcess() { cleanup(); }
+    SpawnedProcess(const SpawnedProcess&) = delete;
+    SpawnedProcess& operator=(const SpawnedProcess&) = delete;
+    SpawnedProcess(SpawnedProcess&& o) noexcept
+#if defined(_WIN32)
+        : process_handle(o.process_handle), thread_handle(o.thread_handle), child_pid(o.child_pid) {
+        o.process_handle = nullptr;
+        o.thread_handle = nullptr;
+        o.child_pid = 0u;
+    }
+#else
+        : child_pid(o.child_pid) {
+        o.child_pid = -1;
+    }
+#endif
+
+    void cleanup() noexcept {
+#if defined(_WIN32)
+        if (thread_handle) {
+            ::CloseHandle(thread_handle);
+            thread_handle = nullptr;
+        }
+        if (process_handle) {
+            ::CloseHandle(process_handle);
+            process_handle = nullptr;
+        }
+        child_pid = 0u;
+#else
+        child_pid = -1;
+#endif
+    }
+
+    [[nodiscard]] uint64_t pid() const noexcept {
+#if defined(_WIN32)
+        return child_pid;
+#else
+        return child_pid > 0 ? static_cast<uint64_t>(child_pid) : 0u;
+#endif
+    }
+
+    static bool spawn(const fs::path& exe,
+                      const std::vector<std::string>& args,
+                      SpawnedProcess& out) {
+#if defined(_WIN32)
+        auto quote_arg = [](const std::wstring& a) -> std::wstring {
+            if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+                return a;
+            }
+            std::wstring res = L"\"";
+            size_t bs = 0u;
+            for (wchar_t ch : a) {
+                if (ch == L'\\') {
+                    ++bs;
+                } else if (ch == L'"') {
+                    res.append(bs * 2u + 1u, L'\\');
+                    res.push_back(L'"');
+                    bs = 0u;
+                } else {
+                    res.append(bs, L'\\');
+                    res.push_back(ch);
+                    bs = 0u;
+                }
+            }
+            res.append(bs * 2u, L'\\');
+            res.push_back(L'"');
+            return res;
+        };
+        std::wstring cmdline = quote_arg(exe.wstring());
+        for (const std::string& a : args) {
+            cmdline.push_back(L' ');
+            cmdline += quote_arg(fs::path(a).wstring());
+        }
+        std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+        mutable_cmd.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        out.process_handle = pi.hProcess;
+        out.thread_handle = pi.hThread;
+        out.child_pid = static_cast<uint64_t>(pi.dwProcessId);
+        return true;
+#else
+        const std::string exe_str = exe.string();
+        std::vector<std::string> argv_buf;
+        argv_buf.reserve(args.size() + 1u);
+        argv_buf.push_back(exe_str);
+        for (const std::string& a : args) {
+            argv_buf.push_back(a);
+        }
+        std::vector<char*> argv_ptrs;
+        argv_ptrs.reserve(argv_buf.size() + 1u);
+        for (std::string& s : argv_buf) {
+            argv_ptrs.push_back(s.data());
+        }
+        argv_ptrs.push_back(nullptr);
+
+        const pid_t p = ::fork();
+        if (p < 0) {
+            return false;
+        }
+        if (p == 0) {
+            ::execv(exe_str.c_str(), argv_ptrs.data());
+            ::_exit(127);
+        }
+        out.child_pid = p;
+        return true;
+#endif
+    }
+
+    int wait_exit() noexcept {
+#if defined(_WIN32)
+        if (!process_handle) return -1;
+        ::WaitForSingleObject(process_handle, INFINITE);
+        DWORD code = 1u;
+        (void)::GetExitCodeProcess(process_handle, &code);
+        cleanup();
+        return static_cast<int>(code);
+#else
+        if (child_pid <= 0) return -1;
+        int st = 0;
+        while (::waitpid(child_pid, &st, 0) < 0) {
+            if (errno != EINTR) {
+                child_pid = -1;
+                return -1;
+            }
+        }
+        child_pid = -1;
+        if (WIFEXITED(st)) return WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+        return -1;
+#endif
+    }
+
+    int hard_kill_and_reap() noexcept {
+#if defined(_WIN32)
+        if (!process_handle) return -1;
+        (void)::TerminateProcess(process_handle, 9u);
+        return wait_exit();
+#else
+        if (child_pid <= 0) return -1;
+        (void)::kill(child_pid, SIGKILL);
+        return wait_exit();
+#endif
+    }
+};
+
+int run_worker_mode(int argc, char** argv) {
+    if (argc < 4) {
+        return 2;
+    }
+    const std::string_view mode(argv[2]);
+    const fs::path scene_path(argv[3]);
+
+    if (mode == "lock_stress" && argc >= 6) {
+        const std::string worker_id(argv[4]);
+        const uint32_t iters = static_cast<uint32_t>(std::stoul(argv[5]));
+        for (uint32_t i = 0u; i < iters; ++i) {
+            SceneLockOptions lopts{};
+            lopts.timeout_ms = 15000u;
+            lopts.stale_age_ms = 60000u;
+            lopts.retry_sleep_ms = 1u;
+            auto lock_res = SceneFileLock::acquire(scene_path, lopts);
+            if (!lock_res) {
+                std::fprintf(stderr, "lock_stress worker %s failed lock at iter %u: %s\n",
+                             worker_id.c_str(), i, lock_res.error().message.c_str());
+                return 10;
+            }
+            auto doc_res = load_stscene(scene_path);
+            if (!doc_res || !validate_scene(*doc_res).has_value()) {
+                std::fprintf(stderr, "lock_stress worker %s read invalid scene at iter %u\n",
+                             worker_id.c_str(), i);
+                return 11;
+            }
+            const SceneRevision cur_rev = compute_scene_revision(*doc_res);
+            SceneEntity ent{};
+            ent.name = std::format("MP_{}_{}", worker_id, i);
+            ent.pos = Float3{static_cast<float>(i), 1.0f, 0.0f};
+            ent.mesh = "proc://cube";
+            doc_res->entities.push_back(std::move(ent));
+            if (!save_stscene_atomic_locked(*lock_res, scene_path, *doc_res, cur_rev.token).has_value()) {
+                std::fprintf(stderr, "lock_stress worker %s failed atomic save at iter %u\n",
+                             worker_id.c_str(), i);
+                return 12;
+            }
+        }
+        return MemoryTracker::total_live_bytes() == 0ULL ? 0 : 13;
+    }
+
+    if (mode == "reader_stress" && argc >= 5) {
+        const fs::path stop_file(argv[4]);
+        std::error_code ec;
+        while (!fs::exists(stop_file, ec)) {
+            auto doc_res = load_stscene(scene_path);
+            if (!doc_res || !validate_scene(*doc_res).has_value()) {
+                std::fprintf(stderr, "reader_stress observed corrupt/torn scene!\n");
+                return 20;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return MemoryTracker::total_live_bytes() == 0ULL ? 0 : 21;
+    }
+
+    if (mode == "hold_lock_and_wait" && argc >= 5) {
+        const fs::path ready_file(argv[4]);
+        auto lock_res = SceneFileLock::acquire(scene_path);
+        if (!lock_res) {
+            return 30;
+        }
+        // Leave a simulated mid-write temp file belonging to this process PID before being SIGKILL'd
+        fs::path partial_tmp = scene_path;
+        partial_tmp += std::format(".tmp.{}.dead99", core::os_pid());
+        {
+            std::ofstream tfs(partial_tmp, std::ios::binary | std::ios::trunc);
+            tfs << "scene \"TruncatedPartialWrite\" { entity \"Half";
+        }
+        {
+            std::ofstream rfs(ready_file, std::ios::binary | std::ios::trunc);
+            rfs << core::os_pid() << "\n" << lock_res->owner_token() << "\n";
+            rfs.flush();
+        }
+        // Wait indefinitely until parent hard-kills us with SIGKILL/TerminateProcess
+        for (int s = 0; s < 300; ++s) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return 0;
+    }
+
+    return 2;
 }
 
 } // namespace
@@ -539,7 +802,698 @@ STRATUM_TEST(scene_revision_multithreaded_concurrent_writers_tsan) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
-int main() {
+STRATUM_TEST(scene_revision_canonicalization_stability) {
+    TempDirGuard tmp("r1_canon_stable");
+    const fs::path v1_path = tmp.path / "v1_scene.stscene";
+    const fs::path crlf_path = tmp.path / "crlf.stscene";
+    const fs::path esc_path = tmp.path / "escaped.stscene";
+
+    {
+        // 1. v1 doc vs migrated v2 doc + save_stscene_atomic CAS consistency on v1 doc
+        SceneDocument v1_doc = make_base_scene();
+        v1_doc.schema_version = 1u;
+        for (SceneEntity& e : v1_doc.entities) {
+            e.id = EntityId{};
+        }
+        const SceneRevision r_v1 = compute_scene_revision(v1_doc);
+
+        SceneDocument v2_doc = v1_doc;
+        STRATUM_EXPECT_TRUE(migrate_scene_document(v2_doc).has_value());
+        const SceneRevision r_v2 = compute_scene_revision(v2_doc);
+        STRATUM_EXPECT_EQ(r_v1, r_v2);
+
+        SceneRevision saved_v1_rev{};
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(v1_path, v1_doc, {}, &saved_v1_rev).has_value());
+        STRATUM_EXPECT_EQ(saved_v1_rev, r_v1);
+        auto disk_v1_rev = read_scene_revision(v1_path);
+        STRATUM_EXPECT_TRUE(disk_v1_rev.has_value());
+        if (disk_v1_rev) {
+            STRATUM_EXPECT_EQ(*disk_v1_rev, saved_v1_rev);
+        }
+        // Subsequent CAS save using saved_v1_rev MUST succeed (no spurious v1->v2 revision drift!)
+        v1_doc.entities[1].pos.y = 4.25f;
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(v1_path, v1_doc, saved_v1_rev.token).has_value());
+
+        // 2. CRLF vs LF stability (both raw text helper & on-disk parse)
+        const SceneDocument base = make_base_scene();
+        const std::string lf_text = format_stscene(base);
+        std::string crlf_text;
+        for (char ch : lf_text) {
+            if (ch == '\n') crlf_text.push_back('\r');
+            crlf_text.push_back(ch);
+        }
+        STRATUM_EXPECT_EQ(compute_scene_revision_from_canonical_text(lf_text),
+                          compute_scene_revision_from_canonical_text(crlf_text));
+        {
+            std::ofstream ofs(crlf_path, std::ios::binary | std::ios::trunc);
+            ofs.write(crlf_text.data(), static_cast<std::streamsize>(crlf_text.size()));
+        }
+        auto crlf_disk_rev = read_scene_revision(crlf_path);
+        STRATUM_EXPECT_TRUE(crlf_disk_rev.has_value());
+        if (crlf_disk_rev) {
+            STRATUM_EXPECT_EQ(*crlf_disk_rev, compute_scene_revision(base));
+        }
+
+        // 3. Negative zero (-0.0f) vs +0.0f stability
+        SceneDocument neg_zero = base;
+        neg_zero.entities[1].pos = Float3{-0.0f, 1.0f, -0.0f};
+        neg_zero.entities[1].rot = Float3{-0.0f, -0.0f, -0.0f};
+        STRATUM_EXPECT_EQ(compute_scene_revision(neg_zero), compute_scene_revision(base));
+
+        // 4. Custom component JSON key order & component registration order stability
+        SceneDocument cc_a = base;
+        SceneDocument cc_b = base;
+        {
+            JsonValue props_a = JsonValue::make_object();
+            props_a.set("z_val", 10.0);
+            props_a.set("a_val", -0.0);
+            JsonValue nested_a = JsonValue::make_object();
+            nested_a.set("k2", true);
+            nested_a.set("k1", "alpha");
+            props_a.set("nested", std::move(nested_a));
+
+            JsonValue props_b = JsonValue::make_object();
+            JsonValue nested_b = JsonValue::make_object();
+            nested_b.set("k1", "alpha");
+            nested_b.set("k2", true);
+            props_b.set("nested", std::move(nested_b));
+            props_b.set("a_val", 0.0);
+            props_b.set("z_val", 10.0);
+
+            cc_a.entities[1].custom_components.emplace_back("ZComp", props_a);
+            cc_a.entities[1].custom_components.emplace_back("AComp", JsonValue::make_object());
+
+            cc_b.entities[1].custom_components.emplace_back("AComp", JsonValue::make_object());
+            cc_b.entities[1].custom_components.emplace_back("ZComp", props_b);
+        }
+        STRATUM_EXPECT_EQ(compute_scene_revision(cc_a), compute_scene_revision(cc_b));
+
+        // 5. Prefab override order & nested JSON key order stability
+        SceneDocument pf_a = base;
+        SceneDocument pf_b = base;
+        {
+            ScenePrefabInstance p1{};
+            p1.name = "TowerA";
+            p1.prefab_uri = "tower.stprefab";
+            PrefabOverride ov1{};
+            ov1.target_path = "Roof";
+            ov1.field_path = "pos";
+            ov1.value = JsonValue(JsonValue::Array{JsonValue(1.0), JsonValue(2.0), JsonValue(3.0)});
+            PrefabOverride ov2{};
+            ov2.target_path = "Base";
+            ov2.field_path = "meta";
+            JsonValue m1 = JsonValue::make_object();
+            m1.set("b", 2.0);
+            m1.set("a", 1.0);
+            ov2.value = std::move(m1);
+            p1.overrides.push_back(ov1);
+            p1.overrides.push_back(ov2);
+            pf_a.prefab_instances.push_back(p1);
+
+            ScenePrefabInstance p2 = p1;
+            p2.overrides.clear();
+            PrefabOverride ov2b = ov2;
+            JsonValue m2 = JsonValue::make_object();
+            m2.set("a", 1.0);
+            m2.set("b", 2.0);
+            ov2b.value = std::move(m2);
+            p2.overrides.push_back(ov2b);
+            p2.overrides.push_back(ov1);
+            pf_b.prefab_instances.push_back(p2);
+        }
+        STRATUM_EXPECT_EQ(compute_scene_revision(pf_a), compute_scene_revision(pf_b));
+
+        // 6. Special escaped characters (\n, \r, \t, ", \) round-trip cleanly with exact revision match
+        SceneDocument esc_doc = base;
+        esc_doc.name = "Line1\nLine2\t\"Quoted\"\\Slash";
+        SceneRevision esc_rev{};
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(esc_path, esc_doc, {}, &esc_rev).has_value());
+        auto loaded_esc = load_stscene(esc_path);
+        STRATUM_EXPECT_TRUE(loaded_esc.has_value());
+        if (loaded_esc) {
+            STRATUM_EXPECT_EQ(loaded_esc->name, esc_doc.name);
+            STRATUM_EXPECT_EQ(compute_scene_revision(*loaded_esc), esc_rev);
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_revision_three_way_merge_full_conflict_matrix) {
+    {
+        SceneDocument base = make_base_scene();
+        SceneEntity* ea = find_entity_mut(base, "EntityA");
+        ea->skeleton = SceneSkeleton{"rig.glb", 0u, 1.0f, true, true, ""};
+        ea->audio = SceneAudio{"audio://sine/440", 0.8f, 1.0f, 1.0f, 30.0f, false, true, true, false};
+        ea->nav_agent = SceneNavAgent{};
+        ea->ai_agent = SceneAiAgent{"ai.stbt"};
+        ea->network = SceneNetwork{10u, 1u, 100.0f, 0u, true};
+        JsonValue h_base = JsonValue::make_object();
+        h_base.set("hp", 100.0);
+        h_base.set("max_hp", 100.0);
+        ea->set_custom_component("Health", std::move(h_base));
+
+        ScenePrefabInstance pf{};
+        pf.name = "Watchtower";
+        pf.prefab_uri = "tower.stprefab";
+        base.prefab_instances.push_back(pf);
+
+        // 1. Disjoint field-level merges across skeleton, audio, nav_agent, ai_agent, network,
+        //    custom_components, and prefab overrides auto-merge with ZERO conflicts!
+        SceneDocument local = base;
+        SceneDocument remote = base;
+
+        SceneEntity* la = find_entity_mut(local, "EntityA");
+        SceneEntity* ra = find_entity_mut(remote, "EntityA");
+        la->skeleton->speed = 1.5f;
+        ra->skeleton->looping = false;
+        la->audio->volume = 0.4f;
+        ra->audio->pitch = 1.25f;
+        la->nav_agent->max_speed = 6.0f;
+        ra->nav_agent->target = Float3{5.0f, 0.0f, 5.0f};
+        la->ai_agent->sight_range = 22.0f;
+        ra->ai_agent->fov_deg = 135.0f;
+        la->network->interest_radius = 150.0f;
+        ra->network->replicated = false;
+        la->find_custom_component("Health")->set("hp", 75.0);
+        ra->find_custom_component("Health")->set("max_hp", 120.0);
+        la->set_custom_component("LocalTag", JsonValue::make_object());
+        ra->set_custom_component("RemoteTag", JsonValue::make_object());
+
+        // Entity parented to a prefab_instance MUST be preserved (never falsely stripped!)
+        find_entity_mut(local, "EntityB")->parent = "Watchtower";
+
+        // Disjoint prefab overrides on the same prefab instance
+        PrefabOverride ov_local{};
+        ov_local.target_path = "Roof";
+        ov_local.field_path = "pos";
+        ov_local.value = JsonValue(JsonValue::Array{JsonValue(0.0), JsonValue(5.0), JsonValue(0.0)});
+        local.prefab_instances[0].overrides.push_back(ov_local);
+
+        PrefabOverride ov_remote{};
+        ov_remote.target_path = "Wall";
+        ov_remote.field_path = "visible";
+        ov_remote.value = JsonValue(false);
+        remote.prefab_instances[0].overrides.push_back(ov_remote);
+
+        const SceneMergeResult m1 = merge_scene_documents(base, local, remote);
+        STRATUM_EXPECT_FALSE(m1.has_conflicts());
+        STRATUM_EXPECT_TRUE(validate_scene(m1.merged_doc).has_value());
+        const SceneEntity* ma = find_entity(m1.merged_doc, "EntityA");
+        const SceneEntity* mb = find_entity(m1.merged_doc, "EntityB");
+        STRATUM_EXPECT_TRUE(ma != nullptr && mb != nullptr);
+        if (ma && mb) {
+            STRATUM_EXPECT_NEAR(ma->skeleton->speed, 1.5f, 1e-4f);
+            STRATUM_EXPECT_FALSE(ma->skeleton->looping);
+            STRATUM_EXPECT_NEAR(ma->audio->volume, 0.4f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->audio->pitch, 1.25f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->nav_agent->max_speed, 6.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->nav_agent->target.x, 5.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->ai_agent->sight_range, 22.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->ai_agent->fov_deg, 135.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ma->network->interest_radius, 150.0f, 1e-4f);
+            STRATUM_EXPECT_FALSE(ma->network->replicated);
+            STRATUM_EXPECT_TRUE(ma->find_custom_component("Health") != nullptr);
+            STRATUM_EXPECT_NEAR(static_cast<float>(ma->find_custom_component("Health")->find("hp")->number_val), 75.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(static_cast<float>(ma->find_custom_component("Health")->find("max_hp")->number_val), 120.0f, 1e-4f);
+            STRATUM_EXPECT_TRUE(ma->find_custom_component("LocalTag") != nullptr);
+            STRATUM_EXPECT_TRUE(ma->find_custom_component("RemoteTag") != nullptr);
+            STRATUM_EXPECT_EQ(mb->parent, std::string("Watchtower"));
+        }
+        STRATUM_EXPECT_EQ(m1.merged_doc.prefab_instances[0].overrides.size(), 2u);
+
+        // 2. Component add-vs-add (divergent), modify-vs-remove, and remove-vs-modify emit explicit diagnostics
+        SceneDocument l_comp = base;
+        SceneDocument r_comp = base;
+        find_entity_mut(l_comp, "EntityA")->audio->volume = 0.2f; // modified locally
+        find_entity_mut(r_comp, "EntityA")->audio.reset();        // removed remotely
+        find_entity_mut(l_comp, "EntityA")->network.reset();      // removed locally
+        find_entity_mut(r_comp, "EntityA")->network->net_id = 99u;// modified remotely
+        SceneCloth cl_l{}; cl_l.width = 2.0f;
+        SceneCloth cl_r{}; cl_r.width = 3.5f;
+        find_entity_mut(l_comp, "EntityB")->cloth = cl_l;         // added locally
+        find_entity_mut(r_comp, "EntityB")->cloth = cl_r;         // added remotely (different!)
+
+        const SceneMergeResult m_comp = merge_scene_documents(base, l_comp, r_comp);
+        STRATUM_EXPECT_TRUE(m_comp.has_conflicts());
+        STRATUM_EXPECT_EQ(m_comp.conflicts.size(), 3u);
+        STRATUM_EXPECT_TRUE(validate_scene(m_comp.merged_doc).has_value());
+
+        // 3. Hierarchy 2-cycle (A->B locally, B->A remotely) MUST be detected & broken cleanly!
+        SceneDocument l_cyc2 = base;
+        SceneDocument r_cyc2 = base;
+        find_entity_mut(l_cyc2, "EntityA")->parent = "EntityB";
+        find_entity_mut(r_cyc2, "EntityB")->parent = "EntityA";
+        const SceneMergeResult m_cyc2 = merge_scene_documents(base, l_cyc2, r_cyc2);
+        STRATUM_EXPECT_TRUE(m_cyc2.has_conflicts());
+        bool saw_cycle_diag = false;
+        for (const SceneMergeConflict& c : m_cyc2.conflicts) {
+            if (c.field == "parent" &&
+                (c.local_value.find("<cycle:") != std::string::npos ||
+                 c.remote_value.find("<cycle:") != std::string::npos)) {
+                saw_cycle_diag = true;
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_cycle_diag);
+        STRATUM_EXPECT_TRUE(validate_scene(m_cyc2.merged_doc).has_value());
+
+        // 4. Hierarchy 3-cycle & Entity<->PrefabInstance cycle MUST be detected & broken cleanly!
+        SceneDocument l_cyc3 = base;
+        SceneDocument r_cyc3 = base;
+        find_entity_mut(l_cyc3, "EntityA")->parent = "EntityB";
+        find_entity_mut(l_cyc3, "EntityB")->parent = "Watchtower";
+        r_cyc3.prefab_instances[0].parent = "EntityA";
+        const SceneMergeResult m_cyc3 = merge_scene_documents(base, l_cyc3, r_cyc3);
+        STRATUM_EXPECT_TRUE(m_cyc3.has_conflicts());
+        STRATUM_EXPECT_TRUE(validate_scene(m_cyc3.merged_doc).has_value());
+
+        // 5. Cross-collection name collision (local adds entity "Twin", remote adds prefab_instance "Twin")
+        SceneDocument l_col = base;
+        SceneDocument r_col = base;
+        SceneEntity twin_e{};
+        twin_e.name = "Twin";
+        twin_e.mesh = "proc://cube";
+        l_col.entities.push_back(twin_e);
+        ScenePrefabInstance twin_p{};
+        twin_p.name = "Twin";
+        twin_p.prefab_uri = "twin.stprefab";
+        r_col.prefab_instances.push_back(twin_p);
+        const SceneMergeResult m_col = merge_scene_documents(base, l_col, r_col);
+        STRATUM_EXPECT_TRUE(m_col.has_conflicts());
+        bool saw_name_collision = false;
+        for (const SceneMergeConflict& c : m_col.conflicts) {
+            if (c.entity_name == "Twin" && c.field == "name_collision") {
+                saw_name_collision = true;
+            }
+        }
+        STRATUM_EXPECT_TRUE(saw_name_collision);
+        STRATUM_EXPECT_TRUE(validate_scene(m_col.merged_doc).has_value());
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_file_lock_ownership_host_and_orphan_cleanup) {
+    TempDirGuard tmp("r1_lock_hardening");
+    const fs::path scene_path = tmp.path / "lock_hard.stscene";
+
+    {
+        const SceneDocument base = make_base_scene();
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_path, base).has_value());
+        const fs::path lock_path = SceneFileLock::lock_path_for(scene_path);
+
+        // 1. RAII unlock ownership safety: if someone externally removes lock_path and a new
+        //    holder acquires a fresh lock (different inode + token), old holder's unlock()
+        //    MUST NOT unlink the new holder's lock file!
+        auto lock_a = SceneFileLock::acquire(scene_path);
+        STRATUM_EXPECT_TRUE(lock_a.has_value() && lock_a->is_locked());
+        STRATUM_EXPECT_FALSE(lock_a->owner_token().empty());
+        {
+            // Simulate external deletion of lock_path while lock_a is held
+            std::error_code ec;
+            fs::remove(lock_path, ec);
+            // Spawn a separate file in lock_path owned by a simulated new holder (different inode & token)
+            std::ofstream new_lfs(lock_path, std::ios::binary | std::ios::trunc);
+            new_lfs << "version=2\nmode=flock\npid=" << core::os_pid()
+                    << "\nhost=" << core::os_hostname()
+                    << "\nseq=999\ntime_ms=9999999999999\ntoken=foreign-owner-token\n";
+        }
+        // lock_a unlocks -> MUST verify inode & token and REFUSE to unlink foreign lock_path!
+        lock_a->unlock();
+        STRATUM_EXPECT_TRUE(fs::exists(lock_path));
+        {
+            std::error_code ec;
+            fs::remove(lock_path, ec);
+        }
+
+        // 2. Cross-host legacy lockfile MUST NOT falsely declare remote PID dead via local kill(pid, 0)
+        {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            std::ofstream lfs(lock_path, std::ios::binary | std::ios::trunc);
+            lfs << "pid=99999999\nhost=remote-peer.invalid\nseq=1\ntime_ms=" << now_ms << "\n";
+        }
+        {
+            SceneLockOptions remote_opts{};
+            remote_opts.timeout_ms = 60u;
+            remote_opts.stale_age_ms = 60000u;
+            remote_opts.retry_sleep_ms = 5u;
+            auto blocked = SceneFileLock::acquire(scene_path, remote_opts);
+            STRATUM_EXPECT_FALSE(blocked.has_value());
+        }
+        // Once stale_age_ms expires, even a cross-host legacy lockfile is reclaimed safely
+        {
+            std::ofstream lfs(lock_path, std::ios::binary | std::ios::trunc);
+            lfs << "pid=99999999\nhost=remote-peer.invalid\nseq=1\ntime_ms=1\n";
+        }
+        {
+            SceneLockOptions expire_opts{};
+            expire_opts.timeout_ms = 500u;
+            expire_opts.stale_age_ms = 100u;
+            expire_opts.retry_sleep_ms = 2u;
+            auto reclaimed = SceneFileLock::acquire(scene_path, expire_opts);
+            STRATUM_EXPECT_TRUE(reclaimed.has_value() && reclaimed->is_locked());
+            reclaimed->unlock();
+        }
+        STRATUM_EXPECT_FALSE(fs::exists(lock_path));
+
+        // 3. Dead-PID orphaned temp files are swept automatically while live-PID & unrelated files survive
+        const fs::path dead_tmp = tmp.path / "lock_hard.stscene.tmp.99999999.0";
+        const fs::path dead_restore = tmp.path / "lock_hard.stscene.restore.99999999.1";
+        const fs::path dead_stale = tmp.path / "lock_hard.stscene.lock.stale.99999999.2";
+        const fs::path live_tmp = tmp.path / std::format("lock_hard.stscene.tmp.{}.777", core::os_pid());
+        const fs::path unrelated = tmp.path / "keep_me.txt";
+        for (const fs::path& p : {dead_tmp, dead_restore, dead_stale, live_tmp, unrelated}) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs << "dummy";
+        }
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_path, base).has_value());
+        STRATUM_EXPECT_FALSE(fs::exists(dead_tmp));
+        STRATUM_EXPECT_FALSE(fs::exists(dead_restore));
+        STRATUM_EXPECT_FALSE(fs::exists(dead_stale));
+        STRATUM_EXPECT_TRUE(fs::exists(live_tmp));
+        STRATUM_EXPECT_TRUE(fs::exists(unrelated));
+        {
+            std::error_code ec;
+            fs::remove(live_tmp, ec);
+        }
+
+        // 4. save_stscene_atomic_locked rejects unlocked or mismatched-path locks
+        SceneFileLock unlocked_guard;
+        STRATUM_EXPECT_FALSE(save_stscene_atomic_locked(unlocked_guard, scene_path, base).has_value());
+        const fs::path other_scene = tmp.path / "other.stscene";
+        auto other_lock = SceneFileLock::acquire(other_scene);
+        STRATUM_EXPECT_TRUE(other_lock.has_value());
+        STRATUM_EXPECT_FALSE(save_stscene_atomic_locked(*other_lock, scene_path, base).has_value());
+        other_lock->unlock();
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+#if !defined(_WIN32)
+        // 5. Symlink protection (O_NOFOLLOW on acquire + lstat on unlock)
+        {
+            const fs::path victim = tmp.path / "symlink_victim.txt";
+            {
+                std::ofstream ofs(victim, std::ios::binary | std::ios::trunc);
+                ofs << "do-not-touch";
+            }
+            std::error_code sym_ec;
+            fs::create_symlink(victim, lock_path, sym_ec);
+            STRATUM_EXPECT_FALSE(static_cast<bool>(sym_ec));
+
+            SceneLockOptions sym_opts{};
+            sym_opts.timeout_ms = 50u;
+            auto sym_lock = SceneFileLock::acquire(scene_path, sym_opts);
+            STRATUM_EXPECT_FALSE(sym_lock.has_value());
+            fs::remove(lock_path, sym_ec);
+
+            // Acquire legitimately, swap lock_path to a symlink pointing at victim -> unlock()
+            // MUST use lstat() and refuse to follow/unlink the symlink or corrupt victim!
+            auto real_lock = SceneFileLock::acquire(scene_path);
+            STRATUM_EXPECT_TRUE(real_lock.has_value());
+            fs::remove(lock_path, sym_ec);
+            fs::create_symlink(victim, lock_path, sym_ec);
+            real_lock->unlock();
+            STRATUM_EXPECT_TRUE(fs::is_symlink(lock_path, sym_ec));
+            STRATUM_EXPECT_TRUE(fs::exists(victim));
+            fs::remove(lock_path, sym_ec);
+            fs::remove(victim, sym_ec);
+        }
+#endif
+
+        // 6. Bounded timeout under continuous lock-file churn (must never spin indefinitely on inode mismatch)
+        {
+            std::atomic<bool> stop_churn{false};
+            std::thread churner([&]() {
+                while (!stop_churn.load(std::memory_order_acquire)) {
+                    auto lk = SceneFileLock::acquire(scene_path);
+                    if (lk) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        lk->unlock();
+                    }
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+            SceneLockOptions tight_opts{};
+            tight_opts.timeout_ms = 40u;
+            tight_opts.retry_sleep_ms = 2u;
+            const auto t0 = std::chrono::steady_clock::now();
+            // Even under heavy churn, acquire MUST either succeed cleanly or time out promptly
+            auto res = SceneFileLock::acquire(scene_path, tight_opts);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (res) {
+                res->unlock();
+            }
+            stop_churn.store(true, std::memory_order_release);
+            churner.join();
+            STRATUM_EXPECT_TRUE(elapsed_ms < 2000);
+        }
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        // 7. Non-finite JsonValue::Number (NaN / +Inf / -Inf) in custom_components & PrefabOverride::value:
+        //    self-merge produces ZERO conflicts, DSL formats as "null" (never unquoted nan/inf),
+        //    and disk reload matches compute_scene_revision()!
+        {
+            SceneDocument nf = make_base_scene();
+            JsonValue stats = JsonValue::make_object();
+            stats.set("nan_val", JsonValue(std::numeric_limits<double>::quiet_NaN()));
+            stats.set("pos_inf", JsonValue(std::numeric_limits<double>::infinity()));
+            stats.set("neg_inf", JsonValue(-std::numeric_limits<double>::infinity()));
+            JsonValue arr = JsonValue::make_array();
+            arr.push_back(JsonValue(std::numeric_limits<double>::quiet_NaN()));
+            arr.push_back(JsonValue(42.0));
+            stats.set("arr", std::move(arr));
+            nf.entities[0].set_custom_component("NonFiniteStats", std::move(stats));
+
+            ScenePrefabInstance pf{};
+            pf.name = "NonFinitePrefab";
+            pf.prefab_uri = "tower.stprefab";
+            PrefabOverride ov_nan{};
+            ov_nan.target_path = "Root";
+            ov_nan.field_path = "custom_weight";
+            ov_nan.value = JsonValue(std::numeric_limits<double>::quiet_NaN());
+            pf.overrides.push_back(std::move(ov_nan));
+            PrefabOverride ov_inf{};
+            ov_inf.target_path = "Root";
+            ov_inf.field_path = "custom_limit";
+            ov_inf.value = JsonValue(std::numeric_limits<double>::infinity());
+            pf.overrides.push_back(std::move(ov_inf));
+            nf.prefab_instances.push_back(std::move(pf));
+
+            const SceneMergeResult self_m = merge_scene_documents(nf, nf, nf);
+            STRATUM_EXPECT_FALSE(self_m.has_conflicts());
+
+            const std::string dsl = format_stscene(nf);
+            STRATUM_EXPECT_TRUE(dsl.find("value: nan") == std::string::npos);
+            STRATUM_EXPECT_TRUE(dsl.find("value: inf") == std::string::npos);
+            STRATUM_EXPECT_TRUE(dsl.find("value: -inf") == std::string::npos);
+            STRATUM_EXPECT_TRUE(dsl.find("value: null") != std::string::npos);
+
+            const fs::path nf_path = tmp.path / "nonfinite_json.stscene";
+            SceneRevision saved_rev{};
+            STRATUM_EXPECT_TRUE(save_stscene_atomic(nf_path, nf, {}, &saved_rev).has_value());
+            auto disk_rev = read_scene_revision(nf_path);
+            STRATUM_EXPECT_TRUE(disk_rev.has_value());
+            if (disk_rev) {
+                STRATUM_EXPECT_EQ(disk_rev->token, saved_rev.token);
+            }
+            auto reloaded = load_stscene(nf_path);
+            STRATUM_EXPECT_TRUE(reloaded.has_value());
+            if (reloaded) {
+                const JsonValue* cs = reloaded->entities[0].find_custom_component("NonFiniteStats");
+                STRATUM_EXPECT_TRUE(cs != nullptr);
+                if (cs) {
+                    STRATUM_EXPECT_TRUE(cs->find("nan_val") && cs->find("nan_val")->is_null());
+                    STRATUM_EXPECT_TRUE(cs->find("pos_inf") && cs->find("pos_inf")->is_null());
+                    STRATUM_EXPECT_TRUE(cs->find("neg_inf") && cs->find("neg_inf")->is_null());
+                }
+                STRATUM_EXPECT_EQ(reloaded->prefab_instances.size(), 1u);
+                if (!reloaded->prefab_instances.empty()) {
+                    for (const PrefabOverride& ov : reloaded->prefab_instances[0].overrides) {
+                        STRATUM_EXPECT_TRUE(ov.value.is_null());
+                    }
+                }
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_revision_multiprocess_concurrent_lock_and_sigkill_recovery) {
+    TempDirGuard tmp("r1_mp_stress");
+    const fs::path scene_path = tmp.path / "mp_scene.stscene";
+    const fs::path self_exe = core::os_executable_path();
+    STRATUM_EXPECT_FALSE(self_exe.empty());
+    if (self_exe.empty()) {
+        return;
+    }
+
+    {
+        const SceneDocument base = make_base_scene();
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_path, base).has_value());
+
+        // --- Part A: 6 concurrent OS writer processes + 1 continuous OS reader process ---
+        constexpr uint32_t kNumWriters = 6u;
+        constexpr uint32_t kItersPerWriter = 6u;
+        const fs::path stop_file = tmp.path / "stop_reader.flag";
+
+        SpawnedProcess reader_proc;
+        STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+            self_exe, {"--worker", "reader_stress", scene_path.string(), stop_file.string()}, reader_proc));
+
+        std::vector<SpawnedProcess> writers(kNumWriters);
+        for (uint32_t w = 0u; w < kNumWriters; ++w) {
+            STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                self_exe,
+                {"--worker", "lock_stress", scene_path.string(), std::to_string(w), std::to_string(kItersPerWriter)},
+                writers[w]));
+        }
+
+        for (uint32_t w = 0u; w < kNumWriters; ++w) {
+            STRATUM_EXPECT_EQ(writers[w].wait_exit(), 0);
+        }
+        {
+            std::ofstream sfs(stop_file, std::ios::binary | std::ios::trunc);
+            sfs << "stop\n";
+        }
+        STRATUM_EXPECT_EQ(reader_proc.wait_exit(), 0);
+
+        auto after_mp = load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(after_mp.has_value());
+        STRATUM_EXPECT_TRUE(validate_scene(*after_mp).has_value());
+        for (uint32_t w = 0u; w < kNumWriters; ++w) {
+            for (uint32_t i = 0u; i < kItersPerWriter; ++i) {
+                const std::string expected_name = std::format("MP_{}_{}", w, i);
+                STRATUM_EXPECT_TRUE(find_entity(*after_mp, expected_name) != nullptr);
+            }
+        }
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        // --- Part B: Real SIGKILL / hard-crash while holding SceneFileLock + mid-write temp cleanup ---
+        const fs::path ready_file = tmp.path / "holder_ready.txt";
+        SpawnedProcess holder_proc;
+        STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+            self_exe, {"--worker", "hold_lock_and_wait", scene_path.string(), ready_file.string()}, holder_proc));
+
+        bool holder_ready = false;
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < wait_deadline) {
+            std::error_code ec;
+            if (fs::exists(ready_file, ec) && !ec && fs::file_size(ready_file, ec) > 0u) {
+                holder_ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        STRATUM_EXPECT_TRUE(holder_ready);
+
+        // While child OS process is alive holding SceneFileLock, acquire MUST respect timeout
+        // even with tiny stale_age_ms (live OS kernel lock is NEVER broken!).
+        {
+            SceneLockOptions short_opts{};
+            short_opts.timeout_ms = 60u;
+            short_opts.stale_age_ms = 10u;
+            short_opts.retry_sleep_ms = 2u;
+            auto blocked = SceneFileLock::acquire(scene_path, short_opts);
+            STRATUM_EXPECT_FALSE(blocked.has_value());
+        }
+
+        // Hard-kill child with SIGKILL (no destructor runs; .lock & partial .tmp remain on disk)
+        const int kill_rc = holder_proc.hard_kill_and_reap();
+        STRATUM_EXPECT_NE(kill_rc, 0);
+
+        // Immediately save with long stale_age_ms=60000: kernel flock release enables 0ms recovery
+        // AND dead-PID orphan temp sweep cleans up the child's partial .tmp file!
+        SceneDocument after_crash = *after_mp;
+        SceneEntity recovered_ent{};
+        recovered_ent.name = "PostSigkillEntity";
+        recovered_ent.mesh = "proc://sphere";
+        after_crash.entities.push_back(recovered_ent);
+        SceneLockOptions post_crash_opts{};
+        post_crash_opts.timeout_ms = 1000u;
+        post_crash_opts.stale_age_ms = 60000u;
+        post_crash_opts.retry_sleep_ms = 2u;
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_path, after_crash, {}, nullptr, nullptr, post_crash_opts).has_value());
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        auto verify_crash = load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(verify_crash.has_value());
+        STRATUM_EXPECT_TRUE(find_entity(*verify_crash, "PostSigkillEntity") != nullptr);
+
+        // --- Part C: Real concurrent OS CLI (`stratum add`) + MCP (`stratum tool scene.patch`) processes! ---
+#ifdef STRATUM_CLI_BIN
+        const fs::path cli_bin(STRATUM_CLI_BIN);
+        if (fs::exists(cli_bin)) {
+            const fs::path cli_scene = tmp.path / "cli_mcp_mp.stscene";
+            SceneRevision init_rev{};
+            STRATUM_EXPECT_TRUE(save_stscene_atomic(cli_scene, base, {}, &init_rev).has_value());
+
+            // Launch 4 concurrent `stratum add` + 2 concurrent `stratum tool scene.patch` (conflict_policy=merge)
+            std::vector<SpawnedProcess> cli_mcp_procs(6);
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                    cli_bin,
+                    {"add", cli_scene.string(), "--name", std::format("CliMP_{}", i), "--mesh", "proc://cube"},
+                    cli_mcp_procs[i]));
+            }
+            for (uint32_t j = 0u; j < 2u; ++j) {
+                const std::string patch_json = std::format(
+                    R"({{"save":true,"conflict_policy":"merge","ops":[{{"op":"add","name":"McpMP_{}","mesh":"proc://sphere","pos":[{},1,0]}}]}})",
+                    j, static_cast<int>(j) + 5);
+                STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                    cli_bin,
+                    {"tool", "scene.patch", "--scene", cli_scene.string(), "--args", patch_json},
+                    cli_mcp_procs[4u + j]));
+            }
+            for (auto& proc : cli_mcp_procs) {
+                STRATUM_EXPECT_EQ(proc.wait_exit(), 0);
+            }
+
+            auto cli_final = load_stscene(cli_scene);
+            STRATUM_EXPECT_TRUE(cli_final.has_value());
+            STRATUM_EXPECT_TRUE(validate_scene(*cli_final).has_value());
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                STRATUM_EXPECT_TRUE(find_entity(*cli_final, std::format("CliMP_{}", i)) != nullptr);
+            }
+            for (uint32_t j = 0u; j < 2u; ++j) {
+                STRATUM_EXPECT_TRUE(find_entity(*cli_final, std::format("McpMP_{}", j)) != nullptr);
+            }
+
+            // CAS race across 2 concurrent `stratum set --expected-revision <same_rev>` OS processes:
+            // EXACTLY 1 MUST succeed (rc==0) and EXACTLY 1 MUST fail with Conflict (rc!=0)!
+            const SceneRevision race_rev = compute_scene_revision(*cli_final);
+            SpawnedProcess race_a;
+            SpawnedProcess race_b;
+            STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                cli_bin,
+                {"set", cli_scene.string(), "EntityA", "pos", "11,2,3", "--expected-revision", race_rev.token},
+                race_a));
+            STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                cli_bin,
+                {"set", cli_scene.string(), "EntityA", "pos", "22,4,5", "--expected-revision", race_rev.token},
+                race_b));
+            const int rc_a = race_a.wait_exit();
+            const int rc_b = race_b.wait_exit();
+            STRATUM_EXPECT_EQ((rc_a == 0 ? 1 : 0) + (rc_b == 0 ? 1 : 0), 1);
+
+            auto race_doc = load_stscene(cli_scene);
+            STRATUM_EXPECT_TRUE(race_doc.has_value());
+            const float final_x = find_entity(*race_doc, "EntityA")->pos.x;
+            STRATUM_EXPECT_TRUE(std::abs(final_x - 11.0f) < 1e-4f || std::abs(final_x - 22.0f) < 1e-4f);
+            STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+        }
+#endif
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--worker") == 0) {
+        return run_worker_mode(argc, argv);
+    }
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {
         std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",

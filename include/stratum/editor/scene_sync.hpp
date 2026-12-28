@@ -53,8 +53,14 @@ public:
     void reset() noexcept;
     void set_asset_database(const assets::AssetDatabase* db) noexcept { asset_db_ = db; }
     [[nodiscard]] const assets::AssetDatabase* asset_database() const noexcept { return asset_db_; }
+    void set_lock_options(const scene::SceneLockOptions& opts) noexcept { lock_options_ = opts; }
+    [[nodiscard]] const scene::SceneLockOptions& lock_options() const noexcept { return lock_options_; }
 
     [[nodiscard]] Status bind_file(const std::filesystem::path& path);
+    // Binds to `path` using the exact already-loaded `loaded_doc` as base_doc_/base_revision_,
+    // preventing TOCTOU if an external process modified `path` between load and bind.
+    [[nodiscard]] Status bind_loaded_document(const std::filesystem::path& path,
+                                              const scene::SceneDocument& loaded_doc);
     void sync_base_snapshot(const scene::SceneDocument& doc);
 
     // Unconditional locked atomic save (updates base snapshot & clears dirty/conflict).
@@ -144,10 +150,40 @@ public:
     [[nodiscard]] bool has_base_document() const noexcept { return has_base_doc_; }
     [[nodiscard]] bool has_conflict() const noexcept { return conflict_.active; }
     [[nodiscard]] const SyncConflictState& conflict_state() const noexcept { return conflict_; }
+    [[nodiscard]] uint64_t conflict_disk_hash() const noexcept { return conflict_disk_hash_; }
+    struct StateSnapshot {
+        std::filesystem::path bound_path;
+        std::filesystem::file_time_type last_mtime{};
+        bool has_mtime = false;
+        uint64_t last_written_hash = 0;
+        uint64_t last_loaded_hash = 0;
+        uint64_t last_failed_hash = 0;
+        uint64_t conflict_disk_hash = 0;
+        std::string last_error;
+        bool dirty = false;
+        bool has_base_doc = false;
+        bool last_poll_merged = false;
+        scene::SceneDocument base_doc{};
+        scene::SceneRevision base_revision{};
+        SyncConflictState conflict{};
+    };
+
+    [[nodiscard]] StateSnapshot snapshot_state() const;
+    void restore_state(const StateSnapshot& snap);
+
+    void clear_conflict() noexcept {
+        conflict_.clear();
+        conflict_disk_hash_ = 0u;
+    }
+    void restore_conflict_state(const SyncConflictState& state, uint64_t disk_hash) {
+        conflict_ = state;
+        conflict_disk_hash_ = disk_hash;
+    }
     [[nodiscard]] bool last_poll_merged() const noexcept { return last_poll_merged_; }
 
 private:
     const assets::AssetDatabase* asset_db_ = nullptr;
+    scene::SceneLockOptions lock_options_{};
     std::filesystem::path bound_path_;
     std::filesystem::file_time_type last_mtime_{};
     bool has_mtime_ = false;

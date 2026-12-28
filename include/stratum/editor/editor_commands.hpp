@@ -93,6 +93,7 @@ public:
 
         void commit() noexcept;
         void rollback() noexcept;
+        void rollback(EditorCommandContext* override_ctx) noexcept;
         [[nodiscard]] bool is_active() const noexcept { return active_; }
 
     private:

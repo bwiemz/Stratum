@@ -19,6 +19,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -4179,6 +4180,498 @@ scene "EditorDebugScene" {
         app.set_debug_navmesh(nullptr);
         app.shutdown();
     }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank1_editor_autosave_rollback_and_live_multiprocess_aether_citadel) {
+    // --- Part 1: Auto-save Conflict & Lock-Timeout Rollback (doc + ECS + selection + undo & redo!) ---
+    {
+        TempDirGuard tmp("r1_editor_rollback");
+        const fs::path scene_path = tmp.path / "autosave_rb.stscene";
+
+        auto base_res = scene::SceneBuilder("RollbackEditorScene")
+            .camera("MainCam", {0.0f, 4.0f, 10.0f}, {0.0f, 1.0f, 0.0f}, 60.0f)
+            .light("Sun", {-0.4f, -1.0f, -0.3f}, {1.0f, 0.96f, 0.90f}, 3.0f)
+            .entity("Floor")
+                .scale(20.0f, 1.0f, 20.0f)
+                .mesh("proc://plane")
+                .pbr({0.35f, 0.38f, 0.42f}, 0.7f, 0.05f)
+            .entity("Anchor")
+                .pos(0.0f, 1.0f, 0.0f)
+                .mesh("proc://cube")
+                .pbr({0.85f, 0.25f, 0.20f}, 0.4f, 0.1f)
+            .build();
+        STRATUM_EXPECT_TRUE(base_res.has_value());
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *base_res).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = true;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        scene::SceneLockOptions fast_lock{};
+        fast_lock.timeout_ms = 60u;
+        fast_lock.stale_age_ms = 60000u;
+        fast_lock.retry_sleep_ms = 2u;
+        app.set_lock_options(fast_lock);
+
+        scene::SceneEntity e1{};
+        e1.name = "SavedProp1";
+        e1.pos = Float3{2.0f, 1.0f, 0.0f};
+        e1.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app.add_entity(e1).has_value());
+
+        scene::SceneEntity e2{};
+        e2.name = "SavedProp2";
+        e2.pos = Float3{-2.0f, 1.0f, 0.0f};
+        e2.mesh = "proc://sphere";
+        STRATUM_EXPECT_TRUE(app.add_entity(e2).has_value());
+
+        STRATUM_EXPECT_TRUE(app.undo().has_value()); // undo SavedProp2 -> undo_count=1, redo_count=1
+        app.select_entity("Anchor");
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_EQ(app.undo_stack().redo_count(), 1u);
+
+        const scene::SceneDocument pre_doc = app.scene_doc();
+        const std::string pre_rev = scene::compute_scene_revision(pre_doc).token;
+        const size_t pre_ecs_entities = app.entity_map().entities.size();
+        const std::string pre_sel = app.selected_entity_name();
+        const std::vector<std::string> pre_sel_list = app.selected_entity_names();
+
+        auto assert_editor_untouched = [&]() {
+            STRATUM_EXPECT_TRUE(app.scene_doc() == pre_doc);
+            STRATUM_EXPECT_EQ(app.entity_map().entities.size(), pre_ecs_entities);
+            STRATUM_EXPECT_FALSE(app.entity_map().entities.contains("GhostRollbackProp"));
+            STRATUM_EXPECT_EQ(app.selected_entity_name(), pre_sel);
+            STRATUM_EXPECT_TRUE(app.selected_entity_names() == pre_sel_list);
+            STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 1u);
+            STRATUM_EXPECT_EQ(app.undo_stack().redo_count(), 1u);
+            STRATUM_EXPECT_FALSE(app.sync().is_dirty());
+        };
+
+        // 1A. Stale expected_revision on apply_scene_patch rejected cleanly without touching state
+        {
+            scene::JsonValue args = scene::JsonValue::make_object();
+            args.set("expected_revision", "rev:0000000000000000");
+            scene::JsonValue ops = scene::JsonValue::make_array();
+            scene::JsonValue op = scene::JsonValue::make_object();
+            op.set("op", "add");
+            op.set("name", "GhostRollbackProp");
+            op.set("mesh", "proc://cube");
+            ops.push_back(std::move(op));
+            args.set("ops", std::move(ops));
+            auto st = app.apply_scene_patch(args);
+            STRATUM_EXPECT_FALSE(st.has_value());
+            STRATUM_EXPECT_EQ(st.error().code, ErrorCode::Conflict);
+            assert_editor_untouched();
+        }
+
+        // 1B. External CLI process modifies disk -> Conflict rollback on add_entity, undo, redo, apply_scene_patch!
+        {
+            std::ifstream ifs(scene_path, std::ios::binary);
+            const std::string orig_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+#ifdef STRATUM_CLI_BIN
+            const fs::path cli_bin(STRATUM_CLI_BIN);
+            if (fs::exists(cli_bin)) {
+                auto rc = core::os_run_process(cli_bin, {"set", scene_path.string(), "Anchor", "pos", "5,1,0"});
+                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            } else
+#endif
+            {
+                auto ext = scene::load_stscene(scene_path);
+                ext->entities[1].pos = Float3{5.0f, 1.0f, 0.0f};
+                STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext).has_value());
+            }
+
+            scene::SceneEntity ghost{};
+            ghost.name = "GhostRollbackProp";
+            ghost.mesh = "proc://cube";
+            Status add_st = app.add_entity(ghost);
+            STRATUM_EXPECT_FALSE(add_st.has_value());
+            STRATUM_EXPECT_EQ(add_st.error().code, ErrorCode::Conflict);
+            assert_editor_untouched();
+
+            Status undo_st = app.undo();
+            STRATUM_EXPECT_FALSE(undo_st.has_value());
+            STRATUM_EXPECT_EQ(undo_st.error().code, ErrorCode::Conflict);
+            assert_editor_untouched();
+
+            Status redo_st = app.redo();
+            STRATUM_EXPECT_FALSE(redo_st.has_value());
+            STRATUM_EXPECT_EQ(redo_st.error().code, ErrorCode::Conflict);
+            assert_editor_untouched();
+
+            // Restore original disk bytes matching base_revision_
+            std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+            ofs.write(orig_bytes.data(), static_cast<std::streamsize>(orig_bytes.size()));
+        }
+
+        // 1C. Lock timeout rollback while another thread holds SceneFileLock
+        {
+            std::atomic<bool> lock_ready{false};
+            std::atomic<bool> release_lock{false};
+            std::thread holder([&]() {
+                auto lk = scene::SceneFileLock::acquire(scene_path);
+                lock_ready.store(lk.has_value(), std::memory_order_release);
+                while (!release_lock.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            });
+            while (!lock_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            scene::SceneEntity ghost{};
+            ghost.name = "GhostRollbackProp";
+            ghost.mesh = "proc://cube";
+            Status add_st = app.add_entity(ghost);
+            STRATUM_EXPECT_FALSE(add_st.has_value());
+            STRATUM_EXPECT_EQ(add_st.error().code, ErrorCode::IoError);
+            assert_editor_untouched();
+
+            Status undo_st = app.undo();
+            STRATUM_EXPECT_FALSE(undo_st.has_value());
+            STRATUM_EXPECT_EQ(undo_st.error().code, ErrorCode::IoError);
+            assert_editor_untouched();
+
+            Status redo_st = app.redo();
+            STRATUM_EXPECT_FALSE(redo_st.has_value());
+            STRATUM_EXPECT_EQ(redo_st.error().code, ErrorCode::IoError);
+            assert_editor_untouched();
+
+            release_lock.store(true, std::memory_order_release);
+            holder.join();
+        }
+
+        // Proof that redo stack survived ALL Conflict & lock-timeout rollbacks above!
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, pre_rev);
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("SavedProp2"));
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 2u);
+        STRATUM_EXPECT_EQ(app.undo_stack().redo_count(), 0u);
+
+        app.shutdown();
+
+        // 1D & 1E. Regression for audit #688 defects #5 & #6:
+        //   - Rolled-back mutation when prev_dirty==true (after recover_autosave) MUST NOT leak
+        //     GhostLeakedProp into sync_.conflict_.merged_doc.
+        //   - resolve_conflict(KeepLocal) & resolve_conflict(ApplyMerged) MUST roll back 100% of
+        //     LiveSceneSync (base_doc_, base_revision_, hashes, dirty, conflict) on lock timeout
+        //     AND on a second concurrent disk conflict!
+        {
+            const std::string base_r0 = scene::read_scene_revision(scene_path)->token;
+            auto as_doc = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(as_doc.has_value());
+            scene::SceneEntity as_prop{};
+            as_prop.name = "RecoveredAutosaveProp";
+            as_prop.pos = Float3{1.5f, 1.0f, 0.0f};
+            as_prop.mesh = "proc://cube";
+            as_doc->entities.push_back(as_prop);
+            STRATUM_EXPECT_TRUE(LiveSceneSync::write_autosave(scene_path, *as_doc).has_value());
+
+            EditorApp app2;
+            STRATUM_EXPECT_TRUE(app2.init(cfg).has_value());
+            scene::SceneLockOptions fast_lock2{};
+            fast_lock2.timeout_ms = 40u;
+            fast_lock2.retry_sleep_ms = 2u;
+            app2.set_lock_options(fast_lock2);
+            STRATUM_EXPECT_TRUE(app2.has_pending_recovery());
+            STRATUM_EXPECT_TRUE(app2.recover_autosave().has_value());
+            STRATUM_EXPECT_TRUE(app2.sync().is_dirty());
+            STRATUM_EXPECT_FALSE(app2.has_sync_conflict());
+            STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+            STRATUM_EXPECT_TRUE(app2.entity_map().entities.contains("RecoveredAutosaveProp"));
+
+            // External writer advances disk to R1
+            auto ext_r1 = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(ext_r1.has_value());
+            scene::SceneEntity remote_r1{};
+            remote_r1.name = "RemoteR1Prop";
+            remote_r1.pos = Float3{-4.0f, 1.0f, 0.0f};
+            remote_r1.mesh = "proc://sphere";
+            ext_r1->entities.push_back(remote_r1);
+            scene::SceneRevision rev_r1{};
+            STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_r1, base_r0, &rev_r1).has_value());
+
+            // 1D: add_entity fails with Conflict -> GhostLeakedProp rolled back AND absent from conflict state!
+            scene::SceneEntity ghost{};
+            ghost.name = "GhostLeakedProp";
+            ghost.mesh = "proc://cube";
+            Status add_st = app2.add_entity(ghost);
+            STRATUM_EXPECT_FALSE(add_st.has_value());
+            STRATUM_EXPECT_EQ(add_st.error().code, ErrorCode::Conflict);
+            STRATUM_EXPECT_FALSE(app2.entity_map().entities.contains("GhostLeakedProp"));
+            STRATUM_EXPECT_FALSE(app2.has_sync_conflict());
+            STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+            STRATUM_EXPECT_TRUE(app2.sync().is_dirty());
+
+            // Trigger real conflict snapshot via save_scene(false): merged_doc has RecoveredAutosaveProp + RemoteR1Prop
+            // (so merged_doc != disk_doc R1!), and MUST NOT contain GhostLeakedProp!
+            Status real_conflict = app2.save_scene(false);
+            STRATUM_EXPECT_FALSE(real_conflict.has_value());
+            STRATUM_EXPECT_EQ(real_conflict.error().code, ErrorCode::Conflict);
+            STRATUM_EXPECT_TRUE(app2.has_sync_conflict());
+            STRATUM_EXPECT_EQ(app2.sync_conflict().disk_revision, rev_r1.token);
+            bool merged_has_local = false;
+            bool merged_has_remote = false;
+            for (const auto& e : app2.sync_conflict().merged_doc.entities) {
+                STRATUM_EXPECT_NE(e.name, std::string("GhostLeakedProp"));
+                if (e.name == "RecoveredAutosaveProp") merged_has_local = true;
+                if (e.name == "RemoteR1Prop") merged_has_remote = true;
+            }
+            STRATUM_EXPECT_TRUE(merged_has_local);
+            STRATUM_EXPECT_TRUE(merged_has_remote);
+
+            // 1E: Hold SceneFileLock so resolve_conflict(KeepLocal) & resolve_conflict(ApplyMerged) time out
+            const scene::SceneDocument pre_resolve_doc = app2.scene_doc();
+            const std::vector<std::string> pre_resolve_sel = app2.selected_entity_names();
+            {
+                std::atomic<bool> lock_ready{false};
+                std::atomic<bool> release_lock{false};
+                std::thread holder([&]() {
+                    auto lk = scene::SceneFileLock::acquire(scene_path);
+                    lock_ready.store(lk.has_value(), std::memory_order_release);
+                    while (!release_lock.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                });
+                while (!lock_ready.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+
+                Status kl_to = app2.resolve_conflict(ConflictResolution::KeepLocal);
+                STRATUM_EXPECT_FALSE(kl_to.has_value());
+                STRATUM_EXPECT_EQ(kl_to.error().code, ErrorCode::IoError);
+                STRATUM_EXPECT_TRUE(app2.has_sync_conflict());
+                STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+                STRATUM_EXPECT_EQ(app2.sync_conflict().disk_revision, rev_r1.token);
+
+                Status am_to = app2.resolve_conflict(ConflictResolution::ApplyMerged);
+                STRATUM_EXPECT_FALSE(am_to.has_value());
+                STRATUM_EXPECT_EQ(am_to.error().code, ErrorCode::IoError);
+                STRATUM_EXPECT_TRUE(app2.has_sync_conflict());
+                STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+                STRATUM_EXPECT_EQ(app2.sync_conflict().disk_revision, rev_r1.token);
+                STRATUM_EXPECT_TRUE(app2.scene_doc() == pre_resolve_doc);
+                STRATUM_EXPECT_EQ(app2.selected_entity_names(), pre_resolve_sel);
+
+                release_lock.store(true, std::memory_order_release);
+                holder.join();
+            }
+
+            // Second concurrent disk edit R1 -> R2 while conflict banner (base=R0, disk=R1) is active:
+            // Both ApplyMerged and KeepLocal auto-saves fail with Conflict and roll back 100% of sync_!
+            {
+                auto ext_r2 = scene::load_stscene(scene_path);
+                STRATUM_EXPECT_TRUE(ext_r2.has_value());
+                scene::SceneEntity remote_r2{};
+                remote_r2.name = "RemoteR2Prop";
+                remote_r2.pos = Float3{-8.0f, 1.0f, 0.0f};
+                remote_r2.mesh = "proc://cylinder";
+                ext_r2->entities.push_back(remote_r2);
+                scene::SceneRevision rev_r2{};
+                STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_r2, rev_r1.token, &rev_r2).has_value());
+
+                Status am_c2 = app2.resolve_conflict(ConflictResolution::ApplyMerged);
+                STRATUM_EXPECT_FALSE(am_c2.has_value());
+                STRATUM_EXPECT_EQ(am_c2.error().code, ErrorCode::Conflict);
+                STRATUM_EXPECT_TRUE(app2.scene_doc() == pre_resolve_doc);
+                STRATUM_EXPECT_TRUE(app2.has_sync_conflict());
+                STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+                STRATUM_EXPECT_EQ(app2.sync_conflict().disk_revision, rev_r1.token);
+
+                Status kl_c2 = app2.resolve_conflict(ConflictResolution::KeepLocal);
+                STRATUM_EXPECT_FALSE(kl_c2.has_value());
+                STRATUM_EXPECT_EQ(kl_c2.error().code, ErrorCode::Conflict);
+                STRATUM_EXPECT_TRUE(app2.has_sync_conflict());
+                STRATUM_EXPECT_EQ(app2.sync().base_revision().token, base_r0);
+                STRATUM_EXPECT_EQ(app2.sync_conflict().disk_revision, rev_r1.token);
+            }
+
+            app2.shutdown();
+        }
+    }
+
+    // --- Part 2: Live Multi-Process Editor + CLI + MCP Sync on Aether Citadel ---
+#if defined(STRATUM_SOURCE_DIR) && defined(STRATUM_CLI_BIN)
+    {
+        const fs::path src_citadel = fs::path(STRATUM_SOURCE_DIR) / "samples" / "aether_citadel";
+        const fs::path cli_bin(STRATUM_CLI_BIN);
+        if (fs::exists(src_citadel / "scenes" / "level1_courtyard.stscene") && fs::exists(cli_bin)) {
+            TempDirGuard tmp("r1_aether_live_mp");
+            const std::array<const char*, 9> subdirs = {
+                "scenes", "prefabs", "materials", "animations", "ai", "sequences", "quests", "assets", "scripts"
+            };
+            std::error_code cp_ec;
+            for (const char* sub : subdirs) {
+                const fs::path sdir = src_citadel / sub;
+                if (fs::exists(sdir, cp_ec)) {
+                    fs::copy(sdir, tmp.path / sub, fs::copy_options::recursive | fs::copy_options::overwrite_existing, cp_ec);
+                    STRATUM_EXPECT_FALSE(static_cast<bool>(cp_ec));
+                }
+            }
+            const fs::path citadel_scene = tmp.path / "scenes" / "level1_courtyard.stscene";
+            STRATUM_EXPECT_TRUE(fs::exists(citadel_scene));
+
+            auto find_ent = [](const scene::SceneDocument& d, std::string_view name) -> const scene::SceneEntity* {
+                for (const auto& e : d.entities) {
+                    if (e.name == name) return &e;
+                }
+                return nullptr;
+            };
+
+            EditorApp app;
+            EditorConfig cfg{};
+            cfg.headless = true;
+            cfg.width = 640u;
+            cfg.height = 360u;
+            cfg.scene_path = citadel_scene;
+            cfg.auto_save = false;
+            cfg.poll_disk = true;
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+            cfg.plugin_paths.emplace_back(STRATUM_AETHER_PLUGIN_PATH);
+#endif
+            STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "NorthArchWall") != nullptr);
+
+            // 2A. External CLI `stratum add` while Editor is clean -> live reload on next step_frame!
+            {
+                auto rc = core::os_run_process(
+                    cli_bin,
+                    {"add", citadel_scene.string(), "--name", "ExternalCitadelObelisk",
+                     "--mesh", "proc://cube", "--pos", "2,1,-2"});
+                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            }
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "ExternalCitadelObelisk") != nullptr);
+            STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("ExternalCitadelObelisk"));
+
+            // 2B. Play-mode isolation under concurrent external CLI + MCP edits!
+            const float pre_play_north_y = find_ent(app.scene_doc(), "NorthArchWall")->pos.y;
+            STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+            for (int f = 0; f < 5; ++f) {
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            }
+
+            // Mutate disk from BOTH external CLI AND external MCP while Editor is in Play mode!
+            {
+                auto rc1 = core::os_run_process(
+                    cli_bin,
+                    {"set", citadel_scene.string(), "NorthArchWall", "pos", "-4.5,3.75,-8.5"});
+                STRATUM_EXPECT_TRUE(rc1.has_value() && *rc1 == 0);
+
+                std::vector<std::string> mcp_args = {
+                    "tool", "scene.patch",
+                    "--scene", citadel_scene.string(),
+                    "--args", R"({"save":true,"conflict_policy":"merge","ops":[{"op":"add","name":"PlayModeMcpLantern","pos":[1,2,-3],"mesh":"proc://sphere"}]})"
+                };
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+                mcp_args.push_back("--plugin");
+                mcp_args.push_back(STRATUM_AETHER_PLUGIN_PATH);
+#endif
+                auto rc2 = core::os_run_process(cli_bin, mcp_args);
+                STRATUM_EXPECT_TRUE(rc2.has_value() && *rc2 == 0);
+            }
+
+            // During Play mode: authoring scene_doc MUST NOT reload or mutate, and NO autosave is written!
+            for (int f = 0; f < 5; ++f) {
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            }
+            STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "NorthArchWall")->pos.y, pre_play_north_y, 1e-4f);
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "PlayModeMcpLantern") == nullptr);
+            STRATUM_EXPECT_FALSE(fs::exists(LiveSceneSync::autosave_path_for(citadel_scene)));
+
+            // Stop Play mode -> next step_frame cleanly live-reloads BOTH external CLI & MCP mutations!
+            STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "NorthArchWall")->pos.y, 3.75f, 1e-4f);
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "PlayModeMcpLantern") != nullptr);
+
+            // 2C. Disjoint local Editor edit (writes .autosave) + external MCP edit -> clean 3-way auto-merge!
+            scene::SceneEntity local_crate{};
+            local_crate.name = "EditorCitadelCrate";
+            local_crate.pos = Float3{-2.0f, 1.0f, 3.0f};
+            local_crate.mesh = "proc://cube";
+            STRATUM_EXPECT_TRUE(app.add_entity(local_crate).has_value());
+            STRATUM_EXPECT_TRUE(app.sync().is_dirty());
+            STRATUM_EXPECT_TRUE(fs::exists(LiveSceneSync::autosave_path_for(citadel_scene)));
+
+            {
+                std::vector<std::string> mcp_args = {
+                    "tool", "scene.patch",
+                    "--scene", citadel_scene.string(),
+                    "--args", R"({"save":true,"conflict_policy":"merge","ops":[{"op":"set","entity":"SouthArchWall","field":"pos","value":[4.5,3.5,-8.5]}]})"
+                };
+#ifdef STRATUM_AETHER_PLUGIN_PATH
+                mcp_args.push_back("--plugin");
+                mcp_args.push_back(STRATUM_AETHER_PLUGIN_PATH);
+#endif
+                auto rc = core::os_run_process(cli_bin, mcp_args);
+                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            }
+
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "EditorCitadelCrate") != nullptr);
+            STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "SouthArchWall")->pos.y, 3.5f, 1e-4f);
+            STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+            STRATUM_EXPECT_FALSE(fs::exists(LiveSceneSync::autosave_path_for(citadel_scene)));
+
+            // 2D. Overlapping edit on SouthArchWall.pos + remote add -> Conflict Banner -> ApplyMerged!
+            {
+                scene::JsonValue pargs = scene::JsonValue::make_object();
+                scene::JsonValue ops = scene::JsonValue::make_array();
+                scene::JsonValue op = scene::JsonValue::make_object();
+                op.set("op", "set");
+                op.set("entity", "SouthArchWall");
+                op.set("field", "pos");
+                scene::JsonValue arr = scene::JsonValue::make_array();
+                arr.push_back(4.5);
+                arr.push_back(4.25);
+                arr.push_back(-8.5);
+                op.set("value", std::move(arr));
+                ops.push_back(std::move(op));
+                pargs.set("ops", std::move(ops));
+                STRATUM_EXPECT_TRUE(app.apply_scene_patch(pargs).has_value());
+            }
+            {
+                auto rc1 = core::os_run_process(
+                    cli_bin, {"set", citadel_scene.string(), "SouthArchWall", "pos", "4.5,5.25,-8.5"});
+                STRATUM_EXPECT_TRUE(rc1.has_value() && *rc1 == 0);
+                auto rc2 = core::os_run_process(
+                    cli_bin, {"add", citadel_scene.string(), "--name", "RemoteConflictStatue", "--mesh", "proc://sphere"});
+                STRATUM_EXPECT_TRUE(rc2.has_value() && *rc2 == 0);
+            }
+
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+            STRATUM_EXPECT_TRUE(app.has_sync_conflict());
+            STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "SouthArchWall")->pos.y, 4.25f, 1e-4f);
+
+            STRATUM_EXPECT_TRUE(app.resolve_conflict(ConflictResolution::ApplyMerged).has_value());
+            STRATUM_EXPECT_FALSE(app.has_sync_conflict());
+            STRATUM_EXPECT_NEAR(find_ent(app.scene_doc(), "SouthArchWall")->pos.y, 4.25f, 1e-4f);
+            STRATUM_EXPECT_TRUE(find_ent(app.scene_doc(), "RemoteConflictStatue") != nullptr);
+            STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+
+            // Verify zero stray lock/tmp/autosave sidecar files remain
+            for (const auto& entry : fs::directory_iterator(tmp.path / "scenes")) {
+                const std::string fn = entry.path().filename().string();
+                STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+                STRATUM_EXPECT_TRUE(fn.find(".tmp") == std::string::npos);
+                STRATUM_EXPECT_TRUE(fn.find(".autosave") == std::string::npos);
+            }
+
+            app.shutdown();
+        }
+    }
+#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

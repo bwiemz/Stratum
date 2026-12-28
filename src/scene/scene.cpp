@@ -2441,12 +2441,17 @@ std::string format_f4(Float4 v) {
 
 std::string escape_st_string(std::string_view s) {
     std::string out;
+    out.reserve(s.size() + 2u);
     out.push_back('"');
     for (char c : s) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:   out.push_back(c); break;
         }
-        out.push_back(c);
     }
     out.push_back('"');
     return out;
@@ -2587,6 +2592,7 @@ std::string format_dsl_json_value(const JsonValue& v) {
         case JsonValue::Type::Bool:
             return v.bool_val ? "true" : "false";
         case JsonValue::Type::Number: {
+            if (!std::isfinite(v.number_val)) return "null";
             if (v.number_val == 0.0) return "0";
             char buf[48];
             auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.number_val);

@@ -7,14 +7,19 @@
 #include "stratum/scene/scene_revision.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -2594,6 +2599,263 @@ scene "DbgSchema" {
         STRATUM_EXPECT_EQ(bad_o.error().code, ErrorCode::InvalidArgument);
 
         sess.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank1_mcp_lock_timeout_unparseable_and_concurrent_merge) {
+    TempDir tmp("r1_mcp_lock_merge");
+    const fs::path scene_path = tmp.path / "mcp_r1.stscene";
+
+    {
+        const std::string initial_scene = R"(
+scene "Rank1McpScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.12, 0.16] }
+  camera "MainCam" { pos: [0, 3, 9], look_at: [0, 1, 0], fov: 60, near: 0.1, far: 200, primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3], color: [1, 1, 1], intensity: 3.0 }
+  entity "Floor" {
+    pos: [0, -0.5, 0], scale: [16, 1, 16]
+    mesh: "proc://cube"
+    physics: { body: static, shape: box, half_extents: [8, 0.5, 8] }
+  }
+  entity "BoxA" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+    material: { albedo: [0.8, 0.3, 0.2, 1.0], roughness: 0.4, metallic: 0.1 }
+  }
+}
+)";
+        {
+            std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+            ofs << initial_scene;
+        }
+
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        scene::SceneLockOptions fast_timeout{};
+        fast_timeout.timeout_ms = 60u;
+        fast_timeout.stale_age_ms = 60000u;
+        fast_timeout.retry_sleep_ms = 2u;
+        sess.set_lock_options(fast_timeout);
+
+        // Create 2 saved edits + 1 undo so BOTH undo_stack and redo_stack are non-empty
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "Step1",
+            "save": true,
+            "ops": [{"op": "add", "name": "Prop1", "pos": [2, 1, 0], "mesh": "proc://cube"}]
+        })")).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.rollback", parse_ok(R"({"action":"create","checkpoint":"cp_base"})")).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("scene.patch", parse_ok(R"({
+            "label": "Step2",
+            "save": true,
+            "ops": [{"op": "add", "name": "Prop2", "pos": [-2, 1, 0], "mesh": "proc://sphere"}]
+        })")).has_value());
+        STRATUM_EXPECT_TRUE(sess.call_tool("editor.undo", parse_ok(R"({"direction":"undo","steps":1,"save":true})")).has_value());
+        STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), 1u);
+
+        const scene::SceneDocument pre_doc = sess.scene_doc();
+        const std::string pre_rev = sess.current_revision().token;
+        const std::string pre_base = sess.base_revision().token;
+        const uint64_t pre_hash = sess.compute_edit_state_hash();
+
+        auto assert_untouched = [&]() {
+            STRATUM_EXPECT_TRUE(sess.scene_doc() == pre_doc);
+            STRATUM_EXPECT_EQ(sess.current_revision().token, pre_rev);
+            STRATUM_EXPECT_EQ(sess.base_revision().token, pre_base);
+            STRATUM_EXPECT_EQ(sess.compute_edit_state_hash(), pre_hash);
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), 1u);
+            STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), 1u);
+        };
+
+        // 1. Lock timeout while another thread holds SceneFileLock: ALL mutating save tools
+        //    must fail cleanly and leave in-memory doc, ECS world, and undo/redo stacks intact!
+        {
+            std::atomic<bool> lock_ready{false};
+            std::atomic<bool> release_lock{false};
+            std::thread holder([&]() {
+                auto lk = scene::SceneFileLock::acquire(scene_path);
+                lock_ready.store(lk.has_value(), std::memory_order_release);
+                while (!release_lock.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            });
+            while (!lock_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            auto r_patch = sess.call_tool("scene.patch", parse_ok(R"({
+                "label": "MustTimeout",
+                "save": true,
+                "ops": [{"op": "add", "name": "TimeoutGhost", "mesh": "proc://cube"}]
+            })"));
+            STRATUM_EXPECT_FALSE(r_patch.has_value());
+            STRATUM_EXPECT_EQ(r_patch.error().code, ErrorCode::IoError);
+            assert_untouched();
+
+            auto r_undo = sess.call_tool("editor.undo", parse_ok(R"({"direction":"undo","steps":1,"save":true})"));
+            STRATUM_EXPECT_FALSE(r_undo.has_value());
+            STRATUM_EXPECT_EQ(r_undo.error().code, ErrorCode::IoError);
+            assert_untouched();
+
+            auto r_redo = sess.call_tool("editor.undo", parse_ok(R"({"direction":"redo","steps":1,"save":true})"));
+            STRATUM_EXPECT_FALSE(r_redo.has_value());
+            STRATUM_EXPECT_EQ(r_redo.error().code, ErrorCode::IoError);
+            assert_untouched();
+
+            auto r_rb = sess.call_tool("scene.rollback", parse_ok(R"({"action":"restore","checkpoint":"cp_base","save":true})"));
+            STRATUM_EXPECT_FALSE(r_rb.has_value());
+            STRATUM_EXPECT_EQ(r_rb.error().code, ErrorCode::IoError);
+            assert_untouched();
+
+            release_lock.store(true, std::memory_order_release);
+            holder.join();
+        }
+
+        // 2. Unparseable disk file returns structured conflict (NEVER InvalidArgument!)
+        {
+            std::ifstream ifs(scene_path, std::ios::binary);
+            const std::string saved_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            {
+                std::ofstream ofs(scene_path, std::ios::binary | std::ios::trunc);
+                ofs << "scene \"CorruptBroken\" { entity ";
+            }
+
+            auto r_fail = sess.call_tool("scene.patch", parse_ok(R"({
+                "save": true,
+                "conflict_policy": "fail",
+                "ops": [{"op": "add", "name": "UnparseableGhost", "mesh": "proc://cube"}]
+            })"));
+            STRATUM_EXPECT_TRUE(r_fail.has_value());
+            STRATUM_EXPECT_FALSE(r_fail->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(r_fail->find("conflict")->bool_val);
+            STRATUM_EXPECT_EQ(r_fail->find("code")->string_val, std::string("conflict"));
+            assert_untouched();
+
+            auto r_merge = sess.call_tool("scene.patch", parse_ok(R"({
+                "save": true,
+                "conflict_policy": "merge",
+                "ops": [{"op": "add", "name": "UnparseableGhost2", "mesh": "proc://cube"}]
+            })"));
+            STRATUM_EXPECT_TRUE(r_merge.has_value());
+            STRATUM_EXPECT_FALSE(r_merge->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(r_merge->find("conflict")->bool_val);
+            assert_untouched();
+
+            std::ofstream restore_ofs(scene_path, std::ios::binary | std::ios::trunc);
+            restore_ofs.write(saved_bytes.data(), static_cast<std::streamsize>(saved_bytes.size()));
+        }
+
+        // 2B. Bogus or mismatched expected_revision under conflict_policy="merge" when disk diverged
+        //     MUST reject with structured conflict and NEVER sneak mutations onto disk!
+        {
+            auto ext_doc = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(ext_doc.has_value());
+            scene::SceneEntity remote_prop{};
+            remote_prop.name = "RemoteDivergedMarker";
+            remote_prop.pos = Float3{10.0f, 1.0f, 0.0f};
+            remote_prop.mesh = "proc://sphere";
+            ext_doc->entities.push_back(std::move(remote_prop));
+            scene::SceneRevision rev_disk_r1{};
+            STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(scene_path, *ext_doc, {}, &rev_disk_r1).has_value());
+
+            const size_t undo_before = sess.undo_stack().undo_count();
+            const size_t redo_before = sess.undo_stack().redo_count();
+
+            auto r_bogus = sess.call_tool("scene.patch", parse_ok(R"({
+                "expected_revision": "rev:0000000000000000",
+                "conflict_policy": "merge",
+                "save": true,
+                "ops": [{"op": "add", "name": "BogusRevSneak", "mesh": "proc://cube"}]
+            })"));
+            STRATUM_EXPECT_TRUE(r_bogus.has_value());
+            STRATUM_EXPECT_FALSE(r_bogus->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(r_bogus->find("conflict")->bool_val);
+            STRATUM_EXPECT_EQ(r_bogus->find("code")->string_val, std::string("conflict"));
+            STRATUM_EXPECT_EQ(sess.undo_stack().undo_count(), undo_before);
+            STRATUM_EXPECT_EQ(sess.undo_stack().redo_count(), redo_before);
+            STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_disk_r1.token);
+
+            // Passing disk_rev (which does not match session's mem_rev) MUST also reject!
+            const std::string disk_rev_patch = std::format(
+                R"({{"expected_revision":"{}","conflict_policy":"merge","save":true,"ops":[{{"op":"add","name":"DiskRevSneak","mesh":"proc://cube"}}]}})",
+                rev_disk_r1.token);
+            auto r_diskrev = sess.call_tool("scene.patch", parse_ok(disk_rev_patch));
+            STRATUM_EXPECT_TRUE(r_diskrev.has_value());
+            STRATUM_EXPECT_FALSE(r_diskrev->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(r_diskrev->find("conflict")->bool_val);
+            STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_disk_r1.token);
+
+            auto check_disk = scene::load_stscene(scene_path);
+            STRATUM_EXPECT_TRUE(check_disk.has_value());
+            for (const auto& e : check_disk->entities) {
+                STRATUM_EXPECT_NE(e.name, std::string("BogusRevSneak"));
+                STRATUM_EXPECT_NE(e.name, std::string("DiskRevSneak"));
+            }
+        }
+
+        sess.shutdown();
+
+        // 3. 4 concurrent AuthoringSessions starting from the SAME revision applying disjoint
+        //    conflict_policy="merge" patches concurrently: ZERO conflicts, ZERO lost entities!
+        constexpr uint32_t kConcurrentSessions = 4u;
+        std::vector<std::unique_ptr<AuthoringSession>> sessions;
+        sessions.reserve(kConcurrentSessions);
+        for (uint32_t i = 0u; i < kConcurrentSessions; ++i) {
+            auto s = std::make_unique<AuthoringSession>();
+            AuthoringSessionConfig sc{};
+            sc.project_dir = tmp.path;
+            sc.scene_path = scene_path;
+            sc.auto_save = false;
+            STRATUM_EXPECT_TRUE(s->init(sc).has_value());
+            sessions.push_back(std::move(s));
+        }
+
+        std::atomic<uint32_t> ready_count{0u};
+        std::atomic<bool> go{false};
+        std::atomic<uint32_t> ok_count{0u};
+        std::vector<std::thread> workers;
+        workers.reserve(kConcurrentSessions);
+        for (uint32_t i = 0u; i < kConcurrentSessions; ++i) {
+            workers.emplace_back([&, i]() {
+                ready_count.fetch_add(1u, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                const std::string pjson = std::format(
+                    R"({{"save":true,"conflict_policy":"merge","ops":[{{"op":"add","name":"ConcurrentMcp_{}","pos":[{},2,0],"mesh":"proc://cube"}}]}})",
+                    i, static_cast<int>(i) * 2);
+                auto res = sessions[i]->call_tool("scene.patch", parse_ok(pjson));
+                if (res && res->find("ok") && res->find("ok")->bool_val &&
+                    res->find("applied") && res->find("applied")->bool_val) {
+                    ok_count.fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        }
+        while (ready_count.load(std::memory_order_acquire) < kConcurrentSessions) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        for (auto& s : sessions) s->shutdown();
+
+        STRATUM_EXPECT_EQ(ok_count.load(), kConcurrentSessions);
+        auto final_disk = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(final_disk.has_value());
+        STRATUM_EXPECT_TRUE(scene::validate_scene(*final_disk).has_value());
+        for (uint32_t i = 0u; i < kConcurrentSessions; ++i) {
+            const std::string ename = std::format("ConcurrentMcp_{}", i);
+            const bool found = std::any_of(final_disk->entities.begin(), final_disk->entities.end(),
+                                           [&](const scene::SceneEntity& e) { return e.name == ename; });
+            STRATUM_EXPECT_TRUE(found);
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

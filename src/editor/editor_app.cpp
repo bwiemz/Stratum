@@ -248,7 +248,7 @@ Status EditorApp::init(const EditorConfig& config) {
 
     sync_.set_asset_database(&asset_db_);
     if (!config_.scene_path.empty()) {
-        (void)sync_.bind_file(config_.scene_path);
+        (void)sync_.bind_loaded_document(config_.scene_path, runtime_.scene_doc());
         if (auto rec = LiveSceneSync::detect_pending_autosave(config_.scene_path); rec && rec->has_value()) {
             pending_recovery_doc_ = std::move(**rec);
         }
@@ -477,11 +477,17 @@ void EditorApp::select_entities_in_rect(float x0, float y0, float x1, float y1, 
 }
 
 void EditorApp::cancel_active_gizmo_drag() noexcept {
-    if (!gizmo_.dragging && gizmo_drag_before_.empty() && gizmo_drag_merge_token_ == 0 && !gizmo_drag_pushed_) {
+    if (!gizmo_.dragging && gizmo_drag_before_.empty() && gizmo_drag_merge_token_ == 0 &&
+        !gizmo_drag_pushed_ && !gizmo_drag_tx_.has_value() && !gizmo_drag_sync_snapshot_.has_value()) {
         return;
     }
     gizmo_.end_drag();
     undo_stack_.end_merge_group();
+    if (gizmo_drag_tx_.has_value()) {
+        gizmo_drag_tx_->commit();
+        gizmo_drag_tx_.reset();
+    }
+    gizmo_drag_sync_snapshot_.reset();
     gizmo_drag_before_.clear();
     gizmo_drag_merge_token_ = 0;
     gizmo_drag_pushed_ = false;
@@ -557,14 +563,26 @@ Status EditorApp::execute_undoable(std::unique_ptr<IEditorCommand> cmd,
     }
     cancel_active_gizmo_drag();
     const std::string fallback_label = cmd->label();
+    const std::vector<std::string> prev_selected = selected_names_;
+    const std::string prev_primary = selected_entity_name_;
+    const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+
     EditorCommandContext ctx = make_command_context();
-    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+    auto undo_tx = undo_stack_.begin_transaction(&ctx);
+    if (auto st = undo_tx.execute_and_push(std::move(cmd), ctx); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
         status_message_ = st.error().message;
         return st;
     }
     if (auto st = finalize_authoring_mutation(true); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
+        ensure_editor_camera();
+        sync_.restore_state(prev_sync);
         return st;
     }
+    undo_tx.commit();
     if (!success_msg.empty()) {
         status_message_ = std::string(success_msg);
     } else if (!fallback_label.empty()) {
@@ -584,14 +602,26 @@ Status EditorApp::undo() {
     inspector_merge_token_ = 0;
     undo_stack_.end_merge_group();
     const std::string lbl = undo_stack_.undo_label();
+    const std::vector<std::string> prev_selected = selected_names_;
+    const std::string prev_primary = selected_entity_name_;
+    const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+
     EditorCommandContext ctx = make_command_context();
-    if (auto st = undo_stack_.undo(ctx); !st) {
+    auto undo_tx = undo_stack_.begin_transaction(&ctx);
+    if (auto st = undo_tx.undo(ctx); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
         status_message_ = st.error().message;
         return st;
     }
     if (auto st = finalize_authoring_mutation(true); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
+        ensure_editor_camera();
+        sync_.restore_state(prev_sync);
         return st;
     }
+    undo_tx.commit();
     status_message_ = "Undo: " + lbl;
     return {};
 }
@@ -607,14 +637,26 @@ Status EditorApp::redo() {
     inspector_merge_token_ = 0;
     undo_stack_.end_merge_group();
     const std::string lbl = undo_stack_.redo_label();
+    const std::vector<std::string> prev_selected = selected_names_;
+    const std::string prev_primary = selected_entity_name_;
+    const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+
     EditorCommandContext ctx = make_command_context();
-    if (auto st = undo_stack_.redo(ctx); !st) {
+    auto undo_tx = undo_stack_.begin_transaction(&ctx);
+    if (auto st = undo_tx.redo(ctx); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
         status_message_ = st.error().message;
         return st;
     }
     if (auto st = finalize_authoring_mutation(true); !st) {
+        undo_tx.rollback();
+        set_selection(prev_selected, prev_primary);
+        ensure_editor_camera();
+        sync_.restore_state(prev_sync);
         return st;
     }
+    undo_tx.commit();
     status_message_ = "Redo: " + lbl;
     return {};
 }
@@ -897,16 +939,38 @@ Status EditorApp::resolve_conflict(ConflictResolution resolution) {
     }
 
     const SyncConflictState cs = sync_.conflict_state();
+    const bool disk_doc_valid =
+        !cs.disk_doc.name.empty() &&
+        cs.disk_revision != "<missing>" &&
+        cs.disk_revision != "<unparseable>";
     switch (resolution) {
         case ConflictResolution::KeepLocal: {
-            sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, false);
+            const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+            if (disk_doc_valid) {
+                sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, false);
+            } else {
+                sync_.clear_conflict();
+                sync_.mark_dirty();
+            }
+            if (config_.auto_save && !config_.scene_path.empty()) {
+                if (auto save_st = save_scene(!disk_doc_valid); !save_st) {
+                    sync_.restore_state(prev_sync);
+                    return save_st;
+                }
+            }
             status_message_ = "Resolved conflict: keeping local edits (unsaved)";
             if (config_.auto_save && !config_.scene_path.empty()) {
-                return save_scene(false);
+                status_message_ = "Resolved conflict: saved local edits";
             }
             return {};
         }
         case ConflictResolution::AcceptDisk: {
+            if (!disk_doc_valid) {
+                status_message_ = "Accept disk failed: disk scene is missing or unparseable";
+                return std::unexpected(make_error(
+                    ErrorCode::IoError,
+                    "Cannot accept disk scene: file is missing or unparseable (" + cs.disk_revision + ")"));
+            }
             auto st = runtime_.load_scene_document_transactional(
                 cs.disk_doc,
                 scene_base_dir(),
@@ -931,6 +995,11 @@ Status EditorApp::resolve_conflict(ConflictResolution resolution) {
                 status_message_ = "Merged scene invalid: " + vst.error().message;
                 return vst;
             }
+            const scene::SceneDocument prev_doc = runtime_.scene_doc();
+            const std::vector<std::string> prev_selected = selected_names_;
+            const std::string prev_primary = selected_entity_name_;
+            const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+
             auto st = runtime_.load_scene_document_transactional(
                 cs.merged_doc,
                 scene_base_dir(),
@@ -945,10 +1014,23 @@ Status EditorApp::resolve_conflict(ConflictResolution resolution) {
             sync_.accept_disk_as_base(cs.disk_doc, config_.scene_path, clean_vs_disk);
             resolve_selection_after_reconcile();
             ensure_editor_camera();
-            status_message_ = "Resolved conflict: applied merged scene";
             if (config_.auto_save && sync_.is_dirty() && !config_.scene_path.empty()) {
-                return save_scene(false);
+                if (auto save_st = save_scene(false); !save_st) {
+                    // Roll back in-memory scene, selection, and complete LiveSceneSync state
+                    // (base_doc_, base_revision_, hashes, dirty, conflict) if disk raced or lock timed out.
+                    (void)runtime_.load_scene_document_transactional(
+                        prev_doc,
+                        scene_base_dir(),
+                        runtime::SceneTransitionMode::ReconcileInPlace,
+                        scene::ReconcileOptions{true, true});
+                    set_selection(prev_selected, prev_primary);
+                    ensure_editor_camera();
+                    sync_.restore_state(prev_sync);
+                    return save_st;
+                }
             }
+            undo_stack_.clear();
+            status_message_ = "Resolved conflict: applied merged scene";
             return {};
         }
     }
@@ -3533,10 +3615,12 @@ void EditorApp::handle_viewport_interaction(float dt) {
             }
             if ((any_changed || gizmo_drag_pushed_) && !deltas.empty()) {
                 EditorCommandContext ctx = make_command_context();
-                if (undo_stack_.execute_and_push(
-                        std::make_unique<TransformCommand>(
-                            std::move(deltas), gizmo_drag_merge_token_, "Gizmo Transform"),
-                        ctx)) {
+                auto cmd = std::make_unique<TransformCommand>(
+                    std::move(deltas), gizmo_drag_merge_token_, "Gizmo Transform");
+                const Status push_st = gizmo_drag_tx_.has_value()
+                    ? gizmo_drag_tx_->execute_and_push(std::move(cmd), ctx)
+                    : undo_stack_.execute_and_push(std::move(cmd), ctx);
+                if (push_st) {
                     gizmo_drag_pushed_ = true;
                 }
             }
@@ -3550,15 +3634,31 @@ void EditorApp::handle_viewport_interaction(float dt) {
         }
         if (input.just_mouse_button_released(1) || !input.is_mouse_button_pressed(1)) {
             const bool net_changed = push_coalesced_drag_step();
-            const bool had_pushed = gizmo_drag_pushed_;
-            if (had_pushed && !net_changed) {
-                // Dragged back to exact origin: scene_doc & world are already synced back to
-                // before_*; drop the redundant no-op TransformCommand from UndoStack.
-                undo_stack_.discard_top_undo();
-            }
+            std::optional<UndoStack::TransactionGuard> drag_tx = std::move(gizmo_drag_tx_);
+            gizmo_drag_tx_.reset();
+            const LiveSceneSync::StateSnapshot prev_sync =
+                gizmo_drag_sync_snapshot_.has_value() ? *gizmo_drag_sync_snapshot_ : sync_.snapshot_state();
+            gizmo_drag_sync_snapshot_.reset();
             cancel_active_gizmo_drag();
-            if (net_changed) {
-                (void)finalize_authoring_mutation(true);
+            if (!net_changed) {
+                // Dragged back to exact origin: roll back transaction (restoring redo_stack_ & tokens too).
+                if (drag_tx.has_value()) {
+                    EditorCommandContext ctx = make_command_context();
+                    drag_tx->rollback(&ctx);
+                }
+            } else {
+                if (auto save_st = finalize_authoring_mutation(true); !save_st) {
+                    // Roll back gizmo drag on auto-save Conflict or lock timeout
+                    // (restoring transforms, undo_stack_, redo_stack_, and full LiveSceneSync state).
+                    if (drag_tx.has_value()) {
+                        EditorCommandContext ctx = make_command_context();
+                        drag_tx->rollback(&ctx);
+                    }
+                    ensure_editor_camera();
+                    sync_.restore_state(prev_sync);
+                } else if (drag_tx.has_value()) {
+                    drag_tx->commit();
+                }
             }
         }
     } else if (marquee_pending_ || marquee_active_) {
@@ -3608,6 +3708,8 @@ void EditorApp::handle_viewport_interaction(float dt) {
                             });
                         }
                     }
+                    gizmo_drag_sync_snapshot_ = sync_.snapshot_state();
+                    gizmo_drag_tx_.emplace(undo_stack_.begin_transaction(nullptr));
                     gizmo_drag_merge_token_ = undo_stack_.begin_merge_group();
                     gizmo_drag_pushed_ = false;
                 }
@@ -3795,6 +3897,7 @@ void EditorApp::shutdown() noexcept {
     }
     last_diagnostic_snapshot_path_.clear();
 
+    cancel_active_gizmo_drag();
     undo_stack_.clear();
     undo_stack_.set_locked(false);
     clipboard_.clear();
@@ -5426,6 +5529,25 @@ Result<scene::JsonValue> EditorApp::apply_scene_patch(const scene::JsonValue& ar
     bool dry_run = false;
     if (const auto* dr = args.find("dry_run"); dr && dr->is_bool()) {
         dry_run = dr->bool_val;
+    }
+
+    if (const auto* exp_v = args.find("expected_revision")) {
+        if (!exp_v->is_string()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'expected_revision' (expected string)"));
+        }
+        if (!exp_v->string_val.empty()) {
+            auto parsed_rev = scene::parse_scene_revision(exp_v->string_val);
+            if (!parsed_rev) {
+                return std::unexpected(parsed_rev.error());
+            }
+            const scene::SceneRevision cur_rev = scene::compute_scene_revision(scene_doc());
+            if (cur_rev.token != parsed_rev->token) {
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    "Scene revision conflict: expected " + parsed_rev->token + ", current " + cur_rev.token));
+            }
+        }
     }
 
     std::unique_ptr<IEditorCommand> cmd;

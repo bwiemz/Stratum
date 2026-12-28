@@ -674,19 +674,36 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
     if (options.name.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Entity --name is required"));
     }
+    std::string expected_norm;
+    if (!options.expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(options.expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        expected_norm = std::move(parsed_exp->token);
+    }
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(scene_path, ec) || ec) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Failed to open scene file: " + scene_path.string()));
+        }
+    }
+
+    auto lock_res = scene::SceneFileLock::acquire(scene_path);
+    if (!lock_res) {
+        return std::unexpected(lock_res.error());
+    }
+
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
-    if (!options.expected_revision.empty()) {
-        auto parsed_exp = scene::parse_scene_revision(options.expected_revision);
-        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+    if (!expected_norm.empty()) {
         const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
-        if (cur_rev.token != parsed_exp->token) {
+        if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
-                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+                "Scene revision conflict: expected " + expected_norm + ", actual " + cur_rev.token));
         }
     }
     for (const scene::SceneEntity& existing : doc.entities) {
@@ -712,7 +729,7 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic(scene_path, doc, options.expected_revision, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
         return st;
     }
     if (options.out_new_revision) {
@@ -727,19 +744,36 @@ Status cmd_set(const std::filesystem::path& scene_path,
                std::string_view value,
                std::string_view expected_revision,
                std::string* out_new_revision) {
+    std::string expected_norm;
+    if (!expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        expected_norm = std::move(parsed_exp->token);
+    }
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(scene_path, ec) || ec) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Failed to open scene file: " + scene_path.string()));
+        }
+    }
+
+    auto lock_res = scene::SceneFileLock::acquire(scene_path);
+    if (!lock_res) {
+        return std::unexpected(lock_res.error());
+    }
+
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
-    if (!expected_revision.empty()) {
-        auto parsed_exp = scene::parse_scene_revision(expected_revision);
-        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+    if (!expected_norm.empty()) {
         const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
-        if (cur_rev.token != parsed_exp->token) {
+        if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
-                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+                "Scene revision conflict: expected " + expected_norm + ", actual " + cur_rev.token));
         }
     }
 
@@ -842,7 +876,7 @@ Status cmd_set(const std::filesystem::path& scene_path,
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic(scene_path, doc, expected_revision, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
         return st;
     }
     if (out_new_revision) {
@@ -855,19 +889,36 @@ Status cmd_remove(const std::filesystem::path& scene_path,
                   std::string_view entity_name,
                   std::string_view expected_revision,
                   std::string* out_new_revision) {
+    std::string expected_norm;
+    if (!expected_revision.empty()) {
+        auto parsed_exp = scene::parse_scene_revision(expected_revision);
+        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+        expected_norm = std::move(parsed_exp->token);
+    }
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(scene_path, ec) || ec) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Failed to open scene file: " + scene_path.string()));
+        }
+    }
+
+    auto lock_res = scene::SceneFileLock::acquire(scene_path);
+    if (!lock_res) {
+        return std::unexpected(lock_res.error());
+    }
+
     auto doc_res = scene::load_stscene(scene_path);
     if (!doc_res) {
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
-    if (!expected_revision.empty()) {
-        auto parsed_exp = scene::parse_scene_revision(expected_revision);
-        if (!parsed_exp) return std::unexpected(parsed_exp.error());
+    if (!expected_norm.empty()) {
         const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
-        if (cur_rev.token != parsed_exp->token) {
+        if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
-                "Scene revision conflict: expected " + parsed_exp->token + ", actual " + cur_rev.token));
+                "Scene revision conflict: expected " + expected_norm + ", actual " + cur_rev.token));
         }
     }
 
@@ -880,10 +931,15 @@ Status cmd_remove(const std::filesystem::path& scene_path,
                                           "Entity not found: " + std::string(entity_name)));
     }
 
-    // Detach any children referencing the removed entity
+    // Detach any children (entities and prefab instances) referencing the removed entity
     for (scene::SceneEntity& e : doc.entities) {
         if (e.parent == entity_name) {
             e.parent.clear();
+        }
+    }
+    for (scene::ScenePrefabInstance& pi : doc.prefab_instances) {
+        if (pi.parent == entity_name) {
+            pi.parent.clear();
         }
     }
 
@@ -891,7 +947,7 @@ Status cmd_remove(const std::filesystem::path& scene_path,
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic(scene_path, doc, expected_revision, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
         return st;
     }
     if (out_new_revision) {

@@ -91,12 +91,27 @@ template <std::unsigned_integral T>
 [[nodiscard]] Result<void*> os_get_symbol(void* lib_handle, std::string_view symbol_name);
 void os_unload_library(void* lib_handle) noexcept;
 
-// Atomically replaces `dst_path` with `tmp_path` (POSIX rename vs Win32 MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)).
+// Atomically replaces `dst_path` with `tmp_path` (POSIX rename + parent directory fsync
+// vs Win32 MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)).
 [[nodiscard]] Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
                                             const std::filesystem::path& dst_path);
 
+// Syncs a directory's metadata to durable storage (POSIX fsync(dir_fd); no-op on Win32).
+[[nodiscard]] Status os_sync_directory(const std::filesystem::path& dir_path);
+
+// Writes `bytes` to a collision-proof exclusive temporary file in `dst_path`'s parent directory,
+// flushes file data to durable storage (`fsync` on POSIX / `FlushFileBuffers` on Win32),
+// and atomically replaces `dst_path` (with parent-directory `fsync` on POSIX).
+// Cleans up the temporary file automatically on any failure.
+[[nodiscard]] Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
+                                                  std::string_view bytes,
+                                                  std::string_view tmp_tag = "tmp");
+
 // Returns current process ID (getpid on POSIX, GetCurrentProcessId on Win32).
 [[nodiscard]] uint64_t os_pid() noexcept;
+
+// Returns current host name (gethostname on POSIX, GetComputerNameA on Win32).
+[[nodiscard]] std::string os_hostname();
 
 // Returns absolute path to the currently running executable (read_symlink("/proc/self/exe") vs GetModuleFileNameW).
 [[nodiscard]] std::filesystem::path os_executable_path();

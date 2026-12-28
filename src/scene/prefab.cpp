@@ -1,4 +1,5 @@
 #include "stratum/scene/prefab.hpp"
+#include "stratum/core/os.hpp"
 
 #include "stratum/core/math.hpp"
 
@@ -553,26 +554,11 @@ Result<PrefabDocument> load_stprefab(const std::filesystem::path& path) {
 }
 
 Status save_stprefab(const std::filesystem::path& path, const PrefabDocument& doc) {
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed to create directory for prefab: " + ec.message()));
-        }
-    }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed to open prefab for writing: " + path.string()));
+    if (path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty path for save_stprefab"));
     }
     const std::string text = format_stprefab(doc);
-    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!ofs.good()) {
-        return std::unexpected(make_error(ErrorCode::IoError,
-                                          "Failed writing prefab: " + path.string()));
-    }
-    return {};
+    return core::os_write_file_atomic_durable(path, text, "tmp");
 }
 
 JsonValue prefab_to_json(const PrefabDocument& doc) {

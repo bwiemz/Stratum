@@ -37,7 +37,9 @@ if(NOT STRATUM_NO_VULKAN)
     target_compile_definitions(test_editor
         PRIVATE
             STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
     )
+    add_dependencies(test_editor stratum_cli)
     if(TARGET sample_plugin)
         target_compile_definitions(test_editor PRIVATE
             STRATUM_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:sample_plugin>"

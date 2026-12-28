@@ -86,6 +86,8 @@ public:
 
     [[nodiscard]] Status save_scene(bool force = false);
     [[nodiscard]] Result<bool> poll_disk_changes();
+    void set_lock_options(const scene::SceneLockOptions& opts) noexcept { sync_.set_lock_options(opts); }
+    [[nodiscard]] const scene::SceneLockOptions& lock_options() const noexcept { return sync_.lock_options(); }
 
     // Revision-aware concurrent sync conflict state & resolution (Rank 2)
     [[nodiscard]] bool has_sync_conflict() const noexcept { return sync_.has_conflict(); }
@@ -549,6 +551,8 @@ private:
     std::vector<GizmoDragSnapshot> gizmo_drag_before_;
     uint64_t gizmo_drag_merge_token_ = 0;
     bool gizmo_drag_pushed_ = false;
+    std::optional<UndoStack::TransactionGuard> gizmo_drag_tx_;
+    std::optional<LiveSceneSync::StateSnapshot> gizmo_drag_sync_snapshot_;
     uint64_t inspector_active_widget_ = 0;
     uint64_t inspector_merge_token_ = 0;
 

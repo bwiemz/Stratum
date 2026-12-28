@@ -288,6 +288,8 @@ public:
     }
     void set_auto_save(bool enable) noexcept { auto_save_ = enable; }
     [[nodiscard]] bool auto_save() const noexcept { return auto_save_; }
+    void set_lock_options(const scene::SceneLockOptions& opts) noexcept { lock_options_ = opts; }
+    [[nodiscard]] const scene::SceneLockOptions& lock_options() const noexcept { return lock_options_; }
 
 private:
     struct CheckpointSnapshot {
@@ -363,6 +365,7 @@ private:
     bool auto_save_ = false;
     bool headless_ = true;
     bool edit_verify_external_deps_ = true;
+    scene::SceneLockOptions lock_options_{};
     std::filesystem::path project_dir_;
     std::filesystem::path scene_path_;
 
