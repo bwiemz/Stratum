@@ -41,6 +41,9 @@ struct WorldStreamerCallbacks {
                        std::span<const ecs::Entity> entities)> on_cell_unloading;
     // Invoked on the main thread after AssetRegistry::evict_unused() (e.g. Renderer::evict_unused_textures).
     std::function<void(const assets::AssetRegistry& assets)> on_post_evict;
+    // Invoked on the main thread for each asset evicted by AssetRegistry::enforce_residency_budget()
+    // (e.g. Renderer::defer_evict_asset(asset_id, kind)).
+    assets::ResidencyEvictCallback on_residency_evict;
 };
 
 struct WorldStreamerStats {
@@ -156,6 +159,9 @@ public:
     // Manually triggers asset eviction for assets no longer referenced by `world_`.
     assets::EvictionReport evict_unused_assets() noexcept;
 
+    // Enforces configured AssetRegistry residency budgets using active `world_` references.
+    assets::ResidencyEnforceResult enforce_residency_budget();
+
     // Inspection APIs
     [[nodiscard]] CellStreamState cell_state(scene::GridCoord coord) const noexcept;
     [[nodiscard]] ecs::Entity cell_hlod_entity(scene::GridCoord coord) const noexcept;
@@ -216,6 +222,16 @@ private:
                                              AsyncCellPayload& payload,
                                              bool replenish_only = false);
     void unload_cell_entities(CellRuntime& cell) noexcept;
+    void touch_entity_assets(ecs::Entity e,
+                             uint64_t frame,
+                             float priority,
+                             float distance,
+                             bool visible) noexcept;
+    void touch_cell_assets(const CellRuntime& cell,
+                           uint64_t frame,
+                           float priority,
+                           float distance,
+                           bool visible) noexcept;
     void ensure_hlod_proxy(CellRuntime& cell);
     void destroy_hlod_proxy(CellRuntime& cell) noexcept;
     void collect_subtree_entities(ecs::Entity root, std::vector<ecs::Entity>& out) const;
@@ -245,6 +261,7 @@ private:
     std::vector<std::shared_ptr<PendingJob>> retired_jobs_;
 
     uint64_t next_generation_ = 1u;
+    uint64_t update_frame_ = 0ULL;
     WorldStreamerStats stats_{};
     std::string last_error_;
     bool initialized_ = false;

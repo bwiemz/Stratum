@@ -3059,7 +3059,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_memory", make_schema_prop("boolean", "Include MemoryTracker per-tag bytes (default true)"));
         p.set("include_scheduler", make_schema_prop("boolean", "Include ECS SystemScheduler DAG phases, parallel waves, access sets, and timings (default true)"));
         p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
-        defs.push_back({"runtime.inspect", "Inspect live ECS transforms/velocities/components, scheduler DAG, physics events, UI state, and MemoryTracker bytes", make_tool_schema(std::move(p))});
+        p.set("include_residency", make_schema_prop("boolean", "Include AssetResidencyManager budget, usage, eviction, reload, and thrash stats (default true)"));
+        defs.push_back({"runtime.inspect", "Inspect live ECS transforms/velocities/components, scheduler DAG, asset residency, physics events, UI state, and MemoryTracker bytes", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -3100,7 +3101,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
         p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
         p.set("export_chrome_trace_path", make_schema_prop("string", "Optional path to export Perfetto/Chrome Trace JSON (.json)"));
-        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
+        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, asset residency budgets/stats, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -3147,14 +3148,21 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("builtin_only", make_schema_prop("boolean", "Return only built-in core engine components (default false)"));
         defs.push_back({"schema.components", "Return declarative reflection metadata for built-in and loaded plugin ECS components (types, ranges, enums, flags, tooltips, defaults)", make_tool_schema(std::move(p))});
     }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("kind", make_schema_prop("string", "Optional asset kind filter: all | mesh | texture (default all)"));
+        p.set("state", make_schema_prop("string", "Optional residency state filter: all | Unloaded | Queued | Streaming | Resident | Pinned | Evicting (default all)"));
+        p.set("include_assets", make_schema_prop("boolean", "Include per-asset residency records array (default true)"));
+        defs.push_back({"asset.query", "Inspect AssetRegistry residency budgets, CPU/GPU byte usage, evictions, reloads, thrash warnings, and per-asset residency records", make_tool_schema(std::move(p))});
+    }
 
     return defs;
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 18> kTools = {
+    static constexpr std::array<std::string_view, 19> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
-        "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
+        "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
@@ -3192,6 +3200,7 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "scene.diff") return tool_scene_diff(a);
     if (tool_name == "scene.rollback") return tool_scene_rollback(a);
     if (tool_name == "asset.import") return tool_asset_import(a);
+    if (tool_name == "asset.query") return tool_asset_query(a);
     if (tool_name == "runtime.play") return tool_runtime_play(a);
     if (tool_name == "runtime.step") return tool_runtime_step(a);
     if (tool_name == "runtime.inspect") return tool_runtime_inspect(a);
@@ -4429,12 +4438,14 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
     bool include_memory = true;
     bool include_scheduler = true;
     bool include_scheduler_dot = false;
+    bool include_residency = true;
     (void)try_get_str(args.find("entity"), entity_filter);
     (void)try_get_bool(args.find("include_physics"), include_physics);
     (void)try_get_bool(args.find("include_ui"), include_ui);
     (void)try_get_bool(args.find("include_memory"), include_memory);
     (void)try_get_bool(args.find("include_scheduler"), include_scheduler);
     (void)try_get_bool(args.find("include_scheduler_dot"), include_scheduler_dot);
+    (void)try_get_bool(args.find("include_residency"), include_residency);
 
     const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
     const physics::PhysicsWorld& phys = play_.active ? play_.session.physics() : edit_physics_;
@@ -4674,6 +4685,36 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
 
     if (include_memory) {
         out.set("memory", memory_tracker_to_json());
+    }
+
+    if (include_residency) {
+        const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+        const assets::ResidencyStats rs = reg.residency_stats();
+        const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+        JsonValue rj = JsonValue::make_object();
+        rj.set("tracked_count", rs.tracked_count);
+        rj.set("resident_count", rs.resident_count);
+        rj.set("pinned_count", rs.pinned_count);
+        rj.set("queued_count", rs.queued_count);
+        rj.set("streaming_count", rs.streaming_count);
+        rj.set("unloaded_count", rs.unloaded_count);
+        rj.set("evicting_count", rs.evicting_count);
+        rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+        rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
+        rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
+        rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+        rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
+        rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
+        rj.set("evictions_total", rs.evictions_total);
+        rj.set("reloads_total", rs.reloads_total);
+        rj.set("budget_overrun_frames", rs.budget_overrun_frames);
+        rj.set("thrash_warnings", rs.thrash_warnings);
+        rj.set("current_frame", rs.current_frame);
+        rj.set("max_async_loads_in_flight", rcfg.max_async_loads_in_flight);
+        rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
+        rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
+        rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+        out.set("residency", std::move(rj));
     }
 
     {
@@ -5470,6 +5511,36 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
 
     out.set("memory", memory_tracker_to_json());
 
+    {
+        const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+        const assets::ResidencyStats rs = reg.residency_stats();
+        const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+        JsonValue rj = JsonValue::make_object();
+        rj.set("tracked_count", rs.tracked_count);
+        rj.set("resident_count", rs.resident_count);
+        rj.set("pinned_count", rs.pinned_count);
+        rj.set("queued_count", rs.queued_count);
+        rj.set("streaming_count", rs.streaming_count);
+        rj.set("unloaded_count", rs.unloaded_count);
+        rj.set("evicting_count", rs.evicting_count);
+        rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+        rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
+        rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
+        rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+        rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
+        rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
+        rj.set("evictions_total", rs.evictions_total);
+        rj.set("reloads_total", rs.reloads_total);
+        rj.set("budget_overrun_frames", rs.budget_overrun_frames);
+        rj.set("thrash_warnings", rs.thrash_warnings);
+        rj.set("current_frame", rs.current_frame);
+        rj.set("max_async_loads_in_flight", rcfg.max_async_loads_in_flight);
+        rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
+        rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
+        rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+        out.set("residency", std::move(rj));
+    }
+
     const platform::ProcessMemoryStats pm = platform::query_process_memory();
     JsonValue proc = JsonValue::make_object();
     proc.set("rss_bytes", pm.rss_bytes);
@@ -6061,6 +6132,102 @@ Result<JsonValue> AuthoringSession::tool_schema_components(const JsonValue& args
     out.set("builtin_count", builtin_count);
     out.set("plugin_count", plugin_count);
     out.set("components", std::move(arr));
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_asset_query(const JsonValue& args) {
+    std::string kind_filter = "all";
+    std::string state_filter = "all";
+    bool include_assets = true;
+
+    if (const auto* kv = args.find("kind")) {
+        if (!try_get_str(kv, kind_filter) ||
+            (kind_filter != "all" && kind_filter != "mesh" && kind_filter != "texture")) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'kind' (expected all|mesh|texture)"));
+        }
+    }
+    if (const auto* sv = args.find("state")) {
+        if (!try_get_str(sv, state_filter) ||
+            (state_filter != "all" && state_filter != "Unloaded" && state_filter != "Queued" &&
+             state_filter != "Streaming" && state_filter != "Resident" &&
+             state_filter != "Pinned" && state_filter != "Evicting")) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Invalid 'state' (expected all|Unloaded|Queued|Streaming|Resident|Pinned|Evicting)"));
+        }
+    }
+    if (const auto* iv = args.find("include_assets")) {
+        if (!try_get_bool(iv, include_assets)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'include_assets' (expected boolean)"));
+        }
+    }
+
+    const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+    const assets::ResidencyStats rs = reg.residency_stats();
+    const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+
+    JsonValue out = JsonValue::make_object();
+    out.set("mode", play_.active ? "play" : "edit");
+    out.set("mesh_count", static_cast<uint64_t>(reg.mesh_count()));
+    out.set("texture_count", static_cast<uint64_t>(reg.texture_count()));
+    out.set("tracked_bytes", reg.tracked_bytes());
+
+    JsonValue rj = JsonValue::make_object();
+    rj.set("tracked_count", rs.tracked_count);
+    rj.set("resident_count", rs.resident_count);
+    rj.set("pinned_count", rs.pinned_count);
+    rj.set("queued_count", rs.queued_count);
+    rj.set("streaming_count", rs.streaming_count);
+    rj.set("unloaded_count", rs.unloaded_count);
+    rj.set("evicting_count", rs.evicting_count);
+    rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+    rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
+    rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
+    rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+    rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
+    rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
+    rj.set("evictions_total", rs.evictions_total);
+    rj.set("reloads_total", rs.reloads_total);
+    rj.set("budget_overrun_frames", rs.budget_overrun_frames);
+    rj.set("thrash_warnings", rs.thrash_warnings);
+    rj.set("current_frame", rs.current_frame);
+    rj.set("max_async_loads_in_flight", rcfg.max_async_loads_in_flight);
+    rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
+    rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
+    rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+    out.set("residency", std::move(rj));
+
+    if (include_assets) {
+        JsonValue arr = JsonValue::make_array();
+        const auto recs = reg.residency_manager().all_records();
+        for (const assets::ResidencyRecord& rec : recs) {
+            const std::string_view kstr = assets::to_string(rec.kind);
+            const std::string_view sstr = assets::to_string(rec.state);
+            if (kind_filter != "all" && kstr != kind_filter) continue;
+            if (state_filter != "all" && sstr != state_filter) continue;
+
+            JsonValue aj = JsonValue::make_object();
+            aj.set("id", hex_u64(rec.asset_id));
+            aj.set("kind", std::string(kstr));
+            aj.set("state", std::string(sstr));
+            aj.set("uri", rec.source.uri);
+            aj.set("cpu_bytes", rec.cpu_bytes);
+            aj.set("gpu_bytes", rec.gpu_bytes);
+            aj.set("last_used_frame", rec.last_used_frame);
+            aj.set("priority", static_cast<double>(rec.priority));
+            aj.set("distance", static_cast<double>(rec.distance));
+            aj.set("visible", rec.visible);
+            aj.set("pin_count", rec.pin_count);
+            aj.set("evict_count", rec.evict_count);
+            aj.set("reload_count", rec.reload_count);
+            aj.set("restreamable", rec.source.restreamable);
+            arr.push_back(std::move(aj));
+        }
+        out.set("assets", std::move(arr));
+    }
+
     return out;
 }
 

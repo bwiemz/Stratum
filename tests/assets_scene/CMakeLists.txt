@@ -58,6 +58,18 @@ target_link_libraries(test_world_partition
 
 add_test(NAME test_world_partition COMMAND test_world_partition)
 
+add_executable(test_residency
+    test_residency.cpp
+)
+
+target_link_libraries(test_residency
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_scene
+)
+
+add_test(NAME test_residency COMMAND test_residency)
+
 add_executable(test_save_game
     test_save_game.cpp
 )

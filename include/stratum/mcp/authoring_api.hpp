@@ -265,6 +265,8 @@ public:
         return play_.active ? &play_.session : nullptr;
     }
     [[nodiscard]] const ecs::World& edit_world() const noexcept { return edit_world_; }
+    [[nodiscard]] assets::AssetRegistry& edit_assets() noexcept { return edit_assets_; }
+    [[nodiscard]] const assets::AssetRegistry& edit_assets() const noexcept { return edit_assets_; }
     [[nodiscard]] const physics::PhysicsWorld& edit_physics() const noexcept { return edit_physics_; }
     [[nodiscard]] const std::vector<UiWidgetSpec>& ui_specs() const noexcept { return ui_specs_; }
     [[nodiscard]] uint64_t compute_edit_state_hash() const noexcept {
@@ -327,6 +329,7 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_scene_diff(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_scene_rollback(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_asset_import(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_asset_query(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_play(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_step(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_inspect(const scene::JsonValue& args);

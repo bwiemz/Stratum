@@ -644,6 +644,10 @@ int main(int argc, char** argv) {
     uint32_t stream_loaded = 0u;
     uint32_t stream_hlod = 0u;
     uint64_t stream_migrations = 0ULL;
+    uint32_t residency_resident = 0u;
+    uint64_t residency_cpu_bytes = 0ULL;
+    uint64_t residency_evictions = 0ULL;
+    uint64_t residency_reloads = 0ULL;
     size_t custom_mats = 0u;
     uint32_t custom_mat_draws = 0u;
     size_t ai_agents = 0u;
@@ -2307,6 +2311,13 @@ int main(int argc, char** argv) {
                 stream_hlod = sst.hlod_cells;
                 stream_migrations = sst.total_migrations;
             }
+            {
+                const auto rstats = rt.assets().residency_stats();
+                residency_resident = std::max(residency_resident, rstats.resident_count);
+                residency_cpu_bytes = std::max(residency_cpu_bytes, rstats.cpu_used_bytes);
+                residency_evictions = std::max(residency_evictions, rstats.evictions_total);
+                residency_reloads = std::max(residency_reloads, rstats.reloads_total);
+            }
             if (rt.ai()) {
                 const auto ast = rt.ai()->stats();
                 ai_agents = std::max(ai_agents, ast.agent_count);
@@ -2530,6 +2541,13 @@ int main(int argc, char** argv) {
                 stream_hlod = sst.hlod_cells;
                 stream_migrations = sst.total_migrations;
             }
+            {
+                const auto rstats = rt.assets().residency_stats();
+                residency_resident = std::max(residency_resident, rstats.resident_count);
+                residency_cpu_bytes = std::max(residency_cpu_bytes, rstats.cpu_used_bytes);
+                residency_evictions = std::max(residency_evictions, rstats.evictions_total);
+                residency_reloads = std::max(residency_reloads, rstats.reloads_total);
+            }
             if (rt.ai()) {
                 const auto ast = rt.ai()->stats();
                 ai_agents = std::max(ai_agents, ast.agent_count);
@@ -2707,6 +2725,7 @@ int main(int argc, char** argv) {
         "crowd_agents=%u | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | ribbon_verts=%u | "
         "prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | terrain_chunks=%u | terrain_height=%.2f | "
         "foliage_layers=%u | foliage_instances=%u | stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | "
+        "res_assets=%u | res_cpu=%.2fMiB | res_ev=%llu | res_rel=%llu | "
         "custom_mats=%zu | custom_mat_draws=%u | ai_agents=%zu | ai_alerts=%zu | ai_stimuli=%llu | "
         "seq_cues=%u | seq_cam_restored=%s | plugins_loaded=%zu | plugin_ticks=%llu | plugin_bt_calls=%llu | "
         "plugin_score=%llu | ddgi=%s | ddgi_probes=%u | vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | "
@@ -2756,6 +2775,10 @@ int main(int argc, char** argv) {
         stream_loaded,
         stream_hlod,
         static_cast<unsigned long long>(stream_migrations),
+        residency_resident,
+        static_cast<double>(residency_cpu_bytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(residency_evictions),
+        static_cast<unsigned long long>(residency_reloads),
         custom_mats,
         custom_mat_draws,
         ai_agents,
@@ -2845,6 +2868,10 @@ int main(int argc, char** argv) {
         metrics.set("shader_dir", shader_dir_str);
         metrics.set("shader_dir_source", shader_dir_source);
         metrics.set("external_shaders_loaded", static_cast<uint64_t>(external_shaders_loaded));
+        metrics.set("residency_resident", residency_resident);
+        metrics.set("residency_cpu_bytes", residency_cpu_bytes);
+        metrics.set("residency_evictions", residency_evictions);
+        metrics.set("residency_reloads", residency_reloads);
         root.set("metrics", std::move(metrics));
 
         scene::JsonValue checks_arr = scene::JsonValue::make_array();

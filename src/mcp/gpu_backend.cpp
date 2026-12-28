@@ -408,6 +408,7 @@ public:
             if (prof_on) core::Profiler::end_frame();
         }
         (void)renderer.flush_and_readback_stats(last_stats);
+        renderer.sync_residency_gpu_usage(assets);
         const auto t1 = std::chrono::steady_clock::now();
 
         const rhi::VramStats vram = renderer.vram_stats();

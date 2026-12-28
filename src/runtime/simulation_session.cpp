@@ -1835,6 +1835,7 @@ Status SimulationSession::run_variable_update(float raw_dt,
 
     const double sim_time = clock_.sim_time();
     const uint64_t tick = clock_.fixed_tick();
+    assets_.set_residency_frame(std::max(clock_.render_frame(), tick));
 
     Status st = scheduler_.run_phase(ecs::SystemPhase::VariableUpdate,
                                      world_, raw_dt, job_system_.get(), sim_time, tick);
@@ -2231,7 +2232,8 @@ Status SimulationSession::seek_sequence(float time_sec, bool fire_cues) {
 Status SimulationSession::load_world_partition(const std::filesystem::path& manifest_path,
                                                const WorldStreamerConfig& config,
                                                StreamerCellObserver on_post_evict,
-                                               std::function<void(bool)> on_cell_loaded_post) {
+                                               std::function<void(bool)> on_cell_loaded_post,
+                                               assets::ResidencyEvictCallback on_residency_evict) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "SimulationSession not initialized"));
     }
@@ -2263,26 +2265,30 @@ Status SimulationSession::load_world_partition(const std::filesystem::path& mani
             }
         }
     }
-    return attach_world_partition(*mres, base_dir, config, std::move(on_post_evict), std::move(on_cell_loaded_post));
+    return attach_world_partition(*mres, base_dir, config, std::move(on_post_evict),
+                                  std::move(on_cell_loaded_post), std::move(on_residency_evict));
 }
 
 Status SimulationSession::attach_world_partition(const std::filesystem::path& manifest_path,
                                                  const WorldStreamerConfig& config,
                                                  StreamerCellObserver on_post_evict,
-                                                 std::function<void(bool)> on_cell_loaded_post) {
+                                                 std::function<void(bool)> on_cell_loaded_post,
+                                                 assets::ResidencyEvictCallback on_residency_evict) {
     auto mres = scene::load_world_partition(manifest_path);
     if (!mres) {
         return std::unexpected(mres.error());
     }
     return attach_world_partition(*mres, manifest_path.parent_path(), config,
-                                  std::move(on_post_evict), std::move(on_cell_loaded_post));
+                                  std::move(on_post_evict), std::move(on_cell_loaded_post),
+                                  std::move(on_residency_evict));
 }
 
 Status SimulationSession::attach_world_partition(const scene::WorldPartitionManifest& manifest,
                                                  const std::filesystem::path& base_dir,
                                                  const WorldStreamerConfig& config,
                                                  StreamerCellObserver on_post_evict,
-                                                 std::function<void(bool)> on_cell_loaded_post) {
+                                                 std::function<void(bool)> on_cell_loaded_post,
+                                                 assets::ResidencyEvictCallback on_residency_evict) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "SimulationSession not initialized"));
     }
@@ -2291,6 +2297,7 @@ Status SimulationSession::attach_world_partition(const scene::WorldPartitionMani
         job_system_ = std::make_unique<core::JobSystem>();
     }
     streamer_post_evict_observer_ = std::move(on_post_evict);
+    streamer_residency_evict_observer_ = std::move(on_residency_evict);
     streamer_cell_loaded_observer_ = std::move(on_cell_loaded_post);
 
     WorldStreamerCallbacks cbs{};
@@ -2542,6 +2549,11 @@ Status SimulationSession::attach_world_partition(const scene::WorldPartitionMani
             streamer_post_evict_observer_(reg);
         }
     };
+    cbs.on_residency_evict = [this](uint64_t asset_id, assets::AssetKind kind) {
+        if (streamer_residency_evict_observer_) {
+            streamer_residency_evict_observer_(asset_id, kind);
+        }
+    };
 
     auto next = std::make_unique<WorldStreamer>();
     if (auto st = next->init(manifest, base_dir, world_, assets_, &physics_,
@@ -2558,6 +2570,7 @@ void SimulationSession::detach_world_partition() noexcept {
         streamer_.reset();
     }
     streamer_post_evict_observer_ = nullptr;
+    streamer_residency_evict_observer_ = nullptr;
     streamer_cell_loaded_observer_ = nullptr;
 }
 

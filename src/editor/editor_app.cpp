@@ -1833,15 +1833,18 @@ assets::EvictionReport EditorApp::evict_unused_assets(uint32_t* out_evicted_gpu_
     scene::collect_world_asset_refs(runtime_.world(), keep_meshes, keep_textures);
 
     const assets::EvictionReport report = runtime_.assets().evict_unused(keep_meshes, keep_textures);
-    const uint32_t gpu_evicted = runtime_.renderer().evict_unused_textures(runtime_.assets());
+    const uint32_t gpu_evicted_tex = runtime_.renderer().evict_unused_textures(runtime_.assets());
+    const uint32_t gpu_evicted_mesh = runtime_.renderer().evict_unused_meshes(runtime_.assets());
+    runtime_.renderer().sync_residency_gpu_usage(runtime_.assets());
     if (out_evicted_gpu_textures) {
-        *out_evicted_gpu_textures = gpu_evicted;
+        *out_evicted_gpu_textures = gpu_evicted_tex;
     }
 
-    status_message_ = std::format("Evicted {}M/{}T ({} GPU, {} B)",
+    status_message_ = std::format("Evicted {}M/{}T ({} GPU T/{} M, {} B)",
                                   report.evicted_meshes,
                                   report.evicted_textures,
-                                  gpu_evicted,
+                                  gpu_evicted_tex,
+                                  gpu_evicted_mesh,
                                   static_cast<unsigned long long>(report.freed_bytes));
     return report;
 }
@@ -2733,7 +2736,38 @@ void EditorApp::build_asset_browser_ui() {
         (void)refresh_asset_browser();
     }
 
-    const float list_y = bar_y + 28.0f;
+    // Compact live Asset Residency telemetry strip (CPU/GPU budget, resident/pinned counts, evictions/thrash)
+    const assets::ResidencyStats res_stats = runtime_.assets().residency_stats();
+    const double res_cpu_mb = static_cast<double>(res_stats.cpu_used_bytes) / (1024.0 * 1024.0);
+    const double res_gpu_mb = static_cast<double>(res_stats.gpu_used_bytes) / (1024.0 * 1024.0);
+    const uint64_t cpu_cap = res_stats.cpu_hard_budget_bytes > 0ULL
+        ? res_stats.cpu_hard_budget_bytes : res_stats.cpu_soft_budget_bytes;
+    const uint64_t gpu_cap = res_stats.gpu_hard_budget_bytes > 0ULL
+        ? res_stats.gpu_hard_budget_bytes : res_stats.gpu_soft_budget_bytes;
+    const std::string cpu_cap_str = cpu_cap > 0ULL
+        ? std::format("{:.1f}M", static_cast<double>(cpu_cap) / (1024.0 * 1024.0))
+        : std::string("unlim");
+    const std::string gpu_cap_str = gpu_cap > 0ULL
+        ? std::format("{:.1f}M", static_cast<double>(gpu_cap) / (1024.0 * 1024.0))
+        : std::string("unlim");
+    const std::string res_line = std::format(
+        "Residency: {} res ({} pin) | CPU {:.2f}M/{} | GPU {:.2f}M/{} | Ev:{} Rel:{} Thr:{}",
+        res_stats.resident_count,
+        res_stats.pinned_count,
+        res_cpu_mb,
+        cpu_cap_str,
+        res_gpu_mb,
+        gpu_cap_str,
+        static_cast<unsigned long long>(res_stats.evictions_total),
+        static_cast<unsigned long long>(res_stats.reloads_total),
+        static_cast<unsigned long long>(res_stats.thrash_warnings));
+    ui_.add_text(r.x + 8.0f, bar_y + 25.0f, res_line,
+                 res_stats.thrash_warnings > 0ULL
+                     ? pack_rgba(245, 185, 85, 255)
+                     : pack_rgba(155, 220, 200, 255),
+                 1.0f);
+
+    const float list_y = bar_y + 42.0f;
     const float list_h = std::max(24.0f, (r.y + r.h) - list_y - 6.0f);
     const auto items = filtered_assets();
 
@@ -2935,7 +2969,7 @@ void EditorApp::build_profiler_overlay_ui() {
 
     const UiRect vp = viewport_rect();
     const float pw = std::min(430.0f, std::max(240.0f, vp.w - 16.0f));
-    const float ph = std::min(386.0f, std::max(216.0f, vp.h - 16.0f));
+    const float ph = std::min(414.0f, std::max(236.0f, vp.h - 16.0f));
     const float px = vp.x + std::max(8.0f, vp.w - pw - 8.0f);
     const float py = vp.y + 8.0f;
 
@@ -2994,7 +3028,7 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.add_text(inner_x, y, "CPU Zones (Inc / Self / Calls)", pack_rgba(245, 220, 125, 255), 1.0f);
     y += 14.0f;
     const size_t max_cpu_rows = std::min<size_t>(snap.cpu_zones.size(), 5u);
-    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 96.0f); ++i) {
+    for (size_t i = 0u; i < max_cpu_rows && (y + 13.0f) < (py + ph - 114.0f); ++i) {
         const auto& z = snap.cpu_zones[i];
         char row[128]{};
         std::snprintf(row, sizeof(row), "%-24.24s %5.2f / %5.2fms (%llu)",
@@ -3013,7 +3047,7 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.add_text(inner_x, y, "GPU Passes (Vulkan Timestamps)", pack_rgba(125, 225, 255, 255), 1.0f);
     y += 14.0f;
     const size_t max_gpu_rows = std::min<size_t>(snap.gpu_passes.size(), 4u);
-    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 48.0f); ++i) {
+    for (size_t i = 0u; i < max_gpu_rows && (y + 13.0f) < (py + ph - 66.0f); ++i) {
         const auto& gp = snap.gpu_passes[i];
         const float frac = std::clamp(static_cast<float>(gp.avg_ms) / 4.0f, 0.02f, 1.0f);
         ui_.add_rect_filled(inner_x, y, inner_w * 0.45f * frac, 11.0f, pack_rgba(45, 125, 195, 120));
@@ -3036,7 +3070,7 @@ void EditorApp::build_profiler_overlay_ui() {
     }
     y += 4.0f;
 
-    // 4. MemoryTracker + VRAM + Process RSS
+    // 4. MemoryTracker + VRAM + Process RSS + Asset Residency
     const rhi::VramStats vram = runtime_.renderer().is_initialized()
         ? runtime_.renderer().vram_stats()
         : rhi::VramStats{};
@@ -3047,7 +3081,36 @@ void EditorApp::build_profiler_overlay_ui() {
     char mem_buf[128]{};
     std::snprintf(mem_buf, sizeof(mem_buf), "Mem: Tracked %.2fMB | VRAM %.1fMB | RSS %.1fMB",
                   live_mb, vram_mb, rss_mb);
-    ui_.add_text(inner_x, std::min(y, py + ph - 32.0f), mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
+    ui_.add_text(inner_x, py + ph - 46.0f, mem_buf, pack_rgba(165, 245, 195, 255), 1.0f);
+
+    const assets::ResidencyStats rstats = runtime_.assets().residency_stats();
+    const double r_cpu_mb = static_cast<double>(rstats.cpu_used_bytes) / (1024.0 * 1024.0);
+    const double r_gpu_mb = static_cast<double>(rstats.gpu_used_bytes) / (1024.0 * 1024.0);
+    const uint64_t r_cpu_lim = rstats.cpu_hard_budget_bytes > 0ULL
+        ? rstats.cpu_hard_budget_bytes : rstats.cpu_soft_budget_bytes;
+    const uint64_t r_gpu_lim = rstats.gpu_hard_budget_bytes > 0ULL
+        ? rstats.gpu_hard_budget_bytes : rstats.gpu_soft_budget_bytes;
+    const std::string r_cpu_lim_s = r_cpu_lim > 0ULL
+        ? std::format("{:.1f}M", static_cast<double>(r_cpu_lim) / (1024.0 * 1024.0))
+        : std::string("inf");
+    const std::string r_gpu_lim_s = r_gpu_lim > 0ULL
+        ? std::format("{:.1f}M", static_cast<double>(r_gpu_lim) / (1024.0 * 1024.0))
+        : std::string("inf");
+    const std::string res_buf = std::format(
+        "Res: {}({}p) C:{:.1f}M/{} G:{:.1f}M/{} Ev:{} Th:{}",
+        rstats.resident_count,
+        rstats.pinned_count,
+        r_cpu_mb,
+        r_cpu_lim_s,
+        r_gpu_mb,
+        r_gpu_lim_s,
+        static_cast<unsigned long long>(rstats.evictions_total),
+        static_cast<unsigned long long>(rstats.thrash_warnings));
+    ui_.add_text(inner_x, py + ph - 32.0f, res_buf,
+                 rstats.thrash_warnings > 0ULL
+                     ? pack_rgba(245, 185, 85, 255)
+                     : pack_rgba(160, 225, 240, 255),
+                 1.0f);
 
     static constexpr const char* kTagNames[] = {
         "Core", "ECS", "Render", "Phys", "Assets", "Scene", "Temp", "Anim",
@@ -3066,7 +3129,7 @@ void EditorApp::build_profiler_overlay_ui() {
             tag_summary += tb;
         }
     }
-    ui_.add_text(inner_x, std::min(y + 14.0f, py + ph - 18.0f), tag_summary, pack_rgba(150, 175, 200, 255), 1.0f);
+    ui_.add_text(inner_x, py + ph - 18.0f, tag_summary, pack_rgba(150, 175, 200, 255), 1.0f);
 
     ui_.end_panel();
 }

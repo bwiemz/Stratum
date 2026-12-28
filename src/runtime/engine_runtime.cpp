@@ -651,6 +651,7 @@ Status EngineRuntime::load_world_partition(const std::filesystem::path& manifest
         (void)sim_.assets().evict_unused(empty_ids, empty_ids);
         if (renderer_.is_initialized()) {
             (void)renderer_.evict_unused_textures(sim_.assets());
+            (void)renderer_.evict_unused_meshes(sim_.assets());
         }
         sim_.ensure_owned_asset_database(base_dir);
         if (config_.enable_audio && !sim_.audio()) {
@@ -683,7 +684,13 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
     }
     auto on_post_evict = [this](const assets::AssetRegistry& reg) {
         if (renderer_.is_initialized()) {
-            (void)renderer_.evict_unused_textures(reg);
+            (void)renderer_.defer_evict_unused_textures(reg);
+            (void)renderer_.defer_evict_unused_meshes(reg);
+        }
+    };
+    auto on_residency_evict = [this](uint64_t asset_id, assets::AssetKind kind) {
+        if (renderer_.is_initialized()) {
+            renderer_.defer_evict_asset(asset_id, kind);
         }
     };
     auto on_cell_loaded_post = [this](bool bound_any_skeleton) {
@@ -707,7 +714,8 @@ Status EngineRuntime::attach_world_partition(const scene::WorldPartitionManifest
         }
     };
     return sim_.attach_world_partition(
-        manifest, base_dir, config, std::move(on_post_evict), std::move(on_cell_loaded_post));
+        manifest, base_dir, config, std::move(on_post_evict),
+        std::move(on_cell_loaded_post), std::move(on_residency_evict));
 }
 
 void EngineRuntime::detach_world_partition() noexcept {
@@ -1232,8 +1240,35 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 return std::unexpected(rres.error());
             }
             stats = *rres;
-        } else if (config_.defer_input_begin_frame) {
-            sim_.input().begin_frame();
+            renderer_.sync_residency_gpu_usage(sim_.assets());
+            if (sim_.assets().residency_budget().has_any_budget()) {
+                std::unordered_set<uint64_t> keep_meshes;
+                std::unordered_set<uint64_t> keep_textures;
+                scene::collect_world_asset_refs(sim_.world(), keep_meshes, keep_textures);
+                const uint64_t res_frame = std::max(
+                    renderer_.frame_index(), sim_.assets().residency_manager().current_frame());
+                (void)sim_.assets().enforce_residency_budget(
+                    res_frame,
+                    keep_meshes,
+                    keep_textures,
+                    [this](uint64_t asset_id, assets::AssetKind kind) {
+                        if (renderer_.is_initialized()) {
+                            renderer_.defer_evict_asset(asset_id, kind);
+                        }
+                    });
+            }
+        } else {
+            if (config_.defer_input_begin_frame) {
+                sim_.input().begin_frame();
+            }
+            if (sim_.assets().residency_budget().has_any_budget()) {
+                std::unordered_set<uint64_t> keep_meshes;
+                std::unordered_set<uint64_t> keep_textures;
+                scene::collect_world_asset_refs(sim_.world(), keep_meshes, keep_textures);
+                const uint64_t res_frame = std::max(
+                    sim_.clock().render_frame(), sim_.assets().residency_manager().current_frame());
+                (void)sim_.assets().enforce_residency_budget(res_frame, keep_meshes, keep_textures);
+            }
         }
 
         if (profiling_frame) {
@@ -1242,6 +1277,13 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 core::Profiler::record_counter("particles_alive",
                                                static_cast<double>(sim_.particles().stats().particles_alive));
             }
+            const assets::ResidencyStats rstats = sim_.assets().residency_stats();
+            core::Profiler::record_counter("residency_cpu_mb",
+                                           static_cast<double>(rstats.cpu_used_bytes) / (1024.0 * 1024.0));
+            core::Profiler::record_counter("residency_gpu_mb",
+                                           static_cast<double>(rstats.gpu_used_bytes) / (1024.0 * 1024.0));
+            core::Profiler::record_counter("residency_evictions",
+                                           static_cast<double>(rstats.evictions_total));
         }
 
         last_stats_ = stats;

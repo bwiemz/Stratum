@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/meshlet.hpp"
+#include "stratum/assets/residency_manager.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
@@ -116,9 +117,44 @@ public:
     [[nodiscard]] Result<uint64_t> async_result(AsyncLoadHandle handle) const;
     [[nodiscard]] size_t pending_async_count() const noexcept;
 
-    // Evicts all unreferenced meshes & textures not present in `keep_*_ids` and with ref_count == 0.
+    // Evicts all unreferenced, unpinned meshes & textures not present in `keep_*_ids` and with ref_count == 0.
     EvictionReport evict_unused(const std::unordered_set<uint64_t>& keep_mesh_ids,
                                 const std::unordered_set<uint64_t>& keep_texture_ids) noexcept;
+
+    // Rank 13 Asset Residency Management & Streaming Budgets
+    void set_residency_budget(const ResidencyBudgetConfig& config) noexcept;
+    [[nodiscard]] ResidencyBudgetConfig residency_budget() const noexcept;
+    void set_residency_frame(uint64_t frame) noexcept;
+    void pin_asset(uint64_t id, std::optional<AssetKind> kind = std::nullopt);
+    void unpin_asset(uint64_t id, std::optional<AssetKind> kind = std::nullopt);
+    [[nodiscard]] bool is_asset_pinned(uint64_t id, std::optional<AssetKind> kind = std::nullopt) const noexcept;
+    void touch_asset(uint64_t id,
+                     uint64_t frame,
+                     float priority = 1.0f,
+                     float distance = 0.0f,
+                     bool visible = true,
+                     std::optional<AssetKind> kind = std::nullopt);
+    void set_asset_gpu_bytes(uint64_t id, AssetKind kind, uint64_t gpu_bytes);
+
+    [[nodiscard]] ResidencyEnforceResult enforce_residency_budget(
+        uint64_t frame,
+        const std::unordered_set<uint64_t>& active_mesh_refs,
+        const std::unordered_set<uint64_t>& active_texture_refs,
+        const ResidencyEvictCallback& on_evict_cb = {});
+
+    [[nodiscard]] ResidencyEnforceResult enforce_residency_budget(
+        uint64_t frame,
+        const std::unordered_set<uint64_t>& active_refs,
+        const ResidencyEvictCallback& on_evict_cb = {});
+
+    // Seamlessly re-streams an evicted mesh/texture using its preserved AssetSourceDesc.
+    [[nodiscard]] Result<uint64_t> ensure_mesh_resident(uint64_t id);
+    [[nodiscard]] Result<uint64_t> ensure_texture_resident(uint64_t id);
+
+    [[nodiscard]] ResidencyStats residency_stats() const noexcept;
+    [[nodiscard]] std::optional<ResidencyRecord> residency_record(uint64_t id, AssetKind kind) const;
+    [[nodiscard]] const AssetResidencyManager& residency_manager() const noexcept { return *residency_; }
+    [[nodiscard]] AssetResidencyManager& residency_manager() noexcept { return *residency_; }
 
     void clear() noexcept;
 
@@ -140,6 +176,9 @@ private:
 
     struct AsyncState;
 
+    uint64_t register_mesh_internal(std::string_view uri, MeshData mesh, const AssetSourceDesc* source);
+    uint64_t register_texture_internal(std::string_view uri, TextureData texture, const AssetSourceDesc* source);
+    void dispatch_queued_async_loads(core::JobSystem* fallback_jobs = nullptr);
     void drain_async_state() noexcept;
 
     const AssetDatabase* asset_db_ = nullptr;
@@ -149,6 +188,7 @@ private:
     std::unordered_map<std::string, uint64_t> tex_uri_to_id_;
     uint64_t total_tracked_bytes_ = 0;
 
+    std::shared_ptr<AssetResidencyManager> residency_;
     std::shared_ptr<AsyncState> async_;
 };
 

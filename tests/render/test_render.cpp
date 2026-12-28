@@ -7345,6 +7345,353 @@ STRATUM_TEST(Rank35_MultiBackendRhi_VulkanOpenGLSoftwareParityAndCrossCompile) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank13_gpu_residency_tight_budget_deferred_eviction_and_restream) {
+    TempDirGuard tmp("render_rank13_residency");
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    const char* req_env = std::getenv("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool env_requires_val = req_env != nullptr && std::string_view(req_env) == "1";
+    const char* sync_env = std::getenv("STRATUM_VK_SYNC_VALIDATION");
+    const bool env_requires_sync = sync_env != nullptr && std::string_view(sync_env) == "1";
+
+    // Generate 8 distinct ~4 MiB mesh+texture asset pairs on disk (32 MiB total) + 1 pinned 1 MiB hero pair
+    constexpr uint32_t kPairs = 8u;
+    std::vector<std::filesystem::path> mesh_paths(kPairs);
+    std::vector<std::filesystem::path> tex_paths(kPairs);
+
+    for (uint32_t i = 0; i < kPairs; ++i) {
+        mesh_paths[i] = tmp.path / ("pair_mesh_" + std::to_string(i) + ".stmesh");
+        tex_paths[i] = tmp.path / ("pair_tex_" + std::to_string(i) + ".sttex");
+
+        assets::MeshData md = assets::make_plane_mesh(2.5f, 206u); // ~2.0 MiB
+        for (size_t v = 0; v < md.vertices.size(); v += 128u) {
+            md.vertices[v].pos[1] += 0.02f * static_cast<float>(i);
+        }
+        assets::compute_mesh_bounds(md);
+        STRATUM_EXPECT_TRUE(assets::save_stmesh(mesh_paths[i], md).has_value());
+
+        assets::TextureData td{};
+        td.width = 1024u;
+        td.height = 512u; // Exact 2.0 MiB RGBA8
+        td.mip_levels = 1u;
+        td.srgb = true;
+        td.format = assets::TextureFormat::RGBA8;
+        td.rgba8.resize(static_cast<size_t>(td.width) * td.height * 4u);
+        for (uint32_t y = 0; y < td.height; ++y) {
+            for (uint32_t x = 0; x < td.width; ++x) {
+                const size_t o = (static_cast<size_t>(y) * td.width + x) * 4u;
+                td.rgba8[o + 0] = static_cast<uint8_t>((40u + i * 28u + (x & 63u)) & 0xFFu);
+                td.rgba8[o + 1] = static_cast<uint8_t>((220u - i * 22u + (y & 63u)) & 0xFFu);
+                td.rgba8[o + 2] = static_cast<uint8_t>((90u + ((x ^ y) & 127u)) & 0xFFu);
+                td.rgba8[o + 3] = 255u;
+            }
+        }
+        STRATUM_EXPECT_TRUE(assets::save_sttex(tex_paths[i], td).has_value());
+    }
+
+    const std::filesystem::path hero_tex_path = tmp.path / "pinned_hero.sttex";
+    {
+        assets::TextureData htd{};
+        htd.width = 512u;
+        htd.height = 512u; // Exact 1.0 MiB RGBA8
+        htd.mip_levels = 1u;
+        htd.srgb = true;
+        htd.format = assets::TextureFormat::RGBA8;
+        htd.rgba8.assign(512u * 512u * 4u, 220u);
+        STRATUM_EXPECT_TRUE(assets::save_sttex(hero_tex_path, htd).has_value());
+    }
+
+    {
+        ecs::World world;
+        assets::AssetRegistry reg;
+
+        // Configure tight 8 MiB hard budget (6 MiB soft) for BOTH CPU and GPU!
+        assets::ResidencyBudgetConfig bcfg{};
+        bcfg.cpu_soft_budget_bytes = 6ULL * kMiB;
+        bcfg.cpu_hard_budget_bytes = 8ULL * kMiB;
+        bcfg.gpu_soft_budget_bytes = 6ULL * kMiB;
+        bcfg.gpu_hard_budget_bytes = 8ULL * kMiB;
+        bcfg.max_evictions_per_frame = 4u;
+        bcfg.min_frames_before_evict = 1u;
+        bcfg.thrash_window_frames = 10u;
+        reg.set_residency_budget(bcfg);
+
+        auto cube_id = reg.load_mesh("proc://cube");
+        auto hero_tex_id = reg.load_texture(hero_tex_path.string(), {}, true);
+        STRATUM_EXPECT_TRUE(cube_id && hero_tex_id);
+        reg.pin_asset(*cube_id, assets::AssetKind::Mesh);
+        reg.pin_asset(*hero_tex_id, assets::AssetKind::Texture);
+
+        // Camera + Sun + Pinned Hero entity + Streaming Cell entity
+        ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent cam_tf{};
+        cam_tf.position = {0.0f, 3.0f, 6.5f};
+        cam_tf.rotation = make_look_at_quat(cam_tf.position, {0.0f, 0.3f, 0.0f});
+        world.add_component(cam, cam_tf);
+        world.add_component(cam, ecs::CameraComponent{});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{});
+
+        ecs::Entity hero = world.create_entity();
+        ecs::TransformComponent htf{};
+        htf.position = {-2.0f, 0.6f, 0.0f};
+        world.add_component(hero, htf);
+        ecs::MeshRendererComponent hmr{};
+        hmr.mesh_asset_id = *cube_id;
+        world.add_component(hero, hmr);
+        ecs::MaterialComponent hmat{};
+        hmat.albedo_tex_id = *hero_tex_id;
+        world.add_component(hero, hmat);
+
+        ecs::Entity stream_ent = world.create_entity();
+        ecs::TransformComponent stf{};
+        stf.position = {1.2f, 0.0f, 0.0f};
+        world.add_component(stream_ent, stf);
+        ecs::MeshRendererComponent smr{};
+        world.add_component(stream_ent, smr);
+        ecs::MaterialComponent smat{};
+        world.add_component(stream_ent, smat);
+
+        render::RendererConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.width = 320u;
+        rcfg.height = 240u;
+        rcfg.enable_bindless_textures = true;
+        rcfg.enable_validation = env_requires_val;
+        rcfg.enable_sync_validation = env_requires_sync;
+
+        render::Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+        // Capture baseline VRAM after first frame with just pinned hero
+        ecs::propagate_transforms(world);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        render::FrameStats base_fstats{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(base_fstats).has_value());
+        const uint64_t baseline_vram = renderer.vram_stats().tracked_used_bytes;
+
+        uint64_t pair0_mesh_id = 0ULL;
+        uint64_t pair0_tex_id = 0ULL;
+        bool saw_deferred_pending = false;
+        uint64_t peak_vram_delta = 0ULL;
+        uint64_t frame_num = 1ULL;
+
+        for (uint32_t i = 0; i < kPairs; ++i) {
+            auto mid = reg.load_mesh(mesh_paths[i].string());
+            auto tid = reg.load_texture(tex_paths[i].string(), {}, true);
+            STRATUM_EXPECT_TRUE(mid && tid);
+            if (i == 0u) {
+                pair0_mesh_id = *mid;
+                pair0_tex_id = *tid;
+            }
+
+            world.get<ecs::MeshRendererComponent>(stream_ent)->mesh_asset_id = *mid;
+            world.get<ecs::MaterialComponent>(stream_ent)->albedo_tex_id = *tid;
+            reg.touch_asset(*mid, frame_num, 2.0f, 1.0f, true, assets::AssetKind::Mesh);
+            reg.touch_asset(*tid, frame_num, 2.0f, 1.0f, true, assets::AssetKind::Texture);
+
+            // Render 3 frames per step so kMaxFramesInFlight=2 overlap & deferred evictions retire cleanly!
+            for (uint32_t f = 0; f < 3u; ++f) {
+                ++frame_num;
+                STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+                renderer.sync_residency_gpu_usage(reg);
+
+                std::unordered_set<uint64_t> active_meshes = {*cube_id, *mid};
+                std::unordered_set<uint64_t> active_textures = {*hero_tex_id, *tid};
+                const auto enf = reg.enforce_residency_budget(
+                    frame_num,
+                    active_meshes,
+                    active_textures,
+                    [&](uint64_t ev_id, assets::AssetKind ev_kind) {
+                        renderer.defer_evict_asset(ev_id, ev_kind);
+                    });
+                if ((enf.evicted_meshes > 0u || enf.evicted_textures > 0u) &&
+                    renderer.pending_deferred_eviction_count() > 0u) {
+                    saw_deferred_pending = true;
+                }
+            }
+
+            const assets::ResidencyStats rs = reg.residency_stats();
+            STRATUM_EXPECT_TRUE(rs.cpu_used_bytes <= 8ULL * kMiB);
+            STRATUM_EXPECT_TRUE(rs.gpu_used_bytes <= 8ULL * kMiB);
+            STRATUM_EXPECT_NE(reg.get_mesh(*cube_id), nullptr);
+            STRATUM_EXPECT_NE(reg.get_texture(*hero_tex_id), nullptr);
+            STRATUM_EXPECT_TRUE(renderer.texture_bindless_slot(*hero_tex_id).has_value());
+
+            const uint64_t cur_vram = renderer.vram_stats().tracked_used_bytes;
+            if (cur_vram > baseline_vram) {
+                peak_vram_delta = std::max(peak_vram_delta, cur_vram - baseline_vram);
+            }
+        }
+
+        // Flush remaining frames so all deferred GPU evictions finish retiring cleanly
+        for (uint32_t f = 0; f < 4u; ++f) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        }
+        render::FrameStats post_ev_stats{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(post_ev_stats).has_value());
+        STRATUM_EXPECT_EQ(renderer.pending_deferred_eviction_count(), 0u);
+        STRATUM_EXPECT_TRUE(saw_deferred_pending);
+        STRATUM_EXPECT_TRUE(reg.residency_stats().evictions_total >= 12ULL);
+
+        // Actual Vulkan VRAM growth above baseline MUST be tightly bounded (well below the 32 MiB dataset!)
+        const uint64_t final_vram_delta = (renderer.vram_stats().tracked_used_bytes > baseline_vram)
+            ? (renderer.vram_stats().tracked_used_bytes - baseline_vram) : 0ULL;
+        STRATUM_EXPECT_TRUE(final_vram_delta <= 12ULL * kMiB);
+        STRATUM_EXPECT_TRUE(peak_vram_delta < 24ULL * kMiB);
+
+        // Pair 0 was evicted -> seamlessly re-stream on demand, re-upload to Vulkan, and re-render to PPM!
+        STRATUM_EXPECT_EQ(reg.get_mesh(pair0_mesh_id), nullptr);
+        STRATUM_EXPECT_EQ(reg.get_texture(pair0_tex_id), nullptr);
+        auto rm0 = reg.ensure_mesh_resident(pair0_mesh_id);
+        auto rt0 = reg.ensure_texture_resident(pair0_tex_id);
+        STRATUM_EXPECT_TRUE(rm0 && rt0);
+        STRATUM_EXPECT_EQ(*rm0, pair0_mesh_id);
+        STRATUM_EXPECT_EQ(*rt0, pair0_tex_id);
+        STRATUM_EXPECT_TRUE(reg.residency_stats().reloads_total >= 2ULL);
+
+        world.get<ecs::MeshRendererComponent>(stream_ent)->mesh_asset_id = pair0_mesh_id;
+        world.get<ecs::MaterialComponent>(stream_ent)->albedo_tex_id = pair0_tex_id;
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        const auto ppm_restream = tmp.path / "rank13_restream.ppm";
+        STRATUM_EXPECT_TRUE(renderer.dump_ppm(ppm_restream).has_value());
+        (void)read_ppm_verify_nonuniform(ppm_restream, 320u, 240u);
+
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank13_gpu_continuous_1mesh_per_frame_streaming_no_compaction_starvation) {
+    TempDirGuard tmp("render_rank13_continuous");
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    const char* req_env = std::getenv("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool env_requires_val = req_env != nullptr && std::string_view(req_env) == "1";
+    const char* sync_env = std::getenv("STRATUM_VK_SYNC_VALIDATION");
+    const bool env_requires_sync = sync_env != nullptr && std::string_view(sync_env) == "1";
+
+    // Build 16 distinct ~2 MiB meshes (32 MiB total) streamed continuously at 1 mesh/frame under 8 MiB GPU budget!
+    constexpr uint32_t kMeshes = 16u;
+    std::vector<std::filesystem::path> mesh_paths(kMeshes);
+    for (uint32_t i = 0; i < kMeshes; ++i) {
+        mesh_paths[i] = tmp.path / ("cont_mesh_" + std::to_string(i) + ".stmesh");
+        assets::MeshData md = assets::make_plane_mesh(2.5f, 206u); // ~2.0 MiB
+        for (size_t v = 0; v < md.vertices.size(); v += 128u) {
+            md.vertices[v].pos[1] += 0.015f * static_cast<float>(i);
+        }
+        assets::compute_mesh_bounds(md);
+        STRATUM_EXPECT_TRUE(assets::save_stmesh(mesh_paths[i], md).has_value());
+    }
+
+    {
+        ecs::World world;
+        assets::AssetRegistry reg;
+
+        assets::ResidencyBudgetConfig bcfg{};
+        bcfg.cpu_soft_budget_bytes = 6ULL * kMiB;
+        bcfg.cpu_hard_budget_bytes = 8ULL * kMiB;
+        bcfg.gpu_soft_budget_bytes = 6ULL * kMiB;
+        bcfg.gpu_hard_budget_bytes = 8ULL * kMiB;
+        bcfg.max_evictions_per_frame = 4u;
+        bcfg.min_frames_before_evict = 0u;
+        reg.set_residency_budget(bcfg);
+
+        ecs::Entity cam = world.create_entity();
+        ecs::TransformComponent cam_tf{};
+        cam_tf.position = {0.0f, 3.0f, 6.5f};
+        cam_tf.rotation = make_look_at_quat(cam_tf.position, {0.0f, 0.3f, 0.0f});
+        world.add_component(cam, cam_tf);
+        world.add_component(cam, ecs::CameraComponent{});
+
+        ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{});
+
+        ecs::Entity stream_ent = world.create_entity();
+        world.add_component(stream_ent, ecs::TransformComponent{});
+        world.add_component(stream_ent, ecs::MeshRendererComponent{});
+        world.add_component(stream_ent, ecs::MaterialComponent{});
+
+        render::RendererConfig rcfg{};
+        rcfg.headless = true;
+        rcfg.width = 320u;
+        rcfg.height = 240u;
+        rcfg.enable_bindless_textures = true;
+        rcfg.enable_validation = env_requires_val;
+        rcfg.enable_sync_validation = env_requires_sync;
+
+        render::Renderer renderer;
+        STRATUM_EXPECT_TRUE(renderer.init(rcfg).has_value());
+
+        ecs::propagate_transforms(world);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        render::FrameStats base_fs{};
+        STRATUM_EXPECT_TRUE(renderer.flush_and_readback_stats(base_fs).has_value());
+        const uint64_t baseline_vram = renderer.vram_stats().tracked_used_bytes;
+
+        uint64_t peak_gpu_asset_bytes = 0ULL;
+        uint64_t peak_vram_delta = 0ULL;
+        for (uint32_t i = 0; i < kMeshes; ++i) {
+            const uint64_t frame_num = static_cast<uint64_t>(i + 1u);
+            auto mid = reg.load_mesh(mesh_paths[i].string());
+            STRATUM_EXPECT_TRUE(mid.has_value());
+            world.get<ecs::MeshRendererComponent>(stream_ent)->mesh_asset_id = *mid;
+            reg.touch_asset(*mid, frame_num, 2.0f, 1.0f, true, assets::AssetKind::Mesh);
+
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+            renderer.sync_residency_gpu_usage(reg);
+
+            const std::unordered_set<uint64_t> active_meshes = {*mid};
+            const std::unordered_set<uint64_t> active_tex{};
+            (void)reg.enforce_residency_budget(
+                frame_num,
+                active_meshes,
+                active_tex,
+                [&](uint64_t ev_id, assets::AssetKind ev_kind) {
+                    renderer.defer_evict_asset(ev_id, ev_kind);
+                });
+
+            peak_gpu_asset_bytes = std::max(peak_gpu_asset_bytes, renderer.gpu_asset_memory_bytes());
+            const uint64_t cur_vram = renderer.vram_stats().tracked_used_bytes;
+            if (cur_vram > baseline_vram) {
+                peak_vram_delta = std::max(peak_vram_delta, cur_vram - baseline_vram);
+            }
+            const assets::ResidencyStats rs = reg.residency_stats();
+            STRATUM_EXPECT_TRUE(rs.cpu_used_bytes <= 8ULL * kMiB);
+            STRATUM_EXPECT_TRUE(rs.gpu_used_bytes <= 8ULL * kMiB);
+        }
+
+        // Compaction MUST NOT starve during 1-mesh/frame continuous streaming!
+        // Peak GPU asset memory & VRAM delta MUST stay tightly bounded (far below the 32 MiB dataset!)
+        STRATUM_EXPECT_TRUE(peak_gpu_asset_bytes <= 18ULL * kMiB);
+        STRATUM_EXPECT_TRUE(peak_vram_delta <= 18ULL * kMiB);
+        STRATUM_EXPECT_TRUE(renderer.gpu_asset_memory_bytes() <= 16ULL * kMiB);
+        STRATUM_EXPECT_TRUE(reg.residency_stats().evictions_total >= 12ULL);
+
+        // Render settle frames so deferred evictions complete naturally without wait_all
+        for (uint32_t s = 0; s < 5u; ++s) {
+            STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
+        }
+        STRATUM_EXPECT_EQ(renderer.pending_deferred_eviction_count(), 0u);
+        STRATUM_EXPECT_TRUE(renderer.gpu_asset_memory_bytes() <= 8ULL * kMiB);
+
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+
+        renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

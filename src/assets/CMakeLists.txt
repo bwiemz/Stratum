@@ -9,6 +9,7 @@ add_library(stratum_assets STATIC
     virtual_texture.cpp
     texture.cpp
     texture_compress.cpp
+    residency_manager.cpp
     asset_registry.cpp
 )
 

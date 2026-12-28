@@ -642,6 +642,22 @@ Status Renderer::create_default_textures() {
 }
 
 void Renderer::destroy_textures() noexcept {
+    for (DeferredTextureEviction& de : deferred_texture_evictions_) {
+        if (de.image.is_valid()) {
+            ctx_.destroy_image(de.image);
+        }
+    }
+    deferred_texture_evictions_.clear();
+    for (DeferredBufferEviction& db : deferred_buffer_evictions_) {
+        if (db.buffer.is_valid()) {
+            ctx_.destroy_buffer(db.buffer);
+        }
+    }
+    deferred_buffer_evictions_.clear();
+    deferred_mesh_evict_ids_.clear();
+    deferred_mesh_compact_pending_ = false;
+    deferred_mesh_compact_at_frame_ = 0ULL;
+
     for (BindlessTextureSlot& slot : bindless_slots_) {
         if (slot.occupied) {
             ctx_.destroy_image(slot.image);
@@ -4694,6 +4710,14 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
         (meshlet_count > gpu_meshlet_capacity_);
     if (needs_grow && initialized_ && ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
         ctx_.vk().device_wait_idle(ctx_.device());
+        // GPU is now completely idle: reclaim any previously deferred mesh pool buffers
+        // immediately so buffer growth never stacks old + new VRAM slabs simultaneously.
+        for (DeferredBufferEviction& db : deferred_buffer_evictions_) {
+            if (db.buffer.is_valid()) {
+                ctx_.destroy_buffer(db.buffer);
+            }
+        }
+        deferred_buffer_evictions_.clear();
     }
 
     const VkBufferUsageFlags rt_build_input_flags = ctx_.has_acceleration_structure()
@@ -4702,8 +4726,17 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
         : 0u;
 
+    auto compute_grow_cap = [](size_t requested, size_t current, size_t max_linear_step) noexcept -> size_t {
+        if (current == 0u) {
+            return requested;
+        }
+        // Double while small, cap overhead at +25% once pools are multi-MiB
+        const size_t step = (current < max_linear_step) ? current : (current / 4u);
+        return std::max<size_t>(requested, current + std::max<size_t>(step, 1u));
+    };
+
     if (vertex_count > gpu_vertex_capacity_) {
-        const size_t new_cap = std::max<size_t>(vertex_count, gpu_vertex_capacity_ * 2);
+        const size_t new_cap = compute_grow_cap(vertex_count, gpu_vertex_capacity_, 65536u);
         ctx_.destroy_buffer(vertex_buf_);
         auto res = ctx_.create_buffer(
             new_cap * sizeof(assets::PackedVertex),
@@ -4719,7 +4752,7 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
     }
 
     if (index_count > gpu_index_capacity_) {
-        const size_t new_cap = std::max<size_t>(index_count, gpu_index_capacity_ * 2);
+        const size_t new_cap = compute_grow_cap(index_count, gpu_index_capacity_, 262144u);
         ctx_.destroy_buffer(index_buf_);
         auto res = ctx_.create_buffer(
             new_cap * sizeof(uint32_t),
@@ -4789,6 +4822,7 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
             if (fr.graph_signature != 0) {
                 write_frame_postprocess_descriptors(fr);
             }
+            fr.descriptors_dirty = false;
         }
     }
     return {};
@@ -4824,6 +4858,7 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
         desc.index_count = static_cast<uint32_t>(md->indices.size());
         desc.vertex_offset = vtx_off;
         cpu_mesh_descs_.push_back(desc);
+        cpu_mesh_vertex_counts_.push_back(static_cast<uint32_t>(md->vertices.size()));
         cpu_mesh_lod_descs_.push_back(GpuMeshLodDesc{});
         mesh_has_meshlets_.push_back(false);
 
@@ -5217,12 +5252,22 @@ uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
             to_evict.emplace_back(asset_id, slot_idx);
         }
     }
-    if (to_evict.empty()) {
+
+    if (to_evict.empty() && deferred_texture_evictions_.empty()) {
         return 0u;
     }
 
     if (ctx_.is_initialized() && ctx_.vk().device_wait_idle) {
         ctx_.vk().device_wait_idle(ctx_.device());
+    }
+
+    // Drain any previously deferred texture evictions now that the GPU is idle
+    if (!deferred_texture_evictions_.empty()) {
+        (void)flush_deferred_evictions(true);
+    }
+
+    if (to_evict.empty()) {
+        return 0u;
     }
 
     const VkDescriptorImageInfo fallback_info{
@@ -5286,7 +5331,7 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
             max_live_gpu_id = std::max(max_live_gpu_id, gpu_id + 1u);
         }
     }
-    if (to_evict.empty()) {
+    if (to_evict.empty() && !deferred_mesh_compact_pending_ && deferred_buffer_evictions_.empty()) {
         return 0u;
     }
 
@@ -5301,66 +5346,597 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
     }
 
     // Fast path: if all evicted meshes form a contiguous suffix [live_count .. N-1]
-    // (common for transient procedural/cloth meshes), pop only the tail so static
+    // and buffer slack is modest (< 64 KiB), pop only the tail so static
     // scene meshes & their compacted RT BLASes are never destroyed or rebuilt!
-    if (live_count == static_cast<size_t>(max_live_gpu_id) && live_count < cpu_mesh_descs_.size()) {
-        for (uint64_t id : to_evict) {
-            asset_to_gpu_mesh_.erase(id);
-        }
+    const bool no_pending_deferred = !deferred_mesh_compact_pending_ && deferred_buffer_evictions_.empty();
+    if (no_pending_deferred && !to_evict.empty() &&
+        live_count == static_cast<size_t>(max_live_gpu_id) && live_count < cpu_mesh_descs_.size()) {
         const size_t new_vtx = (live_count == 0u)
             ? 0u
             : static_cast<size_t>(std::max<int32_t>(0, cpu_mesh_descs_[live_count].vertex_offset));
-        size_t new_idx = 0u;
-        size_t new_ml = 0u;
-        for (size_t g = 0u; g < live_count; ++g) {
-            const GpuMeshDesc& d = cpu_mesh_descs_[g];
-            new_idx = std::max<size_t>(new_idx, static_cast<size_t>(d.index_offset) + d.index_count);
-            if (g < mesh_has_meshlets_.size() && mesh_has_meshlets_[g] && g < cpu_mesh_lod_descs_.size()) {
-                const GpuMeshLodDesc& ld = cpu_mesh_lod_descs_[g];
-                for (uint32_t l = 0u; l < ld.lod_count && l < assets::kMaxMeshLods; ++l) {
-                    new_idx = std::max<size_t>(
-                        new_idx, static_cast<size_t>(ld.lods[l].index_offset) + ld.lods[l].index_count);
-                    new_ml = std::max<size_t>(
-                        new_ml, static_cast<size_t>(ld.lods[l].meshlet_offset) + ld.lods[l].meshlet_count);
+        const uint64_t vtx_slack_bytes = (gpu_vertex_capacity_ > new_vtx)
+            ? static_cast<uint64_t>(gpu_vertex_capacity_ - new_vtx) * sizeof(assets::PackedVertex)
+            : 0ULL;
+        if (vtx_slack_bytes < 64ULL * 1024ULL) {
+            for (uint64_t id : to_evict) {
+                asset_to_gpu_mesh_.erase(id);
+            }
+            size_t new_idx = 0u;
+            size_t new_ml = 0u;
+            for (size_t g = 0u; g < live_count; ++g) {
+                const GpuMeshDesc& d = cpu_mesh_descs_[g];
+                new_idx = std::max<size_t>(new_idx, static_cast<size_t>(d.index_offset) + d.index_count);
+                if (g < mesh_has_meshlets_.size() && mesh_has_meshlets_[g] && g < cpu_mesh_lod_descs_.size()) {
+                    const GpuMeshLodDesc& ld = cpu_mesh_lod_descs_[g];
+                    for (uint32_t l = 0u; l < ld.lod_count && l < assets::kMaxMeshLods; ++l) {
+                        new_idx = std::max<size_t>(
+                            new_idx, static_cast<size_t>(ld.lods[l].index_offset) + ld.lods[l].index_count);
+                        new_ml = std::max<size_t>(
+                            new_ml, static_cast<size_t>(ld.lods[l].meshlet_offset) + ld.lods[l].meshlet_count);
+                    }
+                }
+            }
+            cpu_vertices_.resize(std::min(new_vtx, cpu_vertices_.size()));
+            cpu_indices_.resize(std::min(new_idx, cpu_indices_.size()));
+            cpu_mesh_descs_.resize(live_count);
+            cpu_mesh_vertex_counts_.resize(live_count);
+            cpu_mesh_lod_descs_.resize(live_count);
+            cpu_meshlets_.resize(std::min(new_ml, cpu_meshlets_.size()));
+            mesh_has_meshlets_.resize(live_count);
+            uploaded_vertices_ = std::min(uploaded_vertices_, cpu_vertices_.size());
+            uploaded_indices_ = std::min(uploaded_indices_, cpu_indices_.size());
+            uploaded_mesh_descs_ = std::min(uploaded_mesh_descs_, cpu_mesh_descs_.size());
+            uploaded_mesh_lods_ = std::min(uploaded_mesh_lods_, cpu_mesh_lod_descs_.size());
+            uploaded_meshlets_ = std::min(uploaded_meshlets_, cpu_meshlets_.size());
+            if (rt_renderer_.is_initialized()) {
+                rt_renderer_.truncate_static_blases(live_count);
+            }
+            return static_cast<uint32_t>(to_evict.size());
+        }
+    }
+
+    for (uint64_t id : to_evict) {
+        asset_to_gpu_mesh_.erase(id);
+        deferred_mesh_evict_ids_.push_back(id);
+    }
+    if (!to_evict.empty() || deferred_mesh_compact_pending_) {
+        deferred_mesh_compact_pending_ = true;
+        compact_and_shrink_mesh_pool(true);
+    }
+    if (!deferred_buffer_evictions_.empty()) {
+        for (DeferredBufferEviction& db : deferred_buffer_evictions_) {
+            if (db.buffer.is_valid()) {
+                ctx_.destroy_buffer(db.buffer);
+            }
+        }
+        deferred_buffer_evictions_.clear();
+    }
+
+    return static_cast<uint32_t>(to_evict.size());
+}
+
+bool Renderer::defer_evict_texture(uint64_t texture_asset_id) {
+    if (!initialized_ || texture_asset_id == 0ULL) {
+        return false;
+    }
+    if (alt_backend_) {
+        return invalidate_texture(texture_asset_id);
+    }
+    auto it = asset_to_bindless_slot_.find(texture_asset_id);
+    if (it == asset_to_bindless_slot_.end()) {
+        return false;
+    }
+    const uint32_t slot_idx = it->second;
+    asset_to_bindless_slot_.erase(it);
+
+    rhi::GpuImage detached{};
+    if (slot_idx < bindless_slots_.size() && bindless_slots_[slot_idx].occupied) {
+        detached = bindless_slots_[slot_idx].image;
+        bindless_slots_[slot_idx].image = rhi::GpuImage{};
+        bindless_slots_[slot_idx].occupied = false;
+        bindless_slots_[slot_idx].asset_id = 0;
+    }
+
+    if (frame_index_ == 0ULL) {
+        if (bindless_tex_set_ != VK_NULL_HANDLE) {
+            const VkDescriptorImageInfo fallback_info{
+                tex_sampler_, default_white_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = bindless_tex_set_;
+            w.dstBinding = 0;
+            w.dstArrayElement = slot_idx;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &fallback_info;
+            ctx_.vk().update_descriptor_sets(ctx_.device(), 1, &w, 0, nullptr);
+        }
+        if (detached.is_valid()) {
+            ctx_.destroy_image(detached);
+        }
+        free_bindless_slots_.push_back(slot_idx);
+        return true;
+    }
+
+    // Fence-safe across kMaxFramesInFlight = 2: hold GpuImage and descriptor slot until
+    // both in-flight frame slots have waited on their fences after this eviction!
+    deferred_texture_evictions_.push_back(DeferredTextureEviction{
+        detached,
+        slot_idx,
+        frame_index_ + static_cast<uint64_t>(kMaxFramesInFlight)
+    });
+    return true;
+}
+
+bool Renderer::defer_evict_mesh(uint64_t mesh_asset_id) {
+    if (!initialized_ || mesh_asset_id == 0ULL) {
+        return false;
+    }
+    if (alt_backend_) {
+        return invalidate_mesh(mesh_asset_id);
+    }
+    auto it = asset_to_gpu_mesh_.find(mesh_asset_id);
+    if (it == asset_to_gpu_mesh_.end()) {
+        return false;
+    }
+    asset_to_gpu_mesh_.erase(it);
+    deferred_mesh_evict_ids_.push_back(mesh_asset_id);
+    const uint64_t target_frame = (frame_index_ == 0ULL)
+        ? 0ULL
+        : (frame_index_ + static_cast<uint64_t>(kMaxFramesInFlight));
+    if (!deferred_mesh_compact_pending_) {
+        deferred_mesh_compact_at_frame_ = target_frame;
+        deferred_mesh_compact_pending_ = true;
+    }
+    if (frame_index_ == 0ULL) {
+        compact_and_shrink_mesh_pool(true);
+    }
+    return true;
+}
+
+void Renderer::defer_evict_asset(uint64_t asset_id, assets::AssetKind kind) {
+    if (kind == assets::AssetKind::Texture) {
+        (void)defer_evict_texture(asset_id);
+    } else {
+        (void)defer_evict_mesh(asset_id);
+    }
+}
+
+uint32_t Renderer::defer_evict_unused_textures(const assets::AssetRegistry& assets) {
+    if (!initialized_) {
+        return 0u;
+    }
+    if (alt_backend_) {
+        return evict_unused_textures(assets);
+    }
+    std::vector<uint64_t> ids;
+    for (const auto& [asset_id, slot_idx] : asset_to_bindless_slot_) {
+        (void)slot_idx;
+        if (assets.get_texture(asset_id) == nullptr) {
+            ids.push_back(asset_id);
+        }
+    }
+    uint32_t count = 0u;
+    for (uint64_t id : ids) {
+        if (defer_evict_texture(id)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t Renderer::defer_evict_unused_meshes(const assets::AssetRegistry& assets) {
+    if (!initialized_) {
+        return 0u;
+    }
+    if (alt_backend_) {
+        return evict_unused_meshes(assets);
+    }
+    std::vector<uint64_t> ids;
+    for (const auto& [asset_id, gpu_id] : asset_to_gpu_mesh_) {
+        (void)gpu_id;
+        if (assets.get_mesh(asset_id) == nullptr) {
+            ids.push_back(asset_id);
+        }
+    }
+    uint32_t count = 0u;
+    for (uint64_t id : ids) {
+        if (defer_evict_mesh(id)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void Renderer::compact_and_shrink_mesh_pool(bool wait_all) {
+    if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
+        deferred_mesh_evict_ids_.clear();
+        deferred_mesh_compact_pending_ = false;
+        return;
+    }
+
+    if (vgeo_renderer_.is_initialized()) {
+        for (uint64_t id : deferred_mesh_evict_ids_) {
+            if (!asset_to_gpu_mesh_.contains(id)) {
+                (void)vgeo_renderer_.invalidate_mesh(id);
+            }
+        }
+    }
+    deferred_mesh_evict_ids_.clear();
+    deferred_mesh_compact_pending_ = false;
+    deferred_mesh_compact_at_frame_ = 0ULL;
+
+    // Collect surviving meshes sorted deterministically by previous gpu_id
+    std::vector<std::pair<uint32_t, uint64_t>> survivors;
+    survivors.reserve(asset_to_gpu_mesh_.size());
+    for (const auto& [asset_id, gpu_id] : asset_to_gpu_mesh_) {
+        if (gpu_id < cpu_mesh_descs_.size() && gpu_id < cpu_mesh_vertex_counts_.size()) {
+            survivors.emplace_back(gpu_id, asset_id);
+        }
+    }
+    std::sort(survivors.begin(), survivors.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    std::vector<assets::PackedVertex> new_verts;
+    std::vector<uint32_t> new_indices;
+    std::vector<GpuMeshDesc> new_descs;
+    std::vector<uint32_t> new_vcounts;
+    std::vector<GpuMeshLodDesc> new_lods;
+    std::vector<assets::MeshletDesc> new_meshlets;
+    std::vector<bool> new_has_ml;
+    std::unordered_map<uint64_t, uint32_t> new_map;
+
+    new_descs.reserve(survivors.size());
+    new_vcounts.reserve(survivors.size());
+    new_lods.reserve(survivors.size());
+    new_has_ml.reserve(survivors.size());
+    new_map.reserve(survivors.size());
+
+    for (const auto& [old_gpu_id, asset_id] : survivors) {
+        const GpuMeshDesc& old_desc = cpu_mesh_descs_[old_gpu_id];
+        const size_t v_off = static_cast<size_t>(std::max<int32_t>(0, old_desc.vertex_offset));
+        const size_t v_cnt = static_cast<size_t>(cpu_mesh_vertex_counts_[old_gpu_id]);
+        const size_t i_off = static_cast<size_t>(old_desc.index_offset);
+        const size_t i_cnt = static_cast<size_t>(old_desc.index_count);
+        if (v_off + v_cnt > cpu_vertices_.size() || i_off + i_cnt > cpu_indices_.size()) {
+            continue;
+        }
+
+        const uint32_t new_gpu_id = static_cast<uint32_t>(new_descs.size());
+        const int32_t dst_v_off = static_cast<int32_t>(new_verts.size());
+        const uint32_t dst_i_off = static_cast<uint32_t>(new_indices.size());
+
+        new_verts.insert(new_verts.end(),
+                         cpu_vertices_.begin() + static_cast<std::ptrdiff_t>(v_off),
+                         cpu_vertices_.begin() + static_cast<std::ptrdiff_t>(v_off + v_cnt));
+        new_indices.insert(new_indices.end(),
+                           cpu_indices_.begin() + static_cast<std::ptrdiff_t>(i_off),
+                           cpu_indices_.begin() + static_cast<std::ptrdiff_t>(i_off + i_cnt));
+
+        GpuMeshDesc nd = old_desc;
+        nd.vertex_offset = dst_v_off;
+        nd.index_offset = dst_i_off;
+        new_descs.push_back(nd);
+        new_vcounts.push_back(static_cast<uint32_t>(v_cnt));
+
+        // Preserve pre-built meshlets & LODs if present
+        bool copied_ml = false;
+        GpuMeshLodDesc nlod{};
+        if (old_gpu_id < mesh_has_meshlets_.size() && mesh_has_meshlets_[old_gpu_id] &&
+            old_gpu_id < cpu_mesh_lod_descs_.size()) {
+            const GpuMeshLodDesc& old_lod = cpu_mesh_lod_descs_[old_gpu_id];
+            nlod.lod_count = old_lod.lod_count;
+            copied_ml = true;
+            for (uint32_t l = 0u; l < old_lod.lod_count && l < assets::kMaxMeshLods; ++l) {
+                const auto& src_l = old_lod.lods[l];
+                nlod.lods[l] = src_l;
+                nlod.lods[l].index_offset = static_cast<uint32_t>(new_indices.size());
+                if (static_cast<size_t>(src_l.index_offset) + src_l.index_count <= cpu_indices_.size()) {
+                    new_indices.insert(
+                        new_indices.end(),
+                        cpu_indices_.begin() + static_cast<std::ptrdiff_t>(src_l.index_offset),
+                        cpu_indices_.begin() + static_cast<std::ptrdiff_t>(src_l.index_offset + src_l.index_count));
+                }
+                nlod.lods[l].meshlet_offset = static_cast<uint32_t>(new_meshlets.size());
+                if (static_cast<size_t>(src_l.meshlet_offset) + src_l.meshlet_count <= cpu_meshlets_.size()) {
+                    const uint32_t tri_delta = nlod.lods[l].index_offset - src_l.index_offset;
+                    for (uint32_t m = 0u; m < src_l.meshlet_count; ++m) {
+                        assets::MeshletDesc md = cpu_meshlets_[src_l.meshlet_offset + m];
+                        md.vertex_offset = static_cast<uint32_t>(dst_v_off);
+                        md.triangle_offset += tri_delta;
+                        new_meshlets.push_back(md);
+                    }
                 }
             }
         }
-        cpu_vertices_.resize(std::min(new_vtx, cpu_vertices_.size()));
-        cpu_indices_.resize(std::min(new_idx, cpu_indices_.size()));
-        cpu_mesh_descs_.resize(live_count);
-        cpu_mesh_lod_descs_.resize(live_count);
-        cpu_meshlets_.resize(std::min(new_ml, cpu_meshlets_.size()));
-        mesh_has_meshlets_.resize(live_count);
-        uploaded_vertices_ = std::min(uploaded_vertices_, cpu_vertices_.size());
-        uploaded_indices_ = std::min(uploaded_indices_, cpu_indices_.size());
-        uploaded_mesh_descs_ = std::min(uploaded_mesh_descs_, cpu_mesh_descs_.size());
-        uploaded_mesh_lods_ = std::min(uploaded_mesh_lods_, cpu_mesh_lod_descs_.size());
-        uploaded_meshlets_ = std::min(uploaded_meshlets_, cpu_meshlets_.size());
-        if (rt_renderer_.is_initialized()) {
-            rt_renderer_.truncate_static_blases(live_count);
-        }
-        return static_cast<uint32_t>(to_evict.size());
+        new_lods.push_back(nlod);
+        new_has_ml.push_back(copied_ml);
+        new_map.emplace(asset_id, new_gpu_id);
     }
 
     if (rt_renderer_.is_initialized()) {
         rt_renderer_.reset_static_blases();
     }
 
-    // Fallback: compact live meshes from offset 0 while preserving existing GPU buffer slabs.
-    asset_to_gpu_mesh_.clear();
-    cpu_vertices_.clear();
-    cpu_indices_.clear();
-    cpu_mesh_descs_.clear();
-    cpu_mesh_lod_descs_.clear();
-    cpu_meshlets_.clear();
-    mesh_has_meshlets_.clear();
+    cpu_vertices_ = std::move(new_verts);
+    cpu_indices_ = std::move(new_indices);
+    cpu_mesh_descs_ = std::move(new_descs);
+    cpu_mesh_vertex_counts_ = std::move(new_vcounts);
+    cpu_mesh_lod_descs_ = std::move(new_lods);
+    cpu_meshlets_ = std::move(new_meshlets);
+    mesh_has_meshlets_ = std::move(new_has_ml);
+    asset_to_gpu_mesh_ = std::move(new_map);
+
+    // Always allocate fresh compact GPU mesh buffers and defer-destroy the old ones across
+    // kMaxFramesInFlight = 2 (or destroy immediately when wait_all == true) so an in-flight
+    // previous frame slot never hits a WRITE_AFTER_READ or use-after-free hazard AND oversized
+    // mesh VRAM genuinely shrinks!
+    const size_t req_vtx = std::max<size_t>(
+        64u, cpu_vertices_.size() + static_cast<size_t>(kMaxFramesInFlight) * skinned_slot_vertex_cap_);
+    const size_t req_idx = std::max<size_t>(128u, cpu_indices_.size());
+    const size_t req_desc = std::max<size_t>(
+        16u, cpu_mesh_descs_.size() + static_cast<size_t>(kMaxFramesInFlight) * frames_[0].skinned_desc_capacity);
+    const size_t req_ml = std::max<size_t>(64u, cpu_meshlets_.size());
+
+    const VkBufferUsageFlags rt_build_input_flags = ctx_.has_acceleration_structure()
+        ? static_cast<VkBufferUsageFlags>(
+              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+        : 0u;
+
+    auto retire_buf = [&](rhi::GpuBuffer& old_buf) {
+        if (!old_buf.is_valid()) return;
+        if (wait_all || frame_index_ == 0ULL) {
+            ctx_.destroy_buffer(old_buf);
+        } else {
+            deferred_buffer_evictions_.push_back(DeferredBufferEviction{
+                old_buf, frame_index_ + static_cast<uint64_t>(kMaxFramesInFlight)});
+            old_buf = rhi::GpuBuffer{};
+        }
+    };
+
+    auto vres = ctx_.create_buffer(
+        req_vtx * sizeof(assets::PackedVertex),
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_build_input_flags,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto ires = ctx_.create_buffer(
+        req_idx * sizeof(uint32_t),
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_build_input_flags,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto dres = ctx_.create_buffer(
+        req_desc * sizeof(GpuMeshDesc),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto lres = ctx_.create_buffer(
+        req_desc * sizeof(GpuMeshLodDesc),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto mres = ctx_.create_buffer(
+        req_ml * sizeof(assets::MeshletDesc),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    if (vres && ires && dres && lres && mres) {
+        retire_buf(vertex_buf_);
+        retire_buf(index_buf_);
+        retire_buf(mesh_desc_buf_);
+        retire_buf(mesh_lod_buf_);
+        retire_buf(meshlet_buf_);
+
+        vertex_buf_ = *vres;
+        index_buf_ = *ires;
+        mesh_desc_buf_ = *dres;
+        mesh_lod_buf_ = *lres;
+        meshlet_buf_ = *mres;
+
+        (void)ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+            ctx_.vk().cmd_fill_buffer(cmd, mesh_lod_buf_.buffer, 0, mesh_lod_buf_.size, 0);
+        });
+
+        gpu_vertex_capacity_ = req_vtx;
+        gpu_index_capacity_ = req_idx;
+        gpu_mesh_desc_capacity_ = req_desc;
+        gpu_meshlet_capacity_ = req_ml;
+    } else {
+        if (vres) ctx_.destroy_buffer(*vres);
+        if (ires) ctx_.destroy_buffer(*ires);
+        if (dres) ctx_.destroy_buffer(*dres);
+        if (lres) ctx_.destroy_buffer(*lres);
+        if (mres) ctx_.destroy_buffer(*mres);
+        if (!wait_all && ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+    }
+
     uploaded_vertices_ = 0u;
     uploaded_indices_ = 0u;
     uploaded_mesh_descs_ = 0u;
     uploaded_mesh_lods_ = 0u;
     uploaded_meshlets_ = 0u;
 
-    return static_cast<uint32_t>(to_evict.size());
+    if (wait_all) {
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            if (fr.graph_signature != 0) {
+                write_frame_postprocess_descriptors(fr);
+            }
+            fr.descriptors_dirty = false;
+        }
+    } else {
+        for (FrameResources& fr : frames_) {
+            fr.descriptors_dirty = true;
+        }
+    }
+}
+
+uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
+    if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
+        return 0u;
+    }
+    if (!wait_all && deferred_texture_evictions_.empty() &&
+        deferred_buffer_evictions_.empty() && !deferred_mesh_compact_pending_) {
+        return 0u;
+    }
+    if (wait_all && ctx_.vk().device_wait_idle) {
+        ctx_.vk().device_wait_idle(ctx_.device());
+    }
+
+    uint32_t retired_count = 0u;
+
+    // 1. Retire deferred textures whose kMaxFramesInFlight fences have all completed
+    std::vector<DeferredTextureEviction> ready_tex;
+    std::vector<DeferredTextureEviction> keep_tex;
+    for (DeferredTextureEviction& de : deferred_texture_evictions_) {
+        if (wait_all || frame_index_ >= de.retire_at_frame) {
+            ready_tex.push_back(de);
+        } else {
+            keep_tex.push_back(de);
+        }
+    }
+    deferred_texture_evictions_ = std::move(keep_tex);
+
+    if (!ready_tex.empty()) {
+        // Fallback descriptor sets without UPDATE_AFTER_BIND require GPU idle before updating
+        if (!wait_all && !ctx_.has_bindless_textures() && ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        if (bindless_tex_set_ != VK_NULL_HANDLE) {
+            const VkDescriptorImageInfo fallback_info{
+                tex_sampler_, default_white_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
+            std::vector<VkWriteDescriptorSet> writes;
+            writes.reserve(ready_tex.size());
+            for (const DeferredTextureEviction& de : ready_tex) {
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = bindless_tex_set_;
+                w.dstBinding = 0;
+                w.dstArrayElement = de.bindless_slot;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &fallback_info;
+                writes.push_back(w);
+            }
+            ctx_.vk().update_descriptor_sets(
+                ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        }
+        for (DeferredTextureEviction& de : ready_tex) {
+            if (de.image.is_valid()) {
+                ctx_.destroy_image(de.image);
+            }
+            free_bindless_slots_.push_back(de.bindless_slot);
+            ++retired_count;
+        }
+    }
+
+    // 2. Retire deferred GPU buffers whose kMaxFramesInFlight fences have all completed
+    std::vector<DeferredBufferEviction> keep_bufs;
+    for (DeferredBufferEviction& db : deferred_buffer_evictions_) {
+        if (wait_all || frame_index_ >= db.retire_at_frame) {
+            if (db.buffer.is_valid()) {
+                ctx_.destroy_buffer(db.buffer);
+            }
+            ++retired_count;
+        } else {
+            keep_bufs.push_back(db);
+        }
+    }
+    deferred_buffer_evictions_ = std::move(keep_bufs);
+
+    // 3. Compact & shrink GPU mesh pool once deferred mesh evictions are fence-safe
+    if (deferred_mesh_compact_pending_ &&
+        (wait_all || frame_index_ >= deferred_mesh_compact_at_frame_)) {
+        const uint32_t evicted_meshes = static_cast<uint32_t>(deferred_mesh_evict_ids_.size());
+        compact_and_shrink_mesh_pool(wait_all);
+        retired_count += evicted_meshes;
+    }
+
+    return retired_count;
+}
+
+size_t Renderer::pending_deferred_eviction_count() const noexcept {
+    return deferred_texture_evictions_.size() +
+           deferred_buffer_evictions_.size() +
+           deferred_mesh_evict_ids_.size();
+}
+
+uint64_t Renderer::compute_mesh_gpu_bytes(uint32_t gpu_id) const noexcept {
+    if (gpu_id >= cpu_mesh_descs_.size() || gpu_id >= cpu_mesh_vertex_counts_.size()) {
+        return 0ULL;
+    }
+    const GpuMeshDesc& desc = cpu_mesh_descs_[gpu_id];
+    uint64_t bytes =
+        static_cast<uint64_t>(cpu_mesh_vertex_counts_[gpu_id]) * sizeof(assets::PackedVertex) +
+        static_cast<uint64_t>(desc.index_count) * sizeof(uint32_t) +
+        sizeof(GpuMeshDesc) + sizeof(GpuMeshLodDesc);
+    if (gpu_id < mesh_has_meshlets_.size() && mesh_has_meshlets_[gpu_id] &&
+        gpu_id < cpu_mesh_lod_descs_.size()) {
+        const GpuMeshLodDesc& lod = cpu_mesh_lod_descs_[gpu_id];
+        for (uint32_t l = 0u; l < lod.lod_count && l < assets::kMaxMeshLods; ++l) {
+            bytes += static_cast<uint64_t>(lod.lods[l].index_count) * sizeof(uint32_t);
+            bytes += static_cast<uint64_t>(lod.lods[l].meshlet_count) * sizeof(assets::MeshletDesc);
+        }
+    }
+    return bytes;
+}
+
+uint64_t Renderer::gpu_asset_memory_bytes() const noexcept {
+    if (!initialized_) {
+        return 0ULL;
+    }
+    if (alt_backend_) {
+        return alt_backend_->allocated_bytes();
+    }
+    uint64_t total = 0ULL;
+    for (const BindlessTextureSlot& slot : bindless_slots_) {
+        if (slot.occupied && slot.image.is_valid()) {
+            total += static_cast<uint64_t>(slot.image.alloc.size);
+        }
+    }
+    for (const DeferredTextureEviction& de : deferred_texture_evictions_) {
+        if (de.image.is_valid()) {
+            total += static_cast<uint64_t>(de.image.alloc.size);
+        }
+    }
+    total += static_cast<uint64_t>(vertex_buf_.alloc.size);
+    total += static_cast<uint64_t>(index_buf_.alloc.size);
+    total += static_cast<uint64_t>(mesh_desc_buf_.alloc.size);
+    total += static_cast<uint64_t>(mesh_lod_buf_.alloc.size);
+    total += static_cast<uint64_t>(meshlet_buf_.alloc.size);
+    for (const DeferredBufferEviction& db : deferred_buffer_evictions_) {
+        if (db.buffer.is_valid()) {
+            total += static_cast<uint64_t>(db.buffer.alloc.size);
+        }
+    }
+    return total;
+}
+
+void Renderer::sync_residency_gpu_usage(assets::AssetRegistry& assets) const {
+    if (!initialized_ || alt_backend_) {
+        return;
+    }
+    for (const auto& [asset_id, slot_idx] : asset_to_bindless_slot_) {
+        if (slot_idx < bindless_slots_.size() && bindless_slots_[slot_idx].occupied) {
+            const uint64_t sz = static_cast<uint64_t>(bindless_slots_[slot_idx].image.alloc.size);
+            if (sz > 0ULL) {
+                assets.set_asset_gpu_bytes(asset_id, assets::AssetKind::Texture, sz);
+            }
+        }
+    }
+    for (const auto& [asset_id, gpu_id] : asset_to_gpu_mesh_) {
+        const uint64_t sz = compute_mesh_gpu_bytes(gpu_id);
+        if (sz > 0ULL) {
+            assets.set_asset_gpu_bytes(asset_id, assets::AssetKind::Mesh, sz);
+        }
+    }
 }
 
 bool Renderer::invalidate_mesh(uint64_t mesh_asset_id) {
@@ -6452,6 +7028,10 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
     }
 
+    // Retire fence-safe deferred GPU texture/buffer/mesh evictions whose kMaxFramesInFlight
+    // frames have all completed on the GPU (zero UAF / zero SyncVal hazard!).
+    (void)flush_deferred_evictions(false);
+
     // Estimate dynamic vertices needed for GPU skinning & Rank 31 cloth meshes
     uint32_t est_skinned_verts = 0;
     if (skinning_cb_ != nullptr) {
@@ -6477,6 +7057,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     }
     if (auto st = sync_texture_pool(assets); !st) {
         return std::unexpected(st.error());
+    }
+    if (fr.descriptors_dirty) {
+        write_frame_descriptors(fr);
+        if (fr.graph_signature != 0) {
+            write_frame_postprocess_descriptors(fr);
+        }
+        fr.descriptors_dirty = false;
     }
 
     // Non-stalling readback of timestamps & draw counts from slot's previous execution
@@ -7871,6 +8458,11 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
     }
 
+    // Both in-flight fences have now completed — drain any deferred GPU evictions immediately.
+    if (pending_deferred_eviction_count() > 0u) {
+        (void)flush_deferred_evictions(true);
+    }
+
     if (latest_fr.query_submitted) {
         readback_slot_timestamps(latest_fr, true);
         last_stats_.total_instances = latest_fr.submitted_instances;
@@ -8478,6 +9070,7 @@ void Renderer::shutdown() noexcept {
     cpu_vertices_.clear();
     cpu_indices_.clear();
     cpu_mesh_descs_.clear();
+    cpu_mesh_vertex_counts_.clear();
     cpu_mesh_lod_descs_.clear();
     cpu_meshlets_.clear();
     cpu_instances_.clear();

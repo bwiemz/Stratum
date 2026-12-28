@@ -7,6 +7,7 @@
 #include "stratum/ecs/components.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
+#include "stratum/terrain/foliage.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -290,6 +291,7 @@ Status WorldStreamer::init(const scene::WorldPartitionManifest& manifest,
     live_by_persistent_id_.clear();
     retired_jobs_.clear();
     next_generation_ = 1u;
+    update_frame_ = 0ULL;
     stats_ = WorldStreamerStats{};
     stats_.total_cells = static_cast<uint32_t>(cells_.size());
     stats_.unloaded_cells = stats_.total_cells;
@@ -856,6 +858,87 @@ assets::EvictionReport WorldStreamer::evict_unused_assets() noexcept {
     return rep;
 }
 
+assets::ResidencyEnforceResult WorldStreamer::enforce_residency_budget() {
+    assets::ResidencyEnforceResult res{};
+    if (!world_ || !assets_) return res;
+
+    std::unordered_set<uint64_t> keep_meshes;
+    std::unordered_set<uint64_t> keep_textures;
+    scene::collect_world_asset_refs(*world_, keep_meshes, keep_textures);
+
+    const uint64_t frame = std::max(update_frame_, assets_->residency_manager().current_frame());
+    res = assets_->enforce_residency_budget(
+        frame, keep_meshes, keep_textures, callbacks_.on_residency_evict);
+    stats_.evicted_meshes += res.evicted_meshes;
+    stats_.evicted_textures += res.evicted_textures;
+    stats_.evicted_bytes += res.freed_cpu_bytes;
+
+    if ((res.evicted_meshes > 0u || res.evicted_textures > 0u) && callbacks_.on_post_evict) {
+        callbacks_.on_post_evict(*assets_);
+    }
+    return res;
+}
+
+void WorldStreamer::touch_entity_assets(ecs::Entity e,
+                                        uint64_t frame,
+                                        float priority,
+                                        float distance,
+                                        bool visible) noexcept {
+    if (!world_ || !assets_ || !world_->is_alive(e)) return;
+    if (const auto* mr = world_->get<ecs::MeshRendererComponent>(e); mr && mr->mesh_asset_id != 0ULL) {
+        assets_->touch_asset(mr->mesh_asset_id, frame, priority, distance, visible, assets::AssetKind::Mesh);
+    }
+    if (const auto* mc = world_->get<ecs::MaterialComponent>(e)) {
+        if (mc->albedo_tex_id != 0ULL) {
+            assets_->touch_asset(mc->albedo_tex_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+        }
+        if (mc->normal_tex_id != 0ULL) {
+            assets_->touch_asset(mc->normal_tex_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+        }
+        if (mc->orm_tex_id != 0ULL) {
+            assets_->touch_asset(mc->orm_tex_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+        }
+        if (mc->emissive_tex_id != 0ULL) {
+            assets_->touch_asset(mc->emissive_tex_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+        }
+    }
+    if (const auto* pe = world_->get<ecs::ParticleEmitterComponent>(e); pe && pe->texture_asset_id != 0ULL) {
+        assets_->touch_asset(pe->texture_asset_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+    }
+    if (const auto* tc = world_->get<ecs::TerrainComponent>(e)) {
+        for (uint64_t tid : tc->layer_albedo_tex_id) {
+            if (tid != 0ULL) {
+                assets_->touch_asset(tid, frame, priority, distance, visible, assets::AssetKind::Texture);
+            }
+        }
+    }
+    if (const auto* fc = world_->get<ecs::FoliageComponent>(e)) {
+        if (auto fd = terrain::foliage_data_from_component(*fc)) {
+            for (const auto& layer : fd->layers()) {
+                if (layer.desc.mesh_asset_id != 0ULL) {
+                    assets_->touch_asset(layer.desc.mesh_asset_id, frame, priority, distance, visible, assets::AssetKind::Mesh);
+                }
+                if (layer.desc.albedo_tex_id != 0ULL) {
+                    assets_->touch_asset(layer.desc.albedo_tex_id, frame, priority, distance, visible, assets::AssetKind::Texture);
+                }
+            }
+        }
+    }
+}
+
+void WorldStreamer::touch_cell_assets(const CellRuntime& cell,
+                                      uint64_t frame,
+                                      float priority,
+                                      float distance,
+                                      bool visible) noexcept {
+    for (ecs::Entity e : cell.owned_entities) {
+        touch_entity_assets(e, frame, priority, distance, visible);
+    }
+    if (cell.hlod_entity.is_valid()) {
+        touch_entity_assets(cell.hlod_entity, frame, priority * 0.5f, distance, visible);
+    }
+}
+
 void WorldStreamer::recompute_state_counts() noexcept {
     uint32_t loaded = 0u, loading = 0u, hlod = 0u, unloaded = 0u;
     for (const auto& [_, cell] : cells_) {
@@ -881,6 +964,11 @@ Status WorldStreamer::update() {
     }
 
     stats_.commits_last_update = 0u;
+    ++update_frame_;
+    if (assets_) {
+        update_frame_ = std::max(update_frame_, assets_->residency_manager().current_frame());
+        assets_->set_residency_frame(update_frame_);
+    }
 
     // 0. Prune finished retired (cancelled) jobs
     retired_jobs_.erase(
@@ -923,6 +1011,7 @@ Status WorldStreamer::update() {
     const float hlod_r = manifest_.grid.hlod_radius_m;
     bool unloaded_any = false;
     bool hlod_changed = false;
+    std::vector<scene::GridCoord> dispatch_candidates;
 
     for (const scene::GridCoord& coord : sorted_coords_) {
         CellRuntime& cell = cells_.at(coord);
@@ -934,6 +1023,8 @@ Status WorldStreamer::update() {
 
         if (cell.state == CellStreamState::Loaded) {
             if (!forced && dist > unload_r) {
+                const float unload_prio = std::clamp(1.0f / (1.0f + std::max(0.0f, dist) * 0.05f), 0.05f, 0.5f);
+                touch_cell_assets(cell, update_frame_, unload_prio, std::max(0.0f, dist), false);
                 unload_cell_entities(cell);
                 unloaded_any = true;
                 if (want_hlod_band && cell.desc.hlod.enabled) {
@@ -973,7 +1064,7 @@ Status WorldStreamer::update() {
                     ensure_hlod_proxy(cell);
                     hlod_changed = true;
                 }
-                dispatch_cell_load(cell);
+                dispatch_candidates.push_back(coord);
             } else if (want_hlod_band && cell.desc.hlod.enabled) {
                 if (cell.state != CellStreamState::HlodOnly || !cell.hlod_entity.is_valid()) {
                     ensure_hlod_proxy(cell);
@@ -988,6 +1079,26 @@ Status WorldStreamer::update() {
                 }
                 cell.state = CellStreamState::Unloaded;
             }
+        }
+    }
+
+    // Dispatch closest candidate cells first while respecting optional max_async_loads_in_flight budget
+    if (!dispatch_candidates.empty()) {
+        std::sort(dispatch_candidates.begin(), dispatch_candidates.end(),
+                  [&](const scene::GridCoord& a, const scene::GridCoord& b) {
+                      const float da = cells_.at(a).last_distance;
+                      const float db = cells_.at(b).last_distance;
+                      if (std::abs(da - db) > 1e-4f) return da < db;
+                      return a < b;
+                  });
+        const uint32_t max_in_flight = assets_ ? assets_->residency_budget().max_async_loads_in_flight : 0u;
+        uint32_t active_jobs = pending_job_count();
+        for (const scene::GridCoord& coord : dispatch_candidates) {
+            if (max_in_flight > 0u && active_jobs >= max_in_flight) {
+                break;
+            }
+            dispatch_cell_load(cells_.at(coord));
+            ++active_jobs;
         }
     }
 
@@ -1054,8 +1165,29 @@ Status WorldStreamer::update() {
         ecs::propagate_transforms(*world_);
     }
 
-    // 5. Reclaim unreferenced meshes & textures after unloading cells
-    if (unloaded_any && config_.auto_evict_on_unload) {
+    // 5. Feed active cell spatial distance & importance into AssetResidencyManager
+    if (assets_) {
+        const float prio_scale_r = std::max(1.0f, load_r * 1.5f);
+        for (const scene::GridCoord& coord : sorted_coords_) {
+            const CellRuntime& cell = cells_.at(coord);
+            if (cell.state != CellStreamState::Loaded && cell.state != CellStreamState::HlodOnly) {
+                continue;
+            }
+            const bool forced = is_cell_volume_forced(cell.desc);
+            const float dist = forced ? 0.0f : std::max(0.0f, cell.last_distance);
+            const float prio = forced
+                ? 4.0f
+                : std::clamp(2.0f - (dist / prio_scale_r), 0.1f, 2.0f);
+            const bool visible = forced || (dist <= unload_r);
+            touch_cell_assets(cell, update_frame_, prio, dist, visible);
+        }
+    }
+
+    // 6. Enforce residency budgets (or reclaim unreferenced assets when unlimited budget)
+    const bool has_residency_budget = assets_ && assets_->residency_budget().has_any_budget();
+    if (has_residency_budget) {
+        (void)enforce_residency_budget();
+    } else if (unloaded_any && config_.auto_evict_on_unload) {
         (void)evict_unused_assets();
     }
 

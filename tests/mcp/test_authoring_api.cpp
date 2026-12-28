@@ -648,16 +648,16 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 18 exact tools with object inputSchema!
+        // tools/list MUST expose all 19 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 18u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 19u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
             STRATUM_EXPECT_EQ(t.find("inputSchema")->find("type")->string_val, std::string("object"));
         }
         for (const char* req : {"scene.query", "scene.patch", "scene.diff", "scene.rollback",
-                                "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
+                                "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
                                 "runtime.assert", "render.capture", "physics.debug",
                                 "profiler.capture", "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",
@@ -2299,6 +2299,108 @@ STRATUM_TEST(rank12_mcp_scheduler_introspection_and_play_execution) {
         sess.set_plugin_manager(nullptr);
         sess.shutdown();
         pm.unload_all();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank13_mcp_residency_telemetry_in_profiler_capture_runtime_inspect_and_asset_query) {
+    TempDir tmp("mcp_rank13_residency");
+    const fs::path scene_path = tmp.path / "res_scene.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "ResidencyMcpScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "Cam" { pos: [0, 3, 8], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Hero" { pos: [0, 0, 0], mesh: "proc://cube" }
+}
+)stscene");
+
+    {
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // Add two restreamable 512 KiB textures directly into edit_assets() and configure a tight budget
+        const fs::path t0_path = tmp.path / "t0.sttex";
+        const fs::path t1_path = tmp.path / "t1.sttex";
+        for (const auto& tp : {t0_path, t1_path}) {
+            assets::TextureData td{};
+            td.width = 512u;
+            td.height = 256u;
+            td.mip_levels = 1u;
+            td.srgb = true;
+            td.format = assets::TextureFormat::RGBA8;
+            td.rgba8.assign(512u * 256u * 4u, 180u);
+            STRATUM_EXPECT_TRUE(assets::save_sttex(tp, td).has_value());
+        }
+
+        auto id0 = sess.edit_assets().load_texture(t0_path.string(), {}, true);
+        auto id1 = sess.edit_assets().load_texture(t1_path.string(), {}, true);
+        STRATUM_EXPECT_TRUE(id0 && id1);
+        sess.edit_assets().pin_asset(*id0, assets::AssetKind::Texture);
+
+        assets::ResidencyBudgetConfig bcfg{};
+        bcfg.cpu_soft_budget_bytes = 640ULL * 1024ULL;
+        bcfg.cpu_hard_budget_bytes = 640ULL * 1024ULL;
+        bcfg.min_frames_before_evict = 0u;
+        bcfg.thrash_window_frames = 20u;
+        sess.edit_assets().set_residency_budget(bcfg);
+
+        // Enforce eviction on unpinned t1, then immediately reload t1 within thrash window
+        std::unordered_set<uint64_t> active_meshes;
+        std::unordered_set<uint64_t> active_tex;
+        scene::collect_world_asset_refs(sess.edit_world(), active_meshes, active_tex);
+        (void)sess.edit_assets().enforce_residency_budget(10ULL, active_meshes, active_tex);
+        STRATUM_EXPECT_EQ(sess.edit_assets().get_texture(*id1), nullptr);
+        sess.edit_assets().set_residency_frame(14ULL);
+        STRATUM_EXPECT_TRUE(sess.edit_assets().ensure_texture_resident(*id1).has_value());
+
+        // 1. profiler.capture MUST include live residency JSON stats!
+        auto prof = sess.call_tool("profiler.capture", parse_ok(R"({"frames": 2, "include_gpu": false})"));
+        STRATUM_EXPECT_TRUE(prof.has_value());
+        if (prof) {
+            const auto* res = prof->find("residency");
+            STRATUM_EXPECT_TRUE(res != nullptr && res->is_object());
+            if (res) {
+                STRATUM_EXPECT_TRUE(res->find("resident_count")->number_val >= 3.0);
+                STRATUM_EXPECT_EQ(res->find("pinned_count")->number_val, 1.0);
+                STRATUM_EXPECT_EQ(res->find("cpu_hard_budget_bytes")->number_val, static_cast<double>(640ULL * 1024ULL));
+                STRATUM_EXPECT_TRUE(res->find("cpu_used_bytes")->number_val >= static_cast<double>(1024ULL * 1024ULL));
+                STRATUM_EXPECT_TRUE(res->find("evictions_total")->number_val >= 1.0);
+                STRATUM_EXPECT_TRUE(res->find("reloads_total")->number_val >= 1.0);
+                STRATUM_EXPECT_TRUE(res->find("thrash_warnings")->number_val >= 1.0);
+            }
+        }
+
+        // 2. runtime.inspect MUST include live residency JSON stats!
+        auto insp = sess.call_tool("runtime.inspect", parse_ok(R"({"include_residency": true})"));
+        STRATUM_EXPECT_TRUE(insp.has_value());
+        if (insp) {
+            const auto* res = insp->find("residency");
+            STRATUM_EXPECT_TRUE(res != nullptr && res->is_object());
+            if (res) {
+                STRATUM_EXPECT_EQ(res->find("pinned_count")->number_val, 1.0);
+                STRATUM_EXPECT_TRUE(res->find("evictions_total")->number_val >= 1.0);
+            }
+        }
+
+        // 3. asset.query MUST filter cleanly by kind and state!
+        auto aq = sess.call_tool("asset.query", parse_ok(R"({"kind": "texture", "state": "Pinned"})"));
+        STRATUM_EXPECT_TRUE(aq.has_value());
+        if (aq) {
+            const auto* arr = aq->find("assets");
+            STRATUM_EXPECT_TRUE(arr != nullptr && arr->is_array() && arr->array_val.size() == 1u);
+            if (arr && arr->array_val.size() == 1u) {
+                STRATUM_EXPECT_EQ(arr->array_val[0].find("state")->string_val, std::string("Pinned"));
+                STRATUM_EXPECT_EQ(arr->array_val[0].find("kind")->string_val, std::string("texture"));
+            }
+        }
+
+        sess.shutdown();
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

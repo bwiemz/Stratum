@@ -318,16 +318,19 @@ public:
     [[nodiscard]] Status load_world_partition(const std::filesystem::path& manifest_path,
                                               const WorldStreamerConfig& config = {},
                                               StreamerCellObserver on_post_evict = {},
-                                              std::function<void(bool)> on_cell_loaded_post = {});
+                                              std::function<void(bool)> on_cell_loaded_post = {},
+                                              assets::ResidencyEvictCallback on_residency_evict = {});
     [[nodiscard]] Status attach_world_partition(const std::filesystem::path& manifest_path,
                                                 const WorldStreamerConfig& config = {},
                                                 StreamerCellObserver on_post_evict = {},
-                                                std::function<void(bool)> on_cell_loaded_post = {});
+                                                std::function<void(bool)> on_cell_loaded_post = {},
+                                                assets::ResidencyEvictCallback on_residency_evict = {});
     [[nodiscard]] Status attach_world_partition(const scene::WorldPartitionManifest& manifest,
                                                 const std::filesystem::path& base_dir,
                                                 const WorldStreamerConfig& config = {},
                                                 StreamerCellObserver on_post_evict = {},
-                                                std::function<void(bool)> on_cell_loaded_post = {});
+                                                std::function<void(bool)> on_cell_loaded_post = {},
+                                                assets::ResidencyEvictCallback on_residency_evict = {});
     void detach_world_partition() noexcept;
 
     // --- Rank 19 / Rank 3 Transactional Save-Game Capture & Restoration (Pure-CPU Core) ---
@@ -537,6 +540,7 @@ private:
     PhysicsEventObserver physics_event_observer_;
     ParticleBurstObserver particle_burst_observer_;
     StreamerCellObserver streamer_post_evict_observer_;
+    assets::ResidencyEvictCallback streamer_residency_evict_observer_;
     std::function<void(bool)> streamer_cell_loaded_observer_;
 
     std::unique_ptr<animation::AnimationSystemCpu> anim_;

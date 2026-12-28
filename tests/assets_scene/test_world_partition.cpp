@@ -848,6 +848,91 @@ scene "Cell10" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank13_world_partition_residency_priority_and_budget_enforcement) {
+    TempDirGuard tmp("wp_rank13_residency");
+    {
+        scene::WorldPartitionManifest man{};
+        man.name = "ResidencyPartition";
+        man.grid.cell_size_m = 32.0f;
+        man.grid.load_radius_m = 12.0f;
+        man.grid.unload_radius_m = 14.0f;
+        man.grid.hlod_radius_m = 0.0f;
+        man.grid.max_commits_per_frame = 2u;
+
+        for (int32_t cx = 0; cx < 4; ++cx) {
+            const std::filesystem::path tex_p = tmp.path / std::format("cell_tex_{}.sttex", cx);
+            assets::TextureData td{};
+            td.width = 512u;
+            td.height = 512u;
+            td.mip_levels = 1u;
+            td.srgb = true;
+            td.format = assets::TextureFormat::RGBA8;
+            td.rgba8.assign(512u * 512u * 4u, static_cast<uint8_t>(40 + cx * 30));
+            STRATUM_EXPECT_TRUE(assets::save_sttex(tex_p, td).has_value());
+
+            const std::filesystem::path cell_p = tmp.path / std::format("cell_{}.stscene", cx);
+            scene::SceneDocument cell_doc{};
+            cell_doc.schema_version = scene::kCurrentSceneSchemaVersion;
+            cell_doc.name = std::format("Cell{}", cx);
+            scene::SceneEntity ent{};
+            ent.name = std::format("Pillar{}", cx);
+            ent.pos = Float3{static_cast<float>(cx) * 32.0f + 16.0f, 0.0f, 16.0f};
+            ent.mesh = "proc://cube";
+            scene::SceneMaterial smat{};
+            smat.albedo_tex = std::format("cell_tex_{}.sttex", cx);
+            ent.material = smat;
+            cell_doc.entities.push_back(std::move(ent));
+            STRATUM_EXPECT_TRUE(scene::save_stscene(cell_p, cell_doc).has_value());
+
+            scene::WorldCellDesc cd{};
+            cd.coord = scene::GridCoord{cx, 0};
+            cd.scene_path = cell_p.filename().string();
+            man.cells.push_back(std::move(cd));
+        }
+
+        ecs::World world;
+        assets::AssetRegistry assets;
+        physics::PhysicsWorld physics;
+        scene::EntityMap emap;
+        JobSystem jobs(2u);
+
+        // Tight 2 MiB hard budget across 4 MiB of cell textures
+        assets::ResidencyBudgetConfig bcfg{};
+        bcfg.cpu_soft_budget_bytes = 2ULL * 1024ULL * 1024ULL;
+        bcfg.cpu_hard_budget_bytes = 2ULL * 1024ULL * 1024ULL;
+        bcfg.min_frames_before_evict = 0u;
+        assets.set_residency_budget(bcfg);
+
+        uint32_t evict_cb_hits = 0u;
+        runtime::WorldStreamerCallbacks cbs{};
+        cbs.on_residency_evict = [&](uint64_t, assets::AssetKind) { ++evict_cb_hits; };
+
+        runtime::WorldStreamerConfig scfg{};
+        scfg.auto_evict_on_unload = true;
+        scfg.deterministic_sync = true;
+
+        runtime::WorldStreamer streamer;
+        STRATUM_EXPECT_TRUE(streamer.init(man, tmp.path, world, assets, &physics, &emap, &jobs, cbs, scfg).has_value());
+
+        for (int32_t cx = 0; cx < 4; ++cx) {
+            STRATUM_EXPECT_TRUE(streamer.update(Vec3(static_cast<float>(cx) * 32.0f + 16.0f, 1.0f, 16.0f)).has_value());
+            STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{cx, 0}), runtime::CellStreamState::Loaded);
+            STRATUM_EXPECT_TRUE(assets.residency_stats().cpu_used_bytes <= 2ULL * 1024ULL * 1024ULL);
+        }
+        STRATUM_EXPECT_TRUE(assets.residency_stats().evictions_total >= 2ULL);
+        STRATUM_EXPECT_TRUE(evict_cb_hits >= 2u);
+
+        // Return to cell 0 -> seamlessly re-streams evicted cell texture!
+        STRATUM_EXPECT_TRUE(streamer.update(Vec3(16.0f, 1.0f, 16.0f)).has_value());
+        STRATUM_EXPECT_EQ(streamer.cell_state(scene::GridCoord{0, 0}), runtime::CellStreamState::Loaded);
+        STRATUM_EXPECT_TRUE(assets.residency_stats().reloads_total >= 1ULL);
+        STRATUM_EXPECT_TRUE(assets.residency_stats().cpu_used_bytes <= 2ULL * 1024ULL * 1024ULL);
+
+        streamer.shutdown();
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

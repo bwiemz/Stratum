@@ -466,13 +466,23 @@ public:
     void remove_overlay_callback(uint32_t handle) noexcept;
     void clear_overlay_callbacks() noexcept;
 
-    // Rank 3 / Rank 8: GPU resource lifecycle — evict textures/meshes removed from AssetRegistry &
-    // recycle bindless slots / compact the GPU mesh pool cleanly, or invalidate a single asset.
+    // Rank 3 / Rank 8 / Rank 13: GPU resource lifecycle — synchronous & fence-safe deferred eviction
+    // across kMaxFramesInFlight = 2 with zero use-after-free / SyncVal hazards.
     uint32_t evict_unused_textures(const assets::AssetRegistry& assets);
     uint32_t evict_unused_meshes(const assets::AssetRegistry& assets);
+    bool defer_evict_texture(uint64_t texture_asset_id);
+    bool defer_evict_mesh(uint64_t mesh_asset_id);
+    void defer_evict_asset(uint64_t asset_id, assets::AssetKind kind);
+    uint32_t defer_evict_unused_textures(const assets::AssetRegistry& assets);
+    uint32_t defer_evict_unused_meshes(const assets::AssetRegistry& assets);
+    uint32_t flush_deferred_evictions(bool wait_all = false);
+    [[nodiscard]] size_t pending_deferred_eviction_count() const noexcept;
+    [[nodiscard]] uint64_t gpu_asset_memory_bytes() const noexcept;
+    void sync_residency_gpu_usage(assets::AssetRegistry& assets) const;
     bool invalidate_texture(uint64_t texture_asset_id);
     bool invalidate_mesh(uint64_t mesh_asset_id);
     [[nodiscard]] size_t uploaded_texture_count() const noexcept { return asset_to_bindless_slot_.size(); }
+    [[nodiscard]] size_t uploaded_mesh_count() const noexcept { return asset_to_gpu_mesh_.size(); }
     [[nodiscard]] std::optional<uint32_t> texture_bindless_slot(uint64_t texture_asset_id) const noexcept;
     [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;
 
@@ -533,6 +543,7 @@ private:
         VkSemaphore render_finished_sem = VK_NULL_HANDLE;
         VkQueryPool timestamp_pool = VK_NULL_HANDLE;
         uint32_t slot_index = 0;
+        bool descriptors_dirty = false;
         bool query_submitted = false;
         bool timestamps_read_back = false;
         uint64_t submitted_pass_ts_mask = 0ULL;
@@ -696,6 +707,8 @@ private:
                                              size_t index_count,
                                              size_t mesh_desc_count,
                                              size_t meshlet_count);
+    void compact_and_shrink_mesh_pool(bool wait_all);
+    [[nodiscard]] uint64_t compute_mesh_gpu_bytes(uint32_t gpu_id) const noexcept;
 
     [[nodiscard]] VkShaderModule create_shader_module(const uint32_t* code, size_t size_bytes);
     [[nodiscard]] VkShaderModule create_shader_module_named(std::string_view spv_filename,
@@ -757,6 +770,15 @@ private:
         uint64_t asset_id = 0;
         bool occupied = false;
     };
+    struct DeferredTextureEviction {
+        rhi::GpuImage image{};
+        uint32_t bindless_slot = 0u;
+        uint64_t retire_at_frame = 0ULL;
+    };
+    struct DeferredBufferEviction {
+        rhi::GpuBuffer buffer{};
+        uint64_t retire_at_frame = 0ULL;
+    };
     rhi::GpuImage default_white_img_{};
     rhi::GpuImage default_normal_img_{};
     rhi::GpuImage default_orm_img_{};
@@ -769,6 +791,11 @@ private:
     std::vector<BindlessTextureSlot> bindless_slots_;
     std::vector<uint32_t> free_bindless_slots_;
     std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
+    std::vector<DeferredTextureEviction> deferred_texture_evictions_;
+    std::vector<DeferredBufferEviction> deferred_buffer_evictions_;
+    std::vector<uint64_t> deferred_mesh_evict_ids_;
+    uint64_t deferred_mesh_compact_at_frame_ = 0ULL;
+    bool deferred_mesh_compact_pending_ = false;
     uint32_t max_tex_slots_ = kFallbackTextureSlots;
     uint32_t next_bindless_slot_ = 4;
 
@@ -783,6 +810,7 @@ private:
     std::vector<assets::PackedVertex> cpu_vertices_;
     std::vector<uint32_t> cpu_indices_;
     std::vector<GpuMeshDesc> cpu_mesh_descs_;
+    std::vector<uint32_t> cpu_mesh_vertex_counts_;
     std::vector<GpuMeshLodDesc> cpu_mesh_lod_descs_;
     std::vector<assets::MeshletDesc> cpu_meshlets_;
     rhi::GpuBuffer vertex_buf_{};
