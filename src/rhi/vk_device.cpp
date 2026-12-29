@@ -22,7 +22,7 @@ bool env_flag_enabled(const char* name) noexcept {
         return false;
     }
     const std::string_view sv(val);
-    return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes";
+    return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
 }
 
 std::string vk_err_str(VkResult res) {
@@ -664,7 +664,9 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                                      env_flag_enabled("STRATUM_VK_BEST_PRACTICES");
     const bool want_gpu_assisted = config_.enable_gpu_assisted ||
                                    env_flag_enabled("STRATUM_VK_GPU_ASSISTED");
-    validation_required_ = config_.require_validation || env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION");
+    validation_required_ = config_.require_validation ||
+                           env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION") ||
+                           env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
     const bool want_validation = config_.enable_validation ||
                                  validation_required_ ||
                                  want_sync ||
@@ -760,6 +762,11 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                 enabled_exts.push_back(kDebugUtilsExt);
             }
             enable_debug_utils = true;
+        } else if (validation_required_) {
+            vk_.unload();
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Required VK_EXT_debug_utils extension unavailable for Vulkan validation"));
         }
 
         if (want_sync || want_best_practices || want_gpu_assisted) {
@@ -783,12 +790,23 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                     !contains_cstr(enabled_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
                     enabled_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
                 }
+            } else if (validation_required_ && want_sync) {
+                vk_.unload();
+                return std::unexpected(make_error(
+                    ErrorCode::Unsupported,
+                    "Required Vulkan synchronization validation unavailable (missing VK_EXT_validation_features)"));
             } else {
                 core::log_warn("RHI", "VK_EXT_validation_features unavailable; skipping extra validation features");
             }
         }
         if (env_flag_enabled("VK_KHRONOS_VALIDATION_VALIDATE_SYNC")) {
             sync_validation_enabled_ = true;
+        }
+        if (validation_required_ && want_sync && !sync_validation_enabled_) {
+            vk_.unload();
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Required Vulkan synchronization validation could not be enabled"));
         }
     }
 
@@ -871,11 +889,27 @@ Status VkContext::init_instance(const VkContextConfig& config) {
         return st;
     }
 
-    if (enable_debug_utils && vk_.create_debug_utils_messenger_ext) {
-        const VkResult mres = vk_.create_debug_utils_messenger_ext(
-            instance_, &dbg_ci, nullptr, &debug_messenger_);
-        if (mres != VK_SUCCESS) {
-            core::log_warn("RHI", "vkCreateDebugUtilsMessengerEXT failed ({})", vk_err_str(mres));
+    if (enable_debug_utils) {
+        if (!vk_.create_debug_utils_messenger_ext) {
+            if (validation_required_) {
+                shutdown();
+                return std::unexpected(make_error(
+                    ErrorCode::Unsupported,
+                    "Required vkCreateDebugUtilsMessengerEXT entry point is unavailable"));
+            }
+            core::log_warn("RHI", "vkCreateDebugUtilsMessengerEXT entry point unavailable");
+        } else {
+            const VkResult mres = vk_.create_debug_utils_messenger_ext(
+                instance_, &dbg_ci, nullptr, &debug_messenger_);
+            if (mres != VK_SUCCESS) {
+                if (validation_required_) {
+                    shutdown();
+                    return std::unexpected(make_error(
+                        ErrorCode::VulkanError,
+                        "Required vkCreateDebugUtilsMessengerEXT failed: " + vk_err_str(mres)));
+                }
+                core::log_warn("RHI", "vkCreateDebugUtilsMessengerEXT failed ({})", vk_err_str(mres));
+            }
         }
     }
 

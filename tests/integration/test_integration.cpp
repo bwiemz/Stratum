@@ -11187,19 +11187,64 @@ scene "ProdParityScene" {
 
     // ========================================================================
     // STAGE 5 (Ranks 8, 9, 13, 14): Production Quality Gates via Relocated CLI:
-    //         `visual-test --sync-validation`, `soak`, `crash-dump --json`
+    //         `visual-test [--sync-validation]`, `soak`, `crash-dump --json`
     // ========================================================================
     {
+        const auto env_truthy = [](const char* key) -> bool {
+            const char* val = std::getenv(key);
+            return val != nullptr && val[0] != '\0' &&
+                   std::string_view(val) != "0" &&
+                   std::string_view(val) != "false";
+        };
+        const bool require_vvl_env = env_truthy("STRATUM_REQUIRE_VK_VALIDATION") ||
+                                     env_truthy("STRATUM_VK_SYNC_VALIDATION");
+        bool host_has_sync_val = false;
+        {
+            rhi::VkContext vprobe;
+            rhi::VkContextConfig vpcfg{};
+            vpcfg.enable_validation = true;
+            vpcfg.enable_sync_validation = true;
+            vpcfg.require_validation = false;
+            if (vprobe.init_instance(vpcfg)) {
+                host_has_sync_val = vprobe.validation_enabled() && vprobe.sync_validation_enabled();
+            }
+            vprobe.shutdown();
+        }
+        if (require_vvl_env) {
+            STRATUM_EXPECT_TRUE(host_has_sync_val);
+        }
+
+        const bool sw_vk = is_software_vulkan_env();
+        bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        under_sanitizer = true;
+#endif
+#endif
+
         const fs::path golden_manifest = src_dir / "tests" / "golden" / "manifest.json";
-        std::string vt_out;
-        const int vtrc = run_process({
+        std::vector<std::string> vt_args = {
             reloc_cli.string(), "visual-test",
             "--manifest", golden_manifest.string(),
             "--plugin", ext_plugin.string(),
             "--backend", "vulkan",
-            "--sync-validation",
             "--json", "-"
-        }, unrelated_cwd, &vt_out, cache_env);
+        };
+        if (under_sanitizer || sw_vk) {
+            // Under ASan/TSan or Lavapipe software Vulkan, run a fast representative relocated-CLI
+            // plugin-backed golden case here so test_integration stays comfortably inside the 240s
+            // CTest budget (full 9/9 manifest coverage is enforced by test_visual_regression_gpu
+            // and the dedicated CI `stratum visual-test` gate).
+            vt_args.push_back("--case");
+            vt_args.push_back("aether_citadel_courtyard");
+        }
+        if (host_has_sync_val || require_vvl_env) {
+            vt_args.push_back("--sync-validation");
+        }
+        std::string vt_out;
+        const int vtrc = run_process(vt_args, unrelated_cwd, &vt_out, cache_env);
         if (vtrc != 0) {
             std::fprintf(stderr, "ProdE2E visual-test failed (rc=%d):\n%s\n", vtrc, vt_out.c_str());
         }
@@ -11215,22 +11260,19 @@ scene "ProdParityScene" {
             STRATUM_EXPECT_TRUE(vtj->find("leaked_bytes_after_teardown") &&
                                 vtj->find("leaked_bytes_after_teardown")->number_val == 0.0);
         }
+        if (!host_has_sync_val) {
+            // Confirm strict negative enforcement when --sync-validation is requested without VVL
+            std::string neg_vt_out;
+            const int neg_vtrc = run_process({
+                reloc_cli.string(), "visual-test",
+                "--manifest", golden_manifest.string(),
+                "--case", "pbr_materials_shadows",
+                "--backend", "vulkan",
+                "--sync-validation"
+            }, unrelated_cwd, &neg_vt_out, cache_env);
+            STRATUM_EXPECT_NE(neg_vtrc, 0);
+        }
 
-        const auto env_truthy = [](const char* key) -> bool {
-            const char* val = std::getenv(key);
-            return val != nullptr && val[0] != '\0' &&
-                   std::string_view(val) != "0" &&
-                   std::string_view(val) != "false";
-        };
-        const bool sw_vk = is_software_vulkan_env();
-        bool under_sanitizer = false;
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-        under_sanitizer = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-        under_sanitizer = true;
-#endif
-#endif
         const bool vvl_or_sw = sw_vk ||
                                env_truthy("STRATUM_REQUIRE_VK_VALIDATION") ||
                                env_truthy("STRATUM_VK_SYNC_VALIDATION") ||

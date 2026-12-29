@@ -81,4 +81,16 @@ struct TextureData {
 [[nodiscard]] Result<TextureData> parse_png(std::span<const uint8_t> bytes, bool srgb = true);
 [[nodiscard]] Result<TextureData> load_png(const std::filesystem::path& path, bool srgb = true);
 
+[[nodiscard]] Result<std::vector<uint8_t>> encode_png_rgb24(std::span<const uint8_t> rgb24,
+                                                            uint32_t width,
+                                                            uint32_t height);
+[[nodiscard]] Result<std::vector<uint8_t>> encode_png_rgba8(std::span<const uint8_t> rgba8,
+                                                            uint32_t width,
+                                                            uint32_t height);
+[[nodiscard]] Status save_png_rgb24(const std::filesystem::path& path,
+                                    std::span<const uint8_t> rgb24,
+                                    uint32_t width,
+                                    uint32_t height);
+[[nodiscard]] Status save_png(const std::filesystem::path& path, const TextureData& tex);
+
 } // namespace stratum::assets

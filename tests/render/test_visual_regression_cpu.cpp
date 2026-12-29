@@ -1,3 +1,4 @@
+#include "stratum/assets/texture.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/scene/json.hpp"
@@ -5,11 +6,14 @@
 #include "stratum/test/test_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -217,7 +221,25 @@ STRATUM_TEST(GoldenManifest_LoadSaveRoundTrip) {
     if (!loaded) {
         return;
     }
-    STRATUM_EXPECT_EQ(loaded->cases.size(), 5u);
+    STRATUM_EXPECT_EQ(loaded->cases.size(), 9u);
+
+    // Loophole guard: NEVER allow max_channel_delta == 255 or max_outlier_pixel_fraction >= 1.0
+    auto check_strict_thresh = [](const VisualThresholds& t) {
+        STRATUM_EXPECT_TRUE(t.max_channel_delta < 255u);
+        STRATUM_EXPECT_TRUE(t.max_outlier_pixel_fraction < 1.0);
+        STRATUM_EXPECT_TRUE(t.min_mean_luma > 0.0);
+    };
+    for (const GoldenCaseSpec& c : loaded->cases) {
+        check_strict_thresh(c.thresholds);
+        check_strict_thresh(c.vulkan_thresholds);
+        check_strict_thresh(c.vulkan_software_thresholds);
+        check_strict_thresh(c.opengl_thresholds);
+        check_strict_thresh(c.gpu_thresholds);
+        if (c.backend == "all") {
+            STRATUM_EXPECT_TRUE(!c.opengl_golden_path.empty());
+            STRATUM_EXPECT_TRUE(!c.vulkan_golden_path.empty());
+        }
+    }
 
     const std::filesystem::path dir = make_temp_dir("manifest_rt");
     const std::filesystem::path tmp_manifest = dir / "manifest_copy.json";
@@ -232,8 +254,11 @@ STRATUM_TEST(GoldenManifest_LoadSaveRoundTrip) {
             STRATUM_EXPECT_EQ(reloaded->cases[i].name, loaded->cases[i].name);
             STRATUM_EXPECT_EQ(reloaded->cases[i].width, loaded->cases[i].width);
             STRATUM_EXPECT_EQ(reloaded->cases[i].height, loaded->cases[i].height);
+            STRATUM_EXPECT_EQ(reloaded->cases[i].sim_ticks, loaded->cases[i].sim_ticks);
+            STRATUM_EXPECT_EQ(reloaded->cases[i].debug_view_mode, loaded->cases[i].debug_view_mode);
             STRATUM_EXPECT_EQ(reloaded->cases[i].golden_path, loaded->cases[i].golden_path);
             STRATUM_EXPECT_EQ(reloaded->cases[i].vulkan_golden_path, loaded->cases[i].vulkan_golden_path);
+            STRATUM_EXPECT_EQ(reloaded->cases[i].opengl_golden_path, loaded->cases[i].opengl_golden_path);
             STRATUM_EXPECT_EQ(reloaded->cases[i].rois.size(), loaded->cases[i].rois.size());
             STRATUM_EXPECT_NEAR(reloaded->cases[i].thresholds.min_psnr_db,
                                 loaded->cases[i].thresholds.min_psnr_db, 1e-6);
@@ -241,13 +266,455 @@ STRATUM_TEST(GoldenManifest_LoadSaveRoundTrip) {
                                 loaded->cases[i].thresholds.min_ssim, 1e-6);
             STRATUM_EXPECT_NEAR(reloaded->cases[i].vulkan_thresholds.min_psnr_db,
                                 loaded->cases[i].vulkan_thresholds.min_psnr_db, 1e-6);
-            STRATUM_EXPECT_NEAR(reloaded->cases[i].vulkan_thresholds.min_ssim,
-                                loaded->cases[i].vulkan_thresholds.min_ssim, 1e-6);
+            STRATUM_EXPECT_NEAR(reloaded->cases[i].opengl_thresholds.min_psnr_db,
+                                loaded->cases[i].opengl_thresholds.min_psnr_db, 1e-6);
+            STRATUM_EXPECT_NEAR(reloaded->cases[i].vulkan_software_thresholds.min_psnr_db,
+                                loaded->cases[i].vulkan_software_thresholds.min_psnr_db, 1e-6);
         }
     }
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(VisualHarness_PngRoundTripUpdateGoldenGuardRoiAndValidationStrictness) {
+    const std::filesystem::path dir = make_temp_dir("harness_guards");
+    const PpmImage base = make_pattern_image(96u, 64u);
+
+    // 1. Lossless PNG save + load bit-exact round-trip
+    const std::filesystem::path png_path = dir / "golden.png";
+    STRATUM_EXPECT_TRUE(save_visual_image(png_path, base).has_value());
+    auto png_loaded = load_visual_image(png_path);
+    STRATUM_EXPECT_TRUE(png_loaded.has_value());
+    if (png_loaded) {
+        const VisualMetrics m = compute_visual_metrics(base, *png_loaded, 1u);
+        STRATUM_EXPECT_TRUE(m.dimensions_match);
+        STRATUM_EXPECT_EQ(static_cast<uint32_t>(m.max_channel_delta), 0u);
+        STRATUM_EXPECT_NEAR(m.rmse, 0.0, 1e-12);
+        STRATUM_EXPECT_TRUE(std::isinf(m.psnr_db));
+    }
+
+    GoldenCaseSpec spec{};
+    spec.name = "guard_case";
+    spec.width = 96u;
+    spec.height = 64u;
+    spec.golden_path = "golden.png";
+    spec.vulkan_golden_path = "golden.png";
+    spec.thresholds.min_mean_luma = 15.0;
+    spec.thresholds.max_channel_delta = 32u;
+    spec.thresholds.outlier_channel_threshold = 4u;
+    spec.thresholds.max_outlier_pixel_fraction = 0.02;
+    spec.vulkan_thresholds = spec.thresholds;
+
+    // 2. --update-golden MUST refuse to overwrite existing valid golden when given blank frame
+    {
+        PpmImage blank{};
+        blank.width = 96u;
+        blank.height = 64u;
+        blank.rgb.assign(96u * 64u * 3u, 0u);
+        VisualEvalOptions upd{};
+        upd.update_golden = true;
+        const VisualCaseResult r = evaluate_visual_case(spec, dir, "software", blank, upd);
+        STRATUM_EXPECT_FALSE(r.passed);
+        STRATUM_EXPECT_FALSE(r.updated_golden);
+        auto still_good = load_visual_image(png_path);
+        STRATUM_EXPECT_TRUE(still_good.has_value());
+        if (still_good) {
+            STRATUM_EXPECT_EQ(static_cast<uint32_t>(compute_visual_metrics(base, *still_good).max_channel_delta), 0u);
+        }
+    }
+
+    // 3. --update-golden MUST refuse to overwrite when Vulkan validation errors > 0 or sync_val missing
+    {
+        PpmImage altered = base;
+        altered.rgb[0] = static_cast<uint8_t>(255u - altered.rgb[0]);
+        VisualEvalOptions upd{};
+        upd.update_golden = true;
+        upd.require_validation = true;
+        upd.require_sync_validation = true;
+        const VisualCaseResult r_err = evaluate_visual_case(
+            spec, dir, "vulkan", altered, upd, 1ULL, 0ULL, 0ULL, true, true);
+        STRATUM_EXPECT_FALSE(r_err.passed);
+        STRATUM_EXPECT_FALSE(r_err.updated_golden);
+
+        const VisualCaseResult r_nosync = evaluate_visual_case(
+            spec, dir, "vulkan", altered, upd, 0ULL, 0ULL, 0ULL, true, false);
+        STRATUM_EXPECT_FALSE(r_nosync.passed);
+        STRATUM_EXPECT_FALSE(r_nosync.updated_golden);
+
+        auto still_good = load_visual_image(png_path);
+        STRATUM_EXPECT_TRUE(still_good.has_value());
+        if (still_good) {
+            STRATUM_EXPECT_EQ(static_cast<uint32_t>(compute_visual_metrics(base, *still_good).max_channel_delta), 0u);
+        }
+    }
+
+    // 4. --update-golden MUST refuse to overwrite on non-deterministic self-consistency mismatch
+    {
+        PpmImage mismatched = base;
+        for (uint8_t& c : mismatched.rgb) {
+            c = static_cast<uint8_t>(255u - c);
+        }
+        VisualEvalOptions upd{};
+        upd.update_golden = true;
+        const VisualCaseResult r_nd = evaluate_visual_case(
+            spec, dir, "software", base, upd, 0ULL, 0ULL, 0ULL, false, false, &mismatched);
+        STRATUM_EXPECT_FALSE(r_nd.passed);
+        STRATUM_EXPECT_FALSE(r_nd.updated_golden);
+        STRATUM_EXPECT_FALSE(r_nd.self_consistency_passed);
+    }
+
+    // 5. ROI enforcement: max_outlier_pixel_fraction AND min_mean_luma MUST fail when violated
+    {
+        GoldenCaseSpec roi_spec = spec;
+        roi_spec.thresholds.min_psnr_db = 10.0;
+        roi_spec.thresholds.min_ssim = 0.5;
+        roi_spec.thresholds.max_rmse = 80.0;
+        roi_spec.thresholds.max_channel_delta = 200u;
+        roi_spec.thresholds.outlier_channel_threshold = 4u;
+        roi_spec.thresholds.max_outlier_pixel_fraction = 0.5;
+        RoiRect roi{};
+        roi.name = "strict_roi";
+        roi.x = 0u;
+        roi.y = 0u;
+        roi.width = 32u;
+        roi.height = 32u;
+        roi.max_outlier_pixel_fraction = 0.05;
+        roi.min_mean_luma = 10.0;
+        roi_spec.rois.push_back(roi);
+
+        // Shift 20% of ROI pixels by +10 (> outlier_channel_threshold 4) -> outlier fraction 0.20 > 0.05
+        PpmImage outlier_img = base;
+        for (uint32_t y = 0u; y < 8u; ++y) {
+            for (uint32_t x = 0u; x < 32u; ++x) {
+                const size_t o = (static_cast<size_t>(y) * 96u + x) * 3u;
+                outlier_img.rgb[o + 0u] = static_cast<uint8_t>(std::min<int>(255, outlier_img.rgb[o + 0u] + 10));
+            }
+        }
+        const VisualCaseResult r_out = evaluate_visual_case(roi_spec, dir, "software", outlier_img);
+        STRATUM_EXPECT_FALSE(r_out.passed);
+        STRATUM_EXPECT_EQ(r_out.roi_results.size(), 1u);
+        STRATUM_EXPECT_FALSE(r_out.roi_results[0].passed);
+
+        // Darken ROI to 0 luma while full image stays bright -> ROI min_mean_luma fails
+        PpmImage dark_roi = base;
+        for (uint32_t y = 0u; y < 32u; ++y) {
+            for (uint32_t x = 0u; x < 32u; ++x) {
+                const size_t o = (static_cast<size_t>(y) * 96u + x) * 3u;
+                dark_roi.rgb[o + 0u] = 0u;
+                dark_roi.rgb[o + 1u] = 0u;
+                dark_roi.rgb[o + 2u] = 0u;
+            }
+        }
+        RoiRect luma_roi = roi;
+        luma_roi.max_outlier_pixel_fraction = 1.0;
+        luma_roi.min_mean_luma = 20.0;
+        roi_spec.rois[0] = luma_roi;
+        const VisualCaseResult r_luma = evaluate_visual_case(roi_spec, dir, "software", dark_roi);
+        STRATUM_EXPECT_FALSE(r_luma.passed);
+        STRATUM_EXPECT_FALSE(r_luma.roi_results[0].passed);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(PngAndPpm_CodecHardeningRoundTripAndCorruptionRejection) {
+    auto test_crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0u; i < len; ++i) {
+            c ^= data[i];
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            }
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto write_be32 = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto read_be32 = [](const uint8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24u) |
+               (static_cast<uint32_t>(p[1]) << 16u) |
+               (static_cast<uint32_t>(p[2]) << 8u) |
+               static_cast<uint32_t>(p[3]);
+    };
+
+    // 1. 1x1 and odd-dimension >64 KiB incompressible noise round-trip (RGB24 & RGBA8)
+    {
+        const std::array<uint8_t, 3> px1_rgb = {42u, 137u, 251u};
+        auto enc1_rgb = assets::encode_png_rgb24(px1_rgb, 1u, 1u);
+        STRATUM_EXPECT_TRUE(enc1_rgb.has_value());
+        if (enc1_rgb) {
+            auto dec1 = assets::parse_png(*enc1_rgb, true);
+            STRATUM_EXPECT_TRUE(dec1.has_value());
+            if (dec1) {
+                STRATUM_EXPECT_EQ(dec1->width, 1u);
+                STRATUM_EXPECT_EQ(dec1->height, 1u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[0], 42u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[1], 137u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[2], 251u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[3], 255u);
+            }
+        }
+
+        const std::array<uint8_t, 4> px1_rgba = {11u, 99u, 200u, 128u};
+        auto enc1_rgba = assets::encode_png_rgba8(px1_rgba, 1u, 1u);
+        STRATUM_EXPECT_TRUE(enc1_rgba.has_value());
+        if (enc1_rgba) {
+            auto dec1 = assets::parse_png(*enc1_rgba, true);
+            STRATUM_EXPECT_TRUE(dec1.has_value());
+            if (dec1) {
+                STRATUM_EXPECT_EQ(dec1->rgba8[0], 11u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[1], 99u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[2], 200u);
+                STRATUM_EXPECT_EQ(dec1->rgba8[3], 128u);
+            }
+        }
+
+        // Incompressible pseudorandom noise >64 KiB (257x131x3 = 101,001 bytes; 193x127x4 = 98,044 bytes)
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto next_byte = [&]() -> uint8_t {
+            rng ^= rng >> 12u;
+            rng ^= rng << 25u;
+            rng ^= rng >> 27u;
+            return static_cast<uint8_t>((rng * 0x2545F4914F6CDD1DULL) >> 56u);
+        };
+
+        const uint32_t nw = 257u;
+        const uint32_t nh = 131u;
+        std::vector<uint8_t> noise_rgb(static_cast<size_t>(nw) * nh * 3u);
+        for (uint8_t& b : noise_rgb) b = next_byte();
+        auto enc_rgb = assets::encode_png_rgb24(noise_rgb, nw, nh);
+        STRATUM_EXPECT_TRUE(enc_rgb.has_value());
+        if (enc_rgb) {
+            auto dec = assets::parse_png(*enc_rgb, true);
+            STRATUM_EXPECT_TRUE(dec.has_value());
+            if (dec) {
+                STRATUM_EXPECT_EQ(dec->width, nw);
+                STRATUM_EXPECT_EQ(dec->height, nh);
+                bool exact = true;
+                for (size_t i = 0u; i < static_cast<size_t>(nw) * nh; ++i) {
+                    if (dec->rgba8[i * 4u + 0u] != noise_rgb[i * 3u + 0u] ||
+                        dec->rgba8[i * 4u + 1u] != noise_rgb[i * 3u + 1u] ||
+                        dec->rgba8[i * 4u + 2u] != noise_rgb[i * 3u + 2u] ||
+                        dec->rgba8[i * 4u + 3u] != 255u) {
+                        exact = false;
+                        break;
+                    }
+                }
+                STRATUM_EXPECT_TRUE(exact);
+            }
+        }
+
+        const uint32_t aw = 193u;
+        const uint32_t ah = 127u;
+        std::vector<uint8_t> noise_rgba(static_cast<size_t>(aw) * ah * 4u);
+        for (uint8_t& b : noise_rgba) b = next_byte();
+        auto enc_rgba = assets::encode_png_rgba8(noise_rgba, aw, ah);
+        STRATUM_EXPECT_TRUE(enc_rgba.has_value());
+        if (enc_rgba) {
+            auto dec = assets::parse_png(*enc_rgba, false);
+            STRATUM_EXPECT_TRUE(dec.has_value());
+            if (dec) {
+                STRATUM_EXPECT_EQ(dec->width, aw);
+                STRATUM_EXPECT_EQ(dec->height, ah);
+                STRATUM_EXPECT_TRUE(dec->rgba8 == noise_rgba);
+            }
+        }
+    }
+
+    // 2. Encoder invalid dimensions & exact buffer size rejection
+    {
+        const std::vector<uint8_t> buf16(16u, 0x55u);
+        auto r0 = assets::encode_png_rgb24(buf16, 0u, 2u);
+        STRATUM_EXPECT_FALSE(r0.has_value());
+        if (!r0) STRATUM_EXPECT_EQ(static_cast<int>(r0.error().code), static_cast<int>(ErrorCode::InvalidArgument));
+
+        auto r1 = assets::encode_png_rgb24(buf16, 2u, 0u);
+        STRATUM_EXPECT_FALSE(r1.has_value());
+
+        auto r_huge_dim = assets::encode_png_rgb24(buf16, 16385u, 1u);
+        STRATUM_EXPECT_FALSE(r_huge_dim.has_value());
+
+        auto r_over_cap = assets::encode_png_rgba8(buf16, 10000u, 10000u);
+        STRATUM_EXPECT_FALSE(r_over_cap.has_value());
+
+        // Oversized buffer (RGBA8 2x2 = 16 bytes passed to RGB24 2x2 expecting 12 bytes) MUST fail
+        auto r_oversized = assets::encode_png_rgb24(buf16, 2u, 2u);
+        STRATUM_EXPECT_FALSE(r_oversized.has_value());
+        if (!r_oversized) {
+            STRATUM_EXPECT_EQ(static_cast<int>(r_oversized.error().code), static_cast<int>(ErrorCode::InvalidArgument));
+        }
+
+        // Undersized buffer MUST fail
+        auto r_short = assets::encode_png_rgba8(buf16, 3u, 2u);
+        STRATUM_EXPECT_FALSE(r_short.has_value());
+    }
+
+    // 3. Corrupted PNG rejection: bad CRC32, bad Adler-32, truncated Adler-32, non-empty IEND, chunk before IHDR
+    {
+        const PpmImage pat = make_pattern_image(33u, 19u);
+        auto valid_res = assets::encode_png_rgb24(pat.rgb, pat.width, pat.height);
+        STRATUM_EXPECT_TRUE(valid_res.has_value());
+        if (valid_res) {
+            const std::vector<uint8_t>& valid = *valid_res;
+            STRATUM_EXPECT_TRUE(assets::parse_png(valid, true).has_value());
+
+            // 3a. Flip a bit in IHDR CRC32 (bytes 8..32 -> CRC at offset 29..32)
+            {
+                std::vector<uint8_t> bad = valid;
+                bad[32] ^= 0x01u;
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+
+            // Locate IDAT and IEND chunk offsets
+            size_t idat_off = 0u;
+            size_t iend_off = 0u;
+            size_t pos = 8u;
+            while (pos + 12u <= valid.size()) {
+                const uint32_t clen = read_be32(valid.data() + pos);
+                if (std::memcmp(valid.data() + pos + 4u, "IDAT", 4u) == 0) idat_off = pos;
+                if (std::memcmp(valid.data() + pos + 4u, "IEND", 4u) == 0) iend_off = pos;
+                pos += 12u + static_cast<size_t>(clen);
+            }
+            STRATUM_EXPECT_TRUE(idat_off > 8u && iend_off > idat_off);
+
+            // 3b. Flip a bit in IDAT CRC32
+            {
+                std::vector<uint8_t> bad = valid;
+                const uint32_t clen = read_be32(bad.data() + idat_off);
+                bad[idat_off + 8u + clen] ^= 0x80u;
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+
+            // 3c. Flip Adler-32 byte inside IDAT AND recompute valid IDAT CRC32 -> inflate_zlib MUST reject
+            {
+                std::vector<uint8_t> bad = valid;
+                const uint32_t clen = read_be32(bad.data() + idat_off);
+                bad[idat_off + 8u + clen - 1u] ^= 0x01u;
+                const uint32_t new_crc = test_crc32(bad.data() + idat_off + 4u, 4u + clen);
+                write_be32(bad.data() + idat_off + 8u + clen, new_crc);
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+
+            // 3d. Strip 4-byte Adler-32 trailer from IDAT AND fix IDAT length + CRC32 -> inflate_zlib MUST reject
+            {
+                const uint32_t clen = read_be32(valid.data() + idat_off);
+                STRATUM_EXPECT_TRUE(clen > 6u);
+                const uint32_t new_clen = clen - 4u;
+                std::vector<uint8_t> bad;
+                bad.insert(bad.end(), valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(idat_off));
+                const size_t new_idat = bad.size();
+                bad.resize(new_idat + 8u + new_clen + 4u);
+                write_be32(bad.data() + new_idat, new_clen);
+                std::memcpy(bad.data() + new_idat + 4u, "IDAT", 4u);
+                std::memcpy(bad.data() + new_idat + 8u, valid.data() + idat_off + 8u, new_clen);
+                const uint32_t new_crc = test_crc32(bad.data() + new_idat + 4u, 4u + new_clen);
+                write_be32(bad.data() + new_idat + 8u + new_clen, new_crc);
+                bad.insert(bad.end(), valid.begin() + static_cast<std::ptrdiff_t>(iend_off), valid.end());
+
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+
+            // 3e. Non-empty IEND chunk (with valid CRC32) MUST reject
+            {
+                std::vector<uint8_t> bad(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(iend_off));
+                const size_t off = bad.size();
+                bad.resize(off + 13u);
+                write_be32(bad.data() + off, 1u);
+                std::memcpy(bad.data() + off + 4u, "IEND", 4u);
+                bad[off + 8u] = 0xAAu;
+                write_be32(bad.data() + off + 9u, test_crc32(bad.data() + off + 4u, 5u));
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+
+            // 3f. Valid-CRC chunk appearing BEFORE IHDR MUST reject
+            {
+                std::vector<uint8_t> bad(valid.begin(), valid.begin() + 8);
+                const size_t off = bad.size();
+                bad.resize(off + 13u);
+                write_be32(bad.data() + off, 1u);
+                std::memcpy(bad.data() + off + 4u, "tEXt", 4u);
+                bad[off + 8u] = 'x';
+                write_be32(bad.data() + off + 9u, test_crc32(bad.data() + off + 4u, 5u));
+                bad.insert(bad.end(), valid.begin() + 8, valid.end());
+                auto res = assets::parse_png(bad, true);
+                STRATUM_EXPECT_FALSE(res.has_value());
+                if (!res) {
+                    STRATUM_EXPECT_EQ(static_cast<int>(res.error().code), static_cast<int>(ErrorCode::ParseError));
+                }
+            }
+        }
+    }
+
+    // 4. Malformed PPM rejection (strict digit-only dimensions, 16384 / 256 MiB cap, truncation)
+    {
+        const std::filesystem::path dir = make_temp_dir("ppm_hardening");
+        auto write_raw = [&](std::string_view name, std::string_view content) {
+            const std::filesystem::path p = dir / name;
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+            return p;
+        };
+
+        const auto p_garbage = write_raw("garbage_dim.ppm", "P6\n640abc 4\n255\n0123456789abcdef");
+        auto r_garbage = load_ppm(p_garbage);
+        STRATUM_EXPECT_FALSE(r_garbage.has_value());
+        if (!r_garbage) {
+            STRATUM_EXPECT_EQ(static_cast<int>(r_garbage.error().code), static_cast<int>(ErrorCode::ParseError));
+        }
+
+        const auto p_over_dim = write_raw("over_dim.ppm", "P6\n20000 1\n255\n123");
+        auto r_over_dim = load_ppm(p_over_dim);
+        STRATUM_EXPECT_FALSE(r_over_dim.has_value());
+        if (!r_over_dim) {
+            STRATUM_EXPECT_EQ(static_cast<int>(r_over_dim.error().code), static_cast<int>(ErrorCode::ParseError));
+        }
+
+        const auto p_over_budget = write_raw("over_budget.ppm", "P6\n10000 10000\n255\n123");
+        auto r_over_budget = load_ppm(p_over_budget);
+        STRATUM_EXPECT_FALSE(r_over_budget.has_value());
+        if (!r_over_budget) {
+            STRATUM_EXPECT_EQ(static_cast<int>(r_over_budget.error().code), static_cast<int>(ErrorCode::ParseError));
+        }
+
+        const auto p_trunc = write_raw("truncated.ppm", "P6\n16 16\n255\nabc");
+        auto r_trunc = load_ppm(p_trunc);
+        STRATUM_EXPECT_FALSE(r_trunc.has_value());
+        if (!r_trunc) {
+            STRATUM_EXPECT_EQ(static_cast<int>(r_trunc.error().code), static_cast<int>(ErrorCode::ParseError));
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
@@ -265,10 +732,10 @@ STRATUM_TEST(SoftwareRhi_GoldenManifestAndNegativePerturbationGate) {
         opts.diff_dir = env_diff;
     }
 
-    // 1. Positive gate: all 5 canonical scenes pass deterministic Software RHI goldens
+    // 1. Positive gate: all 6 Software-compatible canonical scenes pass deterministic Software RHI goldens
     const VisualTestReport rep = run_golden_manifest_software(*manifest_res, manifest_dir, opts);
-    STRATUM_EXPECT_EQ(rep.total_cases, 5u);
-    STRATUM_EXPECT_EQ(rep.passed_cases, 5u);
+    STRATUM_EXPECT_EQ(rep.total_cases, 6u);
+    STRATUM_EXPECT_EQ(rep.passed_cases, 6u);
     STRATUM_EXPECT_EQ(rep.failed_cases, 0u);
     STRATUM_EXPECT_TRUE(rep.passed);
     STRATUM_EXPECT_EQ(rep.leaked_bytes_after_teardown, 0ULL);

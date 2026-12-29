@@ -36,6 +36,7 @@
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "stratum/test/visual_regression.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1289,7 +1290,8 @@ STRATUM_TEST(rank4_vulkan_validation_layer_clean_render) {
 STRATUM_TEST(rank4_image_regression_repeat_determinism_and_visual_diff) {
     TempDirGuard tmp("render_rank4_img");
 
-    auto render_scene_ppm = [&](const std::filesystem::path& out_ppm, bool use_texture, Float4 color) {
+    bool is_sw_vk = false;
+    auto render_scene_img = [&](bool use_texture, Float4 color) -> stratum::test::PpmImage {
         ecs::World world;
         assets::AssetRegistry reg;
         auto cube_id = reg.load_mesh("proc://cube");
@@ -1335,49 +1337,114 @@ STRATUM_TEST(rank4_image_regression_repeat_determinism_and_visual_diff) {
         cfg.width = 320;
         cfg.height = 240;
         STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        is_sw_vk = (renderer.context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
         for (int f = 0; f < 3; ++f) {
             STRATUM_EXPECT_TRUE(renderer.render_world(world, reg).has_value());
         }
-        STRATUM_EXPECT_TRUE(renderer.dump_ppm(out_ppm).has_value());
+        std::vector<uint8_t> rgba8;
+        uint32_t rw = 0u, rh = 0u;
+        STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(rgba8, rw, rh).has_value());
         renderer.shutdown();
+        auto img_res = stratum::test::ppm_from_rgba8(rgba8, rw, rh);
+        STRATUM_EXPECT_TRUE(img_res.has_value());
+        return img_res ? std::move(*img_res) : stratum::test::PpmImage{};
     };
 
-    const auto ppm_a = tmp.path / "repeat_a.ppm";
-    const auto ppm_b = tmp.path / "repeat_b.ppm";
-    const auto ppm_changed = tmp.path / "changed.ppm";
-    const auto ppm_diff = tmp.path / "diff.ppm";
-
-    render_scene_ppm(ppm_a, true, {1.0f, 1.0f, 1.0f, 1.0f});
-    render_scene_ppm(ppm_b, true, {1.0f, 1.0f, 1.0f, 1.0f});
-    render_scene_ppm(ppm_changed, false, {0.1f, 0.85f, 0.25f, 1.0f});
+    const stratum::test::PpmImage img_a = render_scene_img(true, {1.0f, 1.0f, 1.0f, 1.0f});
+    const stratum::test::PpmImage img_b = render_scene_img(true, {1.0f, 1.0f, 1.0f, 1.0f});
+    const stratum::test::PpmImage img_changed = render_scene_img(false, {0.1f, 0.85f, 0.25f, 1.0f});
 
     // 1. Repeat-render determinism: SSIM == 1.0, MAE == 0.0, max_channel_diff == 0
-    auto same_res = stratum::test::compare_ppm(ppm_a, ppm_b);
-    STRATUM_EXPECT_TRUE(same_res.has_value());
-    STRATUM_EXPECT_TRUE(same_res->dimensions_match);
-    STRATUM_EXPECT_NEAR(same_res->ssim, 1.0, 1e-9);
-    STRATUM_EXPECT_NEAR(same_res->mae, 0.0, 1e-9);
-    STRATUM_EXPECT_EQ(same_res->max_channel_diff, 0u);
-    STRATUM_EXPECT_TRUE(std::isinf(same_res->psnr_db));
+    const auto same_m = stratum::test::compare_images(img_a, img_b);
+    STRATUM_EXPECT_TRUE(same_m.dimensions_match);
+    STRATUM_EXPECT_NEAR(same_m.ssim, 1.0, 1e-9);
+    STRATUM_EXPECT_NEAR(same_m.mae, 0.0, 1e-9);
+    STRATUM_EXPECT_EQ(same_m.max_channel_diff, 0u);
+    STRATUM_EXPECT_TRUE(std::isinf(same_m.psnr_db));
 
-    auto gate_ok = stratum::test::check_ppm_regression(ppm_a, ppm_b);
-    STRATUM_EXPECT_TRUE(gate_ok.has_value());
+    // 2. Assert against real checked-in golden baseline (tests/golden/vulkan/rank4_render_crate.png)
+    std::filesystem::path golden_dir = std::filesystem::path("tests") / "golden";
+#if defined(STRATUM_SOURCE_DIR)
+    {
+        const std::filesystem::path from_src = std::filesystem::path(STRATUM_SOURCE_DIR) / "tests" / "golden";
+        std::error_code ec;
+        if (std::filesystem::exists(from_src, ec)) {
+            golden_dir = from_src;
+        }
+    }
+#endif
 
-    // 2. Intentional visual change MUST fail regression gate (SSIM < 0.99) and write visual diff PPM
-    auto diff_res = stratum::test::compare_ppm(ppm_changed, ppm_a);
-    STRATUM_EXPECT_TRUE(diff_res.has_value());
-    STRATUM_EXPECT_TRUE(diff_res->dimensions_match);
-    STRATUM_EXPECT_TRUE(diff_res->ssim < 0.99);
-    STRATUM_EXPECT_TRUE(diff_res->max_channel_diff > 10u);
+    stratum::test::GoldenCaseSpec crate_spec{};
+    crate_spec.name = "rank4_render_crate";
+    crate_spec.width = 320u;
+    crate_spec.height = 240u;
+    crate_spec.golden_path = "vulkan/rank4_render_crate.png";
+    crate_spec.vulkan_golden_path = "vulkan/rank4_render_crate.png";
+    crate_spec.vulkan_thresholds = {
+        .min_psnr_db = 36.0,
+        .min_ssim = 0.990,
+        .max_rmse = 4.2,
+        .max_channel_delta = 144u,
+        .outlier_channel_threshold = 6u,
+        .max_outlier_pixel_fraction = 0.02,
+        .min_mean_luma = 12.0
+    };
+    crate_spec.vulkan_software_thresholds = {
+        .min_psnr_db = 28.0,
+        .min_ssim = 0.960,
+        .max_rmse = 10.0,
+        .max_channel_delta = 180u,
+        .outlier_channel_threshold = 8u,
+        .max_outlier_pixel_fraction = 0.05,
+        .min_mean_luma = 12.0
+    };
+    crate_spec.rois.push_back(stratum::test::RoiRect{"crate_center", 80u, 48u, 160u, 144u});
 
-    auto gate_fail = stratum::test::check_ppm_regression(ppm_changed, ppm_a, {}, ppm_diff);
-    STRATUM_EXPECT_FALSE(gate_fail.has_value());
-    STRATUM_EXPECT_EQ(gate_fail.error().code, ErrorCode::ValidationError);
-    STRATUM_EXPECT_TRUE(std::filesystem::exists(ppm_diff));
-    auto loaded_diff = stratum::test::load_ppm(ppm_diff);
+    stratum::test::VisualEvalOptions pos_opts{};
+    pos_opts.use_gpu_thresholds = true;
+    pos_opts.is_software_vulkan = is_sw_vk;
+    pos_opts.update_golden = stratum::test::detail::is_update_golden_enabled();
+
+    const stratum::test::VisualCaseResult pos_res = stratum::test::evaluate_visual_case(
+        crate_spec, golden_dir, "vulkan", img_a, pos_opts, 0ULL, 0ULL, 0ULL, false, false, &img_b);
+    if (!pos_res.passed) {
+        for (const std::string& r : pos_res.failure_reasons) {
+            std::fprintf(stderr, "  [rank4_render_crate golden fail] %s\n", r.c_str());
+        }
+    }
+    STRATUM_EXPECT_TRUE(pos_res.passed);
+    STRATUM_EXPECT_TRUE(pos_res.self_consistency_passed);
+    STRATUM_EXPECT_EQ(pos_res.roi_results.size(), 1u);
+    STRATUM_EXPECT_TRUE(pos_res.roi_results[0].passed);
+
+    // 3. Injected visual regression MUST strictly FAIL and generate thermal heatmap + side-by-side diff
+    stratum::test::VisualEvalOptions neg_opts{};
+    neg_opts.diff_dir = tmp.path / "diffs";
+    neg_opts.use_gpu_thresholds = true;
+    neg_opts.is_software_vulkan = is_sw_vk;
+    neg_opts.diff_amplify = 4u;
+
+    const stratum::test::VisualCaseResult neg_res = stratum::test::evaluate_visual_case(
+        crate_spec, golden_dir, "vulkan", img_changed, neg_opts);
+    STRATUM_EXPECT_FALSE(neg_res.passed);
+    STRATUM_EXPECT_TRUE(neg_res.metrics.ssim < 0.99);
+    STRATUM_EXPECT_TRUE(neg_res.metrics.max_channel_delta > 20u);
+    STRATUM_EXPECT_TRUE(!neg_res.roi_results.empty() && !neg_res.roi_results[0].passed);
+    STRATUM_EXPECT_TRUE(!neg_res.diff_path.empty() && std::filesystem::exists(neg_res.diff_path));
+    STRATUM_EXPECT_TRUE(!neg_res.heatmap_path.empty() && std::filesystem::exists(neg_res.heatmap_path));
+
+    auto loaded_diff = stratum::test::load_ppm(neg_res.diff_path);
     STRATUM_EXPECT_TRUE(loaded_diff.has_value());
-    STRATUM_EXPECT_EQ(loaded_diff->width, 320u);
-    STRATUM_EXPECT_EQ(loaded_diff->height, 240u);
+    if (loaded_diff) {
+        STRATUM_EXPECT_EQ(loaded_diff->width, 320u * 3u + 4u);
+        STRATUM_EXPECT_EQ(loaded_diff->height, 240u + 16u);
+    }
+    auto loaded_heat = stratum::test::load_ppm(neg_res.heatmap_path);
+    STRATUM_EXPECT_TRUE(loaded_heat.has_value());
+    if (loaded_heat) {
+        STRATUM_EXPECT_EQ(loaded_heat->width, 320u);
+        STRATUM_EXPECT_EQ(loaded_heat->height, 240u);
+    }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

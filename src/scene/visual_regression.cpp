@@ -1,8 +1,11 @@
 #include "stratum/test/visual_regression.hpp"
+#include "stratum/assets/texture.hpp"
+#include "stratum/rhi/debug_view.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -289,7 +292,67 @@ void apply_camera_override(scene::SceneDocument& doc,
     primary->far_z = cam_override->far_z;
 }
 
+bool is_png_extension(const std::filesystem::path& path) noexcept {
+    std::string ext = path.extension().string();
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext == ".png";
+}
+
+double compute_image_mean_luma(const PpmImage& img) noexcept {
+    if (img.width == 0u || img.height == 0u) return 0.0;
+    const size_t px_count = static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
+    if (img.rgb.size() < px_count * 3u) return 0.0;
+    double sum = 0.0;
+    for (size_t i = 0u; i < px_count; ++i) {
+        sum += compute_luma(img.rgb[i * 3u + 0u], img.rgb[i * 3u + 1u], img.rgb[i * 3u + 2u]);
+    }
+    return sum / static_cast<double>(px_count);
+}
+
+std::string find_repo_relative_asset(const std::filesystem::path& manifest_dir,
+                                     std::string_view repo_rel) {
+    std::error_code ec;
+    const std::filesystem::path direct(repo_rel);
+    if (std::filesystem::exists(direct, ec)) {
+        return std::filesystem::weakly_canonical(direct, ec).string();
+    }
+    std::filesystem::path probe = manifest_dir;
+    for (int up = 0; up < 6 && !probe.empty(); ++up) {
+        const std::filesystem::path cand = probe / direct;
+        if (std::filesystem::exists(cand, ec)) {
+            return std::filesystem::weakly_canonical(cand, ec).string();
+        }
+        if (probe == probe.parent_path()) break;
+        probe = probe.parent_path();
+    }
+    return std::string(repo_rel);
+}
+
 } // namespace
+
+Result<PpmImage> load_visual_image(const std::filesystem::path& path) {
+    if (is_png_extension(path)) {
+        auto tex = assets::load_png(path, true);
+        if (!tex) {
+            return std::unexpected(tex.error());
+        }
+        return ppm_from_rgba8(tex->rgba8, tex->width, tex->height);
+    }
+    return load_ppm(path);
+}
+
+Status save_visual_image(const std::filesystem::path& path, const PpmImage& img) {
+    if (img.width == 0u || img.height == 0u ||
+        img.rgb.size() != static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 3u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid image payload"));
+    }
+    if (is_png_extension(path)) {
+        return assets::save_png_rgb24(path, img.rgb, img.width, img.height);
+    }
+    return save_ppm(path, img);
+}
 
 Result<PpmImage> ppm_from_rgba8(std::span<const uint8_t> rgba8,
                                 uint32_t width,
@@ -643,7 +706,7 @@ std::filesystem::path resolve_golden_image_path(const GoldenCaseSpec& spec,
         const std::string subdir = (backend_name == "vulkan" || backend_name == "opengl")
             ? std::string(backend_name)
             : std::string("software");
-        gp = std::filesystem::path(subdir) / (sanitize_artifact_token(spec.name) + ".ppm");
+        gp = std::filesystem::path(subdir) / (sanitize_artifact_token(spec.name) + ".png");
     }
     if (gp.is_relative() && !manifest_dir.empty()) {
         return manifest_dir / gp;
@@ -676,29 +739,105 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
     const std::filesystem::path golden_path = resolve_golden_image_path(spec, manifest_dir, backend_name);
     res.golden_path = golden_path.string();
 
+    const bool use_vk_native = (backend_name == "vulkan") && !spec.vulkan_golden_path.empty();
+    const bool use_gl_native = (backend_name == "opengl") && !spec.opengl_golden_path.empty();
+    const VisualThresholds& thresh = use_vk_native
+        ? (opts.is_software_vulkan ? spec.vulkan_software_thresholds : spec.vulkan_thresholds)
+        : (use_gl_native
+               ? spec.opengl_thresholds
+               : (opts.use_gpu_thresholds ? spec.gpu_thresholds : spec.thresholds));
+
+    // Pre-write sanity, determinism, and Vulkan validation checks MUST run BEFORE --update-golden
+    // so blank, corrupt, non-deterministic, or VVL-failing renders can NEVER overwrite baselines.
+    const size_t expected_actual_bytes =
+        static_cast<size_t>(actual.width) * static_cast<size_t>(actual.height) * 3u;
+    const bool actual_payload_valid =
+        actual.width > 0u && actual.height > 0u && actual.rgb.size() == expected_actual_bytes;
+    double actual_mean_luma = 0.0;
+    bool actual_luma_checked = false;
+    if (!actual_payload_valid) {
+        res.failure_reasons.push_back(std::format(
+            "Invalid actual image payload ({}x{}, {} bytes)",
+            actual.width, actual.height, actual.rgb.size()));
+    } else {
+        if (spec.width > 0u && spec.height > 0u &&
+            (actual.width != spec.width || actual.height != spec.height)) {
+            res.failure_reasons.push_back(std::format(
+                "Actual render dimensions {}x{} do not match spec {}x{}",
+                actual.width, actual.height, spec.width, spec.height));
+        }
+        actual_mean_luma = compute_image_mean_luma(actual);
+        actual_luma_checked = true;
+        res.metrics.mean_luma_actual = actual_mean_luma;
+        if (actual_mean_luma < thresh.min_mean_luma) {
+            res.failure_reasons.push_back(std::format(
+                "Rendered frame appears dark/blank (mean_luma={:.3f} < min {:.3f})",
+                actual_mean_luma, thresh.min_mean_luma));
+        }
+    }
+
+    // Optional deterministic self-consistency check (e.g. two independent frames on GPU)
+    if (second_frame_for_consistency != nullptr) {
+        res.self_consistency_checked = true;
+        res.self_consistency_metrics = compute_visual_metrics(
+            actual, *second_frame_for_consistency, 2u, std::nullopt);
+        res.self_consistency_passed =
+            res.self_consistency_metrics.dimensions_match &&
+            res.self_consistency_metrics.ssim >= 0.995 &&
+            res.self_consistency_metrics.psnr_db >= 42.0 &&
+            res.self_consistency_metrics.rmse <= 2.0;
+        if (!res.self_consistency_passed) {
+            res.failure_reasons.push_back(std::format(
+                "Non-deterministic GPU render detected between repeated frames (psnr={:.2f} dB, ssim={:.5f}, rmse={:.3f})",
+                res.self_consistency_metrics.psnr_db,
+                res.self_consistency_metrics.ssim,
+                res.self_consistency_metrics.rmse));
+        }
+    }
+
+    // Strict Vulkan validation & sync-validation enforcement (zero silent-pass loopholes)
+    if (backend_name == "vulkan") {
+        if ((opts.require_validation || opts.require_sync_validation) && !vk_validation_enabled) {
+            res.failure_reasons.push_back(
+                "Required Vulkan validation layer (VK_LAYER_KHRONOS_validation) is not enabled");
+        }
+        if (opts.require_sync_validation && !vk_sync_validation_enabled) {
+            res.failure_reasons.push_back(
+                "Required Vulkan synchronization validation is not enabled");
+        }
+    }
+    if (vk_validation_errors > 0ULL) {
+        res.failure_reasons.push_back(std::format(
+            "Vulkan validation reported {} error(s)", vk_validation_errors));
+    }
+    if (vk_sync_errors > 0ULL) {
+        res.failure_reasons.push_back(std::format(
+            "Vulkan synchronization validation reported {} error(s)", vk_sync_errors));
+    }
+
     if (opts.update_golden) {
-        if (auto st = save_ppm(golden_path, actual); !st) {
-            res.failure_reasons.push_back("Failed to write golden PPM: " + st.error().message);
+        if (res.failure_reasons.empty()) {
+            if (auto st = save_visual_image(golden_path, actual); !st) {
+                res.failure_reasons.push_back("Failed to write golden image: " + st.error().message);
+            } else {
+                res.updated_golden = true;
+            }
         } else {
-            res.updated_golden = true;
+            res.failure_reasons.push_back(
+                "Refused --update-golden write because pre-write luma/consistency/validation checks failed");
         }
     }
 
     PpmImage golden{};
-    auto golden_res = load_ppm(golden_path);
+    auto golden_res = load_visual_image(golden_path);
     if (!golden_res) {
-        res.failure_reasons.push_back("Failed to load golden PPM '" + golden_path.string() +
+        res.failure_reasons.push_back("Failed to load golden image '" + golden_path.string() +
                                       "': " + golden_res.error().message);
     } else {
         golden = std::move(*golden_res);
     }
 
-    const bool use_vk_native = (backend_name == "vulkan") && !spec.vulkan_golden_path.empty();
-    const VisualThresholds& thresh = use_vk_native
-        ? spec.vulkan_thresholds
-        : (opts.use_gpu_thresholds ? spec.gpu_thresholds : spec.thresholds);
-
-    if (golden.width > 0u && golden.height > 0u) {
+    if (actual_payload_valid && golden.width > 0u && golden.height > 0u) {
         res.metrics = compute_visual_metrics(actual, golden, thresh.outlier_channel_threshold, std::nullopt);
         if (!res.metrics.dimensions_match) {
             res.failure_reasons.push_back(std::format(
@@ -706,7 +845,7 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
                 res.metrics.actual_width, res.metrics.actual_height,
                 res.metrics.golden_width, res.metrics.golden_height));
         } else {
-            if (res.metrics.mean_luma_actual < thresh.min_mean_luma) {
+            if (!actual_luma_checked && res.metrics.mean_luma_actual < thresh.min_mean_luma) {
                 res.failure_reasons.push_back(std::format(
                     "Rendered frame appears dark/blank (mean_luma={:.3f} < min {:.3f})",
                     res.metrics.mean_luma_actual, thresh.min_mean_luma));
@@ -736,7 +875,7 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
                     static_cast<uint32_t>(thresh.outlier_channel_threshold)));
             }
 
-            // Evaluate Region-of-Interest (ROI) bounding boxes
+            // Evaluate Region-of-Interest (ROI) bounding boxes (all metrics including outlier fraction & min luma)
             for (const RoiRect& roi : spec.rois) {
                 RoiEvalResult rr{};
                 rr.name = roi.name;
@@ -749,11 +888,21 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
                 const uint32_t roi_max_delta = (roi.max_channel_delta >= 0)
                     ? static_cast<uint32_t>(roi.max_channel_delta)
                     : thresh.max_channel_delta;
+                const double roi_max_outlier = (roi.max_outlier_pixel_fraction >= 0.0)
+                    ? roi.max_outlier_pixel_fraction
+                    : thresh.max_outlier_pixel_fraction;
+                const double roi_min_luma = (roi.min_mean_luma >= 0.0)
+                    ? roi.min_mean_luma
+                    : thresh.min_mean_luma;
 
                 if (!rr.metrics.dimensions_match) {
                     rr.passed = false;
                     rr.failure_reason = std::format("ROI '{}' out of bounds ({},{} {}x{})",
                                                     roi.name, roi.x, roi.y, roi.width, roi.height);
+                } else if (rr.metrics.mean_luma_actual < roi_min_luma) {
+                    rr.passed = false;
+                    rr.failure_reason = std::format("ROI '{}' mean_luma {:.3f} < min {:.3f}",
+                                                    roi.name, rr.metrics.mean_luma_actual, roi_min_luma);
                 } else if (rr.metrics.psnr_db < roi_min_psnr) {
                     rr.passed = false;
                     rr.failure_reason = std::format("ROI '{}' PSNR {:.2f} dB < {:.2f} dB",
@@ -772,6 +921,10 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
                                                     roi.name,
                                                     static_cast<uint32_t>(rr.metrics.max_channel_delta),
                                                     roi_max_delta);
+                } else if (rr.metrics.outlier_pixel_fraction > roi_max_outlier) {
+                    rr.passed = false;
+                    rr.failure_reason = std::format("ROI '{}' outlier_pixel_fraction {:.5f} > max {:.5f}",
+                                                    roi.name, rr.metrics.outlier_pixel_fraction, roi_max_outlier);
                 } else {
                     rr.passed = true;
                 }
@@ -782,34 +935,6 @@ VisualCaseResult evaluate_visual_case(const GoldenCaseSpec& spec,
                 res.roi_results.push_back(std::move(rr));
             }
         }
-    }
-
-    // Optional deterministic self-consistency check (e.g. two independent frames on GPU)
-    if (second_frame_for_consistency != nullptr) {
-        res.self_consistency_checked = true;
-        res.self_consistency_metrics = compute_visual_metrics(
-            actual, *second_frame_for_consistency, 2u, std::nullopt);
-        res.self_consistency_passed =
-            res.self_consistency_metrics.dimensions_match &&
-            res.self_consistency_metrics.ssim >= 0.995 &&
-            res.self_consistency_metrics.psnr_db >= 42.0 &&
-            res.self_consistency_metrics.rmse <= 2.0;
-        if (!res.self_consistency_passed) {
-            res.failure_reasons.push_back(std::format(
-                "Non-deterministic GPU render detected between repeated frames (psnr={:.2f} dB, ssim={:.5f}, rmse={:.3f})",
-                res.self_consistency_metrics.psnr_db,
-                res.self_consistency_metrics.ssim,
-                res.self_consistency_metrics.rmse));
-        }
-    }
-
-    if (vk_validation_errors > 0ULL) {
-        res.failure_reasons.push_back(std::format(
-            "Vulkan validation reported {} error(s)", vk_validation_errors));
-    }
-    if (vk_sync_errors > 0ULL) {
-        res.failure_reasons.push_back(std::format(
-            "Vulkan synchronization validation reported {} error(s)", vk_sync_errors));
     }
 
     res.passed = res.failure_reasons.empty();
@@ -870,9 +995,17 @@ Result<GoldenManifest> load_golden_manifest(const std::filesystem::path& path) {
         (void)read_json_u32(item, "width", spec.width);
         (void)read_json_u32(item, "height", spec.height);
         (void)read_json_u32(item, "frames", spec.frames);
+        (void)read_json_u32(item, "sim_ticks", spec.sim_ticks);
         (void)read_json_string(item, "backend", spec.backend);
+        (void)read_json_string(item, "debug_view_mode", spec.debug_view_mode);
         (void)read_json_bool(item, "enable_ui_overlay", spec.enable_ui_overlay);
         (void)read_json_bool(item, "enable_nextgen", spec.enable_nextgen);
+        (void)read_json_bool(item, "enable_ddgi", spec.enable_ddgi);
+        (void)read_json_bool(item, "enable_atmosphere", spec.enable_atmosphere);
+        (void)read_json_bool(item, "enable_volumetric_clouds", spec.enable_volumetric_clouds);
+        (void)read_json_bool(item, "enable_cloth_hair", spec.enable_cloth_hair);
+        (void)read_json_bool(item, "enable_bloom", spec.enable_bloom);
+        (void)read_json_bool(item, "enable_taa", spec.enable_taa);
         (void)read_json_string(item, "golden_path", spec.golden_path);
         (void)read_json_string(item, "vulkan_golden_path", spec.vulkan_golden_path);
         (void)read_json_string(item, "opengl_golden_path", spec.opengl_golden_path);
@@ -902,6 +1035,12 @@ Result<GoldenManifest> load_golden_manifest(const std::filesystem::path& path) {
         if (const auto* vtv = item.find("vulkan_thresholds"); vtv && vtv->is_object()) {
             spec.vulkan_thresholds = parse_thresholds(*vtv, spec.vulkan_thresholds);
         }
+        if (const auto* vstv = item.find("vulkan_software_thresholds"); vstv && vstv->is_object()) {
+            spec.vulkan_software_thresholds = parse_thresholds(*vstv, spec.vulkan_software_thresholds);
+        }
+        if (const auto* otv = item.find("opengl_thresholds"); otv && otv->is_object()) {
+            spec.opengl_thresholds = parse_thresholds(*otv, spec.opengl_thresholds);
+        }
         if (const auto* gtv = item.find("gpu_thresholds"); gtv && gtv->is_object()) {
             spec.gpu_thresholds = parse_thresholds(*gtv, spec.gpu_thresholds);
         }
@@ -922,6 +1061,8 @@ Result<GoldenManifest> load_golden_manifest(const std::filesystem::path& path) {
                 if (read_json_double(rv, "max_channel_delta", md)) {
                     r.max_channel_delta = static_cast<int32_t>(md);
                 }
+                (void)read_json_double(rv, "max_outlier_pixel_fraction", r.max_outlier_pixel_fraction);
+                (void)read_json_double(rv, "min_mean_luma", r.min_mean_luma);
                 spec.rois.push_back(std::move(r));
             }
         }
@@ -948,9 +1089,19 @@ Status save_golden_manifest(const std::filesystem::path& path, const GoldenManif
         c.set("width", spec.width);
         c.set("height", spec.height);
         c.set("frames", spec.frames);
+        if (spec.sim_ticks > 0u) c.set("sim_ticks", spec.sim_ticks);
         c.set("backend", spec.backend);
+        if (!spec.debug_view_mode.empty() && spec.debug_view_mode != "lit") {
+            c.set("debug_view_mode", spec.debug_view_mode);
+        }
         c.set("enable_ui_overlay", spec.enable_ui_overlay);
         c.set("enable_nextgen", spec.enable_nextgen);
+        if (spec.enable_ddgi) c.set("enable_ddgi", spec.enable_ddgi);
+        if (spec.enable_atmosphere) c.set("enable_atmosphere", spec.enable_atmosphere);
+        if (spec.enable_volumetric_clouds) c.set("enable_volumetric_clouds", spec.enable_volumetric_clouds);
+        if (spec.enable_cloth_hair) c.set("enable_cloth_hair", spec.enable_cloth_hair);
+        if (spec.enable_bloom) c.set("enable_bloom", spec.enable_bloom);
+        if (spec.enable_taa) c.set("enable_taa", spec.enable_taa);
         c.set("golden_path", spec.golden_path);
         if (!spec.vulkan_golden_path.empty()) c.set("vulkan_golden_path", spec.vulkan_golden_path);
         if (!spec.opengl_golden_path.empty()) c.set("opengl_golden_path", spec.opengl_golden_path);
@@ -969,6 +1120,8 @@ Status save_golden_manifest(const std::filesystem::path& path, const GoldenManif
         }
         c.set("thresholds", thresholds_to_json(spec.thresholds));
         c.set("vulkan_thresholds", thresholds_to_json(spec.vulkan_thresholds));
+        c.set("vulkan_software_thresholds", thresholds_to_json(spec.vulkan_software_thresholds));
+        c.set("opengl_thresholds", thresholds_to_json(spec.opengl_thresholds));
         c.set("gpu_thresholds", thresholds_to_json(spec.gpu_thresholds));
         if (!spec.rois.empty()) {
             scene::JsonValue rois = scene::JsonValue::make_array();
@@ -983,6 +1136,10 @@ Status save_golden_manifest(const std::filesystem::path& path, const GoldenManif
                 if (r.min_ssim >= 0.0) rj.set("min_ssim", r.min_ssim);
                 if (r.max_rmse >= 0.0) rj.set("max_rmse", r.max_rmse);
                 if (r.max_channel_delta >= 0) rj.set("max_channel_delta", r.max_channel_delta);
+                if (r.max_outlier_pixel_fraction >= 0.0) {
+                    rj.set("max_outlier_pixel_fraction", r.max_outlier_pixel_fraction);
+                }
+                if (r.min_mean_luma >= 0.0) rj.set("min_mean_luma", r.min_mean_luma);
                 rois.push_back(std::move(rj));
             }
             c.set("rois", std::move(rois));
@@ -1069,6 +1226,8 @@ scene::JsonValue visual_report_to_json(const VisualTestReport& report) {
             rj.set("ssim", safe_json_double(rr.metrics.ssim));
             rj.set("rmse", safe_json_double(rr.metrics.rmse));
             rj.set("max_channel_delta", static_cast<uint32_t>(rr.metrics.max_channel_delta));
+            rj.set("outlier_pixel_fraction", safe_json_double(rr.metrics.outlier_pixel_fraction));
+            rj.set("mean_luma_actual", safe_json_double(rr.metrics.mean_luma_actual));
             rj.set("passed", rr.passed);
             rj.set("failure_reason", rr.failure_reason);
             rois.push_back(std::move(rj));
@@ -1510,6 +1669,438 @@ Result<scene::SceneDocument> build_golden_scene_document(
             doc.entities.push_back(make_mesh_entity(
                 "RightColumn", {2.4f, 0.9f, -0.8f}, {1.1f, 1.8f, 1.1f}, "proc://cube", m, {0.0f, -18.0f, 0.0f}));
         }
+    } else if (scene_id == "debug_views") {
+        // Reuse rich multi-shape PBR geometry for crisp normal/roughness/wireframe debug view verification
+        auto base = build_golden_scene_document("pbr_materials_shadows", seed, std::nullopt);
+        if (!base) return std::unexpected(base.error());
+        doc = std::move(*base);
+        doc.name = "Golden_Debug_Views";
+    } else if (scene_id == "nextgen_ddgi_atmosphere") {
+        doc.name = "Golden_NextGen_DDGI_Atmosphere";
+        doc.settings.ambient = Float3{0.06f, 0.08f, 0.12f};
+        doc.settings.ibl_intensity = 1.05f;
+
+        scene::SceneCamera cam{};
+        cam.name = "MainCamera";
+        cam.pos = Float3{0.0f, 2.35f, 8.8f};
+        cam.look_at = Float3{0.0f, 2.55f, -3.5f};
+        cam.fov = 52.0f;
+        cam.near_z = 0.1f;
+        cam.far_z = 400.0f;
+        cam.primary = true;
+        doc.cameras.push_back(cam);
+
+        scene::SceneLight sun{};
+        sun.name = "Sun";
+        sun.type = "directional";
+        sun.dir = Float3{-0.42f, -0.52f, -0.74f};
+        sun.color = Float3{1.0f, 0.90f, 0.74f};
+        sun.intensity = 3.8f;
+        sun.cast_shadows = true;
+        doc.lights.push_back(sun);
+
+        // Hillaire 2020 Physical Atmosphere + Volumetric Cumulus Cloud Layer
+        {
+            scene::SceneEntity sky{};
+            sky.name = "PhysicalSkyAndClouds";
+            scene::SceneAtmosphere atmo{};
+            atmo.sun_elevation_deg = 24.0f;
+            atmo.sun_azimuth_deg = 205.0f;
+            atmo.sun_illuminance = 18.0f;
+            atmo.aerial_perspective_strength = 1.0f;
+            atmo.multi_scattering_factor = 1.0f;
+            atmo.drive_directional_sun = true;
+            atmo.enabled = true;
+            sky.atmosphere = atmo;
+
+            scene::SceneVolumetricClouds clouds{};
+            clouds.altitude_bottom_m = 1350.0f;
+            clouds.altitude_top_m = 3900.0f;
+            clouds.coverage = 0.56f;
+            clouds.density = 0.048f;
+            clouds.silver_lining_g0 = 0.80f;
+            clouds.silver_lining_g1 = -0.30f;
+            clouds.phase_blend = 0.70f;
+            clouds.powder_strength = 0.85f;
+            clouds.shadow_strength = 0.65f;
+            clouds.temporal_blend = 0.85f;
+            clouds.noise_seed = static_cast<uint32_t>(seed != 0ULL ? seed : 9101ULL);
+            clouds.enabled = true;
+            sky.volumetric_clouds = clouds;
+            doc.entities.push_back(std::move(sky));
+        }
+
+        // Matte stone plaza catching DDGI indirect color bleed + cloud shadows
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.72f, 0.72f, 0.74f, 1.0f};
+            m.metallic = 0.02f;
+            m.roughness = 0.76f;
+            doc.entities.push_back(make_mesh_entity(
+                "PlazaFloor", {0.0f, 0.0f, 0.0f}, {26.0f, 1.0f, 26.0f}, "proc://plane", m));
+        }
+        // Saturated terracotta left bounce monolith (red-orange DDGI indirect bounce)
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.88f, 0.22f, 0.14f, 1.0f};
+            m.metallic = 0.04f;
+            m.roughness = 0.82f;
+            doc.entities.push_back(make_mesh_entity(
+                "TerracottaBounceWall", {-4.6f, 1.8f, -1.5f}, {0.6f, 3.6f, 5.4f}, "proc://cube", m));
+        }
+        // Saturated emerald right bounce monolith (green DDGI indirect bounce)
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.14f, 0.76f, 0.28f, 1.0f};
+            m.metallic = 0.04f;
+            m.roughness = 0.82f;
+            doc.entities.push_back(make_mesh_entity(
+                "EmeraldBounceWall", {4.6f, 1.8f, -1.5f}, {0.6f, 3.6f, 5.4f}, "proc://cube", m));
+        }
+        // Low neutral balustrade wall so upper sky & volumetric clouds remain wide open
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.84f, 0.84f, 0.86f, 1.0f};
+            m.metallic = 0.05f;
+            m.roughness = 0.78f;
+            doc.entities.push_back(make_mesh_entity(
+                "NeutralCourtyardWall", {0.0f, 1.1f, -4.4f}, {9.4f, 2.2f, 0.5f}, "proc://cube", m));
+        }
+        // Central white matte diffuse bounce sphere + metallic gold & emissive bloom beacons
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.92f, 0.92f, 0.94f, 1.0f};
+            m.metallic = 0.02f;
+            m.roughness = 0.86f;
+            doc.entities.push_back(make_mesh_entity(
+                "DiffuseBounceSphere", {-1.7f, 1.0f, -0.6f}, {1.9f, 1.9f, 1.9f}, "proc://sphere", m));
+        }
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.96f, 0.78f, 0.28f, 1.0f};
+            m.metallic = 0.92f;
+            m.roughness = 0.16f;
+            m.clearcoat = 0.8f;
+            doc.entities.push_back(make_mesh_entity(
+                "SolarGoldSphere", {1.7f, 1.0f, -0.6f}, {1.9f, 1.9f, 1.9f}, "proc://sphere", m));
+        }
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.25f, 0.90f, 1.0f, 1.0f};
+            m.roughness = 0.20f;
+            m.emissive = 3.2f;
+            doc.entities.push_back(make_mesh_entity(
+                "BloomAetherBeacon", {0.0f, 1.55f, -2.2f}, {0.95f, 0.95f, 0.95f}, "proc://sphere", m));
+        }
+    } else if (scene_id == "cloth_hair_anim_particles") {
+        doc.name = "Golden_Cloth_Hair_Anim_Particles";
+        doc.settings.ambient = Float3{0.12f, 0.14f, 0.20f};
+
+        scene::SceneCamera cam{};
+        cam.name = "MainCamera";
+        cam.pos = Float3{0.0f, 2.35f, 7.2f};
+        cam.look_at = Float3{0.0f, 1.55f, 0.0f};
+        cam.fov = 48.0f;
+        cam.near_z = 0.1f;
+        cam.far_z = 120.0f;
+        cam.primary = true;
+        doc.cameras.push_back(cam);
+
+        scene::SceneLight sun{};
+        sun.name = "Sun";
+        sun.type = "directional";
+        sun.dir = Float3{-0.45f, -1.0f, -0.42f};
+        sun.color = Float3{1.0f, 0.95f, 0.88f};
+        sun.intensity = 3.2f;
+        sun.cast_shadows = true;
+        doc.lights.push_back(sun);
+
+        scene::SceneLight rim{};
+        rim.name = "WarmRimLight";
+        rim.type = "point";
+        rim.pos = Float3{2.4f, 3.0f, 2.0f};
+        rim.color = Float3{1.0f, 0.72f, 0.42f};
+        rim.intensity = 16.0f;
+        rim.range = 14.0f;
+        rim.cast_shadows = false;
+        doc.lights.push_back(rim);
+
+        // Floor & backdrop wall
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.34f, 0.38f, 0.44f, 1.0f};
+            m.metallic = 0.05f;
+            m.roughness = 0.60f;
+            m.albedo_tex = "tex://checker";
+            doc.entities.push_back(make_mesh_entity(
+                "StageFloor", {0.0f, 0.0f, 0.0f}, {16.0f, 1.0f, 16.0f}, "proc://plane", m));
+        }
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.20f, 0.24f, 0.32f, 1.0f};
+            m.metallic = 0.08f;
+            m.roughness = 0.72f;
+            doc.entities.push_back(make_mesh_entity(
+                "StageBackWall", {0.0f, 2.4f, -3.2f}, {10.5f, 4.8f, 0.5f}, "proc://cube", m));
+        }
+
+        // 1. XPBD Cloth banner (angled 42 deg with strong crosswind for visible 3D billowing folds)
+        {
+            scene::SceneMaterial bar_m{};
+            bar_m.albedo = Float4{0.78f, 0.62f, 0.24f, 1.0f};
+            bar_m.metallic = 0.85f;
+            bar_m.roughness = 0.24f;
+            doc.entities.push_back(make_mesh_entity(
+                "ClothCrossbar", {-2.25f, 3.05f, -0.15f}, {1.65f, 0.10f, 0.10f}, "proc://cube",
+                bar_m, {0.0f, 42.0f, 0.0f}));
+
+            scene::SceneEntity cloth_ent{};
+            cloth_ent.name = "CrimsonBannerCloth";
+            cloth_ent.pos = Float3{-2.25f, 3.00f, -0.15f};
+            cloth_ent.rot = Float3{0.0f, 42.0f, 0.0f};
+            scene::SceneMaterial cm{};
+            cm.albedo = Float4{0.86f, 0.16f, 0.20f, 1.0f};
+            cm.metallic = 0.06f;
+            cm.roughness = 0.54f;
+            cm.sheen = 0.85f;
+            cm.sheen_color = Float3{1.0f, 0.74f, 0.44f};
+            cloth_ent.material = cm;
+
+            scene::SceneCloth cloth{};
+            cloth.cols = 14u;
+            cloth.rows = 18u;
+            cloth.width = 1.45f;
+            cloth.height = 1.95f;
+            cloth.bottom_width = 1.45f;
+            cloth.pin_mode = 0u; // top_edge
+            cloth.wind_velocity = Float3{5.8f, 0.55f, 5.2f};
+            cloth.wind_turbulence = 0.85f;
+            cloth.drag_coeff = 0.65f;
+            cloth.lift_coeff = 0.35f;
+            cloth.substeps = 4u;
+            cloth.solver_iterations = 4u;
+            cloth.collide_with_ground = true;
+            cloth.ground_y = 0.02f;
+            cloth.use_gpu_compute = true;
+            cloth_ent.cloth = cloth;
+            doc.entities.push_back(std::move(cloth_ent));
+        }
+
+        // 2. Skinned Animation character (guardian.glb standing on floor, stepped via fixed-dt)
+        {
+            scene::SceneEntity hero{};
+            hero.name = "AnimatedGuardian";
+            hero.pos = Float3{0.25f, 0.92f, 0.15f};
+            hero.scale = Float3{1.08f, 1.08f, 1.08f};
+            scene::SceneMaterial hm{};
+            hm.albedo = Float4{0.20f, 0.72f, 0.96f, 1.0f};
+            hm.metallic = 0.55f;
+            hm.roughness = 0.24f;
+            hm.clearcoat = 0.85f;
+            hero.material = hm;
+            scene::SceneSkeleton sk{};
+            sk.uri = "samples/aether_citadel/assets/guardian.glb";
+            sk.clip = 0u;
+            sk.speed = 1.4f;
+            sk.playing = true;
+            sk.looping = true;
+            hero.skeleton = sk;
+            doc.entities.push_back(std::move(hero));
+        }
+
+        // 3. Marschner Hair bust on marble pedestal
+        {
+            scene::SceneMaterial ped_m{};
+            ped_m.albedo = Float4{0.78f, 0.80f, 0.84f, 1.0f};
+            ped_m.metallic = 0.08f;
+            ped_m.roughness = 0.35f;
+            doc.entities.push_back(make_mesh_entity(
+                "HairBustPedestal", {2.2f, 0.75f, 0.0f}, {0.72f, 1.50f, 0.72f}, "proc://cube", ped_m));
+
+            scene::SceneMaterial head_m{};
+            head_m.albedo = Float4{0.86f, 0.74f, 0.64f, 1.0f};
+            head_m.metallic = 0.02f;
+            head_m.roughness = 0.44f;
+            doc.entities.push_back(make_mesh_entity(
+                "HairBustHead", {2.2f, 1.88f, 0.0f}, {0.52f, 0.58f, 0.52f}, "proc://sphere", head_m));
+
+            scene::SceneEntity hair_ent{};
+            hair_ent.name = "MarschnerHairMane";
+            hair_ent.pos = Float3{2.2f, 1.92f, 0.0f};
+            scene::SceneHair hair{};
+            hair.guide_strand_count = 56u;
+            hair.points_per_strand = 10u;
+            hair.child_strands_per_guide = 4u;
+            hair.spline_subdivisions = 2u;
+            hair.strand_length = 0.84f;
+            hair.root_width = 0.034f;
+            hair.tip_width = 0.008f;
+            hair.scalp_radius = 0.28f;
+            hair.wind_velocity = Float3{3.0f, 0.14f, 0.70f};
+            hair.wind_turbulence = 0.65f;
+            hair.seed = static_cast<uint32_t>(seed != 0ULL ? seed + 7u : 9108u);
+            hair.root_color = Float3{0.22f, 0.08f, 0.03f};
+            hair.tip_color = Float3{0.86f, 0.48f, 0.14f};
+            hair.roughness = 0.30f;
+            hair.shift_deg = -7.0f;
+            hair.specular_intensity = 1.85f;
+            hair.secondary_specular_intensity = 1.25f;
+            hair.transmission_intensity = 0.80f;
+            hair.has_head_capsule = true;
+            hair.head_capsule_a = Float3{0.0f, -0.06f, 0.0f};
+            hair.head_capsule_b = Float3{0.0f,  0.06f, 0.0f};
+            hair.head_capsule_radius = 0.25f;
+            hair.use_gpu_compute = true;
+            hair_ent.hair = hair;
+            doc.entities.push_back(std::move(hair_ent));
+        }
+
+        // 4. GPU + CPU Particle Emitter plume on dark bronze brazier (clear of Guardian legs)
+        {
+            scene::SceneMaterial braz_m{};
+            braz_m.albedo = Float4{0.32f, 0.26f, 0.22f, 1.0f};
+            braz_m.metallic = 0.78f;
+            braz_m.roughness = 0.34f;
+            doc.entities.push_back(make_mesh_entity(
+                "BrazierBase", {-1.05f, 0.25f, 1.45f}, {0.55f, 0.50f, 0.55f}, "proc://cube", braz_m));
+
+            scene::SceneEntity vfx{};
+            vfx.name = "ArcaneBrazierParticles";
+            vfx.pos = Float3{-1.05f, 0.55f, 1.45f};
+            scene::SceneParticleEmitter pe{};
+            pe.seed = static_cast<uint32_t>(seed != 0ULL ? seed + 19u : 9120u);
+            pe.max_particles = 256u;
+            pe.spawn_rate = 110.0f;
+            pe.burst_count = 32u;
+            pe.burst_interval = 0.30f;
+            pe.lifetime_min = 0.45f;
+            pe.lifetime_max = 0.90f;
+            pe.shape = 2u; // Cone
+            pe.shape_radius = 0.22f;
+            pe.cone_angle_deg = 20.0f;
+            pe.emit_direction = Float3{0.0f, 1.0f, 0.0f};
+            pe.speed_min = 1.9f;
+            pe.speed_max = 3.5f;
+            pe.gravity_scale = -0.15f;
+            pe.drag = 0.30f;
+            pe.blend_mode = 0u; // Additive
+            pe.soft_fade_dist = 0.35f;
+            pe.color_keys = {
+                Float4{1.0f, 0.96f, 0.68f, 1.0f},
+                Float4{1.0f, 0.56f, 0.14f, 0.95f},
+                Float4{0.92f, 0.24f, 0.06f, 0.60f},
+                Float4{0.30f, 0.06f, 0.02f, 0.0f}
+            };
+            pe.size_keys = {0.22f, 0.38f, 0.24f, 0.06f};
+            pe.use_gpu_compute = true;
+            vfx.particle_emitter = pe;
+            doc.entities.push_back(std::move(vfx));
+        }
+    } else if (scene_id == "custom_mat_nextgen") {
+        doc.name = "Golden_Custom_Mat_NextGen";
+        doc.settings.ambient = Float3{0.07f, 0.09f, 0.14f};
+        doc.settings.ibl_intensity = 1.15f;
+
+        scene::SceneCamera cam{};
+        cam.name = "MainCamera";
+        cam.pos = Float3{0.0f, 2.7f, 7.6f};
+        cam.look_at = Float3{0.0f, 1.35f, -0.3f};
+        cam.fov = 48.0f;
+        cam.near_z = 0.1f;
+        cam.far_z = 120.0f;
+        cam.primary = true;
+        doc.cameras.push_back(cam);
+
+        scene::SceneLight sun{};
+        sun.name = "Sun";
+        sun.type = "directional";
+        sun.dir = Float3{-0.48f, -1.0f, -0.38f};
+        sun.color = Float3{1.0f, 0.95f, 0.88f};
+        sun.intensity = 2.6f;
+        sun.cast_shadows = true;
+        doc.lights.push_back(sun);
+
+        scene::SceneLight warm_pt{};
+        warm_pt.name = "AmberLocalLight";
+        warm_pt.type = "point";
+        warm_pt.pos = Float3{-3.0f, 2.6f, 1.8f};
+        warm_pt.color = Float3{1.0f, 0.56f, 0.18f};
+        warm_pt.intensity = 24.0f;
+        warm_pt.range = 16.0f;
+        warm_pt.cast_shadows = true;
+        doc.lights.push_back(warm_pt);
+
+        scene::SceneLight cyan_spot{};
+        cyan_spot.name = "CyanKeySpot";
+        cyan_spot.type = "spot";
+        cyan_spot.pos = Float3{2.8f, 4.4f, 2.0f};
+        cyan_spot.dir = Float3{-0.45f, -0.82f, -0.35f};
+        cyan_spot.color = Float3{0.20f, 0.88f, 1.0f};
+        cyan_spot.intensity = 30.0f;
+        cyan_spot.range = 18.0f;
+        cyan_spot.inner_cone_deg = 16.0f;
+        cyan_spot.outer_cone_deg = 38.0f;
+        cyan_spot.cast_shadows = true;
+        doc.lights.push_back(cyan_spot);
+
+        // Floor & shadow backdrop wall with procedural brick normal + grid ORM
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.46f, 0.50f, 0.56f, 1.0f};
+            m.metallic = 0.08f;
+            m.roughness = 0.52f;
+            m.albedo_tex = "tex://checker";
+            m.normal_tex = "tex://brick_normal";
+            doc.entities.push_back(make_mesh_entity(
+                "ChamberFloor", {0.0f, 0.0f, 0.0f}, {16.0f, 1.0f, 16.0f}, "proc://plane", m));
+        }
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.42f, 0.45f, 0.52f, 1.0f};
+            m.metallic = 0.10f;
+            m.roughness = 0.60f;
+            m.normal_tex = "tex://brick_normal";
+            m.orm_tex = "tex://grid_orm";
+            doc.entities.push_back(make_mesh_entity(
+                "NormalMappedWall", {0.0f, 2.2f, -3.2f}, {10.0f, 4.4f, 0.5f}, "proc://cube", m));
+        }
+        // Center hero crystal sphere driven by custom `.stmat` material graph (NormalMap + Fresnel + UVPan + Clearcoat)
+        {
+            scene::SceneMaterial fallback{};
+            fallback.albedo = Float4{0.18f, 0.56f, 0.94f, 1.0f};
+            fallback.metallic = 0.42f;
+            fallback.roughness = 0.18f;
+            fallback.clearcoat = 1.0f;
+            scene::SceneEntity e = make_mesh_entity(
+                "CustomCrystalOrb", {0.0f, 1.45f, 0.0f}, {2.1f, 2.1f, 2.1f}, "proc://sphere", fallback);
+            e.material_graph_uri = "materials/golden_crystal.stmat";
+            doc.entities.push_back(std::move(e));
+        }
+        // Left rotated monolith also driven by custom `.stmat` material graph
+        {
+            scene::SceneMaterial fallback{};
+            fallback.albedo = Float4{0.18f, 0.56f, 0.94f, 1.0f};
+            fallback.metallic = 0.42f;
+            fallback.roughness = 0.18f;
+            scene::SceneEntity e = make_mesh_entity(
+                "CustomCrystalMonolith", {-2.5f, 1.25f, -0.5f}, {1.3f, 2.5f, 1.3f}, "proc://cube",
+                fallback, {0.0f, 26.0f, 0.0f});
+            e.material_graph_uri = "materials/golden_crystal.stmat";
+            doc.entities.push_back(std::move(e));
+        }
+        // Right normal-mapped ORM metallic/clearcoat reference sphere
+        {
+            scene::SceneMaterial m{};
+            m.albedo = Float4{0.92f, 0.68f, 0.24f, 1.0f};
+            m.metallic = 0.88f;
+            m.roughness = 0.22f;
+            m.normal_tex = "tex://brick_normal";
+            m.orm_tex = "tex://grid_orm";
+            m.clearcoat = 0.90f;
+            m.clearcoat_roughness = 0.06f;
+            doc.entities.push_back(make_mesh_entity(
+                "ReferenceMetalSphere", {2.55f, 1.1f, -0.35f}, {1.9f, 1.9f, 1.9f}, "proc://sphere", m));
+        }
     } else {
         return std::unexpected(make_error(
             ErrorCode::InvalidArgument,
@@ -1559,6 +2150,17 @@ Status resolve_golden_case_scene(const GoldenCaseSpec& spec,
         return std::unexpected(built.error());
     }
     out_doc = std::move(*built);
+    // Resolve any repo-relative external asset URIs (e.g. samples/aether_citadel/assets/guardian.glb)
+    // so procedural golden scenes work cleanly from any working directory or temp manifest directory.
+    for (scene::SceneEntity& se : out_doc.entities) {
+        if (se.skeleton.has_value() && !se.skeleton->uri.empty() &&
+            se.skeleton->uri.find("://") == std::string::npos) {
+            std::filesystem::path p(se.skeleton->uri);
+            if (p.is_relative()) {
+                se.skeleton->uri = find_repo_relative_asset(manifest_dir, se.skeleton->uri);
+            }
+        }
+    }
     out_base_dir = manifest_dir;
     return {};
 }

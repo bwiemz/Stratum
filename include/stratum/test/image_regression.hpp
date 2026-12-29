@@ -117,22 +117,49 @@ inline bool is_update_golden_enabled() noexcept {
             ErrorCode::ParseError, "Missing whitespace separator after PPM header"));
     }
 
+    auto parse_strict_u64 = [](const std::string& tok, uint64_t& out) noexcept -> bool {
+        if (tok.empty()) return false;
+        uint64_t v = 0ULL;
+        for (char c : tok) {
+            if (c < '0' || c > '9') return false;
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (v > (UINT64_MAX - digit) / 10ULL) return false;
+            v = v * 10ULL + digit;
+        }
+        out = v;
+        return true;
+    };
+
     uint64_t w = 0, h = 0, maxval = 0;
-    try {
-        w = std::stoull(tok_w);
-        h = std::stoull(tok_h);
-        maxval = std::stoull(tok_max);
-    } catch (...) {
+    if (!parse_strict_u64(tok_w, w) ||
+        !parse_strict_u64(tok_h, h) ||
+        !parse_strict_u64(tok_max, maxval)) {
         return std::unexpected(make_error(
             ErrorCode::ParseError, "Invalid numeric dimensions in PPM header"));
     }
 
-    if (w == 0 || h == 0 || w > 32768u || h > 32768u || maxval != 255u) {
+    constexpr uint64_t kMaxPpmDim = 16384ULL;
+    constexpr uint64_t kMaxPpmRgbaBytes = 256ULL * 1024ULL * 1024ULL;
+    if (w == 0 || h == 0 || w > kMaxPpmDim || h > kMaxPpmDim || maxval != 255u) {
         return std::unexpected(make_error(
             ErrorCode::ParseError, "Invalid PPM dimensions or maxval (expected 255)"));
     }
+    if (w * h > kMaxPpmRgbaBytes / 4ULL) {
+        return std::unexpected(make_error(
+            ErrorCode::ParseError, "PPM image exceeds 256 MiB pixel budget"));
+    }
 
-    const size_t expected_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    const size_t expected_bytes = static_cast<size_t>(w * h * 3ULL);
+    const std::streampos data_pos = ifs.tellg();
+    ifs.seekg(0, std::ios::end);
+    const std::streampos end_pos = ifs.tellg();
+    if (data_pos < 0 || end_pos < data_pos ||
+        static_cast<uint64_t>(end_pos - data_pos) < static_cast<uint64_t>(expected_bytes)) {
+        return std::unexpected(make_error(
+            ErrorCode::ParseError, "Truncated PPM pixel payload: " + path.string()));
+    }
+    ifs.seekg(data_pos, std::ios::beg);
+
     PpmImage img{};
     img.width = static_cast<uint32_t>(w);
     img.height = static_cast<uint32_t>(h);

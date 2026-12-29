@@ -2,9 +2,11 @@
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture_compress.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 
 #include <algorithm>
@@ -109,6 +111,7 @@ uniform int u_sun_cast_shadows;
 uniform float u_shadow_inv_res;
 uniform vec4 u_fog_color_density; // rgb = fog_color, w = density
 uniform vec4 u_fog_params;        // x = height_falloff, y = start
+uniform int u_debug_view_mode;
 
 uniform int u_point_count;
 uniform vec4 u_point_pos_range[16];
@@ -186,6 +189,30 @@ void main() {
 
     vec3 N = normalize(v_world_normal);
     if (!gl_FrontFacing) N = -N;
+    if (u_debug_view_mode != 0) {
+        vec3 dbg = vec3(1.0);
+        if (u_debug_view_mode == 1) {
+            vec3 g = abs(fract(v_world_pos * 2.0 - 0.5) - 0.5) / max(fwidth(v_world_pos * 2.0), vec3(1e-4));
+            float line = 1.0 - clamp(min(min(g.x, g.y), g.z), 0.0, 1.0);
+            dbg = mix(vec3(0.08, 0.11, 0.16), vec3(0.24, 0.92, 1.0), line);
+        } else if (u_debug_view_mode == 2) {
+            dbg = N * 0.5 + 0.5;
+        } else if (u_debug_view_mode == 3) {
+            dbg = vec3(rough);
+        } else if (u_debug_view_mode == 4) {
+            dbg = mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), metallic);
+        } else if (u_debug_view_mode == 5) {
+            dbg = pow(clamp(albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        } else if (u_debug_view_mode == 6) {
+            float vz = max(length(u_cam_pos - v_world_pos), 0.1);
+            float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
+            dbg = vec3(d);
+        } else {
+            dbg = N * 0.5 + 0.5;
+        }
+        out_hdr = vec4(dbg, alpha);
+        return;
+    }
     vec3 V = normalize(u_cam_pos - v_world_pos);
     vec3 L = normalize(-u_sun_dir_int.xyz);
 
@@ -286,11 +313,21 @@ uniform int u_sun_cast_shadows;
 uniform float u_shadow_inv_res;
 uniform vec4 u_fog_color_density;
 uniform vec4 u_fog_params;
+uniform int u_debug_view_mode;
 
 const float PI = 3.14159265359;
 
 void main() {
     vec3 N = normalize(v_world_normal);
+    if (u_debug_view_mode != 0) {
+        vec3 dbg = (u_debug_view_mode == 2) ? (N * 0.5 + 0.5)
+                 : (u_debug_view_mode == 3) ? vec3(v_rm.x)
+                 : (u_debug_view_mode == 4) ? mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), v_rm.y)
+                 : (u_debug_view_mode == 5) ? pow(clamp(v_albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2))
+                 : (N * 0.5 + 0.5);
+        out_hdr = vec4(dbg, 1.0);
+        return;
+    }
     vec3 L = normalize(-u_sun_dir_int.xyz);
     float ndotl = max(dot(N, L), 0.0);
 
@@ -339,6 +376,7 @@ out vec4 out_ldr;
 
 uniform sampler2D u_hdr_tex;
 uniform float u_exposure;
+uniform int u_debug_view_mode;
 
 vec3 aces_filmic(vec3 x) {
     const float a = 2.51;
@@ -357,8 +395,56 @@ vec3 linear_to_srgb(vec3 c) {
 
 void main() {
     vec3 hdr = texture(u_hdr_tex, v_uv).rgb;
+    if (u_debug_view_mode != 0) {
+        out_ldr = vec4(clamp(hdr, 0.0, 1.0), 1.0);
+        return;
+    }
     vec3 mapped = aces_filmic(hdr * max(u_exposure, 0.01));
     out_ldr = vec4(linear_to_srgb(mapped), 1.0);
+}
+)GLSL";
+
+constexpr const char* kUiVertGlsl = R"GLSL(#version 460 core
+layout(location = 0) in vec2 in_pos;
+layout(location = 1) in vec2 in_uv;
+layout(location = 2) in uint in_color;
+layout(location = 3) in uint in_flags;
+
+uniform vec2 u_inv_viewport;
+
+out vec2 v_uv;
+out vec4 v_color;
+flat out uint v_flags;
+
+void main() {
+    vec2 ndc = vec2((in_pos.x * u_inv_viewport.x) * 2.0 - 1.0,
+                    1.0 - (in_pos.y * u_inv_viewport.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_uv = in_uv;
+    v_color = unpackUnorm4x8(in_color);
+    v_flags = in_flags;
+}
+)GLSL";
+
+constexpr const char* kUiFragGlsl = R"GLSL(#version 460 core
+in vec2 v_uv;
+in vec4 v_color;
+flat in uint v_flags;
+
+uniform sampler2D u_ui_tex;
+out vec4 out_color;
+
+void main() {
+    if (v_flags == 0u) {
+        out_color = v_color;
+    } else if (v_flags == 1u) {
+        out_color = v_color * texture(u_ui_tex, v_uv);
+    } else {
+        float dist = texture(u_ui_tex, v_uv).r;
+        float width = max(fwidth(dist), 0.02);
+        float alpha = smoothstep(0.5 - width, 0.5 + width, dist);
+        out_color = vec4(v_color.rgb, v_color.a * alpha);
+    }
 }
 )GLSL";
 
@@ -545,6 +631,10 @@ Status GlRhiBackend::create_shaders() {
     if (!s4) return std::unexpected(s4.error());
     tonemap_prog_ = *s4;
 
+    auto s5 = link_gl_program(gl_, kUiVertGlsl, kUiFragGlsl);
+    if (!s5) return std::unexpected(s5.error());
+    ui_prog_ = *s5;
+
     return {};
 }
 
@@ -560,6 +650,7 @@ void GlRhiBackend::destroy_shaders() noexcept {
     del(pbr_prog_);
     del(terrain_prog_);
     del(tonemap_prog_);
+    del(ui_prog_);
 }
 
 Status GlRhiBackend::create_framebuffers(uint32_t width, uint32_t height, uint32_t shadow_size) {
@@ -710,6 +801,25 @@ void GlRhiBackend::destroy_cached_resources() noexcept {
     if (default_white_tex_ && gl_.delete_textures) {
         gl_.delete_textures(1, &default_white_tex_);
         default_white_tex_ = 0u;
+    }
+    if (ui_font_tex_ && gl_.delete_textures) {
+        gl_.delete_textures(1, &ui_font_tex_);
+        ui_font_tex_ = 0u;
+    }
+    ui_font_w_ = 0u;
+    ui_font_h_ = 0u;
+    ui_font_hash_ = 0ULL;
+    if (ui_vao_ && gl_.delete_vertex_arrays) {
+        gl_.delete_vertex_arrays(1, &ui_vao_);
+        ui_vao_ = 0u;
+    }
+    if (ui_vbo_ && gl_.delete_buffers) {
+        gl_.delete_buffers(1, &ui_vbo_);
+        ui_vbo_ = 0u;
+    }
+    if (ui_ebo_ && gl_.delete_buffers) {
+        gl_.delete_buffers(1, &ui_ebo_);
+        ui_ebo_ = 0u;
     }
     if (empty_vao_ && gl_.delete_vertex_arrays) {
         gl_.delete_vertex_arrays(1, &empty_vao_);
@@ -1065,6 +1175,7 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
         uint8_t alpha_mode = 0u;
         float alpha_cutoff = 0.5f;
         bool cast_shadows = true;
+        bool double_sided = false;
         bool has_albedo_tex = false;
         gl::GLuint albedo_tex = 0u;
         float dist_sq = 0.0f;
@@ -1108,6 +1219,55 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
                 blend_draws.push_back(item);
             } else {
                 opaque_draws.push_back(item);
+            }
+        });
+
+    // Procedural / painted FoliageComponent instances
+    world.each<ecs::TransformComponent, ecs::FoliageComponent>(
+        [&](ecs::Entity, const ecs::TransformComponent&, const ecs::FoliageComponent& fc) {
+            if (!fc.visible) return;
+            auto fdata = terrain::foliage_data_from_component(fc);
+            if (!fdata) return;
+            for (const terrain::FoliageLayerInstances& layer : fdata->layers()) {
+                if (!layer.desc.visible || layer.instances.empty()) continue;
+                const GlMesh* gm = ensure_mesh(layer.desc.mesh_asset_id, assets);
+                if (!gm || gm->index_count == 0u) continue;
+                const gl::GLuint tex = (layer.desc.albedo_tex_id != 0u)
+                    ? ensure_texture(layer.desc.albedo_tex_id, assets)
+                    : default_white_tex_;
+                const bool has_tex = (tex != default_white_tex_);
+                const float cull_d = std::max(1.0f, layer.desc.cull_distance_m * std::max(0.1f, fc.global_cull_scale));
+                const float cull_d2 = cull_d * cull_d;
+                for (const terrain::FoliageInstance& inst : layer.instances) {
+                    const Vec3 d = Vec3(inst.position) - sc.cam_pos;
+                    const float d2 = dot(d, d);
+                    if (d2 > cull_d2) continue;
+                    ++total_instances;
+                    GlDrawItem item{};
+                    item.mesh = gm;
+                    item.model = inst.model_matrix();
+                    const float tr = static_cast<float>(inst.color_rgba8 & 0xFFu) * (1.0f / 255.0f);
+                    const float tg = static_cast<float>((inst.color_rgba8 >> 8u) & 0xFFu) * (1.0f / 255.0f);
+                    const float tb = static_cast<float>((inst.color_rgba8 >> 16u) & 0xFFu) * (1.0f / 255.0f);
+                    item.base_color = Float4{
+                        layer.desc.albedo.x * tr,
+                        layer.desc.albedo.y * tg,
+                        layer.desc.albedo.z * tb,
+                        layer.desc.albedo.w
+                    };
+                    item.metallic = std::clamp(layer.desc.metallic, 0.0f, 1.0f);
+                    item.roughness = std::clamp(layer.desc.roughness, 0.045f, 1.0f);
+                    item.alpha_mode = (layer.desc.alpha_cutoff > 0.0f && has_tex)
+                        ? static_cast<uint8_t>(ecs::AlphaMode::Mask)
+                        : static_cast<uint8_t>(ecs::AlphaMode::Opaque);
+                    item.alpha_cutoff = std::clamp(layer.desc.alpha_cutoff, 0.0f, 1.0f);
+                    item.cast_shadows = fc.cast_shadows && layer.desc.cast_shadows;
+                    item.double_sided = layer.desc.double_sided;
+                    item.albedo_tex = tex;
+                    item.has_albedo_tex = has_tex;
+                    item.dist_sq = d2;
+                    opaque_draws.push_back(item);
+                }
             }
         });
 
@@ -1279,6 +1439,8 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
                            sc.fog_color.x, sc.fog_color.y, sc.fog_color.z, sc.fog_density);
             gl_.uniform_4f(gl_.get_uniform_location(terrain_prog_, "u_fog_params"),
                            sc.fog_height_falloff, sc.fog_start, 0.0f, 0.0f);
+            gl_.uniform_1i(gl_.get_uniform_location(terrain_prog_, "u_debug_view_mode"),
+                           static_cast<gl::GLint>(debug_view_mode_));
             gl_.uniform_1i(gl_.get_uniform_location(terrain_prog_, "u_shadow_map"), 1);
 
             gl_.bind_vertex_array(tm.vao);
@@ -1304,6 +1466,8 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
                    sc.fog_color.x, sc.fog_color.y, sc.fog_color.z, sc.fog_density);
     gl_.uniform_4f(gl_.get_uniform_location(pbr_prog_, "u_fog_params"),
                    sc.fog_height_falloff, sc.fog_start, 0.0f, 0.0f);
+    gl_.uniform_1i(gl_.get_uniform_location(pbr_prog_, "u_debug_view_mode"),
+                   static_cast<gl::GLint>(debug_view_mode_));
     gl_.uniform_1i(gl_.get_uniform_location(pbr_prog_, "u_albedo_tex"), 0);
     gl_.uniform_1i(gl_.get_uniform_location(pbr_prog_, "u_shadow_map"), 1);
 
@@ -1363,7 +1527,7 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
     };
 
     for (const GlDrawItem& item : opaque_draws) {
-        if (item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask)) {
+        if (item.double_sided || item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask)) {
             gl_.disable(gl::kGlCullFace);
         } else {
             gl_.enable(gl::kGlCullFace);
@@ -1393,8 +1557,109 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
     gl_.bind_texture(gl::kGlTexture2D, hdr_color_tex_);
     gl_.uniform_1i(gl_.get_uniform_location(tonemap_prog_, "u_hdr_tex"), 0);
     gl_.uniform_1f(gl_.get_uniform_location(tonemap_prog_, "u_exposure"), config_.exposure);
+    gl_.uniform_1i(gl_.get_uniform_location(tonemap_prog_, "u_debug_view_mode"),
+                   static_cast<gl::GLint>(debug_view_mode_));
     gl_.bind_vertex_array(empty_vao_);
     gl_.draw_arrays(gl::kGlTriangles, 0, 3);
+
+    // 3b. Native GPU OpenGL UI Draw-List Pass (solid, textured, and fwidth SDF glyphs over LDR FBO)
+    if (ui_overlay_ != nullptr && !ui_overlay_->commands.empty() &&
+        !ui_overlay_->vertices.empty() && !ui_overlay_->indices.empty()) {
+        if (ui_vao_ == 0u) {
+            gl_.gen_vertex_arrays(1, &ui_vao_);
+            gl_.gen_buffers(1, &ui_vbo_);
+            gl_.gen_buffers(1, &ui_ebo_);
+            gl_.bind_vertex_array(ui_vao_);
+            gl_.bind_buffer(gl::kGlArrayBuffer, ui_vbo_);
+            gl_.bind_buffer(gl::kGlElementArrayBuffer, ui_ebo_);
+            const gl::GLsizei stride = static_cast<gl::GLsizei>(sizeof(RhiUiVertex));
+            gl_.enable_vertex_attrib_array(0u);
+            gl_.vertex_attrib_pointer(0u, 2, gl::kGlFloat, gl::kGlFalse, stride, reinterpret_cast<const void*>(0));
+            gl_.enable_vertex_attrib_array(1u);
+            gl_.vertex_attrib_pointer(1u, 2, gl::kGlFloat, gl::kGlFalse, stride, reinterpret_cast<const void*>(8));
+            gl_.enable_vertex_attrib_array(2u);
+            gl_.vertex_attrib_i_pointer(2u, 1, gl::kGlUnsignedInt, stride, reinterpret_cast<const void*>(16));
+            gl_.enable_vertex_attrib_array(3u);
+            gl_.vertex_attrib_i_pointer(3u, 1, gl::kGlUnsignedInt, stride, reinterpret_cast<const void*>(20));
+            gl_.bind_vertex_array(0u);
+        }
+
+        // Upload/cache R8 SDF font atlas texture when provided
+        if (!ui_overlay_->sdf_atlas_r8.empty() &&
+            ui_overlay_->sdf_width > 0u && ui_overlay_->sdf_height > 0u) {
+            const uint64_t fhash = hash_bytes(ui_overlay_->sdf_atlas_r8.data(), ui_overlay_->sdf_atlas_r8.size());
+            if (ui_font_tex_ == 0u || ui_font_w_ != ui_overlay_->sdf_width ||
+                ui_font_h_ != ui_overlay_->sdf_height || ui_font_hash_ != fhash) {
+                if (ui_font_tex_ == 0u) {
+                    gl_.gen_textures(1, &ui_font_tex_);
+                }
+                gl_.bind_texture(gl::kGlTexture2D, ui_font_tex_);
+                gl_.pixel_storei(gl::kGlUnpackAlignment, 1);
+                gl_.tex_image_2d(gl::kGlTexture2D, 0, static_cast<gl::GLint>(gl::kGlR8),
+                                 static_cast<gl::GLsizei>(ui_overlay_->sdf_width),
+                                 static_cast<gl::GLsizei>(ui_overlay_->sdf_height),
+                                 0, gl::kGlRed, gl::kGlUnsignedByte,
+                                 ui_overlay_->sdf_atlas_r8.data());
+                gl_.tex_parameteri(gl::kGlTexture2D, gl::kGlTextureMinFilter, static_cast<gl::GLint>(gl::kGlLinear));
+                gl_.tex_parameteri(gl::kGlTexture2D, gl::kGlTextureMagFilter, static_cast<gl::GLint>(gl::kGlLinear));
+                gl_.tex_parameteri(gl::kGlTexture2D, gl::kGlTextureWrapS, static_cast<gl::GLint>(gl::kGlClampToEdge));
+                gl_.tex_parameteri(gl::kGlTexture2D, gl::kGlTextureWrapT, static_cast<gl::GLint>(gl::kGlClampToEdge));
+                ui_font_w_ = ui_overlay_->sdf_width;
+                ui_font_h_ = ui_overlay_->sdf_height;
+                ui_font_hash_ = fhash;
+            }
+        }
+
+        gl_.bind_vertex_array(ui_vao_);
+        gl_.bind_buffer(gl::kGlArrayBuffer, ui_vbo_);
+        gl_.buffer_data(gl::kGlArrayBuffer,
+                        static_cast<gl::GLsizeiptr>(ui_overlay_->vertices.size() * sizeof(RhiUiVertex)),
+                        ui_overlay_->vertices.data(), gl::kGlDynamicDraw);
+        gl_.bind_buffer(gl::kGlElementArrayBuffer, ui_ebo_);
+        gl_.buffer_data(gl::kGlElementArrayBuffer,
+                        static_cast<gl::GLsizeiptr>(ui_overlay_->indices.size() * sizeof(uint32_t)),
+                        ui_overlay_->indices.data(), gl::kGlDynamicDraw);
+
+        gl_.enable(gl::kGlBlend);
+        gl_.blend_func(gl::kGlSrcAlpha, gl::kGlOneMinusSrcAlpha);
+        gl_.enable(gl::kGlScissorTest);
+        gl_.use_program(ui_prog_);
+        gl_.uniform_2f(gl_.get_uniform_location(ui_prog_, "u_inv_viewport"),
+                       1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h));
+        gl_.uniform_1i(gl_.get_uniform_location(ui_prog_, "u_ui_tex"), 0);
+        gl_.active_texture(gl::kGlTexture0);
+
+        for (const RhiUiDrawCmd& cmd : ui_overlay_->commands) {
+            if (cmd.index_count == 0u) continue;
+            const int32_t x0 = std::clamp<int32_t>(
+                static_cast<int32_t>(std::floor(cmd.clip_x)), 0, static_cast<int32_t>(w));
+            const int32_t y0_top = std::clamp<int32_t>(
+                static_cast<int32_t>(std::floor(cmd.clip_y)), 0, static_cast<int32_t>(h));
+            const int32_t x1 = std::clamp<int32_t>(
+                static_cast<int32_t>(std::ceil(cmd.clip_x + cmd.clip_w)), 0, static_cast<int32_t>(w));
+            const int32_t y1_top = std::clamp<int32_t>(
+                static_cast<int32_t>(std::ceil(cmd.clip_y + cmd.clip_h)), 0, static_cast<int32_t>(h));
+            if (x0 >= x1 || y0_top >= y1_top) continue;
+
+            gl_.scissor(x0, static_cast<int32_t>(h) - y1_top, x1 - x0, y1_top - y0_top);
+            gl::GLuint bind_tex = default_white_tex_;
+            if (cmd.is_sdf && ui_font_tex_ != 0u) {
+                bind_tex = ui_font_tex_;
+            } else if (cmd.texture_id != 0ULL) {
+                bind_tex = ensure_texture(cmd.texture_id, assets);
+            }
+            gl_.bind_texture(gl::kGlTexture2D, bind_tex);
+            gl_.draw_elements(
+                gl::kGlTriangles,
+                static_cast<gl::GLsizei>(cmd.index_count),
+                gl::kGlUnsignedInt,
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(cmd.index_offset) * sizeof(uint32_t)));
+        }
+
+        gl_.disable(gl::kGlScissorTest);
+        gl_.disable(gl::kGlBlend);
+        gl_.bind_vertex_array(0u);
+    }
 
     // 4. Optional windowed presentation via FBO blit + SDL3 swap
     if (sdl_gl_ctx_ && config_.window) {

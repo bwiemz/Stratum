@@ -6,6 +6,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/platform/window.hpp"
+#include "stratum/rhi/debug_view.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -151,6 +152,36 @@ struct RhiSceneCameraAndLights {
     std::vector<RhiSpotLight> spot_lights;
 };
 
+// Pure-RHI UI overlay payload matching `ui::UiVertex` & `ui::UiDrawCmd` so non-Vulkan
+// GPU backends (e.g. OpenGL 4.6 Core) render UI natively without circular library deps.
+struct alignas(4) RhiUiVertex {
+    float pos[2]{0.0f, 0.0f};
+    float uv[2]{0.0f, 0.0f};
+    uint32_t color = 0xFFFFFFFFu;
+    uint32_t flags = 0u; // 0=solid, 1=textured, 2=sdf glyph
+};
+static_assert(sizeof(RhiUiVertex) == 24);
+
+struct RhiUiDrawCmd {
+    uint32_t index_offset = 0u;
+    uint32_t index_count = 0u;
+    float clip_x = 0.0f;
+    float clip_y = 0.0f;
+    float clip_w = 0.0f;
+    float clip_h = 0.0f;
+    uint64_t texture_id = 0ULL;
+    bool is_sdf = false;
+};
+
+struct RhiUiOverlayData {
+    std::span<const RhiUiVertex> vertices;
+    std::span<const uint32_t> indices;
+    std::span<const RhiUiDrawCmd> commands;
+    std::span<const uint8_t> sdf_atlas_r8;
+    uint32_t sdf_width = 0u;
+    uint32_t sdf_height = 0u;
+};
+
 // Non-intrusive multi-backend RHI device interface.
 // Vulkan 1.3/1.4 remains the zero-overhead primary path inside render::Renderer.
 class IRhiDevice {
@@ -173,6 +204,9 @@ public:
         uint32_t& out_width,
         uint32_t& out_height) = 0;
     [[nodiscard]] virtual Status dump_ppm(const std::filesystem::path& out_path) = 0;
+
+    virtual void set_debug_view_mode(DebugViewMode /*mode*/) noexcept {}
+    virtual void set_ui_overlay(const RhiUiOverlayData* /*overlay*/) noexcept {}
 
     [[nodiscard]] virtual uint64_t allocated_bytes() const noexcept { return 0u; }
 };

@@ -67,6 +67,9 @@ std::vector<std::filesystem::path> discover_case_plugins(const std::filesystem::
 #if defined(STRATUM_BINARY_DIR)
     if (out.empty() && !pdir.empty()) {
         scan(std::filesystem::path(STRATUM_BINARY_DIR) / "samples" / pdir.filename() / "plugins");
+        if (out.empty()) {
+            scan(std::filesystem::path(STRATUM_BINARY_DIR) / "samples" / pdir.filename());
+        }
     }
 #endif
     std::sort(out.begin(), out.end());
@@ -82,10 +85,74 @@ std::filesystem::path make_temp_dir(std::string_view tag) {
     return dir;
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(std::string n, const char* val) : name(std::move(n)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev_val = cur;
+        }
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+
+    ~ScopedEnvVar() {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), had_prev ? prev_val.c_str() : "");
+#else
+        if (had_prev) {
+            setenv(name.c_str(), prev_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+bool env_flag_enabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return false;
+    const std::string_view sv(v);
+    return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
+}
+
+bool probe_host_has_vk_validation() {
+    rhi::VkContext ctx;
+    rhi::VkContextConfig cfg{};
+    cfg.enable_validation = true;
+    cfg.enable_sync_validation = true;
+    cfg.require_validation = false;
+    if (!ctx.init_instance(cfg)) {
+        ctx.shutdown();
+        return false;
+    }
+    const bool has_both = ctx.validation_enabled() && ctx.sync_validation_enabled();
+    ctx.shutdown();
+    return has_both;
+}
+
+const GoldenCaseSpec* find_case_by_name(const GoldenManifest& m, std::string_view name) {
+    for (const GoldenCaseSpec& c : m.cases) {
+        if (c.name == name) return &c;
+    }
+    return nullptr;
+}
+
 struct GpuCaseCapture {
     PpmImage frame1{};
     PpmImage frame2{};
     bool ok = false;
+    bool is_software_vulkan = false;
     std::string active_backend;
     std::string error;
     rhi::ValidationReport val_report{};
@@ -95,6 +162,7 @@ GpuCaseCapture render_case_on_runtime(const GoldenCaseSpec& spec,
                                       const std::filesystem::path& manifest_dir,
                                       rhi::RhiBackendKind backend,
                                       bool enable_sync_validation,
+                                      bool require_validation = false,
                                       const scene::SceneDocument* doc_override = nullptr) {
     GpuCaseCapture cap{};
     scene::SceneDocument doc{};
@@ -108,88 +176,164 @@ GpuCaseCapture render_case_on_runtime(const GoldenCaseSpec& spec,
         }
     }
 
-    runtime::EngineRuntime rt;
-    runtime::RuntimeConfig rcfg{};
-    rcfg.backend = backend;
-    rcfg.headless = true;
-    rcfg.enable_renderer = true;
-    rcfg.width = spec.width;
-    rcfg.height = spec.height;
-    rcfg.enable_validation = (backend == rhi::RhiBackendKind::Vulkan);
-    rcfg.enable_sync_validation = enable_sync_validation && (backend == rhi::RhiBackendKind::Vulkan);
-    rcfg.nextgen = spec.enable_nextgen;
-    rcfg.shadow_map_size = 1024u;
-    rcfg.enable_audio = false;
-    rcfg.enable_animation = true;
-    rcfg.enable_ai = false;
-    rcfg.enable_scripts = false;
-    rcfg.enable_particles = true;
-    rcfg.enable_ui = spec.enable_ui_overlay;
-    rcfg.start_paused = true;
-    if (spec.scene_type == "file" && !base_dir.empty()) {
-        rcfg.plugin_paths = discover_case_plugins(base_dir);
-    }
+    const uint32_t sim_steps = (spec.sim_ticks > 0u)
+        ? spec.sim_ticks
+        : ((spec.frames > 1u) ? spec.frames : 0u);
+    const auto parsed_dbg = rhi::parse_debug_view_mode(spec.debug_view_mode);
 
-    if (auto st = rt.init(rcfg); !st) {
-        cap.error = "EngineRuntime init failed: " + st.error().message;
-        rt.shutdown();
-        cap.val_report = rt.renderer().context().validation_report();
-        return cap;
-    }
-    cap.active_backend = std::string(rt.renderer().active_backend_name());
+    auto run_pass = [&](PpmImage& out_img, PpmImage* out_repeat, bool record_meta) -> bool {
+        runtime::EngineRuntime rt;
+        runtime::RuntimeConfig rcfg{};
+        rcfg.backend = backend;
+        rcfg.headless = true;
+        rcfg.enable_renderer = true;
+        rcfg.width = spec.width;
+        rcfg.height = spec.height;
+        rcfg.enable_validation = (backend == rhi::RhiBackendKind::Vulkan);
+        rcfg.require_validation = require_validation && (backend == rhi::RhiBackendKind::Vulkan);
+        rcfg.enable_sync_validation = enable_sync_validation && (backend == rhi::RhiBackendKind::Vulkan);
+        rcfg.nextgen = spec.enable_nextgen;
+        rcfg.enable_ddgi = spec.enable_ddgi;
+        rcfg.enable_atmosphere = spec.enable_atmosphere;
+        rcfg.enable_volumetric_clouds = spec.enable_volumetric_clouds;
+        rcfg.enable_cloth_hair = spec.enable_cloth_hair;
+        rcfg.shadow_map_size = 1024u;
+        rcfg.enable_audio = false;
+        rcfg.enable_animation = true;
+        rcfg.enable_ai = false;
+        rcfg.enable_scripts = false;
+        rcfg.enable_particles = true;
+        rcfg.enable_ui = spec.enable_ui_overlay;
+        rcfg.start_paused = (sim_steps == 0u);
+        rcfg.rng_seed = spec.seed;
+        if (spec.scene_type == "file" && !base_dir.empty()) {
+            rcfg.plugin_paths = discover_case_plugins(base_dir);
+        }
 
-    if (auto lst = rt.load_scene_document(doc, base_dir); !lst) {
-        cap.error = "load_scene_document failed: " + lst.error().message;
-        rt.shutdown();
-        cap.val_report = rt.renderer().context().validation_report();
-        return cap;
-    }
+        bool pass_ok = false;
+        if (auto st = rt.init(rcfg); !st) {
+            cap.error = "EngineRuntime init failed: " + st.error().message;
+        } else {
+            if (record_meta) {
+                cap.active_backend = std::string(rt.renderer().active_backend_name());
+                if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan &&
+                    rt.renderer().context().is_initialized()) {
+                    cap.is_software_vulkan =
+                        (rt.renderer().context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+                }
+            }
 
-    if (spec.enable_ui_overlay) {
-        if (auto ust = populate_golden_ui_overlay(rt.ui(), spec.width, spec.height); !ust) {
-            cap.error = "populate_golden_ui_overlay failed: " + ust.error().message;
-            rt.shutdown();
-            cap.val_report = rt.renderer().context().validation_report();
-            return cap;
-        }
-    }
+            if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan) {
+                render::RendererConfig rmod = rt.renderer().config();
+                bool changed = false;
+                if (spec.enable_nextgen && rmod.enable_taa != spec.enable_taa) {
+                    rmod.enable_taa = spec.enable_taa;
+                    changed = true;
+                }
+                if (spec.enable_bloom && !rmod.enable_bloom) {
+                    rmod.enable_bloom = true;
+                    changed = true;
+                }
+                if (changed) {
+                    if (auto cst = rt.renderer().set_config(rmod); !cst) {
+                        cap.error = "set_config failed: " + cst.error().message;
+                    }
+                }
+            }
+            if (cap.error.empty() && parsed_dbg.has_value()) {
+                rt.renderer().set_debug_view_mode(*parsed_dbg);
+            }
 
-    auto capture_one = [&](PpmImage& out_img) -> bool {
-        if (auto sres = rt.step_frame(0.0f); !sres) {
-            cap.error = "step_frame failed: " + sres.error().message;
-            return false;
-        }
-        render::FrameStats fs{};
-        (void)rt.flush_and_readback_stats(fs);
-        std::vector<uint8_t> rgba8;
-        uint32_t rw = 0u, rh = 0u;
-        if (auto rst = rt.renderer().readback_ldr_rgba8(rgba8, rw, rh); !rst) {
-            cap.error = "readback_ldr_rgba8 failed: " + rst.error().message;
-            return false;
-        }
-        auto pres = ppm_from_rgba8(rgba8, rw, rh);
-        if (!pres) {
-            cap.error = pres.error().message;
-            return false;
-        }
-        out_img = std::move(*pres);
-        if (spec.enable_ui_overlay &&
-            rt.renderer().active_backend() != rhi::RhiBackendKind::Vulkan) {
-            if (auto cst = composite_ui_draw_list_cpu(
-                    out_img, rt.ui().draw_list(), rt.ui().font(), &rt.assets()); !cst) {
-                cap.error = cst.error().message;
-                return false;
+            if (cap.error.empty()) {
+                if (auto lst = rt.load_scene_document(doc, base_dir); !lst) {
+                    cap.error = "load_scene_document failed: " + lst.error().message;
+                }
+            }
+
+            if (cap.error.empty() && spec.enable_ui_overlay) {
+                if (auto ust = populate_golden_ui_overlay(rt.ui(), spec.width, spec.height); !ust) {
+                    cap.error = "populate_golden_ui_overlay failed: " + ust.error().message;
+                }
+            }
+
+            auto capture_one = [&](PpmImage& dst_img, float dt) -> bool {
+                if (auto sres = rt.step_frame(dt); !sres) {
+                    cap.error = "step_frame failed: " + sres.error().message;
+                    return false;
+                }
+                render::FrameStats fs{};
+                (void)rt.flush_and_readback_stats(fs);
+                std::vector<uint8_t> rgba8;
+                uint32_t rw = 0u, rh = 0u;
+                if (auto rst = rt.renderer().readback_ldr_rgba8(rgba8, rw, rh); !rst) {
+                    cap.error = "readback_ldr_rgba8 failed: " + rst.error().message;
+                    return false;
+                }
+                auto pres = ppm_from_rgba8(rgba8, rw, rh);
+                if (!pres) {
+                    cap.error = pres.error().message;
+                    return false;
+                }
+                dst_img = std::move(*pres);
+                // Native GPU UI on BOTH Vulkan and OpenGL; CPU composite ONLY on Software.
+                if (spec.enable_ui_overlay &&
+                    rt.renderer().active_backend() == rhi::RhiBackendKind::Software) {
+                    if (auto cst = composite_ui_draw_list_cpu(
+                            dst_img, rt.ui().draw_list(), rt.ui().font(), &rt.assets()); !cst) {
+                        cap.error = cst.error().message;
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (cap.error.empty()) {
+                if (sim_steps > 0u) {
+                    const float fixed_dt = rt.clock().fixed_dt_f32();
+                    for (uint32_t tick = 0u; tick + 1u < sim_steps && cap.error.empty(); ++tick) {
+                        if (auto sres = rt.step_frame(fixed_dt); !sres) {
+                            cap.error = "fixed-dt step_frame failed: " + sres.error().message;
+                            break;
+                        }
+                    }
+                    if (cap.error.empty() && capture_one(out_img, fixed_dt)) {
+                        pass_ok = true;
+                    }
+                } else {
+                    if (capture_one(out_img, 0.0f)) {
+                        pass_ok = true;
+                        if (out_repeat != nullptr) {
+                            (void)capture_one(*out_repeat, 0.0f);
+                        }
+                    }
+                }
             }
         }
-        return true;
+
+        rt.shutdown();
+        const auto vrep = rt.renderer().context().validation_report();
+        if (record_meta) {
+            cap.val_report = vrep;
+        } else {
+            cap.val_report.validation_enabled = cap.val_report.validation_enabled && vrep.validation_enabled;
+            cap.val_report.sync_validation_enabled = cap.val_report.sync_validation_enabled && vrep.sync_validation_enabled;
+            cap.val_report.error_count += vrep.error_count;
+            cap.val_report.sync_error_count += vrep.sync_error_count;
+            cap.val_report.warning_count += vrep.warning_count;
+        }
+        return pass_ok;
     };
 
-    if (capture_one(cap.frame1) && capture_one(cap.frame2)) {
-        cap.ok = true;
+    if (sim_steps > 0u) {
+        if (run_pass(cap.frame1, nullptr, true) && run_pass(cap.frame2, nullptr, false)) {
+            cap.ok = true;
+        }
+    } else {
+        if (run_pass(cap.frame1, &cap.frame2, true) &&
+            cap.frame2.width > 0u && cap.frame2.height > 0u) {
+            cap.ok = true;
+        }
     }
-
-    rt.shutdown();
-    cap.val_report = rt.renderer().context().validation_report();
     return cap;
 }
 
@@ -269,31 +413,47 @@ STRATUM_TEST(VulkanSyncValidation_AllGoldenScenesPassZeroErrors) {
     auto mres = load_golden_manifest(manifest_path);
     STRATUM_EXPECT_TRUE(mres.has_value());
     if (!mres) return;
+    STRATUM_EXPECT_EQ(mres->cases.size(), 9u);
+
+    const bool req_env = env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION") ||
+                         env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
+    const bool host_has_vvl = probe_host_has_vk_validation();
+    if (req_env) {
+        STRATUM_EXPECT_TRUE(host_has_vvl);
+    }
 
     VisualEvalOptions eval_opts{};
     eval_opts.use_gpu_thresholds = true;
+    eval_opts.require_validation = req_env || host_has_vvl;
+    eval_opts.require_sync_validation = req_env || host_has_vvl;
     if (const char* env_diff = std::getenv("STRATUM_VISUAL_DIFF_DIR"); env_diff && env_diff[0] != '\0') {
         eval_opts.diff_dir = env_diff;
     }
 
     for (const GoldenCaseSpec& spec : mres->cases) {
         const GpuCaseCapture cap = render_case_on_runtime(
-            spec, manifest_dir, rhi::RhiBackendKind::Vulkan, true);
+            spec, manifest_dir, rhi::RhiBackendKind::Vulkan, true, req_env || host_has_vvl);
+        if (!cap.ok) {
+            std::fprintf(stderr, "  [Vulkan capture fail] %s: %s\n", spec.name.c_str(), cap.error.c_str());
+        }
         STRATUM_EXPECT_TRUE(cap.ok);
         STRATUM_EXPECT_EQ(cap.active_backend, std::string("vulkan"));
         STRATUM_EXPECT_EQ(cap.val_report.error_count, 0ULL);
         STRATUM_EXPECT_EQ(cap.val_report.sync_error_count, 0ULL);
-        if (cap.val_report.validation_enabled) {
+        if (req_env || host_has_vvl) {
+            STRATUM_EXPECT_TRUE(cap.val_report.validation_enabled);
             STRATUM_EXPECT_TRUE(cap.val_report.sync_validation_enabled);
         }
 
         if (cap.ok) {
+            VisualEvalOptions case_opts = eval_opts;
+            case_opts.is_software_vulkan = cap.is_software_vulkan;
             const VisualCaseResult cr = evaluate_visual_case(
                 spec,
                 manifest_dir,
                 "vulkan",
                 cap.frame1,
-                eval_opts,
+                case_opts,
                 cap.val_report.error_count,
                 cap.val_report.sync_error_count,
                 cap.val_report.warning_count,
@@ -320,12 +480,17 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
     const std::filesystem::path manifest_dir = manifest_path.parent_path();
     auto mres = load_golden_manifest(manifest_path);
     STRATUM_EXPECT_TRUE(mres.has_value());
-    if (!mres || mres->cases.size() < 5u) return;
+    if (!mres) return;
+
+    const GoldenCaseSpec* pbr_ptr = find_case_by_name(*mres, "pbr_materials_shadows");
+    const GoldenCaseSpec* court_ptr = find_case_by_name(*mres, "aether_citadel_courtyard");
+    STRATUM_EXPECT_TRUE(pbr_ptr != nullptr && court_ptr != nullptr);
+    if (!pbr_ptr || !court_ptr) return;
 
     const std::filesystem::path neg_dir = make_temp_dir("vk_neg");
 
     // 1. Perturb pbr_materials_shadows material albedo & sun light directly against the REAL manifest spec!
-    const GoldenCaseSpec& pbr_spec = mres->cases[0];
+    const GoldenCaseSpec& pbr_spec = *pbr_ptr;
     auto doc_res = build_golden_scene_document(pbr_spec.scene_id, pbr_spec.seed, pbr_spec.camera);
     STRATUM_EXPECT_TRUE(doc_res.has_value());
     if (doc_res) {
@@ -350,7 +515,7 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
         }
 
         const GpuCaseCapture pert_cap = render_case_on_runtime(
-            pbr_spec, manifest_dir, rhi::RhiBackendKind::Vulkan, true, &perturbed);
+            pbr_spec, manifest_dir, rhi::RhiBackendKind::Vulkan, true, false, &perturbed);
         STRATUM_EXPECT_TRUE(pert_cap.ok);
         STRATUM_EXPECT_EQ(pert_cap.val_report.error_count, 0ULL);
         STRATUM_EXPECT_EQ(pert_cap.val_report.sync_error_count, 0ULL);
@@ -358,6 +523,7 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
         VisualEvalOptions opts{};
         opts.diff_dir = neg_dir;
         opts.use_gpu_thresholds = true;
+        opts.is_software_vulkan = pert_cap.is_software_vulkan;
         opts.diff_amplify = 4u;
 
         const VisualCaseResult neg_res = evaluate_visual_case(
@@ -384,7 +550,7 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
     }
 
     // 2. Perturb Aether Citadel Courtyard to neon magenta directly against REAL manifest spec!
-    const GoldenCaseSpec& court_spec = mres->cases[4];
+    const GoldenCaseSpec& court_spec = *court_ptr;
     scene::SceneDocument court_doc{};
     std::filesystem::path court_base{};
     auto resolved_st = resolve_golden_case_scene(court_spec, manifest_dir, court_doc, court_base);
@@ -403,7 +569,7 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
             }
         }
         const GpuCaseCapture court_cap = render_case_on_runtime(
-            court_spec, court_base, rhi::RhiBackendKind::Vulkan, true, &court_doc);
+            court_spec, court_base, rhi::RhiBackendKind::Vulkan, true, false, &court_doc);
         STRATUM_EXPECT_TRUE(court_cap.ok);
         STRATUM_EXPECT_EQ(court_cap.val_report.error_count, 0ULL);
         STRATUM_EXPECT_EQ(court_cap.val_report.sync_error_count, 0ULL);
@@ -411,6 +577,7 @@ STRATUM_TEST(VulkanNegativePerturbation_DetectsRegressionAndWritesDiff) {
         VisualEvalOptions opts{};
         opts.diff_dir = neg_dir;
         opts.use_gpu_thresholds = true;
+        opts.is_software_vulkan = court_cap.is_software_vulkan;
         opts.diff_amplify = 4u;
 
         const VisualCaseResult court_neg = evaluate_visual_case(
@@ -440,12 +607,13 @@ STRATUM_TEST(OpenGLAndSoftware_GoldenParitySuite) {
     STRATUM_EXPECT_TRUE(mres.has_value());
     if (!mres) return;
 
-    // 1. Software RHI full manifest pass
+    // 1. Software RHI full manifest pass (all 6 cross-backend scenes)
     const VisualTestReport sw_rep = run_golden_manifest_software(*mres, manifest_dir);
     STRATUM_EXPECT_TRUE(sw_rep.passed);
-    STRATUM_EXPECT_EQ(sw_rep.passed_cases, 5u);
+    STRATUM_EXPECT_EQ(sw_rep.passed_cases, 6u);
 
-    // 2. OpenGL 4.6 EGL golden parity across all 5 scenes (including Aether Citadel Courtyard & UI overlay)
+    // 2. Native OpenGL 4.6 EGL golden parity across all 6 cross-backend scenes
+    //    (including native GPU OpenGL ui_overlay, debug_views, terrain_foliage & Aether Citadel Courtyard)
     rhi::register_gpu_rhi_backends();
     const auto backends = rhi::enumerate_rhi_backends();
     bool gl_avail = false;
@@ -455,12 +623,20 @@ STRATUM_TEST(OpenGLAndSoftware_GoldenParitySuite) {
             break;
         }
     }
+    if (env_flag_enabled("STRATUM_REQUIRE_OPENGL")) {
+        STRATUM_EXPECT_TRUE(gl_avail);
+    }
     if (gl_avail) {
         VisualEvalOptions gl_opts{};
         gl_opts.use_gpu_thresholds = true;
+        uint32_t gl_cases = 0u;
         for (const GoldenCaseSpec& spec : mres->cases) {
+            if (spec.backend != "all" && spec.backend != "opengl") {
+                continue;
+            }
+            ++gl_cases;
             const GpuCaseCapture cap = render_case_on_runtime(
-                spec, manifest_dir, rhi::RhiBackendKind::OpenGL, false);
+                spec, manifest_dir, rhi::RhiBackendKind::OpenGL, false, false);
             STRATUM_EXPECT_TRUE(cap.ok);
             STRATUM_EXPECT_EQ(cap.active_backend, std::string("opengl"));
             if (cap.ok) {
@@ -476,6 +652,7 @@ STRATUM_TEST(OpenGLAndSoftware_GoldenParitySuite) {
                 STRATUM_EXPECT_TRUE(cr.self_consistency_passed);
             }
         }
+        STRATUM_EXPECT_EQ(gl_cases, 6u);
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
@@ -508,7 +685,7 @@ STRATUM_TEST(CliVisualTest_EndToEndVulkanAndSoftwareAndNegative) {
             const auto* total = parsed->find("total_cases");
             const auto* leaked = parsed->find("leaked_bytes_after_teardown");
             STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
-            STRATUM_EXPECT_TRUE(total && total->is_number() && static_cast<uint32_t>(total->number_val) == 5u);
+            STRATUM_EXPECT_TRUE(total && total->is_number() && static_cast<uint32_t>(total->number_val) == 6u);
             STRATUM_EXPECT_TRUE(leaked && leaked->is_number() && static_cast<uint64_t>(leaked->number_val) == 0ULL);
         }
     }
@@ -533,15 +710,64 @@ STRATUM_TEST(CliVisualTest_EndToEndVulkanAndSoftwareAndNegative) {
         }
     }
 
-    // 3. Vulkan + --sync-validation CLI --json <file>
+    // 3. Native OpenGL CLI --json <file> (when OpenGL is available or required)
     {
+        rhi::register_gpu_rhi_backends();
+        bool gl_avail = false;
+        for (const auto& b : rhi::enumerate_rhi_backends()) {
+            if (b.kind == rhi::RhiBackendKind::OpenGL && b.runtime_available) {
+                gl_avail = true;
+                break;
+            }
+        }
+        if (env_flag_enabled("STRATUM_REQUIRE_OPENGL")) {
+            STRATUM_EXPECT_TRUE(gl_avail);
+        }
+        if (gl_avail) {
+            const std::filesystem::path out_json = dir / "gl.json";
+            std::string proc_out;
+            auto rc_res = core::os_run_process(
+                cli,
+                {"visual-test", "--manifest", manifest.string(), "--backend", "opengl",
+                 "--json", out_json.string()},
+                &proc_out);
+            STRATUM_EXPECT_TRUE(rc_res.has_value());
+            if (rc_res) {
+                STRATUM_EXPECT_EQ(*rc_res, 0);
+            }
+            std::ifstream ifs(out_json, std::ios::binary);
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            auto parsed = scene::parse_json(ss.str());
+            STRATUM_EXPECT_TRUE(parsed.has_value());
+            if (parsed) {
+                const auto* passed = parsed->find("passed");
+                const auto* total = parsed->find("total_cases");
+                STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
+                STRATUM_EXPECT_TRUE(total && total->is_number() && static_cast<uint32_t>(total->number_val) == 6u);
+            }
+        }
+    }
+
+    // 4. Vulkan CLI --json <file> (strict --sync-validation when VVL installed or required)
+    {
+        const bool req_env = env_flag_enabled("STRATUM_REQUIRE_VK_VALIDATION") ||
+                             env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
+        const bool host_has_vvl = probe_host_has_vk_validation();
+        if (req_env) {
+            STRATUM_EXPECT_TRUE(host_has_vvl);
+        }
+
         const std::filesystem::path out_json = dir / "vk.json";
+        std::vector<std::string> args = {
+            "visual-test", "--manifest", manifest.string(), "--backend", "vulkan",
+            "--json", out_json.string()
+        };
+        if (req_env || host_has_vvl) {
+            args.push_back("--sync-validation");
+        }
         std::string proc_out;
-        auto rc_res = core::os_run_process(
-            cli,
-            {"visual-test", "--manifest", manifest.string(), "--backend", "vulkan",
-             "--sync-validation", "--json", out_json.string()},
-            &proc_out);
+        auto rc_res = core::os_run_process(cli, args, &proc_out);
         STRATUM_EXPECT_TRUE(rc_res.has_value());
         if (rc_res) {
             STRATUM_EXPECT_EQ(*rc_res, 0);
@@ -553,17 +779,48 @@ STRATUM_TEST(CliVisualTest_EndToEndVulkanAndSoftwareAndNegative) {
         STRATUM_EXPECT_TRUE(parsed.has_value());
         if (parsed) {
             const auto* passed = parsed->find("passed");
+            const auto* total = parsed->find("total_cases");
             const auto* vk_err = parsed->find("total_vk_validation_errors");
             const auto* sync_err = parsed->find("total_vk_sync_errors");
             const auto* leaked = parsed->find("leaked_bytes_after_teardown");
             STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
+            STRATUM_EXPECT_TRUE(total && total->is_number() && static_cast<uint32_t>(total->number_val) == 9u);
             STRATUM_EXPECT_TRUE(vk_err && vk_err->is_number() && static_cast<uint64_t>(vk_err->number_val) == 0ULL);
             STRATUM_EXPECT_TRUE(sync_err && sync_err->is_number() && static_cast<uint64_t>(sync_err->number_val) == 0ULL);
             STRATUM_EXPECT_TRUE(leaked && leaked->is_number() && static_cast<uint64_t>(leaked->number_val) == 0ULL);
+            if (req_env || host_has_vvl) {
+                const auto* cases = parsed->find("cases");
+                STRATUM_EXPECT_TRUE(cases && cases->is_array() && cases->array_val.size() == 9u);
+                if (cases && cases->is_array()) {
+                    for (const auto& c : cases->array_val) {
+                        const auto* ve = c.find("vk_validation_enabled");
+                        const auto* se = c.find("vk_sync_validation_enabled");
+                        STRATUM_EXPECT_TRUE(ve && ve->is_bool() && ve->bool_val);
+                        STRATUM_EXPECT_TRUE(se && se->is_bool() && se->bool_val);
+                    }
+                }
+            }
         }
     }
 
-    // 4. Negative CLI test: missing manifest fails cleanly with non-zero exit code
+    // 5. Strict negative CLI test: --sync-validation MUST FAIL when VVL is unavailable
+    {
+        ScopedEnvVar env_lp("VK_LAYER_PATH", "/nonexistent_stratum_vvl_dir");
+        ScopedEnvVar env_dis("VK_LOADER_LAYERS_DISABLE", "VK_LAYER_KHRONOS_validation");
+        std::string proc_out;
+        auto rc_res = core::os_run_process(
+            cli,
+            {"visual-test", "--manifest", manifest.string(),
+             "--case", "pbr_materials_shadows",
+             "--backend", "vulkan", "--sync-validation"},
+            &proc_out);
+        STRATUM_EXPECT_TRUE(rc_res.has_value());
+        if (rc_res) {
+            STRATUM_EXPECT_NE(*rc_res, 0);
+        }
+    }
+
+    // 6. Negative CLI test: missing manifest fails cleanly with non-zero exit code
     {
         std::string proc_out;
         auto rc_res = core::os_run_process(

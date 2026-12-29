@@ -28,5 +28,6 @@ compile_commands.json
 # Runtime / test / benchmark outputs
 *.ppm
 !tests/golden/**/*.ppm
+!tests/golden/**/*.png
 bench_results*.json
 .stratum_cache/

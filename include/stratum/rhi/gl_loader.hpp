@@ -36,6 +36,7 @@ struct GlDispatchTable {
     gl::PFN_glGetString get_string = nullptr;
     gl::PFN_glGetIntegerv get_integerv = nullptr;
     gl::PFN_glViewport viewport = nullptr;
+    gl::PFN_glScissor scissor = nullptr;
     gl::PFN_glClearColor clear_color = nullptr;
     gl::PFN_glClearDepth clear_depth = nullptr;
     gl::PFN_glClear clear = nullptr;
@@ -104,6 +105,7 @@ struct GlDispatchTable {
     gl::PFN_glGetUniformLocation get_uniform_location = nullptr;
     gl::PFN_glUniform1i uniform_1i = nullptr;
     gl::PFN_glUniform1f uniform_1f = nullptr;
+    gl::PFN_glUniform2f uniform_2f = nullptr;
     gl::PFN_glUniform3f uniform_3f = nullptr;
     gl::PFN_glUniform4f uniform_4f = nullptr;
     gl::PFN_glUniformMatrix4fv uniform_matrix4fv = nullptr;

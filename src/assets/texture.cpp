@@ -50,6 +50,37 @@ inline constexpr size_t kMaxUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
     return true;
 }
 
+[[nodiscard]] uint32_t png_crc32(std::span<const uint8_t> data) noexcept {
+    static const auto table = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t c = i;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = 0xFFFFFFFFu;
+    for (uint8_t b : data) {
+        c = table[(c ^ b) & 0xFFu] ^ (c >> 8u);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+[[nodiscard]] uint32_t zlib_adler32(std::span<const uint8_t> data) noexcept {
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (uint8_t b : data) {
+        s1 += b;
+        if (s1 >= 65521u) s1 -= 65521u;
+        s2 += s1;
+        if (s2 >= 65521u) s2 -= 65521u;
+    }
+    return (s2 << 16u) | s1;
+}
+
 Result<std::vector<uint8_t>> read_file_bytes(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
@@ -406,6 +437,16 @@ Result<std::vector<uint8_t>> inflate_zlib(std::span<const uint8_t> zlib_bytes, s
             return std::unexpected(make_error(ErrorCode::ParseError, "Invalid DEFLATE BTYPE=3"));
         }
     } while (bfinal == 0);
+
+    uint8_t adler_bytes[4] = {};
+    if (!br.read_aligned_bytes(adler_bytes, 4)) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "Truncated zlib Adler-32 trailer"));
+    }
+    const uint32_t expected_adler = read_be32(adler_bytes);
+    const uint32_t actual_adler = zlib_adler32(out);
+    if (actual_adler != expected_adler) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "Zlib Adler-32 checksum mismatch"));
+    }
 
     return out;
 }
@@ -1147,9 +1188,19 @@ Result<TextureData> parse_png(std::span<const uint8_t> bytes, bool srgb) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Truncated PNG chunk"));
         }
         const std::span<const uint8_t> payload(bytes.data() + pos, len);
-        pos += len + 4; // skip payload + CRC32
+        const uint32_t expected_crc = read_be32(bytes.data() + pos + len);
+        const uint32_t actual_crc = png_crc32(std::span<const uint8_t>(type, 4u + static_cast<size_t>(len)));
+        if (actual_crc != expected_crc) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "PNG chunk CRC32 mismatch"));
+        }
+        pos += static_cast<size_t>(len) + 4u;
 
-        if (std::memcmp(type, "IHDR", 4) == 0) {
+        const bool is_ihdr = (std::memcmp(type, "IHDR", 4) == 0);
+        if (!seen_ihdr && !is_ihdr) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "PNG chunk appeared before IHDR"));
+        }
+
+        if (is_ihdr) {
             if (seen_ihdr || payload.size() != 13) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "Invalid PNG IHDR chunk"));
             }
@@ -1199,6 +1250,9 @@ Result<TextureData> parse_png(std::span<const uint8_t> bytes, bool srgb) {
             }
             idat.insert(idat.end(), payload.begin(), payload.end());
         } else if (std::memcmp(type, "IEND", 4) == 0) {
+            if (len != 0u) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Non-empty PNG IEND chunk"));
+            }
             seen_iend = true;
             break;
         }
@@ -1291,6 +1345,349 @@ Result<TextureData> load_png(const std::filesystem::path& path, bool srgb) {
     auto bytes = read_file_bytes(path);
     if (!bytes) return std::unexpected(bytes.error());
     return parse_png(*bytes, srgb);
+}
+
+namespace {
+
+void append_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+struct DeflateBitWriter {
+    std::vector<uint8_t>& out;
+    uint32_t buf = 0u;
+    uint32_t bits = 0u;
+
+    void write_lsb(uint32_t val, uint32_t n) {
+        buf |= (val << bits);
+        bits += n;
+        while (bits >= 8u) {
+            out.push_back(static_cast<uint8_t>(buf & 0xFFu));
+            buf >>= 8u;
+            bits -= 8u;
+        }
+    }
+
+    void write_msb(uint32_t code, uint32_t n) {
+        uint32_t rev = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            rev = (rev << 1u) | ((code >> i) & 1u);
+        }
+        write_lsb(rev, n);
+    }
+
+    void flush_zero() {
+        if (bits > 0u) {
+            out.push_back(static_cast<uint8_t>(buf & 0xFFu));
+            buf = 0u;
+            bits = 0u;
+        }
+    }
+};
+
+void emit_fixed_litlen(DeflateBitWriter& bw, uint32_t sym) {
+    if (sym <= 143u) {
+        bw.write_msb(0x30u + sym, 8u);
+    } else if (sym <= 255u) {
+        bw.write_msb(0x190u + (sym - 144u), 9u);
+    } else if (sym <= 279u) {
+        bw.write_msb(sym - 256u, 7u);
+    } else {
+        bw.write_msb(0xC0u + (sym - 280u), 8u);
+    }
+}
+
+void emit_fixed_match(DeflateBitWriter& bw, uint32_t length, uint32_t dist) {
+    static constexpr std::array<uint16_t, 29> kLenBase = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static constexpr std::array<uint8_t, 29> kLenExtra = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static constexpr std::array<uint16_t, 30> kDistBase = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static constexpr std::array<uint8_t, 30> kDistExtra = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+
+    uint32_t lcode = 28u;
+    if (length < 258u) {
+        for (uint32_t i = 0u; i < 28u; ++i) {
+            if (length < kLenBase[i + 1u]) {
+                lcode = i;
+                break;
+            }
+        }
+    }
+    emit_fixed_litlen(bw, 257u + lcode);
+    if (kLenExtra[lcode] > 0u) {
+        bw.write_lsb(length - kLenBase[lcode], kLenExtra[lcode]);
+    }
+
+    uint32_t dcode = 29u;
+    for (uint32_t i = 0u; i < 29u; ++i) {
+        if (dist < kDistBase[i + 1u]) {
+            dcode = i;
+            break;
+        }
+    }
+    bw.write_msb(dcode, 5u);
+    if (kDistExtra[dcode] > 0u) {
+        bw.write_lsb(dist - kDistBase[dcode], kDistExtra[dcode]);
+    }
+}
+
+std::vector<uint8_t> zlib_compress_fixed_lz77(std::span<const uint8_t> raw) {
+    std::vector<uint8_t> out;
+    out.reserve(raw.size() / 2u + 64u);
+    // RFC 1950 zlib header: CMF=0x78 (DEFLATE 32K), FLG=0x01 (fastest, checksum valid)
+    out.push_back(0x78u);
+    out.push_back(0x01u);
+
+    DeflateBitWriter bw{out, 0u, 0u};
+    // BFINAL=1, BTYPE=01 (fixed Huffman) -> 3 bits LSB-first: 1, 1, 0 = 0b011
+    bw.write_lsb(0b011u, 3u);
+
+    constexpr size_t kHashBits = 13u;
+    constexpr size_t kHashSize = 1u << kHashBits;
+    constexpr size_t kChainMask = 32767u;
+    std::vector<int32_t> head(kHashSize, -1);
+    std::vector<int32_t> prev(32768u, -1);
+
+    auto hash3 = [&](size_t pos) noexcept -> size_t {
+        const uint32_t v = (static_cast<uint32_t>(raw[pos]) << 16u) |
+                           (static_cast<uint32_t>(raw[pos + 1u]) << 8u) |
+                           static_cast<uint32_t>(raw[pos + 2u]);
+        return ((v * 2654435761u) >> (32u - kHashBits)) & (kHashSize - 1u);
+    };
+
+    auto insert_pos = [&](size_t pos) noexcept {
+        if (pos + 2u < raw.size()) {
+            const size_t h = hash3(pos);
+            prev[pos & kChainMask] = head[h];
+            head[h] = static_cast<int32_t>(pos);
+        }
+    };
+
+    size_t i = 0u;
+    const size_t n = raw.size();
+    while (i < n) {
+        uint32_t best_len = 0u;
+        uint32_t best_dist = 0u;
+        if (i + 2u < n) {
+            const size_t h = hash3(i);
+            int32_t cand = head[h];
+            const size_t max_len = std::min<size_t>(258u, n - i);
+            uint32_t steps = 0u;
+            while (cand >= 0 && steps < 24u) {
+                const size_t cpos = static_cast<size_t>(cand);
+                if (i <= cpos || (i - cpos) > 32768u) {
+                    break;
+                }
+                if (raw[cpos] == raw[i] && raw[cpos + 1u] == raw[i + 1u] && raw[cpos + 2u] == raw[i + 2u]) {
+                    size_t len = 3u;
+                    while (len < max_len && raw[cpos + len] == raw[i + len]) {
+                        ++len;
+                    }
+                    if (len > best_len) {
+                        best_len = static_cast<uint32_t>(len);
+                        best_dist = static_cast<uint32_t>(i - cpos);
+                        if (best_len >= 64u) {
+                            break;
+                        }
+                    }
+                }
+                const int32_t next_cand = prev[cpos & kChainMask];
+                if (next_cand >= cand) {
+                    break;
+                }
+                cand = next_cand;
+                ++steps;
+            }
+        }
+
+        if (best_len >= 3u) {
+            emit_fixed_match(bw, best_len, best_dist);
+            for (uint32_t k = 0u; k < best_len; ++k) {
+                insert_pos(i + k);
+            }
+            i += best_len;
+        } else {
+            insert_pos(i);
+            emit_fixed_litlen(bw, raw[i]);
+            ++i;
+        }
+    }
+
+    // End-of-block symbol 256
+    emit_fixed_litlen(bw, 256u);
+    bw.flush_zero();
+
+    append_be32(out, zlib_adler32(raw));
+    return out;
+}
+
+void append_png_chunk(std::vector<uint8_t>& out,
+                      const char type[4],
+                      std::span<const uint8_t> payload) {
+    append_be32(out, static_cast<uint32_t>(payload.size()));
+    const size_t type_off = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    const uint32_t crc = png_crc32(std::span<const uint8_t>(out.data() + type_off, 4u + payload.size()));
+    append_be32(out, crc);
+}
+
+Result<std::vector<uint8_t>> encode_png_impl(std::span<const uint8_t> pixels,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint32_t bpp,
+                                             uint8_t color_type) {
+    size_t rgba_cap_check = 0u;
+    if (!checked_rgba_size(width, height, rgba_cap_check)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid PNG dimensions"));
+    }
+    const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(bpp);
+    const size_t expected = stride * static_cast<size_t>(height);
+    if (pixels.size() != expected) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Pixel buffer size mismatch for PNG encode"));
+    }
+
+    // Adaptive PNG scanline filtering (None, Sub, Up, Average, Paeth)
+    std::vector<uint8_t> filtered;
+    filtered.reserve((stride + 1u) * static_cast<size_t>(height));
+    std::vector<uint8_t> cand_rows[5];
+    for (auto& r : cand_rows) r.resize(stride);
+
+    for (uint32_t y = 0u; y < height; ++y) {
+        const uint8_t* cur = pixels.data() + static_cast<size_t>(y) * stride;
+        const uint8_t* prev_row = (y > 0u) ? (pixels.data() + static_cast<size_t>(y - 1u) * stride) : nullptr;
+
+        uint64_t best_score = UINT64_MAX;
+        uint8_t best_f = 0u;
+
+        for (uint8_t f = 0u; f < 5u; ++f) {
+            uint64_t score = 0ULL;
+            auto& dst = cand_rows[f];
+            for (size_t x = 0u; x < stride; ++x) {
+                const int a = (x >= bpp) ? static_cast<int>(cur[x - bpp]) : 0;
+                const int b = prev_row ? static_cast<int>(prev_row[x]) : 0;
+                const int c = (prev_row && x >= bpp) ? static_cast<int>(prev_row[x - bpp]) : 0;
+                int pred = 0;
+                switch (f) {
+                    case 0u: pred = 0; break;
+                    case 1u: pred = a; break;
+                    case 2u: pred = b; break;
+                    case 3u: pred = (a + b) >> 1; break;
+                    case 4u: {
+                        const int p = a + b - c;
+                        const int pa = std::abs(p - a);
+                        const int pb = std::abs(p - b);
+                        const int pc = std::abs(p - c);
+                        pred = (pa <= pb && pa <= pc) ? a : ((pb <= pc) ? b : c);
+                        break;
+                    }
+                    default: pred = 0; break;
+                }
+                const uint8_t diff = static_cast<uint8_t>((static_cast<int>(cur[x]) - pred) & 0xFF);
+                dst[x] = diff;
+                const int8_t sdiff = static_cast<int8_t>(diff);
+                score += static_cast<uint64_t>(sdiff < 0 ? -static_cast<int>(sdiff) : static_cast<int>(sdiff));
+            }
+            if (score < best_score) {
+                best_score = score;
+                best_f = f;
+            }
+        }
+        filtered.push_back(best_f);
+        filtered.insert(filtered.end(), cand_rows[best_f].begin(), cand_rows[best_f].end());
+    }
+
+    const std::vector<uint8_t> compressed = zlib_compress_fixed_lz77(filtered);
+
+    std::vector<uint8_t> png;
+    png.reserve(compressed.size() + 64u);
+    static constexpr uint8_t kSig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    png.insert(png.end(), kSig, kSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13u);
+    append_be32(ihdr, width);
+    append_be32(ihdr, height);
+    ihdr.push_back(8u);          // bit depth
+    ihdr.push_back(color_type);  // 2=RGB, 6=RGBA
+    ihdr.push_back(0u);          // compression=DEFLATE
+    ihdr.push_back(0u);          // filter=adaptive
+    ihdr.push_back(0u);          // interlace=none
+    append_png_chunk(png, "IHDR", ihdr);
+    append_png_chunk(png, "IDAT", compressed);
+    append_png_chunk(png, "IEND", {});
+    return png;
+}
+
+Status write_bytes_to_file(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError, "Failed to open PNG output path: " + path.string()));
+    }
+    if (!bytes.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    if (!ofs.good()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError, "Failed writing PNG file: " + path.string()));
+    }
+    return {};
+}
+
+} // namespace
+
+Result<std::vector<uint8_t>> encode_png_rgb24(std::span<const uint8_t> rgb24,
+                                              uint32_t width,
+                                              uint32_t height) {
+    return encode_png_impl(rgb24, width, height, 3u, 2u);
+}
+
+Result<std::vector<uint8_t>> encode_png_rgba8(std::span<const uint8_t> rgba8,
+                                              uint32_t width,
+                                              uint32_t height) {
+    return encode_png_impl(rgba8, width, height, 4u, 6u);
+}
+
+Status save_png_rgb24(const std::filesystem::path& path,
+                      std::span<const uint8_t> rgb24,
+                      uint32_t width,
+                      uint32_t height) {
+    auto encoded = encode_png_rgb24(rgb24, width, height);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+    return write_bytes_to_file(path, *encoded);
+}
+
+Status save_png(const std::filesystem::path& path, const TextureData& tex) {
+    if (tex.rgba8.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "TextureData has no RGBA8 payload"));
+    }
+    auto encoded = encode_png_impl(tex.rgba8, tex.width, tex.height, 4u, 6u);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+    return write_bytes_to_file(path, *encoded);
 }
 
 } // namespace stratum::assets

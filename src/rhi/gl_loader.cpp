@@ -181,6 +181,7 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         req("glGetString", get_string) &&
         req("glGetIntegerv", get_integerv) &&
         req("glViewport", viewport) &&
+        req("glScissor", scissor) &&
         req("glClearColor", clear_color) &&
         req("glClearDepth", clear_depth) &&
         req("glClear", clear) &&
@@ -241,6 +242,7 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         req("glGetUniformLocation", get_uniform_location) &&
         req("glUniform1i", uniform_1i) &&
         req("glUniform1f", uniform_1f) &&
+        req("glUniform2f", uniform_2f) &&
         req("glUniform3f", uniform_3f) &&
         req("glUniform4f", uniform_4f) &&
         req("glUniformMatrix4fv", uniform_matrix4fv) &&

@@ -34,16 +34,18 @@ struct RoiRect {
     double min_ssim = -1.0;
     double max_rmse = -1.0;
     int32_t max_channel_delta = -1;
+    double max_outlier_pixel_fraction = -1.0;
+    double min_mean_luma = -1.0;
 };
 
 struct VisualThresholds {
-    double min_psnr_db = 40.0;
-    double min_ssim = 0.99;
-    double max_rmse = 2.5;
-    uint32_t max_channel_delta = 255u;
+    double min_psnr_db = 42.0;
+    double min_ssim = 0.995;
+    double max_rmse = 2.0;
+    uint32_t max_channel_delta = 32u;
     uint8_t outlier_channel_threshold = 4u;
     double max_outlier_pixel_fraction = 0.01;
-    double min_mean_luma = 1.0;
+    double min_mean_luma = 8.0;
 };
 
 struct VisualMetrics {
@@ -87,33 +89,59 @@ struct GoldenCaseSpec {
     std::string scene_id;                  // canonical procedural scene id
     std::string scene_path;                // relative path to .stscene (when scene_type == "file")
     uint64_t seed = 1337ULL;
-    uint32_t width = 320u;
-    uint32_t height = 180u;
+    uint32_t width = 640u;
+    uint32_t height = 360u;
     uint32_t frames = 1u;
+    uint32_t sim_ticks = 0u;               // Fixed-dt (1/60s) simulation ticks to step before capture
     std::string backend = "all";           // "all" | "software" | "vulkan" | "opengl"
+    std::string debug_view_mode = "lit";   // "lit" | "normals" | "wireframe" | "albedo" | ...
     bool enable_ui_overlay = false;
     bool enable_nextgen = false;
+    bool enable_ddgi = false;
+    bool enable_atmosphere = false;
+    bool enable_volumetric_clouds = false;
+    bool enable_cloth_hair = false;
+    bool enable_bloom = false;
+    bool enable_taa = false;
     std::optional<GoldenCameraOverride> camera;
-    std::string golden_path;               // Default / Software golden PPM relative to manifest directory
-    std::string vulkan_golden_path;        // Optional Vulkan-native golden PPM relative to manifest directory
-    std::string opengl_golden_path;        // Optional OpenGL-native golden PPM relative to manifest directory
+    std::string golden_path;               // Default / Software golden (.png or .ppm) relative to manifest dir
+    std::string vulkan_golden_path;        // Vulkan-native golden (.png or .ppm) relative to manifest dir
+    std::string opengl_golden_path;        // OpenGL-native golden (.png or .ppm) relative to manifest dir
     VisualThresholds thresholds{};         // Software-RHI (deterministic CPU) thresholds
-    VisualThresholds vulkan_thresholds{    // Vulkan-native golden thresholds (Blackwell / RADV / Lavapipe)
-        .min_psnr_db = 26.0,
-        .min_ssim = 0.93,
-        .max_rmse = 13.0,
-        .max_channel_delta = 255u,
-        .outlier_channel_threshold = 8u,
-        .max_outlier_pixel_fraction = 0.05,
+    VisualThresholds vulkan_thresholds{    // Hardware Vulkan (Blackwell / RADV) native golden thresholds
+        .min_psnr_db = 36.0,
+        .min_ssim = 0.990,
+        .max_rmse = 4.5,
+        .max_channel_delta = 128u,
+        .outlier_channel_threshold = 6u,
+        .max_outlier_pixel_fraction = 0.02,
         .min_mean_luma = 8.0
     };
-    VisualThresholds gpu_thresholds{       // Cross-backend (OpenGL vs Software golden) calibrated thresholds
-        .min_psnr_db = 18.0,
-        .min_ssim = 0.78,
-        .max_rmse = 30.0,
-        .max_channel_delta = 255u,
-        .outlier_channel_threshold = 24u,
-        .max_outlier_pixel_fraction = 1.0,
+    VisualThresholds vulkan_software_thresholds{ // Software Vulkan (Lavapipe/CPU ICD) calibrated thresholds
+        .min_psnr_db = 30.0,
+        .min_ssim = 0.970,
+        .max_rmse = 8.5,
+        .max_channel_delta = 160u,
+        .outlier_channel_threshold = 8u,
+        .max_outlier_pixel_fraction = 0.04,
+        .min_mean_luma = 8.0
+    };
+    VisualThresholds opengl_thresholds{    // Native OpenGL 4.6 (NVIDIA / radeonsi / llvmpipe) golden thresholds
+        .min_psnr_db = 36.0,
+        .min_ssim = 0.990,
+        .max_rmse = 4.5,
+        .max_channel_delta = 128u,
+        .outlier_channel_threshold = 6u,
+        .max_outlier_pixel_fraction = 0.02,
+        .min_mean_luma = 8.0
+    };
+    VisualThresholds gpu_thresholds{       // Fallback cross-backend GPU thresholds (bounded, zero loopholes)
+        .min_psnr_db = 28.0,
+        .min_ssim = 0.940,
+        .max_rmse = 11.0,
+        .max_channel_delta = 160u,
+        .outlier_channel_threshold = 12u,
+        .max_outlier_pixel_fraction = 0.06,
         .min_mean_luma = 8.0
     };
     std::vector<RoiRect> rois;
@@ -175,10 +203,17 @@ struct VisualEvalOptions {
     bool update_golden = false;
     bool always_write_diffs = false;
     bool use_gpu_thresholds = false;
+    bool require_validation = false;
+    bool require_sync_validation = false;
+    bool is_software_vulkan = false;
     uint32_t diff_amplify = 4u;
     std::vector<std::filesystem::path> plugin_paths;
     bool auto_discover_plugins = true;
 };
+
+// Loads or saves a lossless visual image (.png or .ppm based on path extension).
+[[nodiscard]] Result<PpmImage> load_visual_image(const std::filesystem::path& path);
+[[nodiscard]] Status save_visual_image(const std::filesystem::path& path, const PpmImage& img);
 
 // Converts packed RGBA8 buffer into RGB24 PpmImage.
 [[nodiscard]] Result<PpmImage> ppm_from_rgba8(std::span<const uint8_t> rgba8,

@@ -117,6 +117,11 @@ if(NOT STRATUM_NO_VULKAN)
             stratum_animation
     )
 
+    target_compile_definitions(test_render
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+
     add_test(NAME test_render COMMAND test_render)
 
     add_executable(test_visual_regression_gpu
@@ -138,6 +143,9 @@ if(NOT STRATUM_NO_VULKAN)
     )
 
     add_dependencies(test_visual_regression_gpu stratum_cli)
+    if(TARGET aether_game_plugin)
+        add_dependencies(test_visual_regression_gpu aether_game_plugin)
+    endif()
 
     add_test(NAME test_visual_regression_gpu COMMAND test_visual_regression_gpu)
 endif()

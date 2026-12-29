@@ -2174,6 +2174,19 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
         ? manifest_path.parent_path()
         : std::filesystem::current_path();
 
+    const auto env_flag_set = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return false;
+        const std::string_view sv(v);
+        return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
+    };
+    const bool env_require_vk_val = env_flag_set("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool env_sync_val = env_flag_set("STRATUM_VK_SYNC_VALIDATION");
+    if (env_sync_val) {
+        sync_validation = true;
+    }
+    const bool require_vk_val = sync_validation || env_require_vk_val;
+
     stratum::test::VisualEvalOptions eval_opts{};
     eval_opts.diff_dir = diff_dir;
     eval_opts.update_golden = update_golden;
@@ -2192,6 +2205,7 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     (void)best_practices;
     (void)gpu_assisted;
     (void)allowed_vuids;
+    (void)require_vk_val;
     if (backend != stratum::rhi::RhiBackendKind::Auto &&
         backend != stratum::rhi::RhiBackendKind::Software) {
         std::fprintf(stderr, "CPU-only visual-test only supports '--backend software' or '--backend auto'\n");
@@ -2246,11 +2260,21 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
             stratum::test::PpmImage frame2{};
             bool have_frame1 = false;
             bool have_frame2 = false;
+            bool is_software_vk = false;
             std::string active_backend_str = requested_backend_str;
             stratum::rhi::ValidationReport vrep{};
             std::string run_err;
 
-            {
+            const uint32_t sim_steps = (spec.sim_ticks > 0u)
+                ? spec.sim_ticks
+                : ((spec.frames > 1u) ? spec.frames : 0u);
+            const bool is_vk_request =
+                (backend == stratum::rhi::RhiBackendKind::Vulkan || backend == stratum::rhi::RhiBackendKind::Auto);
+            const auto parsed_dbg = stratum::rhi::parse_debug_view_mode(spec.debug_view_mode);
+
+            auto run_single_pass = [&](stratum::test::PpmImage& out_img,
+                                       stratum::test::PpmImage* out_static_repeat,
+                                       bool record_meta) -> bool {
                 stratum::runtime::EngineRuntime rt;
                 stratum::runtime::RuntimeConfig rcfg{};
                 rcfg.backend = backend;
@@ -2258,12 +2282,17 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 rcfg.enable_renderer = true;
                 rcfg.width = spec.width;
                 rcfg.height = spec.height;
-                rcfg.enable_validation = true;
-                rcfg.enable_sync_validation = sync_validation;
-                rcfg.enable_best_practices = best_practices;
-                rcfg.enable_gpu_assisted = gpu_assisted;
+                rcfg.enable_validation = is_vk_request;
+                rcfg.require_validation = is_vk_request && require_vk_val;
+                rcfg.enable_sync_validation = is_vk_request && sync_validation;
+                rcfg.enable_best_practices = is_vk_request && best_practices;
+                rcfg.enable_gpu_assisted = is_vk_request && gpu_assisted;
                 rcfg.allowed_validation_vuids = allowed_vuids;
                 rcfg.nextgen = spec.enable_nextgen;
+                rcfg.enable_ddgi = spec.enable_ddgi;
+                rcfg.enable_atmosphere = spec.enable_atmosphere;
+                rcfg.enable_volumetric_clouds = spec.enable_volumetric_clouds;
+                rcfg.enable_cloth_hair = spec.enable_cloth_hair;
                 rcfg.shadow_map_size = 1024u;
                 rcfg.enable_audio = false;
                 rcfg.enable_animation = true;
@@ -2271,71 +2300,139 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 rcfg.enable_scripts = false;
                 rcfg.enable_particles = true;
                 rcfg.enable_ui = spec.enable_ui_overlay;
-                rcfg.start_paused = true;
+                rcfg.start_paused = (sim_steps == 0u);
+                rcfg.rng_seed = spec.seed;
                 rcfg.plugin_paths = case_plugins;
 
+                bool ok = false;
                 if (auto st = rt.init(rcfg); !st) {
                     run_err = "EngineRuntime init failed: " + st.error().message;
                 } else {
-                    active_backend_str = std::string(rt.renderer().active_backend_name());
-                    if (auto lst = rt.load_scene_document(doc, base_dir); !lst) {
-                        run_err = "Scene staging failed: " + lst.error().message;
-                    } else {
-                        if (spec.enable_ui_overlay) {
-                            if (auto ust = stratum::test::populate_golden_ui_overlay(
-                                    rt.ui(), spec.width, spec.height); !ust) {
-                                run_err = "UI overlay build failed: " + ust.error().message;
+                    if (record_meta) {
+                        active_backend_str = std::string(rt.renderer().active_backend_name());
+                        if (rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Vulkan &&
+                            rt.renderer().context().is_initialized()) {
+                            is_software_vk =
+                                (rt.renderer().context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+                        }
+                    }
+
+                    // Configure Next-Gen TAA / Bloom determinism overrides cleanly before staging
+                    if (rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Vulkan) {
+                        stratum::render::RendererConfig rmod = rt.renderer().config();
+                        bool rchanged = false;
+                        if (spec.enable_nextgen && rmod.enable_taa != spec.enable_taa) {
+                            rmod.enable_taa = spec.enable_taa;
+                            rchanged = true;
+                        }
+                        if (spec.enable_bloom && !rmod.enable_bloom) {
+                            rmod.enable_bloom = true;
+                            rchanged = true;
+                        }
+                        if (rchanged) {
+                            if (auto cst = rt.renderer().set_config(rmod); !cst) {
+                                run_err = "Renderer set_config failed: " + cst.error().message;
                             }
                         }
+                    }
+                    if (run_err.empty() && parsed_dbg.has_value()) {
+                        rt.renderer().set_debug_view_mode(*parsed_dbg);
+                    }
 
-                        const auto capture_frame = [&](stratum::test::PpmImage& out_img) -> bool {
-                            if (auto sres = rt.step_frame(0.0f); !sres) {
-                                run_err = "step_frame failed: " + sres.error().message;
+                    if (run_err.empty()) {
+                        if (auto lst = rt.load_scene_document(doc, base_dir); !lst) {
+                            run_err = "Scene staging failed: " + lst.error().message;
+                        }
+                    }
+
+                    if (run_err.empty() && spec.enable_ui_overlay) {
+                        if (auto ust = stratum::test::populate_golden_ui_overlay(
+                                rt.ui(), spec.width, spec.height); !ust) {
+                            run_err = "UI overlay build failed: " + ust.error().message;
+                        }
+                    }
+
+                    const auto capture_frame = [&](stratum::test::PpmImage& dst_img, float step_dt) -> bool {
+                        if (auto sres = rt.step_frame(step_dt); !sres) {
+                            run_err = "step_frame failed: " + sres.error().message;
+                            return false;
+                        }
+                        stratum::render::FrameStats fstats{};
+                        (void)rt.flush_and_readback_stats(fstats);
+                        std::vector<uint8_t> rgba8;
+                        uint32_t rw = 0u, rh = 0u;
+                        if (auto rst = rt.renderer().readback_ldr_rgba8(rgba8, rw, rh); !rst) {
+                            run_err = "readback_ldr_rgba8 failed: " + rst.error().message;
+                            return false;
+                        }
+                        auto ppm_res = stratum::test::ppm_from_rgba8(rgba8, rw, rh);
+                        if (!ppm_res) {
+                            run_err = "ppm_from_rgba8 failed: " + ppm_res.error().message;
+                            return false;
+                        }
+                        dst_img = std::move(*ppm_res);
+                        // Both Vulkan (UiRenderer) and OpenGL (native GPU UI pass) render UI on GPU.
+                        // Only pure-CPU Software backend uses CPU UI compositing.
+                        if (spec.enable_ui_overlay &&
+                            rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Software) {
+                            if (auto cst = stratum::test::composite_ui_draw_list_cpu(
+                                    dst_img, rt.ui().draw_list(), rt.ui().font(), &rt.assets()); !cst) {
+                                run_err = "CPU UI composite failed: " + cst.error().message;
                                 return false;
                             }
-                            stratum::render::FrameStats fstats{};
-                            (void)rt.flush_and_readback_stats(fstats);
-                            std::vector<uint8_t> rgba8;
-                            uint32_t rw = 0u, rh = 0u;
-                            if (auto rst = rt.renderer().readback_ldr_rgba8(rgba8, rw, rh); !rst) {
-                                run_err = "readback_ldr_rgba8 failed: " + rst.error().message;
-                                return false;
-                            }
-                            auto ppm_res = stratum::test::ppm_from_rgba8(rgba8, rw, rh);
-                            if (!ppm_res) {
-                                run_err = "ppm_from_rgba8 failed: " + ppm_res.error().message;
-                                return false;
-                            }
-                            out_img = std::move(*ppm_res);
-                            if (spec.enable_ui_overlay &&
-                                rt.renderer().active_backend() != stratum::rhi::RhiBackendKind::Vulkan) {
-                                if (auto cst = stratum::test::composite_ui_draw_list_cpu(
-                                        out_img, rt.ui().draw_list(), rt.ui().font(), &rt.assets()); !cst) {
-                                    run_err = "CPU UI composite failed: " + cst.error().message;
-                                    return false;
+                        }
+                        return true;
+                    };
+
+                    if (run_err.empty()) {
+                        if (sim_steps > 0u) {
+                            const float fixed_dt = rt.clock().fixed_dt_f32();
+                            for (uint32_t tick = 0u; tick + 1u < sim_steps && run_err.empty(); ++tick) {
+                                if (auto sres = rt.step_frame(fixed_dt); !sres) {
+                                    run_err = "fixed-dt step_frame failed: " + sres.error().message;
+                                    break;
                                 }
                             }
-                            return true;
-                        };
-
-                        const uint32_t warm_frames = (spec.frames > 1u) ? (spec.frames - 1u) : 0u;
-                        for (uint32_t wf = 0u; wf < warm_frames && run_err.empty(); ++wf) {
-                            if (auto sres = rt.step_frame(0.0f); !sres) {
-                                run_err = "warmup step_frame failed: " + sres.error().message;
-                                break;
+                            if (run_err.empty() && capture_frame(out_img, fixed_dt)) {
+                                ok = true;
                             }
-                        }
-                        if (run_err.empty() && capture_frame(frame1)) {
-                            have_frame1 = true;
-                            if (capture_frame(frame2)) {
-                                have_frame2 = true;
+                        } else {
+                            if (capture_frame(out_img, 0.0f)) {
+                                ok = true;
+                                if (out_static_repeat != nullptr) {
+                                    (void)capture_frame(*out_static_repeat, 0.0f);
+                                }
                             }
                         }
                     }
                 }
 
                 rt.shutdown();
-                vrep = rt.renderer().context().validation_report();
+                const auto pass_vrep = rt.renderer().context().validation_report();
+                if (record_meta) {
+                    vrep = pass_vrep;
+                } else {
+                    vrep.validation_enabled = vrep.validation_enabled && pass_vrep.validation_enabled;
+                    vrep.sync_validation_enabled = vrep.sync_validation_enabled && pass_vrep.sync_validation_enabled;
+                    vrep.error_count += pass_vrep.error_count;
+                    vrep.sync_error_count += pass_vrep.sync_error_count;
+                    vrep.warning_count += pass_vrep.warning_count;
+                }
+                return ok;
+            };
+
+            if (sim_steps > 0u) {
+                if (run_single_pass(frame1, nullptr, true)) {
+                    have_frame1 = true;
+                    if (run_single_pass(frame2, nullptr, false)) {
+                        have_frame2 = true;
+                    }
+                }
+            } else {
+                if (run_single_pass(frame1, &frame2, true)) {
+                    have_frame1 = true;
+                    have_frame2 = (frame2.width > 0u && frame2.height > 0u);
+                }
             }
 
             if (report.backend == "auto" && !active_backend_str.empty()) {
@@ -2361,6 +2458,9 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
             } else {
                 stratum::test::VisualEvalOptions case_opts = eval_opts;
                 case_opts.use_gpu_thresholds = (active_backend_str != "software");
+                case_opts.require_validation = (active_backend_str == "vulkan") && require_vk_val;
+                case_opts.require_sync_validation = (active_backend_str == "vulkan") && sync_validation;
+                case_opts.is_software_vulkan = is_software_vk;
                 stratum::test::VisualCaseResult cr = stratum::test::evaluate_visual_case(
                     spec,
                     manifest_dir,

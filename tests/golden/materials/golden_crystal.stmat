@@ -1,0 +1,110 @@
+material "GoldenCrystalNextGen" {
+  version: 1
+  alpha_mode: "opaque"
+  alpha_cutoff: 0.5
+
+  node 1 "Time" {
+    kind: Time
+    pos: [40, 60]
+  }
+
+  node 2 "PatternPan" {
+    kind: UVPan
+    pos: [220, 60]
+    speed: [0.25, 0.15]
+    tiling: [3.0, 3.0]
+  }
+
+  node 3 "AlbedoTex" {
+    kind: TextureSample
+    pos: [420, 60]
+    texture: "tex://checker"
+    srgb: true
+  }
+
+  node 4 "NormalTex" {
+    kind: TextureSample
+    pos: [420, 200]
+    texture: "tex://brick_normal"
+    srgb: false
+  }
+
+  node 5 "NormalDecode" {
+    kind: NormalMap
+    pos: [640, 200]
+    strength: 1.35
+  }
+
+  node 6 "DeepSapphire" {
+    kind: ConstantColor
+    pos: [220, 320]
+    color: [0.08, 0.22, 0.68, 1.0]
+  }
+
+  node 7 "GoldRim" {
+    kind: ConstantColor
+    pos: [220, 440]
+    color: [0.96, 0.72, 0.22, 1.0]
+  }
+
+  node 8 "RimFresnel" {
+    kind: Fresnel
+    pos: [220, 560]
+    power: 2.2
+    bias: 0.12
+  }
+
+  node 9 "BaseBlend" {
+    kind: Lerp
+    pos: [480, 380]
+    t: 0.5
+  }
+
+  node 10 "ColorMod" {
+    kind: Math
+    pos: [660, 120]
+    op: Mul
+    a: 0.0
+    b: 1.0
+  }
+
+  node 11 "EmissiveScale" {
+    kind: Math
+    pos: [660, 440]
+    op: Mul
+    a: 0.0
+    b: 1.15
+  }
+
+  node 12 "Master" {
+    kind: MasterPBR
+    pos: [880, 260]
+    base_color: [0.20, 0.58, 0.92]
+    metallic: 0.42
+    roughness: 0.18
+    ao: 1.0
+    emissive: [0.0, 0.0, 0.0]
+    clearcoat: 1.0
+    clearcoat_roughness: 0.06
+    sheen: 0.35
+    sheen_color: [0.55, 0.92, 1.0]
+    subsurface: 0.45
+    subsurface_color: [0.20, 0.76, 1.0]
+    opacity: 1.0
+  }
+
+  link 1.time -> 2.time
+  link 2.uv -> 3.uv
+  link 2.uv -> 4.uv
+  link 4.rgb -> 5.color
+  link 6.rgb -> 9.a
+  link 7.rgb -> 9.b
+  link 8.value -> 9.t
+  link 3.rgb -> 10.a
+  link 9.out -> 10.b
+  link 10.out -> 12.BaseColor
+  link 5.normal -> 12.Normal
+  link 9.out -> 11.a
+  link 8.value -> 11.b
+  link 11.out -> 12.Emissive
+}

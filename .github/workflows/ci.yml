@@ -271,6 +271,8 @@ jobs:
         env:
           CXX: ${{ matrix.cxx }}
           STRATUM_REQUIRE_VK_VALIDATION: "1"
+          STRATUM_VK_SYNC_VALIDATION: "1"
+          STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -311,6 +313,7 @@ jobs:
         env:
           STRATUM_REQUIRE_VK_VALIDATION: "1"
           STRATUM_VK_SYNC_VALIDATION: "1"
+          STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -332,6 +335,16 @@ jobs:
             --backend software \
             --diff-dir build-${{ matrix.preset }}/visual-diffs-software \
             --json build-${{ matrix.preset }}/visual-diffs-software/report.json
+          echo "Negative gate: --sync-validation MUST fail when VK_LAYER_KHRONOS_validation is unavailable"
+          if VK_LAYER_PATH=/nonexistent_vvl_ci VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation \
+             ./build-${{ matrix.preset }}/src/cli/stratum visual-test \
+               --manifest tests/golden/manifest.json \
+               --case pbr_materials_shadows \
+               --backend vulkan \
+               --sync-validation; then
+            echo "ERROR: --sync-validation silently passed without VK_LAYER_KHRONOS_validation!"
+            exit 1
+          fi
 
       - name: Upload visual regression diff artifacts on failure
         if: failure()
@@ -461,6 +474,7 @@ jobs:
       - name: Run full GPU/Render/Runtime/Editor/MCP CTest suite under ASan + UBSan + driver-only LSan
         env:
           CXX: g++
+          STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"

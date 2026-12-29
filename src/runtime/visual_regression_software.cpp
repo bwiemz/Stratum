@@ -6,6 +6,7 @@
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_transaction.hpp"
@@ -507,11 +508,16 @@ Result<PpmImage> render_golden_case_software(const GoldenCaseSpec& spec,
     cfg.headless = true;
     cfg.width = spec.width;
     cfg.height = spec.height;
-    cfg.shadow_map_size = 512u;
+    cfg.shadow_map_size = 1024u;
     cfg.ambient_color = doc.settings.ambient;
     if (auto st = sw.init(cfg); !st) {
         cleanup();
         return std::unexpected(st.error());
+    }
+    if (!spec.debug_view_mode.empty()) {
+        if (auto dm = rhi::parse_debug_view_mode(spec.debug_view_mode)) {
+            sw.set_debug_view_mode(*dm);
+        }
     }
 
     const uint32_t frame_count = std::max<uint32_t>(spec.frames, 1u);

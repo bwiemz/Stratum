@@ -123,6 +123,7 @@ struct RendererConfig {
     uint32_t width = 1280;
     uint32_t height = 720;
     bool enable_validation = false;
+    bool require_validation = false;
     bool enable_sync_validation = false;
     bool enable_best_practices = false;
     bool enable_gpu_assisted = false;
@@ -474,8 +475,18 @@ public:
     void clear_overlay_callbacks() noexcept;
 
     // Rank 16 Advanced Editor Debugging & Visualization hooks
-    void set_debug_view_mode(rhi::DebugViewMode mode) noexcept { debug_view_mode_ = mode; }
+    void set_debug_view_mode(rhi::DebugViewMode mode) noexcept {
+        debug_view_mode_ = mode;
+        if (alt_backend_) {
+            alt_backend_->set_debug_view_mode(mode);
+        }
+    }
     [[nodiscard]] rhi::DebugViewMode debug_view_mode() const noexcept { return debug_view_mode_; }
+    void set_alt_ui_overlay(const rhi::RhiUiOverlayData* overlay) noexcept {
+        if (alt_backend_) {
+            alt_backend_->set_ui_overlay(overlay);
+        }
+    }
     [[nodiscard]] bool has_hardware_wireframe() const noexcept {
         return pbr_wireframe_pipeline_ != VK_NULL_HANDLE;
     }

@@ -140,7 +140,9 @@ Status Renderer::init(const RendererConfig& config) {
         dcfg.headless = config_.headless;
         dcfg.width = config_.width;
         dcfg.height = config_.height;
-        dcfg.shadow_map_size = config_.shadow_map_size;
+        dcfg.shadow_map_size = (target_kind == rhi::RhiBackendKind::Software)
+            ? std::min<uint32_t>(config_.shadow_map_size, 512u)
+            : config_.shadow_map_size;
         dcfg.exposure = config_.exposure;
         dcfg.shadow_ortho_half_extent = config_.shadow_ortho_half_extent;
         dcfg.shadow_bias = config_.shadow_bias;
@@ -168,6 +170,7 @@ Status Renderer::init(const RendererConfig& config) {
             return st;
         }
         alt_backend_ = std::move(dev);
+        alt_backend_->set_debug_view_mode(debug_view_mode_);
         active_backend_ = alt_backend_->backend_kind();
         render_width_ = config_.width;
         render_height_ = config_.height;
@@ -189,6 +192,7 @@ Status Renderer::init(const RendererConfig& config) {
     rhi::VkContextConfig vcfg{};
     vcfg.app_name = "Stratum";
     vcfg.enable_validation = config_.enable_validation;
+    vcfg.require_validation = config_.require_validation;
     vcfg.enable_sync_validation = config_.enable_sync_validation;
     vcfg.enable_best_practices = config_.enable_best_practices;
     vcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
@@ -203,10 +207,20 @@ Status Renderer::init(const RendererConfig& config) {
         vcfg.instance_extensions = config_.window->get_vulkan_instance_extensions();
     }
 
+    auto env_flag_set = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return false;
+        const std::string_view sv(v);
+        return sv == "1" || sv == "true" || sv == "TRUE" ||
+               sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
+    };
+
     auto allow_auto_fallback = [&](const Error& err) noexcept -> bool {
         if (config_.backend != rhi::RhiBackendKind::Auto) return false;
         if (err.code == ErrorCode::ValidationError) return false;
-        if (const char* req = std::getenv("STRATUM_REQUIRE_VK_VALIDATION"); req && req[0] == '1') {
+        if (config_.require_validation || config_.enable_sync_validation) return false;
+        if (env_flag_set("STRATUM_REQUIRE_VK_VALIDATION") ||
+            env_flag_set("STRATUM_VK_SYNC_VALIDATION")) {
             return false;
         }
         return true;

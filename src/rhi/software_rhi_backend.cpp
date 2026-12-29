@@ -3,6 +3,7 @@
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 
 #include <algorithm>
@@ -246,8 +247,10 @@ float sample_shadow_pcf(const float* shadow_buf, uint32_t sres,
     }
 
     const float ndotl = std::max(dot(N, L), 0.0f);
-    // Slightly wider slope-scaled bias for 512x512 CPU shadow map avoids grazing-face self-shadowing acne
-    const float bias = std::max(base_bias * 4.5f * (1.0f - ndotl), base_bias * 2.2f);
+    // Scale slope bias inversely with shadow map resolution (tighter at 1024px, safe at 512px)
+    const float res_scale = 512.0f / static_cast<float>(std::max(sres, 256u));
+    const float bias = std::max(base_bias * (1.8f + 2.7f * res_scale) * (1.0f - ndotl),
+                                base_bias * (0.9f + 1.3f * res_scale));
     const float sf = static_cast<float>(sres);
     const float cx = u * sf;
     const float cy = v * sf;
@@ -348,7 +351,7 @@ Status SoftwareRhiBackend::init(const RhiDeviceConfig& config) {
     config_ = config;
     caps_ = static_capabilities();
 
-    const uint32_t sres = std::clamp(config_.shadow_map_size, 256u, 512u);
+    const uint32_t sres = std::clamp(config_.shadow_map_size, 256u, 1024u);
     if (auto st = allocate_buffers(config_.width, config_.height, sres); !st) {
         return st;
     }
@@ -481,6 +484,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         uint8_t alpha_mode = 0u;
         float alpha_cutoff = 0.5f;
         bool cast_shadows = true;
+        bool double_sided = false;
         const CachedTexture* albedo_tex = nullptr;
         float dist_sq = 0.0f;
     };
@@ -524,6 +528,58 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             }
         });
 
+    // Procedural / painted FoliageComponent instances
+    world.each<ecs::TransformComponent, ecs::FoliageComponent>(
+        [&](ecs::Entity, const ecs::TransformComponent&, const ecs::FoliageComponent& fc) {
+            if (!fc.visible) return;
+            auto fdata = terrain::foliage_data_from_component(fc);
+            if (!fdata) return;
+            for (const terrain::FoliageLayerInstances& layer : fdata->layers()) {
+                if (!layer.desc.visible || layer.instances.empty()) continue;
+                const assets::MeshData* md = assets.get_mesh(layer.desc.mesh_asset_id);
+                if (!md || md->vertices.empty() || md->indices.empty()) continue;
+                const CachedTexture* tex = resolve_texture(layer.desc.albedo_tex_id, assets);
+                const float cull_d = std::max(1.0f, layer.desc.cull_distance_m * std::max(0.1f, fc.global_cull_scale));
+                const float cull_d2 = cull_d * cull_d;
+                for (const terrain::FoliageInstance& inst : layer.instances) {
+                    const Vec3 diff = Vec3(inst.position) - sc.cam_pos;
+                    const float d2 = dot(diff, diff);
+                    if (d2 > cull_d2) continue;
+                    const Mat4 wm = inst.model_matrix();
+                    const Float4& bs = md->bounding_sphere;
+                    const Vec3 center = wm.transform_point(Vec3(bs.x, bs.y, bs.z));
+                    const float radius = bs.w * std::max(inst.scale, 1e-4f);
+                    if (!cam_frustum.intersects_sphere(center, radius)) continue;
+
+                    ++total_instances;
+                    SwDrawItem item{};
+                    item.mesh = md;
+                    item.model = wm;
+                    compute_normal_matrix_3x3(wm, item.normal_mat);
+                    const float tr = static_cast<float>(inst.color_rgba8 & 0xFFu) * (1.0f / 255.0f);
+                    const float tg = static_cast<float>((inst.color_rgba8 >> 8u) & 0xFFu) * (1.0f / 255.0f);
+                    const float tb = static_cast<float>((inst.color_rgba8 >> 16u) & 0xFFu) * (1.0f / 255.0f);
+                    item.base_color = Float4{
+                        layer.desc.albedo.x * tr,
+                        layer.desc.albedo.y * tg,
+                        layer.desc.albedo.z * tb,
+                        layer.desc.albedo.w
+                    };
+                    item.metallic = std::clamp(layer.desc.metallic, 0.0f, 1.0f);
+                    item.roughness = std::clamp(layer.desc.roughness, 0.045f, 1.0f);
+                    item.alpha_mode = (layer.desc.alpha_cutoff > 0.0f && tex != nullptr)
+                        ? static_cast<uint8_t>(ecs::AlphaMode::Mask)
+                        : static_cast<uint8_t>(ecs::AlphaMode::Opaque);
+                    item.alpha_cutoff = std::clamp(layer.desc.alpha_cutoff, 0.0f, 1.0f);
+                    item.cast_shadows = fc.cast_shadows && layer.desc.cast_shadows;
+                    item.double_sided = layer.desc.double_sided;
+                    item.albedo_tex = tex;
+                    item.dist_sq = d2;
+                    opaque_draws.push_back(item);
+                }
+            }
+        });
+
     std::sort(blend_draws.begin(), blend_draws.end(),
               [](const SwDrawItem& a, const SwDrawItem& b) { return a.dist_sq > b.dist_sq; });
 
@@ -531,20 +587,37 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     stats.total_instances = total_instances;
     stats.active_backend = RhiBackendKind::Software;
 
-    // 2. Shadow map pass
+    // 2. Shadow map pass (per-vertex transform cache + orthographic light frustum cull)
+    std::vector<Vec4> shadow_verts;
     if (sc.sun_cast_shadows) {
+        const float inv_shadow_xy = 1.0f / std::max(ext, 1e-3f);
         for (const SwDrawItem& item : opaque_draws) {
             if (!item.cast_shadows) continue;
+            const Float4& bs = item.mesh->bounding_sphere;
+            const Vec3 wc = item.model.transform_point(Vec3(bs.x, bs.y, bs.z));
+            const float sx = length(item.model.cols[0].xyz());
+            const float sy = length(item.model.cols[1].xyz());
+            const float sz = length(item.model.cols[2].xyz());
+            const float wr = bs.w * std::max({sx, sy, sz, 1e-4f});
+            const Vec4 lc = light_vp * Vec4(wc, 1.0f);
+            const float pad_xy = wr * inv_shadow_xy + 0.05f;
+            if (lc.x + pad_xy < -1.0f || lc.x - pad_xy > 1.0f ||
+                lc.y + pad_xy < -1.0f || lc.y - pad_xy > 1.0f) {
+                continue;
+            }
+
             const Mat4 mvp = light_vp * item.model;
             const auto& verts = item.mesh->vertices;
             const auto& idxs = item.mesh->indices;
+            shadow_verts.resize(verts.size());
+            for (size_t vi = 0u; vi < verts.size(); ++vi) {
+                const auto& v = verts[vi];
+                shadow_verts[vi] = mvp * Vec4(v.pos[0], v.pos[1], v.pos[2], 1.0f);
+            }
             for (size_t i = 0u; i + 2u < idxs.size(); i += 3u) {
-                const auto& v0 = verts[idxs[i + 0u]];
-                const auto& v1 = verts[idxs[i + 1u]];
-                const auto& v2 = verts[idxs[i + 2u]];
-                const Vec4 c0 = mvp * Vec4(v0.pos[0], v0.pos[1], v0.pos[2], 1.0f);
-                const Vec4 c1 = mvp * Vec4(v1.pos[0], v1.pos[1], v1.pos[2], 1.0f);
-                const Vec4 c2 = mvp * Vec4(v2.pos[0], v2.pos[1], v2.pos[2], 1.0f);
+                const Vec4& c0 = shadow_verts[idxs[i + 0u]];
+                const Vec4& c1 = shadow_verts[idxs[i + 1u]];
+                const Vec4& c2 = shadow_verts[idxs[i + 2u]];
                 rasterize_shadow_triangle(c0, c1, c2, shadow_buf_, shadow_size_);
             }
             ++stats.shadow_draws;
@@ -669,6 +742,33 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 const float mat_rough = use_vert_pbr ? a.roughness_override : roughness;
                 const float mat_metal = use_vert_pbr ? a.metallic_override : metallic;
 
+                if (debug_view_mode_ != DebugViewMode::Lit) {
+                    Vec3 dbg = N * 0.5f + Vec3(0.5f);
+                    if (debug_view_mode_ == DebugViewMode::Roughness) {
+                        dbg = Vec3(mat_rough);
+                    } else if (debug_view_mode_ == DebugViewMode::Metallic) {
+                        dbg = lerp(Vec3(0.06f, 0.09f, 0.16f), Vec3(1.0f, 0.92f, 0.58f), mat_metal);
+                    } else if (debug_view_mode_ == DebugViewMode::Albedo) {
+                        dbg = Vec3(
+                            std::pow(std::clamp(albedo.x, 0.0f, 1.0f), 1.0f / 2.2f),
+                            std::pow(std::clamp(albedo.y, 0.0f, 1.0f), 1.0f / 2.2f),
+                            std::pow(std::clamp(albedo.z, 0.0f, 1.0f), 1.0f / 2.2f));
+                    } else if (debug_view_mode_ == DebugViewMode::Depth) {
+                        const float vz = std::max(length(sc.cam_pos - wpos), 0.1f);
+                        const float d = std::clamp(1.0f - std::log2(vz / 0.1f) / std::log2(200.0f / 0.1f), 0.0f, 1.0f);
+                        dbg = Vec3(d);
+                    }
+                    if (write_depth) {
+                        drow[px] = depth;
+                        hrow[px] = dbg.to_float3();
+                    } else {
+                        const float a_clamped = std::clamp(alpha, 0.0f, 1.0f);
+                        const Vec3 dst(hrow[px]);
+                        hrow[px] = (dst * (1.0f - a_clamped) + dbg * a_clamped).to_float3();
+                    }
+                    continue;
+                }
+
                 const float shadow = sc.sun_cast_shadows
                     ? sample_shadow_pcf(shadow_buf_, shadow_size_, light_vp, wpos, N, sun_l, config_.shadow_bias)
                     : 1.0f;
@@ -733,6 +833,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         }
     };
 
+    std::vector<ClipVert> xform_verts;
     auto draw_mesh_item = [&](const SwDrawItem& item, bool write_depth) {
         // Sphere frustum cull
         const Float4& bs = item.mesh->bounding_sphere;
@@ -747,21 +848,52 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
 
         const auto& verts = item.mesh->vertices;
         const auto& idxs = item.mesh->indices;
-        const bool double_sided = !write_depth || item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask);
+        const bool double_sided = item.double_sided || !write_depth ||
+                                  item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask);
+        const bool need_uv = (item.albedo_tex != nullptr);
         ++stats.visible_draws;
 
+        // Transform every mesh vertex once per instance (bit-exact with per-triangle transform)
+        xform_verts.resize(verts.size());
+        for (size_t vi = 0u; vi < verts.size(); ++vi) {
+            const assets::PackedVertex& pv = verts[vi];
+            ClipVert& cv = xform_verts[vi];
+            const Vec3 wp = item.model.transform_point(Vec3(pv.pos[0], pv.pos[1], pv.pos[2]));
+            const Float3 ln = assets::decode_oct_snorm16x2(pv.normal_oct);
+            cv.clip = view_proj * Vec4(wp, 1.0f);
+            cv.world_pos = wp;
+            cv.world_normal = normalize(apply_mat3_rows(item.normal_mat, Vec3(ln)));
+            cv.uv = need_uv ? Float2{assets::f16_to_float(pv.uv[0]), assets::f16_to_float(pv.uv[1])}
+                            : Float2{0.0f, 0.0f};
+            cv.vert_color = Float3{1.0f, 1.0f, 1.0f};
+            cv.roughness_override = -1.0f;
+            cv.metallic_override = -1.0f;
+        }
+
         for (size_t i = 0u; i + 2u < idxs.size(); i += 3u) {
-            ClipVert tri[3]{};
-            for (int k = 0; k < 3; ++k) {
-                const assets::PackedVertex& pv = verts[idxs[i + static_cast<size_t>(k)]];
-                const Vec3 wp = item.model.transform_point(Vec3(pv.pos[0], pv.pos[1], pv.pos[2]));
-                const Float3 ln = assets::decode_oct_snorm16x2(pv.normal_oct);
-                tri[k].clip = view_proj * Vec4(wp, 1.0f);
-                tri[k].world_pos = wp;
-                tri[k].world_normal = normalize(apply_mat3_rows(item.normal_mat, Vec3(ln)));
-                tri[k].uv = Float2{assets::f16_to_float(pv.uv[0]), assets::f16_to_float(pv.uv[1])};
-                tri[k].vert_color = Float3{1.0f, 1.0f, 1.0f};
+            const ClipVert& v0 = xform_verts[idxs[i + 0u]];
+            const ClipVert& v1 = xform_verts[idxs[i + 1u]];
+            const ClipVert& v2 = xform_verts[idxs[i + 2u]];
+
+            // Fast path: all 3 vertices in front of near plane (skip Sutherland-Hodgman copy)
+            if (v0.clip.w >= 1e-4f && v1.clip.w >= 1e-4f && v2.clip.w >= 1e-4f &&
+                v0.clip.z >= 0.0f && v1.clip.z >= 0.0f && v2.clip.z >= 0.0f) {
+                if ((v0.clip.x < -v0.clip.w && v1.clip.x < -v1.clip.w && v2.clip.x < -v2.clip.w) ||
+                    (v0.clip.x >  v0.clip.w && v1.clip.x >  v1.clip.w && v2.clip.x >  v2.clip.w) ||
+                    (v0.clip.y < -v0.clip.w && v1.clip.y < -v1.clip.w && v2.clip.y < -v2.clip.w) ||
+                    (v0.clip.y >  v0.clip.w && v1.clip.y >  v1.clip.w && v2.clip.y >  v2.clip.w) ||
+                    (v0.clip.z >  v0.clip.w && v1.clip.z >  v1.clip.w && v2.clip.z >  v2.clip.w)) {
+                    continue;
+                }
+                rasterize_clipped_tri(v2, v0, v1,
+                                      item.base_color, item.metallic, item.roughness,
+                                      item.emissive, item.alpha_mode, item.alpha_cutoff,
+                                      item.albedo_tex, double_sided, write_depth);
+                ++stats.triangles_rendered;
+                continue;
             }
+
+            ClipVert tri[3] = {v0, v1, v2};
             ClipVert poly[6]{};
             const uint32_t cnt = clip_triangle_near(tri, poly);
             for (uint32_t t = 1u; t + 1u < cnt; ++t) {
@@ -874,18 +1006,28 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         draw_mesh_item(item, false);
     }
 
-    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8
+    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8 (direct clamp for DebugViewMode)
     const float exposure = std::max(config_.exposure, 0.01f);
+    const bool debug_bypass = (debug_view_mode_ != DebugViewMode::Lit);
     for (size_t i = 0u; i < total_px; ++i) {
-        const Float3 exposed{
-            hdr_buf_[i].x * exposure,
-            hdr_buf_[i].y * exposure,
-            hdr_buf_[i].z * exposure
-        };
-        const Float3 srgb = linear_to_srgb(aces_filmic_tonemap(exposed));
-        ldr_rgba8_[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(srgb.x * 255.0f + 0.5f, 0.0f, 255.0f));
-        ldr_rgba8_[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(srgb.y * 255.0f + 0.5f, 0.0f, 255.0f));
-        ldr_rgba8_[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(srgb.z * 255.0f + 0.5f, 0.0f, 255.0f));
+        Float3 out_col{};
+        if (debug_bypass) {
+            out_col = Float3{
+                std::clamp(hdr_buf_[i].x, 0.0f, 1.0f),
+                std::clamp(hdr_buf_[i].y, 0.0f, 1.0f),
+                std::clamp(hdr_buf_[i].z, 0.0f, 1.0f)
+            };
+        } else {
+            const Float3 exposed{
+                hdr_buf_[i].x * exposure,
+                hdr_buf_[i].y * exposure,
+                hdr_buf_[i].z * exposure
+            };
+            out_col = linear_to_srgb(aces_filmic_tonemap(exposed));
+        }
+        ldr_rgba8_[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(out_col.x * 255.0f + 0.5f, 0.0f, 255.0f));
+        ldr_rgba8_[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(out_col.y * 255.0f + 0.5f, 0.0f, 255.0f));
+        ldr_rgba8_[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(out_col.z * 255.0f + 0.5f, 0.0f, 255.0f));
         ldr_rgba8_[i * 4u + 3u] = 255u;
     }
 

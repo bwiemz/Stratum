@@ -439,6 +439,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.width = config_.width;
         rcfg.height = config_.height;
         rcfg.enable_validation = config_.enable_validation;
+        rcfg.require_validation = config_.require_validation;
         rcfg.enable_sync_validation = config_.enable_sync_validation;
         rcfg.enable_best_practices = config_.enable_best_practices;
         rcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
@@ -1261,7 +1262,42 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             }
 
             renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
+
+            std::vector<rhi::RhiUiVertex> alt_ui_verts;
+            std::vector<rhi::RhiUiDrawCmd> alt_ui_cmds;
+            rhi::RhiUiOverlayData alt_ui_data{};
+            const bool use_alt_gpu_ui =
+                (renderer_.active_backend() == rhi::RhiBackendKind::OpenGL) &&
+                ui_ctx && !ui_ctx->draw_list().empty();
+            if (use_alt_gpu_ui) {
+                const auto& dl = ui_ctx->draw_list();
+                alt_ui_verts.reserve(dl.vertices().size());
+                for (const ui::UiVertex& v : dl.vertices()) {
+                    alt_ui_verts.push_back(rhi::RhiUiVertex{
+                        {v.pos[0], v.pos[1]}, {v.uv[0], v.uv[1]}, v.color, v.flags
+                    });
+                }
+                alt_ui_cmds.reserve(dl.commands().size());
+                for (const ui::UiDrawCmd& c : dl.commands()) {
+                    alt_ui_cmds.push_back(rhi::RhiUiDrawCmd{
+                        c.index_offset, c.index_count,
+                        c.clip_rect.x, c.clip_rect.y, c.clip_rect.w, c.clip_rect.h,
+                        c.texture_id, c.is_sdf
+                    });
+                }
+                alt_ui_data.vertices = alt_ui_verts;
+                alt_ui_data.indices = dl.indices();
+                alt_ui_data.commands = alt_ui_cmds;
+                alt_ui_data.sdf_atlas_r8 = ui_ctx->font().sdf_r8();
+                alt_ui_data.sdf_width = ui_ctx->font().width();
+                alt_ui_data.sdf_height = ui_ctx->font().height();
+                renderer_.set_alt_ui_overlay(&alt_ui_data);
+            } else {
+                renderer_.set_alt_ui_overlay(nullptr);
+            }
+
             auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+            renderer_.set_alt_ui_overlay(nullptr);
             if (config_.defer_input_begin_frame) {
                 sim_.input().begin_frame();
             }
