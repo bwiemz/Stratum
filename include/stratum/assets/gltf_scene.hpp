@@ -60,27 +60,81 @@ struct GltfTextureRef {
     }
 };
 
+struct GltfStratumExtras {
+    std::string entity_id;
+    std::string material_graph_uri;
+    std::string anim_graph_uri;
+    std::string prefab_uri;
+    std::string scene_revision;
+    std::string export_scope; // "full" | "selection" (optional)
+    // Optional collider proxy physics metadata (when exported from Stratum)
+    std::string physics_body;
+    float physics_mass = -1.0f;
+    float physics_restitution = -1.0f;
+    float physics_friction = -1.0f;
+    uint32_t physics_collision_layer = 0u;
+    uint32_t physics_collision_mask = 0u;
+    bool has_physics_trigger = false;
+    bool physics_is_trigger = false;
+    bool has_physics_ccd = false;
+    bool physics_enable_ccd = false;
+    std::vector<std::pair<std::string, std::string>> custom_props;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return entity_id.empty() && material_graph_uri.empty() &&
+               anim_graph_uri.empty() && prefab_uri.empty() &&
+               scene_revision.empty() && export_scope.empty() &&
+               physics_body.empty() && custom_props.empty();
+    }
+};
+
 struct GltfMaterial {
     std::string name;
     Float4 base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
     float metallic_factor = 1.0f;
     float roughness_factor = 1.0f;
     Float3 emissive_factor{0.0f, 0.0f, 0.0f};
+    float emissive_strength = 1.0f;
     GltfAlphaMode alpha_mode = GltfAlphaMode::Opaque;
     float alpha_cutoff = 0.5f;
     bool double_sided = false;
+
+    // KHR_materials_clearcoat
+    bool has_clearcoat = false;
+    float clearcoat_factor = 0.0f;
+    float clearcoat_roughness_factor = 0.0f;
+    GltfTextureRef clearcoat_texture;
+    GltfTextureRef clearcoat_roughness_texture;
+    GltfTextureRef clearcoat_normal_texture;
+
+    // KHR_materials_sheen
+    bool has_sheen = false;
+    Float3 sheen_color_factor{0.0f, 0.0f, 0.0f};
+    float sheen_roughness_factor = 0.0f;
+    GltfTextureRef sheen_color_texture;
+    GltfTextureRef sheen_roughness_texture;
 
     GltfTextureRef base_color_texture;
     GltfTextureRef metallic_roughness_texture;
     GltfTextureRef normal_texture;
     GltfTextureRef occlusion_texture;
     GltfTextureRef emissive_texture;
+
+    GltfStratumExtras stratum_extras;
+    std::string extras_json;
+};
+
+struct GltfMorphTarget {
+    std::string name;
+    std::vector<Float3> position_deltas;
+    std::vector<Float3> normal_deltas;
 };
 
 struct GltfPrimitive {
     MeshData mesh;
     int32_t material_index = -1;
     uint32_t morph_target_count = 0;
+    std::vector<GltfMorphTarget> morph_targets;
     bool has_skin_weights = false;
 };
 
@@ -88,6 +142,7 @@ struct GltfMesh {
     std::string name;
     std::vector<GltfPrimitive> primitives;
     std::vector<float> morph_weights;
+    std::vector<std::string> morph_target_names;
 };
 
 struct GltfCamera {
@@ -120,6 +175,9 @@ struct GltfNode {
     int32_t skin_index = -1;
     int32_t camera_index = -1;
     int32_t light_index = -1;
+    std::vector<float> morph_weights;
+    GltfStratumExtras stratum_extras;
+    std::string extras_json;
 };
 
 struct GltfSceneDocument {
@@ -134,7 +192,10 @@ struct GltfSceneDocument {
     std::vector<GltfLight> lights;
     uint32_t skin_count = 0;
     uint32_t animation_count = 0;
+    uint32_t morph_target_count = 0;
     std::vector<std::string> external_buffer_uris;
+    GltfStratumExtras stratum_extras;
+    std::string extras_json;
 };
 
 // Unpacks a binary GLB 2.0 container into non-owning views of its JSON and optional BIN chunks.

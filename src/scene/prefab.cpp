@@ -1025,6 +1025,12 @@ Status apply_prefab_override(SceneEntity& entity,
             entity.material->emissive = *r;
             return {};
         }
+        if (sub == "emissive_color") {
+            auto r = json_val_to_f3(ov.value, fp);
+            if (!r) return std::unexpected(r.error());
+            entity.material->emissive_color = *r;
+            return {};
+        }
         if (sub == "flags") {
             if (!ov.value.is_number()) return std::unexpected(make_error(ErrorCode::ValidationError, "Expected numeric flags"));
             entity.material->flags = static_cast<uint32_t>(std::max(0.0, ov.value.number_val));

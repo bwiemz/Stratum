@@ -88,6 +88,8 @@ struct MaterialComponent {
     uint64_t custom_material_id = 0u;
     // Rank 28 Virtual Texturing asset ID (0 = standard texture path)
     uint64_t virtual_tex_id = 0u;
+    // Full RGB emissive chromaticity factor ([0,0,0] = legacy albedo-tinted emissive)
+    Float3 emissive_color{0.0f, 0.0f, 0.0f};
 };
 
 struct MeshRendererComponent {

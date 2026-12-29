@@ -578,6 +578,12 @@ std::string serialize_asset_meta_json(const AssetMeta& meta) {
     oss << "  \"asset_type\": \"" << asset_type_to_string(meta.asset_type) << "\",\n";
     oss << "  \"content_hash\": \"" << std::format("{:016x}", meta.content_hash) << "\",\n";
     oss << "  \"settings_hash\": \"" << std::format("{:016x}", eff_settings_hash) << "\",\n";
+    if (!meta.import_source_path.empty()) {
+        oss << "  \"import_source_path\": \"" << json_escape(meta.import_source_path) << "\",\n";
+    }
+    if (meta.import_source_hash != 0u) {
+        oss << "  \"import_source_hash\": \"" << std::format("{:016x}", meta.import_source_hash) << "\",\n";
+    }
 
     oss << "  \"import_settings\": {\n";
     if (meta.asset_type == AssetType::Texture) {
@@ -649,6 +655,12 @@ Result<AssetMeta> parse_asset_meta_json(std::string_view json_text) {
     }
     if (const MiniJson* sh = root_res->find("settings_hash"); sh && sh->kind == MiniJson::Kind::String) {
         (void)parse_hex_u64(sh->sval, meta.settings_hash);
+    }
+    if (const MiniJson* isp = root_res->find("import_source_path"); isp && isp->kind == MiniJson::Kind::String) {
+        meta.import_source_path = isp->sval;
+    }
+    if (const MiniJson* ish = root_res->find("import_source_hash"); ish && ish->kind == MiniJson::Kind::String) {
+        (void)parse_hex_u64(ish->sval, meta.import_source_hash);
     }
 
     if (const MiniJson* imp = root_res->find("import_settings"); imp && imp->kind == MiniJson::Kind::Object) {

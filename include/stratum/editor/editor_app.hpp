@@ -4,6 +4,8 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/gltf_export.hpp"
+#include "stratum/scene/gltf_import.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/ecs/entity.hpp"
@@ -83,6 +85,7 @@ public:
     [[nodiscard]] Result<render::FrameStats> step_frame(float dt = 1.0f / 60.0f);
     [[nodiscard]] Status run();
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
+    [[nodiscard]] Status dump_png(const std::filesystem::path& out_path);
 
     [[nodiscard]] Status save_scene(bool force = false);
     [[nodiscard]] Result<bool> poll_disk_changes();
@@ -218,6 +221,27 @@ public:
     [[nodiscard]] const assets::AssetUuid& selected_asset_uuid() const noexcept { return selected_asset_uuid_; }
     [[nodiscard]] Status assign_selected_asset_to_entity();
     [[nodiscard]] Status reimport_selected_asset(assets::TextureCompression compression, bool srgb);
+
+    // Rank 9 Blender / glTF 2.0 round-trip workflow (export selection, diff preview, undoable 3-way reimport)
+    [[nodiscard]] Result<assets::GltfExportResult> export_selection_to_glb(
+        const std::filesystem::path& out_path,
+        bool include_colliders = true);
+    [[nodiscard]] Result<scene::GltfReimportDiff> preview_gltf_reimport_diff(
+        const std::filesystem::path& glb_path,
+        const scene::GltfImportOptions& options = {});
+    [[nodiscard]] Result<scene::GltfImportResult> reimport_gltf_asset(
+        const std::filesystem::path& glb_path,
+        const scene::GltfImportOptions& options = {});
+    [[nodiscard]] const std::optional<scene::GltfReimportDiff>& last_reimport_diff() const noexcept {
+        return last_reimport_diff_;
+    }
+    [[nodiscard]] bool is_reimport_diff_visible() const noexcept { return reimport_diff_visible_; }
+    void set_reimport_diff_visible(bool visible) noexcept { reimport_diff_visible_ = visible; }
+    void clear_reimport_diff_preview() noexcept {
+        reimport_diff_visible_ = false;
+        last_reimport_diff_.reset();
+        pending_reimport_glb_path_.clear();
+    }
     [[nodiscard]] assets::EvictionReport evict_unused_assets(uint32_t* out_evicted_gpu_textures = nullptr);
     [[nodiscard]] assets::AssetDatabase& asset_database() noexcept { return asset_db_; }
     [[nodiscard]] const assets::AssetDatabase& asset_database() const noexcept { return asset_db_; }
@@ -506,6 +530,7 @@ private:
     void build_hierarchy_ui();
     void build_inspector_ui();
     void build_asset_browser_ui();
+    void build_reimport_diff_ui();
     void build_profiler_overlay_ui();
     void build_debug_toolbar_ui();
     void build_scheduler_dag_ui();
@@ -587,6 +612,12 @@ private:
     assets::TextureCompression asset_reimport_compression_ = assets::TextureCompression::None;
     bool asset_reimport_srgb_ = true;
     float asset_browser_scroll_y_ = 0.0f;
+
+    // Rank 9 GLB export / 3-way reimport diff preview UI state
+    std::optional<scene::GltfReimportDiff> last_reimport_diff_;
+    std::filesystem::path pending_reimport_glb_path_;
+    bool reimport_diff_visible_ = false;
+    float reimport_diff_scroll_y_ = 0.0f;
 
     float hierarchy_scroll_y_ = 0.0f;
     float inspector_scroll_y_ = 0.0f;

@@ -45,6 +45,37 @@ target_compile_definitions(test_gltf_import
 
 add_test(NAME test_gltf_import COMMAND test_gltf_import)
 
+add_executable(test_blender_roundtrip
+    test_blender_roundtrip.cpp
+)
+
+if(STRATUM_NO_VULKAN)
+    target_link_libraries(test_blender_roundtrip
+        PRIVATE
+            stratum_scene_cli
+            stratum_animation_core
+            stratum_editor_core
+            stratum_mcp_core
+    )
+    target_compile_definitions(test_blender_roundtrip PRIVATE STRATUM_NO_VULKAN=1)
+else()
+    target_link_libraries(test_blender_roundtrip
+        PRIVATE
+            stratum_scene_cli
+            stratum_animation_core
+            stratum_editor
+            stratum_mcp_core
+    )
+endif()
+
+target_compile_definitions(test_blender_roundtrip
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME test_blender_roundtrip COMMAND test_blender_roundtrip)
+
 add_executable(test_world_partition
     test_world_partition.cpp
 )

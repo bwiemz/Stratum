@@ -684,16 +684,17 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 21 exact tools with object inputSchema!
+        // tools/list MUST expose all 23 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 21u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 23u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
             STRATUM_EXPECT_EQ(t.find("inputSchema")->find("type")->string_val, std::string("object"));
         }
         for (const char* req : {"scene.query", "scene.patch", "scene.diff", "scene.rollback",
-                                "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
+                                "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
+                                "runtime.play", "runtime.step", "runtime.inspect",
                                 "runtime.assert", "render.capture", "render.capabilities", "physics.debug",
                                 "profiler.capture", "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",

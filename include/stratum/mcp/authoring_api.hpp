@@ -365,6 +365,8 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_scene_diff(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_scene_rollback(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_asset_import(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_asset_export_gltf(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_asset_reimport_diff(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_asset_query(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_play(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_step(const scene::JsonValue& args);

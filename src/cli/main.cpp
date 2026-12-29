@@ -7,6 +7,7 @@
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #endif
+#include "stratum/assets/texture.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
@@ -59,8 +60,10 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  remove <scene.stscene> <entity>        Remove an entity from a .stscene file\n"
         "  validate <scene.stscene>               Validate scene schema and references\n"
         "  import <file.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>]\n"
-        "                         [--compress none|bc1|bc3|bc5] [--json]\n"
+        "                         [--compress none|bc1|bc3|bc5] [--preserve-overrides] [--diff-json] [--json]\n"
         "                                         Import glTF/GLB into cooked .stmesh/.sttex + .stprefab/.stscene\n"
+        "  export <scene.stscene> --out <file.glb> [--entities a,b] [--no-colliders] [--json]\n"
+        "                                         Export full scene or selected subtrees to binary GLB 2.0\n"
         "  assets <scan|list|deps|reimport> ...   Manage asset UUIDs, .stmeta sidecars, and dependency graph\n"
         "  cook <scene.stscene> [--cache <dir>]   Incrementally cook scene assets into cache\n"
         "  partition <scene.stscene> --out <dir> [--cell-size <m>] [--load-radius <m>]\n"
@@ -75,7 +78,7 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  plugin new <name> [--dir <path>]       Scaffold a C++23 plugin linking StratumPluginAPI\n\n"
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H]\n"
+        "      [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>] [--width W] [--height H]\n"
         "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--nextgen] [--plugin <path>]\n"
         "  info [--backends] [--gpu <sel>] [--json]\n"
         "                                         Inspect host platform targets, Vulkan GPUs, & hardware features\n"
@@ -111,6 +114,7 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --headless                  Run offscreen without a display server (default 60 frames)\n"
         "  --frames <N>                Number of simulation/render frames to execute\n"
         "  --dump-ppm <path>           Write final rendered frame to a binary P6 PPM file\n"
+        "  --dump-png <path>           Write final rendered frame to a lossless RGBA8 PNG file\n"
         "  --width <W>                 Render width in pixels (default 1280)\n"
         "  --height <H>                Render height in pixels (default 720)\n"
         "  --backend <name>            Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
@@ -262,8 +266,8 @@ bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
            cmd == "build" || cmd == "cook" || cmd == "assets" ||
-           cmd == "import" || cmd == "partition" || cmd == "plugin" ||
-           cmd == "deploy";
+           cmd == "import" || cmd == "export" || cmd == "partition" ||
+           cmd == "plugin" || cmd == "deploy";
 }
 
 std::vector<std::filesystem::path> discover_bundle_plugins(
@@ -322,6 +326,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
     stratum::rhi::VkDeviceSelection gpu_selection{};
     std::filesystem::path dump_ppm_path;
+    std::filesystem::path dump_png_path;
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
     bool verify_replay = false;
@@ -361,6 +366,10 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             const char* v = need_val(arg);
             if (!v) return 2;
             dump_ppm_path = v;
+        } else if (arg == "--dump-png") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            dump_png_path = v;
         } else if (arg == "--record-replay" || arg == "--replay-out") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -616,6 +625,32 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                 exit_code = 1;
             }
         }
+        if (exit_code == 0 && !dump_png_path.empty()) {
+            if (executed_frames == 0u) {
+                (void)sw_rhi.render_world(sim.world(), sim.assets());
+            }
+            std::vector<uint8_t> rgba8;
+            uint32_t out_w = 0u;
+            uint32_t out_h = 0u;
+            if (auto st = sw_rhi.readback_rgba8(rgba8, out_w, out_h); !st) {
+                std::fprintf(stderr, "Failed reading back frame for PNG '%s': %s\n",
+                             dump_png_path.string().c_str(), st.error().message.c_str());
+                exit_code = 1;
+            } else {
+                stratum::assets::TextureData tex{};
+                tex.width = out_w;
+                tex.height = out_h;
+                tex.mip_levels = 1u;
+                tex.srgb = true;
+                tex.format = stratum::assets::TextureFormat::RGBA8;
+                tex.rgba8 = std::move(rgba8);
+                if (auto pst = stratum::assets::save_png(dump_png_path, tex); !pst) {
+                    std::fprintf(stderr, "Failed to dump PNG '%s': %s\n",
+                                 dump_png_path.string().c_str(), pst.error().message.c_str());
+                    exit_code = 1;
+                }
+            }
+        }
 
         sw_rhi.shutdown();
         sim.shutdown();
@@ -732,6 +767,13 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                     exit_code = 1;
                 }
             }
+            if (exit_code == 0 && !dump_png_path.empty()) {
+                if (auto st = rt.dump_png(dump_png_path); !st) {
+                    std::fprintf(stderr, "Failed to dump PNG '%s': %s\n",
+                                 dump_png_path.string().c_str(), st.error().message.c_str());
+                    exit_code = 1;
+                }
+            }
 
             const stratum::rhi::VramStats vstats = rt.renderer().vram_stats();
             vram_mb = static_cast<double>(vstats.tracked_used_bytes) / (1024.0 * 1024.0);
@@ -790,6 +832,7 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
     uint32_t height = 720;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
     std::filesystem::path dump_ppm_path;
+    std::filesystem::path dump_png_path;
     std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
     for (int i = 2; i < argc; ++i) {
@@ -821,6 +864,10 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             const char* v = need_val(arg);
             if (!v) return 2;
             dump_ppm_path = v;
+        } else if (arg == "--dump-png") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            dump_png_path = v;
         } else if (arg == "--width") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, width) || width == 0) {
@@ -925,6 +972,13 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             if (auto st = app.dump_ppm(dump_ppm_path); !st) {
                 std::fprintf(stderr, "Failed to dump editor PPM '%s': %s\n",
                              dump_ppm_path.string().c_str(), st.error().message.c_str());
+                exit_code = 1;
+            }
+        }
+        if (exit_code == 0 && !dump_png_path.empty()) {
+            if (auto st = app.dump_png(dump_png_path); !st) {
+                std::fprintf(stderr, "Failed to dump editor PNG '%s': %s\n",
+                             dump_png_path.string().c_str(), st.error().message.c_str());
                 exit_code = 1;
             }
         }

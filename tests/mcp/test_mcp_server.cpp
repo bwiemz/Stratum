@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 21 tools exist!
+        // 2. tools/list -> assert all 23 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 21u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 23u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -826,7 +826,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 21u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 23u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({
@@ -1445,6 +1445,83 @@ STRATUM_TEST(rank16_mcp_render_capture_debug_views_and_overlays_aether_citadel) 
         STRATUM_EXPECT_EQ(r_after.find("debug_view")->string_val, std::string("lit"));
         STRATUM_EXPECT_EQ(r_after.find("debug_overlay_lines")->number_val, 0.0);
         STRATUM_EXPECT_NEAR(r_after.find("diff")->find("ssim")->number_val, 1.0, 1e-4);
+
+        const int rc = client.close_and_wait(&server_stderr);
+        STRATUM_EXPECT_EQ(rc, 0);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(mcp_stdio_export_gltf_and_reimport_diff_roundtrip) {
+    TempDir tmp("mcp_glb_rt");
+    const fs::path proj = tmp.path / "proj";
+    const fs::path scene_path = proj / "anvil.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "AnvilRoom" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.12, 0.16] }
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 0.5, 0], fov: 55 }
+  light "Sun" { type: directional, dir: [-0.4, -1, -0.3], color: [1, 1, 1], intensity: 3 }
+  entity "Anvil" {
+    pos: [0, 0.5, 0], scale: [1.5, 1.0, 1.0]
+    mesh: "proc://cube"
+    material: { albedo: [0.4, 0.42, 0.48, 1.0], roughness: 0.55, metallic: 0.85 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.75, 0.5, 0.5] }
+    audio: { uri: "audio://sine/260", volume: 0.35 }
+  }
+}
+)stscene");
+
+    const fs::path glb_out = tmp.path / "anvil_export.glb";
+    int id = 1;
+    std::string server_stderr;
+    {
+        McpPipeClient client;
+        STRATUM_EXPECT_TRUE(client.start({
+            STRATUM_CLI_BIN, "mcp",
+            "--project", proj.string(),
+            "--scene", scene_path.string(),
+            "--headless"
+        }));
+
+        (void)client.rpc_ndjson(id++, "initialize", parse_ok(R"({"protocolVersion":"2024-11-05"})"));
+        client.notify_ndjson("notifications/initialized");
+
+        // 1. Live JSON-RPC call to asset.export_gltf
+        JsonValue exp_args = JsonValue::make_object();
+        exp_args.set("out_path", glb_out.string());
+        exp_args.set("include_colliders", true);
+        auto exp_res = client.call_tool(id++, "asset.export_gltf", std::move(exp_args));
+        STRATUM_EXPECT_TRUE(exp_res.find("ok") != nullptr && exp_res.find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(exp_res.find("bytes_written") != nullptr && exp_res.find("bytes_written")->number_val > 100.0);
+        STRATUM_EXPECT_EQ(exp_res.find("collider_count")->number_val, 1.0);
+        STRATUM_EXPECT_TRUE(fs::exists(glb_out));
+
+        // 2. Live JSON-RPC call to asset.reimport_diff (dry-run)
+        JsonValue diff_args = JsonValue::make_object();
+        diff_args.set("path", glb_out.string());
+        diff_args.set("preserve_overrides", true);
+        diff_args.set("apply", false);
+        auto dry_res = client.call_tool(id++, "asset.reimport_diff", std::move(diff_args));
+        STRATUM_EXPECT_TRUE(dry_res.find("applied") != nullptr && !dry_res.find("applied")->bool_val);
+        const auto* dj = dry_res.find("diff");
+        STRATUM_EXPECT_TRUE(dj != nullptr);
+        STRATUM_EXPECT_TRUE(dj->find("preserved_override_count") != nullptr &&
+                            dj->find("preserved_override_count")->number_val >= 3.0);
+
+        // 3. Live JSON-RPC call to asset.reimport_diff (apply=true) + editor.undo
+        JsonValue app_args = JsonValue::make_object();
+        app_args.set("path", glb_out.string());
+        app_args.set("preserve_overrides", true);
+        app_args.set("apply", true);
+        auto app_res = client.call_tool(id++, "asset.reimport_diff", std::move(app_args));
+        STRATUM_EXPECT_TRUE(app_res.find("applied") != nullptr && app_res.find("applied")->bool_val);
+
+        JsonValue undo_args = JsonValue::make_object();
+        undo_args.set("direction", "undo");
+        auto undo_res = client.call_tool(id++, "editor.undo", std::move(undo_args));
+        STRATUM_EXPECT_TRUE(undo_res.find("ok") != nullptr && undo_res.find("ok")->bool_val);
 
         const int rc = client.close_and_wait(&server_stderr);
         STRATUM_EXPECT_EQ(rc, 0);

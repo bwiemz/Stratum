@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_cooker.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
+#include "stratum/assets/gltf_export.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/scene/deploy_verifier.hpp"
 #include "stratum/scene/gltf_import.hpp"
@@ -87,6 +88,10 @@ struct BuildOptions {
 
 [[nodiscard]] Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
                                                          const scene::GltfImportOptions& options = {});
+
+[[nodiscard]] Result<assets::GltfExportResult> cmd_export(const std::filesystem::path& scene_path,
+                                                          const std::filesystem::path& output_path,
+                                                          const assets::GltfExportOptions& options = {});
 
 [[nodiscard]] Result<scene::PartitionResult> cmd_partition(
     const std::filesystem::path& scene_path,

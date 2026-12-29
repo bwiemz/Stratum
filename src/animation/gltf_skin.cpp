@@ -554,11 +554,28 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
     const JsonValue* skins_json = root.find("skins");
     const JsonValue* nodes_json = root.find("nodes");
 
+    const bool has_skins = (skins_json && skins_json->type == JsonValue::Type::Array && !skins_json->arr.empty());
+    bool has_morph_targets = false;
+    if (meshes_json && meshes_json->type == JsonValue::Type::Array) {
+        for (const JsonValue& mesh_obj : meshes_json->arr) {
+            const JsonValue* prims = mesh_obj.find("primitives");
+            if (!prims || prims->type != JsonValue::Type::Array) continue;
+            for (const JsonValue& prim : prims->arr) {
+                const JsonValue* tj = prim.find("targets");
+                if (tj && tj->type == JsonValue::Type::Array && !tj->arr.empty()) {
+                    has_morph_targets = true;
+                    break;
+                }
+            }
+            if (has_morph_targets) break;
+        }
+    }
+
     if (!buffers_json || buffers_json->type != JsonValue::Type::Array || buffers_json->arr.empty() ||
         !buffer_views_json || buffer_views_json->type != JsonValue::Type::Array ||
         !accessors_json || accessors_json->type != JsonValue::Type::Array ||
         !meshes_json || meshes_json->type != JsonValue::Type::Array || meshes_json->arr.empty() ||
-        !skins_json || skins_json->type != JsonValue::Type::Array || skins_json->arr.empty() ||
+        (!has_skins && !has_morph_targets) ||
         !nodes_json || nodes_json->type != JsonValue::Type::Array || nodes_json->arr.empty()) {
         return std::unexpected(make_error(
             ErrorCode::ParseError,
@@ -860,82 +877,95 @@ Result<SkinnedMeshAsset> parse_gltf_skinned(
         }
     }
 
-    // 2. Parse primary skin (skins[0])
-    const JsonValue& skin_obj = skins_json->arr[0];
-    if (skin_obj.type != JsonValue::Type::Object) {
-        return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin must be JSON object"));
-    }
-    const JsonValue* skin_joints_j = skin_obj.find("joints");
-    if (!skin_joints_j || skin_joints_j->type != JsonValue::Type::Array || skin_joints_j->arr.empty()) {
-        return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin missing joints array"));
-    }
-    if (skin_joints_j->arr.size() > kMaxSkeletonJoints) {
-        return std::unexpected(make_error(ErrorCode::Unsupported, "glTF skin exceeds 256 joint limit"));
-    }
-
+    // 2. Parse primary skin (skins[0]), or synthesize a 1-joint identity root for morph-only meshes
     SkinnedMeshAsset asset{};
-    if (const JsonValue* sname_j = skin_obj.find("name"); sname_j && sname_j->type == JsonValue::Type::String) {
-        asset.skeleton.name = sname_j->str;
-    }
-
-    const size_t joint_count = skin_joints_j->arr.size();
+    size_t joint_count = 1u;
     std::vector<int32_t> node_to_joint(node_count, -1);
-    std::vector<size_t> joint_nodes(joint_count, 0);
-    asset.skeleton.joints.resize(joint_count);
 
-    for (size_t ji = 0; ji < joint_count; ++ji) {
-        if (skin_joints_j->arr[ji].type != JsonValue::Type::Number) {
-            return std::unexpected(make_error(ErrorCode::ParseError, "Malformed glTF skin.joints entry"));
+    if (has_skins) {
+        const JsonValue& skin_obj = skins_json->arr[0];
+        if (skin_obj.type != JsonValue::Type::Object) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin must be JSON object"));
         }
-        auto n_idx_res = parse_nonneg_size(skin_joints_j->arr[ji].num, "skin.joints[]");
-        if (!n_idx_res) return std::unexpected(n_idx_res.error());
-        const size_t n_idx = *n_idx_res;
-        if (n_idx >= node_count) {
-            return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin joint node index out of range"));
+        const JsonValue* skin_joints_j = skin_obj.find("joints");
+        if (!skin_joints_j || skin_joints_j->type != JsonValue::Type::Array || skin_joints_j->arr.empty()) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin missing joints array"));
         }
-        if (node_to_joint[n_idx] != -1) {
-            return std::unexpected(make_error(ErrorCode::ParseError, "Duplicate joint node in glTF skin.joints"));
+        if (skin_joints_j->arr.size() > kMaxSkeletonJoints) {
+            return std::unexpected(make_error(ErrorCode::Unsupported, "glTF skin exceeds 256 joint limit"));
         }
-        joint_nodes[ji] = n_idx;
-        node_to_joint[n_idx] = static_cast<int32_t>(ji);
 
-        Joint& j = asset.skeleton.joints[ji];
-        j.name = nodes[n_idx].name.empty() ? ("joint_" + std::to_string(ji)) : nodes[n_idx].name;
-        j.rest_pos = nodes[n_idx].pos;
-        j.rest_rot = nodes[n_idx].rot;
-        j.rest_scale = nodes[n_idx].scale;
-    }
-
-    for (size_t ji = 0; ji < joint_count; ++ji) {
-        int32_t p_node = nodes[joint_nodes[ji]].parent_node;
-        size_t guard = 0;
-        while (p_node >= 0 && static_cast<size_t>(p_node) < node_count && guard < node_count) {
-            if (node_to_joint[static_cast<size_t>(p_node)] >= 0) {
-                asset.skeleton.joints[ji].parent_index = node_to_joint[static_cast<size_t>(p_node)];
-                break;
-            }
-            p_node = nodes[static_cast<size_t>(p_node)].parent_node;
-            ++guard;
+        if (const JsonValue* sname_j = skin_obj.find("name"); sname_j && sname_j->type == JsonValue::Type::String) {
+            asset.skeleton.name = sname_j->str;
         }
-    }
 
-    if (!asset.skeleton.is_valid()) {
-        return std::unexpected(make_error(ErrorCode::ParseError, "Invalid or cyclic glTF skeleton hierarchy"));
-    }
+        joint_count = skin_joints_j->arr.size();
+        std::vector<size_t> joint_nodes(joint_count, 0);
+        asset.skeleton.joints.resize(joint_count);
 
-    if (const JsonValue* ibm_j = skin_obj.find("inverseBindMatrices"); ibm_j && ibm_j->type == JsonValue::Type::Number) {
-        auto ibm_acc_res = parse_nonneg_size(ibm_j->num, "skin.inverseBindMatrices");
-        if (!ibm_acc_res) return std::unexpected(ibm_acc_res.error());
-        auto ibm_slice = get_accessor(*ibm_acc_res);
-        if (!ibm_slice) return std::unexpected(ibm_slice.error());
-        if (ibm_slice->component_type != 5126 || ibm_slice->type_name != "MAT4" || ibm_slice->count != joint_count) {
-            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF inverseBindMatrices accessor"));
-        }
         for (size_t ji = 0; ji < joint_count; ++ji) {
-            float raw[16]{};
-            std::memcpy(raw, ibm_slice->base + ji * ibm_slice->stride, sizeof(raw));
-            std::memcpy(&asset.skeleton.joints[ji].inverse_bind_matrix.cols[0].x, raw, sizeof(raw));
+            if (skin_joints_j->arr[ji].type != JsonValue::Type::Number) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Malformed glTF skin.joints entry"));
+            }
+            auto n_idx_res = parse_nonneg_size(skin_joints_j->arr[ji].num, "skin.joints[]");
+            if (!n_idx_res) return std::unexpected(n_idx_res.error());
+            const size_t n_idx = *n_idx_res;
+            if (n_idx >= node_count) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "glTF skin joint node index out of range"));
+            }
+            if (node_to_joint[n_idx] != -1) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Duplicate joint node in glTF skin.joints"));
+            }
+            joint_nodes[ji] = n_idx;
+            node_to_joint[n_idx] = static_cast<int32_t>(ji);
+
+            Joint& j = asset.skeleton.joints[ji];
+            j.name = nodes[n_idx].name.empty() ? ("joint_" + std::to_string(ji)) : nodes[n_idx].name;
+            j.rest_pos = nodes[n_idx].pos;
+            j.rest_rot = nodes[n_idx].rot;
+            j.rest_scale = nodes[n_idx].scale;
         }
+
+        for (size_t ji = 0; ji < joint_count; ++ji) {
+            int32_t p_node = nodes[joint_nodes[ji]].parent_node;
+            size_t guard = 0;
+            while (p_node >= 0 && static_cast<size_t>(p_node) < node_count && guard < node_count) {
+                if (node_to_joint[static_cast<size_t>(p_node)] >= 0) {
+                    asset.skeleton.joints[ji].parent_index = node_to_joint[static_cast<size_t>(p_node)];
+                    break;
+                }
+                p_node = nodes[static_cast<size_t>(p_node)].parent_node;
+                ++guard;
+            }
+        }
+
+        if (!asset.skeleton.is_valid()) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid or cyclic glTF skeleton hierarchy"));
+        }
+
+        if (const JsonValue* ibm_j = skin_obj.find("inverseBindMatrices"); ibm_j && ibm_j->type == JsonValue::Type::Number) {
+            auto ibm_acc_res = parse_nonneg_size(ibm_j->num, "skin.inverseBindMatrices");
+            if (!ibm_acc_res) return std::unexpected(ibm_acc_res.error());
+            auto ibm_slice = get_accessor(*ibm_acc_res);
+            if (!ibm_slice) return std::unexpected(ibm_slice.error());
+            if (ibm_slice->component_type != 5126 || ibm_slice->type_name != "MAT4" || ibm_slice->count != joint_count) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid glTF inverseBindMatrices accessor"));
+            }
+            for (size_t ji = 0; ji < joint_count; ++ji) {
+                float raw[16]{};
+                std::memcpy(raw, ibm_slice->base + ji * ibm_slice->stride, sizeof(raw));
+                std::memcpy(&asset.skeleton.joints[ji].inverse_bind_matrix.cols[0].x, raw, sizeof(raw));
+            }
+        }
+    } else {
+        asset.skeleton.name = "MorphRootSkeleton";
+        asset.skeleton.joints.resize(1u);
+        asset.skeleton.joints[0].name = "MorphRoot";
+        asset.skeleton.joints[0].parent_index = -1;
+        asset.skeleton.joints[0].rest_pos = {0.0f, 0.0f, 0.0f};
+        asset.skeleton.joints[0].rest_rot = Quat::identity();
+        asset.skeleton.joints[0].rest_scale = {1.0f, 1.0f, 1.0f};
+        asset.skeleton.joints[0].inverse_bind_matrix = Mat4::identity();
     }
 
     // 3. Parse mesh geometry + JOINTS_0 / WEIGHTS_0

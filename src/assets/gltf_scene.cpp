@@ -883,6 +883,162 @@ GltfTextureRef parse_texture_ref(const GltfJson* obj,
     return ref;
 }
 
+std::string json_escape_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2u);
+    out.push_back('"');
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string serialize_gltf_json_compact(const GltfJson& j) {
+    switch (j.kind) {
+        case GltfJson::Kind::Null:
+            return "null";
+        case GltfJson::Kind::Bool:
+            return j.bval ? "true" : "false";
+        case GltfJson::Kind::Number: {
+            char buf[64];
+            if (std::isfinite(j.nval) && std::trunc(j.nval) == j.nval &&
+                j.nval >= -9007199254740992.0 && j.nval <= 9007199254740992.0) {
+                std::snprintf(buf, sizeof(buf), "%.0f", j.nval == 0.0 ? 0.0 : j.nval);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%.9g", j.nval == 0.0 ? 0.0 : j.nval);
+            }
+            return std::string(buf);
+        }
+        case GltfJson::Kind::String:
+            return json_escape_str(j.sval);
+        case GltfJson::Kind::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < j.aval.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += serialize_gltf_json_compact(j.aval[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case GltfJson::Kind::Object: {
+            std::vector<std::string> keys;
+            keys.reserve(j.oval.size());
+            for (const auto& [k, _] : j.oval) keys.push_back(k);
+            std::sort(keys.begin(), keys.end());
+            std::string out = "{";
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += json_escape_str(keys[i]);
+                out.push_back(':');
+                out += serialize_gltf_json_compact(j.oval.at(keys[i]));
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
+}
+
+void parse_stratum_extras(const GltfJson* extras_obj,
+                          GltfStratumExtras& out_extras,
+                          std::string& out_raw_json) {
+    if (!extras_obj || !extras_obj->is_object()) {
+        return;
+    }
+    out_raw_json = serialize_gltf_json_compact(*extras_obj);
+
+    auto read_str_field = [](const GltfJson& obj, std::string_view key, std::string& dst) {
+        if (const GltfJson* v = obj.find(key); v && v->is_string() && !v->sval.empty()) {
+            dst = v->sval;
+        }
+    };
+
+    // 1. Flat Blender custom property conventions (exported by Blender with export_extras=True)
+    read_str_field(*extras_obj, "stratum_entity_id", out_extras.entity_id);
+    read_str_field(*extras_obj, "stratum_material_graph", out_extras.material_graph_uri);
+    read_str_field(*extras_obj, "stratum_material_graph_uri", out_extras.material_graph_uri);
+    read_str_field(*extras_obj, "stratum_anim_graph", out_extras.anim_graph_uri);
+    read_str_field(*extras_obj, "stratum_anim_graph_uri", out_extras.anim_graph_uri);
+    read_str_field(*extras_obj, "stratum_prefab_uri", out_extras.prefab_uri);
+    read_str_field(*extras_obj, "stratum_scene_revision", out_extras.scene_revision);
+    read_str_field(*extras_obj, "stratum_export_scope", out_extras.export_scope);
+
+    // 2. Structured nested extras.stratum object (exported by Stratum's GLB writer; takes priority)
+    if (const GltfJson* st = extras_obj->find("stratum"); st && st->is_object()) {
+        read_str_field(*st, "entity_id", out_extras.entity_id);
+        read_str_field(*st, "material_graph_uri", out_extras.material_graph_uri);
+        read_str_field(*st, "anim_graph_uri", out_extras.anim_graph_uri);
+        read_str_field(*st, "prefab_uri", out_extras.prefab_uri);
+        read_str_field(*st, "scene_revision", out_extras.scene_revision);
+        read_str_field(*st, "export_scope", out_extras.export_scope);
+        read_str_field(*st, "physics_body", out_extras.physics_body);
+
+        if (const GltfJson* v = st->find("physics_mass"); v && v->is_number()) {
+            out_extras.physics_mass = std::max(0.0f, v->as_float(0.0f));
+        }
+        if (const GltfJson* v = st->find("physics_restitution"); v && v->is_number()) {
+            out_extras.physics_restitution = std::clamp(v->as_float(0.2f), 0.0f, 1.0f);
+        }
+        if (const GltfJson* v = st->find("physics_friction"); v && v->is_number()) {
+            out_extras.physics_friction = std::max(0.0f, v->as_float(0.6f));
+        }
+        if (const GltfJson* v = st->find("physics_collision_layer"); v && v->is_number()) {
+            out_extras.physics_collision_layer = v->as_u32(0u);
+        }
+        if (const GltfJson* v = st->find("physics_collision_mask"); v && v->is_number()) {
+            out_extras.physics_collision_mask = v->as_u32(0u);
+        }
+        if (const GltfJson* v = st->find("physics_is_trigger"); v && v->is_bool()) {
+            out_extras.has_physics_trigger = true;
+            out_extras.physics_is_trigger = v->bval;
+        }
+        if (const GltfJson* v = st->find("physics_enable_ccd"); v && v->is_bool()) {
+            out_extras.has_physics_ccd = true;
+            out_extras.physics_enable_ccd = v->bval;
+        }
+
+        // Preserve any extra custom string/scalar keys inside extras.stratum deterministically
+        std::vector<std::string> keys;
+        keys.reserve(st->oval.size());
+        for (const auto& [k, _] : st->oval) {
+            if (k == "entity_id" || k == "material_graph_uri" || k == "anim_graph_uri" ||
+                k == "prefab_uri" || k == "scene_revision" || k == "export_scope" ||
+                k == "physics_body" || k == "physics_mass" || k == "physics_restitution" ||
+                k == "physics_friction" || k == "physics_collision_layer" ||
+                k == "physics_collision_mask" || k == "physics_is_trigger" ||
+                k == "physics_enable_ccd") {
+                continue;
+            }
+            keys.push_back(k);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (const std::string& k : keys) {
+            const GltfJson& val = st->oval.at(k);
+            out_extras.custom_props.emplace_back(
+                k, val.is_string() ? val.sval : serialize_gltf_json_compact(val));
+        }
+    }
+}
+
 } // namespace
 
 Result<GlbChunks> unpack_glb(std::span<const uint8_t> bytes) {
@@ -1146,10 +1302,38 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
                 if (const GltfJson* es = exts->find("KHR_materials_emissive_strength"); es && es->is_object()) {
                     if (const GltfJson* sv = es->find("emissiveStrength"); sv && sv->is_number()) {
                         const float mult = std::max(0.0f, sv->as_float(1.0f));
+                        mat.emissive_strength = mult;
                         mat.emissive_factor.x *= mult;
                         mat.emissive_factor.y *= mult;
                         mat.emissive_factor.z *= mult;
                     }
+                }
+                if (const GltfJson* cc = exts->find("KHR_materials_clearcoat"); cc && cc->is_object()) {
+                    mat.has_clearcoat = true;
+                    if (const GltfJson* cf = cc->find("clearcoatFactor"); cf && cf->is_number()) {
+                        mat.clearcoat_factor = std::clamp(cf->as_float(0.0f), 0.0f, 1.0f);
+                    }
+                    if (const GltfJson* cr = cc->find("clearcoatRoughnessFactor"); cr && cr->is_number()) {
+                        mat.clearcoat_roughness_factor = std::clamp(cr->as_float(0.0f), 0.0f, 1.0f);
+                    }
+                    mat.clearcoat_texture = parse_texture_ref(cc->find("clearcoatTexture"), tex_to_image);
+                    mat.clearcoat_roughness_texture = parse_texture_ref(cc->find("clearcoatRoughnessTexture"), tex_to_image);
+                    mat.clearcoat_normal_texture = parse_texture_ref(cc->find("clearcoatNormalTexture"), tex_to_image);
+                }
+                if (const GltfJson* sh = exts->find("KHR_materials_sheen"); sh && sh->is_object()) {
+                    mat.has_sheen = true;
+                    if (const GltfJson* sc = sh->find("sheenColorFactor"); sc && sc->is_array() && sc->aval.size() >= 3) {
+                        mat.sheen_color_factor = {
+                            std::clamp(sc->aval[0].as_float(0.0f), 0.0f, 1.0f),
+                            std::clamp(sc->aval[1].as_float(0.0f), 0.0f, 1.0f),
+                            std::clamp(sc->aval[2].as_float(0.0f), 0.0f, 1.0f)
+                        };
+                    }
+                    if (const GltfJson* sr = sh->find("sheenRoughnessFactor"); sr && sr->is_number()) {
+                        mat.sheen_roughness_factor = std::clamp(sr->as_float(0.0f), 0.0f, 1.0f);
+                    }
+                    mat.sheen_color_texture = parse_texture_ref(sh->find("sheenColorTexture"), tex_to_image);
+                    mat.sheen_roughness_texture = parse_texture_ref(sh->find("sheenRoughnessTexture"), tex_to_image);
                 }
             }
             if (const GltfJson* am = mj.find("alphaMode"); am && am->is_string()) {
@@ -1163,6 +1347,7 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
             if (const GltfJson* ds = mj.find("doubleSided"); ds && ds->is_bool()) {
                 mat.double_sided = ds->bval;
             }
+            parse_stratum_extras(mj.find("extras"), mat.stratum_extras, mat.extras_json);
 
             doc.materials.push_back(std::move(mat));
         }
@@ -1183,6 +1368,14 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
                 mesh.morph_weights.reserve(wj->aval.size());
                 for (const GltfJson& w : wj->aval) {
                     mesh.morph_weights.push_back(w.as_float(0.0f));
+                }
+            }
+            if (const GltfJson* mex = mj.find("extras"); mex && mex->is_object()) {
+                if (const GltfJson* tnames = mex->find("targetNames"); tnames && tnames->is_array()) {
+                    mesh.morph_target_names.reserve(tnames->aval.size());
+                    for (const GltfJson& tn : tnames->aval) {
+                        mesh.morph_target_names.push_back(tn.is_string() ? tn.sval : std::string{});
+                    }
                 }
             }
 
@@ -1342,7 +1535,62 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
                         }
                     }
                     if (const GltfJson* targets_j = pj.find("targets"); targets_j && targets_j->is_array()) {
+                        if (targets_j->aval.size() > 256u) {
+                            return std::unexpected(make_error(ErrorCode::Unsupported,
+                                                              "glTF morph target count exceeds 256"));
+                        }
                         prim.morph_target_count = static_cast<uint32_t>(targets_j->aval.size());
+                        prim.morph_targets.reserve(targets_j->aval.size());
+                        for (size_t ti = 0; ti < targets_j->aval.size(); ++ti) {
+                            const GltfJson& tj = targets_j->aval[ti];
+                            if (!tj.is_object()) {
+                                return std::unexpected(make_error(ErrorCode::ParseError,
+                                                                  "glTF morph target must be an object"));
+                            }
+                            GltfMorphTarget mt{};
+                            mt.name = (ti < mesh.morph_target_names.size() && !mesh.morph_target_names[ti].empty())
+                                ? mesh.morph_target_names[ti]
+                                : ("target_" + std::to_string(ti));
+                            mt.position_deltas.assign(n_verts, {0.0f, 0.0f, 0.0f});
+                            mt.normal_deltas.assign(n_verts, {0.0f, 0.0f, 0.0f});
+
+                            if (const GltfJson* tp = tj.find("POSITION"); tp && tp->is_number()) {
+                                auto tps = resolve_accessor(root, tp->as_i32(-1), views, buffers);
+                                if (!tps) return std::unexpected(tps.error());
+                                if (tps->component_count != 3u || tps->count != n_verts) {
+                                    return std::unexpected(make_error(ErrorCode::ParseError,
+                                                                      "Invalid glTF morph target POSITION accessor"));
+                                }
+                                const size_t csz = gltf_component_byte_size(tps->component_type);
+                                for (size_t v = 0; v < n_verts; ++v) {
+                                    const uint8_t* p = tps->base + v * tps->stride;
+                                    mt.position_deltas[v] = {
+                                        read_accessor_scalar_f32(p + 0 * csz, tps->component_type, tps->normalized),
+                                        read_accessor_scalar_f32(p + 1 * csz, tps->component_type, tps->normalized),
+                                        read_accessor_scalar_f32(p + 2 * csz, tps->component_type, tps->normalized)
+                                    };
+                                }
+                            }
+                            if (const GltfJson* tn = tj.find("NORMAL"); tn && tn->is_number()) {
+                                auto tns = resolve_accessor(root, tn->as_i32(-1), views, buffers);
+                                if (!tns) return std::unexpected(tns.error());
+                                if (tns->component_count != 3u || tns->count != n_verts) {
+                                    return std::unexpected(make_error(ErrorCode::ParseError,
+                                                                      "Invalid glTF morph target NORMAL accessor"));
+                                }
+                                const size_t csz = gltf_component_byte_size(tns->component_type);
+                                for (size_t v = 0; v < n_verts; ++v) {
+                                    const uint8_t* p = tns->base + v * tns->stride;
+                                    mt.normal_deltas[v] = {
+                                        read_accessor_scalar_f32(p + 0 * csz, tns->component_type, tns->normalized),
+                                        read_accessor_scalar_f32(p + 1 * csz, tns->component_type, tns->normalized),
+                                        read_accessor_scalar_f32(p + 2 * csz, tns->component_type, tns->normalized)
+                                    };
+                                }
+                            }
+                            prim.morph_targets.push_back(std::move(mt));
+                        }
+                        doc.morph_target_count = std::max(doc.morph_target_count, prim.morph_target_count);
                     }
                     prim.has_skin_weights = (attrs->find("JOINTS_0") != nullptr && attrs->find("WEIGHTS_0") != nullptr);
 
@@ -1501,6 +1749,13 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
                     }
                 }
             }
+            if (const GltfJson* wj = nj.find("weights"); wj && wj->is_array()) {
+                node.morph_weights.reserve(wj->aval.size());
+                for (const GltfJson& w : wj->aval) {
+                    node.morph_weights.push_back(w.as_float(0.0f));
+                }
+            }
+            parse_stratum_extras(nj.find("extras"), node.stratum_extras, node.extras_json);
             if (const GltfJson* ch = nj.find("children"); ch && ch->is_array()) {
                 for (const GltfJson& cidx_j : ch->aval) {
                     const int32_t cidx = cidx_j.as_i32(-1);
@@ -1533,6 +1788,7 @@ Result<GltfSceneDocument> parse_gltf_scene(std::string_view json_text,
             if (const GltfJson* nm = sj.find("name"); nm && nm->is_string()) {
                 doc.name = nm->sval;
             }
+            parse_stratum_extras(sj.find("extras"), doc.stratum_extras, doc.extras_json);
             if (const GltfJson* rn = sj.find("nodes"); rn && rn->is_array()) {
                 for (const GltfJson& nidx_j : rn->aval) {
                     const int32_t nidx = nidx_j.as_i32(-1);

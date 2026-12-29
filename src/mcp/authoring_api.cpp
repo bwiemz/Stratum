@@ -6,6 +6,7 @@
 #include "stratum/scripting/blueprint_graph.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
+#include "stratum/assets/gltf_export.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -550,6 +551,12 @@ Status parse_material_patch(scene::SceneMaterial& m, const JsonValue& j) {
     }
     if (const auto* v = j.find("emissive_tex")) {
         if (!try_get_str(v, m.emissive_tex)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.emissive_tex"));
+    }
+    if (const auto* v = j.find("emissive_color")) {
+        if (!try_get_float3(v, m.emissive_color) ||
+            m.emissive_color.x < 0.0f || m.emissive_color.y < 0.0f || m.emissive_color.z < 0.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid material.emissive_color"));
+        }
     }
     if (const auto* v = j.find("clearcoat")) {
         if (!try_get_f32(v, m.clearcoat) || m.clearcoat < 0.0f || m.clearcoat > 1.0f) {
@@ -3019,8 +3026,36 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("target", make_schema_prop("string", "glTF import target: prefab | scene (default prefab)"));
         p.set("name", make_schema_prop("string", "Override imported asset/prefab name"));
         p.set("compression", make_schema_prop("string", "Texture compression: none | bc1 | bc3 | bc5"));
+        p.set("preserve_overrides", make_schema_prop("boolean", "3-way merge preserving Stratum-authored components & overrides on reimport (default false)"));
+        p.set("extract_colliders", make_schema_prop("boolean", "Convert UBX_/USP_/UCP_/UCX_ proxy nodes into ScenePhysics (default true)"));
         p.set("cook", make_schema_prop("boolean", "Also cook imported scene assets into cache"));
         defs.push_back({"asset.import", "Import glTF/GLB or scan project assets via AssetDatabase, writing .stmeta UUIDs and cooked assets", make_tool_schema(std::move(p), {"path"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("out_path", make_schema_prop("string", "Destination binary .glb output path"));
+        p.set("scene_path", make_schema_prop("string", "Optional .stscene path to export (defaults to active session scene)"));
+        p.set("entities", make_schema_prop("array", "Optional array of entity names to export as selected subtrees"));
+        p.set("include_colliders", make_schema_prop("boolean", "Emit UBX_/USP_/UCP_ collider proxy nodes for ScenePhysics (default true)"));
+        p.set("embed_textures", make_schema_prop("boolean", "Embed PNG-encoded textures in GLB BIN chunk (default true)"));
+        p.set("include_cameras", make_schema_prop("boolean", "Include scene cameras (default true for full scene export)"));
+        p.set("include_lights", make_schema_prop("boolean", "Include KHR_lights_punctual lights (default true for full scene export)"));
+        p.set("include_stratum_extras", make_schema_prop("boolean", "Embed extras.stratum metadata (entity_id, material_graph_uri, anim_graph_uri, prefab_uri, scene_revision; default true)"));
+        defs.push_back({"asset.export_gltf", "Export the active .stscene or selected entity subtrees to deterministic binary GLB 2.0 with embedded PNGs, PBR extensions, colliders, and extras.stratum", make_tool_schema(std::move(p), {"out_path"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to source .glb or .gltf asset"));
+        p.set("out_dir", make_schema_prop("string", "Optional output directory (defaults to active scene dir or project dir)"));
+        p.set("target", make_schema_prop("string", "Target document type: scene | prefab (default scene)"));
+        p.set("name", make_schema_prop("string", "Optional asset name override"));
+        p.set("preserve_overrides", make_schema_prop("boolean", "3-way override-preserving merge keeping Stratum-authored components & EntityIds (default true)"));
+        p.set("extract_colliders", make_schema_prop("boolean", "Convert UBX_/USP_/UCP_/UCX_ proxy nodes to ScenePhysics (default true)"));
+        p.set("apply", make_schema_prop("boolean", "If false (default), dry-run diff preview only; if true, execute undoable reimport into active scene or target file"));
+        p.set("save", make_schema_prop("boolean", "Persist active scene to disk under lock + revision CAS (defaults to session auto_save)"));
+        p.set("expected_revision", make_schema_prop("string", "Optional optimistic concurrency revision token (rev:<16-hex>)"));
+        p.set("conflict_policy", make_schema_prop("string", "Conflict handling policy: fail (default) | force"));
+        defs.push_back({"asset.reimport_diff", "Preview (or undoably apply) a 3-way override-preserving glTF/GLB reimport diff reporting added/removed/updated entities, collider/material changes, and preserved Stratum overrides", make_tool_schema(std::move(p), {"path"})});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -3174,9 +3209,10 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 21> kTools = {
+    static constexpr std::array<std::string_view, 23> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
-        "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
+        "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
+        "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "render.capabilities", "physics.debug", "profiler.capture",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
@@ -3224,6 +3260,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "scene.diff") return tool_scene_diff(a);
     if (tool_name == "scene.rollback") return tool_scene_rollback(a);
     if (tool_name == "asset.import") return tool_asset_import(a);
+    if (tool_name == "asset.export_gltf") return tool_asset_export_gltf(a);
+    if (tool_name == "asset.reimport_diff") return tool_asset_reimport_diff(a);
     if (tool_name == "asset.query") return tool_asset_query(a);
     if (tool_name == "runtime.play") return tool_runtime_play(a);
     if (tool_name == "runtime.step") return tool_runtime_step(a);
@@ -3936,6 +3974,8 @@ Result<JsonValue> AuthoringSession::tool_asset_import(const JsonValue& args) {
             }
         }
         if (const auto* wm = args.find("write_meta")) (void)try_get_bool(wm, opts.write_meta);
+        if (const auto* po = args.find("preserve_overrides")) (void)try_get_bool(po, opts.preserve_authored_overrides);
+        if (const auto* ec_arg = args.find("extract_colliders")) (void)try_get_bool(ec_arg, opts.extract_colliders);
 
         auto imp = scene::import_gltf_asset(input_path, opts);
         if (!imp) return std::unexpected(imp.error());
@@ -3959,7 +3999,12 @@ Result<JsonValue> AuthoringSession::tool_asset_import(const JsonValue& args) {
         out.set("light_count", imp->light_count);
         out.set("skin_count", imp->skin_count);
         out.set("animation_count", imp->animation_count);
+        out.set("collider_count", imp->collider_count);
+        out.set("morph_target_count", imp->morph_target_count);
         out.set("was_reimport", imp->was_reimport);
+        if (imp->was_reimport || opts.preserve_authored_overrides) {
+            out.set("diff", scene::gltf_reimport_diff_to_json(imp->diff));
+        }
 
         uint64_t generated_bytes = 0ULL;
         auto add_file_size = [&](const std::filesystem::path& p) {
@@ -6790,6 +6835,408 @@ Result<JsonValue> AuthoringSession::tool_diagnostic_snapshot(const JsonValue& ar
         }
     }
 
+    return out;
+}
+
+// ============================================================================
+// Tool 22: asset.export_gltf
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_asset_export_gltf(const JsonValue& args) {
+    std::string out_path_str;
+    if (!try_get_str(args.find("out_path"), out_path_str) || out_path_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "asset.export_gltf requires non-empty 'out_path'"));
+    }
+    std::filesystem::path out_path(out_path_str);
+    if (out_path.is_relative()) {
+        out_path = resolve_base_dir() / out_path;
+    }
+
+    assets::GltfExportOptions opts{};
+    opts.base_dir = resolve_base_dir();
+    if (const auto* v = args.find("include_colliders")) (void)try_get_bool(v, opts.include_colliders);
+    if (const auto* v = args.find("embed_textures")) (void)try_get_bool(v, opts.embed_textures);
+    if (const auto* v = args.find("include_cameras")) (void)try_get_bool(v, opts.include_cameras);
+    if (const auto* v = args.find("include_lights")) (void)try_get_bool(v, opts.include_lights);
+    if (const auto* v = args.find("include_stratum_extras")) (void)try_get_bool(v, opts.include_stratum_extras);
+
+    if (const auto* ents = args.find("entities")) {
+        if (!ents->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "asset.export_gltf 'entities' must be an array of strings"));
+        }
+        for (const JsonValue& item : ents->array_val) {
+            if (!item.is_string() || item.string_val.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "asset.export_gltf 'entities' entries must be non-empty strings"));
+            }
+            opts.entity_filter.push_back(item.string_val);
+        }
+    }
+
+    std::string scene_path_str;
+    Result<assets::GltfExportResult> res = std::unexpected(make_error(ErrorCode::Internal, "Unreachable"));
+    if (try_get_str(args.find("scene_path"), scene_path_str) && !scene_path_str.empty()) {
+        std::filesystem::path sp(scene_path_str);
+        if (sp.is_relative()) sp = resolve_base_dir() / sp;
+        opts.base_dir = sp.has_parent_path() ? sp.parent_path() : resolve_base_dir();
+        res = assets::export_scene_to_glb(sp, out_path, opts);
+    } else {
+        res = assets::export_scene_to_glb(doc_, out_path, opts);
+    }
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("output_path", res->output_path.generic_string());
+    out.set("bytes_written", res->bytes_written);
+    out.set("glb_hash", std::format("{:016x}", res->glb_hash));
+    out.set("node_count", static_cast<uint64_t>(res->node_count));
+    out.set("mesh_count", static_cast<uint64_t>(res->mesh_count));
+    out.set("material_count", static_cast<uint64_t>(res->material_count));
+    out.set("texture_count", static_cast<uint64_t>(res->texture_count));
+    out.set("collider_count", static_cast<uint64_t>(res->collider_count));
+    out.set("camera_count", static_cast<uint64_t>(res->camera_count));
+    out.set("light_count", static_cast<uint64_t>(res->light_count));
+    out.set("scene_revision", res->scene_revision);
+    out.set("is_selection_export", res->is_selection_export);
+    return out;
+}
+
+// ============================================================================
+// Tool 23: asset.reimport_diff
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& args) {
+    std::string path_str;
+    if (!try_get_str(args.find("path"), path_str) || path_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "asset.reimport_diff requires non-empty 'path'"));
+    }
+    std::filesystem::path input_path(path_str);
+    if (input_path.is_relative()) {
+        input_path = resolve_base_dir() / input_path;
+    }
+
+    scene::GltfImportOptions opts{};
+    opts.target = scene::GltfImportTarget::Scene;
+    opts.preserve_authored_overrides = true;
+    opts.extract_colliders = true;
+
+    std::string out_dir_str;
+    if (try_get_str(args.find("out_dir"), out_dir_str) && !out_dir_str.empty()) {
+        std::filesystem::path od(out_dir_str);
+        opts.out_dir = od.is_relative() ? (resolve_base_dir() / od) : od;
+    } else {
+        opts.out_dir = resolve_base_dir();
+    }
+
+    std::string target_str;
+    bool use_active_scene = true;
+    if (try_get_str(args.find("target"), target_str) && !target_str.empty()) {
+        if (target_str == "prefab") {
+            opts.target = scene::GltfImportTarget::Prefab;
+            use_active_scene = false;
+        } else if (target_str == "scene") {
+            opts.target = scene::GltfImportTarget::Scene;
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid target (expected scene|prefab): " + target_str));
+        }
+    }
+
+    std::string name_str;
+    if (try_get_str(args.find("name"), name_str) && !name_str.empty()) {
+        opts.asset_name = name_str;
+    }
+    if (const auto* v = args.find("preserve_overrides")) (void)try_get_bool(v, opts.preserve_authored_overrides);
+    if (const auto* v = args.find("extract_colliders")) (void)try_get_bool(v, opts.extract_colliders);
+
+    bool apply = false;
+    if (const auto* v = args.find("apply")) (void)try_get_bool(v, apply);
+
+    if (use_active_scene && !scene_path_.empty() && opts.asset_name.empty()) {
+        opts.target_document_path = scene_path_;
+    }
+
+    if (!apply) {
+        Result<scene::GltfReimportDiff> dres = use_active_scene
+            ? scene::preview_gltf_reimport_diff(input_path, doc_, opts)
+            : scene::preview_gltf_reimport_diff(input_path, opts);
+        if (!dres) {
+            return std::unexpected(dres.error());
+        }
+        JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
+        out.set("applied", false);
+        out.set("dry_run", true);
+        out.set("diff", scene::gltf_reimport_diff_to_json(*dres));
+        return out;
+    }
+
+    if (play_.active || undo_stack_.is_locked()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot apply asset.reimport_diff during active Play mode"));
+    }
+
+    if (use_active_scene) {
+        bool save = auto_save_;
+        bool save_explicit = false;
+        if (const auto* sv = args.find("save")) {
+            if (!try_get_bool(sv, save)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid boolean 'save'"));
+            }
+            save_explicit = true;
+        }
+        std::string expected_rev;
+        (void)try_get_str(args.find("expected_revision"), expected_rev);
+        std::string conflict_policy = "fail";
+        (void)try_get_str(args.find("conflict_policy"), conflict_policy);
+        if (conflict_policy != "fail" && conflict_policy != "force") {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid conflict_policy (expected fail|force): " + conflict_policy));
+        }
+
+        const bool will_save = (save && !scene_path_.empty());
+        if (save && save_explicit && scene_path_.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Cannot save asset.reimport_diff: no scene_path configured"));
+        }
+        if (will_save) {
+            if (auto pst = verify_scene_target_parent_exists(scene_path_); !pst) {
+                return std::unexpected(pst.error());
+            }
+        }
+
+        // Acquire SceneFileLock across disk-CAS -> cook -> stage -> atomic-write -> UndoStack commit
+        std::optional<scene::SceneFileLock> held_lock;
+        if (will_save) {
+            auto lock_res = scene::SceneFileLock::acquire(scene_path_, lock_options_);
+            if (!lock_res) {
+                return std::unexpected(lock_res.error());
+            }
+            held_lock.emplace(std::move(*lock_res));
+        }
+
+        const std::string mem_rev = scene::compute_scene_revision(doc_).token;
+        std::string expected_norm = expected_rev;
+        if (!expected_norm.empty() && !expected_norm.starts_with("rev:")) {
+            expected_norm = "rev:" + expected_norm;
+        }
+
+        std::string disk_rev;
+        DiskFileSnapshot prev_disk{};
+        bool disk_unparseable = false;
+        if (!scene_path_.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(scene_path_, ec) && !ec) {
+                if (std::filesystem::is_directory(scene_path_, ec) && !ec) {
+                    if (will_save) {
+                        return std::unexpected(make_error(
+                            ErrorCode::IoError,
+                            "Target scene path is a directory: " + scene_path_.string()));
+                    }
+                } else {
+                    if (will_save) {
+                        prev_disk = capture_disk_file_snapshot(scene_path_);
+                    }
+                    if (auto ddoc = scene::load_stscene(scene_path_)) {
+                        disk_rev = scene::compute_scene_revision(*ddoc).token;
+                    } else {
+                        disk_rev = "<unparseable>";
+                        disk_unparseable = true;
+                    }
+                }
+            }
+        }
+
+        if (conflict_policy != "force") {
+            if (!expected_norm.empty() && expected_norm != mem_rev) {
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    "Scene revision conflict: expected " + expected_norm + ", current " + mem_rev));
+            }
+            const bool external_disk_changed =
+                !disk_rev.empty() &&
+                (disk_unparseable ||
+                 (base_revision_.valid()
+                      ? (disk_rev != base_revision_.token)
+                      : (!expected_norm.empty() && disk_rev != expected_norm)));
+            if (external_disk_changed && (will_save || !expected_norm.empty())) {
+                const std::string exp_tok = base_revision_.valid() ? base_revision_.token : expected_norm;
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    "Scene disk revision conflict: expected " + exp_tok + ", current " + disk_rev));
+            }
+        }
+
+        auto merged = scene::import_gltf_into_scene_document(input_path, doc_, opts);
+        if (!merged) {
+            return std::unexpected(merged.error());
+        }
+
+        const std::filesystem::path base_dir = resolve_base_dir();
+        auto reload_doc_assets = [this, base_dir](const scene::SceneDocument& target_doc) {
+            std::unordered_set<std::string> mesh_uris;
+            std::unordered_set<std::string> srgb_tex_uris;
+            std::unordered_set<std::string> lin_tex_uris;
+            for (const auto& e : target_doc.entities) {
+                if (!e.mesh.empty() && !e.mesh.starts_with("proc://")) {
+                    mesh_uris.insert(e.mesh);
+                }
+                if (e.material) {
+                    if (!e.material->albedo_tex.empty() && !e.material->albedo_tex.starts_with("tex://")) {
+                        srgb_tex_uris.insert(e.material->albedo_tex);
+                    }
+                    if (!e.material->emissive_tex.empty() && !e.material->emissive_tex.starts_with("tex://")) {
+                        srgb_tex_uris.insert(e.material->emissive_tex);
+                    }
+                    if (!e.material->normal_tex.empty() && !e.material->normal_tex.starts_with("tex://")) {
+                        lin_tex_uris.insert(e.material->normal_tex);
+                    }
+                    if (!e.material->orm_tex.empty() && !e.material->orm_tex.starts_with("tex://")) {
+                        lin_tex_uris.insert(e.material->orm_tex);
+                    }
+                }
+            }
+            for (const std::string& uri : mesh_uris) {
+                if (edit_assets_.find_id(uri, base_dir)) {
+                    (void)edit_assets_.reload_mesh(uri, base_dir);
+                }
+            }
+            for (const std::string& uri : srgb_tex_uris) {
+                if (edit_assets_.find_texture_id(uri, base_dir, true)) {
+                    (void)edit_assets_.reload_texture(uri, base_dir, true);
+                }
+            }
+            for (const std::string& uri : lin_tex_uris) {
+                if (edit_assets_.find_texture_id(uri, base_dir, false)) {
+                    (void)edit_assets_.reload_texture(uri, base_dir, false);
+                }
+            }
+        };
+
+        // Pre-stage merged document BEFORE touching disk or live session/UndoStack
+        reload_doc_assets(merged->merged_doc);
+        {
+            ensure_asset_database();
+            auto staged = scene::StagedScene::stage_document(
+                merged->merged_doc, edit_assets_, base_dir, edit_verify_external_deps_);
+            if (!staged) {
+                return std::unexpected(staged.error());
+            }
+            staged->rollback();
+        }
+
+        // Atomic locked CAS disk write BEFORE mutating live doc_/ECS/UndoStack
+        scene::SceneRevision saved_rev{};
+        bool did_save = false;
+        if (will_save) {
+            std::string_view cas_expected{};
+            if (conflict_policy != "force") {
+                if (!disk_rev.empty() && !disk_unparseable) {
+                    cas_expected = disk_rev;
+                } else if (!expected_norm.empty()) {
+                    cas_expected = expected_norm;
+                } else if (base_revision_.valid()) {
+                    cas_expected = base_revision_.token;
+                }
+            }
+            scene::SaveConflictInfo cinfo{};
+            if (auto sst = scene::save_stscene_atomic_locked(
+                    *held_lock, scene_path_, merged->merged_doc, cas_expected, &saved_rev, &cinfo); !sst) {
+                return std::unexpected(sst.error());
+            }
+            did_save = true;
+        }
+
+        const std::vector<UiWidgetSpec> cur_ui = ui_specs_;
+        const bool cur_verify = edit_verify_external_deps_;
+        auto commit_doc_cb = [this, reload_doc_assets](const scene::SceneDocument& next_doc, bool verify_deps) -> Status {
+            reload_doc_assets(next_doc);
+            return rebuild_edit_world_from_doc(next_doc, verify_deps);
+        };
+        auto apply_ui_cb = [this](const std::vector<UiWidgetSpec>& specs) {
+            ui_specs_ = specs;
+            rebuild_ui_context(edit_ui_, edit_assets_, ui_specs_);
+        };
+
+        auto cmd = std::make_unique<SessionPatchCommand>(
+            doc_,
+            merged->merged_doc,
+            cur_ui,
+            cur_ui,
+            cur_verify,
+            cur_verify,
+            std::move(commit_doc_cb),
+            std::move(apply_ui_cb),
+            "Reimport " + input_path.filename().string());
+
+        editor::EditorCommandContext ctx = make_command_context();
+        auto undo_tx = undo_stack_.begin_transaction(&ctx);
+        if (auto st = undo_tx.execute_and_push(std::move(cmd), ctx); !st) {
+            undo_tx.rollback();
+            if (did_save && held_lock) {
+                restore_disk_file_snapshot_locked(*held_lock, scene_path_, prev_disk);
+            }
+            return std::unexpected(st.error());
+        }
+        undo_tx.commit();
+        held_lock.reset();
+
+        const scene::SceneRevision final_rev = did_save ? saved_rev : scene::compute_scene_revision(doc_);
+        if (did_save) {
+            base_doc_ = doc_;
+            base_revision_ = saved_rev;
+            has_base_doc_ = true;
+            // Persist source GLB path & hash in .stmeta when saved
+            const std::filesystem::path mp = assets::meta_path_for(scene_path_);
+            assets::AssetMeta meta{};
+            if (auto loaded_m = assets::load_asset_meta(mp)) {
+                meta = *loaded_m;
+            } else {
+                meta.uuid = assets::AssetUuid::generate_v4();
+                meta.asset_type = assets::AssetType::Scene;
+                meta.source_path = scene_path_.filename().generic_string();
+            }
+            meta.import_source_path = input_path.generic_string();
+            meta.import_source_hash = merged->import_result.source_hash;
+            (void)assets::save_asset_meta(mp, meta);
+        }
+
+        JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
+        out.set("applied", true);
+        out.set("dry_run", false);
+        out.set("saved", did_save);
+        out.set("output_path", scene_path_.generic_string());
+        out.set("entity_count", static_cast<uint64_t>(merged->import_result.entity_count));
+        out.set("mesh_count", static_cast<uint64_t>(merged->import_result.mesh_count));
+        out.set("texture_count", static_cast<uint64_t>(merged->import_result.texture_count));
+        out.set("collider_count", static_cast<uint64_t>(merged->import_result.collider_count));
+        out.set("revision", final_rev.token);
+        out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+        out.set("diff", scene::gltf_reimport_diff_to_json(merged->import_result.diff));
+        return out;
+    }
+
+    auto imp = scene::import_gltf_asset(input_path, opts);
+    if (!imp) {
+        return std::unexpected(imp.error());
+    }
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("applied", true);
+    out.set("dry_run", false);
+    out.set("output_path", imp->output_path.generic_string());
+    out.set("entity_count", static_cast<uint64_t>(imp->entity_count));
+    out.set("mesh_count", static_cast<uint64_t>(imp->mesh_count));
+    out.set("texture_count", static_cast<uint64_t>(imp->texture_count));
+    out.set("collider_count", static_cast<uint64_t>(imp->collider_count));
+    out.set("diff", scene::gltf_reimport_diff_to_json(imp->diff));
     return out;
 }
 

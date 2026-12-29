@@ -1618,4 +1618,62 @@ bool ModifyBlueprintGraphCommand::try_merge(const IEditorCommand& next) {
     return true;
 }
 
+// --- ReimportGltfCommand ---
+
+ReimportGltfCommand::ReimportGltfCommand(scene::SceneDocument before_doc,
+                                         scene::SceneDocument after_doc,
+                                         std::vector<std::string> before_selection,
+                                         std::vector<std::string> after_selection,
+                                         scene::GltfReimportDiff diff,
+                                         std::string action_label,
+                                         ReloadAssetsCallback on_reload_assets)
+    : before_doc_(std::move(before_doc)),
+      after_doc_(std::move(after_doc)),
+      before_selection_(std::move(before_selection)),
+      after_selection_(std::move(after_selection)),
+      diff_(std::move(diff)),
+      label_(std::move(action_label)),
+      on_reload_assets_(std::move(on_reload_assets)) {}
+
+Status ReimportGltfCommand::apply_transition(EditorCommandContext& ctx,
+                                             const scene::SceneDocument& target_doc,
+                                             const std::vector<std::string>& target_selection) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "ReimportGltfCommand missing SceneDocument"));
+    }
+    if (on_reload_assets_) {
+        if (auto rst = on_reload_assets_(target_doc); !rst) {
+            return rst;
+        }
+    }
+    if (auto st = commit_candidate_doc(ctx, target_doc); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        std::unordered_set<std::string_view> valid_names;
+        valid_names.reserve(target_doc.entities.size() + target_doc.prefab_instances.size());
+        for (const auto& e : target_doc.entities) valid_names.insert(e.name);
+        for (const auto& pi : target_doc.prefab_instances) valid_names.insert(pi.name);
+
+        std::vector<std::string> pruned;
+        pruned.reserve(target_selection.size());
+        for (const std::string& nm : target_selection) {
+            if (valid_names.contains(nm)) {
+                pruned.push_back(nm);
+            }
+        }
+        *ctx.selected_names = std::move(pruned);
+    }
+    return {};
+}
+
+Status ReimportGltfCommand::execute(EditorCommandContext& ctx) {
+    return apply_transition(ctx, after_doc_, after_selection_);
+}
+
+Status ReimportGltfCommand::undo(EditorCommandContext& ctx) {
+    return apply_transition(ctx, before_doc_, before_selection_);
+}
+
 } // namespace stratum::editor

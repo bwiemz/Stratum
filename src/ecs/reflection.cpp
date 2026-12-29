@@ -1005,6 +1005,11 @@ void register_builtins_into(TypeRegistry& reg) {
             .tooltip = "HDR emissive radiance multiplier",
             .has_range = true, .min_val = 0.0, .max_val = 100.0, .step = 0.1
         });
+        b.property("emissive_color", &MaterialComponent::emissive_color, PropertyAttr{
+            .display_name = "Emissive Color", .category = "Surface",
+            .tooltip = "RGB emissive chromaticity factor ([0,0,0] = legacy albedo tint)",
+            .has_range = true, .min_val = 0.0, .max_val = 1.0, .step = 0.01
+        });
         b.property("flags", &MaterialComponent::flags, PropertyType::Flags, PropertyAttr{
             .display_name = "Material Flags", .category = "Advanced",
             .tooltip = "Bitmask of shader feature flags"

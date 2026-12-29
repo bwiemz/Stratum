@@ -2051,6 +2051,16 @@ Status EditorApp::reimport_selected_asset(assets::TextureCompression compression
     }
 
     if (rec->type == assets::AssetType::Mesh) {
+        std::string ext = rec->abs_path.extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext == ".glb" || ext == ".gltf") {
+            scene::GltfImportOptions gopts{};
+            gopts.preserve_authored_overrides = true;
+            gopts.compression = compression;
+            auto gres = reimport_gltf_asset(rec->abs_path, gopts);
+            if (!gres) return std::unexpected(gres.error());
+            return {};
+        }
         assets::MeshImportSettings mset = rec->meta.mesh;
         if (auto st = asset_db_.reimport(rec->uuid, mset); !st) {
             status_message_ = "Reimport failed: " + st.error().message;
@@ -2060,6 +2070,23 @@ Status EditorApp::reimport_selected_asset(assets::TextureCompression compression
         return {};
     }
 
+    if ((rec->type == assets::AssetType::Scene || rec->type == assets::AssetType::Prefab) &&
+        !rec->meta.import_source_path.empty()) {
+        std::filesystem::path src_p(rec->meta.import_source_path);
+        if (src_p.is_relative() && !asset_root_dir_.empty()) {
+            src_p = asset_root_dir_ / src_p;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(src_p, ec) && !ec) {
+            scene::GltfImportOptions gopts{};
+            gopts.preserve_authored_overrides = true;
+            gopts.compression = compression;
+            auto gres = reimport_gltf_asset(src_p, gopts);
+            if (!gres) return std::unexpected(gres.error());
+            return {};
+        }
+    }
+
     auto rres = asset_db_.reimport(rec->uuid.to_string(), std::nullopt, std::nullopt);
     if (!rres) {
         status_message_ = "Reimport failed: " + rres.error().message;
@@ -2067,6 +2094,199 @@ Status EditorApp::reimport_selected_asset(assets::TextureCompression compression
     }
     status_message_ = "Reimported " + rec->abs_path.filename().string();
     return {};
+}
+
+Result<assets::GltfExportResult> EditorApp::export_selection_to_glb(
+    const std::filesystem::path& out_path,
+    bool include_colliders) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp is not initialized"));
+    }
+    assets::GltfExportOptions opts{};
+    opts.base_dir = scene_base_dir();
+    opts.entity_filter = selected_names_;
+    opts.include_colliders = include_colliders;
+    opts.embed_textures = true;
+    opts.include_cameras = selected_names_.empty();
+    opts.include_lights = selected_names_.empty();
+    opts.include_stratum_extras = true;
+
+    auto res = assets::export_scene_to_glb(runtime_.scene_doc(), out_path, opts);
+    if (!res) {
+        status_message_ = "Export GLB failed: " + res.error().message;
+        return std::unexpected(res.error());
+    }
+    pending_reimport_glb_path_ = res->output_path;
+    status_message_ = std::format("Exported {} ({} nodes, {} meshes, {} cols, {} B)",
+                                  res->output_path.filename().string(),
+                                  res->node_count,
+                                  res->mesh_count,
+                                  res->collider_count,
+                                  static_cast<unsigned long long>(res->bytes_written));
+    return res;
+}
+
+Result<scene::GltfReimportDiff> EditorApp::preview_gltf_reimport_diff(
+    const std::filesystem::path& glb_path,
+    const scene::GltfImportOptions& options) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp is not initialized"));
+    }
+    scene::GltfImportOptions eff = options;
+    eff.target = scene::GltfImportTarget::Scene;
+    if (eff.out_dir.empty()) {
+        eff.out_dir = scene_base_dir();
+    }
+    if (eff.target_document_path.empty() && !config_.scene_path.empty()) {
+        eff.target_document_path = config_.scene_path;
+    }
+
+    auto diff_res = scene::preview_gltf_reimport_diff(glb_path, runtime_.scene_doc(), eff);
+    if (!diff_res) {
+        status_message_ = "GLB diff preview failed: " + diff_res.error().message;
+        return std::unexpected(diff_res.error());
+    }
+    last_reimport_diff_ = *diff_res;
+    pending_reimport_glb_path_ = glb_path;
+    reimport_diff_visible_ = true;
+    reimport_diff_scroll_y_ = 0.0f;
+    status_message_ = std::format("GLB Diff: +{} ~{} -{} | cols:{} mats:{} kept:{}",
+                                  diff_res->added_entities.size(),
+                                  diff_res->updated_entities.size(),
+                                  diff_res->removed_entities.size(),
+                                  diff_res->collider_changes,
+                                  diff_res->material_changes,
+                                  diff_res->preserved_override_count);
+    return diff_res;
+}
+
+Result<scene::GltfImportResult> EditorApp::reimport_gltf_asset(
+    const std::filesystem::path& glb_path,
+    const scene::GltfImportOptions& options) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::EditorError, "EditorApp is not initialized"));
+    }
+    if (is_in_play_mode()) {
+        status_message_ = "Locked in Play mode";
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot reimport GLB during Play mode"));
+    }
+
+    scene::GltfImportOptions eff = options;
+    eff.target = scene::GltfImportTarget::Scene;
+    if (eff.out_dir.empty()) {
+        eff.out_dir = scene_base_dir();
+    }
+    if (eff.target_document_path.empty() && !config_.scene_path.empty()) {
+        eff.target_document_path = config_.scene_path;
+    }
+
+    const scene::SceneDocument before_doc = runtime_.scene_doc();
+    const std::vector<std::string> before_sel = selected_names_;
+
+    auto merged_res = scene::import_gltf_into_scene_document(glb_path, before_doc, eff);
+    if (!merged_res) {
+        status_message_ = "GLB reimport failed: " + merged_res.error().message;
+        return std::unexpected(merged_res.error());
+    }
+
+    const std::filesystem::path base = scene_base_dir();
+    auto reload_cb = [this, base](const scene::SceneDocument& target_doc) -> Status {
+        std::unordered_set<std::string> mesh_uris;
+        std::unordered_set<std::string> srgb_tex_uris;
+        std::unordered_set<std::string> lin_tex_uris;
+        for (const auto& e : target_doc.entities) {
+            if (!e.mesh.empty() && !e.mesh.starts_with("proc://")) {
+                mesh_uris.insert(e.mesh);
+            }
+            if (e.material) {
+                if (!e.material->albedo_tex.empty() && !e.material->albedo_tex.starts_with("tex://")) {
+                    srgb_tex_uris.insert(e.material->albedo_tex);
+                }
+                if (!e.material->emissive_tex.empty() && !e.material->emissive_tex.starts_with("tex://")) {
+                    srgb_tex_uris.insert(e.material->emissive_tex);
+                }
+                if (!e.material->normal_tex.empty() && !e.material->normal_tex.starts_with("tex://")) {
+                    lin_tex_uris.insert(e.material->normal_tex);
+                }
+                if (!e.material->orm_tex.empty() && !e.material->orm_tex.starts_with("tex://")) {
+                    lin_tex_uris.insert(e.material->orm_tex);
+                }
+            }
+        }
+        for (const std::string& uri : mesh_uris) {
+            if (auto id = runtime_.assets().find_id(uri, base)) {
+                (void)runtime_.assets().reload_mesh(uri, base);
+                (void)runtime_.renderer().invalidate_mesh(*id);
+            }
+        }
+        for (const std::string& uri : srgb_tex_uris) {
+            if (auto id = runtime_.assets().find_texture_id(uri, base, true)) {
+                (void)runtime_.assets().reload_texture(uri, base, true);
+                (void)runtime_.renderer().invalidate_texture(*id);
+            }
+        }
+        for (const std::string& uri : lin_tex_uris) {
+            if (auto id = runtime_.assets().find_texture_id(uri, base, false)) {
+                (void)runtime_.assets().reload_texture(uri, base, false);
+                (void)runtime_.renderer().invalidate_texture(*id);
+            }
+        }
+        return {};
+    };
+
+    const std::string cmd_label = "Reimport " + glb_path.filename().string();
+    const std::string ok_msg = std::format(
+        "Reimported {} (+{} ~{} -{}, kept {} overrides)",
+        glb_path.filename().string(),
+        merged_res->import_result.diff.added_entities.size(),
+        merged_res->import_result.diff.updated_entities.size(),
+        merged_res->import_result.diff.removed_entities.size(),
+        merged_res->import_result.diff.preserved_override_count);
+
+    auto cmd = std::make_unique<ReimportGltfCommand>(
+        before_doc,
+        std::move(merged_res->merged_doc),
+        before_sel,
+        before_sel,
+        merged_res->import_result.diff,
+        cmd_label,
+        std::move(reload_cb));
+
+    if (auto st = execute_undoable(std::move(cmd), ok_msg); !st) {
+        status_message_ = "GLB reimport commit failed: " + st.error().message;
+        return std::unexpected(st.error());
+    }
+
+    // Update output .stmeta source path + hash if scene path exists
+    if (eff.write_meta && !config_.scene_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(config_.scene_path, ec) && !ec) {
+            const std::filesystem::path mp = assets::meta_path_for(config_.scene_path);
+            assets::AssetMeta meta{};
+            if (auto existing_meta = assets::load_asset_meta(mp)) {
+                meta = *existing_meta;
+            } else {
+                meta.uuid = assets::AssetUuid::generate_v4();
+                meta.asset_type = assets::AssetType::Scene;
+                meta.source_path = config_.scene_path.filename().generic_string();
+            }
+            meta.import_source_path = glb_path.lexically_normal().generic_string();
+            meta.import_source_hash = merged_res->import_result.source_hash;
+            if (auto h = assets::hash_file_fnv1a(config_.scene_path)) {
+                meta.content_hash = *h;
+            }
+            meta.settings_hash = meta.compute_settings_hash();
+            (void)assets::save_asset_meta(mp, meta);
+            merged_res->import_result.output_uuid = meta.uuid;
+        }
+    }
+
+    last_reimport_diff_ = merged_res->import_result.diff;
+    pending_reimport_glb_path_ = glb_path;
+    reimport_diff_visible_ = false;
+    (void)refresh_asset_browser();
+    return std::move(merged_res->import_result);
 }
 
 assets::EvictionReport EditorApp::evict_unused_assets(uint32_t* out_evicted_gpu_textures) {
@@ -2963,6 +3183,21 @@ void EditorApp::build_inspector_ui() {
     ui_.end_panel();
 }
 
+namespace {
+
+[[nodiscard]] std::string fit_editor_label(std::string_view text, float max_px) {
+    const size_t max_chars = static_cast<size_t>(std::max(1.0f, std::floor(max_px / 8.0f)));
+    if (text.size() <= max_chars) {
+        return std::string(text);
+    }
+    if (max_chars <= 2u) {
+        return std::string(text.substr(0u, max_chars));
+    }
+    return std::string(text.substr(0u, max_chars - 2u)) + "..";
+}
+
+} // namespace
+
 void EditorApp::build_asset_browser_ui() {
     const UiRect r = asset_browser_rect();
     ui_.begin_panel("Asset Browser", r.x, r.y, r.w, r.h, pack_rgba(22, 25, 32, 240));
@@ -2985,7 +3220,14 @@ void EditorApp::build_asset_browser_ui() {
     filter_btn("ab_f_aud", "Audio", 50.0f, assets::AssetType::Audio);
     filter_btn("ab_f_scr", "Script", 54.0f, assets::AssetType::Script);
 
-    const float search_w = std::clamp(r.w - x - 350.0f, 90.0f, 220.0f);
+    // Reserve space for action buttons + unclipped Blender/GLB round-trip group inside the panel body
+    constexpr float kGlbExpW = 92.0f;
+    constexpr float kGlbDiffW = 76.0f;
+    constexpr float kGlbReimpW = 108.0f;
+    constexpr float kGlbGroupW = kGlbExpW + 4.0f + kGlbDiffW + 4.0f + kGlbReimpW; // 284px
+    const bool glb_inline = (r.w >= 1000.0f);
+    const float reserved_right = glb_inline ? (372.0f + kGlbGroupW + 16.0f) : 372.0f;
+    const float search_w = std::clamp(r.w - x - reserved_right, 68.0f, 180.0f);
     (void)ui_.text_input("ab_search", "Find", x, bar_y, search_w, 22.0f, asset_search_query_);
     x += search_w + 8.0f;
 
@@ -3020,6 +3262,52 @@ void EditorApp::build_asset_browser_ui() {
     if (ui_.button("ab_ref", "Refresh", x, bar_y, 62.0f, 22.0f, false)) {
         (void)refresh_asset_browser();
     }
+    x += 70.0f;
+
+    auto draw_glb_buttons = [&](float gx, float gy, float gh) {
+        if (ui_.button("ab_exp_glb", "Export GLB", gx, gy, kGlbExpW, gh, false)) {
+            const std::string stem = runtime_.scene_doc().name.empty()
+                ? std::string("scene")
+                : runtime_.scene_doc().name;
+            const std::filesystem::path dst = scene_base_dir() / (stem + "_blender.glb");
+            (void)export_selection_to_glb(dst, true);
+        }
+        gx += kGlbExpW + 4.0f;
+        const bool has_glb = !pending_reimport_glb_path_.empty();
+        if (ui_.button("ab_diff_glb", "Diff GLB", gx, gy, kGlbDiffW, gh, reimport_diff_visible_)) {
+            if (reimport_diff_visible_) {
+                reimport_diff_visible_ = false;
+            } else if (has_glb) {
+                scene::GltfImportOptions gopts{};
+                gopts.preserve_authored_overrides = true;
+                (void)preview_gltf_reimport_diff(pending_reimport_glb_path_, gopts);
+            } else if (selected_asset_uuid_.is_valid()) {
+                if (const auto* rec = asset_db_.find_by_uuid(selected_asset_uuid_)) {
+                    scene::GltfImportOptions gopts{};
+                    gopts.preserve_authored_overrides = true;
+                    (void)preview_gltf_reimport_diff(rec->abs_path, gopts);
+                }
+            }
+        }
+        gx += kGlbDiffW + 4.0f;
+        if (ui_.button("ab_reimp_glb", "Reimport GLB", gx, gy, kGlbReimpW, gh, false)) {
+            std::filesystem::path target_glb = pending_reimport_glb_path_;
+            if (target_glb.empty() && selected_asset_uuid_.is_valid()) {
+                if (const auto* rec = asset_db_.find_by_uuid(selected_asset_uuid_)) {
+                    target_glb = rec->abs_path;
+                }
+            }
+            if (!target_glb.empty()) {
+                scene::GltfImportOptions gopts{};
+                gopts.preserve_authored_overrides = true;
+                (void)reimport_gltf_asset(target_glb, gopts);
+            }
+        }
+    };
+
+    if (glb_inline) {
+        draw_glb_buttons(x, bar_y, 22.0f);
+    }
 
     // Compact live Asset Residency telemetry strip (CPU/GPU budget, resident/pinned counts, evictions/thrash)
     const assets::ResidencyStats res_stats = runtime_.assets().residency_stats();
@@ -3046,13 +3334,17 @@ void EditorApp::build_asset_browser_ui() {
         static_cast<unsigned long long>(res_stats.evictions_total),
         static_cast<unsigned long long>(res_stats.reloads_total),
         static_cast<unsigned long long>(res_stats.thrash_warnings));
-    ui_.add_text(r.x + 8.0f, bar_y + 25.0f, res_line,
+    const float res_max_w = glb_inline ? (r.w - 16.0f) : std::max(80.0f, r.w - kGlbGroupW - 24.0f);
+    ui_.add_text(r.x + 8.0f, bar_y + 27.0f, fit_editor_label(res_line, res_max_w),
                  res_stats.thrash_warnings > 0ULL
                      ? pack_rgba(245, 185, 85, 255)
                      : pack_rgba(155, 220, 200, 255),
                  1.0f);
+    if (!glb_inline) {
+        draw_glb_buttons(r.x + r.w - kGlbGroupW - 8.0f, bar_y + 24.0f, 18.0f);
+    }
 
-    const float list_y = bar_y + 42.0f;
+    const float list_y = bar_y + 44.0f;
     const float list_h = std::max(24.0f, (r.y + r.h) - list_y - 6.0f);
     const auto items = filtered_assets();
 
@@ -3085,6 +3377,85 @@ void EditorApp::build_asset_browser_ui() {
     }
 
     ui_.end_scroll_region();
+    ui_.end_panel();
+}
+
+void EditorApp::build_reimport_diff_ui() {
+    if (!reimport_diff_visible_ || !last_reimport_diff_.has_value()) {
+        return;
+    }
+    const UiRect vp = viewport_rect();
+    const float pw = std::min(480.0f, std::max(260.0f, vp.w - 32.0f));
+    const float ph = std::min(280.0f, std::max(160.0f, vp.h - 32.0f));
+    const float px = vp.x + (vp.w - pw) * 0.5f;
+    const float py = vp.y + (vp.h - ph) * 0.5f;
+
+    const scene::GltfReimportDiff& d = *last_reimport_diff_;
+    ui_.begin_panel("GLB Reimport Diff Preview", px, py, pw, ph, pack_rgba(24, 28, 38, 248));
+
+    const std::string hdr = std::format(
+        "{} | +{} ~{} -{} | cols:{} mats:{} kept:{}",
+        d.source_path.filename().string(),
+        d.added_entities.size(),
+        d.updated_entities.size(),
+        d.removed_entities.size(),
+        d.collider_changes,
+        d.material_changes,
+        d.preserved_override_count);
+    ui_.add_text(px + 10.0f, py + 28.0f, fit_editor_label(hdr, pw - 20.0f), pack_rgba(180, 225, 255, 255), 1.0f);
+
+    std::vector<std::string> lines;
+    for (const auto& a : d.added_entities) {
+        lines.push_back("+ ADD  " + a);
+    }
+    for (const auto& u : d.updated_entities) {
+        std::string cf;
+        for (size_t i = 0; i < u.changed_fields.size(); ++i) {
+            if (i > 0) cf += ",";
+            cf += u.changed_fields[i];
+        }
+        lines.push_back(std::format("~ UPD  {} [{}] (kept:{})",
+                                    u.entity_name,
+                                    cf.empty() ? "unchanged" : cf,
+                                    u.preserved_overrides.size()));
+    }
+    for (const auto& rname : d.removed_entities) {
+        lines.push_back("- REM  " + rname);
+    }
+    for (const auto& kname : d.preserved_stratum_only_entities) {
+        lines.push_back("= KEEP " + kname + " (Stratum-only)");
+    }
+
+    const float list_y = py + 48.0f;
+    const float list_h = std::max(40.0f, ph - 88.0f);
+    const float row_h = 18.0f;
+    ui_.begin_scroll_region("glb_diff_scroll", px + 8.0f, list_y, pw - 16.0f, list_h,
+                            reimport_diff_scroll_y_, static_cast<float>(lines.size()) * row_h);
+    float ry = list_y - reimport_diff_scroll_y_;
+    for (const std::string& line : lines) {
+        if (ry + row_h >= list_y && ry <= list_y + list_h) {
+            uint32_t col = pack_rgba(210, 218, 232, 255);
+            if (line.starts_with("+")) col = pack_rgba(130, 235, 160, 255);
+            else if (line.starts_with("-")) col = pack_rgba(245, 130, 130, 255);
+            else if (line.starts_with("~")) col = pack_rgba(245, 210, 120, 255);
+            ui_.add_text(px + 12.0f, ry + 2.0f, fit_editor_label(line, pw - 28.0f), col, 1.0f);
+        }
+        ry += row_h;
+    }
+    ui_.end_scroll_region();
+
+    const float btn_y = py + ph - 30.0f;
+    if (ui_.button("glb_diff_apply", "Apply Reimport", px + pw - 216.0f, btn_y, 124.0f, 22.0f, true)) {
+        if (!pending_reimport_glb_path_.empty()) {
+            scene::GltfImportOptions gopts{};
+            gopts.preserve_authored_overrides = true;
+            (void)reimport_gltf_asset(pending_reimport_glb_path_, gopts);
+        }
+    }
+    if (ui_.button("glb_diff_close", "Close", px + pw - 86.0f, btn_y, 76.0f, 22.0f, false)) {
+        reimport_diff_visible_ = false;
+    }
+
     ui_.end_panel();
 }
 
@@ -3680,6 +4051,7 @@ void EditorApp::build_ui() {
     build_scheduler_dag_ui();
     build_entity_watch_ui();
     build_profiler_overlay_ui();
+    build_reimport_diff_ui();
     build_conflict_banner_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
@@ -3988,6 +4360,13 @@ Status EditorApp::dump_ppm(const std::filesystem::path& out_path) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
     }
     return runtime_.dump_ppm(out_path);
+}
+
+Status EditorApp::dump_png(const std::filesystem::path& out_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    return runtime_.dump_png(out_path);
 }
 
 void EditorApp::overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {

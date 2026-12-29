@@ -96,6 +96,9 @@ struct AssetMeta {
     TextureImportSettings texture{};
     MeshImportSettings mesh{};
     std::vector<std::string> dependencies;
+    // Optional origin tracking for imported source containers (e.g. .glb / .gltf -> .stscene / .stprefab)
+    std::string import_source_path;
+    uint64_t import_source_hash = 0;
 
     [[nodiscard]] uint64_t compute_settings_hash() const noexcept;
 };

@@ -803,6 +803,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.subsurface_color = bm.subsurface_color;
         mc.alpha_mode = bm.alpha_mode;
         mc.alpha_cutoff = bm.alpha_cutoff;
+        mc.emissive_color = bm.emissive_color;
         mc.custom_material_id = resolved.custom_material_id;
         world.add_component(target, mc);
 
@@ -838,6 +839,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         mc.subsurface_color = se.material->subsurface_color;
         mc.alpha_mode = se.material->alpha_mode;
         mc.alpha_cutoff = se.material->alpha_cutoff;
+        mc.emissive_color = se.material->emissive_color;
         mc.custom_material_id = 0u;
         world.add_component(target, mc);
     } else if (resolved.has_mesh || se.skeleton.has_value()) {

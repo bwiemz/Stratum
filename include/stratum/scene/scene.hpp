@@ -89,6 +89,8 @@ struct SceneMaterial {
     Float3 subsurface_color{1.0f, 0.35f, 0.25f};
     uint8_t alpha_mode = 0u; // 0=Opaque, 1=Mask, 2=Blend
     float alpha_cutoff = 0.5f;
+    // Full RGB emissive chromaticity factor ([0,0,0] = legacy albedo-tinted emissive)
+    Float3 emissive_color{0.0f, 0.0f, 0.0f};
 
     bool operator==(const SceneMaterial&) const = default;
 };

@@ -748,6 +748,10 @@ private:
                 auto v = parse_float();
                 if (!v) return std::unexpected(v.error());
                 mat.emissive = *v;
+            } else if (key == "emissive_color") {
+                auto v = parse_float3();
+                if (!v) return std::unexpected(v.error());
+                mat.emissive_color = *v;
             } else if (key == "flags") {
                 auto v = parse_number();
                 if (!v) return std::unexpected(v.error());
@@ -2724,6 +2728,9 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         if (std::abs(m.alpha_cutoff - 0.5f) > 1e-6f) {
             out << ", alpha_cutoff: " << format_float(m.alpha_cutoff);
         }
+        if (m.emissive_color != Float3{0.0f, 0.0f, 0.0f}) {
+            out << ", emissive_color: " << format_f3(m.emissive_color);
+        }
         out << " }\n";
     }
     if (e.physics) {
@@ -3491,6 +3498,7 @@ JsonValue entity_to_json(const SceneEntity& e) {
         if (e.material->subsurface_color != Float3{1.0f, 0.35f, 0.25f}) mj.set("subsurface_color", f3_to_json(e.material->subsurface_color));
         if (e.material->alpha_mode != 0u) mj.set("alpha_mode", alpha_mode_to_string(e.material->alpha_mode));
         if (std::abs(e.material->alpha_cutoff - 0.5f) > 1e-6f) mj.set("alpha_cutoff", e.material->alpha_cutoff);
+        if (e.material->emissive_color != Float3{0.0f, 0.0f, 0.0f}) mj.set("emissive_color", f3_to_json(e.material->emissive_color));
         ej.set("material", std::move(mj));
     }
 
@@ -4045,6 +4053,11 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             auto r = json_to_f1(v, "material.alpha_cutoff");
             if (!r) return std::unexpected(r.error());
             m.alpha_cutoff = *r;
+        }
+        if (const auto* v = mj->find("emissive_color"); v) {
+            auto r = json_to_f3(v, "material.emissive_color");
+            if (!r) return std::unexpected(r.error());
+            m.emissive_color = *r;
         }
         e.material = m;
     }
@@ -5466,6 +5479,8 @@ Status validate_scene(const SceneDocument& doc) {
                 !std::isfinite(m.roughness) || m.roughness < 0.0f || m.roughness > 1.0f ||
                 !std::isfinite(m.metallic) || m.metallic < 0.0f || m.metallic > 1.0f ||
                 !std::isfinite(m.emissive) || m.emissive < 0.0f ||
+                !is_finite_f3(m.emissive_color) ||
+                m.emissive_color.x < 0.0f || m.emissive_color.y < 0.0f || m.emissive_color.z < 0.0f ||
                 !std::isfinite(m.clearcoat) || m.clearcoat < 0.0f || m.clearcoat > 1.0f ||
                 !std::isfinite(m.clearcoat_roughness) || m.clearcoat_roughness < 0.0f || m.clearcoat_roughness > 1.0f ||
                 !std::isfinite(m.sheen) || m.sheen < 0.0f || m.sheen > 1.0f ||
@@ -6254,6 +6269,7 @@ void ecs_transform_to_entity(const ecs::TransformComponent& tf, SceneEntity& e) 
     c.subsurface_color = m.subsurface_color;
     c.alpha_mode = m.alpha_mode;
     c.alpha_cutoff = m.alpha_cutoff;
+    c.emissive_color = m.emissive_color;
     return c;
 }
 
@@ -6271,6 +6287,7 @@ void ecs_mat_to_scene(const ecs::MaterialComponent& c, SceneMaterial& m) noexcep
     m.subsurface_color = c.subsurface_color;
     m.alpha_mode = c.alpha_mode;
     m.alpha_cutoff = c.alpha_cutoff;
+    m.emissive_color = c.emissive_color;
 }
 
 [[nodiscard]] ecs::RigidBodyDescComponent scene_phys_to_rb(const ScenePhysics& p) noexcept {

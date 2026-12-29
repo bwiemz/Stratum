@@ -5,6 +5,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/sequence.hpp"
@@ -581,6 +582,41 @@ private:
     std::string label_;
     uint64_t merge_token_ = 0u;
     ApplyCallback on_apply_;
+};
+
+// Rank 9 Undoable glTF/GLB Reimport Command (pure-CPU testable in stratum_editor_core).
+// Performs full atomic undo/redo rollback of SceneDocument, live ECS world, and selection!
+class ReimportGltfCommand final : public IEditorCommand {
+public:
+    using ReloadAssetsCallback = std::function<Status(const scene::SceneDocument&)>;
+
+    ReimportGltfCommand(scene::SceneDocument before_doc,
+                        scene::SceneDocument after_doc,
+                        std::vector<std::string> before_selection,
+                        std::vector<std::string> after_selection,
+                        scene::GltfReimportDiff diff = {},
+                        std::string action_label = "Reimport GLB",
+                        ReloadAssetsCallback on_reload_assets = {});
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const scene::GltfReimportDiff& diff() const noexcept { return diff_; }
+    [[nodiscard]] const scene::SceneDocument& before_doc() const noexcept { return before_doc_; }
+    [[nodiscard]] const scene::SceneDocument& after_doc() const noexcept { return after_doc_; }
+
+private:
+    [[nodiscard]] Status apply_transition(EditorCommandContext& ctx,
+                                          const scene::SceneDocument& target_doc,
+                                          const std::vector<std::string>& target_selection) const;
+
+    scene::SceneDocument before_doc_{};
+    scene::SceneDocument after_doc_{};
+    std::vector<std::string> before_selection_;
+    std::vector<std::string> after_selection_;
+    scene::GltfReimportDiff diff_{};
+    std::string label_;
+    ReloadAssetsCallback on_reload_assets_;
 };
 
 } // namespace stratum::editor
