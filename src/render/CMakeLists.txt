@@ -189,6 +189,15 @@ if(NOT STRATUM_NO_VULKAN)
     string(REGEX REPLACE "//HAIR_NEXTGEN_OUTPUTS_BEGIN.*//HAIR_NEXTGEN_OUTPUTS_END" "" _hair_base "${_hair_base}")
     file(WRITE "${_hair_base_frag}" "${_hair_base}")
 
+    set(_err_fb_frag "${CMAKE_SOURCE_DIR}/shaders/pbr_error_fallback.frag")
+    set(_err_fb_blend_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/pbr_error_fallback_blend.frag")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_err_fb_frag}")
+    file(READ "${_err_fb_frag}" _err_fb_src)
+    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _err_fb_blend "${_err_fb_src}")
+    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _err_fb_blend "${_err_fb_blend}")
+    string(REGEX REPLACE "//ERR_FB_MRT_BEGIN.*//ERR_FB_MRT_END" "" _err_fb_blend "${_err_fb_blend}")
+    file(WRITE "${_err_fb_blend_frag}" "${_err_fb_blend}")
+
     stratum_compile_shaders(
         TARGET stratum_render
         SHADERS
@@ -204,6 +213,8 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/pbr_nextgen.frag"
             "${_pbr_ng_fallback_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_custom.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/pbr_error_fallback.frag"
+            "${_err_fb_blend_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.vert"
             "${CMAKE_SOURCE_DIR}/shaders/pbr_transparent.frag"
             "${_pbr_tr_fallback_frag}"

@@ -703,9 +703,9 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 25 exact tools with object inputSchema!
+        // tools/list MUST expose all 27 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 25u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 27u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
@@ -718,6 +718,7 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
                                 "profiler.capture", "profiler.frame_capture", "memory.snapshot",
                                 "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",
+                                "material.inspect", "material.debug",
                                 "schema.components", "diagnostic.snapshot"}) {
             STRATUM_EXPECT_TRUE(names.contains(req));
         }

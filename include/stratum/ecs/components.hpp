@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace stratum::ecs {
 
@@ -90,6 +92,8 @@ struct MaterialComponent {
     uint64_t virtual_tex_id = 0u;
     // Full RGB emissive chromaticity factor ([0,0,0] = legacy albedo-tinted emissive)
     Float3 emissive_color{0.0f, 0.0f, 0.0f};
+    // Rank 11 P2: Per-entity runtime .stmat v2 parameter overrides (updated via GPU SSBO without shader recompile)
+    std::vector<std::pair<std::string, Float4>> param_overrides{};
 };
 
 struct MeshRendererComponent {

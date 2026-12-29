@@ -1,5 +1,6 @@
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
@@ -1625,8 +1626,9 @@ Status Renderer::create_pipelines() {
             {22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {24, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 25, pbr_nextgen_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 26, pbr_nextgen_set_layout_); !st) return st;
 
         VkDescriptorSetLayoutBinding bindless_b{};
         bindless_b.binding = 0;
@@ -1849,6 +1851,7 @@ Status Renderer::create_pipelines() {
     VkShaderModule pbr_vert_mod = create_shader_module_named("pbr.vert.spv", shaders::pbr_vert_spv, shaders::pbr_vert_spv_size);
     VkShaderModule pbr_frag_mod = create_shader_module_named("pbr.frag.spv", shaders::pbr_frag_spv, shaders::pbr_frag_spv_size);
     VkShaderModule pbr_ng_vert_mod = create_shader_module_named("pbr_nextgen.vert.spv", shaders::pbr_nextgen_vert_spv, shaders::pbr_nextgen_vert_spv_size);
+    VkShaderModule pbr_custom_vert_mod = create_shader_module_named("pbr_custom.vert.spv", shaders::pbr_custom_vert_spv, shaders::pbr_custom_vert_spv_size);
     VkShaderModule pbr_ng_frag_mod = ctx_.has_bindless_textures()
         ? create_shader_module_named("pbr_nextgen.frag.spv", shaders::pbr_nextgen_frag_spv, shaders::pbr_nextgen_frag_spv_size)
         : create_shader_module_named("pbr_nextgen_fallback.frag.spv", shaders::pbr_nextgen_fallback_frag_spv, shaders::pbr_nextgen_fallback_frag_spv_size);
@@ -1869,7 +1872,7 @@ Status Renderer::create_pipelines() {
         const VkShaderModule mods[] = {
             cull_mod, meshlet_cull_mod, light_cluster_mod, ibl_prefilter_mod,
             shadow_vert_mod, shadow_matrix_vert_mod, pbr_vert_mod, pbr_frag_mod,
-            pbr_ng_vert_mod, pbr_ng_frag_mod, pbr_tr_vert_mod, pbr_tr_frag_mod,
+            pbr_ng_vert_mod, pbr_custom_vert_mod, pbr_ng_frag_mod, pbr_tr_vert_mod, pbr_tr_frag_mod,
             gi_mod, ssr_mod, ssao_mod, ssao_blur_mod,
             bloom_down_mod, bloom_up_mod, taa_mod, tonemap_mod
         };
@@ -1880,7 +1883,7 @@ Status Renderer::create_pipelines() {
 
     if (!cull_mod || !meshlet_cull_mod || !light_cluster_mod || !ibl_prefilter_mod ||
         !shadow_vert_mod || !shadow_matrix_vert_mod || !pbr_vert_mod || !pbr_frag_mod ||
-        !pbr_ng_vert_mod || !pbr_ng_frag_mod || !pbr_tr_vert_mod || !pbr_tr_frag_mod ||
+        !pbr_ng_vert_mod || !pbr_custom_vert_mod || !pbr_ng_frag_mod || !pbr_tr_vert_mod || !pbr_tr_frag_mod ||
         !gi_mod || !ssr_mod || !ssao_mod || !ssao_blur_mod ||
         !bloom_down_mod || !bloom_up_mod || !taa_mod || !tonemap_mod) {
         cleanup_mods();
@@ -2239,6 +2242,62 @@ Status Renderer::create_pipelines() {
             gpci.pDepthStencilState = &dssci;
             gpci.pColorBlendState = &cbsci;
         }
+
+        // Direct-indexed custom-material debug view pipelines (pbr_custom.vert + pbr_nextgen.frag)
+        // so custom-material draws render accurately in ShaderComplexity, Normals, Albedo, Overdraw, Wireframe, etc.
+        {
+            const VkPipelineShaderStageCreateInfo custom_dbg_stages[2] = {
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pbr_custom_vert_mod, "main", nullptr},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pbr_ng_frag_mod, "main", nullptr},
+            };
+            gpci.pStages = custom_dbg_stages;
+            if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_custom_debug_pipeline_) != VK_SUCCESS) {
+                cleanup_mods();
+                return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Custom PBR debug pipeline"));
+            }
+            if (ctx_.has_fill_mode_non_solid()) {
+                VkPipelineRasterizationStateCreateInfo wf_rsci = rsci;
+                wf_rsci.polygonMode = VK_POLYGON_MODE_LINE;
+                wf_rsci.cullMode = VK_CULL_MODE_NONE;
+                gpci.pRasterizationState = &wf_rsci;
+                if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_custom_wireframe_pipeline_) != VK_SUCCESS) {
+                    cleanup_mods();
+                    return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Custom PBR wireframe pipeline"));
+                }
+                gpci.pRasterizationState = &rsci;
+            }
+            {
+                VkPipelineRasterizationStateCreateInfo od_rsci = rsci;
+                od_rsci.cullMode = VK_CULL_MODE_NONE;
+                VkPipelineDepthStencilStateCreateInfo od_ds = dssci;
+                od_ds.depthTestEnable = VK_FALSE;
+                od_ds.depthWriteEnable = VK_FALSE;
+                VkPipelineColorBlendAttachmentState od_cbas[3]{};
+                od_cbas[0] = cbas[0];
+                od_cbas[0].blendEnable = VK_TRUE;
+                od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                od_cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                od_cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+                od_cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                od_cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+                od_cbas[1] = od_cbas[0];
+                od_cbas[2] = od_cbas[0];
+                VkPipelineColorBlendStateCreateInfo od_cb = cbsci;
+                od_cb.pAttachments = od_cbas;
+                gpci.pRasterizationState = &od_rsci;
+                gpci.pDepthStencilState = &od_ds;
+                gpci.pColorBlendState = &od_cb;
+                if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &pbr_custom_overdraw_pipeline_) != VK_SUCCESS) {
+                    cleanup_mods();
+                    return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create Custom PBR overdraw pipeline"));
+                }
+                gpci.pRasterizationState = &rsci;
+                gpci.pDepthStencilState = &dssci;
+                gpci.pColorBlendState = &cbsci;
+            }
+            gpci.pStages = stages;
+        }
     }
 
     // Rank 11 Sorted Back-to-Front Transparent PBR Graphics Pipeline (1 HDR color attachment, read-only depth)
@@ -2380,9 +2439,15 @@ void Renderer::destroy_pipelines() noexcept {
 
     for (auto& [mid, entry] : custom_material_pipelines_) {
         (void)mid;
-        destroy_pipe(entry.pipeline);
+        if (!entry.is_fallback) {
+            destroy_pipe(entry.pipeline);
+        } else {
+            entry.pipeline = VK_NULL_HANDLE;
+        }
     }
     custom_material_pipelines_.clear();
+    destroy_pipe(custom_error_opaque_pipeline_);
+    destroy_pipe(custom_error_blend_pipeline_);
 
     destroy_pipe(cull_pipeline_);
     destroy_pipe(meshlet_cull_pipeline_);
@@ -2396,6 +2461,9 @@ void Renderer::destroy_pipelines() noexcept {
     destroy_pipe(pbr_nextgen_pipeline_);
     destroy_pipe(pbr_nextgen_wireframe_pipeline_);
     destroy_pipe(pbr_nextgen_overdraw_pipeline_);
+    destroy_pipe(pbr_custom_debug_pipeline_);
+    destroy_pipe(pbr_custom_wireframe_pipeline_);
+    destroy_pipe(pbr_custom_overdraw_pipeline_);
     destroy_pipe(pbr_transparent_pipeline_);
     destroy_pipe(pbr_transparent_wireframe_pipeline_);
     destroy_pipe(pbr_transparent_overdraw_pipeline_);
@@ -2676,6 +2744,7 @@ void Renderer::destroy_frame_resources() noexcept {
         ctx_.destroy_buffer(fr.instance_buf);
         ctx_.destroy_buffer(fr.prev_instance_buf);
         ctx_.destroy_buffer(fr.material_buf);
+        ctx_.destroy_buffer(fr.material_param_buf);
         ctx_.destroy_buffer(fr.main_indirect_buf);
         ctx_.destroy_buffer(fr.main_visible_buf);
         ctx_.destroy_buffer(fr.shadow_indirect_buf);
@@ -2819,6 +2888,7 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
     if (req_mat > fr.material_capacity) {
         const uint32_t new_cap = std::max<uint32_t>(req_mat, fr.material_capacity * 2u);
         ctx_.destroy_buffer(fr.material_buf);
+        ctx_.destroy_buffer(fr.material_param_buf);
         auto mat_res = ctx_.create_buffer(
             static_cast<VkDeviceSize>(new_cap) * sizeof(GpuMaterialData),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -2826,6 +2896,17 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!mat_res) return std::unexpected(mat_res.error());
         fr.material_buf = *mat_res;
+
+        auto mparam_res = ctx_.create_buffer(
+            static_cast<VkDeviceSize>(new_cap) * kRendererMaterialParamStride * sizeof(Float4),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!mparam_res) {
+            ctx_.destroy_buffer(fr.material_buf);
+            return std::unexpected(mparam_res.error());
+        }
+        fr.material_param_buf = *mparam_res;
         fr.material_capacity = new_cap;
         changed = true;
     }
@@ -2856,6 +2937,7 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
     const VkDescriptorBufferInfo lod_info{mesh_lod_buf_.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo meshlet_info{meshlet_buf_.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo mat_info{fr.material_buf.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo mat_param_info{fr.material_param_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo mind_info{fr.main_indirect_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo mvis_info{fr.main_visible_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo mcnt_info{fr.count_buf.buffer, 0, 4};
@@ -3024,6 +3106,9 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         writes.push_back(make_img_write(fr.pbr_nextgen_set, 23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &vt_fb_info));
     }
     writes.push_back(make_img_write(fr.pbr_nextgen_set, 24, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &white_img_info));
+    if (fr.material_param_buf.buffer != VK_NULL_HANDLE) {
+        writes.push_back(make_buf_write(fr.pbr_nextgen_set, 25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &mat_param_info));
+    }
 
     // Light Cluster compute
     writes.push_back(make_buf_write(fr.light_cluster_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_info));
@@ -4359,13 +4444,14 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 uint64_t bound_custom_id = 0u;
                 VkPipeline custom_dbg_pipe = VK_NULL_HANDLE;
                 if (fr.submitted_debug_view_mode != rhi::DebugViewMode::Lit) {
-                    custom_dbg_pipe = pbr_nextgen_pipeline_;
+                    custom_dbg_pipe = (pbr_custom_debug_pipeline_ != VK_NULL_HANDLE)
+                        ? pbr_custom_debug_pipeline_ : pbr_nextgen_pipeline_;
                     if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Overdraw &&
-                        pbr_nextgen_overdraw_pipeline_ != VK_NULL_HANDLE) {
-                        custom_dbg_pipe = pbr_nextgen_overdraw_pipeline_;
+                        pbr_custom_overdraw_pipeline_ != VK_NULL_HANDLE) {
+                        custom_dbg_pipe = pbr_custom_overdraw_pipeline_;
                     } else if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Wireframe &&
-                               pbr_nextgen_wireframe_pipeline_ != VK_NULL_HANDLE) {
-                        custom_dbg_pipe = pbr_nextgen_wireframe_pipeline_;
+                               pbr_custom_wireframe_pipeline_ != VK_NULL_HANDLE) {
+                        custom_dbg_pipe = pbr_custom_wireframe_pipeline_;
                     }
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, custom_dbg_pipe);
                 }
@@ -8118,6 +8204,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cpu_prev_instances_.clear();
     cpu_materials_.clear();
     cpu_materials_.push_back(GpuMaterialData{});
+    cpu_material_params_.clear();
+    cpu_material_params_.resize(kRendererMaterialParamStride, Float4{0.0f, 0.0f, 0.0f, 1.0f});
     fr.submitted_shadow_draws.clear();
     fr.submitted_prepass_draws.clear();
     fr.submitted_vgeo_shadow_draws.clear();
@@ -8184,7 +8272,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 gm.metallic = mc->metallic;
                 gm.roughness = mc->roughness;
                 gm.emissive = mc->emissive;
-                gm.flags = mc->flags & 0xFF00FFFFu;
+                gm.flags = mc->flags & 0x0000FFFFu;
                 if (vt_active && mc->virtual_tex_id != 0u) {
                     const uint32_t vt_slot = vt_renderer_.lookup_vt_slot(mc->virtual_tex_id);
                     gm.flags |= ((vt_slot & 0xFFu) << 16u);
@@ -8206,14 +8294,47 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 gm.subsurface_color_mode[2] = mc->subsurface_color.z;
                 gm.subsurface_color_mode[3] = static_cast<float>(mc->alpha_mode);
                 is_blend = adv_lighting && (mc->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend));
+
+                float mat_heat = baseline_pbr_complexity_heat_;
+                if (gm.clearcoat > 0.001f) mat_heat += 0.05f;
+                if (gm.sheen > 0.001f) mat_heat += 0.04f;
+                if (gm.subsurface > 0.001f) mat_heat += 0.05f;
+                if (gm.albedo_tex_idx != 0u) mat_heat += 0.02f;
+                if (gm.normal_tex_idx != 1u) mat_heat += 0.02f;
+
+                const size_t param_base = cpu_material_params_.size();
+                cpu_material_params_.resize(param_base + kRendererMaterialParamStride, Float4{0.0f, 0.0f, 0.0f, 1.0f});
+
                 if (nextgen_pbr && mc->custom_material_id != 0u) {
                     auto cit = custom_material_pipelines_.find(mc->custom_material_id);
                     if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE) {
                         active_custom_mat_id = mc->custom_material_id;
                         // Match the pipeline's compiled attachment layout (3-MRT opaque vs 1-att alpha-blend)
                         custom_mat_blend = cit->second.alpha_blend;
+                        mat_heat = cit->second.complexity.normalized_heat;
+                        for (const CustomMaterialParamSlot& ps : cit->second.parameter_slots) {
+                            if (ps.slot_index < kRendererMaterialParamStride) {
+                                cpu_material_params_[param_base + ps.slot_index] = ps.default_value;
+                            }
+                        }
+                        for (const auto& [pname, pval] : mc->param_overrides) {
+                            for (const CustomMaterialParamSlot& ps : cit->second.parameter_slots) {
+                                if (ps.name == pname && ps.slot_index < kRendererMaterialParamStride) {
+                                    if (ps.value_kind == 0u) {
+                                        cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.x, pval.x, 1.0f};
+                                    } else if (ps.value_kind == 2u) {
+                                        cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.y, pval.z, 1.0f};
+                                    } else {
+                                        cpu_material_params_[param_base + ps.slot_index] = pval;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                const uint32_t heat_u8 = static_cast<uint32_t>(
+                    std::clamp(mat_heat, 0.0f, 1.0f) * 255.0f + 0.5f);
+                gm.flags |= ((heat_u8 & 0xFFu) << 24u);
                 cpu_materials_.push_back(gm);
             }
 
@@ -8559,6 +8680,12 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     }
     if (mat_count > 0) {
         std::memcpy(fr.material_buf.alloc.mapped, cpu_materials_.data(), mat_count * sizeof(GpuMaterialData));
+        if (fr.material_param_buf.alloc.mapped != nullptr && !cpu_material_params_.empty()) {
+            const size_t expected_vec4s = static_cast<size_t>(mat_count) * kRendererMaterialParamStride;
+            const size_t copy_vec4s = std::min(cpu_material_params_.size(), expected_vec4s);
+            std::memcpy(fr.material_param_buf.alloc.mapped, cpu_material_params_.data(),
+                        copy_vec4s * sizeof(Float4));
+        }
     }
 
     fr.submitted_instances = inst_count;
@@ -9742,14 +9869,220 @@ rhi::VramStats Renderer::vram_stats() const {
     return ctx_.allocator().query_vram_stats();
 }
 
+Status Renderer::ensure_custom_error_fallback_pipelines() {
+    if (custom_error_opaque_pipeline_ != VK_NULL_HANDLE &&
+        custom_error_blend_pipeline_ != VK_NULL_HANDLE) {
+        return {};
+    }
+    if (!initialized_ || !ctx_.is_initialized() || pbr_nextgen_pipe_layout_ == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Renderer pipelines not ready for error fallback"));
+    }
+
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+
+    auto build_fb = [&](bool blend, VkPipeline& dst_pipe) -> Status {
+        if (dst_pipe != VK_NULL_HANDLE) {
+            return {};
+        }
+        VkShaderModule vert_mod = create_shader_module_named(
+            "pbr_custom.vert.spv", shaders::pbr_custom_vert_spv, shaders::pbr_custom_vert_spv_size);
+        VkShaderModule frag_mod = blend
+            ? create_shader_module_named("pbr_error_fallback_blend.frag.spv",
+                                         shaders::pbr_error_fallback_blend_frag_spv,
+                                         shaders::pbr_error_fallback_blend_frag_spv_size)
+            : create_shader_module_named("pbr_error_fallback.frag.spv",
+                                         shaders::pbr_error_fallback_frag_spv,
+                                         shaders::pbr_error_fallback_frag_spv_size);
+        if (vert_mod == VK_NULL_HANDLE || frag_mod == VK_NULL_HANDLE) {
+            if (vert_mod != VK_NULL_HANDLE) vk.destroy_shader_module(dev, vert_mod, nullptr);
+            if (frag_mod != VK_NULL_HANDLE) vk.destroy_shader_module(dev, frag_mod, nullptr);
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create fallback error shader modules"));
+        }
+
+        const VkPipelineShaderStageCreateInfo stages[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert_mod, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag_mod, "main", nullptr},
+        };
+        const VkVertexInputBindingDescription vbind{0, sizeof(assets::PackedVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription pbr_attrs[] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32_UINT, 12},
+            {2, 0, VK_FORMAT_R32_UINT, 16},
+            {3, 0, VK_FORMAT_R32_UINT, 20},
+        };
+        VkPipelineVertexInputStateCreateInfo visci{};
+        visci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        visci.vertexBindingDescriptionCount = 1;
+        visci.pVertexBindingDescriptions = &vbind;
+        visci.vertexAttributeDescriptionCount = 4;
+        visci.pVertexAttributeDescriptions = pbr_attrs;
+
+        VkPipelineInputAssemblyStateCreateInfo iasci{};
+        iasci.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        iasci.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkPipelineViewportStateCreateInfo vsci{};
+        vsci.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vsci.viewportCount = 1;
+        vsci.scissorCount = 1;
+
+        VkPipelineRasterizationStateCreateInfo rsci{};
+        rsci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rsci.polygonMode = VK_POLYGON_MODE_FILL;
+        rsci.cullMode = blend ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+        rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rsci.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo msci{};
+        msci.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineDepthStencilStateCreateInfo dssci{};
+        dssci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        dssci.depthTestEnable = VK_TRUE;
+        dssci.depthWriteEnable = blend ? VK_FALSE : VK_TRUE;
+        dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        VkPipelineColorBlendAttachmentState cbas[3]{};
+        for (int i = 0; i < 3; ++i) {
+            cbas[i].blendEnable = VK_FALSE;
+            cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        }
+        VkPipelineColorBlendStateCreateInfo cbsci{};
+        cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbsci.attachmentCount = blend ? 1u : 3u;
+        cbsci.pAttachments = cbas;
+
+        const VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dsci{};
+        dsci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dsci.dynamicStateCount = 2;
+        dsci.pDynamicStates = dyn_states;
+
+        const VkFormat color_fmts[3] = {
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R16G16_SFLOAT,
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+        };
+        VkPipelineRenderingCreateInfo prci{};
+        prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        prci.colorAttachmentCount = blend ? 1u : 3u;
+        prci.pColorAttachmentFormats = color_fmts;
+        prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.pNext = &prci;
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &visci;
+        gpci.pInputAssemblyState = &iasci;
+        gpci.pViewportState = &vsci;
+        gpci.pRasterizationState = &rsci;
+        gpci.pMultisampleState = &msci;
+        gpci.pDepthStencilState = &dssci;
+        gpci.pColorBlendState = &cbsci;
+        gpci.pDynamicState = &dsci;
+        gpci.layout = pbr_nextgen_pipe_layout_;
+
+        const VkResult r = vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &gpci, nullptr, &dst_pipe);
+        vk.destroy_shader_module(dev, frag_mod, nullptr);
+        vk.destroy_shader_module(dev, vert_mod, nullptr);
+        if (r != VK_SUCCESS || dst_pipe == VK_NULL_HANDLE) {
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create error fallback material pipeline"));
+        }
+        return {};
+    };
+
+    if (auto st = build_fb(false, custom_error_opaque_pipeline_); !st) return st;
+    if (auto st = build_fb(true, custom_error_blend_pipeline_); !st) return st;
+    return {};
+}
+
+Status Renderer::register_custom_material_fallback(uint64_t material_id, bool alpha_blend) {
+    if (alt_backend_) {
+        (void)material_id;
+        (void)alpha_blend;
+        return {};
+    }
+    if (!initialized_ || !ctx_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (material_id == 0u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Custom material_id must be non-zero"));
+    }
+    const bool was_empty = custom_material_pipelines_.empty();
+    if (!nextgen_targets_ready_) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
+            return st;
+        }
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
+    }
+    if (auto st = ensure_custom_error_fallback_pipelines(); !st) {
+        return st;
+    }
+
+    VkPipeline fb_pipe = alpha_blend ? custom_error_blend_pipeline_ : custom_error_opaque_pipeline_;
+    const std::span<const uint32_t> fb_words = alpha_blend
+        ? std::span<const uint32_t>(shaders::pbr_error_fallback_blend_frag_spv,
+                                    shaders::pbr_error_fallback_blend_frag_spv_size / sizeof(uint32_t))
+        : std::span<const uint32_t>(shaders::pbr_error_fallback_frag_spv,
+                                    shaders::pbr_error_fallback_frag_spv_size / sizeof(uint32_t));
+    rhi::ShaderComplexityStats fb_cpx{};
+    if (auto c = rhi::analyze_spirv_complexity(fb_words); c) {
+        fb_cpx = *c;
+    }
+
+    auto it = custom_material_pipelines_.find(material_id);
+    if (it != custom_material_pipelines_.end()) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+            ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
+        }
+        it->second.pipeline = fb_pipe;
+        it->second.spv_hash = 0u;
+        it->second.alpha_blend = alpha_blend;
+        it->second.is_fallback = true;
+        it->second.complexity = fb_cpx;
+        it->second.parameter_slots.clear();
+    } else {
+        CustomMaterialPipelineEntry e{};
+        e.pipeline = fb_pipe;
+        e.spv_hash = 0u;
+        e.alpha_blend = alpha_blend;
+        e.is_fallback = true;
+        e.complexity = fb_cpx;
+        custom_material_pipelines_.emplace(material_id, std::move(e));
+    }
+
+    if (was_empty) {
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
+    }
+    return {};
+}
+
 Status Renderer::register_custom_material_spv(uint64_t material_id,
                                               std::span<const uint32_t> spv_words,
-                                              bool alpha_blend) {
+                                              bool alpha_blend,
+                                              std::span<const CustomMaterialParamSlot> param_slots) {
     if (alt_backend_) {
         // Custom SPIR-V Vulkan material pipelines gracefully fall back to standard PBR on non-Vulkan backends.
         (void)material_id;
         (void)spv_words;
         (void)alpha_blend;
+        (void)param_slots;
         return {};
     }
     if (!initialized_ || !ctx_.is_initialized()) {
@@ -9765,10 +10098,17 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         return std::unexpected(make_error(ErrorCode::VulkanError, "Next-Gen PBR pipeline layout missing"));
     }
 
+    rhi::ShaderComplexityStats cpx{};
+    if (auto c = rhi::analyze_spirv_complexity(spv_words); c) {
+        cpx = *c;
+    }
+
     const uint64_t spv_hash = hash_bytes(spv_words.data(), spv_words.size() * sizeof(uint32_t));
     if (auto it = custom_material_pipelines_.find(material_id); it != custom_material_pipelines_.end()) {
-        if (it->second.spv_hash == spv_hash && it->second.alpha_blend == alpha_blend &&
-            it->second.pipeline != VK_NULL_HANDLE) {
+        if (!it->second.is_fallback && it->second.spv_hash == spv_hash &&
+            it->second.alpha_blend == alpha_blend && it->second.pipeline != VK_NULL_HANDLE) {
+            it->second.complexity = cpx;
+            it->second.parameter_slots.assign(param_slots.begin(), param_slots.end());
             return {};
         }
     }
@@ -9920,16 +10260,24 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         if (vk.device_wait_idle) {
             vk.device_wait_idle(dev);
         }
-        if (it->second.pipeline != VK_NULL_HANDLE && vk.destroy_pipeline) {
+        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && vk.destroy_pipeline) {
             vk.destroy_pipeline(dev, it->second.pipeline, nullptr);
         }
         it->second.pipeline = new_pipe;
         it->second.spv_hash = spv_hash;
         it->second.alpha_blend = alpha_blend;
+        it->second.is_fallback = false;
+        it->second.complexity = cpx;
+        it->second.parameter_slots.assign(param_slots.begin(), param_slots.end());
     } else {
-        custom_material_pipelines_.emplace(
-            material_id,
-            CustomMaterialPipelineEntry{new_pipe, spv_hash, alpha_blend});
+        CustomMaterialPipelineEntry entry{};
+        entry.pipeline = new_pipe;
+        entry.spv_hash = spv_hash;
+        entry.alpha_blend = alpha_blend;
+        entry.is_fallback = false;
+        entry.complexity = cpx;
+        entry.parameter_slots.assign(param_slots.begin(), param_slots.end());
+        custom_material_pipelines_.emplace(material_id, std::move(entry));
     }
 
     if (was_empty) {
@@ -9954,7 +10302,7 @@ void Renderer::unregister_custom_material(uint64_t material_id) noexcept {
         if (ctx_.vk().device_wait_idle) {
             ctx_.vk().device_wait_idle(ctx_.device());
         }
-        if (it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
             ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
         }
     }
@@ -9987,7 +10335,7 @@ void Renderer::prune_custom_materials(std::span<const uint64_t> keep_ids) noexce
         for (uint64_t mid : to_remove) {
             auto it = custom_material_pipelines_.find(mid);
             if (it != custom_material_pipelines_.end()) {
-                if (it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+                if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
                     ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
                 }
                 custom_material_pipelines_.erase(it);
@@ -10015,7 +10363,7 @@ void Renderer::clear_custom_materials() noexcept {
         }
         for (auto& [mid, entry] : custom_material_pipelines_) {
             (void)mid;
-            if (entry.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+            if (!entry.is_fallback && entry.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
                 ctx_.vk().destroy_pipeline(ctx_.device(), entry.pipeline, nullptr);
             }
         }

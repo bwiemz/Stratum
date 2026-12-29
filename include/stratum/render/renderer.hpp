@@ -24,6 +24,7 @@
 #include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
@@ -89,6 +90,15 @@ struct alignas(16) GpuMaterialData {
     float subsurface_color_mode[4]{1.0f, 0.25f, 0.15f, 0.0f}; // xyz=subsurface_color, w=float(alpha_mode)
 };
 static_assert(sizeof(GpuMaterialData) == 96);
+
+inline constexpr uint32_t kRendererMaterialParamStride = 16u;
+
+struct CustomMaterialParamSlot {
+    std::string name;
+    uint32_t slot_index = 0u; // [0 .. kRendererMaterialParamStride - 1]
+    uint8_t value_kind = 0u;  // 0=Float, 2=Vec3, 3=Vec4
+    Float4 default_value{0.0f, 0.0f, 0.0f, 1.0f};
+};
 
 struct alignas(16) GpuSceneUniforms {
     Mat4 view{};
@@ -448,19 +458,36 @@ public:
                atmosphere_renderer_.is_initialized();
     }
 
-    // Rank 20 Visual Material Graph custom Vulkan pipeline cache & live shader time
+    // Rank 20 / Rank 11 P2 Visual Material Graph custom Vulkan pipeline cache, runtime param slots & safe fallback
     void set_shader_time(float time_sec) noexcept {
         shader_time_sec_ = std::isfinite(time_sec) ? time_sec : 0.0f;
     }
     [[nodiscard]] float shader_time() const noexcept { return shader_time_sec_; }
-    [[nodiscard]] Status register_custom_material_spv(uint64_t material_id,
-                                                      std::span<const uint32_t> spv_words,
-                                                      bool alpha_blend = false);
+    [[nodiscard]] Status register_custom_material_spv(
+        uint64_t material_id,
+        std::span<const uint32_t> spv_words,
+        bool alpha_blend = false,
+        std::span<const CustomMaterialParamSlot> param_slots = {});
+    [[nodiscard]] Status register_custom_material_fallback(
+        uint64_t material_id,
+        bool alpha_blend = false);
     void unregister_custom_material(uint64_t material_id) noexcept;
     void prune_custom_materials(std::span<const uint64_t> keep_ids) noexcept;
     void clear_custom_materials() noexcept;
     [[nodiscard]] bool has_custom_material(uint64_t material_id) const noexcept {
         return custom_material_pipelines_.contains(material_id);
+    }
+    [[nodiscard]] bool is_custom_material_fallback(uint64_t material_id) const noexcept {
+        auto it = custom_material_pipelines_.find(material_id);
+        return it != custom_material_pipelines_.end() && it->second.is_fallback;
+    }
+    [[nodiscard]] std::optional<rhi::ShaderComplexityStats> custom_material_complexity(
+        uint64_t material_id) const noexcept {
+        auto it = custom_material_pipelines_.find(material_id);
+        if (it == custom_material_pipelines_.end()) {
+            return std::nullopt;
+        }
+        return it->second.complexity;
     }
     [[nodiscard]] size_t custom_material_count() const noexcept {
         return custom_material_pipelines_.size();
@@ -609,6 +636,9 @@ private:
         VkPipeline pipeline = VK_NULL_HANDLE;
         uint64_t spv_hash = 0;
         bool alpha_blend = false;
+        bool is_fallback = false;
+        rhi::ShaderComplexityStats complexity{};
+        std::vector<CustomMaterialParamSlot> parameter_slots;
     };
 
     struct FrameResources {
@@ -653,6 +683,7 @@ private:
         rhi::GpuBuffer instance_buf{};
         rhi::GpuBuffer prev_instance_buf{};
         rhi::GpuBuffer material_buf{};
+        rhi::GpuBuffer material_param_buf{};
         rhi::GpuBuffer main_indirect_buf{};
         rhi::GpuBuffer main_visible_buf{};
         rhi::GpuBuffer shadow_indirect_buf{};
@@ -769,6 +800,7 @@ private:
 
     [[nodiscard]] Status create_pipelines();
     void destroy_pipelines() noexcept;
+    [[nodiscard]] Status ensure_custom_error_fallback_pipelines();
     [[nodiscard]] Status ensure_debug_line_pipelines(VkFormat color_format, VkFormat depth_format);
     [[nodiscard]] Status ensure_debug_line_buffer(FrameResources& fr, size_t min_vertices);
 
@@ -985,6 +1017,9 @@ private:
     VkPipeline pbr_nextgen_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_nextgen_wireframe_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_nextgen_overdraw_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_custom_debug_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_custom_wireframe_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pbr_custom_overdraw_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_transparent_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_transparent_wireframe_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pbr_transparent_overdraw_pipeline_ = VK_NULL_HANDLE;
@@ -996,6 +1031,9 @@ private:
     std::vector<rhi::DebugLineVertex> queued_debug_depth_verts_;
     std::vector<rhi::DebugLineVertex> queued_debug_xray_verts_;
     std::unordered_map<uint64_t, CustomMaterialPipelineEntry> custom_material_pipelines_;
+    VkPipeline custom_error_opaque_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline custom_error_blend_pipeline_ = VK_NULL_HANDLE;
+    float baseline_pbr_complexity_heat_ = 0.36f;
     float shader_time_sec_ = 0.0f;
     VkPipeline gi_pipeline_ = VK_NULL_HANDLE;
     VkPipeline ssao_pipeline_ = VK_NULL_HANDLE;
@@ -1012,6 +1050,7 @@ private:
     std::vector<GpuInstanceData> cpu_instances_;
     std::vector<GpuPrevTransform> cpu_prev_instances_;
     std::vector<GpuMaterialData> cpu_materials_;
+    std::vector<Float4> cpu_material_params_;
     FrameLightingExtract lighting_extract_{};
     std::unordered_map<uint64_t, std::array<float, 12>> prev_entity_models_;
     std::unordered_map<uint64_t, std::array<float, 12>> next_entity_models_;

@@ -47,11 +47,13 @@ STRATUM_TEST(rank16_debug_view_mode_and_overlay_flag_parsing) {
     }
     STRATUM_EXPECT_EQ(static_cast<uint32_t>(cur), static_cast<uint32_t>(DebugViewMode::Lit));
     STRATUM_EXPECT_EQ(static_cast<uint32_t>(rhi::cycle_debug_view_mode(DebugViewMode::Lit, -1)),
-                      static_cast<uint32_t>(DebugViewMode::DdgiProbes));
+                      static_cast<uint32_t>(DebugViewMode::ShaderComplexity));
 
     // Case-insensitive & alias parsing + invalid rejection
     STRATUM_EXPECT_EQ(rhi::parse_debug_view_mode("SHADOW-CASCADES").value(), DebugViewMode::ShadowCascades);
     STRATUM_EXPECT_EQ(rhi::parse_debug_view_mode("Meshlet Clusters").value(), DebugViewMode::MeshletClusters);
+    STRATUM_EXPECT_EQ(rhi::parse_debug_view_mode("shader_complexity").value(), DebugViewMode::ShaderComplexity);
+    STRATUM_EXPECT_EQ(rhi::parse_debug_view_mode("complexity").value(), DebugViewMode::ShaderComplexity);
     STRATUM_EXPECT_FALSE(rhi::parse_debug_view_mode("not_a_real_mode").has_value());
 
     // Overlay flag parsing & bitmask operations

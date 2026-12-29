@@ -136,7 +136,8 @@ vec3 eval_debug_view(uint debug_mode,
                      vec3 albedo,
                      float roughness,
                      float metallic,
-                     float shadow) {
+                     float shadow,
+                     uint mat_flags) {
     if (debug_mode == 1u) {
         // Wireframe (hardware VK_POLYGON_MODE_LINE when bit 23 set; derivative grid fallback otherwise)
         if ((ubo.nextgen_flags & (1u << 23u)) != 0u) {
@@ -179,16 +180,33 @@ vec3 eval_debug_view(uint debug_mode,
         float shade = 0.62 + 0.38 * max(dot(N, L), 0.15);
         return debug_cluster_color(world_pos, in_material_id) * shade;
     }
-    // 10u: DDGI / GI Probe Lattice Visualization
-    float sp = max(ubo.gi_origin.w, 1.5);
-    vec3 pcoord = (world_pos - ubo.gi_origin.xyz) / sp;
-    vec3 cell_f = abs(fract(pcoord + 0.5) - 0.5);
-    float node_d = length(cell_f);
-    float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
-    float node_glow = 1.0 - smoothstep(0.08, 0.16, node_d);
-    float hemi = 0.5 * N.y + 0.5;
-    vec3 base_irrad = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
-    return clamp(base_irrad + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+    if (debug_mode == 10u) {
+        // 10u: DDGI / GI Probe Lattice Visualization
+        float sp = max(ubo.gi_origin.w, 1.5);
+        vec3 pcoord = (world_pos - ubo.gi_origin.xyz) / sp;
+        vec3 cell_f = abs(fract(pcoord + 0.5) - 0.5);
+        float node_d = length(cell_f);
+        float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
+        float node_glow = 1.0 - smoothstep(0.08, 0.16, node_d);
+        float hemi = 0.5 * N.y + 0.5;
+        vec3 base_irrad = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
+        return clamp(base_irrad + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+    }
+    // 11u: Shader Complexity Heatmap
+    float t = clamp(float((mat_flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
+    vec3 c0 = vec3(0.06, 0.22, 0.88);
+    vec3 c1 = vec3(0.04, 0.78, 0.86);
+    vec3 c2 = vec3(0.18, 0.86, 0.28);
+    vec3 c3 = vec3(0.98, 0.88, 0.14);
+    vec3 c4 = vec3(0.98, 0.24, 0.08);
+    vec3 c5 = vec3(1.00, 0.96, 0.94);
+    vec3 heat = c5;
+    if (t < 0.20)      heat = mix(c0, c1, t / 0.20);
+    else if (t < 0.42) heat = mix(c1, c2, (t - 0.20) / 0.22);
+    else if (t < 0.65) heat = mix(c2, c3, (t - 0.42) / 0.23);
+    else if (t < 0.86) heat = mix(c3, c4, (t - 0.65) / 0.21);
+    else               heat = mix(c4, c5, (t - 0.86) / 0.14);
+    return heat * (0.82 + 0.18 * max(dot(N, L), 0.15));
 }
 
 void main() {
@@ -209,7 +227,7 @@ void main() {
     uint debug_mode = (ubo.nextgen_flags >> 24u) & 0xFFu;
     if (debug_mode != 0u) {
         float dbg_shadow = (debug_mode == 7u) ? sample_shadow_pcf4(in_world_pos, N, L) : 1.0;
-        out_hdr_color = vec4(eval_debug_view(debug_mode, in_world_pos, N, L, albedo, roughness, metallic, dbg_shadow), 1.0);
+        out_hdr_color = vec4(eval_debug_view(debug_mode, in_world_pos, N, L, albedo, roughness, metallic, dbg_shadow, mat.flags), 1.0);
         return;
     }
 

@@ -26,7 +26,8 @@ enum class DebugViewMode : uint8_t {
     Overdraw = 8,
     MeshletClusters = 9,
     DdgiProbes = 10,
-    Count = 11
+    ShaderComplexity = 11,
+    Count = 12
 };
 
 inline constexpr uint32_t kDebugViewModeCount = static_cast<uint32_t>(DebugViewMode::Count);
@@ -53,9 +54,10 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         case DebugViewMode::Depth:           return "depth";
         case DebugViewMode::ShadowCascades:  return "shadow_cascades";
         case DebugViewMode::Overdraw:        return "overdraw";
-        case DebugViewMode::MeshletClusters: return "meshlet_clusters";
-        case DebugViewMode::DdgiProbes:      return "ddgi_probes";
-        case DebugViewMode::Count:           break;
+        case DebugViewMode::MeshletClusters:  return "meshlet_clusters";
+        case DebugViewMode::DdgiProbes:       return "ddgi_probes";
+        case DebugViewMode::ShaderComplexity: return "shader_complexity";
+        case DebugViewMode::Count:            break;
     }
     return "lit";
 }
@@ -71,9 +73,10 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         case DebugViewMode::Depth:           return "Depth";
         case DebugViewMode::ShadowCascades:  return "Cascades";
         case DebugViewMode::Overdraw:        return "Overdraw";
-        case DebugViewMode::MeshletClusters: return "Clusters";
-        case DebugViewMode::DdgiProbes:      return "DDGI";
-        case DebugViewMode::Count:           break;
+        case DebugViewMode::MeshletClusters:  return "Clusters";
+        case DebugViewMode::DdgiProbes:       return "DDGI";
+        case DebugViewMode::ShaderComplexity: return "Complexity";
+        case DebugViewMode::Count:            break;
     }
     return "Lit";
 }
@@ -102,6 +105,8 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         return DebugViewMode::MeshletClusters;
     if (lower == "ddgi_probes" || lower == "ddgi" || lower == "probes")
         return DebugViewMode::DdgiProbes;
+    if (lower == "shader_complexity" || lower == "complexity" || lower == "heat" || lower == "shader_heat")
+        return DebugViewMode::ShaderComplexity;
     return std::nullopt;
 }
 

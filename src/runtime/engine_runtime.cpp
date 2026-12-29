@@ -340,8 +340,15 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                     }
                 }
             }
+            std::vector<render::CustomMaterialParamSlot> rslots;
+            rslots.reserve(sm.compiled.parameter_slots.size());
+            for (const scene::MaterialParameterSlot& ps : sm.compiled.parameter_slots) {
+                rslots.push_back(render::CustomMaterialParamSlot{
+                    ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
+                });
+            }
             if (auto st = renderer_.register_custom_material_spv(
-                    sm.material_id, sm.spv_words, sm.compiled.alpha_blend); !st) {
+                    sm.material_id, sm.spv_words, sm.compiled.alpha_blend, rslots); !st) {
                 return st;
             }
         }
@@ -1625,6 +1632,107 @@ Result<core::FrameDebugCapture> EngineRuntime::capture_frame_debug(
     return cap;
 }
 
+EngineRuntime::MaterialLiveCompileResult EngineRuntime::compile_and_register_material_graph_detailed(
+    const scene::MaterialGraph& graph,
+    const scene::MaterialCompileOptions& in_opts,
+    std::string_view debug_name,
+    bool fallback_on_error,
+    uint64_t fallback_material_id) {
+    MaterialLiveCompileResult out{};
+    scene::MaterialCompileOptions opts = in_opts;
+    opts.bindless_textures = !renderer_.is_initialized() || renderer_.bindless_textures_active();
+
+    auto compiled = scene::compile_material_graph(graph, opts);
+    if (!compiled) {
+        out.ok = false;
+        out.error = compiled.error();
+        out.diagnostics.push_back(scene::MaterialCompileDiagnostic{
+            0u, "", 0u, scene::MaterialDiagnosticSeverity::Error, compiled.error().message
+        });
+        if (fallback_on_error && renderer_.is_initialized()) {
+            const uint64_t fb_id = (fallback_material_id != 0u)
+                ? fallback_material_id
+                : (scene::compute_material_graph_hash(graph) | 1ULL);
+            if (auto fb_st = renderer_.register_custom_material_fallback(fb_id, graph.alpha_mode == 2u); fb_st) {
+                out.used_fallback = true;
+                out.material_id = fb_id;
+                if (auto cpx = renderer_.custom_material_complexity(fb_id)) {
+                    out.complexity = *cpx;
+                }
+            }
+        }
+        return out;
+    }
+
+    out.compiled = std::move(*compiled);
+    out.material_id = out.compiled.graph_hash;
+
+    const bool can_compile_spv =
+        scene::has_cached_material_spv(out.compiled.glsl_fragment_source) ||
+        !scene::find_glslc_executable().empty();
+
+    if (can_compile_spv) {
+        bool cache_hit = false;
+        auto spv = scene::compile_material_glsl_to_spv_with_diagnostics(
+            out.compiled.glsl_fragment_source,
+            out.compiled.line_map,
+            out.diagnostics,
+            &out.raw_compiler_output,
+            debug_name,
+            nullptr,
+            &cache_hit);
+        out.cache_hit = cache_hit;
+        if (!spv) {
+            out.ok = false;
+            out.error = spv.error();
+            if (fallback_on_error && renderer_.is_initialized()) {
+                const uint64_t fb_id = (fallback_material_id != 0u) ? fallback_material_id : out.material_id;
+                if (auto fb_st = renderer_.register_custom_material_fallback(fb_id, out.compiled.alpha_blend); fb_st) {
+                    out.used_fallback = true;
+                    out.material_id = fb_id;
+                    if (auto cpx = renderer_.custom_material_complexity(fb_id)) {
+                        out.complexity = *cpx;
+                    }
+                }
+            }
+            return out;
+        }
+        out.spv_words = std::move(*spv);
+        if (auto cpx = rhi::analyze_spirv_complexity(out.spv_words); cpx) {
+            out.complexity = *cpx;
+        }
+
+        if (renderer_.is_initialized()) {
+            std::vector<render::CustomMaterialParamSlot> rslots;
+            rslots.reserve(out.compiled.parameter_slots.size());
+            for (const scene::MaterialParameterSlot& ps : out.compiled.parameter_slots) {
+                rslots.push_back(render::CustomMaterialParamSlot{
+                    ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
+                });
+            }
+            if (auto st = renderer_.register_custom_material_spv(
+                    out.material_id, out.spv_words, out.compiled.alpha_blend, rslots); !st) {
+                out.ok = false;
+                out.error = st.error();
+                out.diagnostics.push_back(scene::MaterialCompileDiagnostic{
+                    0u, "", 0u, scene::MaterialDiagnosticSeverity::Error, st.error().message
+                });
+                if (fallback_on_error) {
+                    const uint64_t fb_id = (fallback_material_id != 0u) ? fallback_material_id : out.material_id;
+                    if (auto fb_st = renderer_.register_custom_material_fallback(fb_id, out.compiled.alpha_blend); fb_st) {
+                        out.used_fallback = true;
+                        out.material_id = fb_id;
+                    }
+                }
+                return out;
+            }
+        }
+    }
+
+    out.ok = true;
+    return out;
+}
+
 Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_material_graph(
     const scene::MaterialGraph& graph,
     std::string_view debug_name) {
@@ -1632,24 +1740,12 @@ Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_materia
     opts.bindless_textures = !renderer_.is_initialized() || renderer_.bindless_textures_active();
     opts.nextgen_outputs = true;
 
-    auto compiled = scene::compile_material_graph(graph, opts);
-    if (!compiled) {
-        return std::unexpected(compiled.error());
+    MaterialLiveCompileResult res = compile_and_register_material_graph_detailed(
+        graph, opts, debug_name, false, 0u);
+    if (!res.ok) {
+        return std::unexpected(res.error);
     }
-
-    if (renderer_.is_initialized() && !renderer_.has_custom_material(compiled->graph_hash) &&
-        (scene::has_cached_material_spv(compiled->glsl_fragment_source) ||
-         !scene::find_glslc_executable().empty())) {
-        auto spv = scene::compile_material_glsl_to_spv(compiled->glsl_fragment_source, debug_name);
-        if (!spv) {
-            return std::unexpected(spv.error());
-        }
-        if (auto st = renderer_.register_custom_material_spv(
-                compiled->graph_hash, *spv, compiled->alpha_blend); !st) {
-            return std::unexpected(st.error());
-        }
-    }
-    return compiled;
+    return std::move(res.compiled);
 }
 
 void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {

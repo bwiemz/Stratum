@@ -286,6 +286,14 @@ Status EditorApp::init(const EditorConfig& config) {
     if (config_.open_memory_visualizer) {
         set_memory_visualizer_visible(true);
     }
+    if (!config_.open_material_path.empty()) {
+        material_editor_visible_ = true;
+        material_shader_debug_visible_ = config_.open_shader_debug;
+        (void)open_material_graph(config_.open_material_path);
+    } else if (config_.open_material_editor) {
+        material_shader_debug_visible_ = config_.open_shader_debug;
+        set_material_editor_visible(true);
+    }
     return {};
 }
 
@@ -5381,6 +5389,17 @@ void EditorApp::shutdown() noexcept {
     active_material_graph_id_ = 0u;
     material_graph_canvas_.reset_view();
     material_drag_merge_token_ = 0u;
+    material_palette_category_ = 0u;
+    material_solo_node_id_ = 0u;
+    material_solo_false_color_ = false;
+    material_shader_debug_visible_ = false;
+    material_shader_debug_tab_ = 0u;
+    last_material_used_fallback_ = false;
+    last_compiled_material_ = scene::CompiledMaterialGraph{};
+    last_material_diagnostics_.clear();
+    last_material_complexity_ = rhi::ShaderComplexityStats{};
+    last_material_disasm_.clear();
+    material_live_param_overrides_.clear();
     anim_graph_editor_visible_ = false;
     anim_graph_loaded_ = false;
     anim_graph_ = animation::AnimGraph{};
@@ -5416,26 +5435,85 @@ void EditorApp::set_material_editor_visible(bool visible) noexcept {
 }
 
 Status EditorApp::compile_and_preview_material_graph(const scene::MaterialGraph& graph) {
-    auto compiled = runtime_.compile_and_register_material_graph(
-        graph,
-        material_graph_path_.empty() ? "editor_live.stmat" : material_graph_path_.filename().string());
-    if (!compiled) {
-        status_message_ = "Material compile failed: " + compiled.error().message;
-        return std::unexpected(compiled.error());
+    scene::MaterialCompileOptions opts{};
+    opts.bindless_textures = !runtime_.renderer().is_initialized() || runtime_.renderer().bindless_textures_active();
+    opts.nextgen_outputs = true;
+    opts.debug_preview_node_id = material_solo_node_id_;
+    opts.debug_preview_false_color = material_solo_false_color_;
+
+    // Validate solo node id still exists (e.g. after node deletion/undo)
+    if (opts.debug_preview_node_id != 0u) {
+        bool found_solo = false;
+        for (const scene::MaterialNode& n : graph.nodes) {
+            if (n.id == opts.debug_preview_node_id) {
+                found_solo = true;
+                break;
+            }
+        }
+        if (!found_solo) {
+            material_solo_node_id_ = 0u;
+            opts.debug_preview_node_id = 0u;
+        }
     }
 
-    active_material_graph_id_ = compiled->graph_hash;
+    const uint64_t fallback_id = (active_material_graph_id_ != 0u)
+        ? active_material_graph_id_
+        : (scene::compute_material_graph_hash(graph) | 1ULL);
 
-    // Bind live compiled custom material pipeline + baked defaults onto preview entity
+    auto live_res = runtime_.compile_and_register_material_graph_detailed(
+        graph,
+        opts,
+        material_graph_path_.empty() ? "editor_live.stmat" : material_graph_path_.filename().string(),
+        true,
+        fallback_id);
+
+    last_material_diagnostics_ = live_res.diagnostics;
+    last_material_complexity_ = live_res.complexity;
+    last_material_used_fallback_ = live_res.used_fallback;
+    if (!live_res.compiled.glsl_fragment_source.empty()) {
+        last_compiled_material_ = live_res.compiled;
+    }
+    if (!live_res.spv_words.empty()) {
+        if (auto dis = rhi::disassemble_spirv(live_res.spv_words, false); dis) {
+            last_material_disasm_ = std::move(*dis);
+        } else {
+            last_material_disasm_.clear();
+        }
+    } else {
+        last_material_disasm_.clear();
+    }
+
+    // Bind live compiled custom material pipeline (or safe error fallback!) onto preview entity
     std::string target_name = material_preview_entity_;
     if (target_name.empty()) {
         target_name = selected_entity_name_;
     }
+
+    if (!live_res.ok) {
+        if (live_res.used_fallback && !target_name.empty()) {
+            auto it = runtime_.entity_map().entities.find(target_name);
+            if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+                ecs::MaterialComponent mc{};
+                if (const auto* old = runtime_.world().get<ecs::MaterialComponent>(it->second)) {
+                    mc = *old;
+                }
+                mc.custom_material_id = live_res.material_id;
+                runtime_.world().add_component(it->second, mc);
+                active_material_graph_id_ = live_res.material_id;
+            }
+        }
+        status_message_ = (live_res.used_fallback ? "Material fallback active: " : "Material compile failed: ") +
+                          live_res.error.message;
+        return std::unexpected(live_res.error);
+    }
+
+    active_material_graph_id_ = live_res.material_id;
+
     if (!target_name.empty()) {
         auto it = runtime_.entity_map().entities.find(target_name);
         if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
             const ecs::Entity ent = it->second;
-            const scene::SceneMaterial& bm = compiled->baked_material;
+            const scene::SceneMaterial& bm = live_res.compiled.baked_material;
             ecs::MaterialComponent mc{};
             if (const auto* old = runtime_.world().get<ecs::MaterialComponent>(ent)) {
                 mc = *old;
@@ -5452,7 +5530,8 @@ Status EditorApp::compile_and_preview_material_graph(const scene::MaterialGraph&
             mc.subsurface_color = bm.subsurface_color;
             mc.alpha_mode = bm.alpha_mode;
             mc.alpha_cutoff = bm.alpha_cutoff;
-            mc.custom_material_id = compiled->graph_hash;
+            mc.custom_material_id = live_res.material_id;
+            mc.param_overrides = material_live_param_overrides_;
 
             const std::filesystem::path mat_base = material_graph_path_.empty()
                 ? scene_base_dir()
@@ -5468,14 +5547,111 @@ Status EditorApp::compile_and_preview_material_graph(const scene::MaterialGraph&
                     dst_id = 0u;
                 }
             };
-            bind_tex(bm.albedo_tex, compiled->texture_slot_srgb[0], mc.albedo_tex_id);
-            bind_tex(bm.normal_tex, compiled->texture_slot_srgb[1], mc.normal_tex_id);
-            bind_tex(bm.orm_tex, compiled->texture_slot_srgb[2], mc.orm_tex_id);
-            bind_tex(bm.emissive_tex, compiled->texture_slot_srgb[3], mc.emissive_tex_id);
+            bind_tex(bm.albedo_tex, live_res.compiled.texture_slot_srgb[0], mc.albedo_tex_id);
+            bind_tex(bm.normal_tex, live_res.compiled.texture_slot_srgb[1], mc.normal_tex_id);
+            bind_tex(bm.orm_tex, live_res.compiled.texture_slot_srgb[2], mc.orm_tex_id);
+            bind_tex(bm.emissive_tex, live_res.compiled.texture_slot_srgb[3], mc.emissive_tex_id);
             runtime_.world().add_component(ent, mc);
         }
     }
     return {};
+}
+
+Status EditorApp::set_material_solo_node(uint32_t node_id, bool false_color) {
+    if (!initialized_ || !material_graph_loaded_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No active material graph loaded"));
+    }
+    if (node_id != 0u) {
+        bool exists = false;
+        for (const scene::MaterialNode& n : material_graph_.nodes) {
+            if (n.id == node_id) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            return std::unexpected(make_error(ErrorCode::NotFound, "Solo preview node id not found"));
+        }
+    }
+    material_solo_node_id_ = node_id;
+    material_solo_false_color_ = false_color;
+    return compile_and_preview_material_graph(material_graph_);
+}
+
+Status EditorApp::set_material_param_override(std::string_view name, Float4 value) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (name.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Parameter override name must not be empty"));
+    }
+    bool updated = false;
+    for (auto& [k, v] : material_live_param_overrides_) {
+        if (k == name) {
+            v = value;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        material_live_param_overrides_.emplace_back(std::string(name), value);
+    }
+
+    // Push live directly to ECS MaterialComponent -> GPU MaterialParamBuffer with ZERO shader recompile!
+    std::string target_name = material_preview_entity_;
+    if (target_name.empty()) {
+        target_name = selected_entity_name_;
+    }
+    if (!target_name.empty()) {
+        auto it = runtime_.entity_map().entities.find(target_name);
+        if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+            if (auto* mc = runtime_.world().get<ecs::MaterialComponent>(it->second)) {
+                mc->param_overrides = material_live_param_overrides_;
+            }
+        }
+    }
+    return {};
+}
+
+Status EditorApp::reload_material_graph_from_disk() {
+    if (!initialized_ || material_graph_path_.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No on-disk .stmat path loaded"));
+    }
+    auto loaded = scene::load_stmat(material_graph_path_);
+    if (!loaded) {
+        // Safe hot-reload fallback: preserve diagnostics and activate deterministic error checker pipeline!
+        last_material_diagnostics_.clear();
+        last_material_diagnostics_.push_back(scene::MaterialCompileDiagnostic{
+            0u, "", 0u, scene::MaterialDiagnosticSeverity::Error, loaded.error().message
+        });
+        const uint64_t fb_id = (active_material_graph_id_ != 0u) ? active_material_graph_id_ : 0xBAD57A71ULL;
+        if (runtime_.renderer().is_initialized()) {
+            if (auto fb_st = runtime_.renderer().register_custom_material_fallback(
+                    fb_id, material_graph_.alpha_mode == 2u); fb_st) {
+                last_material_used_fallback_ = true;
+                active_material_graph_id_ = fb_id;
+                std::string target_name = material_preview_entity_.empty()
+                    ? selected_entity_name_
+                    : material_preview_entity_;
+                if (!target_name.empty()) {
+                    auto it = runtime_.entity_map().entities.find(target_name);
+                    if (it != runtime_.entity_map().entities.end() && runtime_.world().is_alive(it->second)) {
+                        ecs::MaterialComponent mc{};
+                        if (const auto* old = runtime_.world().get<ecs::MaterialComponent>(it->second)) {
+                            mc = *old;
+                        }
+                        mc.custom_material_id = fb_id;
+                        runtime_.world().add_component(it->second, mc);
+                    }
+                }
+            }
+        }
+        status_message_ = "Hot-reload fallback active: " + loaded.error().message;
+        return std::unexpected(loaded.error());
+    }
+    material_graph_ = std::move(*loaded);
+    material_graph_loaded_ = true;
+    return compile_and_preview_material_graph(material_graph_);
 }
 
 Status EditorApp::open_material_graph(const std::filesystem::path& stmat_path,
@@ -5630,14 +5806,26 @@ void EditorApp::build_material_graph_ui() {
     const float px = vp.x + 8.0f;
     const float py = vp.y + vp.h - ph - 8.0f;
 
-    const std::string title = std::format(
-        "Material Graph: {} ({}N / {}L)",
+    std::string title = std::format(
+        "Material Graph: {} ({}N/{}L)",
         material_graph_.name, material_graph_.nodes.size(), material_graph_.links.size());
-    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(20, 23, 30, 244));
+    if (material_solo_node_id_ != 0u) {
+        title += std::format(" [SOLO #{}]", material_solo_node_id_);
+    }
+    if (last_material_used_fallback_) {
+        title += " [FALLBACK]";
+    } else if (last_material_complexity_.total_instructions > 0u) {
+        title += std::format(" [{} {:.0f}%]",
+                             rhi::shader_complexity_tier_name(last_material_complexity_.tier),
+                             last_material_complexity_.normalized_heat * 100.0f);
+    }
+    ui_.begin_panel(fit_overlay_label(title, pw - 16.0f), px, py, pw, ph, pack_rgba(18, 22, 30, 246));
 
     const float bar_y = py + 26.0f;
+    const float right_edge = px + pw - 8.0f;
     float bx = px + 8.0f;
     const bool locked = is_in_play_mode();
+    const bool compact_bar = (pw < 700.0f);
 
     auto next_node_id = [&]() -> uint32_t {
         uint32_t mx = 0u;
@@ -5647,37 +5835,150 @@ void EditorApp::build_material_graph_ui() {
         return mx + 1u;
     };
 
+    // Right-aligned control cluster (Close, Save, Dbg, Heat, Solo) computed first so left palette NEVER overlaps!
+    const float w_close = 24.0f;
+    const float w_save = !material_graph_path_.empty() ? 42.0f : 0.0f;
+    const float w_dbg = compact_bar ? 42.0f : 62.0f;
+    const float w_heat = compact_bar ? 40.0f : 52.0f;
+    const float w_solo = compact_bar ? 42.0f : 54.0f;
+    const float gap = 4.0f;
+
+    float rx = right_edge - w_close;
+    if (ui_.button("mg_close", "X", rx, bar_y, w_close, 20.0f)) {
+        material_editor_visible_ = false;
+        ui_.end_panel();
+        return;
+    }
+    if (w_save > 0.0f) {
+        rx -= (w_save + gap);
+        if (ui_.button("mg_save", "Save", rx, bar_y, w_save, 20.0f) && !locked) {
+            (void)save_material_graph();
+        }
+    }
+    rx -= (w_dbg + gap);
+    if (ui_.button("mg_dbg_toggle", compact_bar ? "Dbg" : "ShdrDbg", rx, bar_y, w_dbg, 20.0f, material_shader_debug_visible_)) {
+        material_shader_debug_visible_ = !material_shader_debug_visible_;
+    }
+    rx -= (w_heat + gap);
+    const bool heat_active = (debug_view_mode_ == DebugViewMode::ShaderComplexity);
+    if (ui_.button("mg_heat_toggle", "Heat", rx, bar_y, w_heat, 20.0f, heat_active)) {
+        set_debug_view_mode(heat_active ? DebugViewMode::Lit : DebugViewMode::ShaderComplexity);
+    }
+    rx -= (w_solo + gap);
+    const bool solo_active = (material_solo_node_id_ != 0u);
+    if (ui_.button("mg_solo_toggle", "Solo", rx, bar_y, w_solo, 20.0f, solo_active)) {
+        if (solo_active) {
+            (void)set_material_solo_node(0u, material_solo_false_color_);
+        } else if (material_graph_canvas_.selected_nodes().size() == 1u) {
+            const uint32_t sid = *material_graph_canvas_.selected_nodes().begin();
+            (void)set_material_solo_node(sid, material_solo_false_color_);
+        } else if (!material_graph_.nodes.empty()) {
+            (void)set_material_solo_node(material_graph_.nodes.front().id, material_solo_false_color_);
+        }
+    }
+    const float palette_max_x = rx - 6.0f;
+
+    // Categorized .stmat v2 Node Palette (strictly bounded by palette_max_x)
+    static constexpr const char* kPaletteCatLabels[5] = {
+        "Core", "Proc", "UV/Geo", "Math", "Param"
+    };
+    const float w_cat = compact_bar ? 58.0f : 72.0f;
+    if (bx + w_cat <= palette_max_x) {
+        const std::string cat_lbl = std::format("[{}]", kPaletteCatLabels[material_palette_category_ % 5u]);
+        if (ui_.button("mg_pal_cat", cat_lbl, bx, bar_y, w_cat, 20.0f, false)) {
+            material_palette_category_ = (material_palette_category_ + 1u) % 5u;
+        }
+        bx += w_cat + gap;
+    }
+
     auto add_quick_node = [&](const char* id, const char* lbl, scene::MaterialNodeKind kind) {
-        if (ui_.button(id, lbl, bx, bar_y, 66.0f, 20.0f) && !locked) {
+        const float text_w = static_cast<float>(std::strlen(lbl)) * 8.0f + 12.0f;
+        const float bw = std::max(compact_bar ? 46.0f : 60.0f, text_w);
+        if (bx + bw > palette_max_x) {
+            return;
+        }
+        if (ui_.button(id, lbl, bx, bar_y, bw, 20.0f) && !locked) {
             scene::MaterialGraph next = material_graph_;
             scene::MaterialNode nn{};
             nn.id = next_node_id();
             nn.kind = kind;
             nn.name = std::string(scene::material_node_kind_name(kind)) + "_" + std::to_string(nn.id);
-            nn.pos = Float2{120.0f + static_cast<float>((nn.id % 5u) * 35u),
-                            80.0f + static_cast<float>((nn.id % 4u) * 35u)};
-            if (kind == scene::MaterialNodeKind::Fresnel) {
-                nn.float_val = 3.0f;
-                nn.float_val2 = 0.05f;
-            } else if (kind == scene::MaterialNodeKind::ConstantColor) {
-                nn.vec4_val = Float4{0.25f, 0.85f, 1.0f, 1.0f};
-            } else if (kind == scene::MaterialNodeKind::NormalMap) {
-                nn.float_val = 1.0f;
+            nn.pos = Float2{110.0f + static_cast<float>((nn.id % 5u) * 35u),
+                            70.0f + static_cast<float>((nn.id % 4u) * 35u)};
+            switch (kind) {
+                case scene::MaterialNodeKind::Fresnel:
+                    nn.float_val = 3.0f; nn.float_val2 = 0.05f; break;
+                case scene::MaterialNodeKind::ConstantColor:
+                case scene::MaterialNodeKind::ColorParam:
+                    nn.vec4_val = Float4{0.25f, 0.85f, 1.0f, 1.0f}; break;
+                case scene::MaterialNodeKind::NormalMap:
+                    nn.float_val = 1.0f; break;
+                case scene::MaterialNodeKind::ValueNoise:
+                case scene::MaterialNodeKind::VoronoiNoise:
+                    nn.float_val = 6.0f; nn.float_val2 = 1.0f; break;
+                case scene::MaterialNodeKind::FbmNoise:
+                    nn.float_val = 4.0f; nn.float_val2 = 2.0f; nn.float_val3 = 0.5f; nn.noise_octaves = 4u; break;
+                case scene::MaterialNodeKind::TriplanarSample:
+                    nn.float_val = 1.0f; nn.float_val2 = 4.0f; break;
+                case scene::MaterialNodeKind::ParallaxBump:
+                    nn.float_val = 0.04f; nn.float_val2 = 2.0f; nn.noise_octaves = 6u; break;
+                case scene::MaterialNodeKind::UvRotator:
+                    nn.vec2_val = Float2{0.5f, 0.5f}; break;
+                case scene::MaterialNodeKind::DepthFade:
+                    nn.float_val = 2.0f; nn.float_val2 = 0.0f; break;
+                case scene::MaterialNodeKind::Smoothstep:
+                    nn.float_val = 0.2f; nn.float_val2 = 0.8f; nn.float_val3 = 0.5f; break;
+                case scene::MaterialNodeKind::Remap:
+                    nn.float_val = 0.0f; nn.float_val2 = 1.0f; nn.vec2_val = Float2{0.0f, 1.0f}; nn.float_val3 = 0.5f; break;
+                case scene::MaterialNodeKind::ScalarParam:
+                    nn.float_val = 0.5f; break;
+                case scene::MaterialNodeKind::Vec3Param:
+                    nn.vec3_val = Float3{0.4f, 0.7f, 1.0f}; break;
+                default:
+                    break;
             }
             next.nodes.push_back(std::move(nn));
             (void)apply_material_graph_edit(next, std::string("Add ") + lbl);
         }
-        bx += 70.0f;
+        bx += bw + gap;
     };
 
-    add_quick_node("mg_add_col", "+Color", scene::MaterialNodeKind::ConstantColor);
-    add_quick_node("mg_add_flt", "+Float", scene::MaterialNodeKind::ConstantFloat);
-    add_quick_node("mg_add_frn", "+Fresnel", scene::MaterialNodeKind::Fresnel);
-    add_quick_node("mg_add_tim", "+Time", scene::MaterialNodeKind::Time);
-    add_quick_node("mg_add_lrp", "+Lerp", scene::MaterialNodeKind::Lerp);
-    add_quick_node("mg_add_mth", "+Math", scene::MaterialNodeKind::Math);
+    switch (material_palette_category_ % 5u) {
+        case 0u:
+            add_quick_node("mg_add_col", "+Color", scene::MaterialNodeKind::ConstantColor);
+            add_quick_node("mg_add_flt", "+Float", scene::MaterialNodeKind::ConstantFloat);
+            add_quick_node("mg_add_frn", "+Fres",  scene::MaterialNodeKind::Fresnel);
+            add_quick_node("mg_add_tex", "+Tex",   scene::MaterialNodeKind::TextureSample);
+            break;
+        case 1u:
+            add_quick_node("mg_add_vn",   "+Noise", scene::MaterialNodeKind::ValueNoise);
+            add_quick_node("mg_add_fbm",  "+FBM",   scene::MaterialNodeKind::FbmNoise);
+            add_quick_node("mg_add_voro", "+Voro",  scene::MaterialNodeKind::VoronoiNoise);
+            add_quick_node("mg_add_trip", "+Trip",  scene::MaterialNodeKind::TriplanarSample);
+            break;
+        case 2u:
+            add_quick_node("mg_add_pan",  "+Pan",   scene::MaterialNodeKind::UvPanner);
+            add_quick_node("mg_add_rot",  "+Rot",   scene::MaterialNodeKind::UvRotator);
+            add_quick_node("mg_add_pom",  "+POM",   scene::MaterialNodeKind::ParallaxBump);
+            add_quick_node("mg_add_wpos", "+WPos",  scene::MaterialNodeKind::WorldPos);
+            break;
+        case 3u:
+            add_quick_node("mg_add_lrp", "+Lerp",   scene::MaterialNodeKind::Lerp);
+            add_quick_node("mg_add_sst", "+Smooth", scene::MaterialNodeKind::Smoothstep);
+            add_quick_node("mg_add_rmp", "+Remap",  scene::MaterialNodeKind::Remap);
+            add_quick_node("mg_add_1mx", "+1-x",    scene::MaterialNodeKind::OneMinus);
+            break;
+        case 4u:
+        default:
+            add_quick_node("mg_add_pf",  "+P.Flt",  scene::MaterialNodeKind::ScalarParam);
+            add_quick_node("mg_add_pv3", "+P.Vec3", scene::MaterialNodeKind::Vec3Param);
+            add_quick_node("mg_add_pco", "+P.Col",  scene::MaterialNodeKind::ColorParam);
+            add_quick_node("mg_add_dfd", "+Depth",  scene::MaterialNodeKind::DepthFade);
+            break;
+    }
 
-    if (ui_.button("mg_del_node", "-Del", bx, bar_y, 48.0f, 20.0f) && !locked &&
+    if (bx + 42.0f <= palette_max_x &&
+        ui_.button("mg_del_node", "-Del", bx, bar_y, 42.0f, 20.0f) && !locked &&
         !material_graph_canvas_.selected_nodes().empty()) {
         scene::MaterialGraph next = material_graph_;
         std::unordered_set<uint32_t> removed_ids;
@@ -5701,17 +6002,37 @@ void EditorApp::build_material_graph_ui() {
         }
     }
 
-    if (!material_graph_path_.empty() && ui_.button("mg_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
-        (void)save_material_graph();
+    float cur_y = bar_y + 24.0f;
+
+    // Compile Diagnostic / Safe Fallback Banner (attributes error directly to offending node + GLSL line!)
+    std::unordered_set<uint32_t> error_node_ids;
+    for (const scene::MaterialCompileDiagnostic& d : last_material_diagnostics_) {
+        if (d.node_id != 0u && d.severity == scene::MaterialDiagnosticSeverity::Error) {
+            error_node_ids.insert(d.node_id);
+        }
     }
-    if (ui_.button("mg_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
-        material_editor_visible_ = false;
-        ui_.end_panel();
-        return;
+    if (!last_material_diagnostics_.empty() || last_material_used_fallback_) {
+        const float bh = 20.0f;
+        ui_.add_rect_filled(px + 8.0f, cur_y, pw - 16.0f, bh, pack_rgba(92, 24, 34, 242));
+        ui_.add_rect_border(px + 8.0f, cur_y, pw - 16.0f, bh, 1.0f, pack_rgba(238, 78, 88, 255));
+        std::string diag_str;
+        if (!last_material_diagnostics_.empty()) {
+            const auto& d0 = last_material_diagnostics_.front();
+            diag_str = std::format("{} | Node #{} ({}) L{}: {}",
+                                   last_material_used_fallback_ ? "FALLBACK" : "DIAG",
+                                   d0.node_id,
+                                   d0.node_name.empty() ? "shader" : d0.node_name,
+                                   d0.glsl_line,
+                                   d0.message);
+        } else {
+            diag_str = "FALLBACK SHADER ACTIVE (hot-reload error recovered safely)";
+        }
+        ui_.add_text(px + 14.0f, cur_y + 5.0f, fit_overlay_label(diag_str, pw - 28.0f),
+                     pack_rgba(255, 215, 215, 255), 1.0f);
+        cur_y += bh + 4.0f;
     }
 
-    // Selected-node live parameter editor strip (undoable via ModifyMaterialGraphCommand)
-    float param_strip_h = 0.0f;
+    // Selected-node live parameter strip (strictly width-clamped, zero overflow)
     if (material_graph_canvas_.selected_nodes().size() == 1u) {
         const uint32_t sel_id = *material_graph_canvas_.selected_nodes().begin();
         size_t sel_idx = material_graph_.nodes.size();
@@ -5722,55 +6043,120 @@ void EditorApp::build_material_graph_ui() {
             }
         }
         if (sel_idx < material_graph_.nodes.size()) {
-            param_strip_h = 26.0f;
-            const float py_bar = bar_y + 24.0f;
+            const float py_bar = cur_y;
             float sx = px + 8.0f;
+            const float strip_max_x = px + pw - 8.0f;
             scene::MaterialGraph next = material_graph_;
             scene::MaterialNode& sn = next.nodes[sel_idx];
             bool param_changed = false;
 
-            ui_.add_text(sx, py_bar + 5.0f,
-                         std::format("{}:", sn.name),
+            const std::string lbl = std::format("{}:", sn.name);
+            const float lbl_w = std::min(112.0f, static_cast<float>(lbl.size()) * 6.5f + 6.0f);
+            ui_.add_text(sx, py_bar + 5.0f, fit_overlay_label(lbl, lbl_w),
                          pack_rgba(220, 230, 248, 255), 0.9f);
-            sx += std::min(120.0f, static_cast<float>(sn.name.size() + 2u) * 7.0f + 6.0f);
+            sx += lbl_w + 4.0f;
 
-            const float sw = 128.0f;
+            auto try_slider = [&](const char* sid, const char* slbl, float w, float& val, float mn, float mx) -> bool {
+                if (sx + w > strip_max_x) return false;
+                const bool ch = ui_.slider_float(sid, slbl, sx, py_bar, w, 20.0f, val, mn, mx);
+                sx += w + 6.0f;
+                return ch;
+            };
+
             switch (sn.kind) {
                 case scene::MaterialNodeKind::ConstantFloat:
-                    param_changed |= ui_.slider_float("mg_p_val", "Val", sx, py_bar, sw, 20.0f, sn.float_val, -4.0f, 4.0f);
+                case scene::MaterialNodeKind::OneMinus:
+                case scene::MaterialNodeKind::Saturate:
+                    param_changed |= try_slider("mg_p_val", "Val", 120.0f, sn.float_val, -4.0f, 4.0f);
                     break;
+                case scene::MaterialNodeKind::ScalarParam: {
+                    const std::string pname = !sn.param_name.empty() ? sn.param_name : sn.name;
+                    float cur_v = sn.float_val;
+                    for (const auto& [k, v] : material_live_param_overrides_) {
+                        if (k == pname) { cur_v = v.x; break; }
+                    }
+                    if (try_slider("mg_p_sp", "Live", 128.0f, cur_v, -4.0f, 4.0f)) {
+                        (void)set_material_param_override(pname, Float4{cur_v, cur_v, cur_v, 1.0f});
+                    }
+                    break;
+                }
                 case scene::MaterialNodeKind::ConstantColor:
-                    param_changed |= ui_.slider_float("mg_p_r", "R", sx, py_bar, 96.0f, 20.0f, sn.vec4_val.x, 0.0f, 1.0f);
-                    param_changed |= ui_.slider_float("mg_p_g", "G", sx + 102.0f, py_bar, 96.0f, 20.0f, sn.vec4_val.y, 0.0f, 1.0f);
-                    param_changed |= ui_.slider_float("mg_p_b", "B", sx + 204.0f, py_bar, 96.0f, 20.0f, sn.vec4_val.z, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_r", "R", 92.0f, sn.vec4_val.x, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_g", "G", 92.0f, sn.vec4_val.y, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_b", "B", 92.0f, sn.vec4_val.z, 0.0f, 1.0f);
                     break;
+                case scene::MaterialNodeKind::ColorParam: {
+                    const std::string pname = !sn.param_name.empty() ? sn.param_name : sn.name;
+                    Float4 cur_v = sn.vec4_val;
+                    for (const auto& [k, v] : material_live_param_overrides_) {
+                        if (k == pname) { cur_v = v; break; }
+                    }
+                    bool ch = false;
+                    ch |= try_slider("mg_p_cr", "R", 92.0f, cur_v.x, 0.0f, 1.0f);
+                    ch |= try_slider("mg_p_cg", "G", 92.0f, cur_v.y, 0.0f, 1.0f);
+                    ch |= try_slider("mg_p_cb", "B", 92.0f, cur_v.z, 0.0f, 1.0f);
+                    if (ch) {
+                        (void)set_material_param_override(pname, cur_v);
+                    }
+                    break;
+                }
                 case scene::MaterialNodeKind::Fresnel:
-                    param_changed |= ui_.slider_float("mg_p_fp", "Pow", sx, py_bar, sw, 20.0f, sn.float_val, 0.25f, 8.0f);
-                    param_changed |= ui_.slider_float("mg_p_fb", "Bias", sx + sw + 6.0f, py_bar, sw, 20.0f, sn.float_val2, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_fp", "Pow", 116.0f, sn.float_val, 0.25f, 8.0f);
+                    param_changed |= try_slider("mg_p_fb", "Bias", 116.0f, sn.float_val2, 0.0f, 1.0f);
                     break;
                 case scene::MaterialNodeKind::UVPan:
-                    param_changed |= ui_.slider_float("mg_p_ux", "SpdX", sx, py_bar, sw, 20.0f, sn.vec2_val.x, -4.0f, 4.0f);
-                    param_changed |= ui_.slider_float("mg_p_uy", "SpdY", sx + sw + 6.0f, py_bar, sw, 20.0f, sn.vec2_val.y, -4.0f, 4.0f);
+                case scene::MaterialNodeKind::UvPanner:
+                    param_changed |= try_slider("mg_p_ux", "SpdX", 116.0f, sn.vec2_val.x, -4.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_uy", "SpdY", 116.0f, sn.vec2_val.y, -4.0f, 4.0f);
+                    break;
+                case scene::MaterialNodeKind::UvRotator:
+                    param_changed |= try_slider("mg_p_ra", "Ang", 116.0f, sn.float_val, -6.28f, 6.28f);
+                    param_changed |= try_slider("mg_p_rs", "Spd", 116.0f, sn.float_val2, -4.0f, 4.0f);
+                    break;
+                case scene::MaterialNodeKind::ValueNoise:
+                case scene::MaterialNodeKind::VoronoiNoise:
+                    param_changed |= try_slider("mg_p_ns", "Scale", 116.0f, sn.float_val, 0.5f, 32.0f);
+                    if (sn.kind == scene::MaterialNodeKind::VoronoiNoise) {
+                        param_changed |= try_slider("mg_p_nj", "Jit", 116.0f, sn.float_val2, 0.0f, 1.0f);
+                    }
+                    break;
+                case scene::MaterialNodeKind::FbmNoise:
+                    param_changed |= try_slider("mg_p_fs", "Scale", 104.0f, sn.float_val, 0.5f, 32.0f);
+                    param_changed |= try_slider("mg_p_fl", "Lac", 104.0f, sn.float_val2, 1.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_fg", "Gain", 104.0f, sn.float_val3, 0.1f, 0.9f);
+                    break;
+                case scene::MaterialNodeKind::TriplanarSample:
+                    param_changed |= try_slider("mg_p_ts", "Scale", 116.0f, sn.float_val, 0.1f, 16.0f);
+                    param_changed |= try_slider("mg_p_tp", "Sharp", 116.0f, sn.float_val2, 0.5f, 16.0f);
+                    break;
+                case scene::MaterialNodeKind::ParallaxBump:
+                    param_changed |= try_slider("mg_p_ph", "HScale", 116.0f, sn.float_val, 0.0f, 0.2f);
+                    param_changed |= try_slider("mg_p_ps", "Str", 116.0f, sn.float_val2, 0.0f, 6.0f);
+                    break;
+                case scene::MaterialNodeKind::Smoothstep:
+                    param_changed |= try_slider("mg_p_e0", "E0", 104.0f, sn.float_val, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_e1", "E1", 104.0f, sn.float_val2, 0.0f, 1.0f);
                     break;
                 case scene::MaterialNodeKind::Lerp:
-                    param_changed |= ui_.slider_float("mg_p_lt", "T", sx, py_bar, sw, 20.0f, sn.float_val3, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_lt", "T", 116.0f, sn.float_val3, 0.0f, 1.0f);
                     break;
                 case scene::MaterialNodeKind::NormalMap:
-                    param_changed |= ui_.slider_float("mg_p_ns", "Str", sx, py_bar, sw, 20.0f, sn.float_val, 0.0f, 3.0f);
+                    param_changed |= try_slider("mg_p_nm", "Str", 116.0f, sn.float_val, 0.0f, 3.0f);
                     break;
                 case scene::MaterialNodeKind::Math:
-                    param_changed |= ui_.slider_float("mg_p_ma", "A", sx, py_bar, 108.0f, 20.0f, sn.float_val, -4.0f, 4.0f);
-                    param_changed |= ui_.slider_float("mg_p_mb", "B", sx + 114.0f, py_bar, 108.0f, 20.0f, sn.float_val2, -4.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_ma", "A", 104.0f, sn.float_val, -4.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_mb", "B", 104.0f, sn.float_val2, -4.0f, 4.0f);
                     break;
                 case scene::MaterialNodeKind::MasterPBR:
-                    param_changed |= ui_.slider_float("mg_p_mr", "Rough", sx, py_bar, 114.0f, 20.0f, sn.master_roughness, 0.045f, 1.0f);
-                    param_changed |= ui_.slider_float("mg_p_mm", "Metal", sx + 120.0f, py_bar, 114.0f, 20.0f, sn.master_metallic, 0.0f, 1.0f);
-                    param_changed |= ui_.slider_float("mg_p_mc", "Coat", sx + 240.0f, py_bar, 114.0f, 20.0f, sn.master_clearcoat, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_mr", "Rough", 98.0f, sn.master_roughness, 0.045f, 1.0f);
+                    param_changed |= try_slider("mg_p_mm", "Metal", 98.0f, sn.master_metallic, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_mc", "Coat", 98.0f, sn.master_clearcoat, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_ma", "Aniso", 98.0f, sn.master_anisotropy, -0.95f, 0.95f);
                     break;
                 case scene::MaterialNodeKind::Custom:
-                    param_changed |= ui_.slider_float("mg_p_ca", "A", sx, py_bar, 108.0f, 20.0f, sn.float_val, -4.0f, 4.0f);
-                    param_changed |= ui_.slider_float("mg_p_cb", "B", sx + 114.0f, py_bar, 108.0f, 20.0f, sn.float_val2, -4.0f, 4.0f);
-                    param_changed |= ui_.slider_float("mg_p_ct", "T", sx + 228.0f, py_bar, 108.0f, 20.0f, sn.float_val3, 0.0f, 1.0f);
+                    param_changed |= try_slider("mg_p_ca", "A", 104.0f, sn.float_val, -4.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_cb", "B", 104.0f, sn.float_val2, -4.0f, 4.0f);
+                    param_changed |= try_slider("mg_p_ct", "T", 104.0f, sn.float_val3, 0.0f, 1.0f);
                     break;
                 default:
                     break;
@@ -5778,6 +6164,7 @@ void EditorApp::build_material_graph_ui() {
             if (param_changed && !locked) {
                 (void)apply_material_graph_edit(next, "Edit Material Parameter");
             }
+            cur_y += 24.0f;
         }
     }
 
@@ -5794,15 +6181,34 @@ void EditorApp::build_material_graph_ui() {
 
     auto header_color = [](scene::MaterialNodeKind k) -> uint32_t {
         switch (k) {
-            case scene::MaterialNodeKind::MasterPBR:     return pack_rgba(150, 56, 68, 255);
-            case scene::MaterialNodeKind::TextureSample: return pack_rgba(158, 92, 42, 255);
+            case scene::MaterialNodeKind::MasterPBR:       return pack_rgba(150, 56, 68, 255);
+            case scene::MaterialNodeKind::TextureSample:
+            case scene::MaterialNodeKind::TriplanarSample:
+            case scene::MaterialNodeKind::ParallaxBump:    return pack_rgba(158, 92, 42, 255);
+            case scene::MaterialNodeKind::ValueNoise:
+            case scene::MaterialNodeKind::FbmNoise:
+            case scene::MaterialNodeKind::VoronoiNoise:    return pack_rgba(46, 134, 92, 255);
             case scene::MaterialNodeKind::Time:
-            case scene::MaterialNodeKind::UVPan:         return pack_rgba(52, 118, 128, 255);
+            case scene::MaterialNodeKind::UVPan:
+            case scene::MaterialNodeKind::UvPanner:
+            case scene::MaterialNodeKind::UvRotator:
+            case scene::MaterialNodeKind::WorldPos:
+            case scene::MaterialNodeKind::WorldNormal:
+            case scene::MaterialNodeKind::ViewDir:
+            case scene::MaterialNodeKind::VertexColor:
+            case scene::MaterialNodeKind::DepthFade:       return pack_rgba(52, 118, 128, 255);
             case scene::MaterialNodeKind::Fresnel:
             case scene::MaterialNodeKind::Lerp:
-            case scene::MaterialNodeKind::Math:          return pack_rgba(78, 86, 152, 255);
-            case scene::MaterialNodeKind::Custom:        return pack_rgba(128, 72, 168, 255);
-            default:                                     return pack_rgba(54, 96, 138, 255);
+            case scene::MaterialNodeKind::Math:
+            case scene::MaterialNodeKind::Smoothstep:
+            case scene::MaterialNodeKind::Remap:
+            case scene::MaterialNodeKind::OneMinus:
+            case scene::MaterialNodeKind::Saturate:        return pack_rgba(78, 86, 152, 255);
+            case scene::MaterialNodeKind::ScalarParam:
+            case scene::MaterialNodeKind::Vec3Param:
+            case scene::MaterialNodeKind::ColorParam:      return pack_rgba(148, 112, 38, 255);
+            case scene::MaterialNodeKind::Custom:          return pack_rgba(128, 72, 168, 255);
+            default:                                       return pack_rgba(54, 96, 138, 255);
         }
     };
 
@@ -5815,6 +6221,13 @@ void EditorApp::build_material_graph_ui() {
         nv.subtitle = std::string(scene::material_node_kind_name(n.kind));
         nv.pos = n.pos;
         nv.header_color = header_color(n.kind);
+        if (error_node_ids.contains(n.id)) {
+            nv.border_color = pack_rgba(255, 68, 74, 255);
+            nv.border_width = 2.5f;
+        } else if (material_solo_node_id_ == n.id) {
+            nv.border_color = pack_rgba(255, 206, 64, 255);
+            nv.border_width = 2.5f;
+        }
         const auto pins = scene::describe_material_node_pins(n.kind, n.math_op);
         for (const scene::MaterialPinDesc& p : pins) {
             NodeGraphPinView pv{};
@@ -5860,9 +6273,207 @@ void EditorApp::build_material_graph_ui() {
         return static_cast<bool>(scene::validate_material_graph(cand));
     };
 
-    const UiRect canvas_rect{px + 6.0f, bar_y + 26.0f + param_strip_h, pw - 12.0f, std::max(80.0f, ph - 58.0f - param_strip_h)};
-    const NodeGraphInteraction inter = material_graph_canvas_.draw_and_update(
-        ui_, runtime_.input(), canvas_rect, node_views, link_views, cbs, locked);
+    const float content_h = std::max(80.0f, (py + ph - 6.0f) - cur_y);
+    const bool show_drawer = material_shader_debug_visible_;
+    const bool side_by_side_drawer = show_drawer && (pw >= 520.0f);
+    const bool full_width_drawer = show_drawer && !side_by_side_drawer;
+    const float drawer_w = side_by_side_drawer ? std::clamp(pw * 0.41f, 220.0f, 380.0f)
+                         : (full_width_drawer ? (pw - 12.0f) : 0.0f);
+    const float canvas_w = side_by_side_drawer ? std::max(180.0f, pw - 18.0f - drawer_w)
+                         : (full_width_drawer ? 0.0f : (pw - 12.0f));
+
+    NodeGraphInteraction inter{};
+    const UiRect canvas_rect{px + 6.0f, cur_y, canvas_w, content_h};
+    if (!full_width_drawer) {
+        inter = material_graph_canvas_.draw_and_update(
+            ui_, runtime_.input(), canvas_rect, node_views, link_views, cbs, locked);
+    }
+
+    // Shader Debug Inspector Drawer (right split when wide, full content view on narrow viewports like 960x600)
+    if (show_drawer) {
+        const float dx = side_by_side_drawer ? (canvas_rect.x + canvas_rect.w + 6.0f) : (px + 6.0f);
+        const float dy = cur_y;
+        const float dw = drawer_w;
+        const float dh = content_h;
+        const float d_bottom = dy + dh - 6.0f;
+
+        ui_.add_rect_filled(dx, dy, dw, dh, pack_rgba(12, 16, 23, 244));
+        ui_.add_rect_border(dx, dy, dw, dh, 1.0f, pack_rgba(58, 86, 124, 255));
+
+        const float ix = dx + 6.0f;
+        const float iw = dw - 12.0f;
+        float ly = dy + 6.0f;
+
+        // Drawer Sub-tabs: [GLSL] [SPIR-V] [Params] + [FC]
+        float tx = ix;
+        if (ui_.button("mg_dbg_t0", "GLSL", tx, ly, 46.0f, 18.0f, material_shader_debug_tab_ == 0u)) {
+            material_shader_debug_tab_ = 0u;
+        }
+        tx += 50.0f;
+        if (ui_.button("mg_dbg_t1", "SPIR-V", tx, ly, 56.0f, 18.0f, material_shader_debug_tab_ == 1u)) {
+            material_shader_debug_tab_ = 1u;
+        }
+        tx += 60.0f;
+        if (ui_.button("mg_dbg_t2", "Params", tx, ly, 56.0f, 18.0f, material_shader_debug_tab_ == 2u)) {
+            material_shader_debug_tab_ = 2u;
+        }
+        if (dx + dw - 34.0f > tx + 60.0f) {
+            if (ui_.button("mg_dbg_fc", "FC", dx + dw - 34.0f, ly, 28.0f, 18.0f, material_solo_false_color_)) {
+                material_solo_false_color_ = !material_solo_false_color_;
+                if (material_solo_node_id_ != 0u) {
+                    (void)compile_and_preview_material_graph(material_graph_);
+                }
+            }
+        }
+        ly += 22.0f;
+
+        // Live SPIR-V Complexity Summary Strip + Heat Gauge Bar
+        const auto& cpx = last_material_complexity_;
+        const std::string cpx_line = std::format(
+            "{} {:.0f}% Ops:{} ALU:{} Tex:{} Br:{}",
+            rhi::shader_complexity_tier_name(cpx.tier),
+            cpx.normalized_heat * 100.0f,
+            cpx.total_instructions,
+            cpx.alu_ops,
+            cpx.texture_fetches,
+            cpx.branch_ops);
+        if (ly + 12.0f <= d_bottom) {
+            ui_.add_text(ix, ly, fit_overlay_label(cpx_line, iw), pack_rgba(170, 228, 255, 255), 1.0f);
+            ly += 13.0f;
+        }
+        if (ly + 8.0f <= d_bottom) {
+            const Float3 hc = rhi::eval_shader_complexity_heatmap(cpx.normalized_heat);
+            const uint32_t hcol = pack_rgba(
+                static_cast<uint8_t>(std::clamp(hc.x, 0.0f, 1.0f) * 255.0f),
+                static_cast<uint8_t>(std::clamp(hc.y, 0.0f, 1.0f) * 255.0f),
+                static_cast<uint8_t>(std::clamp(hc.z, 0.0f, 1.0f) * 255.0f),
+                240u);
+            ui_.add_rect_filled(ix, ly, iw, 6.0f, pack_rgba(24, 30, 42, 255));
+            ui_.add_rect_filled(ix, ly, std::max(3.0f, iw * std::clamp(cpx.normalized_heat, 0.0f, 1.0f)), 6.0f, hcol);
+            ly += 10.0f;
+        }
+
+        if (material_shader_debug_tab_ == 0u) {
+            // Line-Mapped GLSL Source Viewer centered around error line or selected/solo node
+            uint32_t focus_node = material_solo_node_id_;
+            if (focus_node == 0u && material_graph_canvas_.selected_nodes().size() == 1u) {
+                focus_node = *material_graph_canvas_.selected_nodes().begin();
+            }
+            uint32_t start_line = 1u;
+            if (!last_material_diagnostics_.empty() && last_material_diagnostics_.front().glsl_line > 0u) {
+                start_line = (last_material_diagnostics_.front().glsl_line > 3u)
+                    ? (last_material_diagnostics_.front().glsl_line - 3u) : 1u;
+            } else if (focus_node != 0u) {
+                for (const auto& lm : last_compiled_material_.line_map) {
+                    if (lm.node_id == focus_node) {
+                        start_line = (lm.glsl_line_start > 1u) ? (lm.glsl_line_start - 1u) : 1u;
+                        break;
+                    }
+                }
+            } else {
+                // Jump straight to first authored node block in main()
+                for (const auto& lm : last_compiled_material_.line_map) {
+                    if (lm.node_id != 0u) {
+                        start_line = lm.glsl_line_start;
+                        break;
+                    }
+                }
+            }
+
+            const std::string& src = last_compiled_material_.glsl_fragment_source;
+            uint32_t cur_ln = 1u;
+            size_t pos = 0u;
+            while (pos < src.size() && ly + 12.0f <= d_bottom) {
+                size_t eol = src.find('\n', pos);
+                if (eol == std::string::npos) eol = src.size();
+                if (cur_ln >= start_line) {
+                    const std::string_view lsv(src.data() + pos, eol - pos);
+                    const auto* lme = scene::find_material_node_for_glsl_line(last_compiled_material_, cur_ln);
+                    const std::string tag = (lme && lme->node_id != 0u)
+                        ? std::format("L{:03} [N{}] ", cur_ln, lme->node_id)
+                        : std::format("L{:03} [--] ", cur_ln);
+                    uint32_t col = pack_rgba(182, 198, 218, 255);
+                    if (lme && error_node_ids.contains(lme->node_id)) {
+                        col = pack_rgba(255, 118, 120, 255);
+                    } else if (lme && focus_node != 0u && lme->node_id == focus_node) {
+                        col = pack_rgba(128, 238, 255, 255);
+                    } else if (lme && lme->node_id != 0u) {
+                        col = pack_rgba(210, 232, 248, 255);
+                    }
+                    ui_.add_text(ix, ly, fit_overlay_label(tag + std::string(lsv), iw), col, 1.0f);
+                    ly += 12.0f;
+                }
+                pos = (eol < src.size()) ? (eol + 1u) : src.size();
+                ++cur_ln;
+            }
+        } else if (material_shader_debug_tab_ == 1u) {
+            // SPIR-V Complexity Bars + Disassembly Preview
+            auto draw_stat_bar = [&](const char* name, uint32_t count, uint32_t max_ref, uint32_t col) {
+                if (ly + 14.0f > d_bottom) return;
+                const float frac = std::clamp(static_cast<float>(count) / static_cast<float>(std::max(max_ref, 1u)), 0.02f, 1.0f);
+                const float bar_x = ix + 56.0f;
+                const float bar_w = std::max(24.0f, iw - 56.0f);
+                ui_.add_text(ix, ly + 1.0f, std::format("{:<4s}{:>3}", name, count), pack_rgba(205, 220, 238, 255), 1.0f);
+                ui_.add_rect_filled(bar_x, ly + 2.0f, bar_w, 9.0f, pack_rgba(20, 25, 34, 255));
+                ui_.add_rect_filled(bar_x, ly + 2.0f, bar_w * frac, 9.0f, col);
+                ly += 14.0f;
+            };
+            const uint32_t ref_ops = std::max<uint32_t>(cpx.total_instructions, 32u);
+            draw_stat_bar("ALU", cpx.alu_ops, ref_ops, pack_rgba(72, 178, 240, 225));
+            draw_stat_bar("SFU", cpx.sfu_ops, std::max(16u, ref_ops / 3u), pack_rgba(240, 178, 68, 225));
+            draw_stat_bar("TEX", cpx.texture_fetches, 16u, pack_rgba(238, 92, 92, 225));
+            draw_stat_bar("BR",  cpx.branch_ops, 24u, pack_rgba(186, 118, 238, 225));
+            ly += 3.0f;
+
+            size_t pos = 0u;
+            while (pos < last_material_disasm_.size() && ly + 12.0f <= d_bottom) {
+                size_t eol = last_material_disasm_.find('\n', pos);
+                if (eol == std::string::npos) eol = last_material_disasm_.size();
+                const std::string_view lsv(last_material_disasm_.data() + pos, eol - pos);
+                ui_.add_text(ix, ly, fit_overlay_label(std::string(lsv), iw), pack_rgba(168, 208, 198, 255), 1.0f);
+                ly += 12.0f;
+                pos = (eol < last_material_disasm_.size()) ? (eol + 1u) : last_material_disasm_.size();
+            }
+        } else {
+            // Live Parameter Overrides (Zero-Recompile GPU SSBO updates)
+            if (last_compiled_material_.parameter_slots.empty()) {
+                if (ly + 14.0f <= d_bottom) {
+                    ui_.add_text(ix, ly, fit_overlay_label("No ScalarParam/Vec3Param/ColorParam nodes.", iw),
+                                 pack_rgba(165, 180, 200, 255), 1.0f);
+                }
+            } else {
+                if (ly + 14.0f <= d_bottom) {
+                    ui_.add_text(ix, ly, fit_overlay_label("Live GPU Param Overrides (0 recompiles):", iw),
+                                 pack_rgba(145, 242, 188, 255), 1.0f);
+                    ly += 15.0f;
+                }
+                for (const scene::MaterialParameterSlot& ps : last_compiled_material_.parameter_slots) {
+                    if (ly + 22.0f > d_bottom) break;
+                    Float4 cur_v = ps.default_value;
+                    for (const auto& [k, v] : material_live_param_overrides_) {
+                        if (k == ps.name) { cur_v = v; break; }
+                    }
+                    const std::string sid = std::format("mg_dp_{}", ps.slot_index);
+                    if (ps.type == scene::MaterialPinType::Float) {
+                        if (ui_.slider_float(sid, ps.name, ix, ly, iw, 18.0f, cur_v.x, -4.0f, 4.0f)) {
+                            (void)set_material_param_override(ps.name, Float4{cur_v.x, cur_v.x, cur_v.x, 1.0f});
+                        }
+                        ly += 22.0f;
+                    } else {
+                        const float sw = std::max(44.0f, (iw - 8.0f) / 3.0f);
+                        bool ch = false;
+                        ch |= ui_.slider_float(sid + "_x", ps.name + ".x", ix, ly, sw, 18.0f, cur_v.x, 0.0f, 2.0f);
+                        ch |= ui_.slider_float(sid + "_y", "y", ix + sw + 4.0f, ly, sw, 18.0f, cur_v.y, 0.0f, 2.0f);
+                        ch |= ui_.slider_float(sid + "_z", "z", ix + (sw + 4.0f) * 2.0f, ly, sw, 18.0f, cur_v.z, 0.0f, 2.0f);
+                        if (ch) {
+                            (void)set_material_param_override(ps.name, cur_v);
+                        }
+                        ly += 22.0f;
+                    }
+                }
+            }
+        }
+    }
 
     if (!locked) {
         if (inter.nodes_moved && !inter.moved_nodes.empty()) {

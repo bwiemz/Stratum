@@ -712,7 +712,7 @@ void main() {
             vec3 ccol = clamp(k, 0.0, 1.0) * 0.85 + 0.15;
             vec3 L_sun = normalize(-ubo.sun_dir.xyz);
             color = ccol * (0.62 + 0.38 * max(dot(N, L_sun), 0.15));
-        } else {
+        } else if (debug_mode == 10u) {
             vec3 orig = (ddgi.flags_and_counts.x != 0u) ? ddgi.grid_origin_enabled.xyz : ubo.gi_origin.xyz;
             vec3 sp = (ddgi.flags_and_counts.x != 0u)
                 ? max(ddgi.probe_spacing_intensity.xyz, vec3(0.5))
@@ -724,6 +724,9 @@ void main() {
                 ? sample_ddgi_irradiance(in_world_pos, N, V).rgb
                 : mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), 0.5 * N.y + 0.5);
             color = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        } else {
+            vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+            color = vec3(0.68, 0.87, 0.20) * (0.82 + 0.18 * max(dot(N, L_sun), 0.15));
         }
     }
 

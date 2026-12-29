@@ -22,6 +22,7 @@
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
@@ -68,6 +69,9 @@ struct EditorConfig {
     bool auto_step_character_controllers = true;
     bool open_frame_debugger = false;
     bool open_memory_visualizer = false;
+    bool open_material_editor = false;
+    bool open_shader_debug = false;
+    std::filesystem::path open_material_path;
     std::vector<std::filesystem::path> plugin_paths;
 };
 
@@ -367,6 +371,27 @@ public:
     }
     [[nodiscard]] NodeGraphCanvas& material_graph_canvas() noexcept { return material_graph_canvas_; }
     [[nodiscard]] const NodeGraphCanvas& material_graph_canvas() const noexcept { return material_graph_canvas_; }
+
+    // Rank 11 P2 Real-Time Shader Debugging, Solo-Node Preview, Complexity & Safe Hot-Reload Fallback
+    void set_material_shader_debug_visible(bool visible) noexcept { material_shader_debug_visible_ = visible; }
+    [[nodiscard]] bool is_material_shader_debug_visible() const noexcept { return material_shader_debug_visible_; }
+    [[nodiscard]] Status set_material_solo_node(uint32_t node_id, bool false_color = false);
+    [[nodiscard]] uint32_t material_solo_node_id() const noexcept { return material_solo_node_id_; }
+    [[nodiscard]] Status set_material_param_override(std::string_view name, Float4 value);
+    [[nodiscard]] const std::vector<std::pair<std::string, Float4>>& material_param_overrides() const noexcept {
+        return material_live_param_overrides_;
+    }
+    [[nodiscard]] const std::vector<scene::MaterialCompileDiagnostic>& material_compile_diagnostics() const noexcept {
+        return last_material_diagnostics_;
+    }
+    [[nodiscard]] const rhi::ShaderComplexityStats& material_complexity_stats() const noexcept {
+        return last_material_complexity_;
+    }
+    [[nodiscard]] const scene::CompiledMaterialGraph& last_compiled_material_graph() const noexcept {
+        return last_compiled_material_;
+    }
+    [[nodiscard]] bool material_using_fallback() const noexcept { return last_material_used_fallback_; }
+    [[nodiscard]] Status reload_material_graph_from_disk();
 
     // Rank 21 Visual Animation Graph Editor Panel (reusing NodeGraphCanvas; toggleable via [AnimGraph] or API)
     void set_anim_graph_editor_visible(bool visible) noexcept;
@@ -676,7 +701,7 @@ private:
     terrain::TerrainBrushParams terrain_brush_params_{};
     terrain::FoliageBrushParams foliage_brush_params_{};
 
-    // Rank 20 Visual Material Graph Editor state
+    // Rank 20 / Rank 11 P2 Visual Material Graph Editor & Real-Time Shader Debugger state
     bool material_editor_visible_ = false;
     bool material_graph_loaded_ = false;
     scene::MaterialGraph material_graph_{};
@@ -685,6 +710,17 @@ private:
     uint64_t active_material_graph_id_ = 0u;
     NodeGraphCanvas material_graph_canvas_{};
     uint64_t material_drag_merge_token_ = 0u;
+    uint32_t material_palette_category_ = 0u; // 0=Core, 1=Procedural, 2=UV/Geo, 3=Math, 4=Params
+    uint32_t material_solo_node_id_ = 0u;
+    bool material_solo_false_color_ = false;
+    bool material_shader_debug_visible_ = false;
+    uint32_t material_shader_debug_tab_ = 0u; // 0=GLSL+LineMap, 1=SPIR-V/Complexity, 2=Params
+    bool last_material_used_fallback_ = false;
+    scene::CompiledMaterialGraph last_compiled_material_{};
+    std::vector<scene::MaterialCompileDiagnostic> last_material_diagnostics_;
+    rhi::ShaderComplexityStats last_material_complexity_{};
+    std::string last_material_disasm_;
+    std::vector<std::pair<std::string, Float4>> material_live_param_overrides_;
 
     // Rank 21 Visual Animation Graph Editor state (reuses NodeGraphCanvas)
     bool anim_graph_editor_visible_ = false;

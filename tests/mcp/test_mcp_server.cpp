@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 25 tools exist!
+        // 2. tools/list -> assert all 27 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 25u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 27u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -786,6 +786,42 @@ scene "Rank10Arena" {
                                         parse_ok(R"({"label":"check","diff_against":"b0","include_gpu":false})"));
             STRATUM_EXPECT_TRUE(ms1.find("diff") && ms1.find("diff")->is_object());
             STRATUM_EXPECT_EQ(ms1.find("diff_against")->string_val, std::string("b0"));
+
+            // 13d. Rank 11 material.inspect + material.debug over live stdio MCP!
+            const std::string v2_src = R"stmat(
+material "McpLiveV2" {
+  version: 2
+  node 1 "TintParam" { kind: ColorParam, pos: [40, 40], color: [0.2, 0.85, 1.0, 1.0], param_name: "TintColor" }
+  node 2 "Noise" { kind: FbmNoise, pos: [40, 160], scale: 5.0, lacunarity: 2.0, gain: 0.5, octaves: 4 }
+  node 3 "Smooth" { kind: Smoothstep, pos: [220, 160], edge0: 0.2, edge1: 0.8 }
+  node 4 "Master" { kind: MasterPBR, pos: [440, 100], clearcoat: 0.75, anisotropy: 0.4 }
+  link 1.rgb -> 4.BaseColor
+  link 2.value -> 3.x
+  link 3.out -> 4.Roughness
+}
+)stmat";
+            JsonValue mi_args = JsonValue::make_object();
+            mi_args.set("source", v2_src);
+            auto mi_r = client.call_tool(id++, "material.inspect", std::move(mi_args));
+            STRATUM_EXPECT_TRUE(mi_r.find("valid") && mi_r.find("valid")->bool_val);
+            STRATUM_EXPECT_EQ(mi_r.find("node_count")->number_val, 4.0);
+            STRATUM_EXPECT_EQ(mi_r.find("parameter_slots")->array_val.size(), 1u);
+
+            JsonValue md_args = JsonValue::make_object();
+            md_args.set("source", v2_src);
+            md_args.set("solo_node", "Noise");
+            md_args.set("false_color", true);
+            md_args.set("include_disasm", true);
+            md_args.set("cross_target", "hlsl");
+            auto md_r = client.call_tool(id++, "material.debug", std::move(md_args));
+            STRATUM_EXPECT_TRUE(md_r.find("valid") && md_r.find("valid")->bool_val);
+            STRATUM_EXPECT_EQ(md_r.find("solo_node_id")->number_val, 2.0);
+            STRATUM_EXPECT_TRUE(md_r.find("line_map") && md_r.find("line_map")->array_val.size() >= 4u);
+            if (md_r.find("spirv_compiled") && md_r.find("spirv_compiled")->bool_val) {
+                STRATUM_EXPECT_TRUE(md_r.find("complexity") && md_r.find("complexity")->is_object());
+                STRATUM_EXPECT_TRUE(md_r.find("disassembly") && !md_r.find("disassembly")->string_val.empty());
+                STRATUM_EXPECT_TRUE(md_r.find("cross_compiled") && md_r.find("cross_compiled")->find("hlsl_sm6") != nullptr);
+            }
         }
 
         // 14. Stop Play mode (Rank 5 isolation) + scene.rollback restore + project.package (Rank 3)!
@@ -851,7 +887,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 25u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 27u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({

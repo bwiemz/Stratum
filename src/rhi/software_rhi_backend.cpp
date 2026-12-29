@@ -1,4 +1,5 @@
 #include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
@@ -758,6 +759,11 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                         const float vz = std::max(length(sc.cam_pos - wpos), 0.1f);
                         const float d = std::clamp(1.0f - std::log2(vz / 0.1f) / std::log2(200.0f / 0.1f), 0.0f, 1.0f);
                         dbg = Vec3(d);
+                    } else if (debug_view_mode_ == DebugViewMode::ShaderComplexity) {
+                        const float heat = std::clamp(0.24f + 0.12f * (mat_metal > 0.01f ? 1.0f : 0.0f) +
+                                                      0.10f * (mat_rough < 0.35f ? 1.0f : 0.0f), 0.0f, 1.0f);
+                        const float shade = 0.85f + 0.15f * std::max(dot(N, sun_l), 0.0f);
+                        dbg = Vec3(eval_shader_complexity_heatmap(heat)) * shade;
                     }
                     if (write_depth) {
                         drow[px] = depth;

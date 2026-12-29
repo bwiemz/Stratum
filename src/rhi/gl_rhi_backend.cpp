@@ -207,6 +207,24 @@ void main() {
             float vz = max(length(u_cam_pos - v_world_pos), 0.1);
             float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
             dbg = vec3(d);
+        } else if (u_debug_view_mode == 11) {
+            float t = clamp(0.32 + (u_use_albedo_tex != 0 ? 0.08 : 0.0)
+                            + float(u_point_count + u_spot_count) * 0.05
+                            + (u_alpha_mode == 1 ? 0.08 : 0.0), 0.0, 1.0);
+            vec3 c0 = vec3(0.06, 0.22, 0.88);
+            vec3 c1 = vec3(0.04, 0.78, 0.86);
+            vec3 c2 = vec3(0.18, 0.86, 0.28);
+            vec3 c3 = vec3(0.98, 0.88, 0.14);
+            vec3 c4 = vec3(0.98, 0.24, 0.08);
+            vec3 c5 = vec3(1.00, 0.96, 0.94);
+            vec3 heat = c5;
+            if (t < 0.20)      heat = mix(c0, c1, t / 0.20);
+            else if (t < 0.42) heat = mix(c1, c2, (t - 0.20) / 0.22);
+            else if (t < 0.65) heat = mix(c2, c3, (t - 0.42) / 0.23);
+            else if (t < 0.86) heat = mix(c3, c4, (t - 0.65) / 0.21);
+            else               heat = mix(c4, c5, (t - 0.86) / 0.14);
+            vec3 L_dbg = normalize(-u_sun_dir_int.xyz);
+            dbg = heat * (0.82 + 0.18 * max(dot(N, L_dbg), 0.15));
         } else {
             dbg = N * 0.5 + 0.5;
         }
@@ -320,11 +338,25 @@ const float PI = 3.14159265359;
 void main() {
     vec3 N = normalize(v_world_normal);
     if (u_debug_view_mode != 0) {
-        vec3 dbg = (u_debug_view_mode == 2) ? (N * 0.5 + 0.5)
-                 : (u_debug_view_mode == 3) ? vec3(v_rm.x)
-                 : (u_debug_view_mode == 4) ? mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), v_rm.y)
-                 : (u_debug_view_mode == 5) ? pow(clamp(v_albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2))
-                 : (N * 0.5 + 0.5);
+        vec3 dbg = vec3(1.0);
+        if (u_debug_view_mode == 2) {
+            dbg = N * 0.5 + 0.5;
+        } else if (u_debug_view_mode == 3) {
+            dbg = vec3(v_rm.x);
+        } else if (u_debug_view_mode == 4) {
+            dbg = mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), v_rm.y);
+        } else if (u_debug_view_mode == 5) {
+            dbg = pow(clamp(v_albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        } else if (u_debug_view_mode == 11) {
+            float t = 0.44;
+            vec3 c2 = vec3(0.18, 0.86, 0.28);
+            vec3 c3 = vec3(0.98, 0.88, 0.14);
+            vec3 heat = mix(c2, c3, (t - 0.42) / 0.23);
+            vec3 L_dbg = normalize(-u_sun_dir_int.xyz);
+            dbg = heat * (0.82 + 0.18 * max(dot(N, L_dbg), 0.15));
+        } else {
+            dbg = N * 0.5 + 0.5;
+        }
         out_hdr = vec4(dbg, 1.0);
         return;
     }

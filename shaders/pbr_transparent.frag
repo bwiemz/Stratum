@@ -354,7 +354,7 @@ void main() {
             vec3 k = abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
             vec3 ccol = clamp(k, 0.0, 1.0) * 0.85 + 0.15;
             dbg_col = ccol * (0.62 + 0.38 * max(dot(N, L_sun), 0.15));
-        } else {
+        } else if (debug_mode == 10u) {
             float sp = max(ubo.gi_origin.w, 1.5);
             vec3 cell_f = abs(fract((in_world_pos - ubo.gi_origin.xyz) / sp + 0.5) - 0.5);
             float grid_line = 1.0 - smoothstep(0.02, 0.06, min(min(cell_f.x, cell_f.y), cell_f.z));
@@ -362,6 +362,22 @@ void main() {
             float hemi = 0.5 * N.y + 0.5;
             vec3 irr = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
             dbg_col = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        } else {
+            float t = clamp(float((mat.flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
+            vec3 c0 = vec3(0.06, 0.22, 0.88);
+            vec3 c1 = vec3(0.04, 0.78, 0.86);
+            vec3 c2 = vec3(0.18, 0.86, 0.28);
+            vec3 c3 = vec3(0.98, 0.88, 0.14);
+            vec3 c4 = vec3(0.98, 0.24, 0.08);
+            vec3 c5 = vec3(1.00, 0.96, 0.94);
+            vec3 heat = c5;
+            if (t < 0.20)      heat = mix(c0, c1, t / 0.20);
+            else if (t < 0.42) heat = mix(c1, c2, (t - 0.20) / 0.22);
+            else if (t < 0.65) heat = mix(c2, c3, (t - 0.42) / 0.23);
+            else if (t < 0.86) heat = mix(c3, c4, (t - 0.65) / 0.21);
+            else               heat = mix(c4, c5, (t - 0.86) / 0.14);
+            dbg_col = heat * (0.82 + 0.18 * max(dot(N, L_sun), 0.15));
+            dbg_alpha = max(alpha, 0.65);
         }
         out_hdr_color = vec4(dbg_col, dbg_alpha);
         return;

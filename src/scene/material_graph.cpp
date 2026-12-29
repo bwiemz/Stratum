@@ -110,6 +110,148 @@ uint64_t hash_str(uint64_t seed, std::string_view sv) noexcept {
     return h;
 }
 
+// Pure-CPU procedural noise mirrors matching emitted GLSL helpers for deterministic CPU baking
+float cpu_fract(float x) noexcept {
+    return x - std::floor(x);
+}
+
+float cpu_hash21(Float2 p) noexcept {
+    Float3 p3{cpu_fract(p.x * 0.1031f), cpu_fract(p.y * 0.1031f), cpu_fract(p.x * 0.1031f)};
+    const float d = p3.x * (p3.y + 33.33f) + p3.y * (p3.z + 33.33f) + p3.z * (p3.x + 33.33f);
+    p3.x += d;
+    p3.y += d;
+    p3.z += d;
+    return cpu_fract((p3.x + p3.y) * p3.z);
+}
+
+Float2 cpu_hash22(Float2 p) noexcept {
+    Float3 p3{cpu_fract(p.x * 0.1031f), cpu_fract(p.y * 0.1030f), cpu_fract(p.x * 0.0973f)};
+    const float d = p3.x * (p3.y + 33.33f) + p3.y * (p3.z + 33.33f) + p3.z * (p3.x + 33.33f);
+    p3.x += d;
+    p3.y += d;
+    p3.z += d;
+    return Float2{cpu_fract((p3.x + p3.y) * p3.z), cpu_fract((p3.x + p3.z) * p3.y)};
+}
+
+float cpu_value_noise(Float2 p) noexcept {
+    const float ix = std::floor(p.x);
+    const float iy = std::floor(p.y);
+    const float fx = p.x - ix;
+    const float fy = p.y - iy;
+    const float ux = fx * fx * (3.0f - 2.0f * fx);
+    const float uy = fy * fy * (3.0f - 2.0f * fy);
+    const float a = cpu_hash21(Float2{ix, iy});
+    const float b = cpu_hash21(Float2{ix + 1.0f, iy});
+    const float c = cpu_hash21(Float2{ix, iy + 1.0f});
+    const float d = cpu_hash21(Float2{ix + 1.0f, iy + 1.0f});
+    const float ab = a + (b - a) * ux;
+    const float cd = c + (d - c) * ux;
+    return ab + (cd - ab) * uy;
+}
+
+float cpu_fbm_noise(Float2 p, uint32_t octaves, float lacunarity, float gain) noexcept {
+    const uint32_t oct = std::clamp(octaves, 1u, 8u);
+    float sum = 0.0f;
+    float amp = 0.5f;
+    float norm = 0.0f;
+    float freq = 1.0f;
+    for (uint32_t i = 0u; i < oct; ++i) {
+        sum += amp * cpu_value_noise(Float2{p.x * freq, p.y * freq});
+        norm += amp;
+        freq *= lacunarity;
+        amp *= gain;
+    }
+    return (norm > 1e-5f) ? (sum / norm) : 0.0f;
+}
+
+Float3 cpu_voronoi_noise(Float2 p, float jitter) noexcept {
+    const float nx = std::floor(p.x);
+    const float ny = std::floor(p.y);
+    const float fx = p.x - nx;
+    const float fy = p.y - ny;
+    const float jcl = std::clamp(jitter, 0.0f, 1.0f);
+    float md1 = 8.0f;
+    float md2 = 8.0f;
+    float cid = 0.0f;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            const float gx = static_cast<float>(i);
+            const float gy = static_cast<float>(j);
+            const Float2 o = cpu_hash22(Float2{nx + gx, ny + gy});
+            const float rx = gx + o.x * jcl - fx;
+            const float ry = gy + o.y * jcl - fy;
+            const float d = rx * rx + ry * ry;
+            if (d < md1) {
+                md2 = md1;
+                md1 = d;
+                cid = cpu_hash21(Float2{nx + gx, ny + gy});
+            } else if (d < md2) {
+                md2 = d;
+            }
+        }
+    }
+    const float f1 = std::sqrt(std::max(md1, 0.0f));
+    const float f2 = std::sqrt(std::max(md2, 0.0f));
+    return Float3{f1, cid, std::max(f2 - f1, 0.0f)};
+}
+
+std::string_view canonical_input_pin_name(MaterialNodeKind kind, std::string_view pin_name) noexcept {
+    if (kind == MaterialNodeKind::MasterPBR && pin_name == "Subsurface") {
+        return "SubsurfaceWeight";
+    }
+    return pin_name;
+}
+
+bool is_parameter_node(const MaterialNode& n) noexcept {
+    if (n.kind == MaterialNodeKind::ScalarParam ||
+        n.kind == MaterialNodeKind::Vec3Param ||
+        n.kind == MaterialNodeKind::ColorParam) {
+        return true;
+    }
+    if ((n.kind == MaterialNodeKind::ConstantFloat ||
+         n.kind == MaterialNodeKind::ConstantVec3 ||
+         n.kind == MaterialNodeKind::ConstantColor) &&
+        !n.param_name.empty()) {
+        return true;
+    }
+    return false;
+}
+
+std::string resolved_param_name(const MaterialNode& n) {
+    return !n.param_name.empty() ? n.param_name : n.name;
+}
+
+MaterialPinType parameter_node_pin_type(const MaterialNode& n) noexcept {
+    if (n.kind == MaterialNodeKind::ScalarParam || n.kind == MaterialNodeKind::ConstantFloat) {
+        return MaterialPinType::Float;
+    }
+    if (n.kind == MaterialNodeKind::Vec3Param || n.kind == MaterialNodeKind::ConstantVec3) {
+        return MaterialPinType::Vec3;
+    }
+    return MaterialPinType::Vec4;
+}
+
+// Sanitizes arbitrary user text for single-line GLSL `//` comments so it can NEVER
+// inject newlines, control bytes, or trailing backslashes (GLSL line-splicing).
+std::string sanitize_glsl_comment(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (unsigned char c : sv) {
+        if (c < 0x20u || c >= 0x7Fu || c == '\\') {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+bool node_uses_texture_slot(MaterialNodeKind kind) noexcept {
+    return kind == MaterialNodeKind::TextureSample ||
+           kind == MaterialNodeKind::TriplanarSample ||
+           kind == MaterialNodeKind::ParallaxBump;
+}
+
 // --- Minimal deterministic lexer for .stmat text DSL ---
 
 struct StmatLexer {
@@ -342,9 +484,11 @@ struct StmatLexer {
 bool find_pin(const std::vector<MaterialPinDesc>& pins,
               std::string_view pin_name,
               bool want_output,
-              MaterialPinDesc& out) noexcept {
+              MaterialPinDesc& out,
+              MaterialNodeKind kind = MaterialNodeKind::ConstantFloat) noexcept {
+    const std::string_view lookup = want_output ? pin_name : canonical_input_pin_name(kind, pin_name);
     for (const MaterialPinDesc& p : pins) {
-        if (p.is_output == want_output && p.name == pin_name) {
+        if (p.is_output == want_output && p.name == lookup) {
             out = p;
             return true;
         }
@@ -356,7 +500,21 @@ bool is_vec_like(MaterialPinType t) noexcept {
     return t == MaterialPinType::Vec3 || t == MaterialPinType::Vec4;
 }
 
-bool is_poly_math_or_lerp_input(const MaterialNode& node, std::string_view pin_name) noexcept {
+bool is_poly_node(const MaterialNode& node) noexcept {
+    if (node.kind == MaterialNodeKind::Lerp ||
+        node.kind == MaterialNodeKind::Smoothstep ||
+        node.kind == MaterialNodeKind::Remap ||
+        node.kind == MaterialNodeKind::OneMinus ||
+        node.kind == MaterialNodeKind::Saturate) {
+        return true;
+    }
+    if (node.kind == MaterialNodeKind::Math) {
+        return node.math_op != MaterialMathOp::Dot && node.math_op != MaterialMathOp::Normalize;
+    }
+    return false;
+}
+
+bool is_poly_input(const MaterialNode& node, std::string_view pin_name) noexcept {
     if (node.kind == MaterialNodeKind::Lerp) {
         return pin_name == "a" || pin_name == "b";
     }
@@ -366,6 +524,16 @@ bool is_poly_math_or_lerp_input(const MaterialNode& node, std::string_view pin_n
         }
         return pin_name == "a" || pin_name == "b" || pin_name == "c";
     }
+    if (node.kind == MaterialNodeKind::Smoothstep) {
+        return pin_name == "x" || pin_name == "edge0" || pin_name == "edge1";
+    }
+    if (node.kind == MaterialNodeKind::Remap) {
+        return pin_name == "x" || pin_name == "in_min" || pin_name == "in_max" ||
+               pin_name == "out_min" || pin_name == "out_max";
+    }
+    if (node.kind == MaterialNodeKind::OneMinus || node.kind == MaterialNodeKind::Saturate) {
+        return pin_name == "x";
+    }
     return false;
 }
 
@@ -373,7 +541,7 @@ struct AnalyzedGraph {
     std::unordered_map<uint32_t, const MaterialNode*> node_by_id;
     std::vector<uint32_t> topo_order;
     std::unordered_map<uint32_t, std::unordered_map<std::string, const MaterialLink*>> incoming;
-    std::unordered_map<uint32_t, MaterialPinType> inferred_output_type; // for Math/Lerp 'out'
+    std::unordered_map<uint32_t, MaterialPinType> inferred_output_type; // for polymorphic 'out'
     uint32_t master_node_id = 0;
 };
 
@@ -414,6 +582,7 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
     out.node_by_id.reserve(graph.nodes.size());
 
     uint32_t master_count = 0u;
+    std::unordered_map<std::string, MaterialPinType> param_types;
     for (const MaterialNode& n : graph.nodes) {
         if (n.id == 0u) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "MaterialNode id must be non-zero"));
@@ -437,7 +606,9 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
             !std::isfinite(n.master_ao) || !is_finite_f3(n.master_emissive) ||
             !std::isfinite(n.master_clearcoat) || !std::isfinite(n.master_clearcoat_roughness) ||
             !std::isfinite(n.master_sheen) || !is_finite_f3(n.master_sheen_color) ||
+            !std::isfinite(n.master_sheen_roughness) ||
             !std::isfinite(n.master_subsurface) || !is_finite_f3(n.master_subsurface_color) ||
+            !std::isfinite(n.master_anisotropy) ||
             !std::isfinite(n.master_opacity)) {
             return std::unexpected(make_error(
                 ErrorCode::ValidationError,
@@ -447,6 +618,17 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
             return std::unexpected(make_error(
                 ErrorCode::ValidationError,
                 std::format("Custom MaterialNode '{}' requires non-empty custom_type", n.name)));
+        }
+        if (is_parameter_node(n)) {
+            const std::string pname = resolved_param_name(n);
+            const MaterialPinType ptype = parameter_node_pin_type(n);
+            auto [pit, inserted] = param_types.emplace(pname, ptype);
+            if (!inserted && pit->second != ptype) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("Conflicting parameter types for shared parameter name '{}' ({} vs {})",
+                                pname, material_pin_type_name(pit->second), material_pin_type_name(ptype))));
+            }
         }
         if (n.kind == MaterialNodeKind::MasterPBR) {
             ++master_count;
@@ -489,19 +671,20 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
 
         MaterialPinDesc fp{};
         MaterialPinDesc tp{};
-        if (!find_pin(from_pins, lk.from_pin, true, fp)) {
+        if (!find_pin(from_pins, lk.from_pin, true, fp, fn.kind)) {
             return std::unexpected(make_error(
                 ErrorCode::ValidationError,
                 std::format("Unknown output pin '{}.{}'", fn.name, lk.from_pin)));
         }
-        if (!find_pin(to_pins, lk.to_pin, false, tp)) {
+        if (!find_pin(to_pins, lk.to_pin, false, tp, tn.kind)) {
             return std::unexpected(make_error(
                 ErrorCode::ValidationError,
                 std::format("Unknown input pin '{}.{}'", tn.name, lk.to_pin)));
         }
 
+        const std::string canon_to = std::string(canonical_input_pin_name(tn.kind, lk.to_pin));
         auto& node_in = out.incoming[lk.to_node];
-        if (!node_in.emplace(lk.to_pin, &lk).second) {
+        if (!node_in.emplace(canon_to, &lk).second) {
             return std::unexpected(make_error(
                 ErrorCode::ValidationError,
                 std::format("Duplicate link into input pin '{}.{}'", tn.name, lk.to_pin)));
@@ -544,13 +727,9 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
             "MaterialGraph contains a cycle"));
     }
 
-    // Type-check every link in topological order so polymorphic Math/Lerp output types are exact
+    // Type-check every link in topological order so polymorphic output types are exact
     auto effective_output_type = [&](const MaterialNode& fn, std::string_view pin_name) -> MaterialPinType {
-        if ((fn.kind == MaterialNodeKind::Math &&
-             fn.math_op != MaterialMathOp::Dot &&
-             fn.math_op != MaterialMathOp::Normalize &&
-             pin_name == "out") ||
-            (fn.kind == MaterialNodeKind::Lerp && pin_name == "out")) {
+        if (is_poly_node(fn) && pin_name == "out") {
             auto it = out.inferred_output_type.find(fn.id);
             if (it != out.inferred_output_type.end()) {
                 return it->second;
@@ -558,7 +737,7 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
         }
         const auto pins = describe_material_node_pins(fn.kind, fn.math_op);
         MaterialPinDesc d{};
-        (void)find_pin(pins, pin_name, true, d);
+        (void)find_pin(pins, pin_name, true, d, fn.kind);
         return d.type;
     };
 
@@ -574,10 +753,10 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
                 const MaterialPinType src_type = effective_output_type(fn, lk->from_pin);
 
                 MaterialPinDesc dst_desc{};
-                (void)find_pin(to_pins, pin_name, false, dst_desc);
+                (void)find_pin(to_pins, pin_name, false, dst_desc, tn.kind);
 
-                if (is_poly_math_or_lerp_input(tn, pin_name)) {
-                    // Polymorphic Math/Lerp accepts Float, Vec3, or Vec4 (rejecting Vec2 & Texture2D)
+                if (is_poly_input(tn, pin_name)) {
+                    // Polymorphic inputs accept Float, Vec3, or Vec4 (rejecting Vec2 & Texture2D)
                     if (src_type != MaterialPinType::Float &&
                         src_type != MaterialPinType::Vec3 &&
                         src_type != MaterialPinType::Vec4) {
@@ -604,10 +783,7 @@ Result<AnalyzedGraph> analyze_and_validate(const MaterialGraph& graph) {
             }
         }
 
-        if ((tn.kind == MaterialNodeKind::Math &&
-             tn.math_op != MaterialMathOp::Dot &&
-             tn.math_op != MaterialMathOp::Normalize) ||
-            tn.kind == MaterialNodeKind::Lerp) {
+        if (is_poly_node(tn)) {
             out.inferred_output_type[nid] = poly_promoted_vec3
                 ? MaterialPinType::Vec3
                 : MaterialPinType::Float;
@@ -689,6 +865,44 @@ JsonValue to_json_f4(Float4 v) {
     return a;
 }
 
+// --- Line-tracked GLSL builder for exact provenance ---
+
+struct GlslLineBuilder {
+    std::string source;
+    uint32_t current_line = 1u;
+    std::vector<MaterialLineMapEntry> line_map;
+
+    void append_block(std::string_view text,
+                      uint32_t node_id,
+                      std::string_view node_name,
+                      std::string_view section) {
+        if (text.empty()) {
+            return;
+        }
+        const uint32_t start_line = current_line;
+        source.append(text);
+        uint32_t newlines = 0u;
+        for (char c : text) {
+            if (c == '\n') {
+                ++newlines;
+            }
+        }
+        if (text.back() != '\n') {
+            source.push_back('\n');
+            ++newlines;
+        }
+        const uint32_t end_line = start_line + (newlines > 0u ? (newlines - 1u) : 0u);
+        current_line = end_line + 1u;
+        line_map.push_back(MaterialLineMapEntry{
+            start_line,
+            end_line,
+            node_id,
+            std::string(node_name),
+            std::string(section),
+        });
+    }
+};
+
 // --- GLSL 460 template preamble & lighting footer matching shaders/pbr_nextgen.frag ---
 
 constexpr const char* kGlslPreambleBindless = R"GLSL(#version 460
@@ -717,6 +931,7 @@ constexpr const char* kGlslOutputsSingle = R"GLSL(layout(location = 0) out vec4 
 
 constexpr const char* kGlslBindingsAndBrdf = R"GLSL(const uint kMaxCascades = 4u;
 const uint kMaxLocalShadowSlots = 16u;
+const uint kMaterialParamStride = 16u;
 const float PI = 3.14159265359;
 
 struct GpuMaterialData {
@@ -817,6 +1032,10 @@ layout(set = 0, binding = 13) uniform samplerCube ibl_irradiance;
 layout(set = 0, binding = 14) uniform samplerCube ibl_prefilter;
 layout(set = 0, binding = 15) uniform sampler2D ibl_brdf_lut;
 
+layout(std430, set = 0, binding = 25) readonly buffer MaterialParamBuffer {
+    vec4 mat_params[];
+};
+
 layout(set = 1, binding = 0) uniform sampler2D bindless_textures[1024];
 
 float distribution_ggx(vec3 N, vec3 H, float roughness) {
@@ -826,6 +1045,17 @@ float distribution_ggx(vec3 N, vec3 H, float roughness) {
     float NdotH2 = NdotH * NdotH;
     float denom = (NdotH2 * (a2 - 1.0) + 1.0);
     return a2 / max(PI * denom * denom, 1e-5);
+}
+
+float distribution_ggx_aniso(vec3 N, vec3 T, vec3 B, vec3 H, float roughness, float anisotropy) {
+    float a = roughness * roughness;
+    float at = max(a * (1.0 + anisotropy), 0.002);
+    float ab = max(a * (1.0 - anisotropy), 0.002);
+    float NdotH = max(dot(N, H), 0.0);
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float term = (TdotH * TdotH) / (at * at) + (BdotH * BdotH) / (ab * ab) + NdotH * NdotH;
+    return 1.0 / max(PI * at * ab * term * term, 1e-5);
 }
 
 float geometry_schlick_ggx(float NdotV, float roughness) {
@@ -857,11 +1087,12 @@ float visibility_ashikhmin(float NdotV, float NdotL) {
     return 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 0.001);
 }
 
-vec3 eval_pbr_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance,
+vec3 eval_pbr_brdf(vec3 N, vec3 T, vec3 B, vec3 V, vec3 L, vec3 radiance,
                    vec3 albedo, float metallic, float roughness,
                    float clearcoat, float clearcoat_roughness,
-                   float sheen, vec3 sheen_color,
-                   float subsurface, vec3 subsurface_color) {
+                   float sheen, vec3 sheen_color, float sheen_roughness,
+                   float subsurface, vec3 subsurface_color,
+                   float anisotropy) {
     float NdotV = max(dot(N, V), 0.001);
     float NdotL = max(dot(N, L), 0.0);
     vec3 H_raw = V + L;
@@ -873,7 +1104,9 @@ vec3 eval_pbr_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance,
     vec3 contrib = vec3(0.0);
     if (NdotL > 0.0) {
         vec3 F0 = mix(vec3(0.04), albedo, metallic);
-        float NDF = distribution_ggx(N, H, roughness);
+        float NDF = (abs(anisotropy) > 0.001)
+            ? distribution_ggx_aniso(N, T, B, H, roughness, clamp(anisotropy, -0.95, 0.95))
+            : distribution_ggx(N, H, roughness);
         float G = geometry_smith(N, V, L, roughness);
         vec3 F = fresnel_schlick(VdotH, F0);
         vec3 base_spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
@@ -882,7 +1115,8 @@ vec3 eval_pbr_brdf(vec3 N, vec3 V, vec3 L, vec3 radiance,
 
         vec3 sheen_lobe = vec3(0.0);
         if (sheen > 0.001) {
-            float Ds = distribution_charlie(max(roughness, 0.2), NdotH);
+            float sr = (sheen_roughness >= 0.0) ? clamp(sheen_roughness, 0.04, 1.0) : max(roughness, 0.2);
+            float Ds = distribution_charlie(sr, NdotH);
             float Vs = visibility_ashikhmin(NdotV, NdotL);
             sheen_lobe = sheen * sheen_color * Ds * Vs;
             base_diff *= (1.0 - 0.35 * sheen);
@@ -1034,6 +1268,90 @@ float eval_height_fog(vec3 cam_pos, vec3 world_pos) {
 
 )GLSL";
 
+constexpr const char* kGlslProceduralNoiseHelpers = R"GLSL(float mg_hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 mg_hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float mg_value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = mg_hash21(i);
+    float b = mg_hash21(i + vec2(1.0, 0.0));
+    float c = mg_hash21(i + vec2(0.0, 1.0));
+    float d = mg_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float mg_fbm_noise(vec2 p, int octaves, float lacunarity, float gain) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    float freq = 1.0;
+    for (int i = 0; i < 8; ++i) {
+        if (i >= octaves) break;
+        sum += amp * mg_value_noise(p * freq);
+        norm += amp;
+        freq *= lacunarity;
+        amp *= gain;
+    }
+    return (norm > 1e-5) ? (sum / norm) : 0.0;
+}
+
+vec3 mg_voronoi_noise(vec2 p, float jitter) {
+    vec2 n = floor(p);
+    vec2 f = fract(p);
+    float md1 = 8.0;
+    float md2 = 8.0;
+    float cid = 0.0;
+    float jcl = clamp(jitter, 0.0, 1.0);
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec2 g = vec2(float(i), float(j));
+            vec2 o = mg_hash22(n + g) * jcl;
+            vec2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < md1) {
+                md2 = md1;
+                md1 = d;
+                cid = mg_hash21(n + g);
+            } else if (d < md2) {
+                md2 = d;
+            }
+        }
+    }
+    float f1 = sqrt(max(md1, 0.0));
+    float f2 = sqrt(max(md2, 0.0));
+    return vec3(f1, cid, max(f2 - f1, 0.0));
+}
+
+)GLSL";
+
+constexpr const char* kGlslFalseColorHelper = R"GLSL(vec3 mg_false_color(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.06, 0.22, 0.88);
+    vec3 c1 = vec3(0.04, 0.78, 0.86);
+    vec3 c2 = vec3(0.18, 0.86, 0.28);
+    vec3 c3 = vec3(0.98, 0.88, 0.14);
+    vec3 c4 = vec3(0.98, 0.24, 0.08);
+    vec3 c5 = vec3(1.00, 0.96, 0.94);
+    if (t < 0.20) return mix(c0, c1, t / 0.20);
+    if (t < 0.42) return mix(c1, c2, (t - 0.20) / 0.22);
+    if (t < 0.65) return mix(c2, c3, (t - 0.42) / 0.23);
+    if (t < 0.86) return mix(c3, c4, (t - 0.65) / 0.21);
+    return mix(c4, c5, (t - 0.86) / 0.14);
+}
+
+)GLSL";
+
 constexpr const char* kGlslLightingFooter = R"GLSL(
     if (mg_alpha_mode == 1u && mg_opacity < mg_alpha_cutoff) {
         discard;
@@ -1047,8 +1365,17 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
     float clearcoat_roughness = clamp(mg_clearcoat_roughness, 0.04, 1.0);
     float sheen = clamp(mg_sheen, 0.0, 1.0);
     float subsurface = clamp(mg_subsurface, 0.0, 1.0);
+    float anisotropy = clamp(mg_anisotropy, -0.95, 0.95);
 
-    vec3 N = mg_has_normal ? normalize(TBN * mg_normal_ts) : geom_N;
+    vec3 N_raw = mg_has_normal ? (TBN * mg_normal_ts) : geom_N;
+    float N_len = length(N_raw);
+    vec3 N = (N_len > 1e-5) ? (N_raw / N_len) : geom_N;
+    vec3 Ts_raw = T - N * dot(N, T);
+    float Ts_len = length(Ts_raw);
+    vec3 T_shade = (Ts_len > 1e-5)
+        ? (Ts_raw / Ts_len)
+        : normalize(cross((abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), N));
+    vec3 B_shade = cross(N, T_shade);
     vec3 R = reflect(-V, N);
 
     vec3 view_pos = (ubo.view * vec4(in_world_pos, 1.0)).xyz;
@@ -1058,11 +1385,12 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
     float sun_shadow = sample_csm_shadow(in_world_pos, linear_depth, N, L_sun);
     vec3 sun_radiance = ubo.sun_color.rgb * ubo.sun_dir.w * sun_shadow;
     vec3 direct = eval_pbr_brdf(
-        N, V, L_sun, sun_radiance,
+        N, T_shade, B_shade, V, L_sun, sun_radiance,
         albedo, metallic, roughness,
         clearcoat, clearcoat_roughness,
-        sheen, mg_sheen_color,
-        subsurface, mg_subsurface_color);
+        sheen, mg_sheen_color, mg_sheen_roughness,
+        subsurface, mg_subsurface_color,
+        anisotropy);
 
     if (lgt.light_count > 0u) {
         uint gx = uint(max(lgt.cluster_params.z, 1.0));
@@ -1096,11 +1424,12 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
                         vis = sample_local_atlas_shadow(uint(shadow_slot) + face, in_world_pos, N, L, ld.area_up.w);
                     }
                     direct += eval_pbr_brdf(
-                        N, V, L, light_col * atten * vis,
+                        N, T_shade, B_shade, V, L, light_col * atten * vis,
                         albedo, metallic, roughness,
                         clearcoat, clearcoat_roughness,
-                        sheen, mg_sheen_color,
-                        subsurface, mg_subsurface_color);
+                        sheen, mg_sheen_color, mg_sheen_roughness,
+                        subsurface, mg_subsurface_color,
+                        anisotropy);
                 }
             } else if (ltype == 1u) {
                 vec3 to_l = ld.pos_range.xyz - in_world_pos;
@@ -1119,11 +1448,12 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
                             vis = sample_local_atlas_shadow(uint(shadow_slot), in_world_pos, N, L, ld.area_up.w);
                         }
                         direct += eval_pbr_brdf(
-                            N, V, L, light_col * atten * cone * vis,
+                            N, T_shade, B_shade, V, L, light_col * atten * cone * vis,
                             albedo, metallic, roughness,
                             clearcoat, clearcoat_roughness,
-                            sheen, mg_sheen_color,
-                            subsurface, mg_subsurface_color);
+                            sheen, mg_sheen_color, mg_sheen_roughness,
+                            subsurface, mg_subsurface_color,
+                            anisotropy);
                     }
                 }
             } else {
@@ -1154,11 +1484,12 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
                     float rect_rad = 0.5 * length(ld.spot_area_params.xy);
                     float area_rough = clamp(roughness + rect_rad / (2.0 * max(dist, 0.25) + rect_rad), 0.045, 1.0);
                     direct += eval_pbr_brdf(
-                        N, V, L, light_col * atten,
+                        N, T_shade, B_shade, V, L, light_col * atten,
                         albedo, metallic, area_rough,
                         clearcoat, clearcoat_roughness,
-                        sheen, mg_sheen_color,
-                        subsurface, mg_subsurface_color);
+                        sheen, mg_sheen_color, mg_sheen_roughness,
+                        subsurface, mg_subsurface_color,
+                        anisotropy);
                 }
             }
         }
@@ -1207,6 +1538,42 @@ constexpr const char* kGlslLightingFooter = R"GLSL(
 
 } // namespace
 
+void MaterialParameterOverrides::set_scalar(std::string_view name, float value) {
+    set_vec4(name, Float4{value, value, value, 1.0f});
+}
+
+void MaterialParameterOverrides::set_vec3(std::string_view name, Float3 value) {
+    set_vec4(name, Float4{value.x, value.y, value.z, 1.0f});
+}
+
+void MaterialParameterOverrides::set_vec4(std::string_view name, Float4 value) {
+    if (name.empty()) {
+        return;
+    }
+    for (auto& [k, v] : values) {
+        if (k == name) {
+            v = value;
+            return;
+        }
+    }
+    values.emplace_back(std::string(name), value);
+}
+
+bool MaterialParameterOverrides::remove(std::string_view name) {
+    const size_t before = values.size();
+    std::erase_if(values, [&](const auto& kv) { return kv.first == name; });
+    return values.size() != before;
+}
+
+std::optional<Float4> MaterialParameterOverrides::find(std::string_view name) const noexcept {
+    for (const auto& [k, v] : values) {
+        if (k == name) {
+            return v;
+        }
+    }
+    return std::nullopt;
+}
+
 std::string_view material_pin_type_name(MaterialPinType type) noexcept {
     switch (type) {
         case MaterialPinType::Float:     return "Float";
@@ -1220,35 +1587,73 @@ std::string_view material_pin_type_name(MaterialPinType type) noexcept {
 
 std::string_view material_node_kind_name(MaterialNodeKind kind) noexcept {
     switch (kind) {
-        case MaterialNodeKind::ConstantFloat: return "ConstantFloat";
-        case MaterialNodeKind::ConstantVec3:  return "ConstantVec3";
-        case MaterialNodeKind::ConstantColor: return "ConstantColor";
-        case MaterialNodeKind::TextureSample: return "TextureSample";
-        case MaterialNodeKind::Time:          return "Time";
-        case MaterialNodeKind::UVPan:         return "UVPan";
-        case MaterialNodeKind::Math:          return "Math";
-        case MaterialNodeKind::Lerp:          return "Lerp";
-        case MaterialNodeKind::Fresnel:       return "Fresnel";
-        case MaterialNodeKind::NormalMap:     return "NormalMap";
-        case MaterialNodeKind::MasterPBR:     return "MasterPBR";
-        case MaterialNodeKind::Custom:        return "Custom";
+        case MaterialNodeKind::ConstantFloat:   return "ConstantFloat";
+        case MaterialNodeKind::ConstantVec3:    return "ConstantVec3";
+        case MaterialNodeKind::ConstantColor:   return "ConstantColor";
+        case MaterialNodeKind::TextureSample:   return "TextureSample";
+        case MaterialNodeKind::Time:            return "Time";
+        case MaterialNodeKind::UVPan:           return "UVPan";
+        case MaterialNodeKind::Math:            return "Math";
+        case MaterialNodeKind::Lerp:            return "Lerp";
+        case MaterialNodeKind::Fresnel:         return "Fresnel";
+        case MaterialNodeKind::NormalMap:       return "NormalMap";
+        case MaterialNodeKind::MasterPBR:       return "MasterPBR";
+        case MaterialNodeKind::Custom:          return "Custom";
+        case MaterialNodeKind::TriplanarSample: return "TriplanarSample";
+        case MaterialNodeKind::ParallaxBump:    return "ParallaxBump";
+        case MaterialNodeKind::ValueNoise:      return "ValueNoise";
+        case MaterialNodeKind::FbmNoise:        return "FbmNoise";
+        case MaterialNodeKind::VoronoiNoise:    return "VoronoiNoise";
+        case MaterialNodeKind::UvPanner:        return "UvPanner";
+        case MaterialNodeKind::UvRotator:       return "UvRotator";
+        case MaterialNodeKind::VertexColor:     return "VertexColor";
+        case MaterialNodeKind::WorldPos:        return "WorldPos";
+        case MaterialNodeKind::WorldNormal:     return "WorldNormal";
+        case MaterialNodeKind::ViewDir:         return "ViewDir";
+        case MaterialNodeKind::DepthFade:       return "DepthFade";
+        case MaterialNodeKind::Smoothstep:      return "Smoothstep";
+        case MaterialNodeKind::Remap:           return "Remap";
+        case MaterialNodeKind::OneMinus:        return "OneMinus";
+        case MaterialNodeKind::Saturate:        return "Saturate";
+        case MaterialNodeKind::ScalarParam:     return "ScalarParam";
+        case MaterialNodeKind::Vec3Param:       return "Vec3Param";
+        case MaterialNodeKind::ColorParam:      return "ColorParam";
     }
     return "ConstantFloat";
 }
 
 bool parse_material_node_kind(std::string_view sv, MaterialNodeKind& out) noexcept {
-    if (sv == "ConstantFloat") { out = MaterialNodeKind::ConstantFloat; return true; }
-    if (sv == "ConstantVec3")  { out = MaterialNodeKind::ConstantVec3;  return true; }
-    if (sv == "ConstantColor") { out = MaterialNodeKind::ConstantColor; return true; }
-    if (sv == "TextureSample") { out = MaterialNodeKind::TextureSample; return true; }
-    if (sv == "Time")          { out = MaterialNodeKind::Time;          return true; }
-    if (sv == "UVPan")         { out = MaterialNodeKind::UVPan;         return true; }
-    if (sv == "Math")          { out = MaterialNodeKind::Math;          return true; }
-    if (sv == "Lerp")          { out = MaterialNodeKind::Lerp;          return true; }
-    if (sv == "Fresnel")       { out = MaterialNodeKind::Fresnel;       return true; }
-    if (sv == "NormalMap")     { out = MaterialNodeKind::NormalMap;     return true; }
-    if (sv == "MasterPBR")     { out = MaterialNodeKind::MasterPBR;     return true; }
-    if (sv == "Custom")        { out = MaterialNodeKind::Custom;        return true; }
+    if (sv == "ConstantFloat")   { out = MaterialNodeKind::ConstantFloat;   return true; }
+    if (sv == "ConstantVec3")    { out = MaterialNodeKind::ConstantVec3;    return true; }
+    if (sv == "ConstantColor")   { out = MaterialNodeKind::ConstantColor;   return true; }
+    if (sv == "TextureSample")   { out = MaterialNodeKind::TextureSample;   return true; }
+    if (sv == "Time")            { out = MaterialNodeKind::Time;            return true; }
+    if (sv == "UVPan")           { out = MaterialNodeKind::UVPan;           return true; }
+    if (sv == "Math")            { out = MaterialNodeKind::Math;            return true; }
+    if (sv == "Lerp")            { out = MaterialNodeKind::Lerp;            return true; }
+    if (sv == "Fresnel")         { out = MaterialNodeKind::Fresnel;         return true; }
+    if (sv == "NormalMap")       { out = MaterialNodeKind::NormalMap;       return true; }
+    if (sv == "MasterPBR")       { out = MaterialNodeKind::MasterPBR;       return true; }
+    if (sv == "Custom")          { out = MaterialNodeKind::Custom;          return true; }
+    if (sv == "TriplanarSample") { out = MaterialNodeKind::TriplanarSample; return true; }
+    if (sv == "ParallaxBump")    { out = MaterialNodeKind::ParallaxBump;    return true; }
+    if (sv == "ValueNoise")      { out = MaterialNodeKind::ValueNoise;      return true; }
+    if (sv == "FbmNoise")        { out = MaterialNodeKind::FbmNoise;        return true; }
+    if (sv == "VoronoiNoise")    { out = MaterialNodeKind::VoronoiNoise;    return true; }
+    if (sv == "UvPanner")        { out = MaterialNodeKind::UvPanner;        return true; }
+    if (sv == "UvRotator")       { out = MaterialNodeKind::UvRotator;       return true; }
+    if (sv == "VertexColor")     { out = MaterialNodeKind::VertexColor;     return true; }
+    if (sv == "WorldPos")        { out = MaterialNodeKind::WorldPos;        return true; }
+    if (sv == "WorldNormal")     { out = MaterialNodeKind::WorldNormal;     return true; }
+    if (sv == "ViewDir")         { out = MaterialNodeKind::ViewDir;         return true; }
+    if (sv == "DepthFade")       { out = MaterialNodeKind::DepthFade;       return true; }
+    if (sv == "Smoothstep")      { out = MaterialNodeKind::Smoothstep;      return true; }
+    if (sv == "Remap")           { out = MaterialNodeKind::Remap;           return true; }
+    if (sv == "OneMinus")        { out = MaterialNodeKind::OneMinus;        return true; }
+    if (sv == "Saturate")        { out = MaterialNodeKind::Saturate;        return true; }
+    if (sv == "ScalarParam")     { out = MaterialNodeKind::ScalarParam;     return true; }
+    if (sv == "Vec3Param")       { out = MaterialNodeKind::Vec3Param;       return true; }
+    if (sv == "ColorParam")      { out = MaterialNodeKind::ColorParam;      return true; }
     return false;
 }
 
@@ -1280,17 +1685,29 @@ bool parse_material_math_op(std::string_view sv, MaterialMathOp& out) noexcept {
     return false;
 }
 
+std::string_view material_diagnostic_severity_name(MaterialDiagnosticSeverity sev) noexcept {
+    switch (sev) {
+        case MaterialDiagnosticSeverity::Info:    return "info";
+        case MaterialDiagnosticSeverity::Warning: return "warning";
+        case MaterialDiagnosticSeverity::Error:   return "error";
+    }
+    return "error";
+}
+
 std::vector<MaterialPinDesc> describe_material_node_pins(MaterialNodeKind kind, MaterialMathOp math_op) {
     switch (kind) {
         case MaterialNodeKind::ConstantFloat:
+        case MaterialNodeKind::ScalarParam:
             return {
                 {"value", MaterialPinType::Float, true},
             };
         case MaterialNodeKind::ConstantVec3:
+        case MaterialNodeKind::Vec3Param:
             return {
                 {"value", MaterialPinType::Vec3, true},
             };
         case MaterialNodeKind::ConstantColor:
+        case MaterialNodeKind::ColorParam:
             return {
                 {"rgba", MaterialPinType::Vec4, true},
                 {"rgb",  MaterialPinType::Vec3, true},
@@ -1308,6 +1725,32 @@ std::vector<MaterialPinDesc> describe_material_node_pins(MaterialNodeKind kind, 
                 {"a",       MaterialPinType::Float, true},
                 {"texture", MaterialPinType::Texture2D, true},
             };
+        case MaterialNodeKind::TriplanarSample:
+            return {
+                {"tex",          MaterialPinType::Texture2D, false},
+                {"world_pos",    MaterialPinType::Vec3, false},
+                {"world_normal", MaterialPinType::Vec3, false},
+                {"scale",        MaterialPinType::Float, false},
+                {"sharpness",    MaterialPinType::Float, false},
+                {"rgba",         MaterialPinType::Vec4, true},
+                {"rgb",          MaterialPinType::Vec3, true},
+                {"r",            MaterialPinType::Float, true},
+                {"g",            MaterialPinType::Float, true},
+                {"b",            MaterialPinType::Float, true},
+                {"a",            MaterialPinType::Float, true},
+                {"texture",      MaterialPinType::Texture2D, true},
+            };
+        case MaterialNodeKind::ParallaxBump:
+            return {
+                {"tex",          MaterialPinType::Texture2D, false},
+                {"uv",           MaterialPinType::Vec2, false},
+                {"height",       MaterialPinType::Float, false},
+                {"height_scale", MaterialPinType::Float, false},
+                {"strength",     MaterialPinType::Float, false},
+                {"uv",           MaterialPinType::Vec2, true},
+                {"normal",       MaterialPinType::Vec3, true},
+                {"height",       MaterialPinType::Float, true},
+            };
         case MaterialNodeKind::Time:
             return {
                 {"time",     MaterialPinType::Float, true},
@@ -1315,10 +1758,89 @@ std::vector<MaterialPinDesc> describe_material_node_pins(MaterialNodeKind kind, 
                 {"cos_time", MaterialPinType::Float, true},
             };
         case MaterialNodeKind::UVPan:
+        case MaterialNodeKind::UvPanner:
             return {
                 {"uv",   MaterialPinType::Vec2, false},
                 {"time", MaterialPinType::Float, false},
                 {"uv",   MaterialPinType::Vec2, true},
+            };
+        case MaterialNodeKind::UvRotator:
+            return {
+                {"uv",    MaterialPinType::Vec2, false},
+                {"angle", MaterialPinType::Float, false},
+                {"time",  MaterialPinType::Float, false},
+                {"uv",    MaterialPinType::Vec2, true},
+            };
+        case MaterialNodeKind::ValueNoise:
+            return {
+                {"uv",    MaterialPinType::Vec2, false},
+                {"scale", MaterialPinType::Float, false},
+                {"value", MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::FbmNoise:
+            return {
+                {"uv",         MaterialPinType::Vec2, false},
+                {"scale",      MaterialPinType::Float, false},
+                {"lacunarity", MaterialPinType::Float, false},
+                {"gain",       MaterialPinType::Float, false},
+                {"value",      MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::VoronoiNoise:
+            return {
+                {"uv",       MaterialPinType::Vec2, false},
+                {"scale",    MaterialPinType::Float, false},
+                {"jitter",   MaterialPinType::Float, false},
+                {"distance", MaterialPinType::Float, true},
+                {"cell_id",  MaterialPinType::Float, true},
+                {"edge",     MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::VertexColor:
+            return {
+                {"rgba", MaterialPinType::Vec4, true},
+                {"rgb",  MaterialPinType::Vec3, true},
+                {"a",    MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::WorldPos:
+        case MaterialNodeKind::WorldNormal:
+            return {
+                {"xyz", MaterialPinType::Vec3, true},
+                {"x",   MaterialPinType::Float, true},
+                {"y",   MaterialPinType::Float, true},
+                {"z",   MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::ViewDir:
+            return {
+                {"xyz",   MaterialPinType::Vec3, true},
+                {"ndotv", MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::DepthFade:
+            return {
+                {"fade_distance", MaterialPinType::Float, false},
+                {"depth_offset",  MaterialPinType::Float, false},
+                {"value",         MaterialPinType::Float, true},
+                {"inv_value",     MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::Smoothstep:
+            return {
+                {"edge0", MaterialPinType::Float, false},
+                {"edge1", MaterialPinType::Float, false},
+                {"x",     MaterialPinType::Float, false},
+                {"out",   MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::Remap:
+            return {
+                {"x",       MaterialPinType::Float, false},
+                {"in_min",  MaterialPinType::Float, false},
+                {"in_max",  MaterialPinType::Float, false},
+                {"out_min", MaterialPinType::Float, false},
+                {"out_max", MaterialPinType::Float, false},
+                {"out",     MaterialPinType::Float, true},
+            };
+        case MaterialNodeKind::OneMinus:
+        case MaterialNodeKind::Saturate:
+            return {
+                {"x",   MaterialPinType::Float, false},
+                {"out", MaterialPinType::Float, true},
             };
         case MaterialNodeKind::Math:
             if (math_op == MaterialMathOp::Dot) {
@@ -1374,16 +1896,21 @@ std::vector<MaterialPinDesc> describe_material_node_pins(MaterialNodeKind kind, 
             };
         case MaterialNodeKind::MasterPBR:
             return {
-                {"BaseColor",  MaterialPinType::Vec3, false},
-                {"Metallic",   MaterialPinType::Float, false},
-                {"Roughness",  MaterialPinType::Float, false},
-                {"Normal",     MaterialPinType::Vec3, false},
-                {"AO",         MaterialPinType::Float, false},
-                {"Emissive",   MaterialPinType::Vec3, false},
-                {"Clearcoat",  MaterialPinType::Float, false},
-                {"Sheen",      MaterialPinType::Float, false},
-                {"Subsurface", MaterialPinType::Float, false},
-                {"Opacity",    MaterialPinType::Float, false},
+                {"BaseColor",          MaterialPinType::Vec3, false},
+                {"Metallic",           MaterialPinType::Float, false},
+                {"Roughness",          MaterialPinType::Float, false},
+                {"Normal",             MaterialPinType::Vec3, false},
+                {"AO",                 MaterialPinType::Float, false},
+                {"Emissive",           MaterialPinType::Vec3, false},
+                {"Clearcoat",          MaterialPinType::Float, false},
+                {"ClearcoatRoughness", MaterialPinType::Float, false},
+                {"Sheen",              MaterialPinType::Float, false},
+                {"SheenColor",         MaterialPinType::Vec3, false},
+                {"SheenRoughness",     MaterialPinType::Float, false},
+                {"SubsurfaceWeight",   MaterialPinType::Float, false},
+                {"SubsurfaceColor",    MaterialPinType::Vec3, false},
+                {"Anisotropy",         MaterialPinType::Float, false},
+                {"Opacity",            MaterialPinType::Float, false},
             };
         case MaterialNodeKind::Custom:
             return {
@@ -1526,6 +2053,10 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
             node.name = std::move(*nname);
             bool saw_kind = false;
             bool saw_float_val = false;
+            bool saw_float_val2 = false;
+            bool saw_vec2_val = false;
+            bool saw_x_val = false;
+            float x_val_tmp = 0.0f;
             bool closed_node = false;
 
             while (!lex.eof()) {
@@ -1573,19 +2104,37 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
                 } else if (*field == "pos") {
                     auto r = lex.read_float2(); if (!r) return std::unexpected(r.error());
                     node.pos = *r;
-                } else if (*field == "value" || *field == "power" || *field == "strength" || *field == "a") {
+                } else if (*field == "value" || *field == "power" || *field == "strength" || *field == "a" ||
+                           *field == "scale" || *field == "height_scale" || *field == "angle" ||
+                           *field == "fade_distance" || *field == "edge0" || *field == "in_min") {
                     auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
                     node.float_val = *r;
                     saw_float_val = true;
-                } else if (*field == "bias" || *field == "b" || *field == "min") {
+                } else if (*field == "bias" || *field == "b" || *field == "min" ||
+                           *field == "sharpness" || *field == "bump_strength" || *field == "lacunarity" ||
+                           *field == "jitter" || *field == "rot_speed" || *field == "depth_offset" ||
+                           *field == "edge1" || *field == "in_max") {
                     auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
                     node.float_val2 = *r;
-                } else if (*field == "c" || *field == "max" || *field == "t") {
+                    saw_float_val2 = true;
+                } else if (*field == "c" || *field == "max" || *field == "t" || *field == "gain") {
                     auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
                     node.float_val3 = *r;
-                } else if (*field == "speed") {
+                } else if (*field == "x") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    x_val_tmp = *r;
+                    saw_x_val = true;
+                    node.float_val3 = *r;
+                } else if (*field == "speed" || *field == "pivot") {
                     auto r = lex.read_float2(); if (!r) return std::unexpected(r.error());
                     node.vec2_val = *r;
+                    saw_vec2_val = true;
+                } else if (*field == "out_min") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.vec2_val.x = *r;
+                } else if (*field == "out_max") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.vec2_val.y = *r;
                 } else if (*field == "tiling") {
                     auto r = lex.read_float2(); if (!r) return std::unexpected(r.error());
                     node.vec2_val2 = *r;
@@ -1601,6 +2150,15 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
                 } else if (*field == "srgb") {
                     auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
                     node.texture_srgb = *r;
+                } else if (*field == "octaves" || *field == "steps") {
+                    auto r = lex.read_u32(); if (!r) return std::unexpected(r.error());
+                    node.noise_octaves = *r;
+                } else if (*field == "clamp") {
+                    auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
+                    node.clamp_output = *r;
+                } else if (*field == "param_name") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.param_name = std::move(*r);
                 } else if (*field == "custom_type") {
                     auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
                     node.custom_type = std::move(*r);
@@ -1631,12 +2189,18 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
                 } else if (*field == "sheen_color") {
                     auto r = lex.read_float3(); if (!r) return std::unexpected(r.error());
                     node.master_sheen_color = *r;
-                } else if (*field == "subsurface") {
+                } else if (*field == "sheen_roughness") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.master_sheen_roughness = *r;
+                } else if (*field == "subsurface" || *field == "subsurface_weight") {
                     auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
                     node.master_subsurface = *r;
                 } else if (*field == "subsurface_color") {
                     auto r = lex.read_float3(); if (!r) return std::unexpected(r.error());
                     node.master_subsurface_color = *r;
+                } else if (*field == "anisotropy") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.master_anisotropy = *r;
                 } else if (*field == "opacity") {
                     auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
                     node.master_opacity = *r;
@@ -1660,6 +2224,16 @@ Result<MaterialGraph> parse_stmat(std::string_view src) {
             }
             if (node.kind == MaterialNodeKind::NormalMap && !saw_float_val) {
                 node.float_val = 1.0f;
+            }
+            if (node.kind == MaterialNodeKind::VoronoiNoise && !saw_float_val2) {
+                node.float_val2 = 1.0f;
+            }
+            if (node.kind == MaterialNodeKind::UvRotator && !saw_vec2_val) {
+                node.vec2_val = Float2{0.5f, 0.5f};
+            }
+            if ((node.kind == MaterialNodeKind::OneMinus || node.kind == MaterialNodeKind::Saturate) &&
+                saw_x_val && !saw_float_val) {
+                node.float_val = x_val_tmp;
             }
             if (graph.nodes.size() >= kMaxMaterialNodes) {
                 return std::unexpected(make_error(
@@ -1742,7 +2316,7 @@ Result<MaterialGraph> load_stmat(const std::filesystem::path& path) {
 
 std::string format_stmat(const MaterialGraph& graph) {
     std::string out;
-    out.reserve(512u + graph.nodes.size() * 128u + graph.links.size() * 32u);
+    out.reserve(512u + graph.nodes.size() * 144u + graph.links.size() * 32u);
 
     out += "material " + escape_quoted(graph.name) + " {\n";
     out += std::format("  version: {}\n", graph.version);
@@ -1757,25 +2331,101 @@ std::string format_stmat(const MaterialGraph& graph) {
         switch (n.kind) {
             case MaterialNodeKind::ConstantFloat:
                 out += "    value: " + fmt_f(n.float_val) + "\n";
+                if (!n.param_name.empty()) {
+                    out += "    param_name: " + escape_quoted(n.param_name) + "\n";
+                }
+                break;
+            case MaterialNodeKind::ScalarParam:
+                out += "    value: " + fmt_f(n.float_val) + "\n";
+                if (!n.param_name.empty()) {
+                    out += "    param_name: " + escape_quoted(n.param_name) + "\n";
+                }
                 break;
             case MaterialNodeKind::ConstantVec3:
+            case MaterialNodeKind::Vec3Param:
                 out += std::format("    vec3: [{}, {}, {}]\n",
                                    fmt_f(n.vec3_val.x), fmt_f(n.vec3_val.y), fmt_f(n.vec3_val.z));
+                if (!n.param_name.empty()) {
+                    out += "    param_name: " + escape_quoted(n.param_name) + "\n";
+                }
                 break;
             case MaterialNodeKind::ConstantColor:
+            case MaterialNodeKind::ColorParam:
                 out += std::format("    color: [{}, {}, {}, {}]\n",
                                    fmt_f(n.vec4_val.x), fmt_f(n.vec4_val.y),
                                    fmt_f(n.vec4_val.z), fmt_f(n.vec4_val.w));
+                if (!n.param_name.empty()) {
+                    out += "    param_name: " + escape_quoted(n.param_name) + "\n";
+                }
                 break;
             case MaterialNodeKind::TextureSample:
                 out += "    texture: " + escape_quoted(n.texture_uri) + "\n";
                 out += std::format("    srgb: {}\n", n.texture_srgb ? "true" : "false");
                 break;
+            case MaterialNodeKind::TriplanarSample:
+                out += "    texture: " + escape_quoted(n.texture_uri) + "\n";
+                out += std::format("    srgb: {}\n", n.texture_srgb ? "true" : "false");
+                out += "    scale: " + fmt_f(n.float_val) + "\n";
+                out += "    sharpness: " + fmt_f(n.float_val2) + "\n";
+                break;
+            case MaterialNodeKind::ParallaxBump:
+                if (!n.texture_uri.empty()) {
+                    out += "    texture: " + escape_quoted(n.texture_uri) + "\n";
+                }
+                out += std::format("    srgb: {}\n", n.texture_srgb ? "true" : "false");
+                out += "    height_scale: " + fmt_f(n.float_val) + "\n";
+                out += "    bump_strength: " + fmt_f(n.float_val2) + "\n";
+                out += std::format("    steps: {}\n", n.noise_octaves);
+                break;
             case MaterialNodeKind::Time:
+            case MaterialNodeKind::VertexColor:
+            case MaterialNodeKind::WorldPos:
+            case MaterialNodeKind::WorldNormal:
+            case MaterialNodeKind::ViewDir:
                 break;
             case MaterialNodeKind::UVPan:
+            case MaterialNodeKind::UvPanner:
                 out += std::format("    speed: [{}, {}]\n", fmt_f(n.vec2_val.x), fmt_f(n.vec2_val.y));
                 out += std::format("    tiling: [{}, {}]\n", fmt_f(n.vec2_val2.x), fmt_f(n.vec2_val2.y));
+                break;
+            case MaterialNodeKind::UvRotator:
+                out += "    angle: " + fmt_f(n.float_val) + "\n";
+                out += "    rot_speed: " + fmt_f(n.float_val2) + "\n";
+                out += std::format("    pivot: [{}, {}]\n", fmt_f(n.vec2_val.x), fmt_f(n.vec2_val.y));
+                break;
+            case MaterialNodeKind::ValueNoise:
+                out += "    scale: " + fmt_f(n.float_val) + "\n";
+                break;
+            case MaterialNodeKind::FbmNoise:
+                out += "    scale: " + fmt_f(n.float_val) + "\n";
+                out += "    lacunarity: " + fmt_f(n.float_val2) + "\n";
+                out += "    gain: " + fmt_f(n.float_val3) + "\n";
+                out += std::format("    octaves: {}\n", n.noise_octaves);
+                break;
+            case MaterialNodeKind::VoronoiNoise:
+                out += "    scale: " + fmt_f(n.float_val) + "\n";
+                out += "    jitter: " + fmt_f(n.float_val2) + "\n";
+                break;
+            case MaterialNodeKind::DepthFade:
+                out += "    fade_distance: " + fmt_f(n.float_val) + "\n";
+                out += "    depth_offset: " + fmt_f(n.float_val2) + "\n";
+                break;
+            case MaterialNodeKind::Smoothstep:
+                out += "    edge0: " + fmt_f(n.float_val) + "\n";
+                out += "    edge1: " + fmt_f(n.float_val2) + "\n";
+                out += "    x: " + fmt_f(n.float_val3) + "\n";
+                break;
+            case MaterialNodeKind::Remap:
+                out += "    in_min: " + fmt_f(n.float_val) + "\n";
+                out += "    in_max: " + fmt_f(n.float_val2) + "\n";
+                out += "    out_min: " + fmt_f(n.vec2_val.x) + "\n";
+                out += "    out_max: " + fmt_f(n.vec2_val.y) + "\n";
+                out += "    x: " + fmt_f(n.float_val3) + "\n";
+                out += std::format("    clamp: {}\n", n.clamp_output ? "true" : "false");
+                break;
+            case MaterialNodeKind::OneMinus:
+            case MaterialNodeKind::Saturate:
+                out += "    value: " + fmt_f(n.float_val) + "\n";
                 break;
             case MaterialNodeKind::Math:
                 out += std::format("    op: {}\n", material_math_op_name(n.math_op));
@@ -1808,9 +2458,15 @@ std::string format_stmat(const MaterialGraph& graph) {
                 out += "    sheen: " + fmt_f(n.master_sheen) + "\n";
                 out += std::format("    sheen_color: [{}, {}, {}]\n",
                                    fmt_f(n.master_sheen_color.x), fmt_f(n.master_sheen_color.y), fmt_f(n.master_sheen_color.z));
+                if (n.master_sheen_roughness >= 0.0f) {
+                    out += "    sheen_roughness: " + fmt_f(n.master_sheen_roughness) + "\n";
+                }
                 out += "    subsurface: " + fmt_f(n.master_subsurface) + "\n";
                 out += std::format("    subsurface_color: [{}, {}, {}]\n",
                                    fmt_f(n.master_subsurface_color.x), fmt_f(n.master_subsurface_color.y), fmt_f(n.master_subsurface_color.z));
+                if (std::abs(n.master_anisotropy) > 1e-6f) {
+                    out += "    anisotropy: " + fmt_f(n.master_anisotropy) + "\n";
+                }
                 out += "    opacity: " + fmt_f(n.master_opacity) + "\n";
                 break;
             case MaterialNodeKind::Custom:
@@ -1898,6 +2554,9 @@ JsonValue material_graph_to_json(const MaterialGraph& graph) {
         nj.set("vec4_val", to_json_f4(n.vec4_val));
         nj.set("texture_uri", n.texture_uri);
         nj.set("texture_srgb", n.texture_srgb);
+        nj.set("noise_octaves", static_cast<double>(n.noise_octaves));
+        nj.set("clamp_output", n.clamp_output);
+        nj.set("param_name", n.param_name);
         nj.set("custom_type", n.custom_type);
         nj.set("master_base_color", to_json_f3(n.master_base_color));
         nj.set("master_metallic", static_cast<double>(n.master_metallic));
@@ -1908,8 +2567,10 @@ JsonValue material_graph_to_json(const MaterialGraph& graph) {
         nj.set("master_clearcoat_roughness", static_cast<double>(n.master_clearcoat_roughness));
         nj.set("master_sheen", static_cast<double>(n.master_sheen));
         nj.set("master_sheen_color", to_json_f3(n.master_sheen_color));
+        nj.set("master_sheen_roughness", static_cast<double>(n.master_sheen_roughness));
         nj.set("master_subsurface", static_cast<double>(n.master_subsurface));
         nj.set("master_subsurface_color", to_json_f3(n.master_subsurface_color));
+        nj.set("master_anisotropy", static_cast<double>(n.master_anisotropy));
         nj.set("master_opacity", static_cast<double>(n.master_opacity));
         nodes_arr.push_back(std::move(nj));
     }
@@ -1994,14 +2655,25 @@ Result<MaterialGraph> material_graph_from_json(const JsonValue& json) {
         } else if (n.kind == MaterialNodeKind::NormalMap) {
             n.float_val = 1.0f;
         }
-        if (const auto* f2 = nj.find("float_val2"); f2 && !try_json_f32(f2, n.float_val2)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid float_val2"));
+        if (const auto* f2 = nj.find("float_val2")) {
+            if (!try_json_f32(f2, n.float_val2)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid float_val2"));
+        } else if (n.kind == MaterialNodeKind::VoronoiNoise) {
+            n.float_val2 = 1.0f;
+        }
         if (const auto* f3 = nj.find("float_val3"); f3 && !try_json_f32(f3, n.float_val3)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid float_val3"));
-        if (const auto* v2 = nj.find("vec2_val"); v2 && !try_json_f2(v2, n.vec2_val)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec2_val"));
+        if (const auto* v2 = nj.find("vec2_val")) {
+            if (!try_json_f2(v2, n.vec2_val)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec2_val"));
+        } else if (n.kind == MaterialNodeKind::UvRotator) {
+            n.vec2_val = Float2{0.5f, 0.5f};
+        }
         if (const auto* v22 = nj.find("vec2_val2"); v22 && !try_json_f2(v22, n.vec2_val2)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec2_val2"));
         if (const auto* v3 = nj.find("vec3_val"); v3 && !try_json_f3(v3, n.vec3_val)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec3_val"));
         if (const auto* v4 = nj.find("vec4_val"); v4 && !try_json_f4(v4, n.vec4_val)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid vec4_val"));
         if (const auto* tu = nj.find("texture_uri"); tu && tu->is_string()) n.texture_uri = tu->string_val;
         if (const auto* ts = nj.find("texture_srgb"); ts && ts->is_bool()) n.texture_srgb = ts->bool_val;
+        if (const auto* no = nj.find("noise_octaves"); no && !try_json_u32(no, n.noise_octaves)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid noise_octaves"));
+        if (const auto* co = nj.find("clamp_output"); co && co->is_bool()) n.clamp_output = co->bool_val;
+        if (const auto* pn = nj.find("param_name"); pn && pn->is_string()) n.param_name = pn->string_val;
         if (const auto* ct = nj.find("custom_type"); ct && ct->is_string()) n.custom_type = ct->string_val;
         if (const auto* mb = nj.find("master_base_color"); mb && !try_json_f3(mb, n.master_base_color)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_base_color"));
         if (const auto* mm = nj.find("master_metallic"); mm && !try_json_f32(mm, n.master_metallic)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_metallic"));
@@ -2012,8 +2684,10 @@ Result<MaterialGraph> material_graph_from_json(const JsonValue& json) {
         if (const auto* mcr = nj.find("master_clearcoat_roughness"); mcr && !try_json_f32(mcr, n.master_clearcoat_roughness)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_clearcoat_roughness"));
         if (const auto* ms = nj.find("master_sheen"); ms && !try_json_f32(ms, n.master_sheen)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_sheen"));
         if (const auto* msc = nj.find("master_sheen_color"); msc && !try_json_f3(msc, n.master_sheen_color)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_sheen_color"));
+        if (const auto* msr = nj.find("master_sheen_roughness"); msr && !try_json_f32(msr, n.master_sheen_roughness)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_sheen_roughness"));
         if (const auto* msub = nj.find("master_subsurface"); msub && !try_json_f32(msub, n.master_subsurface)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_subsurface"));
         if (const auto* msubc = nj.find("master_subsurface_color"); msubc && !try_json_f3(msubc, n.master_subsurface_color)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_subsurface_color"));
+        if (const auto* man = nj.find("master_anisotropy"); man && !try_json_f32(man, n.master_anisotropy)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_anisotropy"));
         if (const auto* mop = nj.find("master_opacity"); mop && !try_json_f32(mop, n.master_opacity)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid master_opacity"));
         g.nodes.push_back(std::move(n));
     }
@@ -2068,7 +2742,6 @@ bool would_create_material_cycle(const MaterialGraph& graph,
     if (from_node == 0u || to_node == 0u || from_node == to_node) {
         return true;
     }
-    // Check if `from_node` is reachable from `to_node` via existing directed links.
     std::unordered_map<uint32_t, std::vector<uint32_t>> adj;
     for (const MaterialLink& lk : graph.links) {
         adj[lk.from_node].push_back(lk.to_node);
@@ -2105,6 +2778,28 @@ Result<std::vector<uint32_t>> topological_sort_material_graph(const MaterialGrap
     return std::move(res->topo_order);
 }
 
+std::optional<uint32_t> resolve_material_node_id(const MaterialGraph& graph,
+                                                 std::string_view id_or_name) noexcept {
+    if (id_or_name.empty()) {
+        return std::nullopt;
+    }
+    uint32_t parsed_id = 0u;
+    const auto [ptr, ec] = std::from_chars(id_or_name.data(), id_or_name.data() + id_or_name.size(), parsed_id);
+    if (ec == std::errc{} && ptr == id_or_name.data() + id_or_name.size() && parsed_id != 0u) {
+        for (const MaterialNode& n : graph.nodes) {
+            if (n.id == parsed_id) {
+                return n.id;
+            }
+        }
+    }
+    for (const MaterialNode& n : graph.nodes) {
+        if (n.name == id_or_name) {
+            return n.id;
+        }
+    }
+    return std::nullopt;
+}
+
 uint64_t compute_material_graph_hash(const MaterialGraph& graph) noexcept {
     uint64_t h = kFnv1a64OffsetBasis;
     h = hash_u64(h, graph.version);
@@ -2112,7 +2807,6 @@ uint64_t compute_material_graph_hash(const MaterialGraph& graph) noexcept {
     h = hash_u64(h, graph.alpha_mode);
     h = hash_f32(h, graph.alpha_cutoff);
 
-    // Sort copies of node/link indices by canonical ID for order-independent deterministic hash
     std::vector<size_t> node_idx(graph.nodes.size());
     for (size_t i = 0; i < node_idx.size(); ++i) node_idx[i] = i;
     std::sort(node_idx.begin(), node_idx.end(), [&](size_t a, size_t b) {
@@ -2139,6 +2833,9 @@ uint64_t compute_material_graph_hash(const MaterialGraph& graph) noexcept {
         h = hash_f32(h, n.vec4_val.w);
         h = hash_str(h, n.texture_uri);
         h = hash_u64(h, n.texture_srgb ? 1u : 0u);
+        h = hash_u64(h, n.noise_octaves);
+        h = hash_u64(h, n.clamp_output ? 1u : 0u);
+        h = hash_str(h, n.param_name);
         h = hash_str(h, n.custom_type);
         h = hash_f32(h, n.master_base_color.x);
         h = hash_f32(h, n.master_base_color.y);
@@ -2155,10 +2852,12 @@ uint64_t compute_material_graph_hash(const MaterialGraph& graph) noexcept {
         h = hash_f32(h, n.master_sheen_color.x);
         h = hash_f32(h, n.master_sheen_color.y);
         h = hash_f32(h, n.master_sheen_color.z);
+        h = hash_f32(h, n.master_sheen_roughness);
         h = hash_f32(h, n.master_subsurface);
         h = hash_f32(h, n.master_subsurface_color.x);
         h = hash_f32(h, n.master_subsurface_color.y);
         h = hash_f32(h, n.master_subsurface_color.z);
+        h = hash_f32(h, n.master_anisotropy);
         h = hash_f32(h, n.master_opacity);
     }
 
@@ -2186,9 +2885,10 @@ std::vector<std::string> extract_material_dependencies(const MaterialGraph& grap
     std::vector<std::string> deps;
     std::unordered_set<std::string> seen;
     for (const MaterialNode& n : graph.nodes) {
-        if (n.kind == MaterialNodeKind::TextureSample &&
+        if (node_uses_texture_slot(n.kind) &&
             !n.texture_uri.empty() &&
-            !n.texture_uri.starts_with("proc://")) {
+            !n.texture_uri.starts_with("proc://") &&
+            !n.texture_uri.starts_with("tex://")) {
             if (seen.insert(n.texture_uri).second) {
                 deps.push_back(n.texture_uri);
             }
@@ -2221,6 +2921,190 @@ std::string make_non_bindless_material_glsl(std::string_view bindless_glsl) {
     return s;
 }
 
+std::string make_error_fallback_material_glsl(bool bindless_textures,
+                                              bool nextgen_outputs,
+                                              bool alpha_blend) {
+    const bool emit_mrt = nextgen_outputs && !alpha_blend;
+    std::string glsl;
+    glsl.reserve(2048u);
+    glsl += kGlslPreambleBindless;
+    glsl += emit_mrt ? kGlslOutputsNextgen : kGlslOutputsSingle;
+    glsl += R"GLSL(void main() {
+    vec2 cell = floor(in_uv * 10.0) + floor(in_world_pos.xz * 2.0);
+    float checker = mod(cell.x + cell.y, 2.0);
+    vec3 magenta = vec3(1.0, 0.06, 0.82);
+    vec3 dark = vec3(0.06, 0.03, 0.08);
+    vec3 N = normalize(in_world_normal);
+    float shade = 0.72 + 0.28 * max(N.y, 0.0);
+    vec3 color = mix(dark, magenta, checker) * shade;
+)GLSL";
+    if (emit_mrt) {
+        glsl += "    out_hdr_color = vec4(color, 1.0);\n";
+        glsl += "    out_velocity = vec2(0.0);\n";
+        glsl += "    out_normal_roughness = vec4(N * 0.5 + 0.5, 0.5);\n";
+        glsl += "}\n";
+    } else {
+        glsl += "    out_hdr_color = vec4(color, 1.0);\n";
+        glsl += "}\n";
+    }
+    if (!bindless_textures) {
+        glsl = make_non_bindless_material_glsl(glsl);
+    }
+    return glsl;
+}
+
+void pack_material_parameter_slots(
+    std::span<const MaterialParameterSlot> slots,
+    std::span<const std::pair<std::string, Float4>> overrides,
+    std::span<Float4> out_slots) noexcept {
+    const size_t cap = std::min<size_t>(out_slots.size(), kMaxMaterialParamSlots);
+    for (size_t i = 0u; i < cap; ++i) {
+        out_slots[i] = Float4{0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    for (const MaterialParameterSlot& s : slots) {
+        if (s.slot_index < cap) {
+            out_slots[s.slot_index] = s.default_value;
+        }
+    }
+    for (const auto& [name, val] : overrides) {
+        for (const MaterialParameterSlot& s : slots) {
+            if (s.name == name && s.slot_index < cap) {
+                if (s.type == MaterialPinType::Float) {
+                    out_slots[s.slot_index] = Float4{val.x, val.x, val.x, 1.0f};
+                } else if (s.type == MaterialPinType::Vec3) {
+                    out_slots[s.slot_index] = Float4{val.x, val.y, val.z, 1.0f};
+                } else {
+                    out_slots[s.slot_index] = val;
+                }
+            }
+        }
+    }
+}
+
+const MaterialLineMapEntry* find_material_node_for_glsl_line(
+    const std::vector<MaterialLineMapEntry>& line_map,
+    uint32_t glsl_line) noexcept {
+    if (glsl_line == 0u) {
+        return nullptr;
+    }
+    for (const MaterialLineMapEntry& e : line_map) {
+        if (glsl_line >= e.glsl_line_start && glsl_line <= e.glsl_line_end) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const MaterialLineMapEntry* find_material_node_for_glsl_line(
+    const CompiledMaterialGraph& compiled,
+    uint32_t glsl_line) noexcept {
+    return find_material_node_for_glsl_line(compiled.line_map, glsl_line);
+}
+
+std::vector<MaterialCompileDiagnostic> parse_glslc_diagnostics(
+    std::string_view compiler_output,
+    const std::vector<MaterialLineMapEntry>& line_map) {
+    std::vector<MaterialCompileDiagnostic> diags;
+    size_t pos = 0u;
+    while (pos < compiler_output.size()) {
+        size_t eol = compiler_output.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = compiler_output.size();
+        }
+        std::string_view line = compiler_output.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1u);
+        }
+        pos = (eol < compiler_output.size()) ? (eol + 1u) : compiler_output.size();
+        if (line.empty()) {
+            continue;
+        }
+
+        // Match glslc / glslang formats:
+        //   1) "<path>:<line>: error: <msg>" / "<path>:<line>: warning: <msg>"
+        //   2) "ERROR: 0:<line>: <msg>" / "WARNING: 0:<line>: <msg>"
+        MaterialDiagnosticSeverity sev = MaterialDiagnosticSeverity::Error;
+        bool matched = false;
+        uint32_t glsl_line = 0u;
+        std::string msg;
+
+        const size_t err_pos = line.find(": error:");
+        const size_t warn_pos = line.find(": warning:");
+        const size_t note_pos = line.find(": note:");
+        size_t tag_pos = std::string_view::npos;
+        size_t tag_len = 0u;
+        if (err_pos != std::string_view::npos) {
+            tag_pos = err_pos;
+            tag_len = 8u;
+            sev = MaterialDiagnosticSeverity::Error;
+        } else if (warn_pos != std::string_view::npos) {
+            tag_pos = warn_pos;
+            tag_len = 10u;
+            sev = MaterialDiagnosticSeverity::Warning;
+        } else if (note_pos != std::string_view::npos) {
+            tag_pos = note_pos;
+            tag_len = 7u;
+            sev = MaterialDiagnosticSeverity::Info;
+        }
+
+        if (tag_pos != std::string_view::npos) {
+            // Walk backward from tag_pos to extract :<line> (or :<line>:<col>)
+            std::string_view prefix = line.substr(0u, tag_pos);
+            const size_t last_colon = prefix.rfind(':');
+            if (last_colon != std::string_view::npos) {
+                std::string_view num_sv = prefix.substr(last_colon + 1u);
+                uint32_t num_val = 0u;
+                auto [p, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), num_val);
+                if (ec == std::errc{} && p == num_sv.data() + num_sv.size()) {
+                    // Check if prefix before last_colon also ends in :<line> (when format is file:line:col)
+                    std::string_view before_last = prefix.substr(0u, last_colon);
+                    const size_t prev_colon = before_last.rfind(':');
+                    uint32_t prev_val = 0u;
+                    bool has_prev_num = false;
+                    if (prev_colon != std::string_view::npos) {
+                        std::string_view psv = before_last.substr(prev_colon + 1u);
+                        auto [pp, pec] = std::from_chars(psv.data(), psv.data() + psv.size(), prev_val);
+                        has_prev_num = (pec == std::errc{} && pp == psv.data() + psv.size());
+                    }
+                    glsl_line = has_prev_num ? prev_val : num_val;
+                    msg = std::string(line.substr(tag_pos + tag_len));
+                    while (!msg.empty() && msg.front() == ' ') msg.erase(msg.begin());
+                    matched = true;
+                }
+            }
+        } else if (line.starts_with("ERROR:") || line.starts_with("WARNING:")) {
+            sev = line.starts_with("WARNING:") ? MaterialDiagnosticSeverity::Warning : MaterialDiagnosticSeverity::Error;
+            const size_t c1 = line.find(':');
+            const size_t c2 = (c1 != std::string_view::npos) ? line.find(':', c1 + 1u) : std::string_view::npos;
+            const size_t c3 = (c2 != std::string_view::npos) ? line.find(':', c2 + 1u) : std::string_view::npos;
+            if (c2 != std::string_view::npos && c3 != std::string_view::npos) {
+                std::string_view lsv = line.substr(c2 + 1u, c3 - c2 - 1u);
+                uint32_t lv = 0u;
+                auto [p, ec] = std::from_chars(lsv.data(), lsv.data() + lsv.size(), lv);
+                if (ec == std::errc{} && p == lsv.data() + lsv.size()) {
+                    glsl_line = lv;
+                    msg = std::string(line.substr(c3 + 1u));
+                    while (!msg.empty() && msg.front() == ' ') msg.erase(msg.begin());
+                    matched = true;
+                }
+            }
+        }
+
+        if (matched) {
+            MaterialCompileDiagnostic d{};
+            d.glsl_line = glsl_line;
+            d.severity = sev;
+            d.message = std::move(msg);
+            if (const MaterialLineMapEntry* entry = find_material_node_for_glsl_line(line_map, glsl_line)) {
+                d.node_id = entry->node_id;
+                d.node_name = entry->node_name;
+            }
+            diags.push_back(std::move(d));
+        }
+    }
+    return diags;
+}
+
 Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                                                      const MaterialCompileOptions& opts) {
     auto analyzed_res = analyze_and_validate(graph);
@@ -2229,8 +3113,14 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
     }
     const AnalyzedGraph& ag = *analyzed_res;
 
-    // Assign up to 4 unique (texture_uri, srgb) textures from TextureSample nodes to GpuMaterialData slots [0..3]
-    // Slot 0=albedo_tex_idx, 1=normal_tex_idx, 2=orm_tex_idx, 3=emissive_tex_idx
+    if (opts.debug_preview_node_id != 0u && !ag.node_by_id.contains(opts.debug_preview_node_id)) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            std::format("Solo preview node id {} does not exist in material '{}'",
+                        opts.debug_preview_node_id, graph.name)));
+    }
+
+    // Assign up to 4 unique (texture_uri, srgb) textures from TextureSample/TriplanarSample/ParallaxBump nodes
     std::array<std::string, 4> slot_uris{};
     std::array<bool, 4> slot_srgb{true, false, false, true};
     std::unordered_map<std::string, uint32_t> uri_to_slot;
@@ -2244,24 +3134,67 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
         return k;
     };
 
+    bool need_noise_helpers = false;
+    std::vector<MaterialParameterSlot> param_slots;
+    std::unordered_map<std::string, uint32_t> param_name_to_slot;
+    std::unordered_map<uint32_t, uint32_t> node_to_param_slot;
+
     for (uint32_t nid : ag.topo_order) {
         const MaterialNode& n = *ag.node_by_id.at(nid);
-        if (n.kind != MaterialNodeKind::TextureSample || n.texture_uri.empty()) {
-            continue;
+        if (n.kind == MaterialNodeKind::ValueNoise ||
+            n.kind == MaterialNodeKind::FbmNoise ||
+            n.kind == MaterialNodeKind::VoronoiNoise) {
+            need_noise_helpers = true;
         }
-        const std::string skey = tex_slot_key(n.texture_uri, n.texture_srgb);
-        if (uri_to_slot.contains(skey)) {
-            continue;
+        if (node_uses_texture_slot(n.kind) && !n.texture_uri.empty()) {
+            const std::string skey = tex_slot_key(n.texture_uri, n.texture_srgb);
+            if (!uri_to_slot.contains(skey)) {
+                if (used_slots >= 4u) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "MaterialGraph references more than 4 unique texture slots"));
+                }
+                slot_uris[used_slots] = n.texture_uri;
+                slot_srgb[used_slots] = n.texture_srgb;
+                uri_to_slot.emplace(skey, used_slots);
+                ++used_slots;
+            }
         }
-        if (used_slots >= 4u) {
-            return std::unexpected(make_error(
-                ErrorCode::ValidationError,
-                "MaterialGraph references more than 4 unique TextureSample textures"));
+        if (is_parameter_node(n)) {
+            const std::string pname = resolved_param_name(n);
+            MaterialPinType ptype = MaterialPinType::Float;
+            Float4 pdef{0.0f, 0.0f, 0.0f, 1.0f};
+            if (n.kind == MaterialNodeKind::ScalarParam || n.kind == MaterialNodeKind::ConstantFloat) {
+                ptype = MaterialPinType::Float;
+                pdef = Float4{n.float_val, n.float_val, n.float_val, 1.0f};
+            } else if (n.kind == MaterialNodeKind::Vec3Param || n.kind == MaterialNodeKind::ConstantVec3) {
+                ptype = MaterialPinType::Vec3;
+                pdef = Float4{n.vec3_val.x, n.vec3_val.y, n.vec3_val.z, 1.0f};
+            } else {
+                ptype = MaterialPinType::Vec4;
+                pdef = n.vec4_val;
+            }
+            auto pit = param_name_to_slot.find(pname);
+            if (pit != param_name_to_slot.end()) {
+                if (param_slots[pit->second].type != ptype) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("Conflicting parameter types for shared parameter name '{}'", pname)));
+                }
+                node_to_param_slot[nid] = pit->second;
+            } else {
+                if (param_slots.size() >= kMaxMaterialParamSlots) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("MaterialGraph exceeds maximum {} runtime parameter slots",
+                                    kMaxMaterialParamSlots)));
+                }
+                const uint32_t sidx = static_cast<uint32_t>(param_slots.size());
+                param_name_to_slot.emplace(pname, sidx);
+                node_to_param_slot[nid] = sidx;
+                param_slots.push_back(MaterialParameterSlot{pname, nid, sidx, ptype, pdef});
+            }
         }
-        slot_uris[used_slots] = n.texture_uri;
-        slot_srgb[used_slots] = n.texture_srgb;
-        uri_to_slot.emplace(skey, used_slots);
-        ++used_slots;
     }
 
     auto slot_field_expr = [](uint32_t slot) -> const char* {
@@ -2274,7 +3207,6 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
         }
     };
 
-    // CPU constant-fold state (evaluated at time=0, uv=(0.5,0.5), NdotV=0.5)
     struct CpuPinVal {
         MaterialPinType type = MaterialPinType::Float;
         float f = 0.0f;
@@ -2298,7 +3230,9 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
     auto lookup_link = [&](uint32_t nid, std::string_view pin) -> const MaterialLink* {
         auto it = ag.incoming.find(nid);
         if (it == ag.incoming.end()) return nullptr;
-        auto pit = it->second.find(std::string(pin));
+        const MaterialNode& tn = *ag.node_by_id.at(nid);
+        const std::string canon = std::string(canonical_input_pin_name(tn.kind, pin));
+        auto pit = it->second.find(canon);
         return (pit == it->second.end()) ? nullptr : pit->second;
     };
 
@@ -2319,6 +3253,15 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
         if (!lk) {
             return std::format("vec3({}, {}, {})", fmt_glsl_f(def_val.x), fmt_glsl_f(def_val.y), fmt_glsl_f(def_val.z));
         }
+        const GlslPinExpr& src = glsl_vals.at(key_for(lk->from_node, lk->from_pin));
+        if (src.type == MaterialPinType::Float) return "vec3(" + src.expr + ")";
+        if (src.type == MaterialPinType::Vec4)  return "(" + src.expr + ").rgb";
+        return src.expr;
+    };
+
+    auto get_glsl_vec3_expr_default = [&](uint32_t nid, std::string_view pin, std::string_view def_expr) -> std::string {
+        const MaterialLink* lk = lookup_link(nid, pin);
+        if (!lk) return std::string(def_expr);
         const GlslPinExpr& src = glsl_vals.at(key_for(lk->from_node, lk->from_pin));
         if (src.type == MaterialPinType::Float) return "vec3(" + src.expr + ")";
         if (src.type == MaterialPinType::Vec4)  return "(" + src.expr + ").rgb";
@@ -2349,17 +3292,41 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
     bool uses_time = false;
     bool uses_fresnel = false;
     bool uses_uv_pan = false;
+    bool uses_triplanar = false;
+    bool uses_parallax = false;
+    bool uses_anisotropy = false;
 
-    std::ostringstream body;
-    body << "void main() {\n";
-    body << "    GpuMaterialData mat = materials[in_material_id];\n";
-    body << "    float u_time = ubo.ambient_color.w;\n";
-    body << "    vec3 geom_N = normalize(in_world_normal);\n";
-    body << "    vec3 T = normalize(in_world_tangent - geom_N * dot(geom_N, in_world_tangent));\n";
-    body << "    vec3 B = cross(geom_N, T);\n";
-    body << "    mat3 TBN = mat3(T, B, geom_N);\n";
-    body << "    vec3 V = normalize(ubo.camera_pos.xyz - in_world_pos);\n";
-    body << "    float geom_NdotV = clamp(dot(geom_N, V), 0.0, 1.0);\n\n";
+    const bool alpha_blend = (graph.alpha_mode == 2u);
+    const bool emit_mrt = opts.nextgen_outputs && !alpha_blend;
+
+    GlslLineBuilder glsl{};
+    glsl.source.reserve(16384u);
+    glsl.append_block(kGlslPreambleBindless, 0u, "", "preamble");
+    glsl.append_block(emit_mrt ? kGlslOutputsNextgen : kGlslOutputsSingle, 0u, "", "preamble");
+    glsl.append_block(kGlslBindingsAndBrdf, 0u, "", "preamble");
+    if (need_noise_helpers) {
+        glsl.append_block(kGlslProceduralNoiseHelpers, 0u, "", "helpers");
+    }
+    if (opts.debug_preview_node_id != 0u && opts.debug_preview_false_color) {
+        glsl.append_block(kGlslFalseColorHelper, 0u, "", "helpers");
+    }
+
+    glsl.append_block(
+        "void main() {\n"
+        "    GpuMaterialData mat = materials[in_material_id];\n"
+        "    float u_time = ubo.ambient_color.w;\n"
+        "    float geom_N_len = length(in_world_normal);\n"
+        "    vec3 geom_N = (geom_N_len > 1e-5) ? (in_world_normal / geom_N_len) : vec3(0.0, 1.0, 0.0);\n"
+        "    vec3 T_raw = in_world_tangent - geom_N * dot(geom_N, in_world_tangent);\n"
+        "    float T_len = length(T_raw);\n"
+        "    vec3 T = (T_len > 1e-5) ? (T_raw / T_len) : normalize(cross((abs(geom_N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), geom_N));\n"
+        "    vec3 B = cross(geom_N, T);\n"
+        "    mat3 TBN = mat3(T, B, geom_N);\n"
+        "    vec3 V_raw = ubo.camera_pos.xyz - in_world_pos;\n"
+        "    float V_len = length(V_raw);\n"
+        "    vec3 V = (V_len > 1e-5) ? (V_raw / V_len) : vec3(0.0, 0.0, 1.0);\n"
+        "    float geom_NdotV = clamp(dot(geom_N, V), 0.0, 1.0);\n\n",
+        0u, "", "preamble");
 
     SceneMaterial baked{};
     baked.albedo_tex = slot_uris[0];
@@ -2380,33 +3347,72 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
         };
     };
 
+    auto resolve_tex_slot = [&](uint32_t nid, const MaterialNode& n) -> int {
+        int resolved_slot = -1;
+        if (!n.texture_uri.empty()) {
+            if (auto sit = uri_to_slot.find(tex_slot_key(n.texture_uri, n.texture_srgb));
+                sit != uri_to_slot.end()) {
+                resolved_slot = static_cast<int>(sit->second);
+            }
+        } else if (const MaterialLink* tex_lk = lookup_link(nid, "tex")) {
+            if (auto uit = node_tex_slot.find(tex_lk->from_node); uit != node_tex_slot.end()) {
+                resolved_slot = uit->second;
+            }
+        }
+        node_tex_slot[nid] = resolved_slot;
+        return resolved_slot;
+    };
+
     for (uint32_t nid : ag.topo_order) {
         const MaterialNode& n = *ag.node_by_id.at(nid);
         const std::string pfx = std::format("n_{}", n.id);
+        std::ostringstream nb;
+        if (opts.emit_node_comments) {
+            nb << "    // @node:" << n.id << ":" << sanitize_glsl_comment(n.name) << "\n";
+        }
+        std::string_view section_name = (n.kind == MaterialNodeKind::MasterPBR) ? "master_pbr" : "node";
 
         switch (n.kind) {
-            case MaterialNodeKind::ConstantFloat: {
+            case MaterialNodeKind::ConstantFloat:
+            case MaterialNodeKind::ScalarParam: {
                 const std::string vn = pfx + "_val";
-                body << "    float " << vn << " = " << fmt_glsl_f(n.float_val) << ";\n";
+                if (auto pit = node_to_param_slot.find(nid); pit != node_to_param_slot.end()) {
+                    nb << "    float " << vn << " = mat_params[in_material_id * kMaterialParamStride + "
+                       << pit->second << "u].x;\n";
+                } else {
+                    nb << "    float " << vn << " = " << fmt_glsl_f(n.float_val) << ";\n";
+                }
                 glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn};
                 CpuPinVal cv{}; cv.type = MaterialPinType::Float; cv.f = n.float_val;
                 cpu_vals[key_for(nid, "value")] = cv;
                 break;
             }
-            case MaterialNodeKind::ConstantVec3: {
+            case MaterialNodeKind::ConstantVec3:
+            case MaterialNodeKind::Vec3Param: {
                 const std::string vn = pfx + "_val";
-                body << "    vec3 " << vn << " = vec3(" << fmt_glsl_f(n.vec3_val.x) << ", "
-                     << fmt_glsl_f(n.vec3_val.y) << ", " << fmt_glsl_f(n.vec3_val.z) << ");\n";
+                if (auto pit = node_to_param_slot.find(nid); pit != node_to_param_slot.end()) {
+                    nb << "    vec3 " << vn << " = mat_params[in_material_id * kMaterialParamStride + "
+                       << pit->second << "u].xyz;\n";
+                } else {
+                    nb << "    vec3 " << vn << " = vec3(" << fmt_glsl_f(n.vec3_val.x) << ", "
+                       << fmt_glsl_f(n.vec3_val.y) << ", " << fmt_glsl_f(n.vec3_val.z) << ");\n";
+                }
                 glsl_vals[key_for(nid, "value")] = {MaterialPinType::Vec3, vn};
                 CpuPinVal cv{}; cv.type = MaterialPinType::Vec3; cv.v3 = n.vec3_val;
                 cpu_vals[key_for(nid, "value")] = cv;
                 break;
             }
-            case MaterialNodeKind::ConstantColor: {
+            case MaterialNodeKind::ConstantColor:
+            case MaterialNodeKind::ColorParam: {
                 const std::string vn = pfx + "_rgba";
-                body << "    vec4 " << vn << " = vec4(" << fmt_glsl_f(n.vec4_val.x) << ", "
-                     << fmt_glsl_f(n.vec4_val.y) << ", " << fmt_glsl_f(n.vec4_val.z) << ", "
-                     << fmt_glsl_f(n.vec4_val.w) << ");\n";
+                if (auto pit = node_to_param_slot.find(nid); pit != node_to_param_slot.end()) {
+                    nb << "    vec4 " << vn << " = mat_params[in_material_id * kMaterialParamStride + "
+                       << pit->second << "u];\n";
+                } else {
+                    nb << "    vec4 " << vn << " = vec4(" << fmt_glsl_f(n.vec4_val.x) << ", "
+                       << fmt_glsl_f(n.vec4_val.y) << ", " << fmt_glsl_f(n.vec4_val.z) << ", "
+                       << fmt_glsl_f(n.vec4_val.w) << ");\n";
+                }
                 glsl_vals[key_for(nid, "rgba")] = {MaterialPinType::Vec4, vn};
                 glsl_vals[key_for(nid, "rgb")]  = {MaterialPinType::Vec3, vn + ".rgb"};
                 glsl_vals[key_for(nid, "a")]    = {MaterialPinType::Float, vn + ".a"};
@@ -2421,23 +3427,12 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
             case MaterialNodeKind::TextureSample: {
                 const std::string uv_expr = get_glsl_vec2(nid, "uv", "in_uv");
                 const std::string vn = pfx + "_tex";
-                int resolved_slot = -1;
-                if (!n.texture_uri.empty()) {
-                    if (auto sit = uri_to_slot.find(tex_slot_key(n.texture_uri, n.texture_srgb));
-                        sit != uri_to_slot.end()) {
-                        resolved_slot = static_cast<int>(sit->second);
-                    }
-                } else if (const MaterialLink* tex_lk = lookup_link(nid, "tex")) {
-                    if (auto uit = node_tex_slot.find(tex_lk->from_node); uit != node_tex_slot.end()) {
-                        resolved_slot = uit->second;
-                    }
-                }
-                node_tex_slot[nid] = resolved_slot;
+                const int resolved_slot = resolve_tex_slot(nid, n);
                 if (resolved_slot >= 0) {
-                    body << "    vec4 " << vn << " = texture(bindless_textures[nonuniformEXT("
-                         << slot_field_expr(static_cast<uint32_t>(resolved_slot)) << ")], " << uv_expr << ");\n";
+                    nb << "    vec4 " << vn << " = texture(bindless_textures[nonuniformEXT("
+                       << slot_field_expr(static_cast<uint32_t>(resolved_slot)) << ")], " << uv_expr << ");\n";
                 } else {
-                    body << "    vec4 " << vn << " = vec4(1.0);\n";
+                    nb << "    vec4 " << vn << " = vec4(1.0);\n";
                 }
                 glsl_vals[key_for(nid, "rgba")] = {MaterialPinType::Vec4, vn};
                 glsl_vals[key_for(nid, "rgb")]  = {MaterialPinType::Vec3, vn + ".rgb"};
@@ -2459,14 +3454,119 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 cpu_vals[key_for(nid, "texture")] = cv4;
                 break;
             }
+            case MaterialNodeKind::TriplanarSample: {
+                uses_triplanar = true;
+                const int resolved_slot = resolve_tex_slot(nid, n);
+                const float def_scale = (std::abs(n.float_val) > 1e-6f) ? n.float_val : 1.0f;
+                const float def_sharp = (n.float_val2 > 0.0f) ? n.float_val2 : 4.0f;
+                const std::string wp_e = get_glsl_vec3_expr_default(nid, "world_pos", "in_world_pos");
+                const std::string wn_e = get_glsl_vec3_expr_default(nid, "world_normal", "geom_N");
+                const std::string sc_e = get_glsl_float(nid, "scale", def_scale);
+                const std::string sh_e = get_glsl_float(nid, "sharpness", def_sharp);
+                const std::string vn = pfx + "_tri";
+
+                if (resolved_slot >= 0) {
+                    const char* sfield = slot_field_expr(static_cast<uint32_t>(resolved_slot));
+                    nb << "    vec3 " << pfx << "_wn_raw = (" << wn_e << ");\n";
+                    nb << "    float " << pfx << "_wn_len = length(" << pfx << "_wn_raw);\n";
+                    nb << "    vec3 " << pfx << "_wn = (" << pfx << "_wn_len > 1e-5) ? (" << pfx << "_wn_raw / " << pfx << "_wn_len) : vec3(0.0, 1.0, 0.0);\n";
+                    nb << "    float " << pfx << "_sh = clamp((" << sh_e << "), 0.25, 32.0);\n";
+                    nb << "    vec3 " << pfx << "_w = pow(max(abs(" << pfx << "_wn), vec3(1e-4)), vec3(" << pfx << "_sh));\n";
+                    nb << "    " << pfx << "_w /= max(" << pfx << "_w.x + " << pfx << "_w.y + " << pfx << "_w.z, 1e-6);\n";
+                    nb << "    vec3 " << pfx << "_p = (" << wp_e << ") * (" << sc_e << ");\n";
+                    nb << "    vec4 " << pfx << "_sx = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.zy);\n";
+                    nb << "    vec4 " << pfx << "_sy = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xz);\n";
+                    nb << "    vec4 " << pfx << "_sz = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xy);\n";
+                    nb << "    vec4 " << vn << " = " << pfx << "_sx * " << pfx << "_w.x + " << pfx << "_sy * " << pfx << "_w.y + " << pfx << "_sz * " << pfx << "_w.z;\n";
+                } else {
+                    nb << "    vec4 " << vn << " = vec4(1.0);\n";
+                }
+                glsl_vals[key_for(nid, "rgba")] = {MaterialPinType::Vec4, vn};
+                glsl_vals[key_for(nid, "rgb")]  = {MaterialPinType::Vec3, vn + ".rgb"};
+                glsl_vals[key_for(nid, "r")]    = {MaterialPinType::Float, vn + ".r"};
+                glsl_vals[key_for(nid, "g")]    = {MaterialPinType::Float, vn + ".g"};
+                glsl_vals[key_for(nid, "b")]    = {MaterialPinType::Float, vn + ".b"};
+                glsl_vals[key_for(nid, "a")]    = {MaterialPinType::Float, vn + ".a"};
+                glsl_vals[key_for(nid, "texture")] = {MaterialPinType::Texture2D, vn};
+
+                CpuPinVal cv4{}; cv4.type = MaterialPinType::Vec4; cv4.v4 = Float4{1.0f, 1.0f, 1.0f, 1.0f};
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{1.0f, 1.0f, 1.0f};
+                CpuPinVal cv1{}; cv1.type = MaterialPinType::Float; cv1.f = 1.0f;
+                cpu_vals[key_for(nid, "rgba")] = cv4;
+                cpu_vals[key_for(nid, "rgb")] = cv3;
+                cpu_vals[key_for(nid, "r")] = cv1;
+                cpu_vals[key_for(nid, "g")] = cv1;
+                cpu_vals[key_for(nid, "b")] = cv1;
+                cpu_vals[key_for(nid, "a")] = cv1;
+                cpu_vals[key_for(nid, "texture")] = cv4;
+                break;
+            }
+            case MaterialNodeKind::ParallaxBump: {
+                uses_parallax = true;
+                const int resolved_slot = resolve_tex_slot(nid, n);
+                const float def_hscale = (std::abs(n.float_val) > 1e-6f) ? n.float_val : 0.04f;
+                const float def_str = (n.float_val2 > 0.0f) ? n.float_val2 : 2.0f;
+                const uint32_t steps = std::clamp(n.noise_octaves, 1u, 16u);
+                const std::string uv_e = get_glsl_vec2(nid, "uv", "in_uv");
+                const std::string hs_e = get_glsl_float(nid, "height_scale", def_hscale);
+                const std::string st_e = get_glsl_float(nid, "strength", def_str);
+                const std::string v_uv = pfx + "_uv";
+                const std::string v_nrm = pfx + "_nrm";
+                const std::string v_h = pfx + "_h";
+
+                nb << "    vec3 " << pfx << "_vts_raw = transpose(TBN) * V;\n";
+                nb << "    float " << pfx << "_vts_len = length(" << pfx << "_vts_raw);\n";
+                nb << "    vec3 " << pfx << "_vts = (" << pfx << "_vts_len > 1e-5) ? (" << pfx << "_vts_raw / " << pfx << "_vts_len) : vec3(0.0, 0.0, 1.0);\n";
+                nb << "    float " << pfx << "_hs = clamp((" << hs_e << "), -0.5, 0.5);\n";
+                nb << "    float " << pfx << "_st = clamp((" << st_e << "), -16.0, 16.0);\n";
+                if (resolved_slot >= 0) {
+                    const char* sfield = slot_field_expr(static_cast<uint32_t>(resolved_slot));
+                    nb << "    vec2 " << pfx << "_pdir = (" << pfx << "_vts.xy / max(" << pfx << "_vts.z, 0.2)) * " << pfx << "_hs;\n";
+                    nb << "    float " << pfx << "_ldepth = 1.0 / float(" << steps << "u);\n";
+                    nb << "    vec2 " << pfx << "_duv = " << pfx << "_pdir * " << pfx << "_ldepth;\n";
+                    nb << "    vec2 " << v_uv << " = (" << uv_e << ");\n";
+                    nb << "    float " << pfx << "_cur_layer = 0.0;\n";
+                    nb << "    float " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ").r;\n";
+                    nb << "    for (uint " << pfx << "_i = 0u; " << pfx << "_i < " << steps << "u; ++" << pfx << "_i) {\n";
+                    nb << "        if (" << pfx << "_cur_layer >= (1.0 - " << v_h << ")) break;\n";
+                    nb << "        " << v_uv << " -= " << pfx << "_duv;\n";
+                    nb << "        " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ").r;\n";
+                    nb << "        " << pfx << "_cur_layer += " << pfx << "_ldepth;\n";
+                    nb << "    }\n";
+                    nb << "    float " << pfx << "_hL = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.004, 0.0)).r;\n";
+                    nb << "    float " << pfx << "_hR = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.004, 0.0)).r;\n";
+                    nb << "    float " << pfx << "_hD = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.0, 0.004)).r;\n";
+                    nb << "    float " << pfx << "_hU = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.0, 0.004)).r;\n";
+                    nb << "    vec3 " << v_nrm << " = normalize(vec3(clamp((" << pfx << "_hL - " << pfx << "_hR) * " << pfx << "_st, -32.0, 32.0), clamp(("
+                       << pfx << "_hD - " << pfx << "_hU) * " << pfx << "_st, -32.0, 32.0), 1.0));\n";
+                } else {
+                    const std::string h_in = get_glsl_float(nid, "height", 0.5f);
+                    nb << "    float " << v_h << " = clamp((" << h_in << "), -1024.0, 1024.0);\n";
+                    nb << "    vec2 " << v_uv << " = (" << uv_e << ") - (" << pfx << "_vts.xy / max(" << pfx
+                       << "_vts.z, 0.2)) * ((" << v_h << " - 0.5) * " << pfx << "_hs);\n";
+                    nb << "    vec3 " << v_nrm << " = normalize(vec3(clamp(-dFdx(" << v_h << ") * " << pfx
+                       << "_st, -32.0, 32.0), clamp(-dFdy(" << v_h << ") * " << pfx << "_st, -32.0, 32.0), 1.0));\n";
+                }
+                glsl_vals[key_for(nid, "uv")]     = {MaterialPinType::Vec2, v_uv};
+                glsl_vals[key_for(nid, "normal")] = {MaterialPinType::Vec3, v_nrm};
+                glsl_vals[key_for(nid, "height")] = {MaterialPinType::Float, v_h};
+
+                CpuPinVal cv2{}; cv2.type = MaterialPinType::Vec2; cv2.v2 = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{0.0f, 0.0f, 1.0f};
+                CpuPinVal cv1{}; cv1.type = MaterialPinType::Float; cv1.f = sanitize_f(get_cpu_float(nid, "height", 0.5f));
+                cpu_vals[key_for(nid, "uv")] = cv2;
+                cpu_vals[key_for(nid, "normal")] = cv3;
+                cpu_vals[key_for(nid, "height")] = cv1;
+                break;
+            }
             case MaterialNodeKind::Time: {
                 uses_time = true;
                 const std::string vt = pfx + "_t";
                 const std::string vs = pfx + "_sin";
                 const std::string vc = pfx + "_cos";
-                body << "    float " << vt << " = u_time;\n";
-                body << "    float " << vs << " = sin(u_time);\n";
-                body << "    float " << vc << " = cos(u_time);\n";
+                nb << "    float " << vt << " = u_time;\n";
+                nb << "    float " << vs << " = sin(u_time);\n";
+                nb << "    float " << vc << " = cos(u_time);\n";
                 glsl_vals[key_for(nid, "time")]     = {MaterialPinType::Float, vt};
                 glsl_vals[key_for(nid, "sin_time")] = {MaterialPinType::Float, vs};
                 glsl_vals[key_for(nid, "cos_time")] = {MaterialPinType::Float, vc};
@@ -2478,7 +3578,8 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 cpu_vals[key_for(nid, "cos_time")] = cc;
                 break;
             }
-            case MaterialNodeKind::UVPan: {
+            case MaterialNodeKind::UVPan:
+            case MaterialNodeKind::UvPanner: {
                 uses_uv_pan = true;
                 const std::string uv_in = get_glsl_vec2(nid, "uv", "in_uv");
                 const std::string t_in = lookup_link(nid, "time")
@@ -2488,10 +3589,10 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                     uses_time = true;
                 }
                 const std::string vn = pfx + "_uv";
-                body << "    vec2 " << vn << " = (" << uv_in << ") * vec2("
-                     << fmt_glsl_f(n.vec2_val2.x) << ", " << fmt_glsl_f(n.vec2_val2.y)
-                     << ") + vec2(" << fmt_glsl_f(n.vec2_val.x) << ", " << fmt_glsl_f(n.vec2_val.y)
-                     << ") * (" << t_in << ");\n";
+                nb << "    vec2 " << vn << " = (" << uv_in << ") * vec2("
+                   << fmt_glsl_f(n.vec2_val2.x) << ", " << fmt_glsl_f(n.vec2_val2.y)
+                   << ") + vec2(" << fmt_glsl_f(n.vec2_val.x) << ", " << fmt_glsl_f(n.vec2_val.y)
+                   << ") * (" << t_in << ");\n";
                 glsl_vals[key_for(nid, "uv")] = {MaterialPinType::Vec2, vn};
 
                 const Float2 uv_c = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
@@ -2503,12 +3604,344 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 cpu_vals[key_for(nid, "uv")] = cv;
                 break;
             }
+            case MaterialNodeKind::UvRotator: {
+                uses_uv_pan = true;
+                const std::string uv_in = get_glsl_vec2(nid, "uv", "in_uv");
+                const std::string ang_in = get_glsl_float(nid, "angle", n.float_val);
+                const bool has_speed = std::abs(n.float_val2) > 1e-6f;
+                const std::string t_in = lookup_link(nid, "time")
+                    ? get_glsl_float(nid, "time", 0.0f)
+                    : std::string("u_time");
+                if (has_speed && !lookup_link(nid, "time")) {
+                    uses_time = true;
+                }
+                const std::string vn = pfx + "_uv";
+                nb << "    float " << pfx << "_ang = (" << ang_in << ")";
+                if (has_speed) {
+                    nb << " + (" << fmt_glsl_f(n.float_val2) << ") * (" << t_in << ")";
+                }
+                nb << ";\n";
+                nb << "    float " << pfx << "_c = cos(" << pfx << "_ang);\n";
+                nb << "    float " << pfx << "_s = sin(" << pfx << "_ang);\n";
+                nb << "    vec2 " << pfx << "_piv = vec2(" << fmt_glsl_f(n.vec2_val.x) << ", " << fmt_glsl_f(n.vec2_val.y) << ");\n";
+                nb << "    vec2 " << pfx << "_d = (" << uv_in << ") - " << pfx << "_piv;\n";
+                nb << "    vec2 " << vn << " = vec2(" << pfx << "_d.x * " << pfx << "_c - " << pfx << "_d.y * " << pfx
+                   << "_s, " << pfx << "_d.x * " << pfx << "_s + " << pfx << "_d.y * " << pfx << "_c) + " << pfx << "_piv;\n";
+                glsl_vals[key_for(nid, "uv")] = {MaterialPinType::Vec2, vn};
+
+                const Float2 uv_c = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
+                const float ang_c = get_cpu_float(nid, "angle", n.float_val) +
+                                    n.float_val2 * get_cpu_float(nid, "time", 0.0f);
+                const float ca = std::cos(ang_c);
+                const float sa = std::sin(ang_c);
+                const float dx = uv_c.x - n.vec2_val.x;
+                const float dy = uv_c.y - n.vec2_val.y;
+                CpuPinVal cv{};
+                cv.type = MaterialPinType::Vec2;
+                cv.v2 = Float2{dx * ca - dy * sa + n.vec2_val.x, dx * sa + dy * ca + n.vec2_val.y};
+                cpu_vals[key_for(nid, "uv")] = cv;
+                break;
+            }
+            case MaterialNodeKind::ValueNoise: {
+                const float def_sc = (std::abs(n.float_val) > 1e-6f) ? n.float_val : 4.0f;
+                const std::string uv_in = get_glsl_vec2(nid, "uv", "in_uv");
+                const std::string sc_in = get_glsl_float(nid, "scale", def_sc);
+                const std::string vn = pfx + "_vnoise";
+                nb << "    float " << vn << " = mg_value_noise((" << uv_in << ") * (" << sc_in << "));\n";
+                glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn};
+
+                const Float2 uvc = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
+                const float scc = get_cpu_float(nid, "scale", def_sc);
+                CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                cv.f = sanitize_f(cpu_value_noise(Float2{uvc.x * scc, uvc.y * scc}));
+                cpu_vals[key_for(nid, "value")] = cv;
+                break;
+            }
+            case MaterialNodeKind::FbmNoise: {
+                const float def_sc = (std::abs(n.float_val) > 1e-6f) ? n.float_val : 4.0f;
+                const float def_lac = (n.float_val2 > 0.0f) ? n.float_val2 : 2.0f;
+                const float def_gain = (n.float_val3 > 0.0f) ? n.float_val3 : 0.5f;
+                const uint32_t oct = std::clamp(n.noise_octaves, 1u, 8u);
+                const std::string uv_in = get_glsl_vec2(nid, "uv", "in_uv");
+                const std::string sc_in = get_glsl_float(nid, "scale", def_sc);
+                const std::string lac_in = get_glsl_float(nid, "lacunarity", def_lac);
+                const std::string gain_in = get_glsl_float(nid, "gain", def_gain);
+                const std::string vn = pfx + "_fbm";
+                nb << "    float " << vn << " = mg_fbm_noise((" << uv_in << ") * (" << sc_in << "), "
+                   << oct << ", max(" << lac_in << ", 1.0), clamp(" << gain_in << ", 0.05, 0.95));\n";
+                glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn};
+
+                const Float2 uvc = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
+                const float scc = get_cpu_float(nid, "scale", def_sc);
+                const float lacc = std::max(get_cpu_float(nid, "lacunarity", def_lac), 1.0f);
+                const float gainc = std::clamp(get_cpu_float(nid, "gain", def_gain), 0.05f, 0.95f);
+                CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                cv.f = sanitize_f(cpu_fbm_noise(Float2{uvc.x * scc, uvc.y * scc}, oct, lacc, gainc));
+                cpu_vals[key_for(nid, "value")] = cv;
+                break;
+            }
+            case MaterialNodeKind::VoronoiNoise: {
+                const float def_sc = (std::abs(n.float_val) > 1e-6f) ? n.float_val : 4.0f;
+                const float def_jit = std::clamp(n.float_val2, 0.0f, 1.0f);
+                const std::string uv_in = get_glsl_vec2(nid, "uv", "in_uv");
+                const std::string sc_in = get_glsl_float(nid, "scale", def_sc);
+                const std::string jit_in = get_glsl_float(nid, "jitter", def_jit);
+                const std::string vn = pfx + "_voro";
+                nb << "    vec3 " << vn << " = mg_voronoi_noise((" << uv_in << ") * (" << sc_in << "), " << jit_in << ");\n";
+                glsl_vals[key_for(nid, "distance")] = {MaterialPinType::Float, vn + ".x"};
+                glsl_vals[key_for(nid, "cell_id")]  = {MaterialPinType::Float, vn + ".y"};
+                glsl_vals[key_for(nid, "edge")]     = {MaterialPinType::Float, vn + ".z"};
+
+                const Float2 uvc = get_cpu_vec2(nid, "uv", Float2{0.5f, 0.5f});
+                const float scc = get_cpu_float(nid, "scale", def_sc);
+                const float jitc = get_cpu_float(nid, "jitter", def_jit);
+                const Float3 vr = cpu_voronoi_noise(Float2{uvc.x * scc, uvc.y * scc}, jitc);
+                CpuPinVal cd{}; cd.type = MaterialPinType::Float; cd.f = sanitize_f(vr.x);
+                CpuPinVal ci{}; ci.type = MaterialPinType::Float; ci.f = sanitize_f(vr.y);
+                CpuPinVal ce{}; ce.type = MaterialPinType::Float; ce.f = sanitize_f(vr.z);
+                cpu_vals[key_for(nid, "distance")] = cd;
+                cpu_vals[key_for(nid, "cell_id")] = ci;
+                cpu_vals[key_for(nid, "edge")] = ce;
+                break;
+            }
+            case MaterialNodeKind::VertexColor: {
+                const std::string vn = pfx + "_vcol";
+                nb << "    vec4 " << vn << " = in_instance_tint;\n";
+                glsl_vals[key_for(nid, "rgba")] = {MaterialPinType::Vec4, vn};
+                glsl_vals[key_for(nid, "rgb")]  = {MaterialPinType::Vec3, vn + ".rgb"};
+                glsl_vals[key_for(nid, "a")]    = {MaterialPinType::Float, vn + ".a"};
+                CpuPinVal cv4{}; cv4.type = MaterialPinType::Vec4; cv4.v4 = Float4{1.0f, 1.0f, 1.0f, 1.0f};
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{1.0f, 1.0f, 1.0f};
+                CpuPinVal cv1{}; cv1.type = MaterialPinType::Float; cv1.f = 1.0f;
+                cpu_vals[key_for(nid, "rgba")] = cv4;
+                cpu_vals[key_for(nid, "rgb")] = cv3;
+                cpu_vals[key_for(nid, "a")] = cv1;
+                break;
+            }
+            case MaterialNodeKind::WorldPos: {
+                const std::string vn = pfx + "_wpos";
+                nb << "    vec3 " << vn << " = in_world_pos;\n";
+                glsl_vals[key_for(nid, "xyz")] = {MaterialPinType::Vec3, vn};
+                glsl_vals[key_for(nid, "x")]   = {MaterialPinType::Float, vn + ".x"};
+                glsl_vals[key_for(nid, "y")]   = {MaterialPinType::Float, vn + ".y"};
+                glsl_vals[key_for(nid, "z")]   = {MaterialPinType::Float, vn + ".z"};
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{0.0f, 0.0f, 0.0f};
+                CpuPinVal cv1{}; cv1.type = MaterialPinType::Float; cv1.f = 0.0f;
+                cpu_vals[key_for(nid, "xyz")] = cv3;
+                cpu_vals[key_for(nid, "x")] = cv1;
+                cpu_vals[key_for(nid, "y")] = cv1;
+                cpu_vals[key_for(nid, "z")] = cv1;
+                break;
+            }
+            case MaterialNodeKind::WorldNormal: {
+                const std::string vn = pfx + "_wnrm";
+                nb << "    vec3 " << vn << " = geom_N;\n";
+                glsl_vals[key_for(nid, "xyz")] = {MaterialPinType::Vec3, vn};
+                glsl_vals[key_for(nid, "x")]   = {MaterialPinType::Float, vn + ".x"};
+                glsl_vals[key_for(nid, "y")]   = {MaterialPinType::Float, vn + ".y"};
+                glsl_vals[key_for(nid, "z")]   = {MaterialPinType::Float, vn + ".z"};
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{0.0f, 1.0f, 0.0f};
+                CpuPinVal cx{}; cx.type = MaterialPinType::Float; cx.f = 0.0f;
+                CpuPinVal cy{}; cy.type = MaterialPinType::Float; cy.f = 1.0f;
+                cpu_vals[key_for(nid, "xyz")] = cv3;
+                cpu_vals[key_for(nid, "x")] = cx;
+                cpu_vals[key_for(nid, "y")] = cy;
+                cpu_vals[key_for(nid, "z")] = cx;
+                break;
+            }
+            case MaterialNodeKind::ViewDir: {
+                const std::string vn = pfx + "_vdir";
+                const std::string vd = pfx + "_ndv";
+                nb << "    vec3 " << vn << " = V;\n";
+                nb << "    float " << vd << " = geom_NdotV;\n";
+                glsl_vals[key_for(nid, "xyz")]   = {MaterialPinType::Vec3, vn};
+                glsl_vals[key_for(nid, "ndotv")] = {MaterialPinType::Float, vd};
+                CpuPinVal cv3{}; cv3.type = MaterialPinType::Vec3; cv3.v3 = Float3{0.0f, 0.0f, 1.0f};
+                CpuPinVal cv1{}; cv1.type = MaterialPinType::Float; cv1.f = 0.5f;
+                cpu_vals[key_for(nid, "xyz")] = cv3;
+                cpu_vals[key_for(nid, "ndotv")] = cv1;
+                break;
+            }
+            case MaterialNodeKind::DepthFade: {
+                const float def_dist = (n.float_val > 1e-4f) ? n.float_val : 1.0f;
+                const std::string fd_e = get_glsl_float(nid, "fade_distance", def_dist);
+                const std::string do_e = get_glsl_float(nid, "depth_offset", n.float_val2);
+                const std::string vn = pfx + "_dfade";
+                const std::string vi = pfx + "_dfade_inv";
+                nb << "    float " << pfx << "_vz = max(-(ubo.view * vec4(in_world_pos, 1.0)).z, 0.0);\n";
+                nb << "    float " << vn << " = clamp((" << pfx << "_vz - (" << do_e << ")) / max(" << fd_e << ", 1e-4), 0.0, 1.0);\n";
+                nb << "    float " << vi << " = 1.0 - " << vn << ";\n";
+                glsl_vals[key_for(nid, "value")]     = {MaterialPinType::Float, vn};
+                glsl_vals[key_for(nid, "inv_value")] = {MaterialPinType::Float, vi};
+                const float fdc = std::max(get_cpu_float(nid, "fade_distance", def_dist), 1e-4f);
+                const float doc = get_cpu_float(nid, "depth_offset", n.float_val2);
+                const float fv = std::clamp((5.0f - doc) / fdc, 0.0f, 1.0f);
+                CpuPinVal cv{}; cv.type = MaterialPinType::Float; cv.f = fv;
+                CpuPinVal cvi{}; cvi.type = MaterialPinType::Float; cvi.f = 1.0f - fv;
+                cpu_vals[key_for(nid, "value")] = cv;
+                cpu_vals[key_for(nid, "inv_value")] = cvi;
+                break;
+            }
+            case MaterialNodeKind::Smoothstep: {
+                const MaterialPinType out_t = ag.inferred_output_type.at(nid);
+                const std::string vn = pfx + "_sstep";
+                auto cpu_sstep = [](float e0, float e1, float x) noexcept {
+                    const float span = e1 - e0;
+                    const float t = (std::abs(span) < 1e-5f)
+                        ? ((x >= e0) ? 1.0f : 0.0f)
+                        : std::clamp((x - e0) / span, 0.0f, 1.0f);
+                    return t * t * (3.0f - 2.0f * t);
+                };
+                if (out_t == MaterialPinType::Vec3) {
+                    const std::string e0 = get_glsl_vec3(nid, "edge0", Float3{n.float_val, n.float_val, n.float_val});
+                    const std::string e1 = get_glsl_vec3(nid, "edge1", Float3{n.float_val2, n.float_val2, n.float_val2});
+                    const std::string xe = get_glsl_vec3(nid, "x", Float3{n.float_val3, n.float_val3, n.float_val3});
+                    nb << "    vec3 " << pfx << "_e0 = (" << e0 << ");\n";
+                    nb << "    vec3 " << pfx << "_e1 = (" << e1 << ");\n";
+                    nb << "    vec3 " << pfx << "_x = (" << xe << ");\n";
+                    nb << "    vec3 " << pfx << "_span = " << pfx << "_e1 - " << pfx << "_e0;\n";
+                    nb << "    bvec3 " << pfx << "_deg = lessThan(abs(" << pfx << "_span), vec3(1e-5));\n";
+                    nb << "    vec3 " << pfx << "_safe = mix(" << pfx << "_span, vec3(1.0), " << pfx << "_deg);\n";
+                    nb << "    vec3 " << pfx << "_t = mix(clamp((" << pfx << "_x - " << pfx << "_e0) / " << pfx
+                       << "_safe, vec3(0.0), vec3(1.0)), step(" << pfx << "_e0, " << pfx << "_x), " << pfx << "_deg);\n";
+                    nb << "    vec3 " << vn << " = " << pfx << "_t * " << pfx << "_t * (3.0 - 2.0 * " << pfx << "_t);\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
+                    const Float3 v0 = get_cpu_vec3(nid, "edge0", Float3{n.float_val, n.float_val, n.float_val});
+                    const Float3 v1 = get_cpu_vec3(nid, "edge1", Float3{n.float_val2, n.float_val2, n.float_val2});
+                    const Float3 vx = get_cpu_vec3(nid, "x", Float3{n.float_val3, n.float_val3, n.float_val3});
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Vec3;
+                    cv.v3 = sanitize_f3(Float3{cpu_sstep(v0.x, v1.x, vx.x), cpu_sstep(v0.y, v1.y, vx.y), cpu_sstep(v0.z, v1.z, vx.z)});
+                    cpu_vals[key_for(nid, "out")] = cv;
+                } else {
+                    const std::string e0 = get_glsl_float(nid, "edge0", n.float_val);
+                    const std::string e1 = get_glsl_float(nid, "edge1", n.float_val2);
+                    const std::string xe = get_glsl_float(nid, "x", n.float_val3);
+                    nb << "    float " << pfx << "_e0 = (" << e0 << ");\n";
+                    nb << "    float " << pfx << "_e1 = (" << e1 << ");\n";
+                    nb << "    float " << pfx << "_x = (" << xe << ");\n";
+                    nb << "    float " << pfx << "_span = " << pfx << "_e1 - " << pfx << "_e0;\n";
+                    nb << "    float " << pfx << "_t = (abs(" << pfx << "_span) < 1e-5) ? step(" << pfx << "_e0, " << pfx
+                       << "_x) : clamp((" << pfx << "_x - " << pfx << "_e0) / " << pfx << "_span, 0.0, 1.0);\n";
+                    nb << "    float " << vn << " = " << pfx << "_t * " << pfx << "_t * (3.0 - 2.0 * " << pfx << "_t);\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
+                    const float v0 = get_cpu_float(nid, "edge0", n.float_val);
+                    const float v1 = get_cpu_float(nid, "edge1", n.float_val2);
+                    const float vx = get_cpu_float(nid, "x", n.float_val3);
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                    cv.f = sanitize_f(cpu_sstep(v0, v1, vx));
+                    cpu_vals[key_for(nid, "out")] = cv;
+                }
+                break;
+            }
+            case MaterialNodeKind::Remap: {
+                const MaterialPinType out_t = ag.inferred_output_type.at(nid);
+                const std::string vn = pfx + "_remap";
+                auto cpu_remap = [&](float x, float i0, float i1, float o0, float o1) noexcept {
+                    const float span = i1 - i0;
+                    float t = (std::abs(span) < 1e-5f) ? 0.0f : ((x - i0) / span);
+                    if (n.clamp_output) t = std::clamp(t, 0.0f, 1.0f);
+                    return o0 + (o1 - o0) * t;
+                };
+                if (out_t == MaterialPinType::Vec3) {
+                    const std::string xe = get_glsl_vec3(nid, "x", Float3{n.float_val3, n.float_val3, n.float_val3});
+                    const std::string i0 = get_glsl_vec3(nid, "in_min", Float3{n.float_val, n.float_val, n.float_val});
+                    const std::string i1 = get_glsl_vec3(nid, "in_max", Float3{n.float_val2, n.float_val2, n.float_val2});
+                    const std::string o0 = get_glsl_vec3(nid, "out_min", Float3{n.vec2_val.x, n.vec2_val.x, n.vec2_val.x});
+                    const std::string o1 = get_glsl_vec3(nid, "out_max", Float3{n.vec2_val.y, n.vec2_val.y, n.vec2_val.y});
+                    nb << "    vec3 " << pfx << "_span = (" << i1 << ") - (" << i0 << ");\n";
+                    nb << "    bvec3 " << pfx << "_deg = lessThan(abs(" << pfx << "_span), vec3(1e-5));\n";
+                    nb << "    vec3 " << pfx << "_safe = mix(" << pfx << "_span, vec3(1.0), " << pfx << "_deg);\n";
+                    nb << "    vec3 " << pfx << "_t = mix(((" << xe << ") - (" << i0 << ")) / " << pfx << "_safe, vec3(0.0), " << pfx << "_deg);\n";
+                    if (n.clamp_output) {
+                        nb << "    " << pfx << "_t = clamp(" << pfx << "_t, vec3(0.0), vec3(1.0));\n";
+                    }
+                    nb << "    vec3 " << vn << " = mix(" << o0 << ", " << o1 << ", " << pfx << "_t);\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
+                    const Float3 vx = get_cpu_vec3(nid, "x", Float3{n.float_val3, n.float_val3, n.float_val3});
+                    const Float3 vi0 = get_cpu_vec3(nid, "in_min", Float3{n.float_val, n.float_val, n.float_val});
+                    const Float3 vi1 = get_cpu_vec3(nid, "in_max", Float3{n.float_val2, n.float_val2, n.float_val2});
+                    const Float3 vo0 = get_cpu_vec3(nid, "out_min", Float3{n.vec2_val.x, n.vec2_val.x, n.vec2_val.x});
+                    const Float3 vo1 = get_cpu_vec3(nid, "out_max", Float3{n.vec2_val.y, n.vec2_val.y, n.vec2_val.y});
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Vec3;
+                    cv.v3 = sanitize_f3(Float3{
+                        cpu_remap(vx.x, vi0.x, vi1.x, vo0.x, vo1.x),
+                        cpu_remap(vx.y, vi0.y, vi1.y, vo0.y, vo1.y),
+                        cpu_remap(vx.z, vi0.z, vi1.z, vo0.z, vo1.z)});
+                    cpu_vals[key_for(nid, "out")] = cv;
+                } else {
+                    const std::string xe = get_glsl_float(nid, "x", n.float_val3);
+                    const std::string i0 = get_glsl_float(nid, "in_min", n.float_val);
+                    const std::string i1 = get_glsl_float(nid, "in_max", n.float_val2);
+                    const std::string o0 = get_glsl_float(nid, "out_min", n.vec2_val.x);
+                    const std::string o1 = get_glsl_float(nid, "out_max", n.vec2_val.y);
+                    nb << "    float " << pfx << "_span = (" << i1 << ") - (" << i0 << ");\n";
+                    nb << "    float " << pfx << "_t = (abs(" << pfx << "_span) < 1e-5) ? 0.0 : (((" << xe << ") - (" << i0 << ")) / " << pfx << "_span);\n";
+                    if (n.clamp_output) {
+                        nb << "    " << pfx << "_t = clamp(" << pfx << "_t, 0.0, 1.0);\n";
+                    }
+                    nb << "    float " << vn << " = mix(" << o0 << ", " << o1 << ", " << pfx << "_t);\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
+                    const float vx = get_cpu_float(nid, "x", n.float_val3);
+                    const float vi0 = get_cpu_float(nid, "in_min", n.float_val);
+                    const float vi1 = get_cpu_float(nid, "in_max", n.float_val2);
+                    const float vo0 = get_cpu_float(nid, "out_min", n.vec2_val.x);
+                    const float vo1 = get_cpu_float(nid, "out_max", n.vec2_val.y);
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                    cv.f = sanitize_f(cpu_remap(vx, vi0, vi1, vo0, vo1));
+                    cpu_vals[key_for(nid, "out")] = cv;
+                }
+                break;
+            }
+            case MaterialNodeKind::OneMinus: {
+                const MaterialPinType out_t = ag.inferred_output_type.at(nid);
+                const std::string vn = pfx + "_oneminus";
+                if (out_t == MaterialPinType::Vec3) {
+                    const std::string xe = get_glsl_vec3(nid, "x", Float3{n.float_val, n.float_val, n.float_val});
+                    nb << "    vec3 " << vn << " = vec3(1.0) - (" << xe << ");\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
+                    const Float3 vx = get_cpu_vec3(nid, "x", Float3{n.float_val, n.float_val, n.float_val});
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Vec3;
+                    cv.v3 = sanitize_f3(Float3{1.0f - vx.x, 1.0f - vx.y, 1.0f - vx.z});
+                    cpu_vals[key_for(nid, "out")] = cv;
+                } else {
+                    const std::string xe = get_glsl_float(nid, "x", n.float_val);
+                    nb << "    float " << vn << " = 1.0 - (" << xe << ");\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
+                    const float vx = get_cpu_float(nid, "x", n.float_val);
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                    cv.f = sanitize_f(1.0f - vx);
+                    cpu_vals[key_for(nid, "out")] = cv;
+                }
+                break;
+            }
+            case MaterialNodeKind::Saturate: {
+                const MaterialPinType out_t = ag.inferred_output_type.at(nid);
+                const std::string vn = pfx + "_sat";
+                if (out_t == MaterialPinType::Vec3) {
+                    const std::string xe = get_glsl_vec3(nid, "x", Float3{n.float_val, n.float_val, n.float_val});
+                    nb << "    vec3 " << vn << " = clamp(" << xe << ", vec3(0.0), vec3(1.0));\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
+                    const Float3 vx = get_cpu_vec3(nid, "x", Float3{n.float_val, n.float_val, n.float_val});
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Vec3;
+                    cv.v3 = sanitize_f3(Float3{std::clamp(vx.x, 0.0f, 1.0f), std::clamp(vx.y, 0.0f, 1.0f), std::clamp(vx.z, 0.0f, 1.0f)});
+                    cpu_vals[key_for(nid, "out")] = cv;
+                } else {
+                    const std::string xe = get_glsl_float(nid, "x", n.float_val);
+                    nb << "    float " << vn << " = clamp(" << xe << ", 0.0, 1.0);\n";
+                    glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
+                    const float vx = get_cpu_float(nid, "x", n.float_val);
+                    CpuPinVal cv{}; cv.type = MaterialPinType::Float;
+                    cv.f = sanitize_f(std::clamp(vx, 0.0f, 1.0f));
+                    cpu_vals[key_for(nid, "out")] = cv;
+                }
+                break;
+            }
             case MaterialNodeKind::Math: {
                 const std::string vn = pfx + "_out";
                 if (n.math_op == MaterialMathOp::Dot) {
                     const std::string a_e = get_glsl_vec3(nid, "a", Float3{n.float_val, n.float_val, n.float_val});
                     const std::string b_e = get_glsl_vec3(nid, "b", Float3{n.float_val2, n.float_val2, n.float_val2});
-                    body << "    float " << vn << " = dot(" << a_e << ", " << b_e << ");\n";
+                    nb << "    float " << vn << " = dot(" << a_e << ", " << b_e << ");\n";
                     glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
                     const Float3 av = get_cpu_vec3(nid, "a", Float3{n.float_val, n.float_val, n.float_val});
                     const Float3 bv = get_cpu_vec3(nid, "b", Float3{n.float_val2, n.float_val2, n.float_val2});
@@ -2517,7 +3950,7 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                     cpu_vals[key_for(nid, "out")] = cv;
                 } else if (n.math_op == MaterialMathOp::Normalize) {
                     const std::string a_e = get_glsl_vec3(nid, "a", Float3{0.0f, 0.0f, 1.0f});
-                    body << "    vec3 " << vn << " = normalize((" << a_e << ") + vec3(0.0, 0.0, 1e-6));\n";
+                    nb << "    vec3 " << vn << " = normalize((" << a_e << ") + vec3(0.0, 0.0, 1e-6));\n";
                     glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
                     const Float3 av = get_cpu_vec3(nid, "a", Float3{0.0f, 0.0f, 1.0f});
                     const Vec3 nv = normalize(Vec3(av.x, av.y, av.z + 1e-6f));
@@ -2535,15 +3968,15 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                         Float3 rv{0.0f, 0.0f, 0.0f};
                         switch (n.math_op) {
                             case MaterialMathOp::Add:
-                                body << "    vec3 " << vn << " = (" << a_e << ") + (" << b_e << ");\n";
+                                nb << "    vec3 " << vn << " = (" << a_e << ") + (" << b_e << ");\n";
                                 rv = {av.x + bv.x, av.y + bv.y, av.z + bv.z};
                                 break;
                             case MaterialMathOp::Sub:
-                                body << "    vec3 " << vn << " = (" << a_e << ") - (" << b_e << ");\n";
+                                nb << "    vec3 " << vn << " = (" << a_e << ") - (" << b_e << ");\n";
                                 rv = {av.x - bv.x, av.y - bv.y, av.z - bv.z};
                                 break;
                             case MaterialMathOp::Mul:
-                                body << "    vec3 " << vn << " = (" << a_e << ") * (" << b_e << ");\n";
+                                nb << "    vec3 " << vn << " = (" << a_e << ") * (" << b_e << ");\n";
                                 rv = {av.x * bv.x, av.y * bv.y, av.z * bv.z};
                                 break;
                             case MaterialMathOp::Div: {
@@ -2551,10 +3984,10 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                                     const float d = (std::abs(y) < 1e-5f) ? (y < 0.0f ? -1e-5f : 1e-5f) : y;
                                     return x / d;
                                 };
-                                body << "    vec3 " << pfx << "_den = (" << b_e << ");\n";
-                                body << "    vec3 " << pfx << "_safe = mix(" << pfx << "_den, mix(vec3(1e-5), vec3(-1e-5), lessThan("
-                                     << pfx << "_den, vec3(0.0))), lessThan(abs(" << pfx << "_den), vec3(1e-5)));\n";
-                                body << "    vec3 " << vn << " = (" << a_e << ") / " << pfx << "_safe;\n";
+                                nb << "    vec3 " << pfx << "_den = (" << b_e << ");\n";
+                                nb << "    vec3 " << pfx << "_safe = mix(" << pfx << "_den, mix(vec3(1e-5), vec3(-1e-5), lessThan("
+                                   << pfx << "_den, vec3(0.0))), lessThan(abs(" << pfx << "_den), vec3(1e-5)));\n";
+                                nb << "    vec3 " << vn << " = (" << a_e << ") / " << pfx << "_safe;\n";
                                 rv = {safe_div_f(av.x, bv.x), safe_div_f(av.y, bv.y), safe_div_f(av.z, bv.z)};
                                 break;
                             }
@@ -2563,20 +3996,20 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                                     const float p = std::pow(std::max(x, 1e-5f), y);
                                     return std::isfinite(p) ? p : 0.0f;
                                 };
-                                body << "    vec3 " << vn << " = pow(max(" << a_e << ", vec3(1e-5)), " << b_e << ");\n";
+                                nb << "    vec3 " << vn << " = pow(max(" << a_e << ", vec3(1e-5)), " << b_e << ");\n";
                                 rv = {safe_pow_f(av.x, bv.x), safe_pow_f(av.y, bv.y), safe_pow_f(av.z, bv.z)};
                                 break;
                             }
                             case MaterialMathOp::Sin:
-                                body << "    vec3 " << vn << " = sin(" << a_e << ");\n";
+                                nb << "    vec3 " << vn << " = sin(" << a_e << ");\n";
                                 rv = {std::sin(av.x), std::sin(av.y), std::sin(av.z)};
                                 break;
                             case MaterialMathOp::Clamp:
                             default:
-                                body << "    vec3 " << pfx << "_b = (" << b_e << ");\n";
-                                body << "    vec3 " << pfx << "_c = (" << c_e << ");\n";
-                                body << "    vec3 " << vn << " = clamp(" << a_e << ", min(" << pfx << "_b, " << pfx << "_c), max("
-                                     << pfx << "_b, " << pfx << "_c));\n";
+                                nb << "    vec3 " << pfx << "_b = (" << b_e << ");\n";
+                                nb << "    vec3 " << pfx << "_c = (" << c_e << ");\n";
+                                nb << "    vec3 " << vn << " = clamp(" << a_e << ", min(" << pfx << "_b, " << pfx << "_c), max("
+                                   << pfx << "_b, " << pfx << "_c));\n";
                                 rv = {std::clamp(av.x, std::min(bv.x, cv_max.x), std::max(bv.x, cv_max.x)),
                                       std::clamp(av.y, std::min(bv.y, cv_max.y), std::max(bv.y, cv_max.y)),
                                       std::clamp(av.z, std::min(bv.z, cv_max.z), std::max(bv.z, cv_max.z))};
@@ -2595,41 +4028,41 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                         float rv = 0.0f;
                         switch (n.math_op) {
                             case MaterialMathOp::Add:
-                                body << "    float " << vn << " = (" << a_e << ") + (" << b_e << ");\n";
+                                nb << "    float " << vn << " = (" << a_e << ") + (" << b_e << ");\n";
                                 rv = av + bv;
                                 break;
                             case MaterialMathOp::Sub:
-                                body << "    float " << vn << " = (" << a_e << ") - (" << b_e << ");\n";
+                                nb << "    float " << vn << " = (" << a_e << ") - (" << b_e << ");\n";
                                 rv = av - bv;
                                 break;
                             case MaterialMathOp::Mul:
-                                body << "    float " << vn << " = (" << a_e << ") * (" << b_e << ");\n";
+                                nb << "    float " << vn << " = (" << a_e << ") * (" << b_e << ");\n";
                                 rv = av * bv;
                                 break;
                             case MaterialMathOp::Div: {
                                 const float safe_b = (std::abs(bv) < 1e-5f) ? (bv < 0.0f ? -1e-5f : 1e-5f) : bv;
-                                body << "    float " << pfx << "_den = (" << b_e << ");\n";
-                                body << "    float " << vn << " = (" << a_e << ") / (abs(" << pfx << "_den) < 1e-5 ? ("
-                                     << pfx << "_den < 0.0 ? -1e-5 : 1e-5) : " << pfx << "_den);\n";
+                                nb << "    float " << pfx << "_den = (" << b_e << ");\n";
+                                nb << "    float " << vn << " = (" << a_e << ") / (abs(" << pfx << "_den) < 1e-5 ? ("
+                                   << pfx << "_den < 0.0 ? -1e-5 : 1e-5) : " << pfx << "_den);\n";
                                 rv = av / safe_b;
                                 break;
                             }
                             case MaterialMathOp::Pow: {
-                                body << "    float " << vn << " = pow(max(" << a_e << ", 1e-5), " << b_e << ");\n";
+                                nb << "    float " << vn << " = pow(max(" << a_e << ", 1e-5), " << b_e << ");\n";
                                 const float p = std::pow(std::max(av, 1e-5f), bv);
                                 rv = std::isfinite(p) ? p : 0.0f;
                                 break;
                             }
                             case MaterialMathOp::Sin:
-                                body << "    float " << vn << " = sin(" << a_e << ");\n";
+                                nb << "    float " << vn << " = sin(" << a_e << ");\n";
                                 rv = std::sin(av);
                                 break;
                             case MaterialMathOp::Clamp:
                             default:
-                                body << "    float " << pfx << "_b = (" << b_e << ");\n";
-                                body << "    float " << pfx << "_c = (" << c_e << ");\n";
-                                body << "    float " << vn << " = clamp(" << a_e << ", min(" << pfx << "_b, " << pfx << "_c), max("
-                                     << pfx << "_b, " << pfx << "_c));\n";
+                                nb << "    float " << pfx << "_b = (" << b_e << ");\n";
+                                nb << "    float " << pfx << "_c = (" << c_e << ");\n";
+                                nb << "    float " << vn << " = clamp(" << a_e << ", min(" << pfx << "_b, " << pfx << "_c), max("
+                                   << pfx << "_b, " << pfx << "_c));\n";
                                 rv = std::clamp(av, std::min(bv, cv_max), std::max(bv, cv_max));
                                 break;
                         }
@@ -2648,7 +4081,7 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 if (out_t == MaterialPinType::Vec3) {
                     const std::string a_e = get_glsl_vec3(nid, "a", Float3{0.0f, 0.0f, 0.0f});
                     const std::string b_e = get_glsl_vec3(nid, "b", Float3{1.0f, 1.0f, 1.0f});
-                    body << "    vec3 " << vn << " = mix(" << a_e << ", " << b_e << ", clamp(" << t_e << ", 0.0, 1.0));\n";
+                    nb << "    vec3 " << vn << " = mix(" << a_e << ", " << b_e << ", clamp(" << t_e << ", 0.0, 1.0));\n";
                     glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn};
                     const Float3 av = get_cpu_vec3(nid, "a", Float3{0.0f, 0.0f, 0.0f});
                     const Float3 bv = get_cpu_vec3(nid, "b", Float3{1.0f, 1.0f, 1.0f});
@@ -2660,7 +4093,7 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 } else {
                     const std::string a_e = get_glsl_float(nid, "a", 0.0f);
                     const std::string b_e = get_glsl_float(nid, "b", 1.0f);
-                    body << "    float " << vn << " = mix(" << a_e << ", " << b_e << ", clamp(" << t_e << ", 0.0, 1.0));\n";
+                    nb << "    float " << vn << " = mix(" << a_e << ", " << b_e << ", clamp(" << t_e << ", 0.0, 1.0));\n";
                     glsl_vals[key_for(nid, "out")] = {MaterialPinType::Float, vn};
                     const float av = get_cpu_float(nid, "a", 0.0f);
                     const float bv = get_cpu_float(nid, "b", 1.0f);
@@ -2676,8 +4109,8 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 const std::string p_e = get_glsl_float(nid, "power", def_pow);
                 const std::string b_e = get_glsl_float(nid, "bias", n.float_val2);
                 const std::string vn = pfx + "_fresnel";
-                body << "    float " << vn << " = clamp((" << b_e << ") + (1.0 - (" << b_e
-                     << ")) * pow(1.0 - geom_NdotV, max(" << p_e << ", 0.01)), 0.0, 1.0);\n";
+                nb << "    float " << vn << " = clamp((" << b_e << ") + (1.0 - (" << b_e
+                   << ")) * pow(1.0 - geom_NdotV, max(" << p_e << ", 0.01)), 0.0, 1.0);\n";
                 glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn};
                 const float pv = std::max(get_cpu_float(nid, "power", def_pow), 0.01f);
                 const float bv = get_cpu_float(nid, "bias", n.float_val2);
@@ -2690,9 +4123,9 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 const std::string c_e = get_glsl_vec3(nid, "color", Float3{0.5f, 0.5f, 1.0f});
                 const std::string s_e = get_glsl_float(nid, "strength", n.float_val);
                 const std::string vn = pfx + "_nrm";
-                body << "    vec3 " << vn << "_raw = (" << c_e << ") * 2.0 - 1.0;\n";
-                body << "    vec3 " << vn << " = normalize(vec3(" << vn << "_raw.xy * (" << s_e
-                     << "), max(" << vn << "_raw.z, 0.05)));\n";
+                nb << "    vec3 " << vn << "_raw = (" << c_e << ") * 2.0 - 1.0;\n";
+                nb << "    vec3 " << vn << " = normalize(vec3(" << vn << "_raw.xy * (" << s_e
+                   << "), max(" << vn << "_raw.z, 0.05)));\n";
                 glsl_vals[key_for(nid, "normal")] = {MaterialPinType::Vec3, vn};
                 CpuPinVal cv{}; cv.type = MaterialPinType::Vec3; cv.v3 = Float3{0.0f, 0.0f, 1.0f};
                 cpu_vals[key_for(nid, "normal")] = cv;
@@ -2707,36 +4140,48 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 const std::string ao_e = get_glsl_float(nid, "AO", n.master_ao);
                 const std::string em_e = get_glsl_vec3(nid, "Emissive", n.master_emissive);
                 const std::string cc_e = get_glsl_float(nid, "Clearcoat", n.master_clearcoat);
+                const std::string ccr_e = get_glsl_float(nid, "ClearcoatRoughness", n.master_clearcoat_roughness);
                 const std::string sh_e = get_glsl_float(nid, "Sheen", n.master_sheen);
-                const std::string ss_e = get_glsl_float(nid, "Subsurface", n.master_subsurface);
+                const std::string shc_e = get_glsl_vec3(nid, "SheenColor", n.master_sheen_color);
+                const std::string shr_e = get_glsl_float(nid, "SheenRoughness", n.master_sheen_roughness);
+                const std::string ss_e = get_glsl_float(nid, "SubsurfaceWeight", n.master_subsurface);
+                const std::string ssc_e = get_glsl_vec3(nid, "SubsurfaceColor", n.master_subsurface_color);
+                const std::string an_e = get_glsl_float(nid, "Anisotropy", n.master_anisotropy);
                 const std::string op_e = get_glsl_float(nid, "Opacity", n.master_opacity);
 
-                body << "\n    vec3 mg_base_color = " << bc_e << ";\n";
-                body << "    float mg_metallic = " << mt_e << ";\n";
-                body << "    float mg_roughness = " << rg_e << ";\n";
-                body << "    bool mg_has_normal = " << (has_normal ? "true" : "false") << ";\n";
-                body << "    vec3 mg_normal_ts = " << nm_e << ";\n";
-                body << "    float mg_ao = " << ao_e << ";\n";
-                body << "    vec3 mg_emissive = " << em_e << ";\n";
-                body << "    float mg_clearcoat = " << cc_e << ";\n";
-                body << "    float mg_clearcoat_roughness = " << fmt_glsl_f(n.master_clearcoat_roughness) << ";\n";
-                body << "    float mg_sheen = " << sh_e << ";\n";
-                body << "    vec3 mg_sheen_color = vec3(" << fmt_glsl_f(n.master_sheen_color.x) << ", "
-                     << fmt_glsl_f(n.master_sheen_color.y) << ", " << fmt_glsl_f(n.master_sheen_color.z) << ");\n";
-                body << "    float mg_subsurface = " << ss_e << ";\n";
-                body << "    vec3 mg_subsurface_color = vec3(" << fmt_glsl_f(n.master_subsurface_color.x) << ", "
-                     << fmt_glsl_f(n.master_subsurface_color.y) << ", " << fmt_glsl_f(n.master_subsurface_color.z) << ");\n";
-                body << "    float mg_opacity = clamp(" << op_e << ", 0.0, 1.0);\n";
-                body << "    uint mg_alpha_mode = " << static_cast<uint32_t>(graph.alpha_mode) << "u;\n";
-                body << "    float mg_alpha_cutoff = " << fmt_glsl_f(graph.alpha_cutoff) << ";\n";
+                if (lookup_link(nid, "Anisotropy") != nullptr || std::abs(n.master_anisotropy) > 1e-4f) {
+                    uses_anisotropy = true;
+                }
+
+                nb << "    vec3 mg_base_color = " << bc_e << ";\n";
+                nb << "    float mg_metallic = " << mt_e << ";\n";
+                nb << "    float mg_roughness = " << rg_e << ";\n";
+                nb << "    bool mg_has_normal = " << (has_normal ? "true" : "false") << ";\n";
+                nb << "    vec3 mg_normal_ts = " << nm_e << ";\n";
+                nb << "    float mg_ao = " << ao_e << ";\n";
+                nb << "    vec3 mg_emissive = " << em_e << ";\n";
+                nb << "    float mg_clearcoat = " << cc_e << ";\n";
+                nb << "    float mg_clearcoat_roughness = " << ccr_e << ";\n";
+                nb << "    float mg_sheen = " << sh_e << ";\n";
+                nb << "    vec3 mg_sheen_color = " << shc_e << ";\n";
+                nb << "    float mg_sheen_roughness = " << shr_e << ";\n";
+                nb << "    float mg_subsurface = " << ss_e << ";\n";
+                nb << "    vec3 mg_subsurface_color = " << ssc_e << ";\n";
+                nb << "    float mg_anisotropy = " << an_e << ";\n";
+                nb << "    float mg_opacity = clamp(" << op_e << ", 0.0, 1.0);\n";
+                nb << "    uint mg_alpha_mode = " << static_cast<uint32_t>(graph.alpha_mode) << "u;\n";
+                nb << "    float mg_alpha_cutoff = " << fmt_glsl_f(graph.alpha_cutoff) << ";\n";
 
                 const Float3 bc_c = sanitize_f3(get_cpu_vec3(nid, "BaseColor", n.master_base_color));
                 const float mt_c = std::clamp(sanitize_f(get_cpu_float(nid, "Metallic", n.master_metallic)), 0.0f, 1.0f);
                 const float rg_c = std::clamp(sanitize_f(get_cpu_float(nid, "Roughness", n.master_roughness)), 0.045f, 1.0f);
                 const Float3 em_c = sanitize_f3(get_cpu_vec3(nid, "Emissive", n.master_emissive));
                 const float cc_c = std::clamp(sanitize_f(get_cpu_float(nid, "Clearcoat", n.master_clearcoat)), 0.0f, 1.0f);
+                const float ccr_c = std::clamp(sanitize_f(get_cpu_float(nid, "ClearcoatRoughness", n.master_clearcoat_roughness)), 0.04f, 1.0f);
                 const float sh_c = std::clamp(sanitize_f(get_cpu_float(nid, "Sheen", n.master_sheen)), 0.0f, 1.0f);
-                const float ss_c = std::clamp(sanitize_f(get_cpu_float(nid, "Subsurface", n.master_subsurface)), 0.0f, 1.0f);
+                const Float3 shc_c = sanitize_f3(get_cpu_vec3(nid, "SheenColor", n.master_sheen_color));
+                const float ss_c = std::clamp(sanitize_f(get_cpu_float(nid, "SubsurfaceWeight", n.master_subsurface)), 0.0f, 1.0f);
+                const Float3 ssc_c = sanitize_f3(get_cpu_vec3(nid, "SubsurfaceColor", n.master_subsurface_color));
                 const float op_c = std::clamp(sanitize_f(get_cpu_float(nid, "Opacity", n.master_opacity)), 0.0f, 1.0f);
 
                 baked.albedo = Float4{std::max(0.0f, bc_c.x), std::max(0.0f, bc_c.y), std::max(0.0f, bc_c.z), op_c};
@@ -2744,11 +4189,11 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 baked.roughness = rg_c;
                 baked.emissive = std::max({0.0f, em_c.x, em_c.y, em_c.z});
                 baked.clearcoat = cc_c;
-                baked.clearcoat_roughness = std::clamp(sanitize_f(n.master_clearcoat_roughness), 0.04f, 1.0f);
+                baked.clearcoat_roughness = ccr_c;
                 baked.sheen = sh_c;
-                baked.sheen_color = sanitize_f3(n.master_sheen_color);
+                baked.sheen_color = shc_c;
                 baked.subsurface = ss_c;
-                baked.subsurface_color = sanitize_f3(n.master_subsurface_color);
+                baked.subsurface_color = ssc_c;
                 break;
             }
             case MaterialNodeKind::Custom: {
@@ -2795,19 +4240,19 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                     uses_time = true;
                 }
                 if (!ev_res->glsl_statements.empty()) {
-                    body << "    " << ev_res->glsl_statements;
+                    nb << "    " << ev_res->glsl_statements;
                     if (ev_res->glsl_statements.back() != '\n') {
-                        body << "\n";
+                        nb << "\n";
                     }
                 }
                 const std::string vn_out = pfx + "_custom_out";
                 const std::string vn_val = pfx + "_custom_val";
                 if (ev_res->output_type == MaterialPinType::Float) {
-                    body << "    float " << vn_val << " = (" << ev_res->glsl_expr << ");\n";
-                    body << "    vec3 " << vn_out << " = vec3(" << vn_val << ");\n";
+                    nb << "    float " << vn_val << " = (" << ev_res->glsl_expr << ");\n";
+                    nb << "    vec3 " << vn_out << " = vec3(" << vn_val << ");\n";
                 } else {
-                    body << "    vec3 " << vn_out << " = (" << ev_res->glsl_expr << ");\n";
-                    body << "    float " << vn_val << " = (" << vn_out << ").r;\n";
+                    nb << "    vec3 " << vn_out << " = (" << ev_res->glsl_expr << ");\n";
+                    nb << "    float " << vn_val << " = (" << vn_out << ").r;\n";
                 }
                 glsl_vals[key_for(nid, "out")] = {MaterialPinType::Vec3, vn_out};
                 glsl_vals[key_for(nid, "value")] = {MaterialPinType::Float, vn_val};
@@ -2823,44 +4268,138 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 break;
             }
         }
+
+        glsl.append_block(nb.str(), n.id, n.name, section_name);
     }
 
-    const bool alpha_blend = (graph.alpha_mode == 2u);
-    const bool emit_mrt = opts.nextgen_outputs && !alpha_blend;
+    std::string resolved_solo_pin;
+    if (opts.debug_preview_node_id != 0u) {
+        const MaterialNode& sn = *ag.node_by_id.at(opts.debug_preview_node_id);
+        std::ostringstream sb;
+        if (opts.emit_node_comments) {
+            sb << "\n    // @solo_preview:" << sn.id << ":" << sanitize_glsl_comment(sn.name) << "\n";
+        }
+        if (sn.kind == MaterialNodeKind::MasterPBR) {
+            resolved_solo_pin = opts.debug_preview_pin.empty() ? std::string("BaseColor") : opts.debug_preview_pin;
+            sb << "    vec3 solo_rgb = clamp(mg_base_color + mg_emissive, vec3(0.0), vec3(4.0));\n";
+        } else {
+            const auto sp = describe_material_node_pins(sn.kind, sn.math_op);
+            std::string chosen_pin = opts.debug_preview_pin;
+            if (chosen_pin.empty()) {
+                // Prefer rgb -> xyz -> normal -> out -> value -> distance -> uv -> rgba -> first output
+                const char* prefs[] = {"rgb", "xyz", "normal", "out", "value", "distance", "uv", "rgba"};
+                for (const char* pref : prefs) {
+                    MaterialPinDesc d{};
+                    if (find_pin(sp, pref, true, d, sn.kind)) {
+                        chosen_pin = pref;
+                        break;
+                    }
+                }
+                if (chosen_pin.empty()) {
+                    for (const MaterialPinDesc& p : sp) {
+                        if (p.is_output) {
+                            chosen_pin = std::string(p.name);
+                            break;
+                        }
+                    }
+                }
+            }
+            const std::string gkey = key_for(sn.id, chosen_pin);
+            auto git = glsl_vals.find(gkey);
+            if (git == glsl_vals.end()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("Unknown solo preview output pin '{}.{}'", sn.name, chosen_pin)));
+            }
+            resolved_solo_pin = chosen_pin;
+            const GlslPinExpr& pe = git->second;
+            const bool is_normal_like =
+                (sn.kind == MaterialNodeKind::NormalMap ||
+                 sn.kind == MaterialNodeKind::WorldNormal ||
+                 sn.kind == MaterialNodeKind::ViewDir ||
+                 (sn.kind == MaterialNodeKind::ParallaxBump && chosen_pin == "normal"));
 
-    std::string full_glsl;
-    full_glsl.reserve(12288u);
-    full_glsl += kGlslPreambleBindless;
-    full_glsl += emit_mrt ? kGlslOutputsNextgen : kGlslOutputsSingle;
-    full_glsl += kGlslBindingsAndBrdf;
-    full_glsl += body.str();
-    full_glsl += kGlslLightingFooter;
-    if (emit_mrt) {
-        full_glsl += "\n    out_hdr_color = vec4(color, 1.0);\n";
-        full_glsl += "    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);\n";
-        full_glsl += "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n";
-        full_glsl += "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n";
-        full_glsl += "    out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);\n";
-        full_glsl += "}\n";
+            if (pe.type == MaterialPinType::Float) {
+                if (opts.debug_preview_false_color) {
+                    sb << "    vec3 solo_rgb = mg_false_color(" << pe.expr << ");\n";
+                } else {
+                    sb << "    vec3 solo_rgb = vec3(clamp(" << pe.expr << ", 0.0, 1.0));\n";
+                }
+            } else if (pe.type == MaterialPinType::Vec2) {
+                sb << "    vec3 solo_rgb = vec3(fract(" << pe.expr << "), 0.0);\n";
+            } else if (pe.type == MaterialPinType::Vec3) {
+                if (is_normal_like) {
+                    sb << "    vec3 solo_rgb = normalize(" << pe.expr << ") * 0.5 + 0.5;\n";
+                } else {
+                    sb << "    vec3 solo_rgb = max(" << pe.expr << ", vec3(0.0));\n";
+                }
+            } else {
+                sb << "    vec3 solo_rgb = max((" << pe.expr << ").rgb, vec3(0.0));\n";
+            }
+        }
+        if (emit_mrt) {
+            sb << "    out_hdr_color = vec4(solo_rgb, 1.0);\n";
+            sb << "    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);\n";
+            sb << "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n";
+            sb << "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n";
+            sb << "    out_normal_roughness = vec4(geom_N * 0.5 + 0.5, 0.5);\n";
+            sb << "}\n";
+        } else {
+            sb << "    out_hdr_color = vec4(solo_rgb, 1.0);\n";
+            sb << "}\n";
+        }
+        glsl.append_block(sb.str(), sn.id, sn.name, "solo_preview");
     } else {
-        full_glsl += "\n    out_hdr_color = vec4(color, mg_opacity);\n";
-        full_glsl += "}\n";
+        glsl.append_block(kGlslLightingFooter, 0u, "", "lighting");
+        if (emit_mrt) {
+            glsl.append_block(
+                "\n    out_hdr_color = vec4(color, 1.0);\n"
+                "    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);\n"
+                "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n"
+                "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n"
+                "    out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);\n"
+                "}\n",
+                0u, "", "lighting");
+        } else {
+            glsl.append_block(
+                "\n    out_hdr_color = vec4(color, mg_opacity);\n"
+                "}\n",
+                0u, "", "lighting");
+        }
     }
 
     if (!opts.bindless_textures) {
-        full_glsl = make_non_bindless_material_glsl(full_glsl);
+        glsl.source = make_non_bindless_material_glsl(glsl.source);
+    }
+
+    uint64_t final_hash = compute_material_graph_hash(graph);
+    if (opts.debug_preview_node_id != 0u) {
+        final_hash = hash_u64(final_hash, 0x534F4C4F50524556ULL); // "SOLOPREV"
+        final_hash = hash_u64(final_hash, opts.debug_preview_node_id);
+        final_hash = hash_str(final_hash, resolved_solo_pin);
+        final_hash = hash_u64(final_hash, opts.debug_preview_false_color ? 1u : 0u);
+        if (final_hash == 0u) final_hash = 1u;
     }
 
     CompiledMaterialGraph compiled{};
-    compiled.graph_hash = compute_material_graph_hash(graph);
-    compiled.glsl_fragment_source = std::move(full_glsl);
+    compiled.graph_hash = final_hash;
+    compiled.glsl_fragment_source = std::move(glsl.source);
     compiled.baked_material = std::move(baked);
     compiled.referenced_textures = extract_material_dependencies(graph);
     compiled.texture_slot_uris = std::move(slot_uris);
     compiled.texture_slot_srgb = slot_srgb;
+    compiled.line_map = std::move(glsl.line_map);
+    compiled.parameter_slots = std::move(param_slots);
+    compiled.solo_preview_node_id = opts.debug_preview_node_id;
+    compiled.solo_preview_pin = std::move(resolved_solo_pin);
     compiled.uses_time = uses_time;
     compiled.uses_fresnel = uses_fresnel;
     compiled.uses_uv_pan = uses_uv_pan;
+    compiled.uses_parameters = !compiled.parameter_slots.empty();
+    compiled.uses_triplanar = uses_triplanar;
+    compiled.uses_parallax = uses_parallax;
+    compiled.uses_procedural_noise = need_noise_helpers;
+    compiled.uses_anisotropy = uses_anisotropy;
     compiled.alpha_blend = alpha_blend;
     compiled.node_count = static_cast<uint32_t>(graph.nodes.size());
     compiled.link_count = static_cast<uint32_t>(graph.links.size());
@@ -2900,11 +4439,18 @@ uint64_t material_glslc_invocation_count() noexcept {
     return g_material_glslc_invocations.load(std::memory_order_acquire);
 }
 
-Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
+Result<std::vector<uint32_t>> compile_material_glsl_to_spv_with_diagnostics(
     std::string_view glsl_fragment_source,
+    const std::vector<MaterialLineMapEntry>& line_map,
+    std::vector<MaterialCompileDiagnostic>& out_diagnostics,
+    std::string* out_raw_compiler_output,
     std::string_view debug_name,
     rhi::ShaderCache* cache,
     bool* out_cache_hit) {
+    out_diagnostics.clear();
+    if (out_raw_compiler_output) {
+        out_raw_compiler_output->clear();
+    }
     if (out_cache_hit) {
         *out_cache_hit = false;
     }
@@ -2970,7 +4516,19 @@ Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
     if (!rc) {
         return std::unexpected(rc.error());
     }
+    if (out_raw_compiler_output) {
+        *out_raw_compiler_output = compiler_out;
+    }
+    if (!compiler_out.empty()) {
+        out_diagnostics = parse_glslc_diagnostics(compiler_out, line_map);
+    }
     if (*rc != 0) {
+        if (out_diagnostics.empty()) {
+            out_diagnostics.push_back(MaterialCompileDiagnostic{
+                0u, "", 0u, MaterialDiagnosticSeverity::Error,
+                compiler_out.empty() ? "glslc exited with non-zero status" : compiler_out
+            });
+        }
         return std::unexpected(make_error(
             ErrorCode::ValidationError,
             std::format("glslc failed for '{}' (exit {}): {}", debug_name, *rc, compiler_out)));
@@ -2981,6 +4539,16 @@ Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
         active_cache.store_material_spv(cache_key, *spv_res);
     }
     return spv_res;
+}
+
+Result<std::vector<uint32_t>> compile_material_glsl_to_spv(
+    std::string_view glsl_fragment_source,
+    std::string_view debug_name,
+    rhi::ShaderCache* cache,
+    bool* out_cache_hit) {
+    std::vector<MaterialCompileDiagnostic> ignored_diags;
+    return compile_material_glsl_to_spv_with_diagnostics(
+        glsl_fragment_source, {}, ignored_diags, nullptr, debug_name, cache, out_cache_hit);
 }
 
 Status save_spirv_words(const std::filesystem::path& path,

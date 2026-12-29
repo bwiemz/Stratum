@@ -866,7 +866,7 @@ void main() {
             vec3 ccol = clamp(k, 0.0, 1.0) * 0.85 + 0.15;
             vec3 L_sun = normalize(-ubo.sun_dir.xyz);
             color = ccol * (0.62 + 0.38 * max(dot(N, L_sun), 0.15));
-        } else {
+        } else if (debug_mode == 10u) {
             // 10u: DDGI / GI Probe Irradiance & Lattice
             vec3 orig = (ddgi.flags_and_counts.x != 0u) ? ddgi.grid_origin_enabled.xyz : ubo.gi_origin.xyz;
             vec3 sp = (ddgi.flags_and_counts.x != 0u)
@@ -886,6 +886,23 @@ void main() {
                 irr = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
             }
             color = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        } else {
+            // 11u: Shader Complexity Heatmap (per-material normalized SPIR-V cost packed in mat.flags[24..31])
+            float t = clamp(float((mat.flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
+            vec3 c0 = vec3(0.06, 0.22, 0.88);
+            vec3 c1 = vec3(0.04, 0.78, 0.86);
+            vec3 c2 = vec3(0.18, 0.86, 0.28);
+            vec3 c3 = vec3(0.98, 0.88, 0.14);
+            vec3 c4 = vec3(0.98, 0.24, 0.08);
+            vec3 c5 = vec3(1.00, 0.96, 0.94);
+            vec3 heat = c5;
+            if (t < 0.20)      heat = mix(c0, c1, t / 0.20);
+            else if (t < 0.42) heat = mix(c1, c2, (t - 0.20) / 0.22);
+            else if (t < 0.65) heat = mix(c2, c3, (t - 0.42) / 0.23);
+            else if (t < 0.86) heat = mix(c3, c4, (t - 0.65) / 0.21);
+            else               heat = mix(c4, c5, (t - 0.86) / 0.14);
+            vec3 L_sun = normalize(-ubo.sun_dir.xyz);
+            color = heat * (0.82 + 0.18 * max(dot(N, L_sun), 0.15));
         }
     }
 

@@ -24,11 +24,13 @@
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/simulation_session.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
@@ -86,7 +88,11 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "                                         Inspect host platform targets, Vulkan GPUs, & hardware features\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>] [--width W] [--height H]\n"
-        "      [--open-frame-debugger] [--open-memory] [--nextgen] [--plugin <path>]\n"
+        "      [--open-frame-debugger] [--open-memory] [--open-material-editor] [--open-material <file.stmat>]\n"
+        "      [--open-shader-debug] [--nextgen] [--plugin <path>]\n"
+        "  material-debug <file.stmat> [options]  Inspect, compile, disassemble, and profile a .stmat material graph\n"
+        "      [--solo-node <id|name>] [--solo-pin <pin>] [--false-color] [--dump-glsl <out>]\n"
+        "      [--disasm] [--complexity] [--target glsl|hlsl|msl|wgsl|all] [--json] [--plugin <path>]\n"
         "  frame-capture <scene.stscene> --out <capture.json> [options]\n"
         "                                         Capture single-frame RenderGraph DAG, CPU flame graph, memory snapshot & pass PNGs\n"
         "      [--trace <chrome.json>] [--pass-png-dir <dir>] [--nextgen] [--gpu <sel>]\n"
@@ -150,6 +156,9 @@ void print_editor_usage(FILE* stream, std::string_view argv0) {
         "  --dump-png <path>   Write final editor frame to a lossless RGBA8 PNG file\n"
         "  --open-frame-debugger  Open the integrated [Frame Debug] panel on startup\n"
         "  --open-memory       Open the integrated [Memory] visualization panel on startup\n"
+        "  --open-material-editor Open the integrated [Material Graph] editor panel on startup\n"
+        "  --open-material <path> Open a specific .stmat material graph on startup\n"
+        "  --open-shader-debug Open the Shader Debug inspector drawer inside Material Graph Editor\n"
         "  --width <W>         Window/render width in pixels (default 1280)\n"
         "  --height <H>        Window/render height in pixels (default 720)\n"
         "  --nextgen           Enable Next-Gen rendering inside the editor viewport\n"
@@ -1109,6 +1118,9 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
     bool nextgen = false;
     bool open_frame_debugger = false;
     bool open_memory = false;
+    bool open_material_editor = false;
+    bool open_shader_debug = false;
+    std::filesystem::path open_material_path;
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -1139,6 +1151,16 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             open_frame_debugger = true;
         } else if (arg == "--open-memory") {
             open_memory = true;
+        } else if (arg == "--open-material-editor") {
+            open_material_editor = true;
+        } else if (arg == "--open-shader-debug") {
+            open_shader_debug = true;
+            open_material_editor = true;
+        } else if (arg == "--open-material") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            open_material_path = v;
+            open_material_editor = true;
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, frames)) {
@@ -1222,6 +1244,9 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
         ecfg.nextgen_rendering = nextgen;
         ecfg.open_frame_debugger = open_frame_debugger;
         ecfg.open_memory_visualizer = open_memory;
+        ecfg.open_material_editor = open_material_editor;
+        ecfg.open_shader_debug = open_shader_debug;
+        ecfg.open_material_path = open_material_path;
         ecfg.poll_disk = !scene_path.empty();
         if (plugin_paths.empty() && !scene_path.empty()) {
             plugin_paths = discover_soak_project_plugins(scene_path);
@@ -3689,6 +3714,425 @@ int cmd_crash_dump(int argc, char** argv) {
     return live_bytes == 0ULL ? 0 : 1;
 }
 
+void print_material_debug_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s material-debug <file.stmat> [options]\n"
+        "  --solo-node <id|name>  Compile solo unlit preview for a specific node id or name\n"
+        "  --solo-pin <pin>       Optional specific output pin when --solo-node is set\n"
+        "  --false-color          Use false-color ramp for scalar solo-node previews\n"
+        "  --dump-glsl <path>     Write line-mapped GLSL 460 fragment source to <path>\n"
+        "  --disasm               Include SPIR-V disassembly output\n"
+        "  --complexity           Compile SPIR-V and report ALU/SFU/tex/branch/VGPR complexity\n"
+        "  --target <lang>        Emit cross-compiled preview: glsl|hlsl|msl|wgsl|all\n"
+        "  --non-bindless         Generate 64-slot non-bindless GLSL fallback variant\n"
+        "  --json                 Emit structured JSON report to stdout\n"
+        "  --plugin <path>        Load a Stratum plugin shared library (repeatable)\n"
+        "  -h, --help             Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    std::filesystem::path stmat_path;
+    std::string solo_node_spec;
+    std::string solo_pin;
+    bool false_color = false;
+    std::filesystem::path dump_glsl_path;
+    bool want_disasm = false;
+    bool want_complexity = false;
+    std::string cross_target;
+    bool bindless = true;
+    bool json_out = false;
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_material_debug_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--solo-node") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            solo_node_spec = v;
+        } else if (arg == "--solo-pin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            solo_pin = v;
+        } else if (arg == "--false-color") {
+            false_color = true;
+        } else if (arg == "--dump-glsl") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            dump_glsl_path = v;
+        } else if (arg == "--disasm") {
+            want_disasm = true;
+        } else if (arg == "--complexity") {
+            want_complexity = true;
+        } else if (arg == "--target") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cross_target = v;
+        } else if (arg == "--non-bindless") {
+            bindless = false;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::fprintf(stderr, "Unknown option for material-debug: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_material_debug_usage(stderr, argv0);
+            return 2;
+        } else if (stmat_path.empty()) {
+            stmat_path = arg;
+        } else {
+            std::fprintf(stderr, "Unexpected positional argument: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    if (stmat_path.empty()) {
+        std::fprintf(stderr, "material-debug requires a <file.stmat> path\n");
+        print_material_debug_usage(stderr, argv0);
+        return 2;
+    }
+
+    auto emit_json_error = [&](const std::string& err_msg, const std::string& mat_name = {}) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("ok", false);
+        root.set("path", stmat_path.string());
+        if (!mat_name.empty()) {
+            root.set("name", mat_name);
+        }
+        root.set("error", err_msg);
+        const std::string txt = stratum::scene::dump_json(root, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+    };
+
+    if (!cross_target.empty() &&
+        cross_target != "glsl" && cross_target != "hlsl" &&
+        cross_target != "msl" && cross_target != "wgsl" && cross_target != "all") {
+        const std::string err = "Invalid --target '" + cross_target +
+                                "' (expected glsl, hlsl, msl, wgsl, or all)";
+        if (json_out) {
+            emit_json_error(err);
+        } else {
+            std::fprintf(stderr, "%s\n", err.c_str());
+        }
+        return 2;
+    }
+
+    struct ScopedStderrLogGuard {
+        bool active = false;
+        explicit ScopedStderrLogGuard(bool enable) : active(enable) {
+            if (active) stratum::set_log_stderr_only(true);
+        }
+        ~ScopedStderrLogGuard() {
+            if (active) stratum::set_log_stderr_only(false);
+        }
+    } stderr_log_guard(json_out);
+
+    int exit_code = 0;
+    {
+        stratum::plugin::PluginManager pm;
+        for (const std::filesystem::path& pp : plugin_paths) {
+            if (auto pres = pm.load_plugin(pp); !pres) {
+                const std::string err = "Failed loading plugin '" + pp.string() + "': " + pres.error().message;
+                if (json_out) {
+                    emit_json_error(err);
+                } else {
+                    std::fprintf(stderr, "%s\n", err.c_str());
+                }
+                pm.unload_all();
+                return 1;
+            }
+        }
+
+        auto loaded = stratum::scene::load_stmat(stmat_path);
+        if (!loaded) {
+            if (json_out) {
+                emit_json_error(loaded.error().message);
+            } else {
+                std::fprintf(stderr, "Failed loading '%s': %s\n",
+                             stmat_path.string().c_str(), loaded.error().message.c_str());
+            }
+            pm.unload_all();
+            return 1;
+        }
+
+        const stratum::scene::MaterialGraph& graph = *loaded;
+        stratum::scene::MaterialCompileOptions opts{};
+        opts.bindless_textures = bindless;
+        opts.nextgen_outputs = true;
+        opts.debug_preview_false_color = false_color;
+
+        std::string solo_node_name;
+        if (!solo_node_spec.empty()) {
+            auto nid = stratum::scene::resolve_material_node_id(graph, solo_node_spec);
+            if (!nid) {
+                const std::string err = "Unknown --solo-node '" + solo_node_spec +
+                                        "' in material '" + graph.name + "'";
+                if (json_out) {
+                    emit_json_error(err, graph.name);
+                } else {
+                    std::fprintf(stderr, "%s\n", err.c_str());
+                }
+                pm.unload_all();
+                return 2;
+            }
+            opts.debug_preview_node_id = *nid;
+            opts.debug_preview_pin = solo_pin;
+            for (const auto& n : graph.nodes) {
+                if (n.id == *nid) {
+                    solo_node_name = n.name;
+                    break;
+                }
+            }
+        }
+
+        auto compiled = stratum::scene::compile_material_graph(graph, opts);
+        if (!compiled) {
+            if (json_out) {
+                stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+                root.set("ok", false);
+                root.set("path", stmat_path.string());
+                root.set("name", graph.name);
+                root.set("error", compiled.error().message);
+                const std::string txt = stratum::scene::dump_json(root, 2);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                std::fputc('\n', stdout);
+            } else {
+                std::fprintf(stderr, "Failed compiling '%s': %s\n",
+                             graph.name.c_str(), compiled.error().message.c_str());
+            }
+            pm.unload_all();
+            return 1;
+        }
+
+        if (!dump_glsl_path.empty()) {
+            std::error_code ec;
+            if (dump_glsl_path.has_parent_path()) {
+                std::filesystem::create_directories(dump_glsl_path.parent_path(), ec);
+            }
+            std::ofstream ofs(dump_glsl_path, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                std::fprintf(stderr, "Failed writing GLSL dump to '%s'\n", dump_glsl_path.string().c_str());
+                pm.unload_all();
+                return 1;
+            }
+            ofs.write(compiled->glsl_fragment_source.data(),
+                      static_cast<std::streamsize>(compiled->glsl_fragment_source.size()));
+            if (!ofs.good()) {
+                std::fprintf(stderr, "Failed flushing GLSL dump to '%s'\n", dump_glsl_path.string().c_str());
+                pm.unload_all();
+                return 1;
+            }
+        }
+
+        std::vector<stratum::scene::MaterialCompileDiagnostic> diagnostics;
+        std::string raw_glslc_out;
+        bool cache_hit = false;
+        bool spirv_compiled = false;
+        std::vector<uint32_t> spv_words;
+        stratum::rhi::ShaderComplexityStats cpx{};
+        std::string disasm_text;
+        stratum::rhi::ShaderMultiTargetPreview multi{};
+
+        const bool need_spv = want_complexity || want_disasm || !cross_target.empty() ||
+                              !stratum::scene::find_glslc_executable().empty() ||
+                              stratum::scene::has_cached_material_spv(compiled->glsl_fragment_source);
+        if (need_spv) {
+            auto spv = stratum::scene::compile_material_glsl_to_spv_with_diagnostics(
+                compiled->glsl_fragment_source,
+                compiled->line_map,
+                diagnostics,
+                &raw_glslc_out,
+                stmat_path.filename().string(),
+                nullptr,
+                &cache_hit);
+            if (spv) {
+                spirv_compiled = true;
+                spv_words = std::move(*spv);
+                if (auto cr = stratum::rhi::analyze_spirv_complexity(spv_words); cr) {
+                    cpx = *cr;
+                }
+                if (want_disasm) {
+                    if (auto dr = stratum::rhi::disassemble_spirv(spv_words, false); dr) {
+                        disasm_text = std::move(*dr);
+                    }
+                }
+                if (!cross_target.empty()) {
+                    if (auto mr = stratum::rhi::inspect_spirv_multi_target(spv_words, false, true, false); mr) {
+                        multi = std::move(*mr);
+                    }
+                }
+            } else {
+                exit_code = 1;
+            }
+        }
+
+        if (json_out) {
+            stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+            root.set("ok", exit_code == 0);
+            root.set("path", stmat_path.string());
+            root.set("name", graph.name);
+            root.set("version", static_cast<uint64_t>(graph.version));
+            root.set("graph_hash", std::format("{:016x}", compiled->graph_hash));
+            root.set("node_count", static_cast<uint64_t>(compiled->node_count));
+            root.set("link_count", static_cast<uint64_t>(compiled->link_count));
+            root.set("solo_node_id", static_cast<uint64_t>(compiled->solo_preview_node_id));
+            root.set("solo_node_name", solo_node_name);
+            root.set("solo_pin", compiled->solo_preview_pin);
+            root.set("spirv_compiled", spirv_compiled);
+            root.set("spirv_words", static_cast<uint64_t>(spv_words.size()));
+            root.set("cache_hit", cache_hit);
+            if (!dump_glsl_path.empty()) {
+                root.set("glsl_dump_path", dump_glsl_path.string());
+            }
+
+            stratum::scene::JsonValue params_arr = stratum::scene::JsonValue::make_array();
+            for (const auto& ps : compiled->parameter_slots) {
+                stratum::scene::JsonValue pj = stratum::scene::JsonValue::make_object();
+                pj.set("name", ps.name);
+                pj.set("node_id", static_cast<uint64_t>(ps.node_id));
+                pj.set("slot_index", static_cast<uint64_t>(ps.slot_index));
+                pj.set("type", std::string(stratum::scene::material_pin_type_name(ps.type)));
+                stratum::scene::JsonValue dv = stratum::scene::JsonValue::make_array();
+                dv.push_back(ps.default_value.x);
+                dv.push_back(ps.default_value.y);
+                dv.push_back(ps.default_value.z);
+                dv.push_back(ps.default_value.w);
+                pj.set("default_value", std::move(dv));
+                params_arr.push_back(std::move(pj));
+            }
+            root.set("parameter_slots", std::move(params_arr));
+
+            stratum::scene::JsonValue lm_arr = stratum::scene::JsonValue::make_array();
+            for (const auto& e : compiled->line_map) {
+                stratum::scene::JsonValue ej = stratum::scene::JsonValue::make_object();
+                ej.set("glsl_line_start", static_cast<uint64_t>(e.glsl_line_start));
+                ej.set("glsl_line_end", static_cast<uint64_t>(e.glsl_line_end));
+                ej.set("node_id", static_cast<uint64_t>(e.node_id));
+                ej.set("node_name", e.node_name);
+                ej.set("section", e.section);
+                lm_arr.push_back(std::move(ej));
+            }
+            root.set("line_map", std::move(lm_arr));
+
+            stratum::scene::JsonValue diag_arr = stratum::scene::JsonValue::make_array();
+            for (const auto& d : diagnostics) {
+                stratum::scene::JsonValue dj = stratum::scene::JsonValue::make_object();
+                dj.set("node_id", static_cast<uint64_t>(d.node_id));
+                dj.set("node_name", d.node_name);
+                dj.set("glsl_line", static_cast<uint64_t>(d.glsl_line));
+                dj.set("severity", std::string(stratum::scene::material_diagnostic_severity_name(d.severity)));
+                dj.set("message", d.message);
+                diag_arr.push_back(std::move(dj));
+            }
+            root.set("diagnostics", std::move(diag_arr));
+
+            if (spirv_compiled) {
+                stratum::scene::JsonValue cj = stratum::scene::JsonValue::make_object();
+                cj.set("tier", std::string(stratum::rhi::shader_complexity_tier_name(cpx.tier)));
+                cj.set("normalized_heat", static_cast<double>(cpx.normalized_heat));
+                cj.set("weighted_cost", static_cast<double>(cpx.weighted_cost));
+                cj.set("spirv_words", static_cast<uint64_t>(cpx.spirv_word_count));
+                cj.set("ssa_id_bound", static_cast<uint64_t>(cpx.ssa_id_bound));
+                cj.set("total_instructions", static_cast<uint64_t>(cpx.total_instructions));
+                cj.set("alu_ops", static_cast<uint64_t>(cpx.alu_ops));
+                cj.set("sfu_ops", static_cast<uint64_t>(cpx.sfu_ops));
+                cj.set("texture_fetches", static_cast<uint64_t>(cpx.texture_fetches));
+                cj.set("memory_ops", static_cast<uint64_t>(cpx.memory_ops));
+                cj.set("branch_ops", static_cast<uint64_t>(cpx.branch_ops));
+                cj.set("estimated_vgprs", static_cast<uint64_t>(cpx.estimated_vgprs));
+                root.set("complexity", std::move(cj));
+            }
+            if (want_disasm && !disasm_text.empty()) {
+                root.set("disassembly", disasm_text);
+            }
+            if (!cross_target.empty() && spirv_compiled) {
+                stratum::scene::JsonValue ctj = stratum::scene::JsonValue::make_object();
+                if (cross_target == "glsl" || cross_target == "all") ctj.set("glsl460", multi.glsl_preview);
+                if (cross_target == "hlsl" || cross_target == "all") ctj.set("hlsl_sm6", multi.hlsl_preview);
+                if (cross_target == "msl"  || cross_target == "all") ctj.set("msl23", multi.msl_preview);
+                if (cross_target == "wgsl" || cross_target == "all") ctj.set("wgsl", multi.wgsl_preview);
+                root.set("cross_targets", std::move(ctj));
+            }
+
+            const std::string out = stratum::scene::dump_json(root, 2);
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf("MaterialDebug | name=%s v%u | hash=%016llx | nodes=%u links=%u params=%zu | solo=%u(%s)\n",
+                        graph.name.c_str(), graph.version,
+                        static_cast<unsigned long long>(compiled->graph_hash),
+                        compiled->node_count, compiled->link_count, compiled->parameter_slots.size(),
+                        compiled->solo_preview_node_id,
+                        solo_node_name.empty() ? "none" : solo_node_name.c_str());
+            if (!dump_glsl_path.empty()) {
+                std::printf("  GLSL dumped -> %s (%zu bytes, %zu provenance spans)\n",
+                            dump_glsl_path.string().c_str(),
+                            compiled->glsl_fragment_source.size(),
+                            compiled->line_map.size());
+            }
+            if (spirv_compiled) {
+                std::printf("  SPIR-V: %zu words (cache=%s) | tier=%.*s heat=%.3f cost=%.1f | ops=%u alu=%u sfu=%u tex=%u br=%u vgpr=%u\n",
+                            spv_words.size(), cache_hit ? "hit" : "miss",
+                            static_cast<int>(stratum::rhi::shader_complexity_tier_name(cpx.tier).size()),
+                            stratum::rhi::shader_complexity_tier_name(cpx.tier).data(),
+                            cpx.normalized_heat, cpx.weighted_cost,
+                            cpx.total_instructions, cpx.alu_ops, cpx.sfu_ops,
+                            cpx.texture_fetches, cpx.branch_ops, cpx.estimated_vgprs);
+            }
+            for (const auto& d : diagnostics) {
+                std::printf("  [%.*s] node=%u(%s) line=%u: %s\n",
+                            static_cast<int>(stratum::scene::material_diagnostic_severity_name(d.severity).size()),
+                            stratum::scene::material_diagnostic_severity_name(d.severity).data(),
+                            d.node_id, d.node_name.c_str(), d.glsl_line, d.message.c_str());
+            }
+            if (want_disasm && !disasm_text.empty()) {
+                std::printf("\n--- SPIR-V Disassembly ---\n%s\n", disasm_text.c_str());
+            }
+            if (cross_target == "glsl" || cross_target == "all") {
+                std::printf("\n--- Generated GLSL (Line-Mapped) ---\n%s\n",
+                            compiled->glsl_fragment_source.c_str());
+            }
+            if (!cross_target.empty() && spirv_compiled) {
+                if (cross_target == "hlsl" || cross_target == "all") {
+                    std::printf("\n--- HLSL SM6 Preview ---\n%s\n", multi.hlsl_preview.c_str());
+                }
+                if (cross_target == "msl" || cross_target == "all") {
+                    std::printf("\n--- MSL 2.3 Preview ---\n%s\n", multi.msl_preview.c_str());
+                }
+                if (cross_target == "wgsl" || cross_target == "all") {
+                    std::printf("\n--- WGSL Preview ---\n%s\n", multi.wgsl_preview.c_str());
+                }
+            }
+        }
+
+        pm.unload_all();
+    }
+
+    if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after material-debug: %llu bytes live\n",
+                     static_cast<unsigned long long>(stratum::MemoryTracker::total_live_bytes()));
+        return 1;
+    }
+    return exit_code;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3793,6 +4237,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "editor") {
         return cmd_editor(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "material-debug") {
+        return cmd_material_debug(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "frame-capture") {

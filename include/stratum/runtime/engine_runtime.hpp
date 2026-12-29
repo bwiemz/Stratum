@@ -8,6 +8,7 @@
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/material_graph.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/scene/save_game.hpp"
 
 #include <cstdint>
@@ -396,6 +397,7 @@ private:
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/material_graph.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/ui/ui_renderer.hpp"
 
@@ -680,10 +682,30 @@ public:
         sim_.trigger_particle_burst(entity, count);
     }
 
-    // Rank 20 Visual Material Graph live compilation & pipeline hot-reload
+    // Rank 20 / Rank 11 P2 Visual Material Graph live compilation, shader debug & safe fallback
+    struct MaterialLiveCompileResult {
+        bool ok = false;
+        bool used_fallback = false;
+        bool cache_hit = false;
+        uint64_t material_id = 0u;
+        scene::CompiledMaterialGraph compiled{};
+        std::vector<scene::MaterialCompileDiagnostic> diagnostics;
+        rhi::ShaderComplexityStats complexity{};
+        std::vector<uint32_t> spv_words;
+        std::string raw_compiler_output;
+        Error error{};
+    };
+
     [[nodiscard]] Result<scene::CompiledMaterialGraph> compile_and_register_material_graph(
         const scene::MaterialGraph& graph,
         std::string_view debug_name = "live_material.frag");
+
+    [[nodiscard]] MaterialLiveCompileResult compile_and_register_material_graph_detailed(
+        const scene::MaterialGraph& graph,
+        const scene::MaterialCompileOptions& opts = {},
+        std::string_view debug_name = "live_material.frag",
+        bool fallback_on_error = true,
+        uint64_t fallback_material_id = 0u);
 
     // Rank 21 Visual Animation Graph live compilation & hot-reload
     [[nodiscard]] Result<animation::CompiledAnimGraph> compile_and_bind_anim_graph(

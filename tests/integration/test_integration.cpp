@@ -7996,7 +7996,7 @@ STRATUM_TEST(chained_rank25_plugin_sdk_demo_mcp_cli_editor_and_full_engine) {
             const auto* tools = responses[1].find("result") ? responses[1].find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
             if (tools) {
-                STRATUM_EXPECT_EQ(tools->array_val.size(), 26u);
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 28u);
                 bool has_plugin_status = false;
                 for (const auto& t : tools->array_val) {
                     if (t.find("name") && t.find("name")->string_val == "plugin.status") {
@@ -8703,7 +8703,7 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
         STRATUM_EXPECT_EQ(resps.size(), 12u);
         if (resps.size() == 12u) {
             const auto* tools = resps[1].find("result") ? resps[1].find("result")->find("tools") : nullptr;
-            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 26u);
+            STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array() && tools->array_val.size() == 28u);
 
             const auto* insp_sc = resps[5].find("result") ? resps[5].find("result")->find("structuredContent") : nullptr;
             STRATUM_EXPECT_TRUE(insp_sc != nullptr && insp_sc->find("plugins") != nullptr);

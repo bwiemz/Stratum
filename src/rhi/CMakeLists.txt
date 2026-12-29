@@ -7,6 +7,7 @@ set(_rhi_core_sources
     shader_cache.cpp
     shader_paths.cpp
     shader_cross.cpp
+    shader_inspector.cpp
     software_rhi_backend.cpp
     d3d12_rhi_backend.cpp
     metal_rhi_common.cpp

@@ -16,8 +16,10 @@
 #include "stratum/platform/stats.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/scene/deploy_verifier.hpp"
 #include "stratum/scene/gltf_import.hpp"
+#include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_migration.hpp"
 #include "stratum/scene/scene_transaction.hpp"
@@ -3102,7 +3104,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("width", make_schema_prop("integer", "Render width in pixels (default 640)"));
         p.set("height", make_schema_prop("integer", "Render height in pixels (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Enable Next-Gen PBR rendering pipeline"));
-        p.set("debug_view", make_schema_prop("string", "Optional DebugViewMode: lit|wireframe|normals|roughness|metallic|albedo|depth|shadow_cascades|overdraw|meshlet_clusters|ddgi_probes"));
+        p.set("debug_view", make_schema_prop("string", "Optional DebugViewMode: lit|wireframe|normals|roughness|metallic|albedo|depth|shadow_cascades|overdraw|meshlet_clusters|ddgi_probes|shader_complexity"));
         p.set("debug_overlays", make_schema_prop("array", "Optional array of 3D debug overlays: physics|nav|ai|lights|ddgi|cells"));
         p.set("reference_path", make_schema_prop("string", "Optional reference PPM path for SSIM/PSNR/MAE visual diff"));
         p.set("diff_out_path", make_schema_prop("string", "Optional path to write amplified visual diff PPM"));
@@ -3213,6 +3215,33 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .stmat material graph file"));
+        p.set("entity", make_schema_prop("string", "Optional scene entity name whose attached material_graph_uri is inspected"));
+        p.set("source", make_schema_prop("string", "Optional inline .stmat DSL or JSON source text"));
+        p.set("include_dsl", make_schema_prop("boolean", "Include canonical formatted .stmat DSL text (default false)"));
+        p.set("include_nodes", make_schema_prop("boolean", "Include full node list with pins and parameters (default true)"));
+        p.set("include_links", make_schema_prop("boolean", "Include graph links array (default true)"));
+        defs.push_back({"material.inspect", "Inspect a .stmat v1/v2 visual material graph (nodes, links, exposed runtime parameter slots, texture dependencies, baked PBR defaults, validation status, canonical hash)", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Path to .stmat material graph file"));
+        p.set("entity", make_schema_prop("string", "Optional scene entity name whose attached material_graph_uri is debugged"));
+        p.set("source", make_schema_prop("string", "Optional inline .stmat DSL or JSON source text"));
+        p.set("solo_node", make_schema_prop("string", "Optional node id or name to solo-preview as unlit intermediate output without mutating the graph"));
+        p.set("solo_pin", make_schema_prop("string", "Optional specific output pin name when solo_node is set"));
+        p.set("false_color", make_schema_prop("boolean", "Use false-color heatmap ramp for scalar solo-node previews (default false)"));
+        p.set("bindless", make_schema_prop("boolean", "Compile bindless GLSL variant (default true; false emits 64-slot fallback)"));
+        p.set("include_glsl", make_schema_prop("boolean", "Include generated line-mapped GLSL 460 fragment source (default false)"));
+        p.set("include_line_map", make_schema_prop("boolean", "Include GLSL line -> graph node provenance map (default true)"));
+        p.set("compile_spirv", make_schema_prop("boolean", "Compile generated GLSL via glslc to SPIR-V and run static complexity analysis (default true)"));
+        p.set("include_disasm", make_schema_prop("boolean", "Include pure-CPU SPIR-V disassembly output (default false)"));
+        p.set("cross_target", make_schema_prop("string", "Optional multi-target cross-compile preview: glsl|hlsl|msl|wgsl|all"));
+        p.set("dump_glsl_path", make_schema_prop("string", "Optional output path to write generated GLSL source"));
+        defs.push_back({"material.debug", "Compile and debug a .stmat material graph: GLSL line-to-node provenance, structured node-mapped compile diagnostics, solo-node preview codegen, clean-room SPIR-V complexity analyzer (ALU/SFU/tex/branch/VGPR/heat), SPIR-V disassembly, and HLSL/MSL/WGSL previews", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("component", make_schema_prop("string", "Optional exact component name or short_name filter"));
         p.set("category", make_schema_prop("string", "Optional component category filter (e.g. Core, Rendering, Physics, Lighting, Plugin)"));
         p.set("plugin_only", make_schema_prop("boolean", "Return only dynamically registered plugin components (default false)"));
@@ -3238,7 +3267,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 25> kTools = {
+    static constexpr std::array<std::string_view, 27> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
@@ -3246,6 +3275,7 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
         "profiler.capture", "profiler.frame_capture", "memory.snapshot",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
+        "material.inspect", "material.debug",
         "schema.components", "diagnostic.snapshot"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
@@ -3308,6 +3338,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "blueprint.inspect") return tool_blueprint_inspect(a);
     if (tool_name == "blueprint.edit") return tool_blueprint_edit(a);
     if (tool_name == "blueprint.compile") return tool_blueprint_compile(a);
+    if (tool_name == "material.inspect") return tool_material_inspect(a);
+    if (tool_name == "material.debug") return tool_material_debug(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
     if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
 
@@ -7541,6 +7573,379 @@ Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& ar
     out.set("texture_count", static_cast<uint64_t>(imp->texture_count));
     out.set("collider_count", static_cast<uint64_t>(imp->collider_count));
     out.set("diff", scene::gltf_reimport_diff_to_json(imp->diff));
+    return out;
+}
+
+// ============================================================================
+// Tool 26 & 27: material.inspect & material.debug (Rank 11 P2)
+// ============================================================================
+
+namespace {
+
+Result<scene::MaterialGraph> load_material_graph_from_args(
+    const JsonValue& args,
+    const scene::SceneDocument& doc,
+    const std::filesystem::path& base_dir,
+    assets::AssetDatabase* asset_db,
+    std::filesystem::path& out_resolved_path) {
+    out_resolved_path.clear();
+
+    if (const auto* src_j = args.find("source"); src_j && src_j->is_string() && !src_j->string_val.empty()) {
+        std::string_view sv = src_j->string_val;
+        size_t i = 0u;
+        while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
+        if (i < sv.size() && sv[i] == '{') {
+            auto jv = scene::parse_json(sv);
+            if (!jv) return std::unexpected(jv.error());
+            return scene::material_graph_from_json(*jv);
+        }
+        return scene::parse_stmat(sv);
+    }
+
+    std::string raw_uri;
+    if (const auto* path_j = args.find("path"); path_j && path_j->is_string() && !path_j->string_val.empty()) {
+        raw_uri = path_j->string_val;
+    } else if (const auto* ent_j = args.find("entity"); ent_j && ent_j->is_string() && !ent_j->string_val.empty()) {
+        for (const scene::SceneEntity& se : doc.entities) {
+            if (se.name == ent_j->string_val) {
+                raw_uri = se.material_graph_uri;
+                break;
+            }
+        }
+        if (raw_uri.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Entity '" + ent_j->string_val + "' has no material_graph_uri"));
+        }
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Requires 'path', 'entity', or inline 'source'"));
+    }
+
+    if (raw_uri.starts_with("asset://") && asset_db) {
+        auto r = asset_db->resolve_uri(raw_uri, base_dir);
+        if (!r) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                "Unable to resolve material URI: " + raw_uri));
+        }
+        out_resolved_path = *r;
+    } else {
+        std::string_view sv = raw_uri;
+        if (sv.starts_with("file://")) sv.remove_prefix(7u);
+        std::filesystem::path p(sv);
+        if (p.is_relative() && !base_dir.empty()) {
+            p = base_dir / p;
+        }
+        out_resolved_path = p;
+    }
+
+    return scene::load_stmat(out_resolved_path);
+}
+
+JsonValue param_slots_to_json(const std::vector<scene::MaterialParameterSlot>& slots) {
+    JsonValue arr = JsonValue::make_array();
+    for (const scene::MaterialParameterSlot& s : slots) {
+        JsonValue pj = JsonValue::make_object();
+        pj.set("name", s.name);
+        pj.set("node_id", static_cast<uint64_t>(s.node_id));
+        pj.set("slot_index", static_cast<uint64_t>(s.slot_index));
+        pj.set("type", std::string(scene::material_pin_type_name(s.type)));
+        JsonValue dv = JsonValue::make_array();
+        dv.push_back(s.default_value.x);
+        dv.push_back(s.default_value.y);
+        dv.push_back(s.default_value.z);
+        dv.push_back(s.default_value.w);
+        pj.set("default_value", std::move(dv));
+        arr.push_back(std::move(pj));
+    }
+    return arr;
+}
+
+} // namespace
+
+Result<JsonValue> AuthoringSession::tool_material_inspect(const JsonValue& args) {
+    ensure_asset_database();
+    std::filesystem::path resolved_path;
+    auto graph_res = load_material_graph_from_args(args, doc_, resolve_base_dir(), &asset_db_, resolved_path);
+    if (!graph_res) {
+        return std::unexpected(graph_res.error());
+    }
+
+    const scene::MaterialGraph& g = *graph_res;
+    const bool include_dsl = args.find("include_dsl") && args.find("include_dsl")->is_bool() &&
+                             args.find("include_dsl")->bool_val;
+    const bool include_nodes = !(args.find("include_nodes") && args.find("include_nodes")->is_bool() &&
+                                 !args.find("include_nodes")->bool_val);
+    const bool include_links = !(args.find("include_links") && args.find("include_links")->is_bool() &&
+                                 !args.find("include_links")->bool_val);
+
+    auto comp = scene::compile_material_graph(g);
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("valid", static_cast<bool>(comp));
+    if (!resolved_path.empty()) {
+        out.set("path", resolved_path.generic_string());
+    }
+    out.set("name", g.name);
+    out.set("version", static_cast<uint64_t>(g.version));
+    out.set("alpha_mode", g.alpha_mode == 1u ? "mask" : (g.alpha_mode == 2u ? "blend" : "opaque"));
+    out.set("alpha_cutoff", static_cast<double>(g.alpha_cutoff));
+    out.set("graph_hash", std::format("{:016x}", scene::compute_material_graph_hash(g)));
+    out.set("node_count", static_cast<uint64_t>(g.nodes.size()));
+    out.set("link_count", static_cast<uint64_t>(g.links.size()));
+
+    JsonValue deps = JsonValue::make_array();
+    for (const std::string& uri : scene::extract_material_dependencies(g)) {
+        deps.push_back(uri);
+    }
+    out.set("referenced_textures", std::move(deps));
+
+    if (comp) {
+        out.set("parameter_slots", param_slots_to_json(comp->parameter_slots));
+        out.set("uses_time", comp->uses_time);
+        out.set("uses_fresnel", comp->uses_fresnel);
+        out.set("uses_uv_pan", comp->uses_uv_pan);
+        out.set("uses_parameters", comp->uses_parameters);
+        out.set("uses_triplanar", comp->uses_triplanar);
+        out.set("uses_parallax", comp->uses_parallax);
+        out.set("uses_procedural_noise", comp->uses_procedural_noise);
+        out.set("uses_anisotropy", comp->uses_anisotropy);
+
+        JsonValue bm = JsonValue::make_object();
+        JsonValue alb = JsonValue::make_array();
+        alb.push_back(comp->baked_material.albedo.x);
+        alb.push_back(comp->baked_material.albedo.y);
+        alb.push_back(comp->baked_material.albedo.z);
+        alb.push_back(comp->baked_material.albedo.w);
+        bm.set("albedo", std::move(alb));
+        bm.set("metallic", static_cast<double>(comp->baked_material.metallic));
+        bm.set("roughness", static_cast<double>(comp->baked_material.roughness));
+        bm.set("emissive", static_cast<double>(comp->baked_material.emissive));
+        bm.set("clearcoat", static_cast<double>(comp->baked_material.clearcoat));
+        bm.set("clearcoat_roughness", static_cast<double>(comp->baked_material.clearcoat_roughness));
+        bm.set("sheen", static_cast<double>(comp->baked_material.sheen));
+        bm.set("subsurface", static_cast<double>(comp->baked_material.subsurface));
+        out.set("baked_material", std::move(bm));
+    } else {
+        out.set("validation_error", comp.error().message);
+        out.set("parameter_slots", JsonValue::make_array());
+    }
+
+    if (include_nodes) {
+        JsonValue full_j = scene::material_graph_to_json(g);
+        if (const auto* nj = full_j.find("nodes")) {
+            out.set("nodes", *nj);
+        }
+    }
+    if (include_links) {
+        JsonValue full_j = scene::material_graph_to_json(g);
+        if (const auto* lj = full_j.find("links")) {
+            out.set("links", *lj);
+        }
+    }
+    if (include_dsl) {
+        out.set("dsl", scene::format_stmat(g));
+    }
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
+    ensure_asset_database();
+    std::filesystem::path resolved_path;
+    auto graph_res = load_material_graph_from_args(args, doc_, resolve_base_dir(), &asset_db_, resolved_path);
+    if (!graph_res) {
+        return std::unexpected(graph_res.error());
+    }
+    const scene::MaterialGraph& g = *graph_res;
+
+    scene::MaterialCompileOptions opts{};
+    opts.bindless_textures = !(args.find("bindless") && args.find("bindless")->is_bool() &&
+                               !args.find("bindless")->bool_val);
+    opts.nextgen_outputs = true;
+    opts.debug_preview_false_color = args.find("false_color") && args.find("false_color")->is_bool() &&
+                                     args.find("false_color")->bool_val;
+
+    std::string solo_node_name;
+    if (const auto* sn_j = args.find("solo_node")) {
+        std::string spec;
+        if (sn_j->is_string()) {
+            spec = sn_j->string_val;
+        } else if (sn_j->is_number() && sn_j->number_val > 0.0) {
+            spec = std::to_string(static_cast<uint32_t>(sn_j->number_val));
+        }
+        if (!spec.empty()) {
+            auto nid = scene::resolve_material_node_id(g, spec);
+            if (!nid) {
+                return std::unexpected(make_error(
+                    ErrorCode::NotFound,
+                    "material.debug unknown solo_node '" + spec + "'"));
+            }
+            opts.debug_preview_node_id = *nid;
+            for (const auto& n : g.nodes) {
+                if (n.id == *nid) {
+                    solo_node_name = n.name;
+                    break;
+                }
+            }
+        }
+    }
+    if (const auto* sp_j = args.find("solo_pin"); sp_j && sp_j->is_string()) {
+        opts.debug_preview_pin = sp_j->string_val;
+    }
+
+    const bool include_glsl = args.find("include_glsl") && args.find("include_glsl")->is_bool() &&
+                              args.find("include_glsl")->bool_val;
+    const bool include_line_map = !(args.find("include_line_map") && args.find("include_line_map")->is_bool() &&
+                                    !args.find("include_line_map")->bool_val);
+    const bool compile_spirv = !(args.find("compile_spirv") && args.find("compile_spirv")->is_bool() &&
+                                 !args.find("compile_spirv")->bool_val);
+    const bool include_disasm = args.find("include_disasm") && args.find("include_disasm")->is_bool() &&
+                                args.find("include_disasm")->bool_val;
+    std::string cross_target;
+    if (const auto* ct_j = args.find("cross_target"); ct_j && ct_j->is_string()) {
+        cross_target = ct_j->string_val;
+    }
+
+    auto compiled = scene::compile_material_graph(g, opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    if (const auto* dump_j = args.find("dump_glsl_path"); dump_j && dump_j->is_string() && !dump_j->string_val.empty()) {
+        std::filesystem::path dp(dump_j->string_val);
+        if (dp.is_relative() && !project_dir_.empty()) {
+            dp = project_dir_ / dp;
+        }
+        std::error_code ec;
+        if (dp.has_parent_path()) {
+            std::filesystem::create_directories(dp.parent_path(), ec);
+        }
+        std::ofstream ofs(dp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected(make_error(ErrorCode::IoError, "Failed opening dump_glsl_path: " + dp.string()));
+        }
+        ofs.write(compiled->glsl_fragment_source.data(),
+                  static_cast<std::streamsize>(compiled->glsl_fragment_source.size()));
+    }
+
+    uint32_t glsl_line_count = 0u;
+    for (char c : compiled->glsl_fragment_source) {
+        if (c == '\n') ++glsl_line_count;
+    }
+
+    std::vector<scene::MaterialCompileDiagnostic> diagnostics;
+    std::string raw_glslc_out;
+    bool cache_hit = false;
+    bool spirv_compiled = false;
+    std::vector<uint32_t> spv_words;
+    rhi::ShaderComplexityStats cpx{};
+    std::string disasm_text;
+    rhi::ShaderMultiTargetPreview multi{};
+
+    if (compile_spirv &&
+        (scene::has_cached_material_spv(compiled->glsl_fragment_source) ||
+         !scene::find_glslc_executable().empty())) {
+        auto spv = scene::compile_material_glsl_to_spv_with_diagnostics(
+            compiled->glsl_fragment_source,
+            compiled->line_map,
+            diagnostics,
+            &raw_glslc_out,
+            resolved_path.empty() ? g.name : resolved_path.filename().string(),
+            nullptr,
+            &cache_hit);
+        if (spv) {
+            spirv_compiled = true;
+            spv_words = std::move(*spv);
+            if (auto cr = rhi::analyze_spirv_complexity(spv_words); cr) {
+                cpx = *cr;
+            }
+            if (include_disasm) {
+                if (auto dr = rhi::disassemble_spirv(spv_words, false); dr) {
+                    disasm_text = std::move(*dr);
+                }
+            }
+            if (!cross_target.empty()) {
+                if (auto mr = rhi::inspect_spirv_multi_target(spv_words, false, true, false); mr) {
+                    multi = std::move(*mr);
+                }
+            }
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", diagnostics.empty() || spirv_compiled);
+    out.set("valid", spirv_compiled || !compile_spirv);
+    out.set("name", g.name);
+    out.set("version", static_cast<uint64_t>(g.version));
+    out.set("graph_hash", std::format("{:016x}", compiled->graph_hash));
+    out.set("solo_node_id", static_cast<uint64_t>(compiled->solo_preview_node_id));
+    out.set("solo_node_name", solo_node_name);
+    out.set("solo_pin", compiled->solo_preview_pin);
+    out.set("glsl_line_count", static_cast<uint64_t>(glsl_line_count));
+    out.set("parameter_slots", param_slots_to_json(compiled->parameter_slots));
+    out.set("spirv_compiled", spirv_compiled);
+    out.set("spirv_word_count", static_cast<uint64_t>(spv_words.size()));
+    out.set("cache_hit", cache_hit);
+
+    if (include_line_map) {
+        JsonValue lm_arr = JsonValue::make_array();
+        for (const auto& e : compiled->line_map) {
+            JsonValue ej = JsonValue::make_object();
+            ej.set("glsl_line_start", static_cast<uint64_t>(e.glsl_line_start));
+            ej.set("glsl_line_end", static_cast<uint64_t>(e.glsl_line_end));
+            ej.set("node_id", static_cast<uint64_t>(e.node_id));
+            ej.set("node_name", e.node_name);
+            ej.set("section", e.section);
+            lm_arr.push_back(std::move(ej));
+        }
+        out.set("line_map", std::move(lm_arr));
+    }
+
+    JsonValue diag_arr = JsonValue::make_array();
+    for (const auto& d : diagnostics) {
+        JsonValue dj = JsonValue::make_object();
+        dj.set("node_id", static_cast<uint64_t>(d.node_id));
+        dj.set("node_name", d.node_name);
+        dj.set("glsl_line", static_cast<uint64_t>(d.glsl_line));
+        dj.set("severity", std::string(scene::material_diagnostic_severity_name(d.severity)));
+        dj.set("message", d.message);
+        diag_arr.push_back(std::move(dj));
+    }
+    out.set("diagnostics", std::move(diag_arr));
+
+    if (spirv_compiled) {
+        JsonValue cj = JsonValue::make_object();
+        cj.set("tier", std::string(rhi::shader_complexity_tier_name(cpx.tier)));
+        cj.set("normalized_heat", static_cast<double>(cpx.normalized_heat));
+        cj.set("weighted_cost", static_cast<double>(cpx.weighted_cost));
+        cj.set("spirv_words", static_cast<uint64_t>(cpx.spirv_word_count));
+        cj.set("ssa_id_bound", static_cast<uint64_t>(cpx.ssa_id_bound));
+        cj.set("total_instructions", static_cast<uint64_t>(cpx.total_instructions));
+        cj.set("alu_ops", static_cast<uint64_t>(cpx.alu_ops));
+        cj.set("sfu_ops", static_cast<uint64_t>(cpx.sfu_ops));
+        cj.set("texture_fetches", static_cast<uint64_t>(cpx.texture_fetches));
+        cj.set("memory_ops", static_cast<uint64_t>(cpx.memory_ops));
+        cj.set("branch_ops", static_cast<uint64_t>(cpx.branch_ops));
+        cj.set("estimated_vgprs", static_cast<uint64_t>(cpx.estimated_vgprs));
+        out.set("complexity", std::move(cj));
+    }
+    if (include_glsl) {
+        out.set("glsl_source", compiled->glsl_fragment_source);
+    }
+    if (include_disasm && !disasm_text.empty()) {
+        out.set("disassembly", disasm_text);
+    }
+    if (!cross_target.empty() && spirv_compiled) {
+        JsonValue ctj = JsonValue::make_object();
+        if (cross_target == "glsl" || cross_target == "all") ctj.set("glsl460", multi.glsl_preview);
+        if (cross_target == "hlsl" || cross_target == "all") ctj.set("hlsl_sm6", multi.hlsl_preview);
+        if (cross_target == "msl"  || cross_target == "all") ctj.set("msl23", multi.msl_preview);
+        if (cross_target == "wgsl" || cross_target == "all") ctj.set("wgsl", multi.wgsl_preview);
+        out.set("cross_compiled", std::move(ctj));
+    }
+
     return out;
 }
 
