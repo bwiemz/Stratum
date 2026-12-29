@@ -88,12 +88,41 @@ public:
 
     [[nodiscard]] std::optional<uint32_t> find_state(std::string_view name) const noexcept;
     [[nodiscard]] uint32_t state_count() const noexcept { return static_cast<uint32_t>(states_.size()); }
+    [[nodiscard]] size_t param_count() const noexcept { return params_.size(); }
     [[nodiscard]] uint32_t current_state_index() const noexcept { return current_state_; }
     [[nodiscard]] std::string_view current_state_name() const noexcept;
     [[nodiscard]] bool is_in_transition() const noexcept { return in_transition_; }
     [[nodiscard]] uint32_t next_state_index() const noexcept { return next_state_; }
     [[nodiscard]] float transition_alpha() const noexcept;
     [[nodiscard]] float current_state_time() const noexcept { return current_time_; }
+    struct ParamSnapshot {
+        std::string name;
+        AnimParamType type = AnimParamType::Bool;
+        bool bool_val = false;
+        float float_val = 0.0f;
+        bool trigger_pending = false;
+    };
+
+    struct StateSnapshot {
+        uint32_t current_state = 0u;
+        float current_time = 0.0f;
+        bool in_transition = false;
+        uint32_t next_state = 0u;
+        float next_time = 0.0f;
+        float transition_duration = 0.0f;
+        float transition_elapsed = 0.0f;
+        std::vector<ParamSnapshot> params;
+    };
+
+    [[nodiscard]] StateSnapshot capture_snapshot() const;
+    void restore_snapshot(const StateSnapshot& snap);
+
+    // Evaluates current state/crossfade pose & morph weights without advancing time or firing events.
+    void evaluate_current_pose(const Skeleton& skel,
+                               std::span<const AnimationClip> clips,
+                               std::span<PoseTrs> out_pose,
+                               std::span<float> out_morph_weights = {}) noexcept;
+
     [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
     // Steps using bound skeleton & clips

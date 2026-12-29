@@ -403,24 +403,159 @@ void PerceptionSystem::restore_memories(ecs::Entity agent,
     sync_tracked_bytes();
 }
 
-uint64_t PerceptionSystem::compute_state_hash() const noexcept {
-    uint64_t h = kFnv1a64OffsetBasis;
-    h = hash_u64(h, static_cast<uint64_t>(agent_memories_.size()));
-    for (const auto& [ek, ml] : agent_memories_) {
-        h = hash_u64(h, ek);
-        h = hash_u64(h, static_cast<uint64_t>(ml.items.size()));
-        for (const PerceivedStimulus& ps : ml.items) {
-            h = hash_u64(h, ps.target.packed());
-            h = hash_f32(h, ps.last_known_pos.x);
-            h = hash_f32(h, ps.last_known_pos.y);
-            h = hash_f32(h, ps.last_known_pos.z);
-            h = hash_u64(h, static_cast<uint64_t>(ps.kind));
-            h = hash_f32(h, ps.strength);
-            h = hash_f32(h, ps.threat_multiplier);
-            h = hash_f32(h, ps.threat_score);
-            h = hash_f32(h, ps.age_sec);
-            h = hash_u64(h, ps.currently_sensed ? 1u : 0u);
+void PerceptionSystem::capture_pending_sounds(std::vector<PendingSoundSnapshot>& out,
+                                              const Blackboard::EntityToPersistentFn& to_id) const {
+    out.clear();
+    out.reserve(pending_sounds_.size());
+    for (const SoundStimulus& s : pending_sounds_) {
+        PendingSoundSnapshot ps{};
+        ps.position = s.position.to_float3();
+        ps.loudness = s.loudness;
+        if (s.source.is_valid() && to_id) {
+            ps.source_id = to_id(s.source);
         }
+        ps.team_id = s.team_id;
+        ps.tag = s.tag;
+        out.push_back(std::move(ps));
+    }
+}
+
+void PerceptionSystem::restore_pending_sounds(std::span<const PendingSoundSnapshot> saved,
+                                              const Blackboard::PersistentToEntityFn& from_id) {
+    pending_sounds_.clear();
+    pending_sounds_.reserve(saved.size());
+    for (const PendingSoundSnapshot& ps : saved) {
+        if (!std::isfinite(ps.position.x) || !std::isfinite(ps.position.y) || !std::isfinite(ps.position.z) ||
+            !std::isfinite(ps.loudness) || ps.loudness <= 0.0f) {
+            continue;
+        }
+        SoundStimulus s{};
+        s.position = Vec3(ps.position);
+        s.loudness = ps.loudness;
+        if (ps.source_id.is_valid() && from_id) {
+            s.source = from_id(ps.source_id);
+        }
+        s.team_id = ps.team_id;
+        s.tag = ps.tag;
+        pending_sounds_.push_back(std::move(s));
+    }
+    sync_tracked_bytes();
+}
+
+uint64_t PerceptionSystem::compute_state_hash(const ecs::World* world) const noexcept {
+    auto mix_str = [](uint64_t h, std::string_view sv) noexcept {
+        h = hash_u64(h, static_cast<uint64_t>(sv.size()));
+        if (!sv.empty()) {
+            h = hash_bytes(sv.data(), sv.size(), h);
+        }
+        return h;
+    };
+    auto mix_entity = [&](uint64_t h, ecs::Entity ent) noexcept -> uint64_t {
+        if (!ent.is_valid()) {
+            return hash_u64(h, 0ULL);
+        }
+        if (world != nullptr && world->is_alive(ent)) {
+            if (const auto* pid = world->get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                h = hash_u64(h, 1ULL);
+                h = hash_u64(h, pid->hi);
+                return hash_u64(h, pid->lo);
+            }
+            if (const auto* nc = world->get<ecs::NameComponent>(ent); nc && !nc->view().empty()) {
+                uint64_t dhi = 0ULL;
+                uint64_t dlo = 0ULL;
+                derive_dynamic_persistent_id(nc->view(), dhi, dlo);
+                h = hash_u64(h, 1ULL);
+                h = hash_u64(h, dhi);
+                return hash_u64(h, dlo);
+            }
+        }
+        h = hash_u64(h, 3ULL);
+        return hash_u64(h, ent.packed());
+    };
+
+    uint64_t h = kFnv1a64OffsetBasis;
+    try {
+        struct AgentMemEntry {
+            uint8_t id_kind = 2u;
+            uint64_t pid_hi = 0ULL;
+            uint64_t pid_lo = 0ULL;
+            std::string_view name;
+            uint64_t ek = 0ULL;
+            const AgentMemoryList* ml = nullptr;
+        };
+        std::vector<AgentMemEntry> entries;
+        entries.reserve(agent_memories_.size());
+        for (const auto& [ek, ml] : agent_memories_) {
+            AgentMemEntry e{};
+            e.ek = ek;
+            e.ml = &ml;
+            if (world != nullptr) {
+                const ecs::Entity ent{
+                    static_cast<uint32_t>(ek & 0xFFFFFFFFULL),
+                    static_cast<uint32_t>(ek >> 32u)
+                };
+                if (world->is_alive(ent)) {
+                    if (const auto* pid = world->get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                        e.id_kind = 0u;
+                        e.pid_hi = pid->hi;
+                        e.pid_lo = pid->lo;
+                    } else if (const auto* nc = world->get<ecs::NameComponent>(ent); nc && !nc->view().empty()) {
+                        e.id_kind = 0u;
+                        derive_dynamic_persistent_id(nc->view(), e.pid_hi, e.pid_lo);
+                    }
+                }
+            }
+            entries.push_back(e);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const AgentMemEntry& a, const AgentMemEntry& b) noexcept {
+                      if (a.id_kind != b.id_kind) return a.id_kind < b.id_kind;
+                      if (a.id_kind == 0u) {
+                          if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                          if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                      } else if (a.id_kind == 1u) {
+                          if (a.name != b.name) return a.name < b.name;
+                      }
+                      return a.ek < b.ek;
+                  });
+
+        h = hash_u64(h, static_cast<uint64_t>(entries.size()));
+        for (const AgentMemEntry& e : entries) {
+            h = hash_u64(h, static_cast<uint64_t>(e.id_kind));
+            if (e.id_kind == 0u) {
+                h = hash_u64(h, e.pid_hi);
+                h = hash_u64(h, e.pid_lo);
+            } else if (e.id_kind == 1u) {
+                h = mix_str(h, e.name);
+            } else {
+                h = hash_u64(h, e.ek);
+            }
+            h = hash_u64(h, static_cast<uint64_t>(e.ml->items.size()));
+            for (const PerceivedStimulus& ps : e.ml->items) {
+                h = mix_entity(h, ps.target);
+                h = hash_f32(h, ps.last_known_pos.x);
+                h = hash_f32(h, ps.last_known_pos.y);
+                h = hash_f32(h, ps.last_known_pos.z);
+                h = hash_u64(h, static_cast<uint64_t>(ps.kind));
+                h = hash_f32(h, ps.strength);
+                h = hash_f32(h, ps.threat_multiplier);
+                h = hash_f32(h, ps.threat_score);
+                h = hash_f32(h, ps.age_sec);
+                h = hash_u64(h, ps.currently_sensed ? 1u : 0u);
+            }
+        }
+
+        h = hash_u64(h, static_cast<uint64_t>(pending_sounds_.size()));
+        for (const SoundStimulus& s : pending_sounds_) {
+            h = hash_f32(h, s.position.x);
+            h = hash_f32(h, s.position.y);
+            h = hash_f32(h, s.position.z);
+            h = hash_f32(h, s.loudness);
+            h = mix_entity(h, s.source);
+            h = hash_u64(h, static_cast<uint64_t>(s.team_id));
+            h = mix_str(h, s.tag);
+        }
+    } catch (...) {
     }
     return (h == 0u) ? 1u : h;
 }

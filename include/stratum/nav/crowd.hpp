@@ -12,6 +12,8 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace stratum::nav {
 
@@ -113,7 +115,46 @@ public:
     [[nodiscard]] float min_pairwise_clearance() const noexcept;
 
     // Deterministic FNV-1a state hash across all active crowd agents and their paths.
-    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+    // When `world` is provided, agents are sorted & hashed by persistent ID / name instead of raw handles.
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
+
+    struct WaypointSnapshot {
+        Float3 position{0.0f, 0.0f, 0.0f};
+        NavPolyRef poly_ref = kInvalidNavPoly;
+        uint8_t off_mesh_flags = 0u; // bit 0: start, bit 1: end
+    };
+
+    struct AgentSnapshot {
+        CrowdAgentHandle handle = kInvalidCrowdAgent;
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
+        std::string entity_name;
+        CrowdAgentParams params{};
+        CrowdAgentState state = CrowdAgentState::Idle;
+        Float3 position{0.0f, 0.0f, 0.0f};
+        Float3 velocity{0.0f, 0.0f, 0.0f};
+        Float3 desired_velocity{0.0f, 0.0f, 0.0f};
+        Float3 target{0.0f, 0.0f, 0.0f};
+        bool has_target = false;
+        NavPolyRef current_poly = kInvalidNavPoly;
+        std::vector<WaypointSnapshot> waypoints;
+        std::vector<NavPolyRef> poly_corridor;
+        float path_total_length = 0.0f;
+        bool path_partial = false;
+        bool path_valid = false;
+        size_t waypoint_index = 0u;
+        uint64_t last_nav_version = 0ULL;
+        uint32_t replan_count = 0u;
+    };
+
+    struct SystemSnapshot {
+        uint32_t max_agents = 128u;
+        std::vector<AgentSnapshot> agents;
+    };
+
+    [[nodiscard]] SystemSnapshot capture_snapshot(const ecs::World* world = nullptr) const;
+    void restore_snapshot(const SystemSnapshot& snap, const ecs::World* world = nullptr);
 
 private:
     [[nodiscard]] bool replan_agent(CrowdAgent& agent);

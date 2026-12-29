@@ -465,7 +465,7 @@ static_assert(alignof(Vec4) == 16);
 
 [[nodiscard]] constexpr float dot(Vec4 a, Vec4 b) noexcept {
     if consteval {
-        return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
     } else {
 #if STRATUM_HAS_X86_SIMD
         __m128 prod = _mm_mul_ps(_mm_load_ps(&a.x), _mm_load_ps(&b.x));
@@ -475,7 +475,7 @@ static_assert(alignof(Vec4) == 16);
         sums = _mm_add_ss(sums, shuf);
         return _mm_cvtss_f32(sums);
 #else
-        return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
 #endif
     }
 }
@@ -693,17 +693,11 @@ struct alignas(16) Mat4 {
                 const __m128 by = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(1, 1, 1, 1));
                 const __m128 bz = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(2, 2, 2, 2));
                 const __m128 bw = _mm_shuffle_ps(bc, bc, _MM_SHUFFLE(3, 3, 3, 3));
-#if STRATUM_HAS_FMA
+                // Deterministic left-to-right separate mul+add matching scalar & consteval IEEE-754 rounding.
                 __m128 res = _mm_mul_ps(a0, bx);
-                res = _mm_fmadd_ps(a1, by, res);
-                res = _mm_fmadd_ps(a2, bz, res);
-                res = _mm_fmadd_ps(a3, bw, res);
-#else
-                __m128 res = _mm_add_ps(
-                    _mm_add_ps(_mm_mul_ps(a0, bx), _mm_mul_ps(a1, by)),
-                    _mm_add_ps(_mm_mul_ps(a2, bz), _mm_mul_ps(a3, bw))
-                );
-#endif
+                res = _mm_add_ps(res, _mm_mul_ps(a1, by));
+                res = _mm_add_ps(res, _mm_mul_ps(a2, bz));
+                res = _mm_add_ps(res, _mm_mul_ps(a3, bw));
                 _mm_store_ps(&out.cols[c].x, res);
             }
             return out;
@@ -732,17 +726,11 @@ struct alignas(16) Mat4 {
             const __m128 vy = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(1, 1, 1, 1));
             const __m128 vz = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(2, 2, 2, 2));
             const __m128 vw = _mm_shuffle_ps(vv, vv, _MM_SHUFFLE(3, 3, 3, 3));
-#if STRATUM_HAS_FMA
+            // Deterministic left-to-right separate mul+add matching scalar & consteval IEEE-754 rounding.
             __m128 res = _mm_mul_ps(_mm_load_ps(&cols[0].x), vx);
-            res = _mm_fmadd_ps(_mm_load_ps(&cols[1].x), vy, res);
-            res = _mm_fmadd_ps(_mm_load_ps(&cols[2].x), vz, res);
-            res = _mm_fmadd_ps(_mm_load_ps(&cols[3].x), vw, res);
-#else
-            __m128 res = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(_mm_load_ps(&cols[0].x), vx), _mm_mul_ps(_mm_load_ps(&cols[1].x), vy)),
-                _mm_add_ps(_mm_mul_ps(_mm_load_ps(&cols[2].x), vz), _mm_mul_ps(_mm_load_ps(&cols[3].x), vw))
-            );
-#endif
+            res = _mm_add_ps(res, _mm_mul_ps(_mm_load_ps(&cols[1].x), vy));
+            res = _mm_add_ps(res, _mm_mul_ps(_mm_load_ps(&cols[2].x), vz));
+            res = _mm_add_ps(res, _mm_mul_ps(_mm_load_ps(&cols[3].x), vw));
             Vec4 out;
             _mm_store_ps(&out.x, res);
             return out;

@@ -1,13 +1,18 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/ai/ai_system.hpp"
+#include "stratum/audio/audio_system.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/nav/crowd.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
+#include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/runtime/sequence_player.hpp"
+#include "stratum/runtime/world_streamer.hpp"
+#include "stratum/scene/scene_migration.hpp"
 #include "stratum/scripting/script_system.hpp"
+#include "stratum/ui/ui_context.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -62,6 +67,11 @@ void write_u8(std::vector<uint8_t>& out, uint8_t v) {
     out.push_back(v);
 }
 
+void write_u16_le(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
 void write_u32_le(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>(v & 0xFFu));
     out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
@@ -102,6 +112,17 @@ struct ByteReader {
             return false;
         }
         out = data[pos++];
+        return true;
+    }
+
+    [[nodiscard]] bool read_u16_le(uint16_t& out) noexcept {
+        if (2u > size - pos) {
+            return false;
+        }
+        out = static_cast<uint16_t>(
+            static_cast<uint16_t>(data[pos]) |
+            (static_cast<uint16_t>(data[pos + 1]) << 8u));
+        pos += 2u;
         return true;
     }
 
@@ -154,12 +175,25 @@ constexpr size_t kTickRecordBytes =
 constexpr size_t kCheckpointBytes = 8u + 8u; // 16 bytes
 constexpr uint32_t kMaxReplayRecords = 10u * 1000u * 1000u;
 
-constexpr uint64_t kSubsystemTagParticles = 0x5041525449434C45ULL; // "PARTICLE"
-constexpr uint64_t kSubsystemTagAi        = 0x414953595354454DULL; // "AISYSTEM"
-constexpr uint64_t kSubsystemTagScripts   = 0x534352495054564DULL; // "SCRIPTVM"
-constexpr uint64_t kSubsystemTagAnim      = 0x414E494D53595354ULL; // "ANIMSYST"
-constexpr uint64_t kSubsystemTagSequence  = 0x53455155454E4345ULL; // "SEQUENCE"
-constexpr uint64_t kSubsystemTagCrowd     = 0x43524F57444D4752ULL; // "CROWDMGR"
+constexpr uint64_t kSubsystemTagParticles     = 0x5041525449434C45ULL; // "PARTICLE"
+constexpr uint64_t kSubsystemTagAi            = 0x414953595354454DULL; // "AISYSTEM"
+constexpr uint64_t kSubsystemTagScripts       = 0x534352495054564DULL; // "SCRIPTVM"
+constexpr uint64_t kSubsystemTagAnim          = 0x414E494D53595354ULL; // "ANIMSYST"
+constexpr uint64_t kSubsystemTagSequence      = 0x53455155454E4345ULL; // "SEQUENCE"
+constexpr uint64_t kSubsystemTagCrowd         = 0x43524F57444D4752ULL; // "CROWDMGR"
+constexpr uint64_t kSubsystemTagAudio         = 0x415544494F535953ULL; // "AUDIOSYS"
+constexpr uint64_t kSubsystemTagUi            = 0x5549434F4E544558ULL; // "UICONTEX"
+constexpr uint64_t kSubsystemTagWorldStreamer = 0x5753545245414D52ULL; // "WSTREAMR"
+constexpr uint64_t kSubsystemTagClock         = 0x53494D434C4F434BULL; // "SIMCLOCK"
+constexpr uint64_t kSubsystemTagInputBuffer   = 0x494E505554425546ULL; // "INPUTBUF"
+constexpr uint64_t kSubsystemTagPlugins       = 0x504C5547494E5354ULL; // "PLUGINST"
+constexpr uint64_t kSubsystemTagControllerVy  = 0x434356454C595354ULL; // "CCVELYST"
+constexpr uint64_t kSubsystemTagPrefabSeq     = 0x5052454641425351ULL; // "PREFABSQ"
+
+constexpr uint32_t kMaxReplayKeysPerTick = 512u;
+constexpr uint32_t kMaxReplayTextBytes = 65536u;
+constexpr uint32_t kMaxReplayDrivesPerTick = 4096u;
+constexpr uint32_t kMaxReplayDriveNameBytes = 4096u;
 
 std::string format_hex_u64(uint64_t value) {
     char buf[20]{};
@@ -191,68 +225,87 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
                                        const physics::PhysicsWorld& physics) noexcept {
     struct EntityHashEntry {
         ecs::Entity entity = ecs::Entity::null();
+        bool has_pid = false;
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
         bool has_name = false;
         std::string_view name;
         const ecs::TransformComponent* tf = nullptr;
         const ecs::RigidBodyDescComponent* rb = nullptr;
         const ecs::CharacterControllerComponent* cc = nullptr;
+        const ecs::MeshRendererComponent* mr = nullptr;
+    };
+
+    auto make_entry = [&](ecs::Entity e) -> EntityHashEntry {
+        EntityHashEntry item{};
+        item.entity = e;
+        if (const auto* pid = world.get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+            item.has_pid = true;
+            item.pid_hi = pid->hi;
+            item.pid_lo = pid->lo;
+        }
+        if (const auto* nc = world.get<ecs::NameComponent>(e); nc && !nc->view().empty()) {
+            item.has_name = true;
+            item.name = nc->view();
+            if (!item.has_pid) {
+                // Match SaveGameData's deterministic dynamic ID derivation so named entities
+                // hash identically before save and after restore_save_state assigns PersistentId.
+                const scene::EntityId derived = scene::EntityId::from_path("stratum.save.dynamic", nc->view());
+                item.has_pid = true;
+                item.pid_hi = derived.hi;
+                item.pid_lo = derived.lo;
+            }
+        }
+        item.tf = world.get<ecs::TransformComponent>(e);
+        item.rb = world.get<ecs::RigidBodyDescComponent>(e);
+        item.cc = world.get<ecs::CharacterControllerComponent>(e);
+        item.mr = world.get<ecs::MeshRendererComponent>(e);
+        return item;
     };
 
     std::vector<EntityHashEntry> entries;
     entries.reserve(world.alive_count());
 
     world.each<ecs::TransformComponent>(
-        [&](ecs::Entity e, const ecs::TransformComponent& tf) {
-            EntityHashEntry item{};
-            item.entity = e;
-            if (const auto* nc = world.get<ecs::NameComponent>(e)) {
-                item.has_name = true;
-                item.name = nc->view();
-            }
-            item.tf = &tf;
-            item.rb = world.get<ecs::RigidBodyDescComponent>(e);
-            item.cc = world.get<ecs::CharacterControllerComponent>(e);
-            entries.push_back(item);
+        [&](ecs::Entity e, const ecs::TransformComponent&) {
+            entries.push_back(make_entry(e));
         });
 
     world.each<ecs::RigidBodyDescComponent>(
-        [&](ecs::Entity e, const ecs::RigidBodyDescComponent& rb) {
+        [&](ecs::Entity e, const ecs::RigidBodyDescComponent&) {
             if (world.get<ecs::TransformComponent>(e) != nullptr) {
                 return; // Already collected above
             }
-            EntityHashEntry item{};
-            item.entity = e;
-            if (const auto* nc = world.get<ecs::NameComponent>(e)) {
-                item.has_name = true;
-                item.name = nc->view();
-            }
-            item.rb = &rb;
-            entries.push_back(item);
+            entries.push_back(make_entry(e));
         });
 
-    std::sort(entries.begin(), entries.end(),
-              [](const EntityHashEntry& a, const EntityHashEntry& b) noexcept {
-                  if (a.has_name != b.has_name) {
-                      return a.has_name;
-                  }
-                  if (a.has_name && a.name != b.name) {
-                      return a.name < b.name;
-                  }
-                  if (a.entity.index != b.entity.index) {
-                      return a.entity.index < b.entity.index;
-                  }
-                  return a.entity.generation < b.entity.generation;
-              });
+    auto entry_less = [](const EntityHashEntry& a, const EntityHashEntry& b) noexcept {
+        if (a.has_pid != b.has_pid) return a.has_pid;
+        if (a.has_pid) {
+            if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+            if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+        }
+        if (a.has_name != b.has_name) return a.has_name;
+        if (a.has_name && a.name != b.name) return a.name < b.name;
+        if (a.entity.index != b.entity.index) return a.entity.index < b.entity.index;
+        return a.entity.generation < b.entity.generation;
+    };
+    std::sort(entries.begin(), entries.end(), entry_less);
 
     uint64_t h = kFnvOffset;
     fnv_mix_u64(h, static_cast<uint64_t>(entries.size()));
 
     for (const EntityHashEntry& item : entries) {
-        fnv_mix_u8(h, item.has_name ? 1u : 0u);
-        if (item.has_name) {
+        if (item.has_pid) {
+            fnv_mix_u8(h, 2u);
+            fnv_mix_u64(h, item.pid_hi);
+            fnv_mix_u64(h, item.pid_lo);
+        } else if (item.has_name) {
+            fnv_mix_u8(h, 1u);
             fnv_mix_u64(h, static_cast<uint64_t>(item.name.size()));
             fnv_mix_bytes(h, item.name.data(), item.name.size());
         } else {
+            fnv_mix_u8(h, 0u);
             fnv_mix_u32(h, item.entity.index);
             fnv_mix_u32(h, item.entity.generation);
         }
@@ -318,35 +371,91 @@ uint64_t compute_simulation_state_hash(const ecs::World& world,
             fnv_mix_f32(h, item.cc->ground_normal.y);
             fnv_mix_f32(h, item.cc->ground_normal.z);
         }
+
+        fnv_mix_u8(h, item.mr ? 1u : 0u);
+        if (item.mr) {
+            fnv_mix_u8(h, item.mr->visible ? 1u : 0u);
+            fnv_mix_u8(h, item.mr->cast_shadows ? 1u : 0u);
+        }
     }
 
     fnv_mix_u64(h, physics.compute_state_hash());
 
-    // Deterministically mix active Rank 31 Cloth & Hair XPBD states when present
-    std::vector<std::pair<ecs::Entity, uint64_t>> cloth_hair_hashes;
+    // Deterministically mix active Rank 31 Cloth & Hair XPBD states sorted by persistent ID/name
+    struct ClothHairHashEntry {
+        bool has_pid = false;
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
+        bool has_name = false;
+        std::string_view name{};
+        uint64_t entity_packed = 0ULL;
+        uint8_t kind = 0u; // 0=Cloth, 1=Hair
+        uint64_t sim_hash = 0ULL;
+    };
+    std::vector<ClothHairHashEntry> cloth_hair_hashes;
+    auto push_ch = [&](ecs::Entity e, uint8_t kind, uint64_t sh) {
+        ClothHairHashEntry ch{};
+        ch.entity_packed = e.packed();
+        ch.kind = kind;
+        ch.sim_hash = sh;
+        if (const auto* pid = world.get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+            ch.has_pid = true;
+            ch.pid_hi = pid->hi;
+            ch.pid_lo = pid->lo;
+        }
+        if (const auto* nc = world.get<ecs::NameComponent>(e); nc && !nc->view().empty()) {
+            ch.has_name = true;
+            ch.name = nc->view();
+            if (!ch.has_pid) {
+                const scene::EntityId derived = scene::EntityId::from_path("stratum.save.dynamic", nc->view());
+                ch.has_pid = true;
+                ch.pid_hi = derived.hi;
+                ch.pid_lo = derived.lo;
+            }
+        }
+        cloth_hair_hashes.push_back(ch);
+    };
     world.each<ecs::ClothComponent>([&](ecs::Entity e, const ecs::ClothComponent& cl) {
         if (!cl.enabled) return;
         if (const physics::ClothSim* sim = physics::get_cloth_sim(cl); sim && sim->is_initialized()) {
-            cloth_hair_hashes.emplace_back(e, sim->compute_state_hash() ^ 0x434C4F54483155ULL);
+            push_ch(e, 0u, sim->compute_state_hash() ^ 0x434C4F54483155ULL);
         }
     });
     world.each<ecs::HairComponent>([&](ecs::Entity e, const ecs::HairComponent& hr) {
         if (!hr.enabled) return;
         if (const physics::HairSim* sim = physics::get_hair_sim(hr); sim && sim->is_initialized()) {
-            cloth_hair_hashes.emplace_back(e, sim->compute_state_hash() ^ 0x484149523155ULL);
+            push_ch(e, 1u, sim->compute_state_hash() ^ 0x484149523155ULL);
         }
     });
     if (!cloth_hair_hashes.empty()) {
         std::sort(cloth_hair_hashes.begin(), cloth_hair_hashes.end(),
-                  [](const auto& a, const auto& b) noexcept {
-                      if (a.first.index != b.first.index) return a.first.index < b.first.index;
-                      if (a.first.generation != b.first.generation) return a.first.generation < b.first.generation;
-                      return a.second < b.second;
+                  [](const ClothHairHashEntry& a, const ClothHairHashEntry& b) noexcept {
+                      if (a.has_pid != b.has_pid) return a.has_pid;
+                      if (a.has_pid) {
+                          if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                          if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                      }
+                      if (a.has_name != b.has_name) return a.has_name;
+                      if (a.has_name && a.name != b.name) return a.name < b.name;
+                      if (a.kind != b.kind) return a.kind < b.kind;
+                      return a.entity_packed < b.entity_packed;
                   });
         fnv_mix_u64(h, static_cast<uint64_t>(cloth_hair_hashes.size()));
-        for (const auto& [ent, sh] : cloth_hair_hashes) {
-            fnv_mix_u32(h, ent.index);
-            fnv_mix_u64(h, sh);
+        for (const ClothHairHashEntry& ch : cloth_hair_hashes) {
+            if (ch.has_pid) {
+                fnv_mix_u8(h, 2u);
+                fnv_mix_u64(h, ch.pid_hi);
+                fnv_mix_u64(h, ch.pid_lo);
+            } else if (ch.has_name) {
+                fnv_mix_u8(h, 1u);
+                fnv_mix_u64(h, static_cast<uint64_t>(ch.name.size()));
+                fnv_mix_bytes(h, ch.name.data(), ch.name.size());
+            } else {
+                fnv_mix_u8(h, 0u);
+                fnv_mix_u64(h, ch.entity_packed);
+            }
+            fnv_mix_u8(h, ch.kind);
+            fnv_mix_u64(h, ch.sim_hash);
         }
     }
     return h;
@@ -365,11 +474,11 @@ uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) no
 
     if (ctx.particles != nullptr) {
         fnv_mix_u64(h, kSubsystemTagParticles);
-        fnv_mix_u64(h, ctx.particles->compute_state_hash());
+        fnv_mix_u64(h, ctx.particles->compute_state_hash(ctx.world));
     }
     if (ctx.ai != nullptr) {
         fnv_mix_u64(h, kSubsystemTagAi);
-        fnv_mix_u64(h, ctx.ai->compute_state_hash());
+        fnv_mix_u64(h, ctx.ai->compute_state_hash(ctx.world));
     }
     if (ctx.scripts != nullptr) {
         fnv_mix_u64(h, kSubsystemTagScripts);
@@ -377,7 +486,7 @@ uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) no
     }
     if (ctx.anim != nullptr && ctx.anim_hash_fn != nullptr) {
         fnv_mix_u64(h, kSubsystemTagAnim);
-        fnv_mix_u64(h, ctx.anim_hash_fn(ctx.anim));
+        fnv_mix_u64(h, ctx.anim_hash_fn(ctx.anim, ctx.world));
     }
     if (ctx.sequence_player != nullptr) {
         fnv_mix_u64(h, kSubsystemTagSequence);
@@ -385,13 +494,67 @@ uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) no
     }
     if (ctx.crowd != nullptr) {
         fnv_mix_u64(h, kSubsystemTagCrowd);
-        fnv_mix_u64(h, ctx.crowd->compute_state_hash());
+        fnv_mix_u64(h, ctx.crowd->compute_state_hash(ctx.world));
+    }
+    if (ctx.audio != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagAudio);
+        fnv_mix_u64(h, ctx.audio->compute_state_hash(ctx.world));
+    }
+    if (ctx.ui != nullptr && ctx.ui->is_initialized()) {
+        try {
+            fnv_mix_u64(h, kSubsystemTagUi);
+            fnv_mix_u64(h, ctx.ui->compute_state_hash());
+        } catch (...) {
+        }
+    }
+    if (ctx.world_streamer != nullptr && ctx.world_streamer->is_initialized()) {
+        try {
+            fnv_mix_u64(h, kSubsystemTagWorldStreamer);
+            fnv_mix_u64(h, ctx.world_streamer->compute_state_hash());
+        } catch (...) {
+        }
+    }
+    if (ctx.clock != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagClock);
+        fnv_mix_u64(h, ctx.clock->compute_state_hash());
+    }
+    if (ctx.input_buffer != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagInputBuffer);
+        fnv_mix_u64(h, ctx.input_buffer->compute_state_hash());
+    }
+    if (ctx.plugins != nullptr) {
+        fnv_mix_u64(h, kSubsystemTagPlugins);
+        fnv_mix_u64(h, ctx.plugins->compute_plugins_state_hash());
+    }
+    if (ctx.controller_vy != nullptr && !ctx.controller_vy->empty()) {
+        try {
+            std::vector<std::pair<std::string_view, float>> vy_sorted;
+            vy_sorted.reserve(ctx.controller_vy->size());
+            for (const auto& [k, v] : *ctx.controller_vy) {
+                vy_sorted.emplace_back(k, v);
+            }
+            std::sort(vy_sorted.begin(), vy_sorted.end(),
+                      [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+            fnv_mix_u64(h, kSubsystemTagControllerVy);
+            fnv_mix_u64(h, static_cast<uint64_t>(vy_sorted.size()));
+            for (const auto& [k, v] : vy_sorted) {
+                fnv_mix_u64(h, static_cast<uint64_t>(k.size()));
+                fnv_mix_bytes(h, k.data(), k.size());
+                fnv_mix_f32(h, v);
+            }
+        } catch (...) {
+        }
+    }
+    if (ctx.prefab_spawn_seq.has_value()) {
+        fnv_mix_u64(h, kSubsystemTagPrefabSeq);
+        fnv_mix_u64(h, *ctx.prefab_spawn_seq);
     }
     return h;
 }
 
 ReplayTickInput capture_tick_input(uint64_t tick,
-                                   const FixedStepInputBuffer& input_buffer) noexcept {
+                                   const FixedStepInputBuffer& input_buffer,
+                                   std::span<const SimulationEntityDrive> entity_drives) {
     ReplayTickInput out{};
     out.tick = tick;
 
@@ -429,12 +592,35 @@ ReplayTickInput capture_tick_input(uint64_t tick,
         }
     }
 
+    for (size_t sc = 0u; sc < FixedStepInputBuffer::kMaxScancodes; ++sc) {
+        const int code = static_cast<int>(sc);
+        if (input_buffer.is_key_pressed(code)) {
+            out.keys_held.push_back(static_cast<uint16_t>(sc));
+        }
+        if (input_buffer.just_key_pressed(code)) {
+            out.keys_pressed.push_back(static_cast<uint16_t>(sc));
+        }
+        if (input_buffer.just_key_released(code)) {
+            out.keys_released.push_back(static_cast<uint16_t>(sc));
+        }
+    }
+    out.key_mods = input_buffer.key_mods();
+    out.text_input = std::string(input_buffer.text_input());
+    if (!entity_drives.empty()) {
+        out.entity_drives.assign(entity_drives.begin(), entity_drives.end());
+        std::sort(out.entity_drives.begin(), out.entity_drives.end(),
+                  [](const SimulationEntityDrive& a, const SimulationEntityDrive& b) noexcept {
+                      return a.entity < b.entity;
+                  });
+    }
+
     return out;
 }
 
 void apply_tick_input(const ReplayTickInput& input,
                       FixedStepInputBuffer& input_buffer,
-                      float fixed_dt) noexcept {
+                      float fixed_dt,
+                      std::vector<SimulationEntityDrive>* out_drives) {
     std::array<bool, FixedStepInputBuffer::kActionCount> held_actions{};
     std::array<bool, FixedStepInputBuffer::kActionCount> just_pressed{};
     std::array<bool, FixedStepInputBuffer::kActionCount> just_released{};
@@ -464,7 +650,16 @@ void apply_tick_input(const ReplayTickInput& input,
         held_mouse,
         mouse_pressed,
         mouse_released,
-        fixed_dt);
+        fixed_dt,
+        input.keys_held,
+        input.keys_pressed,
+        input.keys_released,
+        input.key_mods,
+        input.text_input);
+
+    if (out_drives != nullptr) {
+        *out_drives = input.entity_drives;
+    }
 }
 
 Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
@@ -480,12 +675,12 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay exceeds record limit"));
     }
 
-    const size_t total_bytes =
+    const size_t approx_bytes =
         kHeaderBytes +
-        data.ticks.size() * kTickRecordBytes +
+        data.ticks.size() * (kTickRecordBytes + 16u) +
         data.checkpoints.size() * kCheckpointBytes;
     std::vector<uint8_t> buf;
-    buf.reserve(total_bytes);
+    buf.reserve(approx_bytes);
 
     buf.insert(buf.end(), std::begin(kReplayMagic), std::end(kReplayMagic));
     write_u32_le(buf, kReplayFormatVersion);
@@ -495,6 +690,17 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
     write_u32_le(buf, static_cast<uint32_t>(data.ticks.size()));
     write_u32_le(buf, data.header.checkpoint_interval);
     write_u32_le(buf, static_cast<uint32_t>(data.checkpoints.size()));
+
+    auto write_u16_list = [&](const std::vector<uint16_t>& v) -> Status {
+        if (v.size() > kMaxReplayKeysPerTick) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay key list exceeds limit"));
+        }
+        write_u16_le(buf, static_cast<uint16_t>(v.size()));
+        for (uint16_t k : v) {
+            write_u16_le(buf, k);
+        }
+        return {};
+    };
 
     for (const ReplayTickInput& t : data.ticks) {
         write_u64_le(buf, t.tick);
@@ -509,6 +715,53 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
         write_u8(buf, t.mouse_buttons);
         write_u8(buf, t.mouse_pressed);
         write_u8(buf, t.mouse_released);
+
+        if (auto st = write_u16_list(t.keys_held); !st) return st;
+        if (auto st = write_u16_list(t.keys_pressed); !st) return st;
+        if (auto st = write_u16_list(t.keys_released); !st) return st;
+        write_u8(buf, t.key_mods);
+        if (t.text_input.size() > kMaxReplayTextBytes) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay text_input exceeds limit"));
+        }
+        write_u32_le(buf, static_cast<uint32_t>(t.text_input.size()));
+        if (!t.text_input.empty()) {
+            const auto* p = reinterpret_cast<const uint8_t*>(t.text_input.data());
+            buf.insert(buf.end(), p, p + t.text_input.size());
+        }
+        if (t.entity_drives.size() > kMaxReplayDrivesPerTick) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay entity_drives exceeds limit"));
+        }
+        write_u16_le(buf, static_cast<uint16_t>(t.entity_drives.size()));
+        for (const SimulationEntityDrive& d : t.entity_drives) {
+            if (d.entity.size() > kMaxReplayDriveNameBytes) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay drive entity name too long"));
+            }
+            write_u32_le(buf, static_cast<uint32_t>(d.entity.size()));
+            if (!d.entity.empty()) {
+                const auto* p = reinterpret_cast<const uint8_t*>(d.entity.data());
+                buf.insert(buf.end(), p, p + d.entity.size());
+            }
+            uint8_t flags = 0u;
+            if (d.has_move_vel) flags |= 1u << 0;
+            if (d.has_force)    flags |= 1u << 1;
+            if (d.has_impulse)  flags |= 1u << 2;
+            write_u8(buf, flags);
+            if (d.has_move_vel) {
+                write_f32_le(buf, d.move_vel.x);
+                write_f32_le(buf, d.move_vel.y);
+                write_f32_le(buf, d.move_vel.z);
+            }
+            if (d.has_force) {
+                write_f32_le(buf, d.force.x);
+                write_f32_le(buf, d.force.y);
+                write_f32_le(buf, d.force.z);
+            }
+            if (d.has_impulse) {
+                write_f32_le(buf, d.impulse.x);
+                write_f32_le(buf, d.impulse.y);
+                write_f32_le(buf, d.impulse.z);
+            }
+        }
     }
 
     for (const ReplayCheckpoint& cp : data.checkpoints) {
@@ -580,7 +833,9 @@ Result<ReplayData> load_replay(const std::filesystem::path& path) {
         return std::unexpected(make_error(
             ErrorCode::ParseError, "Invalid replay magic header: " + path.string()));
     }
-    if (!r.read_u32_le(out.header.version) || out.header.version != kReplayFormatVersion) {
+    if (!r.read_u32_le(out.header.version) ||
+        out.header.version < kMinReplayFormatVersion ||
+        out.header.version > kReplayFormatVersion) {
         return std::unexpected(make_error(
             ErrorCode::ParseError, "Unsupported replay version in: " + path.string()));
     }
@@ -606,14 +861,38 @@ Result<ReplayData> load_replay(const std::filesystem::path& path) {
             ErrorCode::ParseError, "Replay record count exceeds maximum allowed"));
     }
 
-    const uint64_t expected_size =
-        static_cast<uint64_t>(kHeaderBytes) +
-        static_cast<uint64_t>(out.header.tick_count) * kTickRecordBytes +
-        static_cast<uint64_t>(out.header.checkpoint_count) * kCheckpointBytes;
-    if (expected_size != static_cast<uint64_t>(raw.size())) {
-        return std::unexpected(make_error(
-            ErrorCode::ParseError, "Replay file size mismatch (truncated or trailing data)"));
+    if (out.header.version == 1u) {
+        const uint64_t expected_size =
+            static_cast<uint64_t>(kHeaderBytes) +
+            static_cast<uint64_t>(out.header.tick_count) * kTickRecordBytes +
+            static_cast<uint64_t>(out.header.checkpoint_count) * kCheckpointBytes;
+        if (expected_size != static_cast<uint64_t>(raw.size())) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError, "Replay file size mismatch (truncated or trailing data)"));
+        }
+    } else {
+        const uint64_t min_size =
+            static_cast<uint64_t>(kHeaderBytes) +
+            static_cast<uint64_t>(out.header.tick_count) * (kTickRecordBytes + 13u) +
+            static_cast<uint64_t>(out.header.checkpoint_count) * kCheckpointBytes;
+        if (min_size > static_cast<uint64_t>(raw.size())) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError, "Replay v2 file truncated below minimum record bytes"));
+        }
     }
+
+    auto read_u16_list = [&](std::vector<uint16_t>& dst) -> bool {
+        uint16_t cnt = 0u;
+        if (!r.read_u16_le(cnt) || cnt > kMaxReplayKeysPerTick ||
+            static_cast<size_t>(cnt) * 2u > (r.size - r.pos)) {
+            return false;
+        }
+        dst.resize(cnt);
+        for (uint16_t i = 0u; i < cnt; ++i) {
+            if (!r.read_u16_le(dst[i])) return false;
+        }
+        return true;
+    };
 
     out.ticks.reserve(out.header.tick_count);
     uint64_t prev_tick = 0;
@@ -626,22 +905,75 @@ Result<ReplayData> load_replay(const std::filesystem::path& path) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Truncated replay tick"));
         }
         for (float& a : t.axes) {
-            if (!r.read_f32_le(a)) {
-                return std::unexpected(make_error(ErrorCode::ParseError, "Truncated replay axis"));
+            if (!r.read_f32_le(a) || !std::isfinite(a)) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Truncated or non-finite replay axis"));
             }
         }
-        if (!r.read_f32_le(t.mouse_pos.x) ||
-            !r.read_f32_le(t.mouse_pos.y) ||
+        if (!r.read_f32_le(t.mouse_pos.x) || !std::isfinite(t.mouse_pos.x) ||
+            !r.read_f32_le(t.mouse_pos.y) || !std::isfinite(t.mouse_pos.y) ||
             !r.read_u8(t.mouse_buttons) ||
             !r.read_u8(t.mouse_pressed) ||
             !r.read_u8(t.mouse_released)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Truncated replay mouse state"));
         }
+        if (out.header.version >= 2u) {
+            uint32_t text_len = 0u;
+            uint16_t drive_cnt = 0u;
+            if (!read_u16_list(t.keys_held) ||
+                !read_u16_list(t.keys_pressed) ||
+                !read_u16_list(t.keys_released) ||
+                !r.read_u8(t.key_mods) ||
+                !r.read_u32_le(text_len) || text_len > kMaxReplayTextBytes ||
+                text_len > (r.size - r.pos)) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Corrupt replay v2 key/text section"));
+            }
+            if (text_len > 0u) {
+                t.text_input.resize(text_len);
+                if (!r.read_bytes(t.text_input.data(), text_len)) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, "Truncated replay v2 text_input"));
+                }
+            }
+            if (!r.read_u16_le(drive_cnt) || drive_cnt > kMaxReplayDrivesPerTick) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Corrupt replay v2 entity_drives count"));
+            }
+            t.entity_drives.reserve(drive_cnt);
+            for (uint16_t di = 0u; di < drive_cnt; ++di) {
+                SimulationEntityDrive d{};
+                uint32_t name_len = 0u;
+                uint8_t flags = 0u;
+                if (!r.read_u32_le(name_len) || name_len > kMaxReplayDriveNameBytes ||
+                    name_len > (r.size - r.pos)) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, "Corrupt replay v2 drive entity name"));
+                }
+                if (name_len > 0u) {
+                    d.entity.resize(name_len);
+                    if (!r.read_bytes(d.entity.data(), name_len)) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "Truncated replay v2 drive entity name"));
+                    }
+                }
+                if (!r.read_u8(flags) || (flags & ~0x07u) != 0u) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, "Corrupt replay v2 drive flags"));
+                }
+                d.has_move_vel = (flags & (1u << 0)) != 0u;
+                d.has_force    = (flags & (1u << 1)) != 0u;
+                d.has_impulse  = (flags & (1u << 2)) != 0u;
+                auto read_f3_finite = [&](Float3& v) -> bool {
+                    return r.read_f32_le(v.x) && r.read_f32_le(v.y) && r.read_f32_le(v.z) &&
+                           std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+                };
+                if ((d.has_move_vel && !read_f3_finite(d.move_vel)) ||
+                    (d.has_force && !read_f3_finite(d.force)) ||
+                    (d.has_impulse && !read_f3_finite(d.impulse))) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, "Corrupt replay v2 drive vector"));
+                }
+                t.entity_drives.push_back(std::move(d));
+            }
+        }
         if (i > 0 && t.tick <= prev_tick) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Non-monotonic tick in replay"));
         }
         prev_tick = t.tick;
-        out.ticks.push_back(t);
+        out.ticks.push_back(std::move(t));
     }
 
     out.checkpoints.reserve(out.header.checkpoint_count);
@@ -656,6 +988,11 @@ Result<ReplayData> load_replay(const std::filesystem::path& path) {
         }
         prev_cp_tick = cp.tick;
         out.checkpoints.push_back(cp);
+    }
+
+    if (r.pos != raw.size()) {
+        return std::unexpected(make_error(
+            ErrorCode::ParseError, "Replay file size mismatch (trailing unread bytes)"));
     }
 
     return out;
@@ -677,11 +1014,13 @@ void ReplayRecorder::begin(uint64_t seed,
     recording_ = true;
 }
 
-void ReplayRecorder::record_tick_input(uint64_t tick, const FixedStepInputBuffer& input_buffer) {
+void ReplayRecorder::record_tick_input(uint64_t tick,
+                                       const FixedStepInputBuffer& input_buffer,
+                                       std::span<const SimulationEntityDrive> entity_drives) {
     if (!recording_) {
         return;
     }
-    record_tick_input(capture_tick_input(tick, input_buffer));
+    record_tick_input(capture_tick_input(tick, input_buffer, entity_drives));
 }
 
 void ReplayRecorder::record_tick_input(const ReplayTickInput& input) {
@@ -751,6 +1090,7 @@ void ReplayPlayer::reset() noexcept {
     checkpoint_cursor_ = 0;
     skipped_checkpoints_ = 0u;
     verify_ = ReplayVerifyResult{};
+    resumed_ = false;
     if (loaded_) {
         verify_.expected_checkpoints = static_cast<uint32_t>(data_.checkpoints.size());
         verify_.expected_total_ticks = static_cast<uint64_t>(data_.ticks.size());
@@ -764,6 +1104,7 @@ void ReplayPlayer::clear() noexcept {
     skipped_checkpoints_ = 0u;
     verify_ = ReplayVerifyResult{};
     loaded_ = false;
+    resumed_ = false;
 }
 
 Status ReplayPlayer::validate_header(uint64_t scene_hash,
@@ -874,27 +1215,68 @@ Status ReplayPlayer::seek_for_resumed_session(uint64_t resumed_tick, uint64_t cu
         static_cast<uint32_t>(data_.checkpoints.size() - checkpoint_cursor_);
     verify_.expected_total_ticks =
         static_cast<uint64_t>(data_.ticks.size() - tick_cursor_);
+    resumed_ = true;
     return {};
 }
 
-bool ReplayPlayer::apply_tick_input(uint64_t tick, FixedStepInputBuffer& input_buffer) noexcept {
+bool ReplayPlayer::apply_tick_input(
+    uint64_t tick,
+    FixedStepInputBuffer& input_buffer,
+    std::vector<SimulationEntityDrive>* out_drives) noexcept {
     if (!loaded_) {
+        input_buffer.clear();
+        if (out_drives != nullptr) out_drives->clear();
+        verify_.verified = false;
+        verify_.matched = false;
+        if (verify_.first_diverging_tick == 0ULL) {
+            verify_.first_diverging_tick = tick;
+        }
+        try {
+            if (verify_.mismatch_reason.empty()) {
+                verify_.mismatch_reason = "No replay loaded when applying tick " + std::to_string(tick);
+            }
+        } catch (...) {
+        }
         return false;
     }
     while (tick_cursor_ < data_.ticks.size() && data_.ticks[tick_cursor_].tick < tick) {
         ++tick_cursor_;
     }
     if (tick_cursor_ < data_.ticks.size() && data_.ticks[tick_cursor_].tick == tick) {
-        stratum::runtime::apply_tick_input(
-            data_.ticks[tick_cursor_],
-            input_buffer,
-            static_cast<float>(data_.header.fixed_dt));
+        try {
+            stratum::runtime::apply_tick_input(
+                data_.ticks[tick_cursor_],
+                input_buffer,
+                static_cast<float>(data_.header.fixed_dt),
+                out_drives);
+        } catch (...) {
+            input_buffer.clear();
+            if (out_drives != nullptr) out_drives->clear();
+            verify_.verified = false;
+            verify_.matched = false;
+            return false;
+        }
         ++tick_cursor_;
         ++verify_.ticks_replayed;
         verify_.completed_all_ticks =
             (tick_cursor_ >= data_.ticks.size()) &&
             (verify_.ticks_replayed == verify_.expected_total_ticks);
         return true;
+    }
+    // Fail fast on missing tick: NEVER leave stale held inputs or entity drives active!
+    input_buffer.clear();
+    if (out_drives != nullptr) {
+        out_drives->clear();
+    }
+    verify_.verified = false;
+    if (verify_.matched) {
+        verify_.matched = false;
+        verify_.first_diverging_tick = tick;
+        try {
+            verify_.mismatch_reason =
+                "Missing replay tick input at tick " + std::to_string(tick);
+        } catch (...) {
+        }
     }
     return false;
 }

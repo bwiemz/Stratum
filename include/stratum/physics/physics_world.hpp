@@ -95,6 +95,28 @@ public:
     void set_gravity(Vec3 g) noexcept { gravity_ = g; }
     [[nodiscard]] Vec3 gravity() const noexcept { return gravity_; }
 
+    // Deterministic session RNG seed wiring (resets internal PCG state cleanly on load/replay).
+    void set_rng_seed(uint64_t seed) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = (seed != 0ULL) ? (seed ^ 0x9E3779B97F4A7C15ULL) : 0x853C49E6748FEA9BULL;
+    }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
+    [[nodiscard]] uint64_t rng_state() const noexcept { return rng_state_; }
+    void restore_rng_state(uint64_t seed, uint64_t state) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = state;
+    }
+    [[nodiscard]] uint32_t next_rng_u32() noexcept {
+        uint64_t old = rng_state_;
+        rng_state_ = old * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t xorshifted = static_cast<uint32_t>(((old >> 18u) ^ old) >> 27u);
+        const uint32_t rot = static_cast<uint32_t>(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((0u - rot) & 31u));
+    }
+
+    // Associates optional persistent identity metadata with a body for canonical ordering/hashing.
+    void set_body_persistent_id(BodyHandle handle, uint64_t pid_hi, uint64_t pid_lo, uint64_t name_hash = 0ULL) noexcept;
+
     [[nodiscard]] BodyHandle create_body(const BodyDesc& desc);
     void destroy_body(BodyHandle handle);
     [[nodiscard]] bool is_valid_body(BodyHandle handle) const noexcept;
@@ -197,6 +219,26 @@ public:
         bool has_frame_force = false;
     };
 
+    struct ActivePairSnapshot {
+        BodyHandle body_a = kInvalidBody;
+        BodyHandle body_b = kInvalidBody;
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 point{0.0f, 0.0f, 0.0f};
+        float impulse = 0.0f;
+        bool is_trigger = false;
+    };
+
+    struct JointStateSnapshot {
+        JointDesc desc{};
+        Quat q_ref{Quat::identity()};
+        float rest_length = 0.0f;
+        bool broken = false;
+        float lambda_lin[3]{0.0f, 0.0f, 0.0f};
+        float lambda_ang[3]{0.0f, 0.0f, 0.0f};
+        float lambda_limit = 0.0f;
+        float lambda_motor = 0.0f;
+    };
+
     void set_body_sleep_state(BodyHandle handle, bool sleeping, float sleep_timer = 0.0f) noexcept;
     void restore_body_state(BodyHandle handle,
                             Vec3 position,
@@ -209,6 +251,11 @@ public:
     void restore_body_forces(BodyHandle handle, const PendingBodyForceSnapshot& forces) noexcept;
     void export_warm_start_cache(std::vector<WarmStartManifoldSnapshot>& out) const;
     void import_warm_start_cache(std::span<const WarmStartManifoldSnapshot> manifolds);
+    void export_active_pairs(std::vector<ActivePairSnapshot>& out) const;
+    void import_active_pairs(std::span<const ActivePairSnapshot> pairs);
+    void export_joints(std::vector<JointStateSnapshot>& out) const;
+    void import_joints(std::span<const JointStateSnapshot> joints);
+    void clear_joints() noexcept;
     void clear_contact_cache() noexcept;
 
     // Spatial queries (raycast, filtered raycast, shape overlap, shape sweep)
@@ -383,6 +430,9 @@ private:
         bool dirty_to_ecs = false;
 
         ecs::Entity entity = ecs::Entity::null();
+        uint64_t persistent_id_hi = 0ULL;
+        uint64_t persistent_id_lo = 0ULL;
+        uint64_t name_hash = 0ULL;
         uint64_t sync_epoch = 0;
         Float3 last_synced_pos{0.0f, 0.0f, 0.0f};
         Quat last_synced_rot{Quat::identity()};
@@ -598,6 +648,8 @@ private:
 
     Vec3 gravity_{0.0f, -9.81f, 0.0f};
     double accumulator_ = 0.0;
+    uint64_t rng_seed_ = 0ULL;
+    uint64_t rng_state_ = 0x853C49E6748FEA9BULL;
     uint64_t sync_epoch_ = 0;
     bool in_fixed_step_ = false;
     bool in_step_frame_scope_ = false;

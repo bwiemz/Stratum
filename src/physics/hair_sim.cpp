@@ -712,7 +712,9 @@ HairSimStats HairSim::stats() const noexcept {
     return st;
 }
 
-HairSimDesc hair_desc_from_component(const ecs::HairComponent& comp, Vec3 world_gravity) noexcept {
+HairSimDesc hair_desc_from_component(const ecs::HairComponent& comp,
+                                     Vec3 world_gravity,
+                                     uint64_t session_rng_seed) noexcept {
     HairSimDesc d{};
     d.guide_strand_count = std::clamp(comp.guide_strand_count, 1u, 1024u);
     d.points_per_strand = std::clamp(comp.points_per_strand, 3u, HairSim::kMaxPointsPerStrand);
@@ -734,15 +736,20 @@ HairSimDesc hair_desc_from_component(const ecs::HairComponent& comp, Vec3 world_
     d.friction = comp.friction;
     d.substeps = std::clamp(comp.substeps, 1u, 16u);
     d.solver_iterations = std::clamp(comp.solver_iterations, 1u, 16u);
-    d.seed = comp.seed;
+    const uint32_t seed_mix = (session_rng_seed != 0ULL)
+        ? static_cast<uint32_t>((session_rng_seed ^ (session_rng_seed >> 32u)) * 0x9E3779B9ULL)
+        : 0u;
+    d.seed = comp.seed ^ seed_mix;
     return d;
 }
 
-HairSim& ensure_hair_sim(ecs::HairComponent& comp, const Mat4& scalp_world_matrix) {
+HairSim& ensure_hair_sim(ecs::HairComponent& comp,
+                         const Mat4& scalp_world_matrix,
+                         uint64_t session_rng_seed) {
     HairSim* sim = get_hair_sim(comp);
     if (!sim || !sim->is_initialized()) {
         auto ptr = std::make_shared<HairSim>();
-        const HairSimDesc desc = hair_desc_from_component(comp, Vec3(0.0f, -9.81f, 0.0f));
+        const HairSimDesc desc = hair_desc_from_component(comp, Vec3(0.0f, -9.81f, 0.0f), session_rng_seed);
         ptr->init_scalp_cap(desc, scalp_world_matrix);
         comp.hair_sim = ptr;
         return *ptr;
@@ -812,7 +819,8 @@ void step_world_hair(ecs::World& world,
                      float fixed_dt,
                      Vec3 world_gravity,
                      const BoneMatrixLookupFn& bone_lookup,
-                     const BoneIndexLookupFn& bone_index_lookup) {
+                     const BoneIndexLookupFn& bone_index_lookup,
+                     uint64_t session_rng_seed) {
     if (!std::isfinite(fixed_dt) || fixed_dt <= 0.0f) {
         return;
     }
@@ -826,7 +834,22 @@ void step_world_hair(ecs::World& world,
     });
 
     std::sort(hair_entities.begin(), hair_entities.end(),
-              [](ecs::Entity a, ecs::Entity b) noexcept {
+              [&](ecs::Entity a, ecs::Entity b) noexcept {
+                  const auto* pa = world.get<ecs::PersistentIdComponent>(a);
+                  const auto* pb = world.get<ecs::PersistentIdComponent>(b);
+                  const bool a_pid = (pa != nullptr && pa->is_valid());
+                  const bool b_pid = (pb != nullptr && pb->is_valid());
+                  if (a_pid != b_pid) return a_pid;
+                  if (a_pid) {
+                      if (pa->hi != pb->hi) return pa->hi < pb->hi;
+                      if (pa->lo != pb->lo) return pa->lo < pb->lo;
+                  }
+                  const auto* na = world.get<ecs::NameComponent>(a);
+                  const auto* nb = world.get<ecs::NameComponent>(b);
+                  const bool a_nm = (na != nullptr && !na->view().empty());
+                  const bool b_nm = (nb != nullptr && !nb->view().empty());
+                  if (a_nm != b_nm) return a_nm;
+                  if (a_nm && na->view() != nb->view()) return na->view() < nb->view();
                   return (a.index != b.index) ? (a.index < b.index) : (a.generation < b.generation);
               });
 
@@ -836,8 +859,8 @@ void step_world_hair(ecs::World& world,
 
         const Mat4 scalp_wm = resolve_hair_scalp_matrix(world, e, *hc, bone_lookup, bone_index_lookup);
         const bool was_uninit = (get_hair_sim(*hc) == nullptr || !get_hair_sim(*hc)->is_initialized());
-        HairSim& sim = ensure_hair_sim(*hc, scalp_wm);
-        sim.set_desc(hair_desc_from_component(*hc, world_gravity));
+        HairSim& sim = ensure_hair_sim(*hc, scalp_wm, session_rng_seed);
+        sim.set_desc(hair_desc_from_component(*hc, world_gravity, session_rng_seed));
 
         collect_hair_colliders_for_entity(world, e, *hc, scalp_wm, colliders);
         if (was_uninit && sim.step_count() == 0u) {

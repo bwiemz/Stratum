@@ -422,6 +422,93 @@ void aether_editor_panel(const StratumPluginUiDrawApi* ui, void* user_data) {
     }
 }
 
+void aether_reset_state(void* user_data) {
+    auto* st = static_cast<AetherPluginState*>(user_data);
+    if (!st) return;
+    st->fixed_ticks.store(0ULL, std::memory_order_relaxed);
+    st->variable_ticks.store(0ULL, std::memory_order_relaxed);
+    st->score_points.store(0ULL, std::memory_order_relaxed);
+    st->bt_calls.store(0ULL, std::memory_order_relaxed);
+}
+
+uint64_t aether_compute_state_hash(void* user_data) {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    auto mix_u64 = [&](uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            h ^= static_cast<uint64_t>((v >> (i * 8)) & 0xFFULL);
+            h *= kFnvPrime;
+        }
+    };
+    const auto* st = static_cast<const AetherPluginState*>(user_data);
+    if (!st) return h;
+    // Hash deterministic fixed-step simulation counters only (excluding render/UI rate counters).
+    mix_u64(st->fixed_ticks.load(std::memory_order_relaxed));
+    mix_u64(st->score_points.load(std::memory_order_relaxed));
+    mix_u64(st->bt_calls.load(std::memory_order_relaxed));
+    return h;
+}
+
+int32_t aether_serialize_state(uint8_t* out_buf, size_t out_cap, size_t* out_size, void* user_data) {
+    constexpr size_t kBlobSize = 32u;
+    if (out_size) {
+        *out_size = kBlobSize;
+    }
+    const auto* st = static_cast<const AetherPluginState*>(user_data);
+    if (!st) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    if (!out_buf || out_cap < kBlobSize) {
+        return STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL;
+    }
+    auto write_u32_le = [](uint8_t* dst, uint32_t v) noexcept {
+        dst[0] = static_cast<uint8_t>(v & 0xFFu);
+        dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    auto write_u64_le = [](uint8_t* dst, uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFULL);
+        }
+    };
+    write_u32_le(out_buf + 0u, 0x31544541u); // "AET1"
+    write_u32_le(out_buf + 4u, 1u);          // version 1
+    write_u64_le(out_buf + 8u, st->fixed_ticks.load(std::memory_order_relaxed));
+    write_u64_le(out_buf + 16u, st->score_points.load(std::memory_order_relaxed));
+    write_u64_le(out_buf + 24u, st->bt_calls.load(std::memory_order_relaxed));
+    return STRATUM_PLUGIN_OK;
+}
+
+int32_t aether_deserialize_state(const uint8_t* data, size_t size, void* user_data) {
+    constexpr size_t kBlobSize = 32u;
+    auto* st = static_cast<AetherPluginState*>(user_data);
+    if (!st || !data || size != kBlobSize) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    auto read_u32_le = [](const uint8_t* src) noexcept -> uint32_t {
+        return static_cast<uint32_t>(src[0]) |
+               (static_cast<uint32_t>(src[1]) << 8u) |
+               (static_cast<uint32_t>(src[2]) << 16u) |
+               (static_cast<uint32_t>(src[3]) << 24u);
+    };
+    auto read_u64_le = [](const uint8_t* src) noexcept -> uint64_t {
+        uint64_t v = 0ULL;
+        for (int i = 0; i < 8; ++i) {
+            v |= (static_cast<uint64_t>(src[i]) << (i * 8));
+        }
+        return v;
+    };
+    if (read_u32_le(data + 0u) != 0x31544541u || read_u32_le(data + 4u) != 1u) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    st->fixed_ticks.store(read_u64_le(data + 8u), std::memory_order_relaxed);
+    st->score_points.store(read_u64_le(data + 16u), std::memory_order_relaxed);
+    st->bt_calls.store(read_u64_le(data + 24u), std::memory_order_relaxed);
+    return STRATUM_PLUGIN_OK;
+}
+
 void cleanup_state(StratumPluginContext* ctx) {
     if (!g_state) return;
     const StratumPluginHost* host = g_state->host;
@@ -590,6 +677,23 @@ int32_t aether_on_load(const StratumPluginHost* host, StratumPluginContext* ctx)
         rdesc.properties = props;
         rdesc.property_count = 6u;
         if (host->register_component_properties(ctx, &rdesc) != STRATUM_PLUGIN_OK) {
+            cleanup_state(ctx);
+            return STRATUM_PLUGIN_ERR_INTERNAL;
+        }
+    }
+
+    // Register deterministic simulation state reset/hash/save/restore hooks
+    const size_t state_fn_end =
+        offsetof(StratumPluginHost, register_state_hooks) + sizeof(host->register_state_hooks);
+    if (host->struct_size >= state_fn_end && host->register_state_hooks) {
+        StratumPluginStateHooksDesc sh{};
+        sh.struct_size = static_cast<uint32_t>(sizeof(StratumPluginStateHooksDesc));
+        sh.reset_state = &aether_reset_state;
+        sh.compute_state_hash = &aether_compute_state_hash;
+        sh.serialize_state = &aether_serialize_state;
+        sh.deserialize_state = &aether_deserialize_state;
+        sh.user_data = g_state;
+        if (host->register_state_hooks(ctx, &sh) != STRATUM_PLUGIN_OK) {
             cleanup_state(ctx);
             return STRATUM_PLUGIN_ERR_INTERNAL;
         }

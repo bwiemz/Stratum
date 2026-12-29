@@ -2651,8 +2651,12 @@ void AuthoringSession::PlaySession::reset() noexcept {
     if (replay_recorder.is_recording()) {
         replay_recorder.finish();
     }
+    session.set_replay_recorder(nullptr);
+    session.set_replay_player(nullptr);
     replay_recorder.clear();
+    replay_player.clear();
     replay_path.clear();
+    playing_replay = false;
     events.clear();
     session.set_physics_event_observer(nullptr);
     session.assets().set_asset_database(nullptr);
@@ -4053,7 +4057,27 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
             saved_replay = play_.replay_path.string();
             replay_saved = true;
         }
+        bool verify_replay = false;
+        (void)try_get_bool(args.find("verify_replay"), verify_replay);
+        bool replay_verified = true;
+        uint32_t checkpoints_checked = 0u;
+        std::string verify_error;
+        if (play_.active && play_.playing_replay) {
+            auto vst = play_.session.verify_active_replay_complete(false);
+            const auto& vr = play_.replay_player.verify_result();
+            checkpoints_checked = vr.checkpoints_checked;
+            replay_verified = vst.has_value() && vr.verified;
+            if (!replay_verified) {
+                verify_error = vst ? vr.mismatch_reason : vst.error().message;
+            }
+            if (verify_replay && !replay_verified) {
+                play_.reset();
+                undo_stack_.set_locked(false);
+                return std::unexpected(make_error(ErrorCode::ValidationError, verify_error));
+            }
+        }
         const bool authoring_preserved = !play_.active || (doc_ == play_.authoring_snapshot);
+        const bool was_playing_replay = play_.playing_replay;
         play_.reset();
         undo_stack_.set_locked(false);
 
@@ -4062,17 +4086,26 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         out.set("authoring_preserved", authoring_preserved);
         out.set("replay_saved", replay_saved);
         if (!saved_replay.empty()) out.set("replay_path", saved_replay);
+        if (was_playing_replay) {
+            out.set("replay_verified", replay_verified);
+            out.set("checkpoints_checked", checkpoints_checked);
+            if (!verify_error.empty()) out.set("mismatch_reason", verify_error);
+        }
         return out;
     }
 
     double time_scale = play_.active ? static_cast<double>(play_.session.clock().time_scale()) : 1.0;
     double fixed_dt = play_.active ? play_.session.clock().fixed_dt() : runtime::SimulationClock::kDefaultFixedDt;
+    bool fixed_dt_explicit = false;
+    bool seed_explicit = false;
     bool paused = play_.active ? play_.session.clock().is_paused() : false;
     bool restart = false;
     bool auto_step_cc = true;
     bool play_seq = true;
     uint64_t seed = 0ULL;
     std::string replay_path_str;
+    std::string playback_replay_str;
+    std::string resume_save_str;
     std::string sequence_path_str;
     if (const auto* v = args.find("time_scale")) {
         if (!try_get_f64(v, time_scale)) {
@@ -4083,6 +4116,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         if (!try_get_f64(v, fixed_dt)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'fixed_dt' (expected finite number)"));
         }
+        fixed_dt_explicit = true;
     }
     if (const auto* v = args.find("paused")) {
         if (!try_get_bool(v, paused)) {
@@ -4103,10 +4137,41 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         if (!try_get_u64(v, seed)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'seed' (expected uint64)"));
         }
+        seed_explicit = true;
     }
     if (const auto* v = args.find("record_replay")) {
         if (!try_get_str(v, replay_path_str)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'record_replay' (expected string path)"));
+        }
+    }
+    if (const auto* v = args.find("playback_replay")) {
+        if (!try_get_str(v, playback_replay_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'playback_replay' (expected string path)"));
+        }
+    }
+    if (const auto* v = args.find("resume_from_save")) {
+        if (!try_get_str(v, resume_save_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'resume_from_save' (expected string path)"));
+        }
+    }
+    if (!replay_path_str.empty() && !playback_replay_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Cannot use 'record_replay' and 'playback_replay' simultaneously"));
+    }
+    runtime::ReplayPlayer staged_replay_player;
+    if (!playback_replay_str.empty()) {
+        std::filesystem::path rp(playback_replay_str);
+        if (rp.is_relative()) {
+            rp = resolve_base_dir() / rp;
+        }
+        if (auto st = staged_replay_player.load(rp); !st) {
+            return std::unexpected(st.error());
+        }
+        if (!fixed_dt_explicit) {
+            fixed_dt = staged_replay_player.data().header.fixed_dt;
+        }
+        if (!seed_explicit) {
+            seed = staged_replay_player.data().header.seed;
         }
     }
     if (const auto* v = args.find("sequence")) {
@@ -4133,7 +4198,8 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     }
 
     // If already in Play mode and caller is toggling pause/time_scale without restart, update in place!
-    if (play_.active && !restart && replay_path_str.empty() && sequence_path_str.empty()) {
+    if (play_.active && !restart && replay_path_str.empty() && playback_replay_str.empty() &&
+        resume_save_str.empty() && sequence_path_str.empty()) {
         if (args.find("fixed_dt") && std::abs(fixed_dt - play_.session.clock().fixed_dt()) > 1e-12) {
             return std::unexpected(make_error(
                 ErrorCode::InvalidArgument,
@@ -4237,12 +4303,46 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         }
     }
 
+    if (!resume_save_str.empty()) {
+        std::filesystem::path svp(resume_save_str);
+        if (svp.is_relative()) {
+            svp = resolve_base_dir() / svp;
+        }
+        if (auto lres = play_.session.load_from_slot(svp); !lres) {
+            play_.reset();
+            return std::unexpected(lres.error());
+        }
+    }
+
     if (!replay_path_str.empty()) {
         play_.replay_path = replay_path_str;
         if (auto st = play_.session.start_replay_recording(&play_.replay_recorder, 1u); !st) {
             play_.reset();
             return std::unexpected(st.error());
         }
+    } else if (!playback_replay_str.empty()) {
+        play_.replay_player = std::move(staged_replay_player);
+        play_.replay_path = playback_replay_str;
+        if (!resume_save_str.empty()) {
+            if (auto hst = play_.replay_player.validate_header(
+                    play_.session.active_scene_hash(),
+                    play_.session.clock().fixed_dt(),
+                    play_.session.rng_seed()); !hst) {
+                play_.reset();
+                return std::unexpected(hst.error());
+            }
+            if (auto sst = play_.replay_player.seek_for_resumed_session(
+                    play_.session.clock().fixed_tick(),
+                    play_.session.compute_simulation_state_hash()); !sst) {
+                play_.reset();
+                return std::unexpected(sst.error());
+            }
+        }
+        if (auto st = play_.session.start_replay_playback(&play_.replay_player); !st) {
+            play_.reset();
+            return std::unexpected(st.error());
+        }
+        play_.playing_replay = true;
     }
 
     play_.active = true;
@@ -4349,6 +4449,14 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 (void)try_get_bool(item.find("pressed"), pressed);
                 play_.session.input().inject_mouse_button(static_cast<uint8_t>(mb), pressed);
             }
+            uint32_t km = 0u;
+            if (try_get_u32(item.find("key_mods"), km)) {
+                play_.session.input().inject_key_mods(static_cast<uint8_t>(km & 0xFFu));
+            }
+            std::string txt;
+            if (try_get_str(item.find("text"), txt) && !txt.empty()) {
+                play_.session.input().inject_text_input(txt);
+            }
             std::string ename;
             if (try_get_str(item.find("entity"), ename) && !ename.empty()) {
                 runtime::SimulationEntityDrive d{};
@@ -4407,12 +4515,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                     return std::unexpected(sres.error());
                 }
                 ticks_executed += sres->fixed_ticks_executed;
-                if (first_slice) {
-                    auto next_drives = play_.session.entity_drives();
-                    for (auto& d : next_drives) d.has_impulse = false;
-                    play_.session.set_entity_drives(std::move(next_drives));
-                    first_slice = false;
-                }
+                first_slice = false;
             }
             play_.session.clear_entity_drives();
         }

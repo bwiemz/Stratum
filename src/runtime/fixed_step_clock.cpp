@@ -1,6 +1,7 @@
 #include "stratum/runtime/fixed_step_clock.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace stratum::runtime {
@@ -53,7 +54,9 @@ void SimulationClock::restore_state(double sim_time,
     sim_time_ = (std::isfinite(sim_time) && sim_time >= 0.0) ? sim_time : 0.0;
     fixed_tick_ = fixed_tick;
     render_frame_ = render_frame;
-    accumulator_ = (std::isfinite(accumulator) && accumulator >= 0.0) ? accumulator : 0.0;
+    // Preserve signed negative epsilon residual in [-kStepEpsilon, +inf) so mid-session
+    // save -> load -> resume reproduces exact substep boundary timing with zero drift.
+    accumulator_ = (std::isfinite(accumulator) && accumulator >= -kStepEpsilon) ? accumulator : 0.0;
     paused_ = paused;
     pending_single_step_ = false;
     last_raw_dt_ = 0.0f;
@@ -78,6 +81,12 @@ void SimulationClock::set_time_scale(float scale) noexcept {
         return;
     }
     time_scale_ = std::min(scale, kMaxTimeScale);
+}
+
+void SimulationClock::set_fixed_dt(double dt_sec) noexcept {
+    if (std::isfinite(dt_sec) && dt_sec >= kMinFixedDt && dt_sec <= kMaxFixedDt) {
+        fixed_dt_ = dt_sec;
+    }
 }
 
 float SimulationClock::interpolation_alpha() const noexcept {
@@ -132,6 +141,41 @@ uint32_t SimulationClock::prepare_frame(float raw_dt) noexcept {
 
     last_substeps_ = substeps;
     return substeps;
+}
+
+uint64_t SimulationClock::compute_state_hash() const noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    auto mix_u8 = [&](uint8_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= kFnvPrime;
+    };
+    auto mix_u32 = [&](uint32_t v) noexcept {
+        for (unsigned s = 0u; s < 32u; s += 8u) {
+            mix_u8(static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+    auto mix_f32 = [&](float v) noexcept {
+        if (v == 0.0f) v = 0.0f;
+        mix_u32(std::bit_cast<uint32_t>(v));
+    };
+    auto mix_f64 = [&](double v) noexcept {
+        if (v == 0.0) v = 0.0;
+        mix_u64(std::bit_cast<uint64_t>(v));
+    };
+
+    mix_u64(fixed_tick_);
+    mix_f64(sim_time_);
+    mix_f64(fixed_dt_);
+    mix_f32(time_scale_);
+    mix_u8(paused_ ? 1u : 0u);
+    return h;
 }
 
 } // namespace stratum::runtime

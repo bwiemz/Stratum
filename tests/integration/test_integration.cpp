@@ -574,7 +574,7 @@ STRATUM_TEST(stratum_cli_init_author_build_and_run_judge_demo) {
     STRATUM_EXPECT_EQ(run_process({
         "cmake",
         "--build", proj_build.string(),
-        "-j"
+        "-j2"
     }), 0);
 
     const fs::path demo_exe = proj_build /
@@ -5107,7 +5107,7 @@ STRATUM_TEST(chained_rank13_windows_portability_cwd_deploy_and_init_e2e) {
         }
 
         STRATUM_EXPECT_EQ(run_process({
-            "cmake", "--build", proj_build.string(), "-j"
+            "cmake", "--build", proj_build.string(), "-j2"
         }), 0);
 
         const fs::path init_exe = proj_build /
@@ -6451,22 +6451,40 @@ on_update {
             STRATUM_EXPECT_EQ(rt.scripts()->compute_state_hash(&rt.world()), ref_tick30_scripts_hash);
         }
 
-        // Rank 5 strictness check: since .stsave intentionally resets transient VFX particles,
-        // attempting to resume a comprehensive-hash replay from tick 30 catches the particle state delta!
+        // Rank 2 lossless save-load-mid-replay check: .stsave now preserves ALL subsystems
+        // (particles, AnimGraph, physics contacts/joints, scripts, AI, crowd, audio, input buffer,
+        // clock accumulator) so resuming the comprehensive-hash replay from tick 30 succeeds BIT-EXACT!
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), ref_tick30_hash);
         {
             stratum::runtime::ReplayPlayer strict_resume_player;
             STRATUM_EXPECT_TRUE(strict_resume_player.load(replay_path).has_value());
-            STRATUM_EXPECT_FALSE(
+            STRATUM_EXPECT_TRUE(
+                strict_resume_player.validate_header(
+                    rt.active_scene_hash(), rt.clock().fixed_dt(), rt.rng_seed()).has_value());
+            STRATUM_EXPECT_TRUE(
                 strict_resume_player.seek_for_resumed_session(30ULL, rt.compute_simulation_state_hash()).has_value());
-        }
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(&strict_resume_player).has_value());
 
-        // Resume 30 ticks (ticks 31..60) -> ECS + Physics match uninterrupted tick-60 BIT FOR BIT!
-        for (uint32_t f = 0; f < 30u; ++f) {
-            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            // Resume 30 ticks (ticks 31..60) under strict ReplayPlayer checkpoint verification!
+            for (uint32_t f = 0; f < 30u; ++f) {
+                auto sres = rt.step_frame(1.0f / 60.0f);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) {
+                    std::fprintf(stderr, "integration rank2 resumed tick %u failed: %s\n",
+                                 f + 31u, sres.error().message.c_str());
+                    break;
+                }
+            }
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete(false).has_value());
+            STRATUM_EXPECT_TRUE(strict_resume_player.verify_result().verified);
+            STRATUM_EXPECT_EQ(strict_resume_player.verify_result().checkpoints_checked, 30u);
+            STRATUM_EXPECT_EQ(strict_resume_player.verify_result().missing_checkpoints, 0u);
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), ref_tick60_hash);
+            const uint64_t resumed_tick60_wp_hash =
+                stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
+            STRATUM_EXPECT_EQ(resumed_tick60_wp_hash, ref_tick60_wp_hash);
+            rt.set_replay_player(nullptr);
         }
-        const uint64_t resumed_tick60_wp_hash =
-            stratum::runtime::compute_simulation_state_hash(rt.world(), rt.physics());
-        STRATUM_EXPECT_EQ(resumed_tick60_wp_hash, ref_tick60_wp_hash);
 
         rt.shutdown();
     }
@@ -8057,7 +8075,7 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
 
         std::string bld_out;
         STRATUM_EXPECT_EQ(run_process({
-            "cmake", "--build", game_build.string(), "-j"
+            "cmake", "--build", game_build.string(), "-j2"
         }, tmp.path, &bld_out), 0);
 
         STRATUM_EXPECT_TRUE(fs::exists(game_exe));
@@ -10658,7 +10676,7 @@ STRATUM_TEST(chained_production_readiness_e2e) {
         }
         STRATUM_EXPECT_TRUE(cfg_rc.has_value() && *cfg_rc == 0);
 
-        std::vector<std::string> bld_args = {"--build", aether_build.string(), "-j"};
+        std::vector<std::string> bld_args = {"--build", aether_build.string(), "-j2"};
 #if defined(STRATUM_TEST_BUILD_CONFIG)
         if constexpr (!std::string_view(STRATUM_TEST_BUILD_CONFIG).empty()) {
             bld_args.push_back("--config");
@@ -11245,6 +11263,175 @@ scene "ProdParityScene" {
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_cli_fixed_dt_replay_and_aether_citadel_mid_replay_save_pause) {
+    TempDir tmp("rank2_cli_aether_e2e");
+
+    // 1. CLI `stratum run --fixed-dt 1/120 --record-replay` followed by `stratum run --playback-replay`
+    //    WITHOUT passing `--fixed-dt` MUST honor `replay.header.fixed_dt` automatically!
+    {
+        const fs::path sc = tmp.path / "fixed_dt_120.stscene";
+        const fs::path rep = tmp.path / "cli_120hz.streplay";
+        {
+            std::ofstream ofs(sc, std::ios::binary | std::ios::trunc);
+            ofs << R"stscene(
+scene "CliFixedDt120" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.14] }
+  camera "MainCam" { pos: [0, 3, 8], look_at: [0, 1, 0], primary: true }
+  entity "Floor" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }
+  }
+  entity "Box" {
+    pos: [0, 4, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5] }
+  }
+}
+)stscene";
+        }
+
+        std::string rec_out;
+        const int rrc = run_process({
+            STRATUM_CLI_BIN, "run", sc.string(),
+            "--headless", "--backend", "software",
+            "--width", "64", "--height", "36",
+            "--frames", "24",
+            "--fixed-dt", "0.008333333333333333",
+            "--seed", "777",
+            "--record-replay", rep.string()
+        }, tmp.path, &rec_out);
+        if (rrc != 0) {
+            std::fprintf(stderr, "CLI 120Hz record failed (rc=%d):\n%s\n", rrc, rec_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(rrc, 0);
+        STRATUM_EXPECT_TRUE(fs::exists(rep));
+
+        auto loaded = stratum::runtime::load_replay(rep);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (loaded) {
+            STRATUM_EXPECT_NEAR(loaded->header.fixed_dt, 1.0 / 120.0, 1e-9);
+            STRATUM_EXPECT_EQ(loaded->header.seed, 777ULL);
+        }
+
+        // Playback WITHOUT --fixed-dt AND WITHOUT --seed (honors BOTH replay.header.fixed_dt & seed!)
+        std::string pb_out;
+        const int prc = run_process({
+            STRATUM_CLI_BIN, "run", sc.string(),
+            "--headless", "--backend", "software",
+            "--width", "64", "--height", "36",
+            "--playback-replay", rep.string()
+        }, tmp.path, &pb_out);
+        if (prc != 0) {
+            std::fprintf(stderr, "CLI 120Hz auto-seed playback failed (rc=%d):\n%s\n", prc, pb_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(prc, 0);
+
+        // Negative: wrong --seed MUST still reject playback with non-zero exit code!
+        std::string bad_seed_out;
+        const int brc = run_process({
+            STRATUM_CLI_BIN, "run", sc.string(),
+            "--headless", "--backend", "software",
+            "--width", "64", "--height", "36",
+            "--seed", "778",
+            "--playback-replay", rep.string()
+        }, tmp.path, &bad_seed_out);
+        STRATUM_EXPECT_NE(brc, 0);
+    }
+
+    // 2. AetherCitadel full winning replay + mid-replay save/reload + corrupt/.bak + pause menu
+    //    verified at BOTH 30 FPS and 120 FPS with full state-hash parity & 0 leaked bytes!
+    {
+        const std::string exe_ext = fs::path(STRATUM_CLI_BIN).extension().string();
+        fs::path aether_bin = fs::path(STRATUM_BINARY_DIR) / "samples" / "aether_citadel" / ("aether_citadel" + exe_ext);
+        if (!fs::exists(aether_bin)) {
+            aether_bin = fs::path(STRATUM_BINARY_DIR) / "samples" / "aether_citadel" /
+                         STRATUM_TEST_BUILD_CONFIG / ("aether_citadel" + exe_ext);
+        }
+        STRATUM_EXPECT_TRUE(fs::exists(aether_bin));
+        if (fs::exists(aether_bin)) {
+            const fs::path ac_replay = tmp.path / "aether_full.streplay";
+            std::string rec_out;
+            const int rrc = run_process({
+                aether_bin.string(),
+                "--headless",
+                "--replay-out", ac_replay.string(),
+                "--verify-completion"
+            }, tmp.path, &rec_out);
+            if (rrc != 0) {
+                std::fprintf(stderr, "AetherCitadel replay-out failed (rc=%d):\n%s\n", rrc, rec_out.c_str());
+            }
+            STRATUM_EXPECT_EQ(rrc, 0);
+            STRATUM_EXPECT_TRUE(fs::exists(ac_replay));
+
+            for (const char* fps_str : {"30", "120"}) {
+                std::string pb_out;
+                const int prc = run_process({
+                    aether_bin.string(),
+                    "--headless",
+                    "--replay-in", ac_replay.string(),
+                    "--fps", fps_str,
+                    "--verify-save-reload",
+                    "--verify-pause-menu",
+                    "--verify-completion"
+                }, tmp.path, &pb_out);
+                if (prc != 0) {
+                    std::fprintf(stderr, "AetherCitadel replay-in (%s fps) failed (rc=%d):\n%s\n",
+                                 fps_str, prc, pb_out.c_str());
+                }
+                STRATUM_EXPECT_EQ(prc, 0);
+                STRATUM_EXPECT_TRUE(pb_out.find("save_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(pb_out.find("bak_fallback_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(pb_out.find("pause_menu_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(pb_out.find("replay_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(pb_out.find("victory=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(pb_out.find("live_bytes=0") != std::string::npos);
+            }
+
+            // 3. Bug 1 regression: AetherCitadel --p3-all replay at 60 FPS replayed at 30/120/240 FPS bit-exact!
+            const fs::path ac_p3_replay = tmp.path / "aether_p3_60.streplay";
+            std::string p3_rec_out;
+            const int p3_rrc = run_process({
+                aether_bin.string(),
+                "--headless",
+                "--p3-all",
+                "--fps", "60",
+                "--replay-out", ac_p3_replay.string(),
+                "--verify-completion"
+            }, tmp.path, &p3_rec_out);
+            if (p3_rrc != 0) {
+                std::fprintf(stderr, "AetherCitadel --p3-all replay-out failed (rc=%d):\n%s\n",
+                             p3_rrc, p3_rec_out.c_str());
+            }
+            STRATUM_EXPECT_EQ(p3_rrc, 0);
+            STRATUM_EXPECT_TRUE(fs::exists(ac_p3_replay));
+
+            for (const char* fps_str : {"30", "120", "240"}) {
+                std::string p3_pb_out;
+                const int p3_prc = run_process({
+                    aether_bin.string(),
+                    "--headless",
+                    "--p3-all",
+                    "--fps", fps_str,
+                    "--replay-in", ac_p3_replay.string(),
+                    "--verify-completion"
+                }, tmp.path, &p3_pb_out);
+                if (p3_prc != 0) {
+                    std::fprintf(stderr, "AetherCitadel --p3-all replay-in (%s fps) failed (rc=%d):\n%s\n",
+                                 fps_str, p3_prc, p3_pb_out.c_str());
+                }
+                STRATUM_EXPECT_EQ(p3_prc, 0);
+                STRATUM_EXPECT_TRUE(p3_pb_out.find("replay_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(p3_pb_out.find("victory=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(p3_pb_out.find("live_bytes=0") != std::string::npos);
+            }
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 int main() {

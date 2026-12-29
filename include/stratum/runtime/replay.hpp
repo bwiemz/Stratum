@@ -11,9 +11,11 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace stratum::particles {
@@ -28,13 +30,38 @@ class ScriptSystem;
 namespace stratum::nav {
 class CrowdManager;
 }
+namespace stratum::audio {
+class AudioSystem;
+}
+namespace stratum::ui {
+class UiContext;
+}
+namespace stratum::plugin {
+class PluginManager;
+}
 
 namespace stratum::runtime {
 
 class SequencePlayer;
+class WorldStreamer;
 
 inline constexpr char kReplayMagic[4] = {'S', 'T', 'R', 'P'};
-inline constexpr uint32_t kReplayFormatVersion = 1u;
+inline constexpr uint32_t kMinReplayFormatVersion = 1u;
+inline constexpr uint32_t kReplayFormatVersion = 2u;
+
+// Explicit deterministic per-step drive applied inside the fixed-step simulation loop
+// (used identically by MCP runtime.step, Editor Play, Standalone, and replay v2).
+struct SimulationEntityDrive {
+    std::string entity;
+    bool has_move_vel = false;
+    Float3 move_vel{0.0f, 0.0f, 0.0f};
+    bool has_force = false;
+    Float3 force{0.0f, 0.0f, 0.0f};
+    bool has_impulse = false;
+    Float3 impulse{0.0f, 0.0f, 0.0f};
+
+    bool operator==(const SimulationEntityDrive&) const = default;
+};
 
 struct ReplayHeader {
     char magic[4] = {'S', 'T', 'R', 'P'};
@@ -57,6 +84,14 @@ struct ReplayTickInput {
     uint8_t mouse_buttons = 0;
     uint8_t mouse_pressed = 0;
     uint8_t mouse_released = 0;
+
+    // Replay v2 extensions (raw scancodes, modifiers, text input, and explicit entity drives)
+    std::vector<uint16_t> keys_held;
+    std::vector<uint16_t> keys_pressed;
+    std::vector<uint16_t> keys_released;
+    uint8_t key_mods = platform::KeyMod_None;
+    std::string text_input;
+    std::vector<SimulationEntityDrive> entity_drives;
 };
 
 struct ReplayCheckpoint {
@@ -104,19 +139,32 @@ struct SimulationStateHashContext {
     const scripting::ScriptSystem* scripts = nullptr;
     const SequencePlayer* sequence_player = nullptr;
     const nav::CrowdManager* crowd = nullptr;
+    const audio::AudioSystem* audio = nullptr;
+    const ui::UiContext* ui = nullptr;
+    const WorldStreamer* world_streamer = nullptr;
+    const SimulationClock* clock = nullptr;
+    const FixedStepInputBuffer* input_buffer = nullptr;
+    const plugin::PluginManager* plugins = nullptr;
+    const std::unordered_map<std::string, float>* controller_vy = nullptr;
+    std::optional<uint64_t> prefab_spawn_seq;
 
     // Optional animation state hash provider (accepts AnimationSystem in full runtime builds
     // or AnimGraphInstance / AnimationStateMachine in CPU-only builds without pulling
     // Vulkan/Renderer headers into stratum_runtime_cpu).
     const void* anim = nullptr;
-    uint64_t (*anim_hash_fn)(const void*) noexcept = nullptr;
+    uint64_t (*anim_hash_fn)(const void*, const ecs::World*) noexcept = nullptr;
 
     template <typename AnimT>
     void set_anim(const AnimT* anim_sys) noexcept {
         anim = anim_sys;
         if (anim_sys != nullptr) {
-            anim_hash_fn = [](const void* ptr) noexcept -> uint64_t {
-                return static_cast<const AnimT*>(ptr)->compute_state_hash();
+            anim_hash_fn = [](const void* ptr, const ecs::World* w) noexcept -> uint64_t {
+                if constexpr (requires(const AnimT* p, const ecs::World* w_ptr) { p->compute_state_hash(w_ptr); }) {
+                    return static_cast<const AnimT*>(ptr)->compute_state_hash(w);
+                } else {
+                    (void)w;
+                    return static_cast<const AnimT*>(ptr)->compute_state_hash();
+                }
             };
         } else {
             anim_hash_fn = nullptr;
@@ -141,16 +189,18 @@ struct SimulationStateHashContext {
 [[nodiscard]] uint64_t compute_simulation_state_hash(
     const SimulationStateHashContext& ctx) noexcept;
 
-// Captures the active fixed-step snapshot from `FixedStepInputBuffer`.
+// Captures the active fixed-step snapshot from `FixedStepInputBuffer` and optional entity drives.
 [[nodiscard]] ReplayTickInput capture_tick_input(
     uint64_t tick,
-    const FixedStepInputBuffer& input_buffer) noexcept;
+    const FixedStepInputBuffer& input_buffer,
+    std::span<const SimulationEntityDrive> entity_drives = {});
 
 // Applies a recorded `ReplayTickInput` onto `FixedStepInputBuffer`, aging any
-// buffered coyote-window presses deterministically by `fixed_dt`.
+// buffered coyote-window presses deterministically by `fixed_dt`, and populates `out_drives`.
 void apply_tick_input(const ReplayTickInput& input,
                       FixedStepInputBuffer& input_buffer,
-                      float fixed_dt = 0.0f) noexcept;
+                      float fixed_dt = 0.0f,
+                      std::vector<SimulationEntityDrive>* out_drives = nullptr);
 
 // Binary `.streplay` serialization (atomic write + strict format validation on load).
 [[nodiscard]] Status save_replay(const std::filesystem::path& path, const ReplayData& data);
@@ -163,7 +213,9 @@ public:
                uint64_t scene_hash,
                uint32_t checkpoint_interval = 1u);
 
-    void record_tick_input(uint64_t tick, const FixedStepInputBuffer& input_buffer);
+    void record_tick_input(uint64_t tick,
+                           const FixedStepInputBuffer& input_buffer,
+                           std::span<const SimulationEntityDrive> entity_drives = {});
     void record_tick_input(const ReplayTickInput& input);
 
     void record_checkpoint_if_due(uint64_t tick,
@@ -192,6 +244,7 @@ public:
     void clear() noexcept;
 
     [[nodiscard]] bool is_loaded() const noexcept { return loaded_; }
+    [[nodiscard]] bool is_resumed() const noexcept { return resumed_; }
     [[nodiscard]] bool is_finished() const noexcept {
         return !loaded_ ||
                (tick_cursor_ >= data_.ticks.size() &&
@@ -212,9 +265,13 @@ public:
     [[nodiscard]] Status seek_for_resumed_session(uint64_t resumed_tick,
                                                   uint64_t current_state_hash);
 
-    // Injects the recorded input matching `tick` into `input_buffer`.
-    // Returns true if a recorded input existed for `tick`.
-    [[nodiscard]] bool apply_tick_input(uint64_t tick, FixedStepInputBuffer& input_buffer) noexcept;
+    // Injects the recorded input matching `tick` into `input_buffer` (and optional `out_drives`).
+    // Returns true if a recorded input existed for `tick`. On missing tick, clears `input_buffer`
+    // and `out_drives` and records a verification mismatch so callers fail fast with no stale input.
+    [[nodiscard]] bool apply_tick_input(
+        uint64_t tick,
+        FixedStepInputBuffer& input_buffer,
+        std::vector<SimulationEntityDrive>* out_drives = nullptr) noexcept;
 
     // Verifies the simulation state hash against the recorded checkpoint for `tick` if one exists.
     // Fails immediately (returns false and records `missing_checkpoints`) if ANY recorded
@@ -241,6 +298,7 @@ private:
     uint32_t skipped_checkpoints_ = 0u;
     ReplayVerifyResult verify_{};
     bool loaded_ = false;
+    bool resumed_ = false;
 };
 
 } // namespace stratum::runtime

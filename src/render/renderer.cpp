@@ -4356,6 +4356,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     b.read(fr.rg_vt_page_table, RGUsage::ShaderRead);
                     b.write(fr.rg_vt_feedback, RGUsage::StorageWrite);
                 }
+                if (rt_shadows_active) {
+                    b.read(fr.rg_rt_shadow_denoised, RGUsage::ShaderRead);
+                }
                 if (adv_lighting) {
                     b.read(fr.rg_cluster_headers, RGUsage::StorageRead);
                     b.read(fr.rg_cluster_indices, RGUsage::StorageRead);
@@ -4411,6 +4414,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     b.read(fr.rg_vt_atlas, RGUsage::ShaderRead);
                     b.read(fr.rg_vt_page_table, RGUsage::ShaderRead);
                     b.write(fr.rg_vt_feedback, RGUsage::StorageWrite);
+                }
+                if (rt_shadows_active) {
+                    b.read(fr.rg_rt_shadow_denoised, RGUsage::ShaderRead);
                 }
                 if (adv_lighting) {
                     b.read(fr.rg_cluster_headers, RGUsage::StorageRead);

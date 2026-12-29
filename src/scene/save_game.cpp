@@ -84,6 +84,14 @@ constexpr uint8_t kCustomTagDouble = 2u;
 constexpr uint8_t kCustomTagString = 3u;
 constexpr uint8_t kCustomTagVec3   = 4u;
 constexpr uint32_t kSequenceSectionTag = 0x31514553u; // "SEQ1"
+constexpr uint32_t kDeterminismExtSectionTag = 0x32544544u; // "DET2"
+
+constexpr uint8_t kDet2EntBitCc     = 1u << 0;
+constexpr uint8_t kDet2EntBitSkin   = 1u << 1;
+constexpr uint8_t kDet2EntBitAudio  = 1u << 2;
+constexpr uint8_t kDet2EntBitScript = 1u << 3;
+constexpr uint8_t kDet2EntBitAi     = 1u << 4;
+constexpr uint8_t kDet2EntValidMask = 0x1Fu;
 
 constexpr double kMinValidFixedDt = 1e-4;
 constexpr double kMaxValidFixedDt = 1.0;
@@ -105,6 +113,10 @@ constexpr float kMaxValidScaleAbs = 1e6f;
 
 [[nodiscard]] bool is_finite_f3(Float3 v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] bool is_finite_f4(Float4 v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
 }
 
 [[nodiscard]] bool is_finite_v3(Vec3 v) noexcept {
@@ -175,6 +187,13 @@ void write_f3_le(SceneVector<uint8_t>& out, Float3 v) {
     write_f32_le(out, v.x);
     write_f32_le(out, v.y);
     write_f32_le(out, v.z);
+}
+
+void write_f4_le(SceneVector<uint8_t>& out, Float4 v) {
+    write_f32_le(out, v.x);
+    write_f32_le(out, v.y);
+    write_f32_le(out, v.z);
+    write_f32_le(out, v.w);
 }
 
 void write_quat_le(SceneVector<uint8_t>& out, Quat q) {
@@ -308,6 +327,10 @@ struct ByteReader {
         return read_f32_le(out.x) && read_f32_le(out.y) && read_f32_le(out.z);
     }
 
+    [[nodiscard]] bool read_f4_le(Float4& out) noexcept {
+        return read_f32_le(out.x) && read_f32_le(out.y) && read_f32_le(out.z) && read_f32_le(out.w);
+    }
+
     [[nodiscard]] bool read_quat_le(Quat& out) noexcept {
         return read_f32_le(out.x) && read_f32_le(out.y) &&
                read_f32_le(out.z) && read_f32_le(out.w);
@@ -330,6 +353,135 @@ struct ByteReader {
         return true;
     }
 };
+
+[[nodiscard]] bool has_skinned_det2_ext(const SaveSkinnedState& sk) noexcept {
+    if (sk.anim_graph.has_value() || sk.state_machine.has_value() || sk.use_state_machine ||
+        !sk.morph_weights.empty() || !sk.morph_overrides.empty() ||
+        sk.has_root_motion_state || !sk.two_bone_iks.empty() || !sk.fabrik_iks.empty()) {
+        return true;
+    }
+    for (const SaveAnimLayerState& lyr : sk.layers) {
+        if (lyr.state_machine.has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] uint8_t entity_det2_mask(const SaveEntitySnapshot& ent) noexcept {
+    uint8_t mask = 0u;
+    if (ent.character_controller && ent.character_controller->has_extended_cc_state) {
+        mask |= kDet2EntBitCc;
+    }
+    if (ent.skinned_mesh && has_skinned_det2_ext(*ent.skinned_mesh)) {
+        mask |= kDet2EntBitSkin;
+    }
+    if (ent.audio_source && ent.audio_source->has_extended_audio_state) {
+        mask |= kDet2EntBitAudio;
+    }
+    if (ent.script && ent.script->has_extended_vm_state) {
+        mask |= kDet2EntBitScript;
+    }
+    if (ent.ai_agent && ent.ai_agent->has_facing) {
+        mask |= kDet2EntBitAi;
+    }
+    return mask;
+}
+
+[[nodiscard]] bool has_determinism_extensions(const SaveGameData& data) noexcept {
+    if (data.meta.prefab_spawn_seq != 0ULL ||
+        data.meta.physics_rng_state != 0ULL ||
+        data.meta.ai_rng_state != 0ULL ||
+        data.meta.script_rng_state != 0ULL ||
+        !data.physics_active_pairs.empty() ||
+        !data.physics_joints.empty() ||
+        data.particles.has_value() ||
+        data.crowd.has_value() ||
+        data.input_buffer.has_value() ||
+        !data.ai_pending_sounds.empty() ||
+        !data.script_pending_events.empty() ||
+        !data.plugin_states.empty()) {
+        return true;
+    }
+    for (const SaveEntitySnapshot& ent : data.entities) {
+        if (entity_det2_mask(ent) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void write_anim_sm_le(SceneVector<uint8_t>& out, const SaveAnimSmState& sm) {
+    write_u32_le(out, sm.current_state);
+    write_f32_le(out, sm.current_time);
+    write_u8(out, sm.in_transition ? 1u : 0u);
+    write_u32_le(out, sm.next_state);
+    write_f32_le(out, sm.next_time);
+    write_f32_le(out, sm.transition_duration);
+    write_f32_le(out, sm.transition_elapsed);
+    write_u32_le(out, static_cast<uint32_t>(sm.params.size()));
+    for (const SaveAnimSmParam& p : sm.params) {
+        write_string_le(out, p.name);
+        write_u8(out, p.type);
+        write_u8(out, p.bool_val ? 1u : 0u);
+        write_f32_le(out, p.float_val);
+        write_u8(out, p.trigger_pending ? 1u : 0u);
+    }
+}
+
+bool read_anim_sm_le(ByteReader& r, SaveAnimSmState& sm) {
+    uint32_t pcnt = 0u;
+    if (!r.read_u32_le(sm.current_state) ||
+        !r.read_f32_le(sm.current_time) ||
+        !r.read_bool(sm.in_transition) ||
+        !r.read_u32_le(sm.next_state) ||
+        !r.read_f32_le(sm.next_time) ||
+        !r.read_f32_le(sm.transition_duration) ||
+        !r.read_f32_le(sm.transition_elapsed) ||
+        !r.read_u32_le(pcnt) ||
+        pcnt > kMaxSaveAnimParams ||
+        !r.has_at_least(pcnt, 11u)) {
+        return false;
+    }
+    sm.params.resize(pcnt);
+    for (uint32_t i = 0u; i < pcnt; ++i) {
+        SaveAnimSmParam& p = sm.params[i];
+        if (!r.read_string_le(p.name) ||
+            !r.read_u8(p.type) || p.type > 2u ||
+            !r.read_bool(p.bool_val) ||
+            !r.read_f32_le(p.float_val) ||
+            !r.read_bool(p.trigger_pending)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void write_particle_burst_le(SceneVector<uint8_t>& out, const SaveParticleBurst& b) {
+    write_u32_le(out, b.count);
+    write_u8(out, b.has_override_pos ? 1u : 0u);
+    write_f3_le(out, b.override_pos);
+}
+
+bool read_particle_burst_le(ByteReader& r, SaveParticleBurst& b) {
+    return r.read_u32_le(b.count) &&
+           r.read_bool(b.has_override_pos) &&
+           r.read_f3_le(b.override_pos);
+}
+
+void canonicalize_anim_sm(SaveAnimSmState& sm) {
+    sm.current_time = canonical_f32(sm.current_time);
+    sm.next_time = canonical_f32(sm.next_time);
+    sm.transition_duration = canonical_f32(sm.transition_duration);
+    sm.transition_elapsed = canonical_f32(sm.transition_elapsed);
+    std::sort(sm.params.begin(), sm.params.end(),
+              [](const SaveAnimSmParam& a, const SaveAnimSmParam& b) noexcept {
+                  return a.name < b.name;
+              });
+    for (SaveAnimSmParam& p : sm.params) {
+        p.float_val = canonical_f32(p.float_val);
+    }
+}
 
 // Canonicalize container ordering and -0.0 floats so binary & JSON produce identical payloads.
 void canonicalize_save_copy(SaveGameData& data) {
@@ -375,11 +527,83 @@ void canonicalize_save_copy(SaveGameData& data) {
                   return a.id < b.id;
               });
     for (SaveEntitySnapshot& ent : data.entities) {
+        if (ent.character_controller) {
+            auto& cc = *ent.character_controller;
+            cc.controller_vy = canonical_f32(cc.controller_vy);
+            cc.yaw = canonical_f32(cc.yaw);
+            cc.last_ground_pos = Float3{
+                canonical_f32(cc.last_ground_pos.x),
+                canonical_f32(cc.last_ground_pos.y),
+                canonical_f32(cc.last_ground_pos.z)
+            };
+            cc.last_ground_rot = Quat{
+                canonical_f32(cc.last_ground_rot.x),
+                canonical_f32(cc.last_ground_rot.y),
+                canonical_f32(cc.last_ground_rot.z),
+                canonical_f32(cc.last_ground_rot.w)
+            };
+            std::sort(cc.prev_triggers.begin(), cc.prev_triggers.end(),
+                      [](const SaveCcTriggerOverlap& a, const SaveCcTriggerOverlap& b) noexcept {
+                          return a.entity_id < b.entity_id;
+                      });
+            for (auto& tr : cc.prev_triggers) {
+                tr.normal = Float3{canonical_f32(tr.normal.x), canonical_f32(tr.normal.y), canonical_f32(tr.normal.z)};
+                tr.point = Float3{canonical_f32(tr.point.x), canonical_f32(tr.point.y), canonical_f32(tr.point.z)};
+            }
+        }
         if (ent.skinned_mesh) {
-            std::sort(ent.skinned_mesh->layers.begin(), ent.skinned_mesh->layers.end(),
+            auto& sk = *ent.skinned_mesh;
+            std::sort(sk.layers.begin(), sk.layers.end(),
                       [](const SaveAnimLayerState& a, const SaveAnimLayerState& b) noexcept {
                           return a.layer_index < b.layer_index;
                       });
+            for (auto& lyr : sk.layers) {
+                if (lyr.state_machine) {
+                    canonicalize_anim_sm(*lyr.state_machine);
+                }
+            }
+            if (sk.state_machine) {
+                canonicalize_anim_sm(*sk.state_machine);
+            }
+            if (sk.anim_graph) {
+                auto& ag = *sk.anim_graph;
+                ag.current_time_sec = canonical_f64(ag.current_time_sec);
+                ag.current_phase = canonical_f64(ag.current_phase);
+                ag.next_time_sec = canonical_f64(ag.next_time_sec);
+                ag.next_phase = canonical_f64(ag.next_phase);
+                ag.transition_elapsed = canonical_f64(ag.transition_elapsed);
+                ag.transition_duration = canonical_f64(ag.transition_duration);
+                for (auto& l : ag.layers) {
+                    l.time_sec = canonical_f64(l.time_sec);
+                    l.phase = canonical_f64(l.phase);
+                    l.weight = canonical_f32(l.weight);
+                }
+                for (auto& p : ag.params) {
+                    p.float_val = canonical_f32(p.float_val);
+                }
+                for (auto& ik : ag.two_bone_iks) {
+                    ik.target_pos = Float3{canonical_f32(ik.target_pos.x), canonical_f32(ik.target_pos.y), canonical_f32(ik.target_pos.z)};
+                    ik.pole_target = Float3{canonical_f32(ik.pole_target.x), canonical_f32(ik.pole_target.y), canonical_f32(ik.pole_target.z)};
+                    ik.weight = canonical_f32(ik.weight);
+                }
+                for (auto& ik : ag.fabrik_iks) {
+                    ik.target_pos = Float3{canonical_f32(ik.target_pos.x), canonical_f32(ik.target_pos.y), canonical_f32(ik.target_pos.z)};
+                    ik.weight = canonical_f32(ik.weight);
+                }
+            }
+            for (float& mw : sk.morph_weights) mw = canonical_f32(mw);
+            std::sort(sk.morph_overrides.begin(), sk.morph_overrides.end(),
+                      [](const SaveMorphOverride& a, const SaveMorphOverride& b) noexcept {
+                          return a.target_index < b.target_index;
+                      });
+            for (auto& mo : sk.morph_overrides) mo.weight = canonical_f32(mo.weight);
+            sk.last_root_motion_pos = Float3{canonical_f32(sk.last_root_motion_pos.x), canonical_f32(sk.last_root_motion_pos.y), canonical_f32(sk.last_root_motion_pos.z)};
+            sk.last_root_motion_rot = Quat{canonical_f32(sk.last_root_motion_rot.x), canonical_f32(sk.last_root_motion_rot.y), canonical_f32(sk.last_root_motion_rot.z), canonical_f32(sk.last_root_motion_rot.w)};
+            sk.pending_root_motion_pos = Float3{canonical_f32(sk.pending_root_motion_pos.x), canonical_f32(sk.pending_root_motion_pos.y), canonical_f32(sk.pending_root_motion_pos.z)};
+            sk.pending_root_motion_rot = Quat{canonical_f32(sk.pending_root_motion_rot.x), canonical_f32(sk.pending_root_motion_rot.y), canonical_f32(sk.pending_root_motion_rot.z), canonical_f32(sk.pending_root_motion_rot.w)};
+        }
+        if (ent.audio_source) {
+            ent.audio_source->playhead_frame = canonical_f64(ent.audio_source->playhead_frame);
         }
         if (ent.script) {
             std::sort(ent.script->vm_vars.begin(), ent.script->vm_vars.end(),
@@ -387,8 +611,14 @@ void canonicalize_save_copy(SaveGameData& data) {
                           if (a.name_hash != b.name_hash) return a.name_hash < b.name_hash;
                           return a.reg_idx < b.reg_idx;
                       });
+            ent.script->last_event_float = canonical_f32(ent.script->last_event_float);
         }
         if (ent.ai_agent) {
+            ent.ai_agent->facing = Float3{
+                canonical_f32(ent.ai_agent->facing.x),
+                canonical_f32(ent.ai_agent->facing.y),
+                canonical_f32(ent.ai_agent->facing.z)
+            };
             std::sort(ent.ai_agent->blackboard.begin(), ent.ai_agent->blackboard.end(),
                       [](const SaveBlackboardEntry& a, const SaveBlackboardEntry& b) noexcept {
                           return a.key < b.key;
@@ -414,6 +644,62 @@ void canonicalize_save_copy(SaveGameData& data) {
               [](const SavePhysicsManifold& a, const SavePhysicsManifold& b) noexcept {
                   if (a.entity_a != b.entity_a) return a.entity_a < b.entity_a;
                   return a.entity_b < b.entity_b;
+              });
+
+    std::sort(data.physics_active_pairs.begin(), data.physics_active_pairs.end(),
+              [](const SavePhysicsActivePair& a, const SavePhysicsActivePair& b) noexcept {
+                  if (a.entity_a != b.entity_a) return a.entity_a < b.entity_a;
+                  if (a.entity_b != b.entity_b) return a.entity_b < b.entity_b;
+                  return a.is_trigger < b.is_trigger;
+              });
+    for (auto& ap : data.physics_active_pairs) {
+        ap.normal = Float3{canonical_f32(ap.normal.x), canonical_f32(ap.normal.y), canonical_f32(ap.normal.z)};
+        ap.point = Float3{canonical_f32(ap.point.x), canonical_f32(ap.point.y), canonical_f32(ap.point.z)};
+        ap.impulse = canonical_f32(ap.impulse);
+    }
+
+    if (data.particles) {
+        auto& ps = *data.particles;
+        std::sort(ps.emitters.begin(), ps.emitters.end(),
+                  [](const SaveParticleEmitterRuntime& a, const SaveParticleEmitterRuntime& b) noexcept {
+                      if (a.entity_id != b.entity_id) return a.entity_id < b.entity_id;
+                      return a.entity_name < b.entity_name;
+                  });
+        for (auto& em : ps.emitters) {
+            em.spawn_accum = canonical_f32(em.spawn_accum);
+            em.burst_timer = canonical_f32(em.burst_timer);
+        }
+    }
+
+    if (data.crowd) {
+        std::sort(data.crowd->agents.begin(), data.crowd->agents.end(),
+                  [](const SaveCrowdAgent& a, const SaveCrowdAgent& b) noexcept {
+                      if (a.handle != b.handle) return a.handle < b.handle;
+                      if (a.entity_id != b.entity_id) return a.entity_id < b.entity_id;
+                      return a.entity_name < b.entity_name;
+                  });
+    }
+
+    if (data.input_buffer) {
+        auto& ib = *data.input_buffer;
+        ib.buffer_window_sec = canonical_f32(ib.buffer_window_sec);
+        ib.mouse_pos = Float2{canonical_f32(ib.mouse_pos.x), canonical_f32(ib.mouse_pos.y)};
+        for (float& v : ib.buffered_press_ttl) v = canonical_f32(v);
+        for (float& v : ib.axes) v = canonical_f32(v);
+        auto sort_dedup = [](std::vector<uint16_t>& v) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        };
+        sort_dedup(ib.held_keys);
+        sort_dedup(ib.pending_key_pressed);
+        sort_dedup(ib.pending_key_released);
+        sort_dedup(ib.step_key_pressed);
+        sort_dedup(ib.step_key_released);
+    }
+
+    std::sort(data.plugin_states.begin(), data.plugin_states.end(),
+              [](const SavePluginState& a, const SavePluginState& b) noexcept {
+                  return a.plugin_name < b.plugin_name;
               });
 }
 
@@ -782,6 +1068,366 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
         }
     }
 
+    // 7. Optional Rank 2 lossless determinism extensions (backward-compatible tagged trailing block)
+    if (has_determinism_extensions(data)) {
+        write_u32_le(out, kDeterminismExtSectionTag);
+        write_u32_le(out, 1u); // DET2 format version
+        write_u64_le(out, data.meta.prefab_spawn_seq);
+        write_u64_le(out, data.meta.physics_rng_state);
+        write_u64_le(out, data.meta.ai_rng_state);
+        write_u64_le(out, data.meta.script_rng_state);
+
+        // 7a. Per-entity extensions (keyed by index into sorted data.entities)
+        uint32_t ext_ent_count = 0u;
+        for (const SaveEntitySnapshot& ent : data.entities) {
+            if (entity_det2_mask(ent) != 0u) ++ext_ent_count;
+        }
+        write_u32_le(out, ext_ent_count);
+        for (uint32_t ei = 0u; ei < static_cast<uint32_t>(data.entities.size()); ++ei) {
+            const SaveEntitySnapshot& ent = data.entities[ei];
+            const uint8_t mask = entity_det2_mask(ent);
+            if (mask == 0u) continue;
+            write_u32_le(out, ei);
+            write_u8(out, mask);
+
+            if ((mask & kDet2EntBitCc) != 0u) {
+                const auto& cc = *ent.character_controller;
+                write_f32_le(out, cc.controller_vy);
+                write_f32_le(out, cc.yaw);
+                write_entity_id_le(out, cc.ground_entity_id);
+                write_f3_le(out, cc.last_ground_pos);
+                write_quat_le(out, cc.last_ground_rot);
+                write_u8(out, cc.has_last_ground_pose ? 1u : 0u);
+                write_u32_le(out, static_cast<uint32_t>(cc.prev_triggers.size()));
+                for (const SaveCcTriggerOverlap& tr : cc.prev_triggers) {
+                    write_entity_id_le(out, tr.entity_id);
+                    write_f3_le(out, tr.normal);
+                    write_f3_le(out, tr.point);
+                }
+            }
+            if ((mask & kDet2EntBitSkin) != 0u) {
+                const auto& sk = *ent.skinned_mesh;
+                write_u8(out, sk.anim_graph.has_value() ? 1u : 0u);
+                if (sk.anim_graph) {
+                    const auto& ag = *sk.anim_graph;
+                    write_u32_le(out, ag.current_state);
+                    write_u32_le(out, ag.next_state);
+                    write_u8(out, ag.in_transition ? 1u : 0u);
+                    write_f64_le(out, ag.current_time_sec);
+                    write_f64_le(out, ag.current_phase);
+                    write_f64_le(out, ag.next_time_sec);
+                    write_f64_le(out, ag.next_phase);
+                    write_f64_le(out, ag.transition_elapsed);
+                    write_f64_le(out, ag.transition_duration);
+                    write_u32_le(out, static_cast<uint32_t>(ag.layers.size()));
+                    for (const auto& l : ag.layers) {
+                        write_f64_le(out, l.time_sec);
+                        write_f64_le(out, l.phase);
+                        write_f32_le(out, l.weight);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(ag.params.size()));
+                    for (const auto& p : ag.params) {
+                        write_f32_le(out, p.float_val);
+                        write_i32_le(out, p.int_val);
+                        write_u8(out, p.bool_val ? 1u : 0u);
+                        write_u8(out, p.trigger_pending ? 1u : 0u);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(ag.two_bone_iks.size()));
+                    for (const auto& ik : ag.two_bone_iks) {
+                        write_f3_le(out, ik.target_pos);
+                        write_f3_le(out, ik.pole_target);
+                        write_u8(out, ik.has_pole_target ? 1u : 0u);
+                        write_f32_le(out, ik.weight);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(ag.fabrik_iks.size()));
+                    for (const auto& ik : ag.fabrik_iks) {
+                        write_f3_le(out, ik.target_pos);
+                        write_f32_le(out, ik.weight);
+                    }
+                }
+                write_u8(out, sk.state_machine.has_value() ? 1u : 0u);
+                if (sk.state_machine) {
+                    write_anim_sm_le(out, *sk.state_machine);
+                }
+                write_u8(out, sk.use_state_machine ? 1u : 0u);
+                uint32_t lyr_sm_count = 0u;
+                for (const auto& lyr : sk.layers) {
+                    if (lyr.state_machine.has_value()) ++lyr_sm_count;
+                }
+                write_u32_le(out, lyr_sm_count);
+                for (uint32_t li = 0u; li < static_cast<uint32_t>(sk.layers.size()); ++li) {
+                    if (!sk.layers[li].state_machine) continue;
+                    write_u32_le(out, li);
+                    write_anim_sm_le(out, *sk.layers[li].state_machine);
+                }
+                write_u32_le(out, static_cast<uint32_t>(sk.morph_weights.size()));
+                for (float mw : sk.morph_weights) write_f32_le(out, mw);
+                write_u32_le(out, static_cast<uint32_t>(sk.morph_overrides.size()));
+                for (const auto& mo : sk.morph_overrides) {
+                    write_u32_le(out, mo.target_index);
+                    write_f32_le(out, mo.weight);
+                }
+                write_u8(out, sk.has_root_motion_state ? 1u : 0u);
+                if (sk.has_root_motion_state) {
+                    write_f3_le(out, sk.last_root_motion_pos);
+                    write_quat_le(out, sk.last_root_motion_rot);
+                    write_f3_le(out, sk.pending_root_motion_pos);
+                    write_quat_le(out, sk.pending_root_motion_rot);
+                }
+                write_u32_le(out, static_cast<uint32_t>(sk.two_bone_iks.size()));
+                for (const auto& ik : sk.two_bone_iks) {
+                    write_u32_le(out, ik.root_joint);
+                    write_u32_le(out, ik.mid_joint);
+                    write_u32_le(out, ik.end_joint);
+                    write_f3_le(out, ik.target_pos);
+                    write_f3_le(out, ik.pole_target);
+                    write_u8(out, ik.use_pole_target ? 1u : 0u);
+                    write_f32_le(out, ik.weight);
+                    write_f32_le(out, ik.max_extension_ratio);
+                }
+                write_u32_le(out, static_cast<uint32_t>(sk.fabrik_iks.size()));
+                for (const auto& ik : sk.fabrik_iks) {
+                    write_u32_le(out, static_cast<uint32_t>(ik.chain_joints.size()));
+                    for (uint32_t cj : ik.chain_joints) write_u32_le(out, cj);
+                    write_f3_le(out, ik.target_pos);
+                    write_f32_le(out, ik.tolerance);
+                    write_u32_le(out, ik.max_iterations);
+                    write_f32_le(out, ik.weight);
+                    write_u32_le(out, static_cast<uint32_t>(ik.max_cone_angles_deg.size()));
+                    for (float ca : ik.max_cone_angles_deg) write_f32_le(out, ca);
+                    write_f32_le(out, ik.default_max_cone_angle_deg);
+                }
+            }
+            if ((mask & kDet2EntBitAudio) != 0u) {
+                const auto& au = *ent.audio_source;
+                write_f64_le(out, au.playhead_frame);
+                write_u8(out, au.logical_active ? 1u : 0u);
+            }
+            if ((mask & kDet2EntBitScript) != 0u) {
+                const auto& sc = *ent.script;
+                write_u32_le(out, static_cast<uint32_t>(sc.vm_entity_regs.size()));
+                for (const EntityId& eid : sc.vm_entity_regs) write_entity_id_le(out, eid);
+                write_u32_le(out, static_cast<uint32_t>(sc.vm_string_regs.size()));
+                for (uint32_t sr : sc.vm_string_regs) write_u32_le(out, sr);
+                write_u32_le(out, static_cast<uint32_t>(sc.vm_dynamic_strings.size()));
+                for (const std::string& ds : sc.vm_dynamic_strings) write_string_le(out, ds);
+                write_entity_id_le(out, sc.last_event_entity);
+                write_f32_le(out, sc.last_event_float);
+                write_u32_le(out, sc.last_event_str_idx);
+                write_u32_le(out, sc.paused_pc);
+                write_u32_le(out, sc.paused_node_id);
+                write_u8(out, sc.is_paused ? 1u : 0u);
+            }
+            if ((mask & kDet2EntBitAi) != 0u) {
+                write_f3_le(out, ent.ai_agent->facing);
+            }
+        }
+
+        // 7b. Physics active contact/trigger pair history
+        write_u32_le(out, static_cast<uint32_t>(data.physics_active_pairs.size()));
+        for (const SavePhysicsActivePair& ap : data.physics_active_pairs) {
+            write_entity_id_le(out, ap.entity_a);
+            write_entity_id_le(out, ap.entity_b);
+            write_f3_le(out, ap.normal);
+            write_f3_le(out, ap.point);
+            write_f32_le(out, ap.impulse);
+            write_u8(out, ap.is_trigger ? 1u : 0u);
+        }
+
+        // 7c. Physics joints & warm-start lambdas
+        write_u32_le(out, static_cast<uint32_t>(data.physics_joints.size()));
+        for (const SavePhysicsJoint& j : data.physics_joints) {
+            write_u8(out, j.type);
+            write_entity_id_le(out, j.entity_a);
+            write_entity_id_le(out, j.entity_b);
+            write_f3_le(out, j.local_anchor_a);
+            write_f3_le(out, j.local_anchor_b);
+            write_f3_le(out, j.local_axis_a);
+            write_f3_le(out, j.local_axis_b);
+            write_quat_le(out, j.reference_rotation);
+            write_u8(out, j.use_current_relative_rotation ? 1u : 0u);
+            write_f32_le(out, j.desc_rest_length);
+            write_f32_le(out, j.min_distance);
+            write_f32_le(out, j.max_distance);
+            write_u8(out, j.enable_limits ? 1u : 0u);
+            write_f32_le(out, j.lower_limit);
+            write_f32_le(out, j.upper_limit);
+            write_u8(out, j.enable_motor ? 1u : 0u);
+            write_f32_le(out, j.motor_target_velocity);
+            write_f32_le(out, j.max_motor_force);
+            write_f32_le(out, j.compliance);
+            write_f32_le(out, j.damping);
+            write_f32_le(out, j.break_force);
+            write_u8(out, j.collide_connected ? 1u : 0u);
+            write_quat_le(out, j.q_ref);
+            write_f32_le(out, j.rest_length);
+            write_u8(out, j.broken ? 1u : 0u);
+            for (float v : j.lambda_lin) write_f32_le(out, v);
+            for (float v : j.lambda_ang) write_f32_le(out, v);
+            write_f32_le(out, j.lambda_limit);
+            write_f32_le(out, j.lambda_motor);
+        }
+
+        // 7d. ParticleSystemCpu full snapshot
+        write_u8(out, data.particles.has_value() ? 1u : 0u);
+        if (data.particles) {
+            const auto& ps = *data.particles;
+            write_u64_le(out, ps.session_rng_seed);
+            write_u32_le(out, static_cast<uint32_t>(ps.emitters.size()));
+            for (const auto& em : ps.emitters) {
+                write_entity_id_le(out, em.entity_id);
+                write_string_le(out, em.entity_name);
+                write_u32_le(out, em.parent_cap);
+                write_u32_le(out, em.sub_slots);
+                write_u32_le(out, em.ring_cursor);
+                write_u32_le(out, em.tick_index);
+                write_f32_le(out, em.spawn_accum);
+                write_f32_le(out, em.burst_timer);
+                write_u8(out, em.initial_burst_done ? 1u : 0u);
+                write_u64_le(out, em.total_spawned);
+                write_u64_le(out, em.sub_emits);
+                write_u32_le(out, em.alive_count);
+                write_u32_le(out, static_cast<uint32_t>(em.particles.size()));
+                for (const auto& p : em.particles) {
+                    write_f4_le(out, p.pos_age);
+                    write_f4_le(out, p.vel_lifetime);
+                    write_f4_le(out, p.color);
+                    write_f4_le(out, p.size_rot_ang_flags);
+                }
+                write_u32_le(out, static_cast<uint32_t>(em.pending_bursts.size()));
+                for (const auto& b : em.pending_bursts) write_particle_burst_le(out, b);
+                write_u32_le(out, static_cast<uint32_t>(em.ribbon_points.size()));
+                for (const auto& rp : em.ribbon_points) {
+                    write_f3_le(out, rp.position);
+                    write_f32_le(out, rp.age);
+                    write_f32_le(out, rp.max_age);
+                }
+            }
+            write_u32_le(out, static_cast<uint32_t>(ps.pre_sync_entity_bursts.size()));
+            for (const auto& eb : ps.pre_sync_entity_bursts) {
+                write_entity_id_le(out, eb.entity_id);
+                write_particle_burst_le(out, eb.burst);
+            }
+            write_u32_le(out, static_cast<uint32_t>(ps.pre_sync_name_bursts.size()));
+            for (const auto& nb : ps.pre_sync_name_bursts) {
+                write_string_le(out, nb.entity_name);
+                write_particle_burst_le(out, nb.burst);
+            }
+        }
+
+        // 7e. CrowdManager snapshot
+        write_u8(out, data.crowd.has_value() ? 1u : 0u);
+        if (data.crowd) {
+            const auto& cr = *data.crowd;
+            write_u32_le(out, cr.max_agents);
+            write_u32_le(out, static_cast<uint32_t>(cr.agents.size()));
+            for (const auto& ag : cr.agents) {
+                write_u32_le(out, ag.handle);
+                write_entity_id_le(out, ag.entity_id);
+                write_string_le(out, ag.entity_name);
+                write_f32_le(out, ag.radius);
+                write_f32_le(out, ag.height);
+                write_f32_le(out, ag.max_speed);
+                write_f32_le(out, ag.max_acceleration);
+                write_f32_le(out, ag.avoidance_horizon);
+                write_f32_le(out, ag.separation_weight);
+                write_f32_le(out, ag.arrival_tolerance);
+                write_u8(out, ag.auto_replan ? 1u : 0u);
+                write_u32_le(out, ag.include_flags);
+                write_u32_le(out, ag.exclude_flags);
+                write_f3_le(out, ag.search_extents);
+                write_u8(out, ag.allow_off_mesh_links ? 1u : 0u);
+                write_u8(out, ag.allow_partial_path ? 1u : 0u);
+                write_u32_le(out, ag.max_nodes_expanded);
+                write_u8(out, ag.state);
+                write_f3_le(out, ag.position);
+                write_f3_le(out, ag.velocity);
+                write_f3_le(out, ag.desired_velocity);
+                write_f3_le(out, ag.target);
+                write_u8(out, ag.has_target ? 1u : 0u);
+                write_u64_le(out, ag.current_poly);
+                write_u32_le(out, static_cast<uint32_t>(ag.waypoints.size()));
+                for (const auto& wp : ag.waypoints) {
+                    write_f3_le(out, wp.position);
+                    write_u64_le(out, wp.poly_ref);
+                    write_u8(out, wp.off_mesh_flags);
+                }
+                write_u32_le(out, static_cast<uint32_t>(ag.poly_corridor.size()));
+                for (uint64_t pr : ag.poly_corridor) write_u64_le(out, pr);
+                write_f32_le(out, ag.path_total_length);
+                write_u8(out, ag.path_partial ? 1u : 0u);
+                write_u8(out, ag.path_valid ? 1u : 0u);
+                write_u32_le(out, ag.waypoint_index);
+                write_u64_le(out, ag.last_nav_version);
+                write_u32_le(out, ag.replan_count);
+            }
+        }
+
+        // 7f. FixedStepInputBuffer snapshot
+        write_u8(out, data.input_buffer.has_value() ? 1u : 0u);
+        if (data.input_buffer) {
+            const auto& ib = *data.input_buffer;
+            write_f32_le(out, ib.buffer_window_sec);
+            write_u32_le(out, ib.held_actions);
+            write_u32_le(out, ib.pending_pressed);
+            write_u32_le(out, ib.pending_released);
+            write_u32_le(out, ib.step_just_pressed);
+            write_u32_le(out, ib.step_just_released);
+            write_u32_le(out, ib.buffered_press_active);
+            write_u32_le(out, static_cast<uint32_t>(ib.buffered_press_ttl.size()));
+            for (float ttl : ib.buffered_press_ttl) write_f32_le(out, ttl);
+            write_u32_le(out, static_cast<uint32_t>(ib.axes.size()));
+            for (float ax : ib.axes) write_f32_le(out, ax);
+            write_f2_le(out, ib.mouse_pos);
+            write_u8(out, ib.held_mouse);
+            write_u8(out, ib.pending_mouse_pressed);
+            write_u8(out, ib.pending_mouse_released);
+            write_u8(out, ib.step_mouse_pressed);
+            write_u8(out, ib.step_mouse_released);
+            auto write_u16_vec = [&](const std::vector<uint16_t>& v) {
+                write_u32_le(out, static_cast<uint32_t>(v.size()));
+                for (uint16_t x : v) write_u16_le(out, x);
+            };
+            write_u16_vec(ib.held_keys);
+            write_u16_vec(ib.pending_key_pressed);
+            write_u16_vec(ib.pending_key_released);
+            write_u16_vec(ib.step_key_pressed);
+            write_u16_vec(ib.step_key_released);
+            write_u8(out, ib.key_mods);
+            write_string_le(out, ib.pending_text_input);
+            write_string_le(out, ib.step_text_input);
+        }
+
+        // 7g. AI pending sounds
+        write_u32_le(out, static_cast<uint32_t>(data.ai_pending_sounds.size()));
+        for (const auto& s : data.ai_pending_sounds) {
+            write_f3_le(out, s.position);
+            write_f32_le(out, s.loudness);
+            write_entity_id_le(out, s.source_id);
+            write_string_le(out, s.tag);
+            write_u32_le(out, s.team_id);
+        }
+
+        // 7h. Script pending custom events
+        write_u32_le(out, static_cast<uint32_t>(data.script_pending_events.size()));
+        for (const auto& ev : data.script_pending_events) {
+            write_string_le(out, ev.event_name);
+            write_entity_id_le(out, ev.source_id);
+            write_f32_le(out, ev.float_arg);
+            write_string_le(out, ev.string_arg);
+        }
+
+        // 7i. Plugin states
+        write_u32_le(out, static_cast<uint32_t>(data.plugin_states.size()));
+        for (const auto& ps : data.plugin_states) {
+            write_string_le(out, ps.plugin_name);
+            write_u32_le(out, static_cast<uint32_t>(ps.data.size()));
+            if (!ps.data.empty()) {
+                out.insert(out.end(), ps.data.begin(), ps.data.end());
+            }
+        }
+    }
+
     if (static_cast<uint64_t>(out.size()) > kMaxSavePayloadBytes) {
         return std::unexpected(make_error(
             ErrorCode::ValidationError, "Encoded save payload exceeds maximum allowed size"));
@@ -1108,7 +1754,8 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 !r.read_bool(ai.has_patrol) ||
                 !r.read_bool(ai.enabled) ||
                 !r.read_u32_le(bb_count) ||
-                bb_count > kMaxSaveBlackboardEntries) {
+                bb_count > kMaxSaveBlackboardEntries ||
+                !r.has_at_least(bb_count, 6u)) {
                 return fail("Corrupt AiAgentComponent header in save payload");
             }
             ai.blackboard.resize(bb_count);
@@ -1293,11 +1940,18 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
         out.physics_manifolds.push_back(m);
     }
 
-    // 6. Optional active cinematic sequence state (backward-compatible tagged trailing block)
-    if (r.remaining() >= 4u) {
+    // 6 & 7. Optional tagged trailing blocks ("SEQ1" and "DET2")
+    bool seen_seq = false;
+    bool seen_det2 = false;
+    while (r.remaining() >= 4u) {
         const size_t saved_pos = r.pos;
         uint32_t tag = 0u;
-        if (r.read_u32_le(tag) && tag == kSequenceSectionTag) {
+        if (!r.read_u32_le(tag)) {
+            r.pos = saved_pos;
+            break;
+        }
+        if (tag == kSequenceSectionTag && !seen_seq) {
+            seen_seq = true;
             SaveSequenceState sq{};
             uint32_t cam_count = 0u;
             if (!r.read_string_le(sq.sequence_uri) ||
@@ -1331,9 +1985,613 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 }
             }
             out.meta.active_sequence = std::move(sq);
-        } else {
-            r.pos = saved_pos;
+            continue;
         }
+        if (tag == kDeterminismExtSectionTag && !seen_det2) {
+            seen_det2 = true;
+            uint32_t det2_ver = 0u;
+            if (!r.read_u32_le(det2_ver) || det2_ver != 1u ||
+                !r.read_u64_le(out.meta.prefab_spawn_seq) ||
+                !r.read_u64_le(out.meta.physics_rng_state) ||
+                !r.read_u64_le(out.meta.ai_rng_state) ||
+                !r.read_u64_le(out.meta.script_rng_state)) {
+                return fail("Corrupt DET2 header in save payload");
+            }
+
+            // 7a. Per-entity extensions
+            uint32_t ext_ent_count = 0u;
+            if (!r.read_u32_le(ext_ent_count) || ext_ent_count > out.entities.size()) {
+                return fail("Invalid DET2 entity extension count");
+            }
+            for (uint32_t i = 0u; i < ext_ent_count; ++i) {
+                uint32_t ei = 0u;
+                uint8_t mask = 0u;
+                if (!r.read_u32_le(ei) || ei >= out.entities.size() ||
+                    !r.read_u8(mask) || (mask & ~kDet2EntValidMask) != 0u) {
+                    return fail("Corrupt DET2 entity extension header");
+                }
+                SaveEntitySnapshot& ent = out.entities[ei];
+
+                if ((mask & kDet2EntBitCc) != 0u) {
+                    if (!ent.character_controller) {
+                        return fail("DET2 CC extension on entity without character_controller");
+                    }
+                    auto& cc = *ent.character_controller;
+                    cc.has_extended_cc_state = true;
+                    uint32_t trig_n = 0u;
+                    if (!r.read_f32_le(cc.controller_vy) ||
+                        !r.read_f32_le(cc.yaw) ||
+                        !r.read_entity_id_le(cc.ground_entity_id) ||
+                        !r.read_f3_le(cc.last_ground_pos) ||
+                        !r.read_quat_le(cc.last_ground_rot) ||
+                        !r.read_bool(cc.has_last_ground_pose) ||
+                        !r.read_u32_le(trig_n) || trig_n > kMaxSavePhysicsPairs ||
+                        !r.has_at_least(trig_n, 40u)) {
+                        return fail("Corrupt DET2 CC state");
+                    }
+                    cc.prev_triggers.resize(trig_n);
+                    for (uint32_t ti = 0u; ti < trig_n; ++ti) {
+                        if (!r.read_entity_id_le(cc.prev_triggers[ti].entity_id) ||
+                            !r.read_f3_le(cc.prev_triggers[ti].normal) ||
+                            !r.read_f3_le(cc.prev_triggers[ti].point)) {
+                            return fail("Corrupt DET2 CC trigger overlap");
+                        }
+                    }
+                }
+                if ((mask & kDet2EntBitSkin) != 0u) {
+                    if (!ent.skinned_mesh) {
+                        return fail("DET2 Skinned extension on entity without skinned_mesh");
+                    }
+                    auto& sk = *ent.skinned_mesh;
+                    bool has_ag = false;
+                    if (!r.read_bool(has_ag)) return fail("Corrupt DET2 anim_graph flag");
+                    if (has_ag) {
+                        SaveAnimGraphState ag{};
+                        uint32_t lcnt = 0u, pcnt = 0u, tb_cnt = 0u, fb_cnt = 0u;
+                        if (!r.read_u32_le(ag.current_state) ||
+                            !r.read_u32_le(ag.next_state) ||
+                            !r.read_bool(ag.in_transition) ||
+                            !r.read_f64_le(ag.current_time_sec) ||
+                            !r.read_f64_le(ag.current_phase) ||
+                            !r.read_f64_le(ag.next_time_sec) ||
+                            !r.read_f64_le(ag.next_phase) ||
+                            !r.read_f64_le(ag.transition_elapsed) ||
+                            !r.read_f64_le(ag.transition_duration) ||
+                            !r.read_u32_le(lcnt) || lcnt > kMaxSaveAnimLayers ||
+                            !r.has_at_least(lcnt, 20u)) {
+                            return fail("Corrupt DET2 anim_graph header");
+                        }
+                        ag.layers.resize(lcnt);
+                        for (uint32_t li = 0u; li < lcnt; ++li) {
+                            if (!r.read_f64_le(ag.layers[li].time_sec) ||
+                                !r.read_f64_le(ag.layers[li].phase) ||
+                                !r.read_f32_le(ag.layers[li].weight)) {
+                                return fail("Corrupt DET2 anim_graph layer");
+                            }
+                        }
+                        if (!r.read_u32_le(pcnt) || pcnt > kMaxSaveAnimParams ||
+                            !r.has_at_least(pcnt, 10u)) {
+                            return fail("Corrupt DET2 anim_graph param count");
+                        }
+                        ag.params.resize(pcnt);
+                        for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                            if (!r.read_f32_le(ag.params[pi].float_val) ||
+                                !r.read_i32_le(ag.params[pi].int_val) ||
+                                !r.read_bool(ag.params[pi].bool_val) ||
+                                !r.read_bool(ag.params[pi].trigger_pending)) {
+                                return fail("Corrupt DET2 anim_graph param");
+                            }
+                        }
+                        if (!r.read_u32_le(tb_cnt) || tb_cnt > kMaxSaveAnimIks ||
+                            !r.has_at_least(tb_cnt, 29u)) {
+                            return fail("Corrupt DET2 anim_graph two_bone_iks count");
+                        }
+                        ag.two_bone_iks.resize(tb_cnt);
+                        for (uint32_t ki = 0u; ki < tb_cnt; ++ki) {
+                            if (!r.read_f3_le(ag.two_bone_iks[ki].target_pos) ||
+                                !r.read_f3_le(ag.two_bone_iks[ki].pole_target) ||
+                                !r.read_bool(ag.two_bone_iks[ki].has_pole_target) ||
+                                !r.read_f32_le(ag.two_bone_iks[ki].weight)) {
+                                return fail("Corrupt DET2 anim_graph two_bone_ik");
+                            }
+                        }
+                        if (!r.read_u32_le(fb_cnt) || fb_cnt > kMaxSaveAnimIks ||
+                            !r.has_at_least(fb_cnt, 16u)) {
+                            return fail("Corrupt DET2 anim_graph fabrik_iks count");
+                        }
+                        ag.fabrik_iks.resize(fb_cnt);
+                        for (uint32_t ki = 0u; ki < fb_cnt; ++ki) {
+                            if (!r.read_f3_le(ag.fabrik_iks[ki].target_pos) ||
+                                !r.read_f32_le(ag.fabrik_iks[ki].weight)) {
+                                return fail("Corrupt DET2 anim_graph fabrik_ik");
+                            }
+                        }
+                        sk.anim_graph = std::move(ag);
+                    }
+                    bool has_sm = false;
+                    if (!r.read_bool(has_sm)) return fail("Corrupt DET2 state_machine flag");
+                    if (has_sm) {
+                        SaveAnimSmState sm{};
+                        if (!read_anim_sm_le(r, sm)) return fail("Corrupt DET2 state_machine");
+                        sk.state_machine = std::move(sm);
+                    }
+                    if (!r.read_bool(sk.use_state_machine)) return fail("Corrupt DET2 use_state_machine");
+                    uint32_t lyr_sm_cnt = 0u;
+                    if (!r.read_u32_le(lyr_sm_cnt) || lyr_sm_cnt > sk.layers.size()) {
+                        return fail("Corrupt DET2 layer state_machine count");
+                    }
+                    for (uint32_t li = 0u; li < lyr_sm_cnt; ++li) {
+                        uint32_t lidx = 0u;
+                        SaveAnimSmState lsm{};
+                        if (!r.read_u32_le(lidx) || lidx >= sk.layers.size() || !read_anim_sm_le(r, lsm)) {
+                            return fail("Corrupt DET2 layer state_machine");
+                        }
+                        sk.layers[lidx].state_machine = std::move(lsm);
+                    }
+                    uint32_t mw_cnt = 0u, mo_cnt = 0u;
+                    if (!r.read_u32_le(mw_cnt) || mw_cnt > kMaxSaveMorphTargets ||
+                        !r.has_at_least(mw_cnt, 4u)) {
+                        return fail("Corrupt DET2 morph_weights");
+                    }
+                    sk.morph_weights.resize(mw_cnt);
+                    for (uint32_t mi = 0u; mi < mw_cnt; ++mi) {
+                        if (!r.read_f32_le(sk.morph_weights[mi])) return fail("Corrupt DET2 morph weight");
+                    }
+                    if (!r.read_u32_le(mo_cnt) || mo_cnt > kMaxSaveMorphTargets ||
+                        !r.has_at_least(mo_cnt, 8u)) {
+                        return fail("Corrupt DET2 morph_overrides");
+                    }
+                    sk.morph_overrides.resize(mo_cnt);
+                    for (uint32_t mi = 0u; mi < mo_cnt; ++mi) {
+                        if (!r.read_u32_le(sk.morph_overrides[mi].target_index) ||
+                            !r.read_f32_le(sk.morph_overrides[mi].weight)) {
+                            return fail("Corrupt DET2 morph override");
+                        }
+                    }
+                    if (!r.read_bool(sk.has_root_motion_state)) return fail("Corrupt DET2 root_motion flag");
+                    if (sk.has_root_motion_state) {
+                        if (!r.read_f3_le(sk.last_root_motion_pos) ||
+                            !r.read_quat_le(sk.last_root_motion_rot) ||
+                            !r.read_f3_le(sk.pending_root_motion_pos) ||
+                            !r.read_quat_le(sk.pending_root_motion_rot)) {
+                            return fail("Corrupt DET2 root_motion state");
+                        }
+                    }
+                    uint32_t etb_cnt = 0u, efb_cnt = 0u;
+                    if (!r.read_u32_le(etb_cnt) || etb_cnt > kMaxSaveAnimIks ||
+                        !r.has_at_least(etb_cnt, 45u)) {
+                        return fail("Corrupt DET2 entity two_bone_iks");
+                    }
+                    sk.two_bone_iks.resize(etb_cnt);
+                    for (uint32_t ki = 0u; ki < etb_cnt; ++ki) {
+                        auto& ik = sk.two_bone_iks[ki];
+                        if (!r.read_u32_le(ik.root_joint) ||
+                            !r.read_u32_le(ik.mid_joint) ||
+                            !r.read_u32_le(ik.end_joint) ||
+                            !r.read_f3_le(ik.target_pos) ||
+                            !r.read_f3_le(ik.pole_target) ||
+                            !r.read_bool(ik.use_pole_target) ||
+                            !r.read_f32_le(ik.weight) ||
+                            !r.read_f32_le(ik.max_extension_ratio)) {
+                            return fail("Corrupt DET2 entity two_bone_ik");
+                        }
+                    }
+                    if (!r.read_u32_le(efb_cnt) || efb_cnt > kMaxSaveAnimIks ||
+                        !r.has_at_least(efb_cnt, 36u)) {
+                        return fail("Corrupt DET2 entity fabrik_iks");
+                    }
+                    sk.fabrik_iks.resize(efb_cnt);
+                    for (uint32_t ki = 0u; ki < efb_cnt; ++ki) {
+                        auto& ik = sk.fabrik_iks[ki];
+                        uint32_t jcnt = 0u, ccnt = 0u;
+                        if (!r.read_u32_le(jcnt) || jcnt > 1024u || !r.has_at_least(jcnt, 4u)) {
+                            return fail("Corrupt DET2 fabrik chain_joints");
+                        }
+                        ik.chain_joints.resize(jcnt);
+                        for (uint32_t ji = 0u; ji < jcnt; ++ji) {
+                            if (!r.read_u32_le(ik.chain_joints[ji])) return fail("Corrupt DET2 fabrik joint");
+                        }
+                        if (!r.read_f3_le(ik.target_pos) ||
+                            !r.read_f32_le(ik.tolerance) ||
+                            !r.read_u32_le(ik.max_iterations) ||
+                            !r.read_f32_le(ik.weight) ||
+                            !r.read_u32_le(ccnt) || ccnt > 1024u || !r.has_at_least(ccnt, 4u)) {
+                            return fail("Corrupt DET2 fabrik params");
+                        }
+                        ik.max_cone_angles_deg.resize(ccnt);
+                        for (uint32_t ci = 0u; ci < ccnt; ++ci) {
+                            if (!r.read_f32_le(ik.max_cone_angles_deg[ci])) return fail("Corrupt DET2 fabrik cone");
+                        }
+                        if (!r.read_f32_le(ik.default_max_cone_angle_deg)) {
+                            return fail("Corrupt DET2 fabrik default cone");
+                        }
+                    }
+                }
+                if ((mask & kDet2EntBitAudio) != 0u) {
+                    if (!ent.audio_source) return fail("DET2 Audio extension without audio_source");
+                    ent.audio_source->has_extended_audio_state = true;
+                    if (!r.read_f64_le(ent.audio_source->playhead_frame) ||
+                        !r.read_bool(ent.audio_source->logical_active)) {
+                        return fail("Corrupt DET2 audio state");
+                    }
+                }
+                if ((mask & kDet2EntBitScript) != 0u) {
+                    if (!ent.script) return fail("DET2 Script extension without script");
+                    auto& sc = *ent.script;
+                    sc.has_extended_vm_state = true;
+                    uint32_t er_cnt = 0u, sr_cnt = 0u, ds_cnt = 0u;
+                    if (!r.read_u32_le(er_cnt) || er_cnt > kMaxSaveVmRegs || !r.has_at_least(er_cnt, 16u)) {
+                        return fail("Corrupt DET2 script entity_regs");
+                    }
+                    sc.vm_entity_regs.resize(er_cnt);
+                    for (uint32_t ri = 0u; ri < er_cnt; ++ri) {
+                        if (!r.read_entity_id_le(sc.vm_entity_regs[ri])) return fail("Corrupt DET2 entity_reg");
+                    }
+                    if (!r.read_u32_le(sr_cnt) || sr_cnt > kMaxSaveVmRegs || !r.has_at_least(sr_cnt, 4u)) {
+                        return fail("Corrupt DET2 script string_regs");
+                    }
+                    sc.vm_string_regs.resize(sr_cnt);
+                    for (uint32_t ri = 0u; ri < sr_cnt; ++ri) {
+                        if (!r.read_u32_le(sc.vm_string_regs[ri])) return fail("Corrupt DET2 string_reg");
+                    }
+                    if (!r.read_u32_le(ds_cnt) || ds_cnt > kMaxSaveVmStrings || !r.has_at_least(ds_cnt, 4u)) {
+                        return fail("Corrupt DET2 script dynamic_strings");
+                    }
+                    sc.vm_dynamic_strings.resize(ds_cnt);
+                    for (uint32_t si = 0u; si < ds_cnt; ++si) {
+                        if (!r.read_string_le(sc.vm_dynamic_strings[si])) return fail("Corrupt DET2 dynamic_string");
+                    }
+                    if (!r.read_entity_id_le(sc.last_event_entity) ||
+                        !r.read_f32_le(sc.last_event_float) ||
+                        !r.read_u32_le(sc.last_event_str_idx) ||
+                        !r.read_u32_le(sc.paused_pc) ||
+                        !r.read_u32_le(sc.paused_node_id) ||
+                        !r.read_bool(sc.is_paused)) {
+                        return fail("Corrupt DET2 script extended fields");
+                    }
+                }
+                if ((mask & kDet2EntBitAi) != 0u) {
+                    if (!ent.ai_agent) return fail("DET2 AI extension without ai_agent");
+                    ent.ai_agent->has_facing = true;
+                    if (!r.read_f3_le(ent.ai_agent->facing)) return fail("Corrupt DET2 AI facing");
+                }
+            }
+
+            // 7b. Physics active pairs
+            uint32_t pair_cnt = 0u;
+            if (!r.read_u32_le(pair_cnt) || pair_cnt > kMaxSavePhysicsPairs || !r.has_at_least(pair_cnt, 61u)) {
+                return fail("Corrupt DET2 physics_active_pairs");
+            }
+            out.physics_active_pairs.resize(pair_cnt);
+            for (uint32_t pi = 0u; pi < pair_cnt; ++pi) {
+                auto& ap = out.physics_active_pairs[pi];
+                if (!r.read_entity_id_le(ap.entity_a) ||
+                    !r.read_entity_id_le(ap.entity_b) ||
+                    !r.read_f3_le(ap.normal) ||
+                    !r.read_f3_le(ap.point) ||
+                    !r.read_f32_le(ap.impulse) ||
+                    !r.read_bool(ap.is_trigger)) {
+                    return fail("Corrupt DET2 physics_active_pair entry");
+                }
+            }
+
+            // 7c. Physics joints
+            uint32_t joint_cnt = 0u;
+            if (!r.read_u32_le(joint_cnt) || joint_cnt > kMaxSavePhysicsJoints || !r.has_at_least(joint_cnt, 194u)) {
+                return fail("Corrupt DET2 physics_joints");
+            }
+            out.physics_joints.resize(joint_cnt);
+            for (uint32_t ji = 0u; ji < joint_cnt; ++ji) {
+                auto& j = out.physics_joints[ji];
+                if (!r.read_u8(j.type) || j.type > 4u ||
+                    !r.read_entity_id_le(j.entity_a) ||
+                    !r.read_entity_id_le(j.entity_b) ||
+                    !r.read_f3_le(j.local_anchor_a) ||
+                    !r.read_f3_le(j.local_anchor_b) ||
+                    !r.read_f3_le(j.local_axis_a) ||
+                    !r.read_f3_le(j.local_axis_b) ||
+                    !r.read_quat_le(j.reference_rotation) ||
+                    !r.read_bool(j.use_current_relative_rotation) ||
+                    !r.read_f32_le(j.desc_rest_length) ||
+                    !r.read_f32_le(j.min_distance) ||
+                    !r.read_f32_le(j.max_distance) ||
+                    !r.read_bool(j.enable_limits) ||
+                    !r.read_f32_le(j.lower_limit) ||
+                    !r.read_f32_le(j.upper_limit) ||
+                    !r.read_bool(j.enable_motor) ||
+                    !r.read_f32_le(j.motor_target_velocity) ||
+                    !r.read_f32_le(j.max_motor_force) ||
+                    !r.read_f32_le(j.compliance) ||
+                    !r.read_f32_le(j.damping) ||
+                    !r.read_f32_le(j.break_force) ||
+                    !r.read_bool(j.collide_connected) ||
+                    !r.read_quat_le(j.q_ref) ||
+                    !r.read_f32_le(j.rest_length) ||
+                    !r.read_bool(j.broken) ||
+                    !r.read_f32_le(j.lambda_lin[0]) || !r.read_f32_le(j.lambda_lin[1]) || !r.read_f32_le(j.lambda_lin[2]) ||
+                    !r.read_f32_le(j.lambda_ang[0]) || !r.read_f32_le(j.lambda_ang[1]) || !r.read_f32_le(j.lambda_ang[2]) ||
+                    !r.read_f32_le(j.lambda_limit) ||
+                    !r.read_f32_le(j.lambda_motor)) {
+                    return fail("Corrupt DET2 physics_joint entry");
+                }
+            }
+
+            // 7d. Particles
+            bool has_particles = false;
+            if (!r.read_bool(has_particles)) return fail("Corrupt DET2 particles flag");
+            if (has_particles) {
+                SaveParticleSystemState ps{};
+                uint32_t em_cnt = 0u, eb_cnt = 0u, nb_cnt = 0u;
+                if (!r.read_u64_le(ps.session_rng_seed) ||
+                    !r.read_u32_le(em_cnt) || em_cnt > kMaxSaveParticleEmitters ||
+                    !r.has_at_least(em_cnt, 77u)) {
+                    return fail("Corrupt DET2 particles header");
+                }
+                ps.emitters.resize(em_cnt);
+                for (uint32_t i = 0u; i < em_cnt; ++i) {
+                    auto& em = ps.emitters[i];
+                    uint32_t pcnt = 0u, bcnt = 0u, rcnt = 0u;
+                    if (!r.read_entity_id_le(em.entity_id) ||
+                        !r.read_string_le(em.entity_name) ||
+                        !r.read_u32_le(em.parent_cap) || em.parent_cap > kMaxSaveParticlesPerEmitter ||
+                        !r.read_u32_le(em.sub_slots) || em.sub_slots > 8u ||
+                        !r.read_u32_le(em.ring_cursor) ||
+                        !r.read_u32_le(em.tick_index) ||
+                        !r.read_f32_le(em.spawn_accum) ||
+                        !r.read_f32_le(em.burst_timer) ||
+                        !r.read_bool(em.initial_burst_done) ||
+                        !r.read_u64_le(em.total_spawned) ||
+                        !r.read_u64_le(em.sub_emits) ||
+                        !r.read_u32_le(em.alive_count) ||
+                        !r.read_u32_le(pcnt) || pcnt > kMaxSaveParticlesPerEmitter ||
+                        !r.has_at_least(pcnt, 64u)) {
+                        return fail("Corrupt DET2 particle emitter");
+                    }
+                    const uint64_t expected_slots =
+                        static_cast<uint64_t>(em.parent_cap) * (1ULL + static_cast<uint64_t>(em.sub_slots));
+                    if (expected_slots != static_cast<uint64_t>(pcnt) ||
+                        (em.parent_cap == 0u ? em.ring_cursor != 0u : em.ring_cursor >= em.parent_cap) ||
+                        em.alive_count > pcnt) {
+                        return fail("Inconsistent DET2 particle emitter layout");
+                    }
+                    em.particles.resize(pcnt);
+                    for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                        if (!r.read_f4_le(em.particles[pi].pos_age) ||
+                            !r.read_f4_le(em.particles[pi].vel_lifetime) ||
+                            !r.read_f4_le(em.particles[pi].color) ||
+                            !r.read_f4_le(em.particles[pi].size_rot_ang_flags)) {
+                            return fail("Corrupt DET2 particle record");
+                        }
+                    }
+                    if (!r.read_u32_le(bcnt) || bcnt > kMaxSavePendingEvents || !r.has_at_least(bcnt, 17u)) {
+                        return fail("Corrupt DET2 emitter bursts");
+                    }
+                    em.pending_bursts.resize(bcnt);
+                    for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+                        if (!read_particle_burst_le(r, em.pending_bursts[bi])) {
+                            return fail("Corrupt DET2 emitter burst");
+                        }
+                    }
+                    if (!r.read_u32_le(rcnt) || rcnt > kMaxSaveRibbonPoints || !r.has_at_least(rcnt, 20u)) {
+                        return fail("Corrupt DET2 emitter ribbon points");
+                    }
+                    em.ribbon_points.resize(rcnt);
+                    for (uint32_t ri = 0u; ri < rcnt; ++ri) {
+                        if (!r.read_f3_le(em.ribbon_points[ri].position) ||
+                            !r.read_f32_le(em.ribbon_points[ri].age) ||
+                            !r.read_f32_le(em.ribbon_points[ri].max_age)) {
+                            return fail("Corrupt DET2 ribbon point");
+                        }
+                    }
+                }
+                if (!r.read_u32_le(eb_cnt) || eb_cnt > kMaxSavePendingEvents || !r.has_at_least(eb_cnt, 33u)) {
+                    return fail("Corrupt DET2 pre_sync_entity_bursts");
+                }
+                ps.pre_sync_entity_bursts.resize(eb_cnt);
+                for (uint32_t i = 0u; i < eb_cnt; ++i) {
+                    if (!r.read_entity_id_le(ps.pre_sync_entity_bursts[i].entity_id) ||
+                        !read_particle_burst_le(r, ps.pre_sync_entity_bursts[i].burst)) {
+                        return fail("Corrupt DET2 pre_sync_entity_burst");
+                    }
+                }
+                if (!r.read_u32_le(nb_cnt) || nb_cnt > kMaxSavePendingEvents || !r.has_at_least(nb_cnt, 21u)) {
+                    return fail("Corrupt DET2 pre_sync_name_bursts");
+                }
+                ps.pre_sync_name_bursts.resize(nb_cnt);
+                for (uint32_t i = 0u; i < nb_cnt; ++i) {
+                    if (!r.read_string_le(ps.pre_sync_name_bursts[i].entity_name) ||
+                        !read_particle_burst_le(r, ps.pre_sync_name_bursts[i].burst)) {
+                        return fail("Corrupt DET2 pre_sync_name_burst");
+                    }
+                }
+                out.particles = std::move(ps);
+            }
+
+            // 7e. Crowd
+            bool has_crowd = false;
+            if (!r.read_bool(has_crowd)) return fail("Corrupt DET2 crowd flag");
+            if (has_crowd) {
+                SaveCrowdState cr{};
+                uint32_t acnt = 0u;
+                if (!r.read_u32_le(cr.max_agents) || cr.max_agents > kMaxSaveCrowdAgents ||
+                    !r.read_u32_le(acnt) || acnt > kMaxSaveCrowdAgents ||
+                    (acnt > 0u && acnt > cr.max_agents) ||
+                    !r.has_at_least(acnt, 167u)) {
+                    return fail("Corrupt DET2 crowd header");
+                }
+                cr.agents.resize(acnt);
+                for (uint32_t i = 0u; i < acnt; ++i) {
+                    auto& ag = cr.agents[i];
+                    uint32_t wcnt = 0u, pcnt = 0u;
+                    if (!r.read_u32_le(ag.handle) ||
+                        (ag.handle != UINT32_MAX && ag.handle >= cr.max_agents) ||
+                        !r.read_entity_id_le(ag.entity_id) ||
+                        !r.read_string_le(ag.entity_name) ||
+                        !r.read_f32_le(ag.radius) ||
+                        !r.read_f32_le(ag.height) ||
+                        !r.read_f32_le(ag.max_speed) ||
+                        !r.read_f32_le(ag.max_acceleration) ||
+                        !r.read_f32_le(ag.avoidance_horizon) ||
+                        !r.read_f32_le(ag.separation_weight) ||
+                        !r.read_f32_le(ag.arrival_tolerance) ||
+                        !r.read_bool(ag.auto_replan) ||
+                        !r.read_u32_le(ag.include_flags) ||
+                        !r.read_u32_le(ag.exclude_flags) ||
+                        !r.read_f3_le(ag.search_extents) ||
+                        !r.read_bool(ag.allow_off_mesh_links) ||
+                        !r.read_bool(ag.allow_partial_path) ||
+                        !r.read_u32_le(ag.max_nodes_expanded) ||
+                        !r.read_u8(ag.state) || ag.state > 4u ||
+                        !r.read_f3_le(ag.position) ||
+                        !r.read_f3_le(ag.velocity) ||
+                        !r.read_f3_le(ag.desired_velocity) ||
+                        !r.read_f3_le(ag.target) ||
+                        !r.read_bool(ag.has_target) ||
+                        !r.read_u64_le(ag.current_poly) ||
+                        !r.read_u32_le(wcnt) || wcnt > kMaxSaveCrowdWaypoints ||
+                        !r.has_at_least(wcnt, 21u)) {
+                        return fail("Corrupt DET2 crowd agent");
+                    }
+                    ag.waypoints.resize(wcnt);
+                    for (uint32_t wi = 0u; wi < wcnt; ++wi) {
+                        if (!r.read_f3_le(ag.waypoints[wi].position) ||
+                            !r.read_u64_le(ag.waypoints[wi].poly_ref) ||
+                            !r.read_u8(ag.waypoints[wi].off_mesh_flags)) {
+                            return fail("Corrupt DET2 crowd waypoint");
+                        }
+                    }
+                    if (!r.read_u32_le(pcnt) || pcnt > kMaxSaveCrowdWaypoints || !r.has_at_least(pcnt, 8u)) {
+                        return fail("Corrupt DET2 crowd corridor");
+                    }
+                    ag.poly_corridor.resize(pcnt);
+                    for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                        if (!r.read_u64_le(ag.poly_corridor[pi])) return fail("Corrupt DET2 crowd poly");
+                    }
+                    if (!r.read_f32_le(ag.path_total_length) ||
+                        !r.read_bool(ag.path_partial) ||
+                        !r.read_bool(ag.path_valid) ||
+                        !r.read_u32_le(ag.waypoint_index) ||
+                        ag.waypoint_index > ag.waypoints.size() ||
+                        !r.read_u64_le(ag.last_nav_version) ||
+                        !r.read_u32_le(ag.replan_count)) {
+                        return fail("Corrupt DET2 crowd path meta");
+                    }
+                }
+                out.crowd = std::move(cr);
+            }
+
+            // 7f. Input buffer
+            bool has_ib = false;
+            if (!r.read_bool(has_ib)) return fail("Corrupt DET2 input_buffer flag");
+            if (has_ib) {
+                SaveInputBufferState ib{};
+                uint32_t ttl_cnt = 0u, ax_cnt = 0u;
+                if (!r.read_f32_le(ib.buffer_window_sec) ||
+                    !r.read_u32_le(ib.held_actions) ||
+                    !r.read_u32_le(ib.pending_pressed) ||
+                    !r.read_u32_le(ib.pending_released) ||
+                    !r.read_u32_le(ib.step_just_pressed) ||
+                    !r.read_u32_le(ib.step_just_released) ||
+                    !r.read_u32_le(ib.buffered_press_active) ||
+                    !r.read_u32_le(ttl_cnt) || ttl_cnt > 64u || !r.has_at_least(ttl_cnt, 4u)) {
+                    return fail("Corrupt DET2 input_buffer header");
+                }
+                ib.buffered_press_ttl.resize(ttl_cnt);
+                for (uint32_t i = 0u; i < ttl_cnt; ++i) {
+                    if (!r.read_f32_le(ib.buffered_press_ttl[i])) return fail("Corrupt DET2 input_buffer ttl");
+                }
+                if (!r.read_u32_le(ax_cnt) || ax_cnt > 64u || !r.has_at_least(ax_cnt, 4u)) {
+                    return fail("Corrupt DET2 input_buffer axes");
+                }
+                ib.axes.resize(ax_cnt);
+                for (uint32_t i = 0u; i < ax_cnt; ++i) {
+                    if (!r.read_f32_le(ib.axes[i])) return fail("Corrupt DET2 input_buffer axis");
+                }
+                if (!r.read_f2_le(ib.mouse_pos) ||
+                    !r.read_u8(ib.held_mouse) ||
+                    !r.read_u8(ib.pending_mouse_pressed) ||
+                    !r.read_u8(ib.pending_mouse_released) ||
+                    !r.read_u8(ib.step_mouse_pressed) ||
+                    !r.read_u8(ib.step_mouse_released)) {
+                    return fail("Corrupt DET2 input_buffer mouse");
+                }
+                auto read_u16_vec = [&](std::vector<uint16_t>& dst) -> bool {
+                    uint32_t cnt = 0u;
+                    if (!r.read_u32_le(cnt) || cnt > 512u || !r.has_at_least(cnt, 2u)) return false;
+                    dst.resize(cnt);
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        if (!r.read_u16_le(dst[i])) return false;
+                    }
+                    return true;
+                };
+                if (!read_u16_vec(ib.held_keys) ||
+                    !read_u16_vec(ib.pending_key_pressed) ||
+                    !read_u16_vec(ib.pending_key_released) ||
+                    !read_u16_vec(ib.step_key_pressed) ||
+                    !read_u16_vec(ib.step_key_released) ||
+                    !r.read_u8(ib.key_mods) ||
+                    !r.read_string_le(ib.pending_text_input) ||
+                    !r.read_string_le(ib.step_text_input)) {
+                    return fail("Corrupt DET2 input_buffer keys/text");
+                }
+                out.input_buffer = std::move(ib);
+            }
+
+            // 7g. AI pending sounds
+            uint32_t snd_cnt = 0u;
+            if (!r.read_u32_le(snd_cnt) || snd_cnt > kMaxSavePendingEvents || !r.has_at_least(snd_cnt, 40u)) {
+                return fail("Corrupt DET2 ai_pending_sounds");
+            }
+            out.ai_pending_sounds.resize(snd_cnt);
+            for (uint32_t i = 0u; i < snd_cnt; ++i) {
+                auto& s = out.ai_pending_sounds[i];
+                if (!r.read_f3_le(s.position) ||
+                    !r.read_f32_le(s.loudness) ||
+                    !r.read_entity_id_le(s.source_id) ||
+                    !r.read_string_le(s.tag) ||
+                    !r.read_u32_le(s.team_id)) {
+                    return fail("Corrupt DET2 ai_pending_sound entry");
+                }
+            }
+
+            // 7h. Script pending events
+            uint32_t ev_cnt = 0u;
+            if (!r.read_u32_le(ev_cnt) || ev_cnt > kMaxSavePendingEvents || !r.has_at_least(ev_cnt, 28u)) {
+                return fail("Corrupt DET2 script_pending_events");
+            }
+            out.script_pending_events.resize(ev_cnt);
+            for (uint32_t i = 0u; i < ev_cnt; ++i) {
+                auto& ev = out.script_pending_events[i];
+                if (!r.read_string_le(ev.event_name) ||
+                    !r.read_entity_id_le(ev.source_id) ||
+                    !r.read_f32_le(ev.float_arg) ||
+                    !r.read_string_le(ev.string_arg)) {
+                    return fail("Corrupt DET2 script_pending_event entry");
+                }
+            }
+
+            // 7i. Plugin states
+            uint32_t pl_cnt = 0u;
+            if (!r.read_u32_le(pl_cnt) || pl_cnt > kMaxSavePluginStates || !r.has_at_least(pl_cnt, 8u)) {
+                return fail("Corrupt DET2 plugin_states");
+            }
+            out.plugin_states.resize(pl_cnt);
+            for (uint32_t i = 0u; i < pl_cnt; ++i) {
+                auto& ps = out.plugin_states[i];
+                uint32_t dlen = 0u;
+                if (!r.read_string_le(ps.plugin_name) ||
+                    !r.read_u32_le(dlen) || dlen > kMaxSaveBlobBytes || !r.has_at_least(dlen, 1u)) {
+                    return fail("Corrupt DET2 plugin_state entry");
+                }
+                ps.data.resize(dlen);
+                if (dlen > 0u && !r.read_bytes(ps.data.data(), dlen)) {
+                    return fail("Truncated DET2 plugin_state bytes");
+                }
+            }
+            continue;
+        }
+        r.pos = saved_pos;
+        break;
     }
 
     if (r.pos != payload.size()) {
@@ -1356,6 +2614,15 @@ JsonValue f3_to_json(Float3 v) {
     arr.push_back(static_cast<double>(canonical_f32(v.x)));
     arr.push_back(static_cast<double>(canonical_f32(v.y)));
     arr.push_back(static_cast<double>(canonical_f32(v.z)));
+    return arr;
+}
+
+JsonValue f4_to_json(Float4 v) {
+    JsonValue arr = JsonValue::make_array();
+    arr.push_back(static_cast<double>(canonical_f32(v.x)));
+    arr.push_back(static_cast<double>(canonical_f32(v.y)));
+    arr.push_back(static_cast<double>(canonical_f32(v.z)));
+    arr.push_back(static_cast<double>(canonical_f32(v.w)));
     return arr;
 }
 
@@ -1554,6 +2821,83 @@ bool json_to_f3(const JsonValue* v, Float3& out) noexcept {
     return json_to_f32(&v->array_val[0], out.x) &&
            json_to_f32(&v->array_val[1], out.y) &&
            json_to_f32(&v->array_val[2], out.z);
+}
+
+bool json_to_f4(const JsonValue* v, Float4& out) noexcept {
+    if (!v || !v->is_array() || v->array_val.size() != 4u) return false;
+    return json_to_f32(&v->array_val[0], out.x) &&
+           json_to_f32(&v->array_val[1], out.y) &&
+           json_to_f32(&v->array_val[2], out.z) &&
+           json_to_f32(&v->array_val[3], out.w);
+}
+
+JsonValue anim_sm_to_json(const SaveAnimSmState& sm) {
+    JsonValue o = JsonValue::make_object();
+    o.set("current_state", sm.current_state);
+    o.set("current_time", static_cast<double>(canonical_f32(sm.current_time)));
+    o.set("in_transition", sm.in_transition);
+    o.set("next_state", sm.next_state);
+    o.set("next_time", static_cast<double>(canonical_f32(sm.next_time)));
+    o.set("transition_duration", static_cast<double>(canonical_f32(sm.transition_duration)));
+    o.set("transition_elapsed", static_cast<double>(canonical_f32(sm.transition_elapsed)));
+    JsonValue jp = JsonValue::make_array();
+    for (const auto& p : sm.params) {
+        JsonValue po = JsonValue::make_object();
+        po.set("name", p.name);
+        po.set("type", static_cast<uint32_t>(p.type));
+        po.set("bool_val", p.bool_val);
+        po.set("float_val", static_cast<double>(canonical_f32(p.float_val)));
+        po.set("trigger_pending", p.trigger_pending);
+        jp.push_back(std::move(po));
+    }
+    o.set("params", std::move(jp));
+    return o;
+}
+
+bool json_to_anim_sm(const JsonValue* v, SaveAnimSmState& sm) {
+    if (!v || !v->is_object()) return false;
+    if (!json_to_u32(v->find("current_state"), sm.current_state) ||
+        !json_to_f32(v->find("current_time"), sm.current_time) ||
+        !json_to_bool(v->find("in_transition"), sm.in_transition) ||
+        !json_to_u32(v->find("next_state"), sm.next_state) ||
+        !json_to_f32(v->find("next_time"), sm.next_time) ||
+        !json_to_f32(v->find("transition_duration"), sm.transition_duration) ||
+        !json_to_f32(v->find("transition_elapsed"), sm.transition_elapsed)) {
+        return false;
+    }
+    if (const JsonValue* jp = v->find("params")) {
+        if (!jp->is_array() || jp->array_val.size() > kMaxSaveAnimParams) return false;
+        sm.params.resize(jp->array_val.size());
+        for (size_t i = 0u; i < jp->array_val.size(); ++i) {
+            const JsonValue& po = jp->array_val[i];
+            uint32_t pt = 0u;
+            if (!po.is_object() ||
+                !json_to_str(po.find("name"), sm.params[i].name) ||
+                !json_to_u32(po.find("type"), pt) || pt > 2u ||
+                !json_to_bool(po.find("bool_val"), sm.params[i].bool_val) ||
+                !json_to_f32(po.find("float_val"), sm.params[i].float_val) ||
+                !json_to_bool(po.find("trigger_pending"), sm.params[i].trigger_pending)) {
+                return false;
+            }
+            sm.params[i].type = static_cast<uint8_t>(pt);
+        }
+    }
+    return true;
+}
+
+JsonValue burst_to_json(const SaveParticleBurst& b) {
+    JsonValue o = JsonValue::make_object();
+    o.set("count", b.count);
+    o.set("has_override_pos", b.has_override_pos);
+    o.set("override_pos", f3_to_json(b.override_pos));
+    return o;
+}
+
+bool json_to_burst(const JsonValue* v, SaveParticleBurst& b) {
+    if (!v || !v->is_object()) return false;
+    return json_to_u32(v->find("count"), b.count) &&
+           json_to_bool(v->find("has_override_pos"), b.has_override_pos) &&
+           json_to_f3(v->find("override_pos"), b.override_pos);
 }
 
 bool json_to_quat(const JsonValue* v, Quat& out) noexcept {
@@ -1914,7 +3258,7 @@ Status validate_save_data(const SaveGameData& data) {
         return fail("Invalid time_scale in save metadata");
     }
     if (!is_finite_d(data.meta.clock_accumulator) ||
-        data.meta.clock_accumulator < 0.0 ||
+        data.meta.clock_accumulator < -1e-4 ||
         data.meta.clock_accumulator > 64.0) {
         return fail("Invalid clock_accumulator in save metadata");
     }
@@ -2060,6 +3404,18 @@ Status validate_save_data(const SaveGameData& data) {
                 !is_finite_f3(cc.velocity) || !is_finite_f3(cc.ground_normal)) {
                 return fail("Invalid CharacterController field");
             }
+            if (cc.has_extended_cc_state) {
+                if (!is_finite_f(cc.controller_vy) || !is_finite_f(cc.yaw) ||
+                    !is_finite_f3(cc.last_ground_pos) || !is_valid_quat(cc.last_ground_rot) ||
+                    cc.prev_triggers.size() > kMaxSavePhysicsPairs) {
+                    return fail("Invalid extended CharacterController field");
+                }
+                for (const auto& tr : cc.prev_triggers) {
+                    if (!is_finite_f3(tr.normal) || !is_finite_f3(tr.point)) {
+                        return fail("Invalid CharacterController trigger overlap");
+                    }
+                }
+            }
         }
         if (ent.skinned_mesh) {
             const auto& sk = *ent.skinned_mesh;
@@ -2069,12 +3425,93 @@ Status validate_save_data(const SaveGameData& data) {
             if (sk.layers.size() > kMaxSaveAnimLayers) {
                 return fail("SkinnedMesh animation layers exceed limit");
             }
+            auto validate_sm = [&](const SaveAnimSmState& sm) -> bool {
+                if (!is_finite_f(sm.current_time) || !is_finite_f(sm.next_time) ||
+                    !is_finite_f(sm.transition_duration) || !is_finite_f(sm.transition_elapsed) ||
+                    sm.params.size() > kMaxSaveAnimParams) {
+                    return false;
+                }
+                for (const auto& p : sm.params) {
+                    if (p.name.size() > kMaxSaveStringBytes || p.type > 2u || !is_finite_f(p.float_val)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             for (const SaveAnimLayerState& lyr : sk.layers) {
                 if (!is_finite_f(lyr.time_sec) || !is_finite_f(lyr.speed) ||
                     !is_finite_f(lyr.weight) || lyr.weight < 0.0f || lyr.weight > 1.0f ||
                     !is_finite_f(lyr.param_1d) || !is_finite_f2(lyr.param_2d) ||
                     !is_finite_f(lyr.blend_phase)) {
                     return fail("Invalid AnimLayer field");
+                }
+                if (lyr.state_machine && !validate_sm(*lyr.state_machine)) {
+                    return fail("Invalid AnimLayer state_machine");
+                }
+            }
+            if (sk.state_machine && !validate_sm(*sk.state_machine)) {
+                return fail("Invalid SkinnedMesh state_machine");
+            }
+            if (sk.anim_graph) {
+                const auto& ag = *sk.anim_graph;
+                if (!is_finite_d(ag.current_time_sec) || !is_finite_d(ag.current_phase) ||
+                    !is_finite_d(ag.next_time_sec) || !is_finite_d(ag.next_phase) ||
+                    !is_finite_d(ag.transition_elapsed) || !is_finite_d(ag.transition_duration) ||
+                    ag.layers.size() > kMaxSaveAnimLayers || ag.params.size() > kMaxSaveAnimParams ||
+                    ag.two_bone_iks.size() > kMaxSaveAnimIks || ag.fabrik_iks.size() > kMaxSaveAnimIks) {
+                    return fail("Invalid AnimGraph state");
+                }
+                for (const auto& l : ag.layers) {
+                    if (!is_finite_d(l.time_sec) || !is_finite_d(l.phase) || !is_finite_f(l.weight)) {
+                        return fail("Invalid AnimGraph layer state");
+                    }
+                }
+                for (const auto& p : ag.params) {
+                    if (!is_finite_f(p.float_val)) return fail("Invalid AnimGraph param");
+                }
+                for (const auto& ik : ag.two_bone_iks) {
+                    if (!is_finite_f3(ik.target_pos) || !is_finite_f3(ik.pole_target) || !is_finite_f(ik.weight)) {
+                        return fail("Invalid AnimGraph TwoBone IK state");
+                    }
+                }
+                for (const auto& ik : ag.fabrik_iks) {
+                    if (!is_finite_f3(ik.target_pos) || !is_finite_f(ik.weight)) {
+                        return fail("Invalid AnimGraph FABRIK IK state");
+                    }
+                }
+            }
+            if (sk.morph_weights.size() > kMaxSaveMorphTargets ||
+                sk.morph_overrides.size() > kMaxSaveMorphTargets ||
+                sk.two_bone_iks.size() > kMaxSaveAnimIks ||
+                sk.fabrik_iks.size() > kMaxSaveAnimIks) {
+                return fail("SkinnedMesh extended arrays exceed limit");
+            }
+            for (float mw : sk.morph_weights) {
+                if (!is_finite_f(mw)) return fail("Non-finite morph_weight");
+            }
+            for (const auto& mo : sk.morph_overrides) {
+                if (!is_finite_f(mo.weight)) return fail("Non-finite morph_override");
+            }
+            if (sk.has_root_motion_state) {
+                if (!is_finite_f3(sk.last_root_motion_pos) || !is_valid_quat(sk.last_root_motion_rot) ||
+                    !is_finite_f3(sk.pending_root_motion_pos) || !is_valid_quat(sk.pending_root_motion_rot)) {
+                    return fail("Invalid SkinnedMesh root_motion state");
+                }
+            }
+            for (const auto& ik : sk.two_bone_iks) {
+                if (!is_finite_f3(ik.target_pos) || !is_finite_f3(ik.pole_target) ||
+                    !is_finite_f(ik.weight) || !is_finite_f(ik.max_extension_ratio)) {
+                    return fail("Invalid entity TwoBone IK state");
+                }
+            }
+            for (const auto& ik : sk.fabrik_iks) {
+                if (ik.chain_joints.size() > 1024u || ik.max_cone_angles_deg.size() > 1024u ||
+                    !is_finite_f3(ik.target_pos) || !is_finite_f(ik.tolerance) ||
+                    !is_finite_f(ik.weight) || !is_finite_f(ik.default_max_cone_angle_deg)) {
+                    return fail("Invalid entity FABRIK IK state");
+                }
+                for (float ca : ik.max_cone_angles_deg) {
+                    if (!is_finite_f(ca)) return fail("Non-finite FABRIK cone angle");
                 }
             }
         }
@@ -2085,6 +3522,9 @@ Status validate_save_data(const SaveGameData& data) {
                 !is_finite_f(au.min_distance) || au.min_distance < 0.0f ||
                 !is_finite_f(au.max_distance) || au.max_distance < au.min_distance) {
                 return fail("Invalid AudioSource field");
+            }
+            if (au.has_extended_audio_state && (!is_finite_d(au.playhead_frame) || au.playhead_frame < 0.0)) {
+                return fail("Invalid AudioSource playhead_frame");
             }
         }
         if (ent.particle_emitter) {
@@ -2123,9 +3563,25 @@ Status validate_save_data(const SaveGameData& data) {
                     return fail("Non-finite Script VM register");
                 }
             }
+            if (sc.has_extended_vm_state) {
+                if (sc.vm_entity_regs.size() > kMaxSaveVmRegs ||
+                    sc.vm_string_regs.size() > kMaxSaveVmRegs ||
+                    sc.vm_dynamic_strings.size() > kMaxSaveVmStrings ||
+                    !is_finite_f(sc.last_event_float)) {
+                    return fail("Invalid extended Script VM state");
+                }
+                for (const std::string& ds : sc.vm_dynamic_strings) {
+                    if (ds.size() > kMaxSaveStringBytes) {
+                        return fail("Script VM dynamic string exceeds limit");
+                    }
+                }
+            }
         }
         if (ent.ai_agent) {
             const auto& ai = *ent.ai_agent;
+            if (ai.has_facing && !is_finite_f3(ai.facing)) {
+                return fail("Non-finite AiAgent facing");
+            }
             if (!is_finite_f(ai.sight_range) || ai.sight_range < 0.0f ||
                 !is_finite_f(ai.fov_deg) || ai.fov_deg <= 0.0f || ai.fov_deg > 360.0f ||
                 !is_finite_f(ai.eye_height) ||
@@ -2273,6 +3729,147 @@ Status validate_save_data(const SaveGameData& data) {
                 !is_finite_f(pt.tangent_impulse_1)) {
                 return fail("Non-finite PhysicsContactPoint in save data");
             }
+        }
+    }
+
+    if (data.physics_active_pairs.size() > kMaxSavePhysicsPairs) {
+        return fail("physics_active_pairs exceeds limit");
+    }
+    for (const auto& ap : data.physics_active_pairs) {
+        if (!is_finite_f3(ap.normal) || !is_finite_f3(ap.point) || !is_finite_f(ap.impulse)) {
+            return fail("Invalid physics_active_pair in save data");
+        }
+    }
+
+    if (data.physics_joints.size() > kMaxSavePhysicsJoints) {
+        return fail("physics_joints exceeds limit");
+    }
+    for (const auto& j : data.physics_joints) {
+        if (j.type > 4u || !is_finite_f3(j.local_anchor_a) || !is_finite_f3(j.local_anchor_b) ||
+            !is_finite_f3(j.local_axis_a) || !is_finite_f3(j.local_axis_b) ||
+            !is_valid_quat(j.reference_rotation) || !is_valid_quat(j.q_ref) ||
+            !is_finite_f(j.desc_rest_length) || !is_finite_f(j.min_distance) || !is_finite_f(j.max_distance) ||
+            !is_finite_f(j.lower_limit) || !is_finite_f(j.upper_limit) ||
+            !is_finite_f(j.motor_target_velocity) || !is_finite_f(j.max_motor_force) ||
+            !is_finite_f(j.compliance) || !is_finite_f(j.damping) || !is_finite_f(j.break_force) ||
+            !is_finite_f(j.rest_length) || !is_finite_f(j.lambda_limit) || !is_finite_f(j.lambda_motor) ||
+            !is_finite_f(j.lambda_lin[0]) || !is_finite_f(j.lambda_lin[1]) || !is_finite_f(j.lambda_lin[2]) ||
+            !is_finite_f(j.lambda_ang[0]) || !is_finite_f(j.lambda_ang[1]) || !is_finite_f(j.lambda_ang[2])) {
+            return fail("Invalid physics_joint in save data");
+        }
+    }
+
+    if (data.particles) {
+        const auto& ps = *data.particles;
+        if (ps.emitters.size() > kMaxSaveParticleEmitters ||
+            ps.pre_sync_entity_bursts.size() > kMaxSavePendingEvents ||
+            ps.pre_sync_name_bursts.size() > kMaxSavePendingEvents) {
+            return fail("Particle snapshot exceeds bounds");
+        }
+        for (const auto& em : ps.emitters) {
+            if (em.entity_name.size() > kMaxSaveStringBytes ||
+                !is_finite_f(em.spawn_accum) || !is_finite_f(em.burst_timer) ||
+                em.parent_cap > kMaxSaveParticlesPerEmitter ||
+                em.sub_slots > 8u ||
+                em.particles.size() > kMaxSaveParticlesPerEmitter ||
+                em.pending_bursts.size() > kMaxSavePendingEvents ||
+                em.ribbon_points.size() > kMaxSaveRibbonPoints) {
+                return fail("Invalid particle emitter snapshot");
+            }
+            const uint64_t expected_slots =
+                static_cast<uint64_t>(em.parent_cap) * (1ULL + static_cast<uint64_t>(em.sub_slots));
+            if (expected_slots > kMaxSaveParticlesPerEmitter ||
+                expected_slots != static_cast<uint64_t>(em.particles.size()) ||
+                (em.parent_cap == 0u ? em.ring_cursor != 0u : em.ring_cursor >= em.parent_cap) ||
+                em.alive_count > em.particles.size()) {
+                return fail("Inconsistent particle emitter layout in save data");
+            }
+            for (const auto& p : em.particles) {
+                if (!is_finite_f4(p.pos_age) || !is_finite_f4(p.vel_lifetime) ||
+                    !is_finite_f4(p.color) || !is_finite_f4(p.size_rot_ang_flags)) {
+                    return fail("Non-finite particle record in save data");
+                }
+            }
+            for (const auto& b : em.pending_bursts) {
+                if (!is_finite_f3(b.override_pos)) return fail("Non-finite particle burst pos");
+            }
+            for (const auto& rp : em.ribbon_points) {
+                if (!is_finite_f3(rp.position) || !is_finite_f(rp.age) || !is_finite_f(rp.max_age)) {
+                    return fail("Non-finite ribbon point");
+                }
+            }
+        }
+    }
+
+    if (data.crowd) {
+        const auto& cr = *data.crowd;
+        if (cr.max_agents > kMaxSaveCrowdAgents ||
+            cr.agents.size() > kMaxSaveCrowdAgents ||
+            (!cr.agents.empty() && cr.agents.size() > cr.max_agents)) {
+            return fail("Crowd snapshot exceeds agent limit");
+        }
+        for (const auto& ag : cr.agents) {
+            if (ag.entity_name.size() > kMaxSaveStringBytes || ag.state > 4u ||
+                (ag.handle != UINT32_MAX && ag.handle >= cr.max_agents) ||
+                !is_finite_f(ag.radius) || !is_finite_f(ag.height) ||
+                !is_finite_f(ag.max_speed) || !is_finite_f(ag.max_acceleration) ||
+                !is_finite_f(ag.avoidance_horizon) || !is_finite_f(ag.separation_weight) ||
+                !is_finite_f(ag.arrival_tolerance) || !is_finite_f3(ag.search_extents) ||
+                !is_finite_f3(ag.position) || !is_finite_f3(ag.velocity) ||
+                !is_finite_f3(ag.desired_velocity) || !is_finite_f3(ag.target) ||
+                !is_finite_f(ag.path_total_length) ||
+                ag.waypoints.size() > kMaxSaveCrowdWaypoints ||
+                ag.poly_corridor.size() > kMaxSaveCrowdWaypoints ||
+                ag.waypoint_index > ag.waypoints.size()) {
+                return fail("Invalid crowd agent snapshot");
+            }
+            for (const auto& wp : ag.waypoints) {
+                if (!is_finite_f3(wp.position)) return fail("Non-finite crowd waypoint");
+            }
+        }
+    }
+
+    if (data.input_buffer) {
+        const auto& ib = *data.input_buffer;
+        if (!is_finite_f(ib.buffer_window_sec) || ib.buffer_window_sec < 0.0f ||
+            !is_finite_f2(ib.mouse_pos) ||
+            ib.buffered_press_ttl.size() > 64u || ib.axes.size() > 64u ||
+            ib.held_keys.size() > 512u || ib.pending_key_pressed.size() > 512u ||
+            ib.pending_key_released.size() > 512u || ib.step_key_pressed.size() > 512u ||
+            ib.step_key_released.size() > 512u ||
+            ib.pending_text_input.size() > kMaxSaveStringBytes ||
+            ib.step_text_input.size() > kMaxSaveStringBytes) {
+            return fail("Invalid input_buffer snapshot");
+        }
+        for (float t : ib.buffered_press_ttl) {
+            if (!is_finite_f(t) || t < 0.0f) return fail("Invalid input_buffer ttl");
+        }
+        for (float ax : ib.axes) {
+            if (!is_finite_f(ax)) return fail("Non-finite input_buffer axis");
+        }
+    }
+
+    if (data.ai_pending_sounds.size() > kMaxSavePendingEvents ||
+        data.script_pending_events.size() > kMaxSavePendingEvents ||
+        data.plugin_states.size() > kMaxSavePluginStates) {
+        return fail("Pending events or plugin states exceed bounds");
+    }
+    for (const auto& s : data.ai_pending_sounds) {
+        if (!is_finite_f3(s.position) || !is_finite_f(s.loudness) || s.tag.size() > kMaxSaveStringBytes) {
+            return fail("Invalid ai_pending_sound in save data");
+        }
+    }
+    for (const auto& ev : data.script_pending_events) {
+        if (!is_finite_f(ev.float_arg) ||
+            ev.event_name.size() > kMaxSaveStringBytes ||
+            ev.string_arg.size() > kMaxSaveStringBytes) {
+            return fail("Invalid script_pending_event in save data");
+        }
+    }
+    for (const auto& ps : data.plugin_states) {
+        if (ps.plugin_name.empty() || ps.plugin_name.size() > kMaxSaveStringBytes ||
+            ps.data.size() > kMaxSaveBlobBytes) {
+            return fail("Invalid plugin_state in save data");
         }
     }
 
@@ -2483,6 +4080,10 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
         jseq.set("camera_backups", std::move(jcams));
         jmeta.set("active_sequence", std::move(jseq));
     }
+    if (data.meta.prefab_spawn_seq != 0ULL) jmeta.set("prefab_spawn_seq", u64_to_json(data.meta.prefab_spawn_seq));
+    if (data.meta.physics_rng_state != 0ULL) jmeta.set("physics_rng_state", u64_to_json(data.meta.physics_rng_state));
+    if (data.meta.ai_rng_state != 0ULL) jmeta.set("ai_rng_state", u64_to_json(data.meta.ai_rng_state));
+    if (data.meta.script_rng_state != 0ULL) jmeta.set("script_rng_state", u64_to_json(data.meta.script_rng_state));
     root.set("meta", std::move(jmeta));
 
     // CustomBag
@@ -2575,6 +4176,24 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jcc.set("hit_ceiling", cc.hit_ceiling);
             jcc.set("hit_wall", cc.hit_wall);
             jcc.set("stepped_up", cc.stepped_up);
+            if (cc.has_extended_cc_state) {
+                jcc.set("has_extended_cc_state", true);
+                jcc.set("controller_vy", static_cast<double>(canonical_f32(cc.controller_vy)));
+                jcc.set("yaw", static_cast<double>(canonical_f32(cc.yaw)));
+                jcc.set("ground_entity_id", cc.ground_entity_id.is_valid() ? cc.ground_entity_id.to_string() : std::string{});
+                jcc.set("last_ground_pos", f3_to_json(cc.last_ground_pos));
+                jcc.set("last_ground_rot", quat_to_json(cc.last_ground_rot));
+                jcc.set("has_last_ground_pose", cc.has_last_ground_pose);
+                JsonValue jtr = JsonValue::make_array();
+                for (const auto& tr : cc.prev_triggers) {
+                    JsonValue to = JsonValue::make_object();
+                    to.set("entity_id", tr.entity_id.is_valid() ? tr.entity_id.to_string() : std::string{});
+                    to.set("normal", f3_to_json(tr.normal));
+                    to.set("point", f3_to_json(tr.point));
+                    jtr.push_back(std::move(to));
+                }
+                jcc.set("prev_triggers", std::move(jtr));
+            }
             je.set("character_controller", std::move(jcc));
         }
         if (ent.skinned_mesh) {
@@ -2599,9 +4218,126 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
                 jl.set("param_1d", static_cast<double>(canonical_f32(lyr.param_1d)));
                 jl.set("param_2d", f2_to_json(lyr.param_2d));
                 jl.set("blend_phase", static_cast<double>(canonical_f32(lyr.blend_phase)));
+                if (lyr.state_machine) {
+                    jl.set("state_machine", anim_sm_to_json(*lyr.state_machine));
+                }
                 jlyrs.push_back(std::move(jl));
             }
             jsk.set("layers", std::move(jlyrs));
+            if (sk.anim_graph) {
+                const auto& ag = *sk.anim_graph;
+                JsonValue jag = JsonValue::make_object();
+                jag.set("current_state", ag.current_state);
+                jag.set("next_state", ag.next_state);
+                jag.set("in_transition", ag.in_transition);
+                jag.set("current_time_sec", canonical_f64(ag.current_time_sec));
+                jag.set("current_phase", canonical_f64(ag.current_phase));
+                jag.set("next_time_sec", canonical_f64(ag.next_time_sec));
+                jag.set("next_phase", canonical_f64(ag.next_phase));
+                jag.set("transition_elapsed", canonical_f64(ag.transition_elapsed));
+                jag.set("transition_duration", canonical_f64(ag.transition_duration));
+                JsonValue jagl = JsonValue::make_array();
+                for (const auto& l : ag.layers) {
+                    JsonValue lo = JsonValue::make_object();
+                    lo.set("time_sec", canonical_f64(l.time_sec));
+                    lo.set("phase", canonical_f64(l.phase));
+                    lo.set("weight", static_cast<double>(canonical_f32(l.weight)));
+                    jagl.push_back(std::move(lo));
+                }
+                jag.set("layers", std::move(jagl));
+                JsonValue jagp = JsonValue::make_array();
+                for (const auto& p : ag.params) {
+                    JsonValue po = JsonValue::make_object();
+                    po.set("float_val", static_cast<double>(canonical_f32(p.float_val)));
+                    po.set("int_val", static_cast<double>(p.int_val));
+                    po.set("bool_val", p.bool_val);
+                    po.set("trigger_pending", p.trigger_pending);
+                    jagp.push_back(std::move(po));
+                }
+                jag.set("params", std::move(jagp));
+                JsonValue jagtb = JsonValue::make_array();
+                for (const auto& ik : ag.two_bone_iks) {
+                    JsonValue io = JsonValue::make_object();
+                    io.set("target_pos", f3_to_json(ik.target_pos));
+                    io.set("pole_target", f3_to_json(ik.pole_target));
+                    io.set("has_pole_target", ik.has_pole_target);
+                    io.set("weight", static_cast<double>(canonical_f32(ik.weight)));
+                    jagtb.push_back(std::move(io));
+                }
+                jag.set("two_bone_iks", std::move(jagtb));
+                JsonValue jagfb = JsonValue::make_array();
+                for (const auto& ik : ag.fabrik_iks) {
+                    JsonValue io = JsonValue::make_object();
+                    io.set("target_pos", f3_to_json(ik.target_pos));
+                    io.set("weight", static_cast<double>(canonical_f32(ik.weight)));
+                    jagfb.push_back(std::move(io));
+                }
+                jag.set("fabrik_iks", std::move(jagfb));
+                jsk.set("anim_graph", std::move(jag));
+            }
+            if (sk.state_machine) {
+                jsk.set("state_machine", anim_sm_to_json(*sk.state_machine));
+            }
+            if (sk.use_state_machine) {
+                jsk.set("use_state_machine", true);
+            }
+            if (!sk.morph_weights.empty()) {
+                JsonValue jmw = JsonValue::make_array();
+                for (float mw : sk.morph_weights) jmw.push_back(static_cast<double>(canonical_f32(mw)));
+                jsk.set("morph_weights", std::move(jmw));
+            }
+            if (!sk.morph_overrides.empty()) {
+                JsonValue jmo = JsonValue::make_array();
+                for (const auto& mo : sk.morph_overrides) {
+                    JsonValue o = JsonValue::make_object();
+                    o.set("target_index", mo.target_index);
+                    o.set("weight", static_cast<double>(canonical_f32(mo.weight)));
+                    jmo.push_back(std::move(o));
+                }
+                jsk.set("morph_overrides", std::move(jmo));
+            }
+            if (sk.has_root_motion_state) {
+                jsk.set("has_root_motion_state", true);
+                jsk.set("last_root_motion_pos", f3_to_json(sk.last_root_motion_pos));
+                jsk.set("last_root_motion_rot", quat_to_json(sk.last_root_motion_rot));
+                jsk.set("pending_root_motion_pos", f3_to_json(sk.pending_root_motion_pos));
+                jsk.set("pending_root_motion_rot", quat_to_json(sk.pending_root_motion_rot));
+            }
+            if (!sk.two_bone_iks.empty()) {
+                JsonValue jtb = JsonValue::make_array();
+                for (const auto& ik : sk.two_bone_iks) {
+                    JsonValue o = JsonValue::make_object();
+                    o.set("root_joint", ik.root_joint);
+                    o.set("mid_joint", ik.mid_joint);
+                    o.set("end_joint", ik.end_joint);
+                    o.set("target_pos", f3_to_json(ik.target_pos));
+                    o.set("pole_target", f3_to_json(ik.pole_target));
+                    o.set("use_pole_target", ik.use_pole_target);
+                    o.set("weight", static_cast<double>(canonical_f32(ik.weight)));
+                    o.set("max_extension_ratio", static_cast<double>(canonical_f32(ik.max_extension_ratio)));
+                    jtb.push_back(std::move(o));
+                }
+                jsk.set("two_bone_iks", std::move(jtb));
+            }
+            if (!sk.fabrik_iks.empty()) {
+                JsonValue jfb = JsonValue::make_array();
+                for (const auto& ik : sk.fabrik_iks) {
+                    JsonValue o = JsonValue::make_object();
+                    JsonValue jc = JsonValue::make_array();
+                    for (uint32_t j : ik.chain_joints) jc.push_back(j);
+                    o.set("chain_joints", std::move(jc));
+                    o.set("target_pos", f3_to_json(ik.target_pos));
+                    o.set("tolerance", static_cast<double>(canonical_f32(ik.tolerance)));
+                    o.set("max_iterations", ik.max_iterations);
+                    o.set("weight", static_cast<double>(canonical_f32(ik.weight)));
+                    JsonValue jca = JsonValue::make_array();
+                    for (float a : ik.max_cone_angles_deg) jca.push_back(static_cast<double>(canonical_f32(a)));
+                    o.set("max_cone_angles_deg", std::move(jca));
+                    o.set("default_max_cone_angle_deg", static_cast<double>(canonical_f32(ik.default_max_cone_angle_deg)));
+                    jfb.push_back(std::move(o));
+                }
+                jsk.set("fabrik_iks", std::move(jfb));
+            }
             je.set("skinned_mesh", std::move(jsk));
         }
         if (ent.audio_source) {
@@ -2616,6 +4352,11 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jau.set("spatial", au.spatial);
             jau.set("playing", au.playing);
             jau.set("streamed", au.streamed);
+            if (au.has_extended_audio_state) {
+                jau.set("has_extended_audio_state", true);
+                jau.set("playhead_frame", canonical_f64(au.playhead_frame));
+                jau.set("logical_active", au.logical_active);
+            }
             je.set("audio_source", std::move(jau));
         }
         if (ent.particle_emitter) {
@@ -2665,11 +4406,33 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             }
             jsc.set("vm_registers", std::move(jregs));
             jsc.set("native_state_hex", bytes_to_hex(sc.native_state));
+            if (sc.has_extended_vm_state) {
+                jsc.set("has_extended_vm_state", true);
+                JsonValue jer = JsonValue::make_array();
+                for (const auto& eid : sc.vm_entity_regs) jer.push_back(eid.is_valid() ? eid.to_string() : std::string{});
+                jsc.set("vm_entity_regs", std::move(jer));
+                JsonValue jsr = JsonValue::make_array();
+                for (uint32_t sr : sc.vm_string_regs) jsr.push_back(sr);
+                jsc.set("vm_string_regs", std::move(jsr));
+                JsonValue jds = JsonValue::make_array();
+                for (const std::string& ds : sc.vm_dynamic_strings) jds.push_back(ds);
+                jsc.set("vm_dynamic_strings", std::move(jds));
+                jsc.set("last_event_entity", sc.last_event_entity.is_valid() ? sc.last_event_entity.to_string() : std::string{});
+                jsc.set("last_event_float", static_cast<double>(canonical_f32(sc.last_event_float)));
+                jsc.set("last_event_str_idx", sc.last_event_str_idx);
+                jsc.set("paused_pc", sc.paused_pc);
+                jsc.set("paused_node_id", sc.paused_node_id);
+                jsc.set("is_paused", sc.is_paused);
+            }
             je.set("script", std::move(jsc));
         }
         if (ent.ai_agent) {
             const auto& ai = *ent.ai_agent;
             JsonValue jai = JsonValue::make_object();
+            if (ai.has_facing) {
+                jai.set("has_facing", true);
+                jai.set("facing", f3_to_json(ai.facing));
+            }
             jai.set("bt_asset_id", u64_to_json(ai.bt_asset_id));
             jai.set("sight_range", static_cast<double>(canonical_f32(ai.sight_range)));
             jai.set("fov_deg", static_cast<double>(canonical_f32(ai.fov_deg)));
@@ -2842,6 +4605,247 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
     }
     root.set("physics_manifolds", std::move(jman));
 
+    // Extended DET2 top-level sections
+    if (!data.physics_active_pairs.empty()) {
+        JsonValue jap = JsonValue::make_array();
+        for (const auto& ap : data.physics_active_pairs) {
+            JsonValue o = JsonValue::make_object();
+            o.set("entity_a", ap.entity_a.is_valid() ? ap.entity_a.to_string() : std::string{});
+            o.set("entity_b", ap.entity_b.is_valid() ? ap.entity_b.to_string() : std::string{});
+            o.set("normal", f3_to_json(ap.normal));
+            o.set("point", f3_to_json(ap.point));
+            o.set("impulse", static_cast<double>(canonical_f32(ap.impulse)));
+            o.set("is_trigger", ap.is_trigger);
+            jap.push_back(std::move(o));
+        }
+        root.set("physics_active_pairs", std::move(jap));
+    }
+    if (!data.physics_joints.empty()) {
+        JsonValue jj = JsonValue::make_array();
+        for (const auto& j : data.physics_joints) {
+            JsonValue o = JsonValue::make_object();
+            o.set("type", static_cast<uint32_t>(j.type));
+            o.set("entity_a", j.entity_a.is_valid() ? j.entity_a.to_string() : std::string{});
+            o.set("entity_b", j.entity_b.is_valid() ? j.entity_b.to_string() : std::string{});
+            o.set("local_anchor_a", f3_to_json(j.local_anchor_a));
+            o.set("local_anchor_b", f3_to_json(j.local_anchor_b));
+            o.set("local_axis_a", f3_to_json(j.local_axis_a));
+            o.set("local_axis_b", f3_to_json(j.local_axis_b));
+            o.set("reference_rotation", quat_to_json(j.reference_rotation));
+            o.set("use_current_relative_rotation", j.use_current_relative_rotation);
+            o.set("desc_rest_length", static_cast<double>(canonical_f32(j.desc_rest_length)));
+            o.set("min_distance", static_cast<double>(canonical_f32(j.min_distance)));
+            o.set("max_distance", static_cast<double>(canonical_f32(j.max_distance)));
+            o.set("enable_limits", j.enable_limits);
+            o.set("lower_limit", static_cast<double>(canonical_f32(j.lower_limit)));
+            o.set("upper_limit", static_cast<double>(canonical_f32(j.upper_limit)));
+            o.set("enable_motor", j.enable_motor);
+            o.set("motor_target_velocity", static_cast<double>(canonical_f32(j.motor_target_velocity)));
+            o.set("max_motor_force", static_cast<double>(canonical_f32(j.max_motor_force)));
+            o.set("compliance", static_cast<double>(canonical_f32(j.compliance)));
+            o.set("damping", static_cast<double>(canonical_f32(j.damping)));
+            o.set("break_force", static_cast<double>(canonical_f32(j.break_force)));
+            o.set("collide_connected", j.collide_connected);
+            o.set("q_ref", quat_to_json(j.q_ref));
+            o.set("rest_length", static_cast<double>(canonical_f32(j.rest_length)));
+            o.set("broken", j.broken);
+            o.set("lambda_lin", f3_to_json(Float3{j.lambda_lin[0], j.lambda_lin[1], j.lambda_lin[2]}));
+            o.set("lambda_ang", f3_to_json(Float3{j.lambda_ang[0], j.lambda_ang[1], j.lambda_ang[2]}));
+            o.set("lambda_limit", static_cast<double>(canonical_f32(j.lambda_limit)));
+            o.set("lambda_motor", static_cast<double>(canonical_f32(j.lambda_motor)));
+            jj.push_back(std::move(o));
+        }
+        root.set("physics_joints", std::move(jj));
+    }
+    if (data.particles) {
+        const auto& ps = *data.particles;
+        JsonValue jps = JsonValue::make_object();
+        jps.set("session_rng_seed", u64_to_json(ps.session_rng_seed));
+        JsonValue jem = JsonValue::make_array();
+        for (const auto& em : ps.emitters) {
+            JsonValue o = JsonValue::make_object();
+            o.set("entity_id", em.entity_id.is_valid() ? em.entity_id.to_string() : std::string{});
+            o.set("entity_name", em.entity_name);
+            o.set("parent_cap", em.parent_cap);
+            o.set("sub_slots", em.sub_slots);
+            o.set("ring_cursor", em.ring_cursor);
+            o.set("tick_index", em.tick_index);
+            o.set("spawn_accum", static_cast<double>(canonical_f32(em.spawn_accum)));
+            o.set("burst_timer", static_cast<double>(canonical_f32(em.burst_timer)));
+            o.set("initial_burst_done", em.initial_burst_done);
+            o.set("total_spawned", u64_to_json(em.total_spawned));
+            o.set("sub_emits", u64_to_json(em.sub_emits));
+            o.set("alive_count", em.alive_count);
+            JsonValue jp = JsonValue::make_array();
+            for (const auto& p : em.particles) {
+                JsonValue po = JsonValue::make_object();
+                po.set("pos_age", f4_to_json(p.pos_age));
+                po.set("vel_lifetime", f4_to_json(p.vel_lifetime));
+                po.set("color", f4_to_json(p.color));
+                po.set("size_rot_ang_flags", f4_to_json(p.size_rot_ang_flags));
+                jp.push_back(std::move(po));
+            }
+            o.set("particles", std::move(jp));
+            JsonValue jb = JsonValue::make_array();
+            for (const auto& b : em.pending_bursts) jb.push_back(burst_to_json(b));
+            o.set("pending_bursts", std::move(jb));
+            JsonValue jr = JsonValue::make_array();
+            for (const auto& rp : em.ribbon_points) {
+                JsonValue ro = JsonValue::make_object();
+                ro.set("position", f3_to_json(rp.position));
+                ro.set("age", static_cast<double>(canonical_f32(rp.age)));
+                ro.set("max_age", static_cast<double>(canonical_f32(rp.max_age)));
+                jr.push_back(std::move(ro));
+            }
+            o.set("ribbon_points", std::move(jr));
+            jem.push_back(std::move(o));
+        }
+        jps.set("emitters", std::move(jem));
+        JsonValue jeb = JsonValue::make_array();
+        for (const auto& eb : ps.pre_sync_entity_bursts) {
+            JsonValue o = JsonValue::make_object();
+            o.set("entity_id", eb.entity_id.is_valid() ? eb.entity_id.to_string() : std::string{});
+            o.set("burst", burst_to_json(eb.burst));
+            jeb.push_back(std::move(o));
+        }
+        jps.set("pre_sync_entity_bursts", std::move(jeb));
+        JsonValue jnb = JsonValue::make_array();
+        for (const auto& nb : ps.pre_sync_name_bursts) {
+            JsonValue o = JsonValue::make_object();
+            o.set("entity_name", nb.entity_name);
+            o.set("burst", burst_to_json(nb.burst));
+            jnb.push_back(std::move(o));
+        }
+        jps.set("pre_sync_name_bursts", std::move(jnb));
+        root.set("particles", std::move(jps));
+    }
+    if (data.crowd) {
+        const auto& cr = *data.crowd;
+        JsonValue jcr = JsonValue::make_object();
+        jcr.set("max_agents", cr.max_agents);
+        JsonValue jag = JsonValue::make_array();
+        for (const auto& ag : cr.agents) {
+            JsonValue o = JsonValue::make_object();
+            o.set("handle", ag.handle);
+            o.set("entity_id", ag.entity_id.is_valid() ? ag.entity_id.to_string() : std::string{});
+            o.set("entity_name", ag.entity_name);
+            o.set("radius", static_cast<double>(canonical_f32(ag.radius)));
+            o.set("height", static_cast<double>(canonical_f32(ag.height)));
+            o.set("max_speed", static_cast<double>(canonical_f32(ag.max_speed)));
+            o.set("max_acceleration", static_cast<double>(canonical_f32(ag.max_acceleration)));
+            o.set("avoidance_horizon", static_cast<double>(canonical_f32(ag.avoidance_horizon)));
+            o.set("separation_weight", static_cast<double>(canonical_f32(ag.separation_weight)));
+            o.set("arrival_tolerance", static_cast<double>(canonical_f32(ag.arrival_tolerance)));
+            o.set("auto_replan", ag.auto_replan);
+            o.set("include_flags", ag.include_flags);
+            o.set("exclude_flags", ag.exclude_flags);
+            o.set("search_extents", f3_to_json(ag.search_extents));
+            o.set("allow_off_mesh_links", ag.allow_off_mesh_links);
+            o.set("allow_partial_path", ag.allow_partial_path);
+            o.set("max_nodes_expanded", ag.max_nodes_expanded);
+            o.set("state", static_cast<uint32_t>(ag.state));
+            o.set("position", f3_to_json(ag.position));
+            o.set("velocity", f3_to_json(ag.velocity));
+            o.set("desired_velocity", f3_to_json(ag.desired_velocity));
+            o.set("target", f3_to_json(ag.target));
+            o.set("has_target", ag.has_target);
+            o.set("current_poly", u64_to_json(ag.current_poly));
+            JsonValue jwp = JsonValue::make_array();
+            for (const auto& wp : ag.waypoints) {
+                JsonValue wo = JsonValue::make_object();
+                wo.set("position", f3_to_json(wp.position));
+                wo.set("poly_ref", u64_to_json(wp.poly_ref));
+                wo.set("off_mesh_flags", static_cast<uint64_t>(wp.off_mesh_flags));
+                jwp.push_back(std::move(wo));
+            }
+            o.set("waypoints", std::move(jwp));
+            JsonValue jpc = JsonValue::make_array();
+            for (uint64_t pr : ag.poly_corridor) jpc.push_back(u64_to_json(pr));
+            o.set("poly_corridor", std::move(jpc));
+            o.set("path_total_length", static_cast<double>(canonical_f32(ag.path_total_length)));
+            o.set("path_partial", ag.path_partial);
+            o.set("path_valid", ag.path_valid);
+            o.set("waypoint_index", ag.waypoint_index);
+            o.set("last_nav_version", u64_to_json(ag.last_nav_version));
+            o.set("replan_count", ag.replan_count);
+            jag.push_back(std::move(o));
+        }
+        jcr.set("agents", std::move(jag));
+        root.set("crowd", std::move(jcr));
+    }
+    if (data.input_buffer) {
+        const auto& ib = *data.input_buffer;
+        JsonValue jib = JsonValue::make_object();
+        jib.set("buffer_window_sec", static_cast<double>(canonical_f32(ib.buffer_window_sec)));
+        jib.set("held_actions", ib.held_actions);
+        jib.set("pending_pressed", ib.pending_pressed);
+        jib.set("pending_released", ib.pending_released);
+        jib.set("step_just_pressed", ib.step_just_pressed);
+        jib.set("step_just_released", ib.step_just_released);
+        jib.set("buffered_press_active", ib.buffered_press_active);
+        JsonValue jttl = JsonValue::make_array();
+        for (float t : ib.buffered_press_ttl) jttl.push_back(static_cast<double>(canonical_f32(t)));
+        jib.set("buffered_press_ttl", std::move(jttl));
+        JsonValue jax = JsonValue::make_array();
+        for (float a : ib.axes) jax.push_back(static_cast<double>(canonical_f32(a)));
+        jib.set("axes", std::move(jax));
+        jib.set("mouse_pos", f2_to_json(ib.mouse_pos));
+        jib.set("held_mouse", static_cast<uint32_t>(ib.held_mouse));
+        jib.set("pending_mouse_pressed", static_cast<uint32_t>(ib.pending_mouse_pressed));
+        jib.set("pending_mouse_released", static_cast<uint32_t>(ib.pending_mouse_released));
+        jib.set("step_mouse_pressed", static_cast<uint32_t>(ib.step_mouse_pressed));
+        jib.set("step_mouse_released", static_cast<uint32_t>(ib.step_mouse_released));
+        auto u16_arr = [](const std::vector<uint16_t>& v) {
+            JsonValue a = JsonValue::make_array();
+            for (uint16_t x : v) a.push_back(static_cast<uint32_t>(x));
+            return a;
+        };
+        jib.set("held_keys", u16_arr(ib.held_keys));
+        jib.set("pending_key_pressed", u16_arr(ib.pending_key_pressed));
+        jib.set("pending_key_released", u16_arr(ib.pending_key_released));
+        jib.set("step_key_pressed", u16_arr(ib.step_key_pressed));
+        jib.set("step_key_released", u16_arr(ib.step_key_released));
+        jib.set("key_mods", static_cast<uint32_t>(ib.key_mods));
+        jib.set("pending_text_input", ib.pending_text_input);
+        jib.set("step_text_input", ib.step_text_input);
+        root.set("input_buffer", std::move(jib));
+    }
+    if (!data.ai_pending_sounds.empty()) {
+        JsonValue jsnd = JsonValue::make_array();
+        for (const auto& s : data.ai_pending_sounds) {
+            JsonValue o = JsonValue::make_object();
+            o.set("position", f3_to_json(s.position));
+            o.set("loudness", static_cast<double>(canonical_f32(s.loudness)));
+            o.set("source_id", s.source_id.is_valid() ? s.source_id.to_string() : std::string{});
+            o.set("tag", s.tag);
+            o.set("team_id", s.team_id);
+            jsnd.push_back(std::move(o));
+        }
+        root.set("ai_pending_sounds", std::move(jsnd));
+    }
+    if (!data.script_pending_events.empty()) {
+        JsonValue jev = JsonValue::make_array();
+        for (const auto& ev : data.script_pending_events) {
+            JsonValue o = JsonValue::make_object();
+            o.set("event_name", ev.event_name);
+            o.set("source_id", ev.source_id.is_valid() ? ev.source_id.to_string() : std::string{});
+            o.set("float_arg", static_cast<double>(canonical_f32(ev.float_arg)));
+            o.set("string_arg", ev.string_arg);
+            jev.push_back(std::move(o));
+        }
+        root.set("script_pending_events", std::move(jev));
+    }
+    if (!data.plugin_states.empty()) {
+        JsonValue jpl = JsonValue::make_array();
+        for (const auto& ps : data.plugin_states) {
+            JsonValue o = JsonValue::make_object();
+            o.set("plugin_name", ps.plugin_name);
+            o.set("data_hex", bytes_to_hex(ps.data));
+            jpl.push_back(std::move(o));
+        }
+        root.set("plugin_states", std::move(jpl));
+    }
+
     if (out_final_header) {
         *out_final_header = hdr;
     }
@@ -2980,6 +4984,18 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
         }
         out.meta.active_sequence = std::move(sq);
     }
+    if (const JsonValue* v = jmeta->find("prefab_spawn_seq")) {
+        if (!json_to_u64(v, out.meta.prefab_spawn_seq)) return fail("Invalid prefab_spawn_seq in JSON save");
+    }
+    if (const JsonValue* v = jmeta->find("physics_rng_state")) {
+        if (!json_to_u64(v, out.meta.physics_rng_state)) return fail("Invalid physics_rng_state in JSON save");
+    }
+    if (const JsonValue* v = jmeta->find("ai_rng_state")) {
+        if (!json_to_u64(v, out.meta.ai_rng_state)) return fail("Invalid ai_rng_state in JSON save");
+    }
+    if (const JsonValue* v = jmeta->find("script_rng_state")) {
+        if (!json_to_u64(v, out.meta.script_rng_state)) return fail("Invalid script_rng_state in JSON save");
+    }
 
     // CustomBag
     const JsonValue* jbag = root.find("custom_bag");
@@ -3104,7 +5120,35 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                 !json_to_bool(jcc->find("stepped_up"), cc.stepped_up)) {
                 return fail("Invalid fields in JSON character_controller");
             }
-            ent.character_controller = cc;
+            if (const JsonValue* v = jcc->find("has_extended_cc_state")) {
+                if (!json_to_bool(v, cc.has_extended_cc_state)) return fail("Invalid JSON CC has_extended_cc_state");
+            }
+            if (cc.has_extended_cc_state) {
+                if (!json_to_f32(jcc->find("controller_vy"), cc.controller_vy) ||
+                    !json_to_f32(jcc->find("yaw"), cc.yaw) ||
+                    !json_to_entity_id(jcc->find("ground_entity_id"), cc.ground_entity_id, true) ||
+                    !json_to_f3(jcc->find("last_ground_pos"), cc.last_ground_pos) ||
+                    !json_to_quat(jcc->find("last_ground_rot"), cc.last_ground_rot) ||
+                    !json_to_bool(jcc->find("has_last_ground_pose"), cc.has_last_ground_pose)) {
+                    return fail("Invalid extended fields in JSON character_controller");
+                }
+                if (const JsonValue* jtr = jcc->find("prev_triggers")) {
+                    if (!jtr->is_array() || jtr->array_val.size() > kMaxSavePhysicsPairs) {
+                        return fail("Invalid JSON CC prev_triggers");
+                    }
+                    cc.prev_triggers.resize(jtr->array_val.size());
+                    for (size_t i = 0u; i < jtr->array_val.size(); ++i) {
+                        const JsonValue& to = jtr->array_val[i];
+                        if (!to.is_object() ||
+                            !json_to_entity_id(to.find("entity_id"), cc.prev_triggers[i].entity_id, true) ||
+                            !json_to_f3(to.find("normal"), cc.prev_triggers[i].normal) ||
+                            !json_to_f3(to.find("point"), cc.prev_triggers[i].point)) {
+                            return fail("Invalid JSON CC prev_trigger entry");
+                        }
+                    }
+                }
+            }
+            ent.character_controller = std::move(cc);
         }
         if (const JsonValue* jsk = je.find("skinned_mesh")) {
             if (!jsk->is_object()) return fail("Invalid JSON skinned_mesh");
@@ -3137,7 +5181,165 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                         !json_to_f32(jl.find("blend_phase"), lyr.blend_phase)) {
                         return fail("Invalid fields in JSON AnimLayer");
                     }
-                    sk.layers.push_back(lyr);
+                    if (const JsonValue* jlsm = jl.find("state_machine")) {
+                        SaveAnimSmState lsm{};
+                        if (!json_to_anim_sm(jlsm, lsm)) return fail("Invalid JSON AnimLayer state_machine");
+                        lyr.state_machine = std::move(lsm);
+                    }
+                    sk.layers.push_back(std::move(lyr));
+                }
+            }
+            if (const JsonValue* jag = jsk->find("anim_graph")) {
+                if (!jag->is_object()) return fail("Invalid JSON anim_graph");
+                SaveAnimGraphState ag{};
+                if (!json_to_u32(jag->find("current_state"), ag.current_state) ||
+                    !json_to_u32(jag->find("next_state"), ag.next_state) ||
+                    !json_to_bool(jag->find("in_transition"), ag.in_transition) ||
+                    !json_to_f64(jag->find("current_time_sec"), ag.current_time_sec) ||
+                    !json_to_f64(jag->find("current_phase"), ag.current_phase) ||
+                    !json_to_f64(jag->find("next_time_sec"), ag.next_time_sec) ||
+                    !json_to_f64(jag->find("next_phase"), ag.next_phase) ||
+                    !json_to_f64(jag->find("transition_elapsed"), ag.transition_elapsed) ||
+                    !json_to_f64(jag->find("transition_duration"), ag.transition_duration)) {
+                    return fail("Invalid JSON anim_graph fields");
+                }
+                if (const JsonValue* jagl = jag->find("layers")) {
+                    if (!jagl->is_array() || jagl->array_val.size() > kMaxSaveAnimLayers) return fail("Invalid JSON ag.layers");
+                    ag.layers.resize(jagl->array_val.size());
+                    for (size_t i = 0u; i < jagl->array_val.size(); ++i) {
+                        const JsonValue& lo = jagl->array_val[i];
+                        if (!lo.is_object() ||
+                            !json_to_f64(lo.find("time_sec"), ag.layers[i].time_sec) ||
+                            !json_to_f64(lo.find("phase"), ag.layers[i].phase) ||
+                            !json_to_f32(lo.find("weight"), ag.layers[i].weight)) {
+                            return fail("Invalid JSON ag.layer");
+                        }
+                    }
+                }
+                if (const JsonValue* jagp = jag->find("params")) {
+                    if (!jagp->is_array() || jagp->array_val.size() > kMaxSaveAnimParams) return fail("Invalid JSON ag.params");
+                    ag.params.resize(jagp->array_val.size());
+                    for (size_t i = 0u; i < jagp->array_val.size(); ++i) {
+                        const JsonValue& po = jagp->array_val[i];
+                        if (!po.is_object() ||
+                            !json_to_f32(po.find("float_val"), ag.params[i].float_val) ||
+                            !json_to_i32(po.find("int_val"), ag.params[i].int_val) ||
+                            !json_to_bool(po.find("bool_val"), ag.params[i].bool_val) ||
+                            !json_to_bool(po.find("trigger_pending"), ag.params[i].trigger_pending)) {
+                            return fail("Invalid JSON ag.param");
+                        }
+                    }
+                }
+                if (const JsonValue* jagtb = jag->find("two_bone_iks")) {
+                    if (!jagtb->is_array() || jagtb->array_val.size() > kMaxSaveAnimIks) return fail("Invalid JSON ag.two_bone_iks");
+                    ag.two_bone_iks.resize(jagtb->array_val.size());
+                    for (size_t i = 0u; i < jagtb->array_val.size(); ++i) {
+                        const JsonValue& io = jagtb->array_val[i];
+                        if (!io.is_object() ||
+                            !json_to_f3(io.find("target_pos"), ag.two_bone_iks[i].target_pos) ||
+                            !json_to_f3(io.find("pole_target"), ag.two_bone_iks[i].pole_target) ||
+                            !json_to_bool(io.find("has_pole_target"), ag.two_bone_iks[i].has_pole_target) ||
+                            !json_to_f32(io.find("weight"), ag.two_bone_iks[i].weight)) {
+                            return fail("Invalid JSON ag.two_bone_ik");
+                        }
+                    }
+                }
+                if (const JsonValue* jagfb = jag->find("fabrik_iks")) {
+                    if (!jagfb->is_array() || jagfb->array_val.size() > kMaxSaveAnimIks) return fail("Invalid JSON ag.fabrik_iks");
+                    ag.fabrik_iks.resize(jagfb->array_val.size());
+                    for (size_t i = 0u; i < jagfb->array_val.size(); ++i) {
+                        const JsonValue& io = jagfb->array_val[i];
+                        if (!io.is_object() ||
+                            !json_to_f3(io.find("target_pos"), ag.fabrik_iks[i].target_pos) ||
+                            !json_to_f32(io.find("weight"), ag.fabrik_iks[i].weight)) {
+                            return fail("Invalid JSON ag.fabrik_ik");
+                        }
+                    }
+                }
+                sk.anim_graph = std::move(ag);
+            }
+            if (const JsonValue* jsm = jsk->find("state_machine")) {
+                SaveAnimSmState sm{};
+                if (!json_to_anim_sm(jsm, sm)) return fail("Invalid JSON skinned_mesh.state_machine");
+                sk.state_machine = std::move(sm);
+            }
+            if (const JsonValue* v = jsk->find("use_state_machine")) {
+                if (!json_to_bool(v, sk.use_state_machine)) return fail("Invalid JSON use_state_machine");
+            }
+            if (const JsonValue* jmw = jsk->find("morph_weights")) {
+                if (!jmw->is_array() || jmw->array_val.size() > kMaxSaveMorphTargets) return fail("Invalid JSON morph_weights");
+                sk.morph_weights.resize(jmw->array_val.size());
+                for (size_t i = 0u; i < jmw->array_val.size(); ++i) {
+                    if (!json_to_f32(&jmw->array_val[i], sk.morph_weights[i])) return fail("Invalid JSON morph_weight");
+                }
+            }
+            if (const JsonValue* jmo = jsk->find("morph_overrides")) {
+                if (!jmo->is_array() || jmo->array_val.size() > kMaxSaveMorphTargets) return fail("Invalid JSON morph_overrides");
+                sk.morph_overrides.resize(jmo->array_val.size());
+                for (size_t i = 0u; i < jmo->array_val.size(); ++i) {
+                    const JsonValue& o = jmo->array_val[i];
+                    if (!o.is_object() ||
+                        !json_to_u32(o.find("target_index"), sk.morph_overrides[i].target_index) ||
+                        !json_to_f32(o.find("weight"), sk.morph_overrides[i].weight)) {
+                        return fail("Invalid JSON morph_override");
+                    }
+                }
+            }
+            if (const JsonValue* v = jsk->find("has_root_motion_state")) {
+                if (!json_to_bool(v, sk.has_root_motion_state)) return fail("Invalid JSON has_root_motion_state");
+            }
+            if (sk.has_root_motion_state) {
+                if (!json_to_f3(jsk->find("last_root_motion_pos"), sk.last_root_motion_pos) ||
+                    !json_to_quat(jsk->find("last_root_motion_rot"), sk.last_root_motion_rot) ||
+                    !json_to_f3(jsk->find("pending_root_motion_pos"), sk.pending_root_motion_pos) ||
+                    !json_to_quat(jsk->find("pending_root_motion_rot"), sk.pending_root_motion_rot)) {
+                    return fail("Invalid JSON root_motion_state");
+                }
+            }
+            if (const JsonValue* jtb = jsk->find("two_bone_iks")) {
+                if (!jtb->is_array() || jtb->array_val.size() > kMaxSaveAnimIks) return fail("Invalid JSON two_bone_iks");
+                sk.two_bone_iks.resize(jtb->array_val.size());
+                for (size_t i = 0u; i < jtb->array_val.size(); ++i) {
+                    const JsonValue& o = jtb->array_val[i];
+                    auto& ik = sk.two_bone_iks[i];
+                    if (!o.is_object() ||
+                        !json_to_u32(o.find("root_joint"), ik.root_joint) ||
+                        !json_to_u32(o.find("mid_joint"), ik.mid_joint) ||
+                        !json_to_u32(o.find("end_joint"), ik.end_joint) ||
+                        !json_to_f3(o.find("target_pos"), ik.target_pos) ||
+                        !json_to_f3(o.find("pole_target"), ik.pole_target) ||
+                        !json_to_bool(o.find("use_pole_target"), ik.use_pole_target) ||
+                        !json_to_f32(o.find("weight"), ik.weight) ||
+                        !json_to_f32(o.find("max_extension_ratio"), ik.max_extension_ratio)) {
+                        return fail("Invalid JSON entity two_bone_ik");
+                    }
+                }
+            }
+            if (const JsonValue* jfb = jsk->find("fabrik_iks")) {
+                if (!jfb->is_array() || jfb->array_val.size() > kMaxSaveAnimIks) return fail("Invalid JSON fabrik_iks");
+                sk.fabrik_iks.resize(jfb->array_val.size());
+                for (size_t i = 0u; i < jfb->array_val.size(); ++i) {
+                    const JsonValue& o = jfb->array_val[i];
+                    auto& ik = sk.fabrik_iks[i];
+                    const JsonValue* jc = o.find("chain_joints");
+                    const JsonValue* jca = o.find("max_cone_angles_deg");
+                    if (!o.is_object() || !jc || !jc->is_array() || jc->array_val.size() > 1024u ||
+                        !jca || !jca->is_array() || jca->array_val.size() > 1024u ||
+                        !json_to_f3(o.find("target_pos"), ik.target_pos) ||
+                        !json_to_f32(o.find("tolerance"), ik.tolerance) ||
+                        !json_to_u32(o.find("max_iterations"), ik.max_iterations) ||
+                        !json_to_f32(o.find("weight"), ik.weight) ||
+                        !json_to_f32(o.find("default_max_cone_angle_deg"), ik.default_max_cone_angle_deg)) {
+                        return fail("Invalid JSON entity fabrik_ik");
+                    }
+                    ik.chain_joints.resize(jc->array_val.size());
+                    for (size_t ji = 0u; ji < jc->array_val.size(); ++ji) {
+                        if (!json_to_u32(&jc->array_val[ji], ik.chain_joints[ji])) return fail("Invalid JSON fabrik joint");
+                    }
+                    ik.max_cone_angles_deg.resize(jca->array_val.size());
+                    for (size_t ci = 0u; ci < jca->array_val.size(); ++ci) {
+                        if (!json_to_f32(&jca->array_val[ci], ik.max_cone_angles_deg[ci])) return fail("Invalid JSON fabrik cone");
+                    }
                 }
             }
             ent.skinned_mesh = std::move(sk);
@@ -3155,6 +5357,15 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                 !json_to_bool(jau->find("playing"), au.playing) ||
                 !json_to_bool(jau->find("streamed"), au.streamed)) {
                 return fail("Invalid fields in JSON audio_source");
+            }
+            if (const JsonValue* v = jau->find("has_extended_audio_state")) {
+                if (!json_to_bool(v, au.has_extended_audio_state)) return fail("Invalid JSON has_extended_audio_state");
+            }
+            if (au.has_extended_audio_state) {
+                if (!json_to_f64(jau->find("playhead_frame"), au.playhead_frame) ||
+                    !json_to_bool(jau->find("logical_active"), au.logical_active)) {
+                    return fail("Invalid extended fields in JSON audio_source");
+                }
             }
             ent.audio_source = au;
         }
@@ -3229,11 +5440,51 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                     return fail("Invalid native_state_hex in JSON script");
                 }
             }
+            if (const JsonValue* v = jsc->find("has_extended_vm_state")) {
+                if (!json_to_bool(v, sc.has_extended_vm_state)) return fail("Invalid JSON has_extended_vm_state");
+            }
+            if (sc.has_extended_vm_state) {
+                if (const JsonValue* jer = jsc->find("vm_entity_regs")) {
+                    if (!jer->is_array() || jer->array_val.size() > kMaxSaveVmRegs) return fail("Invalid JSON vm_entity_regs");
+                    sc.vm_entity_regs.resize(jer->array_val.size());
+                    for (size_t i = 0u; i < jer->array_val.size(); ++i) {
+                        if (!json_to_entity_id(&jer->array_val[i], sc.vm_entity_regs[i], true)) return fail("Invalid JSON vm_entity_reg");
+                    }
+                }
+                if (const JsonValue* jsr = jsc->find("vm_string_regs")) {
+                    if (!jsr->is_array() || jsr->array_val.size() > kMaxSaveVmRegs) return fail("Invalid JSON vm_string_regs");
+                    sc.vm_string_regs.resize(jsr->array_val.size());
+                    for (size_t i = 0u; i < jsr->array_val.size(); ++i) {
+                        if (!json_to_u32(&jsr->array_val[i], sc.vm_string_regs[i])) return fail("Invalid JSON vm_string_reg");
+                    }
+                }
+                if (const JsonValue* jds = jsc->find("vm_dynamic_strings")) {
+                    if (!jds->is_array() || jds->array_val.size() > kMaxSaveVmStrings) return fail("Invalid JSON vm_dynamic_strings");
+                    sc.vm_dynamic_strings.resize(jds->array_val.size());
+                    for (size_t i = 0u; i < jds->array_val.size(); ++i) {
+                        if (!json_to_str(&jds->array_val[i], sc.vm_dynamic_strings[i])) return fail("Invalid JSON vm_dynamic_string");
+                    }
+                }
+                if (!json_to_entity_id(jsc->find("last_event_entity"), sc.last_event_entity, true) ||
+                    !json_to_f32(jsc->find("last_event_float"), sc.last_event_float) ||
+                    !json_to_u32(jsc->find("last_event_str_idx"), sc.last_event_str_idx) ||
+                    !json_to_u32(jsc->find("paused_pc"), sc.paused_pc) ||
+                    !json_to_u32(jsc->find("paused_node_id"), sc.paused_node_id) ||
+                    !json_to_bool(jsc->find("is_paused"), sc.is_paused)) {
+                    return fail("Invalid extended fields in JSON script");
+                }
+            }
             ent.script = std::move(sc);
         }
         if (const JsonValue* jai = je.find("ai_agent")) {
             if (!jai->is_object()) return fail("Invalid JSON ai_agent");
             SaveAiAgentState ai{};
+            if (const JsonValue* hf = jai->find("has_facing")) {
+                if (!json_to_bool(hf, ai.has_facing)) return fail("Invalid JSON ai_agent.has_facing");
+                if (ai.has_facing && !json_to_f3(jai->find("facing"), ai.facing)) {
+                    return fail("Invalid JSON ai_agent.facing");
+                }
+            }
             if (!json_to_u64(jai->find("bt_asset_id"), ai.bt_asset_id) ||
                 !json_to_f32(jai->find("sight_range"), ai.sight_range) ||
                 !json_to_f32(jai->find("fov_deg"), ai.fov_deg) ||
@@ -3492,6 +5743,333 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
         }
     }
 
+    // Extended DET2 top-level JSON sections
+    if (const JsonValue* jap = root.find("physics_active_pairs")) {
+        if (!jap->is_array() || jap->array_val.size() > kMaxSavePhysicsPairs) return fail("Invalid JSON physics_active_pairs");
+        out.physics_active_pairs.resize(jap->array_val.size());
+        for (size_t i = 0u; i < jap->array_val.size(); ++i) {
+            const JsonValue& o = jap->array_val[i];
+            auto& ap = out.physics_active_pairs[i];
+            if (!o.is_object() ||
+                !json_to_entity_id(o.find("entity_a"), ap.entity_a, true) ||
+                !json_to_entity_id(o.find("entity_b"), ap.entity_b, true) ||
+                !json_to_f3(o.find("normal"), ap.normal) ||
+                !json_to_f3(o.find("point"), ap.point) ||
+                !json_to_f32(o.find("impulse"), ap.impulse) ||
+                !json_to_bool(o.find("is_trigger"), ap.is_trigger)) {
+                return fail("Invalid JSON physics_active_pair");
+            }
+        }
+    }
+    if (const JsonValue* jj = root.find("physics_joints")) {
+        if (!jj->is_array() || jj->array_val.size() > kMaxSavePhysicsJoints) return fail("Invalid JSON physics_joints");
+        out.physics_joints.resize(jj->array_val.size());
+        for (size_t i = 0u; i < jj->array_val.size(); ++i) {
+            const JsonValue& o = jj->array_val[i];
+            auto& j = out.physics_joints[i];
+            uint32_t jt = 0u;
+            Float3 llin{}, lang{};
+            if (!o.is_object() ||
+                !json_to_u32(o.find("type"), jt) || jt > 4u ||
+                !json_to_entity_id(o.find("entity_a"), j.entity_a, true) ||
+                !json_to_entity_id(o.find("entity_b"), j.entity_b, true) ||
+                !json_to_f3(o.find("local_anchor_a"), j.local_anchor_a) ||
+                !json_to_f3(o.find("local_anchor_b"), j.local_anchor_b) ||
+                !json_to_f3(o.find("local_axis_a"), j.local_axis_a) ||
+                !json_to_f3(o.find("local_axis_b"), j.local_axis_b) ||
+                !json_to_quat(o.find("reference_rotation"), j.reference_rotation) ||
+                !json_to_bool(o.find("use_current_relative_rotation"), j.use_current_relative_rotation) ||
+                !json_to_f32(o.find("desc_rest_length"), j.desc_rest_length) ||
+                !json_to_f32(o.find("min_distance"), j.min_distance) ||
+                !json_to_f32(o.find("max_distance"), j.max_distance) ||
+                !json_to_bool(o.find("enable_limits"), j.enable_limits) ||
+                !json_to_f32(o.find("lower_limit"), j.lower_limit) ||
+                !json_to_f32(o.find("upper_limit"), j.upper_limit) ||
+                !json_to_bool(o.find("enable_motor"), j.enable_motor) ||
+                !json_to_f32(o.find("motor_target_velocity"), j.motor_target_velocity) ||
+                !json_to_f32(o.find("max_motor_force"), j.max_motor_force) ||
+                !json_to_f32(o.find("compliance"), j.compliance) ||
+                !json_to_f32(o.find("damping"), j.damping) ||
+                !json_to_f32(o.find("break_force"), j.break_force) ||
+                !json_to_bool(o.find("collide_connected"), j.collide_connected) ||
+                !json_to_quat(o.find("q_ref"), j.q_ref) ||
+                !json_to_f32(o.find("rest_length"), j.rest_length) ||
+                !json_to_bool(o.find("broken"), j.broken) ||
+                !json_to_f3(o.find("lambda_lin"), llin) ||
+                !json_to_f3(o.find("lambda_ang"), lang) ||
+                !json_to_f32(o.find("lambda_limit"), j.lambda_limit) ||
+                !json_to_f32(o.find("lambda_motor"), j.lambda_motor)) {
+                return fail("Invalid JSON physics_joint");
+            }
+            j.type = static_cast<uint8_t>(jt);
+            j.lambda_lin = {llin.x, llin.y, llin.z};
+            j.lambda_ang = {lang.x, lang.y, lang.z};
+        }
+    }
+    if (const JsonValue* jps = root.find("particles")) {
+        if (!jps->is_object()) return fail("Invalid JSON particles");
+        SaveParticleSystemState ps{};
+        if (!json_to_u64(jps->find("session_rng_seed"), ps.session_rng_seed)) {
+            return fail("Invalid JSON particles.session_rng_seed");
+        }
+        if (const JsonValue* jem = jps->find("emitters")) {
+            if (!jem->is_array() || jem->array_val.size() > kMaxSaveParticleEmitters) return fail("Invalid JSON particles.emitters");
+            ps.emitters.resize(jem->array_val.size());
+            for (size_t i = 0u; i < jem->array_val.size(); ++i) {
+                const JsonValue& o = jem->array_val[i];
+                auto& em = ps.emitters[i];
+                if (!o.is_object() ||
+                    !json_to_entity_id(o.find("entity_id"), em.entity_id, true) ||
+                    !json_to_str(o.find("entity_name"), em.entity_name) ||
+                    !json_to_u32(o.find("parent_cap"), em.parent_cap) ||
+                    !json_to_u32(o.find("sub_slots"), em.sub_slots) ||
+                    !json_to_u32(o.find("ring_cursor"), em.ring_cursor) ||
+                    !json_to_u32(o.find("tick_index"), em.tick_index) ||
+                    !json_to_f32(o.find("spawn_accum"), em.spawn_accum) ||
+                    !json_to_f32(o.find("burst_timer"), em.burst_timer) ||
+                    !json_to_bool(o.find("initial_burst_done"), em.initial_burst_done) ||
+                    !json_to_u64(o.find("total_spawned"), em.total_spawned) ||
+                    !json_to_u64(o.find("sub_emits"), em.sub_emits) ||
+                    !json_to_u32(o.find("alive_count"), em.alive_count)) {
+                    return fail("Invalid JSON particle emitter");
+                }
+                if (const JsonValue* jp = o.find("particles")) {
+                    if (!jp->is_array() || jp->array_val.size() > kMaxSaveParticlesPerEmitter) return fail("Invalid JSON emitter.particles");
+                    em.particles.resize(jp->array_val.size());
+                    for (size_t pi = 0u; pi < jp->array_val.size(); ++pi) {
+                        const JsonValue& po = jp->array_val[pi];
+                        if (!po.is_object() ||
+                            !json_to_f4(po.find("pos_age"), em.particles[pi].pos_age) ||
+                            !json_to_f4(po.find("vel_lifetime"), em.particles[pi].vel_lifetime) ||
+                            !json_to_f4(po.find("color"), em.particles[pi].color) ||
+                            !json_to_f4(po.find("size_rot_ang_flags"), em.particles[pi].size_rot_ang_flags)) {
+                            return fail("Invalid JSON particle record");
+                        }
+                    }
+                }
+                if (const JsonValue* jb = o.find("pending_bursts")) {
+                    if (!jb->is_array() || jb->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON emitter.pending_bursts");
+                    em.pending_bursts.resize(jb->array_val.size());
+                    for (size_t bi = 0u; bi < jb->array_val.size(); ++bi) {
+                        if (!json_to_burst(&jb->array_val[bi], em.pending_bursts[bi])) return fail("Invalid JSON emitter burst");
+                    }
+                }
+                if (const JsonValue* jr = o.find("ribbon_points")) {
+                    if (!jr->is_array() || jr->array_val.size() > kMaxSaveRibbonPoints) return fail("Invalid JSON emitter.ribbon_points");
+                    em.ribbon_points.resize(jr->array_val.size());
+                    for (size_t ri = 0u; ri < jr->array_val.size(); ++ri) {
+                        const JsonValue& ro = jr->array_val[ri];
+                        if (!ro.is_object() ||
+                            !json_to_f3(ro.find("position"), em.ribbon_points[ri].position) ||
+                            !json_to_f32(ro.find("age"), em.ribbon_points[ri].age) ||
+                            !json_to_f32(ro.find("max_age"), em.ribbon_points[ri].max_age)) {
+                            return fail("Invalid JSON ribbon point");
+                        }
+                    }
+                }
+            }
+        }
+        if (const JsonValue* jeb = jps->find("pre_sync_entity_bursts")) {
+            if (!jeb->is_array() || jeb->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON pre_sync_entity_bursts");
+            ps.pre_sync_entity_bursts.resize(jeb->array_val.size());
+            for (size_t i = 0u; i < jeb->array_val.size(); ++i) {
+                const JsonValue& o = jeb->array_val[i];
+                if (!o.is_object() ||
+                    !json_to_entity_id(o.find("entity_id"), ps.pre_sync_entity_bursts[i].entity_id, true) ||
+                    !json_to_burst(o.find("burst"), ps.pre_sync_entity_bursts[i].burst)) {
+                    return fail("Invalid JSON pre_sync_entity_burst");
+                }
+            }
+        }
+        if (const JsonValue* jnb = jps->find("pre_sync_name_bursts")) {
+            if (!jnb->is_array() || jnb->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON pre_sync_name_bursts");
+            ps.pre_sync_name_bursts.resize(jnb->array_val.size());
+            for (size_t i = 0u; i < jnb->array_val.size(); ++i) {
+                const JsonValue& o = jnb->array_val[i];
+                if (!o.is_object() ||
+                    !json_to_str(o.find("entity_name"), ps.pre_sync_name_bursts[i].entity_name) ||
+                    !json_to_burst(o.find("burst"), ps.pre_sync_name_bursts[i].burst)) {
+                    return fail("Invalid JSON pre_sync_name_burst");
+                }
+            }
+        }
+        out.particles = std::move(ps);
+    }
+    if (const JsonValue* jcr = root.find("crowd")) {
+        if (!jcr->is_object()) return fail("Invalid JSON crowd");
+        SaveCrowdState cr{};
+        if (!json_to_u32(jcr->find("max_agents"), cr.max_agents)) return fail("Invalid JSON crowd.max_agents");
+        if (const JsonValue* jag = jcr->find("agents")) {
+            if (!jag->is_array() || jag->array_val.size() > kMaxSaveCrowdAgents) return fail("Invalid JSON crowd.agents");
+            cr.agents.resize(jag->array_val.size());
+            for (size_t i = 0u; i < jag->array_val.size(); ++i) {
+                const JsonValue& o = jag->array_val[i];
+                auto& ag = cr.agents[i];
+                uint32_t st = 0u;
+                if (!o.is_object() ||
+                    !json_to_u32(o.find("handle"), ag.handle) ||
+                    !json_to_entity_id(o.find("entity_id"), ag.entity_id, true) ||
+                    !json_to_str(o.find("entity_name"), ag.entity_name) ||
+                    !json_to_f32(o.find("radius"), ag.radius) ||
+                    !json_to_f32(o.find("height"), ag.height) ||
+                    !json_to_f32(o.find("max_speed"), ag.max_speed) ||
+                    !json_to_f32(o.find("max_acceleration"), ag.max_acceleration) ||
+                    !json_to_f32(o.find("avoidance_horizon"), ag.avoidance_horizon) ||
+                    !json_to_f32(o.find("separation_weight"), ag.separation_weight) ||
+                    !json_to_f32(o.find("arrival_tolerance"), ag.arrival_tolerance) ||
+                    !json_to_bool(o.find("auto_replan"), ag.auto_replan) ||
+                    !json_to_u32(o.find("include_flags"), ag.include_flags) ||
+                    !json_to_u32(o.find("exclude_flags"), ag.exclude_flags) ||
+                    !json_to_f3(o.find("search_extents"), ag.search_extents) ||
+                    !json_to_bool(o.find("allow_off_mesh_links"), ag.allow_off_mesh_links) ||
+                    !json_to_bool(o.find("allow_partial_path"), ag.allow_partial_path) ||
+                    !json_to_u32(o.find("max_nodes_expanded"), ag.max_nodes_expanded) ||
+                    !json_to_u32(o.find("state"), st) || st > 4u ||
+                    !json_to_f3(o.find("position"), ag.position) ||
+                    !json_to_f3(o.find("velocity"), ag.velocity) ||
+                    !json_to_f3(o.find("desired_velocity"), ag.desired_velocity) ||
+                    !json_to_f3(o.find("target"), ag.target) ||
+                    !json_to_bool(o.find("has_target"), ag.has_target) ||
+                    !json_to_u64(o.find("current_poly"), ag.current_poly) ||
+                    !json_to_f32(o.find("path_total_length"), ag.path_total_length) ||
+                    !json_to_bool(o.find("path_partial"), ag.path_partial) ||
+                    !json_to_bool(o.find("path_valid"), ag.path_valid) ||
+                    !json_to_u32(o.find("waypoint_index"), ag.waypoint_index) ||
+                    !json_to_u64(o.find("last_nav_version"), ag.last_nav_version) ||
+                    !json_to_u32(o.find("replan_count"), ag.replan_count)) {
+                    return fail("Invalid JSON crowd agent");
+                }
+                ag.state = static_cast<uint8_t>(st);
+                if (const JsonValue* jwp = o.find("waypoints")) {
+                    if (!jwp->is_array() || jwp->array_val.size() > kMaxSaveCrowdWaypoints) return fail("Invalid JSON crowd waypoints");
+                    ag.waypoints.resize(jwp->array_val.size());
+                    for (size_t wi = 0u; wi < jwp->array_val.size(); ++wi) {
+                        const JsonValue& wo = jwp->array_val[wi];
+                        uint32_t omf = 0u;
+                        if (!wo.is_object() ||
+                            !json_to_f3(wo.find("position"), ag.waypoints[wi].position) ||
+                            !json_to_u64(wo.find("poly_ref"), ag.waypoints[wi].poly_ref) ||
+                            !json_to_u32(wo.find("off_mesh_flags"), omf) || omf > 255u) {
+                            return fail("Invalid JSON crowd waypoint");
+                        }
+                        ag.waypoints[wi].off_mesh_flags = static_cast<uint8_t>(omf);
+                    }
+                }
+                if (const JsonValue* jpc = o.find("poly_corridor")) {
+                    if (!jpc->is_array() || jpc->array_val.size() > kMaxSaveCrowdWaypoints) return fail("Invalid JSON crowd corridor");
+                    ag.poly_corridor.resize(jpc->array_val.size());
+                    for (size_t pi = 0u; pi < jpc->array_val.size(); ++pi) {
+                        if (!json_to_u64(&jpc->array_val[pi], ag.poly_corridor[pi])) return fail("Invalid JSON crowd poly");
+                    }
+                }
+            }
+        }
+        out.crowd = std::move(cr);
+    }
+    if (const JsonValue* jib = root.find("input_buffer")) {
+        if (!jib->is_object()) return fail("Invalid JSON input_buffer");
+        SaveInputBufferState ib{};
+        uint32_t hm = 0u, pmp = 0u, pmr = 0u, smp = 0u, smr = 0u, km = 0u;
+        if (!json_to_f32(jib->find("buffer_window_sec"), ib.buffer_window_sec) ||
+            !json_to_u32(jib->find("held_actions"), ib.held_actions) ||
+            !json_to_u32(jib->find("pending_pressed"), ib.pending_pressed) ||
+            !json_to_u32(jib->find("pending_released"), ib.pending_released) ||
+            !json_to_u32(jib->find("step_just_pressed"), ib.step_just_pressed) ||
+            !json_to_u32(jib->find("step_just_released"), ib.step_just_released) ||
+            !json_to_u32(jib->find("buffered_press_active"), ib.buffered_press_active) ||
+            !json_to_f2(jib->find("mouse_pos"), ib.mouse_pos) ||
+            !json_to_u32(jib->find("held_mouse"), hm) || hm > 255u ||
+            !json_to_u32(jib->find("pending_mouse_pressed"), pmp) || pmp > 255u ||
+            !json_to_u32(jib->find("pending_mouse_released"), pmr) || pmr > 255u ||
+            !json_to_u32(jib->find("step_mouse_pressed"), smp) || smp > 255u ||
+            !json_to_u32(jib->find("step_mouse_released"), smr) || smr > 255u ||
+            !json_to_u32(jib->find("key_mods"), km) || km > 255u ||
+            !json_to_str(jib->find("pending_text_input"), ib.pending_text_input) ||
+            !json_to_str(jib->find("step_text_input"), ib.step_text_input)) {
+            return fail("Invalid JSON input_buffer fields");
+        }
+        ib.held_mouse = static_cast<uint8_t>(hm);
+        ib.pending_mouse_pressed = static_cast<uint8_t>(pmp);
+        ib.pending_mouse_released = static_cast<uint8_t>(pmr);
+        ib.step_mouse_pressed = static_cast<uint8_t>(smp);
+        ib.step_mouse_released = static_cast<uint8_t>(smr);
+        ib.key_mods = static_cast<uint8_t>(km);
+        auto read_f32_arr = [&](const char* k, std::vector<float>& dst) -> bool {
+            const JsonValue* a = jib->find(k);
+            if (!a || !a->is_array() || a->array_val.size() > 64u) return false;
+            dst.resize(a->array_val.size());
+            for (size_t i = 0u; i < a->array_val.size(); ++i) {
+                if (!json_to_f32(&a->array_val[i], dst[i])) return false;
+            }
+            return true;
+        };
+        auto read_u16_arr = [&](const char* k, std::vector<uint16_t>& dst) -> bool {
+            const JsonValue* a = jib->find(k);
+            if (!a || !a->is_array() || a->array_val.size() > 512u) return false;
+            dst.resize(a->array_val.size());
+            for (size_t i = 0u; i < a->array_val.size(); ++i) {
+                if (!json_to_u16(&a->array_val[i], dst[i])) return false;
+            }
+            return true;
+        };
+        if (!read_f32_arr("buffered_press_ttl", ib.buffered_press_ttl) ||
+            !read_f32_arr("axes", ib.axes) ||
+            !read_u16_arr("held_keys", ib.held_keys) ||
+            !read_u16_arr("pending_key_pressed", ib.pending_key_pressed) ||
+            !read_u16_arr("pending_key_released", ib.pending_key_released) ||
+            !read_u16_arr("step_key_pressed", ib.step_key_pressed) ||
+            !read_u16_arr("step_key_released", ib.step_key_released)) {
+            return fail("Invalid JSON input_buffer arrays");
+        }
+        out.input_buffer = std::move(ib);
+    }
+    if (const JsonValue* jsnd = root.find("ai_pending_sounds")) {
+        if (!jsnd->is_array() || jsnd->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON ai_pending_sounds");
+        out.ai_pending_sounds.resize(jsnd->array_val.size());
+        for (size_t i = 0u; i < jsnd->array_val.size(); ++i) {
+            const JsonValue& o = jsnd->array_val[i];
+            auto& s = out.ai_pending_sounds[i];
+            if (!o.is_object() ||
+                !json_to_f3(o.find("position"), s.position) ||
+                !json_to_f32(o.find("loudness"), s.loudness) ||
+                !json_to_entity_id(o.find("source_id"), s.source_id, true) ||
+                !json_to_str(o.find("tag"), s.tag) ||
+                !json_to_u32(o.find("team_id"), s.team_id)) {
+                return fail("Invalid JSON ai_pending_sound");
+            }
+        }
+    }
+    if (const JsonValue* jev = root.find("script_pending_events")) {
+        if (!jev->is_array() || jev->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON script_pending_events");
+        out.script_pending_events.resize(jev->array_val.size());
+        for (size_t i = 0u; i < jev->array_val.size(); ++i) {
+            const JsonValue& o = jev->array_val[i];
+            auto& ev = out.script_pending_events[i];
+            if (!o.is_object() ||
+                !json_to_str(o.find("event_name"), ev.event_name) ||
+                !json_to_entity_id(o.find("source_id"), ev.source_id, true) ||
+                !json_to_f32(o.find("float_arg"), ev.float_arg) ||
+                !json_to_str(o.find("string_arg"), ev.string_arg)) {
+                return fail("Invalid JSON script_pending_event");
+            }
+        }
+    }
+    if (const JsonValue* jpl = root.find("plugin_states")) {
+        if (!jpl->is_array() || jpl->array_val.size() > kMaxSavePluginStates) return fail("Invalid JSON plugin_states");
+        out.plugin_states.resize(jpl->array_val.size());
+        for (size_t i = 0u; i < jpl->array_val.size(); ++i) {
+            const JsonValue& o = jpl->array_val[i];
+            auto& ps = out.plugin_states[i];
+            const JsonValue* jhex = o.find("data_hex");
+            if (!o.is_object() ||
+                !json_to_str(o.find("plugin_name"), ps.plugin_name) ||
+                !jhex || !jhex->is_string() ||
+                !hex_to_bytes(jhex->string_val, ps.data, kMaxSaveBlobBytes)) {
+                return fail("Invalid JSON plugin_state");
+            }
+        }
+    }
+
     if (auto vst = validate_save_data(out); !vst) {
         return std::unexpected(vst.error());
     }
@@ -3552,6 +6130,10 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
     save.meta.streaming_source_pos = ctx.streaming_source_pos;
     save.meta.loaded_stream_cells = ctx.loaded_stream_cells;
     save.meta.active_sequence = ctx.active_sequence;
+    save.meta.prefab_spawn_seq = ctx.prefab_spawn_seq;
+    save.meta.physics_rng_state = ctx.physics_rng_state;
+    save.meta.ai_rng_state = ctx.ai_rng_state;
+    save.meta.script_rng_state = ctx.script_rng_state;
     save.custom_bag = ctx.custom_bag;
 
     std::unordered_set<EntityId> base_id_set;
@@ -3701,21 +6283,24 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
         }
 
         if (const auto* cc = world.get<ecs::CharacterControllerComponent>(e)) {
-            snap.character_controller = SaveCharacterControllerState{
-                cc->radius,
-                cc->half_height,
-                cc->max_slope_deg,
-                cc->step_height,
-                cc->skin_width,
-                cc->collision_layer,
-                cc->collision_mask,
-                cc->velocity,
-                cc->ground_normal,
-                cc->grounded,
-                cc->hit_ceiling,
-                cc->hit_wall,
-                cc->stepped_up
-            };
+            SaveCharacterControllerState ccs{};
+            ccs.radius = cc->radius;
+            ccs.half_height = cc->half_height;
+            ccs.max_slope_deg = cc->max_slope_deg;
+            ccs.step_height = cc->step_height;
+            ccs.skin_width = cc->skin_width;
+            ccs.collision_layer = cc->collision_layer;
+            ccs.collision_mask = cc->collision_mask;
+            ccs.velocity = cc->velocity;
+            ccs.ground_normal = cc->ground_normal;
+            ccs.grounded = cc->grounded;
+            ccs.hit_ceiling = cc->hit_ceiling;
+            ccs.hit_wall = cc->hit_wall;
+            ccs.stepped_up = cc->stepped_up;
+            if (hooks.capture_character_controller_state) {
+                hooks.capture_character_controller_state(e, ccs);
+            }
+            snap.character_controller = std::move(ccs);
         }
 
         if (const auto* sk = world.get<ecs::SkinnedMeshComponent>(e)) {
@@ -3733,17 +6318,20 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
         }
 
         if (const auto* au = world.get<ecs::AudioSourceComponent>(e)) {
-            snap.audio_source = SaveAudioState{
-                au->clip_id,
-                au->volume,
-                au->pitch,
-                au->min_distance,
-                au->max_distance,
-                au->looping,
-                au->spatial,
-                au->playing,
-                au->streamed
-            };
+            SaveAudioState aus{};
+            aus.clip_id = au->clip_id;
+            aus.volume = au->volume;
+            aus.pitch = au->pitch;
+            aus.min_distance = au->min_distance;
+            aus.max_distance = au->max_distance;
+            aus.looping = au->looping;
+            aus.spatial = au->spatial;
+            aus.playing = au->playing;
+            aus.streamed = au->streamed;
+            if (hooks.capture_audio_state) {
+                hooks.capture_audio_state(e, aus);
+            }
+            snap.audio_source = aus;
         }
 
         if (const auto* pe = world.get<ecs::ParticleEmitterComponent>(e)) {
@@ -3851,6 +6439,11 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
 
     if (hooks.capture_physics_manifolds) {
         hooks.capture_physics_manifolds(save.physics_manifolds);
+    }
+    if (hooks.capture_extended_state) {
+        if (auto ext_st = hooks.capture_extended_state(save); !ext_st) {
+            return std::unexpected(ext_st.error());
+        }
     }
 
     canonicalize_save_copy(save);
@@ -4383,21 +6976,14 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
             world.add_component(target, na);
         }
 
-        if (se.script) {
-            if (hooks.restore_script_state) {
-                if (auto sst = hooks.restore_script_state(target, *se.script); !sst) {
-                    rollback_world();
-                    return std::unexpected(sst.error());
-                }
-            } else {
-                ecs::ScriptComponent sc{};
-                if (const auto* prev_sc = world.get<ecs::ScriptComponent>(target)) {
-                    sc = *prev_sc;
-                }
-                sc.script_id = se.script->script_id;
-                sc.enabled = se.script->enabled;
-                world.add_component(target, sc);
+        if (se.script && !hooks.restore_script_state) {
+            ecs::ScriptComponent sc{};
+            if (const auto* prev_sc = world.get<ecs::ScriptComponent>(target)) {
+                sc = *prev_sc;
             }
+            sc.script_id = se.script->script_id;
+            sc.enabled = se.script->enabled;
+            world.add_component(target, sc);
         }
 
         if (se.ai_agent) {
@@ -4503,7 +7089,20 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
 
     ecs::propagate_transforms(world);
 
-    // 4. Restore AI, Cloth, Hair, and physics manifold runtime state now that all entities & hierarchies exist.
+    // 4. Restore Script, AI, Cloth, Hair, physics manifold, and CC runtime state now that all
+    //    entities & entity_map_->by_id entries & hierarchies exist (so cross-entity VM refs resolve).
+    if (hooks.restore_script_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.script) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                if (auto sst = hooks.restore_script_state(it->second, *se.script); !sst) {
+                    rollback_world();
+                    return std::unexpected(sst.error());
+                }
+            }
+        }
+    }
     if (hooks.restore_ai_state) {
         for (const SaveEntitySnapshot& se : save.entities) {
             if (!se.ai_agent) continue;
@@ -4544,6 +7143,18 @@ Result<SaveRestoreResult> restore_save_state(const SaveGameData& save,
         if (auto st = hooks.restore_physics_manifolds(save.physics_manifolds); !st) {
             rollback_world();
             return std::unexpected(st.error());
+        }
+    }
+    if (hooks.restore_character_controller_state) {
+        for (const SaveEntitySnapshot& se : save.entities) {
+            if (!se.character_controller) continue;
+            auto it = restored_by_id.find(se.id);
+            if (it != restored_by_id.end()) {
+                if (auto st = hooks.restore_character_controller_state(it->second, *se.character_controller); !st) {
+                    rollback_world();
+                    return std::unexpected(st.error());
+                }
+            }
         }
     }
 

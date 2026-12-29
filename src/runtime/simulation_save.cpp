@@ -1,6 +1,7 @@
 #include "stratum/runtime/simulation_session.hpp"
 
 #include "stratum/animation/gltf_skin.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/cloth_sim.hpp"
@@ -47,6 +48,407 @@ std::filesystem::path resolve_save_asset_root(const std::filesystem::path& dir_o
     return base;
 }
 
+ecs::Entity unpack_entity(uint64_t packed) noexcept {
+    return ecs::Entity{
+        static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(packed >> 32u)
+    };
+}
+
+scene::EntityId entity_to_pid(const ecs::World& world, ecs::Entity e) noexcept {
+    if (!e.is_valid() || !world.is_alive(e)) {
+        return scene::EntityId{};
+    }
+    if (const auto* pid = world.get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+        return scene::EntityId{pid->hi, pid->lo};
+    }
+    return scene::EntityId{};
+}
+
+ecs::Entity pid_to_entity(const ecs::World& world,
+                          const scene::EntityMap& emap,
+                          scene::EntityId pid) noexcept {
+    if (!pid.is_valid()) {
+        return ecs::Entity::null();
+    }
+    if (auto it = emap.by_id.find(pid); it != emap.by_id.end() && world.is_alive(it->second)) {
+        return it->second;
+    }
+    return ecs::Entity::null();
+}
+
+physics::BodyHandle resolve_entity_body(const ecs::World& world,
+                                        const physics::PhysicsWorld& physics,
+                                        ecs::Entity e) noexcept {
+    if (!e.is_valid() || !world.is_alive(e)) {
+        return physics::kInvalidBody;
+    }
+    if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(e);
+        rb && physics.is_valid_body(rb->body_handle)) {
+        return rb->body_handle;
+    }
+    if (const auto* tc = world.get<ecs::TerrainComponent>(e);
+        tc && physics.is_valid_body(tc->physics_body_handle)) {
+        return tc->physics_body_handle;
+    }
+    return physics::kInvalidBody;
+}
+
+scene::SaveAnimSmState to_save_sm(const animation::AnimationStateMachine::StateSnapshot& s) {
+    scene::SaveAnimSmState out{};
+    out.current_state = s.current_state;
+    out.current_time = s.current_time;
+    out.in_transition = s.in_transition;
+    out.next_state = s.next_state;
+    out.next_time = s.next_time;
+    out.transition_duration = s.transition_duration;
+    out.transition_elapsed = s.transition_elapsed;
+    out.params.reserve(s.params.size());
+    for (const auto& p : s.params) {
+        out.params.push_back(scene::SaveAnimSmParam{
+            p.name, static_cast<uint8_t>(p.type), p.bool_val, p.float_val, p.trigger_pending
+        });
+    }
+    return out;
+}
+
+animation::AnimationStateMachine::StateSnapshot from_save_sm(const scene::SaveAnimSmState& s) {
+    animation::AnimationStateMachine::StateSnapshot out{};
+    out.current_state = s.current_state;
+    out.current_time = s.current_time;
+    out.in_transition = s.in_transition;
+    out.next_state = s.next_state;
+    out.next_time = s.next_time;
+    out.transition_duration = s.transition_duration;
+    out.transition_elapsed = s.transition_elapsed;
+    out.params.reserve(s.params.size());
+    for (const auto& p : s.params) {
+        out.params.push_back(animation::AnimationStateMachine::ParamSnapshot{
+            p.name, static_cast<animation::AnimParamType>(p.type), p.bool_val, p.float_val, p.trigger_pending
+        });
+    }
+    return out;
+}
+
+scene::SaveParticleSystemState to_save_particles(const particles::ParticleSystemSnapshot& snap) {
+    scene::SaveParticleSystemState out{};
+    out.session_rng_seed = snap.session_rng_seed;
+    out.emitters.reserve(snap.emitters.size());
+    for (const auto& se : snap.emitters) {
+        const auto& em = se.runtime;
+        scene::SaveParticleEmitterRuntime dst{};
+        dst.entity_id = scene::EntityId{se.pid_hi, se.pid_lo};
+        dst.entity_name = em.entity_name;
+        dst.parent_cap = em.parent_cap;
+        dst.sub_slots = em.sub_slots;
+        dst.ring_cursor = em.ring_cursor;
+        dst.tick_index = em.tick_index;
+        dst.spawn_accum = em.spawn_accum;
+        dst.burst_timer = em.burst_timer;
+        dst.initial_burst_done = em.initial_burst_done;
+        dst.total_spawned = em.total_spawned;
+        dst.sub_emits = em.sub_emits;
+        dst.alive_count = em.alive_count;
+        dst.particles.reserve(em.particles.size());
+        for (const auto& p : em.particles) {
+            dst.particles.push_back(scene::SaveParticleRecord{
+                p.pos_age, p.vel_lifetime, p.color, p.size_rot_ang_flags
+            });
+        }
+        dst.pending_bursts.reserve(em.pending_bursts.size());
+        for (const auto& b : em.pending_bursts) {
+            dst.pending_bursts.push_back(scene::SaveParticleBurst{
+                b.count, b.has_override_pos, b.override_pos.to_float3()
+            });
+        }
+        const auto& rpts = em.ribbon.points();
+        dst.ribbon_points.reserve(rpts.size());
+        for (const auto& rp : rpts) {
+            dst.ribbon_points.push_back(scene::SaveParticleRibbonPoint{
+                rp.position.to_float3(), rp.age, rp.max_age
+            });
+        }
+        out.emitters.push_back(std::move(dst));
+    }
+    out.pre_sync_entity_bursts.reserve(snap.pre_sync_entity_bursts.size());
+    for (const auto& eb : snap.pre_sync_entity_bursts) {
+        out.pre_sync_entity_bursts.push_back(scene::SaveParticleEntityBurst{
+            scene::EntityId{eb.pid_hi, eb.pid_lo},
+            scene::SaveParticleBurst{eb.burst.count, eb.burst.has_override_pos, eb.burst.override_pos.to_float3()}
+        });
+    }
+    out.pre_sync_name_bursts.reserve(snap.pre_sync_name_bursts.size());
+    for (const auto& [name, b] : snap.pre_sync_name_bursts) {
+        out.pre_sync_name_bursts.push_back(scene::SaveParticleNameBurst{
+            name,
+            scene::SaveParticleBurst{b.count, b.has_override_pos, b.override_pos.to_float3()}
+        });
+    }
+    return out;
+}
+
+particles::ParticleSystemSnapshot from_save_particles(const scene::SaveParticleSystemState& src,
+                                                      const ecs::World& world,
+                                                      const scene::EntityMap& emap) {
+    particles::ParticleSystemSnapshot out{};
+    out.session_rng_seed = src.session_rng_seed;
+    out.emitters.reserve(src.emitters.size());
+    for (const auto& se : src.emitters) {
+        particles::ParticleSystemSnapshot::SavedEmitter dst{};
+        dst.pid_hi = se.entity_id.hi;
+        dst.pid_lo = se.entity_id.lo;
+        auto& em = dst.runtime;
+        em.pid_hi = se.entity_id.hi;
+        em.pid_lo = se.entity_id.lo;
+        em.entity_name = se.entity_name;
+        em.entity = pid_to_entity(world, emap, se.entity_id);
+        if (!em.entity.is_valid() && !se.entity_name.empty()) {
+            if (auto it = emap.entities.find(se.entity_name);
+                it != emap.entities.end() && world.is_alive(it->second)) {
+                em.entity = it->second;
+            }
+        }
+        em.parent_cap = se.parent_cap;
+        em.sub_slots = se.sub_slots;
+        em.ring_cursor = se.ring_cursor;
+        em.tick_index = se.tick_index;
+        em.spawn_accum = se.spawn_accum;
+        em.burst_timer = se.burst_timer;
+        em.initial_burst_done = se.initial_burst_done;
+        em.total_spawned = se.total_spawned;
+        em.sub_emits = se.sub_emits;
+        em.alive_count = se.alive_count;
+        em.particles.reserve(se.particles.size());
+        for (const auto& p : se.particles) {
+            particles::GpuParticle gp{};
+            gp.pos_age = p.pos_age;
+            gp.vel_lifetime = p.vel_lifetime;
+            gp.color = p.color;
+            gp.size_rot_ang_flags = p.size_rot_ang_flags;
+            em.particles.push_back(gp);
+        }
+        em.pending_bursts.reserve(se.pending_bursts.size());
+        for (const auto& b : se.pending_bursts) {
+            em.pending_bursts.push_back(particles::PendingBurst{
+                b.count, b.has_override_pos, Vec3(b.override_pos)
+            });
+        }
+        if (!se.ribbon_points.empty()) {
+            std::vector<particles::RibbonPoint> rpts;
+            rpts.reserve(se.ribbon_points.size());
+            for (const auto& rp : se.ribbon_points) {
+                rpts.push_back(particles::RibbonPoint{Vec3(rp.position), rp.age, rp.max_age});
+            }
+            em.ribbon.set_points(rpts);
+        }
+        out.emitters.push_back(std::move(dst));
+    }
+    out.pre_sync_entity_bursts.reserve(src.pre_sync_entity_bursts.size());
+    for (const auto& eb : src.pre_sync_entity_bursts) {
+        out.pre_sync_entity_bursts.push_back(particles::ParticleSystemSnapshot::SavedEntityBurst{
+            pid_to_entity(world, emap, eb.entity_id),
+            eb.entity_id.hi,
+            eb.entity_id.lo,
+            particles::PendingBurst{eb.burst.count, eb.burst.has_override_pos, Vec3(eb.burst.override_pos)}
+        });
+    }
+    out.pre_sync_name_bursts.reserve(src.pre_sync_name_bursts.size());
+    for (const auto& nb : src.pre_sync_name_bursts) {
+        out.pre_sync_name_bursts.emplace_back(
+            nb.entity_name,
+            particles::PendingBurst{nb.burst.count, nb.burst.has_override_pos, Vec3(nb.burst.override_pos)});
+    }
+    return out;
+}
+
+scene::SaveCrowdState to_save_crowd(const nav::CrowdManager::SystemSnapshot& snap) {
+    scene::SaveCrowdState out{};
+    out.max_agents = snap.max_agents;
+    out.agents.reserve(snap.agents.size());
+    for (const auto& a : snap.agents) {
+        scene::SaveCrowdAgent dst{};
+        dst.handle = a.handle;
+        dst.entity_id = scene::EntityId{a.pid_hi, a.pid_lo};
+        dst.entity_name = a.entity_name;
+        dst.radius = a.params.radius;
+        dst.height = a.params.height;
+        dst.max_speed = a.params.max_speed;
+        dst.max_acceleration = a.params.max_acceleration;
+        dst.avoidance_horizon = a.params.avoidance_horizon;
+        dst.separation_weight = a.params.separation_weight;
+        dst.arrival_tolerance = a.params.arrival_tolerance;
+        dst.auto_replan = a.params.auto_replan;
+        dst.include_flags = a.params.filter.include_flags;
+        dst.exclude_flags = a.params.filter.exclude_flags;
+        dst.search_extents = a.params.filter.search_extents.to_float3();
+        dst.allow_off_mesh_links = a.params.filter.allow_off_mesh_links;
+        dst.allow_partial_path = a.params.filter.allow_partial_path;
+        dst.max_nodes_expanded = a.params.filter.max_nodes_expanded;
+        dst.state = static_cast<uint8_t>(a.state);
+        dst.position = a.position;
+        dst.velocity = a.velocity;
+        dst.desired_velocity = a.desired_velocity;
+        dst.target = a.target;
+        dst.has_target = a.has_target;
+        dst.current_poly = a.current_poly;
+        dst.waypoints.reserve(a.waypoints.size());
+        for (const auto& wp : a.waypoints) {
+            dst.waypoints.push_back(scene::SaveCrowdWaypoint{wp.position, wp.poly_ref, wp.off_mesh_flags});
+        }
+        dst.poly_corridor = a.poly_corridor;
+        dst.path_total_length = a.path_total_length;
+        dst.path_partial = a.path_partial;
+        dst.path_valid = a.path_valid;
+        dst.waypoint_index = static_cast<uint32_t>(a.waypoint_index);
+        dst.last_nav_version = a.last_nav_version;
+        dst.replan_count = a.replan_count;
+        out.agents.push_back(std::move(dst));
+    }
+    return out;
+}
+
+nav::CrowdManager::SystemSnapshot from_save_crowd(const scene::SaveCrowdState& src,
+                                                  const ecs::World& world,
+                                                  const scene::EntityMap& emap) {
+    nav::CrowdManager::SystemSnapshot out{};
+    out.max_agents = src.max_agents;
+    out.agents.reserve(src.agents.size());
+    for (const auto& a : src.agents) {
+        nav::CrowdManager::AgentSnapshot dst{};
+        dst.handle = a.handle;
+        dst.pid_hi = a.entity_id.hi;
+        dst.pid_lo = a.entity_id.lo;
+        dst.entity_name = a.entity_name;
+        dst.entity = pid_to_entity(world, emap, a.entity_id);
+        if (!dst.entity.is_valid() && !a.entity_name.empty()) {
+            if (auto it = emap.entities.find(a.entity_name);
+                it != emap.entities.end() && world.is_alive(it->second)) {
+                dst.entity = it->second;
+            }
+        }
+        dst.params.radius = a.radius;
+        dst.params.height = a.height;
+        dst.params.max_speed = a.max_speed;
+        dst.params.max_acceleration = a.max_acceleration;
+        dst.params.avoidance_horizon = a.avoidance_horizon;
+        dst.params.separation_weight = a.separation_weight;
+        dst.params.arrival_tolerance = a.arrival_tolerance;
+        dst.params.auto_replan = a.auto_replan;
+        dst.params.filter.include_flags = a.include_flags;
+        dst.params.filter.exclude_flags = a.exclude_flags;
+        dst.params.filter.search_extents = Vec3(a.search_extents);
+        dst.params.filter.allow_off_mesh_links = a.allow_off_mesh_links;
+        dst.params.filter.allow_partial_path = a.allow_partial_path;
+        dst.params.filter.max_nodes_expanded = a.max_nodes_expanded;
+        dst.state = static_cast<nav::CrowdAgentState>(a.state);
+        dst.position = a.position;
+        dst.velocity = a.velocity;
+        dst.desired_velocity = a.desired_velocity;
+        dst.target = a.target;
+        dst.has_target = a.has_target;
+        dst.current_poly = a.current_poly;
+        dst.waypoints.reserve(a.waypoints.size());
+        for (const auto& wp : a.waypoints) {
+            dst.waypoints.push_back(nav::CrowdManager::WaypointSnapshot{
+                wp.position, wp.poly_ref, wp.off_mesh_flags
+            });
+        }
+        dst.poly_corridor = a.poly_corridor;
+        dst.path_total_length = a.path_total_length;
+        dst.path_partial = a.path_partial;
+        dst.path_valid = a.path_valid;
+        dst.waypoint_index = static_cast<size_t>(a.waypoint_index);
+        dst.last_nav_version = a.last_nav_version;
+        dst.replan_count = a.replan_count;
+        out.agents.push_back(std::move(dst));
+    }
+    return out;
+}
+
+scene::SaveInputBufferState to_save_input_buffer(const FixedStepInputBuffer::StateSnapshot& s) {
+    scene::SaveInputBufferState out{};
+    out.buffer_window_sec = s.buffer_window_sec;
+    auto pack_actions = [](const std::array<bool, FixedStepInputBuffer::kActionCount>& arr) noexcept {
+        uint32_t bits = 0u;
+        for (size_t i = 0u; i < arr.size(); ++i) {
+            if (arr[i]) bits |= (1u << static_cast<uint32_t>(i));
+        }
+        return bits;
+    };
+    auto pack_mouse = [](const std::array<bool, FixedStepInputBuffer::kMouseButtonCount>& arr) noexcept {
+        uint8_t bits = 0u;
+        for (size_t i = 0u; i < arr.size(); ++i) {
+            if (arr[i]) bits = static_cast<uint8_t>(bits | (1u << i));
+        }
+        return bits;
+    };
+    out.held_actions = pack_actions(s.held_actions);
+    out.pending_pressed = pack_actions(s.pending_pressed);
+    out.pending_released = pack_actions(s.pending_released);
+    out.step_just_pressed = pack_actions(s.step_just_pressed);
+    out.step_just_released = pack_actions(s.step_just_released);
+    out.buffered_press_active = pack_actions(s.buffered_press_active);
+    out.buffered_press_ttl.assign(s.buffered_press_ttl.begin(), s.buffered_press_ttl.end());
+    out.axes.assign(s.axes.begin(), s.axes.end());
+    out.mouse_pos = s.mouse_pos;
+    out.held_mouse = pack_mouse(s.held_mouse);
+    out.pending_mouse_pressed = pack_mouse(s.pending_mouse_pressed);
+    out.pending_mouse_released = pack_mouse(s.pending_mouse_released);
+    out.step_mouse_pressed = pack_mouse(s.step_mouse_pressed);
+    out.step_mouse_released = pack_mouse(s.step_mouse_released);
+    out.held_keys = s.held_keys;
+    out.pending_key_pressed = s.pending_key_pressed;
+    out.pending_key_released = s.pending_key_released;
+    out.step_key_pressed = s.step_key_pressed;
+    out.step_key_released = s.step_key_released;
+    out.key_mods = s.key_mods;
+    out.pending_text_input = s.pending_text_input;
+    out.step_text_input = s.step_text_input;
+    return out;
+}
+
+FixedStepInputBuffer::StateSnapshot from_save_input_buffer(const scene::SaveInputBufferState& s) {
+    FixedStepInputBuffer::StateSnapshot out{};
+    out.buffer_window_sec = s.buffer_window_sec;
+    auto unpack_actions = [](uint32_t bits, std::array<bool, FixedStepInputBuffer::kActionCount>& arr) noexcept {
+        for (size_t i = 0u; i < arr.size(); ++i) {
+            arr[i] = ((bits & (1u << static_cast<uint32_t>(i))) != 0u);
+        }
+    };
+    auto unpack_mouse = [](uint8_t bits, std::array<bool, FixedStepInputBuffer::kMouseButtonCount>& arr) noexcept {
+        for (size_t i = 0u; i < arr.size(); ++i) {
+            arr[i] = ((bits & static_cast<uint8_t>(1u << i)) != 0u);
+        }
+    };
+    unpack_actions(s.held_actions, out.held_actions);
+    unpack_actions(s.pending_pressed, out.pending_pressed);
+    unpack_actions(s.pending_released, out.pending_released);
+    unpack_actions(s.step_just_pressed, out.step_just_pressed);
+    unpack_actions(s.step_just_released, out.step_just_released);
+    unpack_actions(s.buffered_press_active, out.buffered_press_active);
+    for (size_t i = 0u; i < std::min(s.buffered_press_ttl.size(), out.buffered_press_ttl.size()); ++i) {
+        out.buffered_press_ttl[i] = s.buffered_press_ttl[i];
+    }
+    for (size_t i = 0u; i < std::min(s.axes.size(), out.axes.size()); ++i) {
+        out.axes[i] = s.axes[i];
+    }
+    out.mouse_pos = s.mouse_pos;
+    unpack_mouse(s.held_mouse, out.held_mouse);
+    unpack_mouse(s.pending_mouse_pressed, out.pending_mouse_pressed);
+    unpack_mouse(s.pending_mouse_released, out.pending_mouse_released);
+    unpack_mouse(s.step_mouse_pressed, out.step_mouse_pressed);
+    unpack_mouse(s.step_mouse_released, out.step_mouse_released);
+    out.held_keys = s.held_keys;
+    out.pending_key_pressed = s.pending_key_pressed;
+    out.pending_key_released = s.pending_key_released;
+    out.step_key_pressed = s.step_key_pressed;
+    out.step_key_released = s.step_key_released;
+    out.key_mods = s.key_mods;
+    out.pending_text_input = s.pending_text_input;
+    out.step_text_input = s.step_text_input;
+    return out;
+}
+
 } // namespace
 
 Result<scene::SaveGameData> SimulationSession::capture_save_data(
@@ -63,11 +465,15 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
     ctx.fixed_tick = clock_.fixed_tick();
     ctx.fixed_dt = clock_.fixed_dt();
     ctx.time_scale = clock_.time_scale();
-    ctx.clock_accumulator = clock_.accumulator();
+    ctx.clock_accumulator = clock_.exact_accumulator();
     ctx.render_frame = clock_.render_frame();
     ctx.paused = clock_.is_paused();
     ctx.rng_seed = rng_seed_;
     ctx.gravity = physics_.gravity().to_float3();
+    ctx.prefab_spawn_seq = prefab_spawn_seq_;
+    ctx.physics_rng_state = physics_.rng_state();
+    ctx.ai_rng_state = ai_ ? ai_->rng_state() : 0ULL;
+    ctx.script_rng_state = scripts_ ? scripts_->rng_state() : 0ULL;
     if (streamer_ && streamer_->is_initialized()) {
         ctx.loaded_stream_cells = streamer_->loaded_cell_coords();
         if (!streamer_->sources().empty()) {
@@ -128,6 +534,27 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             }
             out_state.vm_registers = std::move(snap.vm_registers);
             out_state.native_state = std::move(snap.native_state);
+            out_state.has_extended_vm_state = snap.has_extended_vm_state;
+            if (snap.has_extended_vm_state) {
+                out_state.vm_entity_regs.resize(snap.entity_regs.size());
+                for (size_t ri = 0u; ri < snap.entity_regs.size(); ++ri) {
+                    const uint64_t packed = snap.entity_regs[ri];
+                    if (packed != STRATUM_SCRIPT_NULL_ENTITY) {
+                        out_state.vm_entity_regs[ri] = entity_to_pid(world_, unpack_entity(packed));
+                    }
+                }
+                out_state.vm_string_regs.assign(snap.string_regs.begin(), snap.string_regs.end());
+                out_state.vm_dynamic_strings = std::move(snap.dynamic_strings);
+                if (snap.last_event_entity != STRATUM_SCRIPT_NULL_ENTITY) {
+                    out_state.last_event_entity =
+                        entity_to_pid(world_, unpack_entity(snap.last_event_entity));
+                }
+                out_state.last_event_float = snap.last_event_float;
+                out_state.last_event_str_idx = snap.last_event_str_idx;
+                out_state.paused_pc = snap.paused_pc;
+                out_state.paused_node_id = snap.paused_node_id;
+                out_state.is_paused = snap.is_paused;
+            }
         }
         return {};
     };
@@ -137,42 +564,107 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             return;
         }
         io_state.layers.clear();
+        io_state.anim_graph.reset();
+        io_state.state_machine.reset();
+        io_state.use_state_machine = anim_->is_using_state_machine(e);
+
+        // Morph weights & overrides (common to AnimGraph and standard layered animation)
+        {
+            const auto mw = anim_->entity_morph_weights(e);
+            io_state.morph_weights.assign(mw.begin(), mw.end());
+            io_state.morph_overrides.clear();
+            if (const auto* ov = anim_->entity_morph_overrides(e); ov && !ov->empty()) {
+                io_state.morph_overrides.reserve(ov->size());
+                for (const auto& [idx, w] : *ov) {
+                    io_state.morph_overrides.push_back(scene::SaveMorphOverride{idx, w});
+                }
+                std::sort(io_state.morph_overrides.begin(), io_state.morph_overrides.end(),
+                          [](const scene::SaveMorphOverride& a, const scene::SaveMorphOverride& b) noexcept {
+                              return a.target_index < b.target_index;
+                          });
+            }
+        }
+
+        // Exact root motion state (last + pending deltas)
+        {
+            const auto lrm = anim_->last_root_motion(e);
+            const auto prm = anim_->pending_root_motion(e);
+            io_state.has_root_motion_state = true;
+            io_state.last_root_motion_pos = lrm.delta_pos.to_float3();
+            io_state.last_root_motion_rot = lrm.delta_rot;
+            io_state.pending_root_motion_pos = prm.delta_pos.to_float3();
+            io_state.pending_root_motion_rot = prm.delta_rot;
+        }
+
+        // Entity-level TwoBone & FABRIK IK constraints
+        {
+            const auto tb_iks = anim_->entity_two_bone_iks(e);
+            io_state.two_bone_iks.clear();
+            io_state.two_bone_iks.reserve(tb_iks.size());
+            for (const auto& ik : tb_iks) {
+                io_state.two_bone_iks.push_back(scene::SaveEntityTwoBoneIkState{
+                    ik.root_joint, ik.mid_joint, ik.end_joint,
+                    ik.target_pos.to_float3(), ik.pole_target.to_float3(),
+                    ik.use_pole_target, ik.weight, ik.max_extension_ratio
+                });
+            }
+            const auto fb_iks = anim_->entity_fabrik_iks(e);
+            io_state.fabrik_iks.clear();
+            io_state.fabrik_iks.reserve(fb_iks.size());
+            for (const auto& ik : fb_iks) {
+                io_state.fabrik_iks.push_back(scene::SaveEntityFabrikIkState{
+                    ik.chain_joints, ik.target_pos.to_float3(), ik.tolerance,
+                    ik.max_iterations, ik.weight, ik.max_cone_angles_deg,
+                    ik.default_max_cone_angle_deg
+                });
+            }
+        }
+
         if (const animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
             const animation::AnimGraphRuntimeSnapshot snap = ag->capture_snapshot();
-            scene::SaveAnimLayerState hdr{};
-            hdr.layer_index = 0x41470000u;
-            hdr.clip_index = (snap.current_state & 0xFFFFu) | ((snap.next_state & 0xFFFFu) << 16u);
-            hdr.time_sec = snap.current_time_sec;
-            hdr.blend_phase = snap.current_phase;
-            hdr.param_1d = snap.next_time_sec;
-            hdr.speed = snap.next_phase;
-            hdr.param_2d = Float2{snap.transition_elapsed, snap.transition_duration};
-            hdr.playing = snap.in_transition;
-            hdr.looping = true;
-            hdr.weight = 1.0f;
-            io_state.layers.push_back(hdr);
-
-            for (size_t li = 0; li < snap.layers.size() && io_state.layers.size() < scene::kMaxSaveAnimLayers; ++li) {
-                scene::SaveAnimLayerState ls{};
-                ls.layer_index = 0x41471000u + static_cast<uint32_t>(li);
-                ls.clip_index = static_cast<uint32_t>(li);
-                ls.time_sec = snap.layers[li].time_sec;
-                ls.blend_phase = snap.layers[li].phase;
-                ls.weight = std::clamp(snap.layers[li].weight, 0.0f, 1.0f);
-                io_state.layers.push_back(ls);
+            scene::SaveAnimGraphState ags{};
+            ags.current_state = snap.current_state;
+            ags.next_state = snap.next_state;
+            ags.in_transition = snap.in_transition;
+            ags.current_time_sec = snap.current_time_sec;
+            ags.current_phase = snap.current_phase;
+            ags.next_time_sec = snap.next_time_sec;
+            ags.next_phase = snap.next_phase;
+            ags.transition_elapsed = snap.transition_elapsed;
+            ags.transition_duration = snap.transition_duration;
+            ags.layers.reserve(snap.layers.size());
+            for (const auto& lyr : snap.layers) {
+                ags.layers.push_back(scene::SaveAnimGraphLayerState{
+                    lyr.time_sec, lyr.phase, std::clamp(lyr.weight, 0.0f, 1.0f)
+                });
             }
-            for (size_t pi = 0; pi < snap.params.size() && io_state.layers.size() < scene::kMaxSaveAnimLayers; ++pi) {
-                scene::SaveAnimLayerState ps{};
-                ps.layer_index = 0x41472000u + static_cast<uint32_t>(pi);
-                ps.clip_index = static_cast<uint32_t>(snap.params[pi].int_val);
-                ps.param_1d = snap.params[pi].float_val;
-                ps.playing = snap.params[pi].bool_val;
-                ps.looping = snap.params[pi].trigger_pending;
-                ps.weight = 1.0f;
-                io_state.layers.push_back(ps);
+            ags.params.reserve(snap.params.size());
+            for (const auto& p : snap.params) {
+                ags.params.push_back(scene::SaveAnimGraphParamState{
+                    p.float_val, p.int_val, p.bool_val, p.trigger_pending
+                });
             }
+            ags.two_bone_iks.reserve(snap.two_bone_iks.size());
+            for (const auto& ik : snap.two_bone_iks) {
+                ags.two_bone_iks.push_back(scene::SaveAnimGraphTwoBoneIkState{
+                    ik.target_pos, ik.pole_target, ik.has_pole_target, ik.weight
+                });
+            }
+            ags.fabrik_iks.reserve(snap.fabrik_iks.size());
+            for (const auto& ik : snap.fabrik_iks) {
+                ags.fabrik_iks.push_back(scene::SaveAnimGraphFabrikIkState{
+                    ik.target_pos, ik.weight
+                });
+            }
+            io_state.anim_graph = std::move(ags);
             return;
         }
+
+        if (const animation::AnimationStateMachine* sm = anim_->get_state_machine(e);
+            sm && (sm->state_count() > 0u || sm->param_count() > 0u)) {
+            io_state.state_machine = to_save_sm(sm->capture_snapshot());
+        }
+
         const size_t n_layers = anim_->layer_count(e);
         io_state.layers.reserve(n_layers);
         for (size_t li = 0; li < n_layers; ++li) {
@@ -195,8 +687,66 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             } else {
                 ls.blend_phase = 0.0f;
             }
-            io_state.layers.push_back(ls);
+            if (lyr->source == animation::AnimLayerSource::StateMachine &&
+                (lyr->state_machine.state_count() > 0u || lyr->state_machine.param_count() > 0u)) {
+                ls.state_machine = to_save_sm(lyr->state_machine.capture_snapshot());
+            }
+            io_state.layers.push_back(std::move(ls));
         }
+    };
+
+    hooks.capture_character_controller_state = [&](ecs::Entity e, scene::SaveCharacterControllerState& io_state) {
+        const std::string ename = entity_name_for(e);
+        auto it = controllers_.find(ename);
+        if (it == controllers_.end()) {
+            return;
+        }
+        const physics::CharacterController::StateSnapshot snap = it->second.capture_snapshot();
+        io_state.has_extended_cc_state = true;
+        if (auto vy_it = controller_vy_.find(ename); vy_it != controller_vy_.end()) {
+            io_state.controller_vy = vy_it->second;
+        } else {
+            io_state.controller_vy = snap.velocity.y;
+        }
+        io_state.yaw = snap.yaw;
+        ecs::Entity ground_ent = snap.ground_entity;
+        if (!ground_ent.is_valid() && snap.ground_body != physics::kInvalidBody &&
+            physics_.is_valid_body(snap.ground_body)) {
+            ground_ent = physics_.body_entity(snap.ground_body);
+        }
+        io_state.ground_entity_id = entity_to_pid(world_, ground_ent);
+        io_state.last_ground_pos = snap.last_ground_pos.to_float3();
+        io_state.last_ground_rot = snap.last_ground_rot;
+        io_state.has_last_ground_pose = snap.has_last_ground_pose;
+        io_state.prev_triggers.clear();
+        io_state.prev_triggers.reserve(snap.prev_triggers.size());
+        for (const auto& tr : snap.prev_triggers) {
+            ecs::Entity tent = tr.entity;
+            if (!tent.is_valid() && tr.body != physics::kInvalidBody && physics_.is_valid_body(tr.body)) {
+                tent = physics_.body_entity(tr.body);
+            }
+            const scene::EntityId tpid = entity_to_pid(world_, tent);
+            if (!tpid.is_valid()) continue;
+            io_state.prev_triggers.push_back(scene::SaveCcTriggerOverlap{
+                tpid, tr.normal.to_float3(), tr.point.to_float3()
+            });
+        }
+        std::sort(io_state.prev_triggers.begin(), io_state.prev_triggers.end(),
+                  [](const scene::SaveCcTriggerOverlap& a, const scene::SaveCcTriggerOverlap& b) noexcept {
+                      return a.entity_id < b.entity_id;
+                  });
+    };
+
+    hooks.capture_audio_state = [&](ecs::Entity e, scene::SaveAudioState& io_state) {
+        if (!audio_ || !audio_->is_initialized()) {
+            return;
+        }
+        double ph = 0.0;
+        bool active = false;
+        audio_->capture_entity_audio_state(e, ph, active);
+        io_state.has_extended_audio_state = true;
+        io_state.playhead_frame = ph;
+        io_state.logical_active = active;
     };
 
     hooks.capture_physics_manifolds = [&](std::vector<scene::SavePhysicsManifold>& out_manifolds) {
@@ -283,6 +833,137 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
                 io_state.velocities = snap.velocities;
             }
         }
+    };
+
+    hooks.capture_extended_state = [&](scene::SaveGameData& io_save) -> Status {
+        // 1. Physics active contact & trigger overlap pairs (prevents spurious Enter events on resume)
+        {
+            std::vector<physics::PhysicsWorld::ActivePairSnapshot> raw_pairs;
+            physics_.export_active_pairs(raw_pairs);
+            io_save.physics_active_pairs.clear();
+            io_save.physics_active_pairs.reserve(raw_pairs.size());
+            for (const auto& rp : raw_pairs) {
+                const scene::EntityId pid_a = entity_to_pid(world_, physics_.body_entity(rp.body_a));
+                const scene::EntityId pid_b = entity_to_pid(world_, physics_.body_entity(rp.body_b));
+                if (!pid_a.is_valid() || !pid_b.is_valid()) continue;
+                io_save.physics_active_pairs.push_back(scene::SavePhysicsActivePair{
+                    pid_a, pid_b, rp.normal.to_float3(), rp.point.to_float3(), rp.impulse, rp.is_trigger
+                });
+            }
+            std::sort(io_save.physics_active_pairs.begin(), io_save.physics_active_pairs.end(),
+                      [](const scene::SavePhysicsActivePair& a, const scene::SavePhysicsActivePair& b) noexcept {
+                          if (a.entity_a != b.entity_a) return a.entity_a < b.entity_a;
+                          if (a.entity_b != b.entity_b) return a.entity_b < b.entity_b;
+                          return a.is_trigger < b.is_trigger;
+                      });
+        }
+
+        // 2. Physics joints (with XPBD lagrange multipliers & break state)
+        {
+            std::vector<physics::PhysicsWorld::JointStateSnapshot> raw_joints;
+            physics_.export_joints(raw_joints);
+            io_save.physics_joints.clear();
+            io_save.physics_joints.reserve(raw_joints.size());
+            for (const auto& rj : raw_joints) {
+                const scene::EntityId pid_a = entity_to_pid(world_, physics_.body_entity(rj.desc.body_a));
+                if (!pid_a.is_valid()) continue;
+                scene::EntityId pid_b{};
+                if (rj.desc.body_b != physics::kInvalidBody) {
+                    pid_b = entity_to_pid(world_, physics_.body_entity(rj.desc.body_b));
+                    if (!pid_b.is_valid()) continue;
+                }
+                scene::SavePhysicsJoint sj{};
+                sj.type = static_cast<uint8_t>(rj.desc.type);
+                sj.entity_a = pid_a;
+                sj.entity_b = pid_b;
+                sj.local_anchor_a = rj.desc.local_anchor_a.to_float3();
+                sj.local_anchor_b = rj.desc.local_anchor_b.to_float3();
+                sj.local_axis_a = rj.desc.local_axis_a.to_float3();
+                sj.local_axis_b = rj.desc.local_axis_b.to_float3();
+                sj.reference_rotation = rj.desc.reference_rotation;
+                sj.use_current_relative_rotation = rj.desc.use_current_relative_rotation;
+                sj.desc_rest_length = rj.desc.rest_length;
+                sj.min_distance = rj.desc.min_distance;
+                sj.max_distance = rj.desc.max_distance;
+                sj.enable_limits = rj.desc.enable_limits;
+                sj.lower_limit = rj.desc.lower_limit;
+                sj.upper_limit = rj.desc.upper_limit;
+                sj.enable_motor = rj.desc.enable_motor;
+                sj.motor_target_velocity = rj.desc.motor_target_velocity;
+                sj.max_motor_force = rj.desc.max_motor_force;
+                sj.compliance = rj.desc.compliance;
+                sj.damping = rj.desc.damping;
+                sj.break_force = rj.desc.break_force;
+                sj.collide_connected = rj.desc.collide_connected;
+                sj.q_ref = rj.q_ref;
+                sj.rest_length = rj.rest_length;
+                sj.broken = rj.broken;
+                sj.lambda_lin = {rj.lambda_lin[0], rj.lambda_lin[1], rj.lambda_lin[2]};
+                sj.lambda_ang = {rj.lambda_ang[0], rj.lambda_ang[1], rj.lambda_ang[2]};
+                sj.lambda_limit = rj.lambda_limit;
+                sj.lambda_motor = rj.lambda_motor;
+                io_save.physics_joints.push_back(sj);
+            }
+        }
+
+        // 3. Particle system snapshot (emitters, live particles, accumulators, pending bursts, ribbons)
+        if (config_.enable_particles) {
+            io_save.particles = to_save_particles(particles_.capture_snapshot(world_));
+        }
+
+        // 4. CrowdManager snapshot
+        if (crowd_ != nullptr) {
+            io_save.crowd = to_save_crowd(crowd_->capture_snapshot(&world_));
+        }
+
+        // 5. FixedStepInputBuffer snapshot (coyote buffer TTLs, held actions/keys, axes)
+        io_save.input_buffer = to_save_input_buffer(input_buffer_.capture_snapshot());
+
+        // 6. AI pending sound stimuli
+        if (ai_ != nullptr) {
+            std::vector<ai::PerceptionSystem::PendingSoundSnapshot> psounds;
+            ai_->perception().capture_pending_sounds(
+                psounds, [&](ecs::Entity ent) { return entity_to_pid(world_, ent); });
+            io_save.ai_pending_sounds.clear();
+            io_save.ai_pending_sounds.reserve(psounds.size());
+            for (const auto& ps : psounds) {
+                io_save.ai_pending_sounds.push_back(scene::SaveAiPendingSound{
+                    ps.position, ps.loudness, ps.source_id, ps.tag, ps.team_id
+                });
+            }
+        }
+
+        // 7. Script pending custom events
+        if (scripts_ != nullptr) {
+            const auto pevs = scripts_->capture_pending_custom_events();
+            io_save.script_pending_events.clear();
+            io_save.script_pending_events.reserve(pevs.size());
+            for (const auto& pe : pevs) {
+                scene::EntityId src_pid{};
+                if (pe.source_entity != STRATUM_SCRIPT_NULL_ENTITY) {
+                    src_pid = entity_to_pid(world_, unpack_entity(pe.source_entity));
+                }
+                io_save.script_pending_events.push_back(scene::SaveScriptPendingEvent{
+                    pe.event_name, src_pid, pe.value, pe.payload
+                });
+            }
+        }
+
+        // 8. Plugin state blobs (sorted canonically by plugin name)
+        {
+            auto pstates = plugin_manager().capture_plugin_states();
+            if (!pstates) {
+                return std::unexpected(pstates.error());
+            }
+            io_save.plugin_states.clear();
+            io_save.plugin_states.reserve(pstates->size());
+            for (auto& pb : *pstates) {
+                io_save.plugin_states.push_back(scene::SavePluginState{
+                    std::move(pb.plugin_name), std::move(pb.data)
+                });
+            }
+        }
+        return {};
     };
 
     return scene::capture_save_state(world_, ctx, hooks);
@@ -600,6 +1281,18 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         }
 
         if (has_target_ag) {
+            if (sk.anim_graph.has_value()) {
+                if (sk.anim_graph->layers.size() > ag_bounds.layer_count) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Saved AnimGraph layer count exceeds target AnimGraph on entity '" + se.name + "'"));
+                }
+                if (sk.anim_graph->params.size() > ag_bounds.param_count) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Saved AnimGraph parameter count exceeds target AnimGraph on entity '" + se.name + "'"));
+                }
+            }
             for (const scene::SaveAnimLayerState& ls : sk.layers) {
                 if (ls.layer_index >= 0x41471000u && ls.layer_index < 0x41472000u) {
                     const size_t li = static_cast<size_t>(ls.layer_index - 0x41471000u);
@@ -875,6 +1568,21 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         double clock_accumulator = 0.0;
         bool paused = false;
         uint64_t rng_seed = 0u;
+        uint64_t prefab_spawn_seq = 0ULL;
+        uint64_t physics_rng_seed = 0ULL;
+        uint64_t physics_rng_state = 0ULL;
+        uint64_t ai_rng_seed = 0ULL;
+        uint64_t ai_rng_state = 0ULL;
+        uint64_t script_rng_seed = 0ULL;
+        uint64_t script_rng_state = 0ULL;
+        std::vector<physics::PhysicsWorld::ActivePairSnapshot> physics_active_pairs;
+        std::vector<physics::PhysicsWorld::JointStateSnapshot> physics_joints;
+        std::unordered_map<std::string, physics::CharacterController::StateSnapshot> cc_snapshots;
+        std::unordered_map<std::string, float> controller_vy;
+        std::optional<nav::CrowdManager::SystemSnapshot> crowd_snap;
+        std::vector<ai::PerceptionSystem::PendingSoundSnapshot> ai_pending_sounds;
+        std::vector<scripting::ScriptSystem::PendingCustomEventSnapshot> script_pending_events;
+        std::vector<plugin::PluginStateBlob> plugin_states;
         FixedStepInputBuffer input_buffer{};
 
         bool seq_loaded = false;
@@ -1028,9 +1736,35 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     ckpt.fixed_dt = clock_.fixed_dt();
     ckpt.time_scale = clock_.time_scale();
     ckpt.render_frame = clock_.render_frame();
-    ckpt.clock_accumulator = clock_.accumulator();
+    ckpt.clock_accumulator = clock_.exact_accumulator();
     ckpt.paused = clock_.is_paused();
     ckpt.rng_seed = rng_seed_;
+    ckpt.prefab_spawn_seq = prefab_spawn_seq_;
+    ckpt.physics_rng_seed = physics_.rng_seed();
+    ckpt.physics_rng_state = physics_.rng_state();
+    physics_.export_active_pairs(ckpt.physics_active_pairs);
+    physics_.export_joints(ckpt.physics_joints);
+    for (const auto& [cname, cc] : controllers_) {
+        ckpt.cc_snapshots.emplace(cname, cc.capture_snapshot());
+    }
+    ckpt.controller_vy = controller_vy_;
+    if (crowd_ != nullptr) {
+        ckpt.crowd_snap = crowd_->capture_snapshot(&world_);
+    }
+    if (ai_ != nullptr) {
+        ckpt.ai_rng_seed = ai_->rng_seed();
+        ckpt.ai_rng_state = ai_->rng_state();
+        ai_->perception().capture_pending_sounds(
+            ckpt.ai_pending_sounds, [&](ecs::Entity ent) { return entity_to_pid(world_, ent); });
+    }
+    if (scripts_ != nullptr) {
+        ckpt.script_rng_seed = scripts_->rng_seed();
+        ckpt.script_rng_state = scripts_->rng_state();
+        ckpt.script_pending_events = scripts_->capture_pending_custom_events();
+    }
+    if (auto pstates = plugin_manager().capture_plugin_states(); pstates) {
+        ckpt.plugin_states = std::move(*pstates);
+    }
     ckpt.input_buffer = input_buffer_;
 
     ckpt.seq_loaded = sequence_player_.is_loaded();
@@ -1050,6 +1784,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         ckpt.streamer_config = streamer_->config();
     }
 
+    bool restored_any_extended_cc = false;
     auto make_restore_hooks = [&]() -> scene::SaveRestoreHooks {
         scene::SaveRestoreHooks hooks{};
         hooks.on_entity_despawning = [&](ecs::Entity e) {
@@ -1092,11 +1827,16 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                 : (world_.get<ecs::TransformComponent>(e)
                        ? Vec3(world_.get<ecs::TransformComponent>(e)->position)
                        : Vec3::zero());
-            const Quat rot = tf_snap
-                ? tf_snap->rotation.normalized()
+            const Quat raw_rot = tf_snap
+                ? tf_snap->rotation
                 : (world_.get<ecs::TransformComponent>(e)
-                       ? world_.get<ecs::TransformComponent>(e)->rotation.normalized()
+                       ? world_.get<ecs::TransformComponent>(e)->rotation
                        : Quat::identity());
+            const float rn2 = raw_rot.x * raw_rot.x + raw_rot.y * raw_rot.y +
+                              raw_rot.z * raw_rot.z + raw_rot.w * raw_rot.w;
+            const Quat rot = (!std::isfinite(rn2) || rn2 < 1e-12f)
+                ? Quat::identity()
+                : ((std::abs(rn2 - 1.0f) > 1e-3f) ? raw_rot.normalized() : raw_rot);
 
             if (!physics_.is_valid_body(rb->body_handle)) {
                 if (const auto* col = world_.get<ecs::ColliderDescComponent>(e)) {
@@ -1122,6 +1862,19 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             }
 
             if (physics_.is_valid_body(rb->body_handle)) {
+                const auto* pid_c = world_.get<ecs::PersistentIdComponent>(e);
+                const auto* name_c = world_.get<ecs::NameComponent>(e);
+                uint64_t b_pid_hi = (pid_c && pid_c->is_valid()) ? pid_c->hi : 0ULL;
+                uint64_t b_pid_lo = (pid_c && pid_c->is_valid()) ? pid_c->lo : 0ULL;
+                uint64_t b_nh = 0ULL;
+                if (name_c && !name_c->view().empty()) {
+                    if (b_pid_hi == 0ULL && b_pid_lo == 0ULL) {
+                        derive_dynamic_persistent_id(name_c->view(), b_pid_hi, b_pid_lo);
+                    }
+                    const uint64_t nh = fnv1a_64(name_c->view());
+                    b_nh = (nh == 0ULL) ? 1ULL : nh;
+                }
+                physics_.set_body_persistent_id(rb->body_handle, b_pid_hi, b_pid_lo, b_nh);
                 physics_.restore_body_state(
                     rb->body_handle,
                     pos,
@@ -1142,48 +1895,145 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
 
         hooks.restore_animation_state = [&](ecs::Entity e, const scene::SaveSkinnedState& sk) -> Status {
             if (!anim_) return {};
+
+            auto restore_common_anim_extras = [&]() {
+                anim_->set_entity_morph_weights(e, sk.morph_weights);
+                anim_->clear_morph_weight_overrides(e);
+                for (const scene::SaveMorphOverride& ov : sk.morph_overrides) {
+                    anim_->set_morph_weight_override(e, ov.target_index, ov.weight);
+                }
+                if (sk.has_root_motion_state) {
+                    animation::RootMotionDelta lrm{};
+                    lrm.delta_pos = Vec3(sk.last_root_motion_pos);
+                    lrm.delta_rot = sk.last_root_motion_rot;
+                    animation::RootMotionDelta prm{};
+                    prm.delta_pos = Vec3(sk.pending_root_motion_pos);
+                    prm.delta_rot = sk.pending_root_motion_rot;
+                    anim_->set_root_motion_state(e, lrm, prm);
+                } else {
+                    anim_->reset_pending_root_motion(e);
+                }
+                {
+                    std::vector<animation::TwoBoneIkParams> tb;
+                    tb.reserve(sk.two_bone_iks.size());
+                    for (const auto& ik : sk.two_bone_iks) {
+                        animation::TwoBoneIkParams p{};
+                        p.root_joint = ik.root_joint;
+                        p.mid_joint = ik.mid_joint;
+                        p.end_joint = ik.end_joint;
+                        p.target_pos = Vec3(ik.target_pos);
+                        p.pole_target = Vec3(ik.pole_target);
+                        p.use_pole_target = ik.use_pole_target;
+                        p.weight = ik.weight;
+                        p.max_extension_ratio = ik.max_extension_ratio;
+                        tb.push_back(p);
+                    }
+                    anim_->set_entity_two_bone_iks(e, tb);
+
+                    std::vector<animation::FabrikIkParams> fb;
+                    fb.reserve(sk.fabrik_iks.size());
+                    for (const auto& ik : sk.fabrik_iks) {
+                        animation::FabrikIkParams p{};
+                        p.chain_joints = ik.chain_joints;
+                        p.target_pos = Vec3(ik.target_pos);
+                        p.tolerance = ik.tolerance;
+                        p.max_iterations = ik.max_iterations;
+                        p.weight = ik.weight;
+                        p.max_cone_angles_deg = ik.max_cone_angles_deg;
+                        p.default_max_cone_angle_deg = ik.default_max_cone_angle_deg;
+                        fb.push_back(std::move(p));
+                    }
+                    anim_->set_entity_fabrik_iks(e, fb);
+                }
+            };
+
             if (animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
-                bool has_hdr = false;
                 animation::AnimGraphRuntimeSnapshot snap = ag->capture_snapshot();
-                for (const scene::SaveAnimLayerState& ls : sk.layers) {
-                    if (ls.layer_index == 0x41470000u) {
-                        has_hdr = true;
-                        snap.current_state = ls.clip_index & 0xFFFFu;
-                        snap.next_state = (ls.clip_index >> 16u) & 0xFFFFu;
-                        snap.current_time_sec = ls.time_sec;
-                        snap.current_phase = ls.blend_phase;
-                        snap.next_time_sec = ls.param_1d;
-                        snap.next_phase = ls.speed;
-                        snap.transition_elapsed = ls.param_2d.x;
-                        snap.transition_duration = ls.param_2d.y;
-                        snap.in_transition = ls.playing;
-                    } else if (ls.layer_index >= 0x41471000u && ls.layer_index < 0x41472000u) {
-                        const size_t li = static_cast<size_t>(ls.layer_index - 0x41471000u);
-                        if (li >= snap.layers.size()) {
-                            return std::unexpected(make_error(
-                                ErrorCode::ValidationError,
-                                "Saved AnimGraph layer index out of range"));
+                if (sk.anim_graph.has_value()) {
+                    const scene::SaveAnimGraphState& ags = *sk.anim_graph;
+                    if (ags.layers.size() > snap.layers.size()) {
+                        return std::unexpected(make_error(
+                            ErrorCode::ValidationError,
+                            "Saved AnimGraph layer count exceeds bound AnimGraph"));
+                    }
+                    if (ags.params.size() > snap.params.size()) {
+                        return std::unexpected(make_error(
+                            ErrorCode::ValidationError,
+                            "Saved AnimGraph parameter count exceeds bound AnimGraph"));
+                    }
+                    snap.current_state = ags.current_state;
+                    snap.next_state = ags.next_state;
+                    snap.in_transition = ags.in_transition;
+                    snap.current_time_sec = ags.current_time_sec;
+                    snap.current_phase = ags.current_phase;
+                    snap.next_time_sec = ags.next_time_sec;
+                    snap.next_phase = ags.next_phase;
+                    snap.transition_elapsed = ags.transition_elapsed;
+                    snap.transition_duration = ags.transition_duration;
+                    for (size_t li = 0u; li < ags.layers.size(); ++li) {
+                        snap.layers[li].time_sec = ags.layers[li].time_sec;
+                        snap.layers[li].phase = ags.layers[li].phase;
+                        snap.layers[li].weight = ags.layers[li].weight;
+                    }
+                    for (size_t pi = 0u; pi < ags.params.size(); ++pi) {
+                        snap.params[pi].float_val = ags.params[pi].float_val;
+                        snap.params[pi].int_val = ags.params[pi].int_val;
+                        snap.params[pi].bool_val = ags.params[pi].bool_val;
+                        snap.params[pi].trigger_pending = ags.params[pi].trigger_pending;
+                    }
+                    for (size_t ki = 0u; ki < std::min(ags.two_bone_iks.size(), snap.two_bone_iks.size()); ++ki) {
+                        snap.two_bone_iks[ki].target_pos = ags.two_bone_iks[ki].target_pos;
+                        snap.two_bone_iks[ki].pole_target = ags.two_bone_iks[ki].pole_target;
+                        snap.two_bone_iks[ki].has_pole_target = ags.two_bone_iks[ki].has_pole_target;
+                        snap.two_bone_iks[ki].weight = ags.two_bone_iks[ki].weight;
+                    }
+                    for (size_t ki = 0u; ki < std::min(ags.fabrik_iks.size(), snap.fabrik_iks.size()); ++ki) {
+                        snap.fabrik_iks[ki].target_pos = ags.fabrik_iks[ki].target_pos;
+                        snap.fabrik_iks[ki].weight = ags.fabrik_iks[ki].weight;
+                    }
+                    ag->restore_snapshot(snap);
+                } else {
+                    bool has_hdr = false;
+                    for (const scene::SaveAnimLayerState& ls : sk.layers) {
+                        if (ls.layer_index == 0x41470000u) {
+                            has_hdr = true;
+                            snap.current_state = ls.clip_index & 0xFFFFu;
+                            snap.next_state = (ls.clip_index >> 16u) & 0xFFFFu;
+                            snap.current_time_sec = ls.time_sec;
+                            snap.current_phase = ls.blend_phase;
+                            snap.next_time_sec = ls.param_1d;
+                            snap.next_phase = ls.speed;
+                            snap.transition_elapsed = ls.param_2d.x;
+                            snap.transition_duration = ls.param_2d.y;
+                            snap.in_transition = ls.playing;
+                        } else if (ls.layer_index >= 0x41471000u && ls.layer_index < 0x41472000u) {
+                            const size_t li = static_cast<size_t>(ls.layer_index - 0x41471000u);
+                            if (li >= snap.layers.size()) {
+                                return std::unexpected(make_error(
+                                    ErrorCode::ValidationError,
+                                    "Saved AnimGraph layer index out of range"));
+                            }
+                            snap.layers[li].time_sec = ls.time_sec;
+                            snap.layers[li].phase = ls.blend_phase;
+                            snap.layers[li].weight = ls.weight;
+                        } else if (ls.layer_index >= 0x41472000u && ls.layer_index < 0x41473000u) {
+                            const size_t pi = static_cast<size_t>(ls.layer_index - 0x41472000u);
+                            if (pi >= snap.params.size()) {
+                                return std::unexpected(make_error(
+                                    ErrorCode::ValidationError,
+                                    "Saved AnimGraph parameter index out of range"));
+                            }
+                            snap.params[pi].int_val = static_cast<int32_t>(ls.clip_index);
+                            snap.params[pi].float_val = ls.param_1d;
+                            snap.params[pi].bool_val = ls.playing;
+                            snap.params[pi].trigger_pending = ls.looping;
                         }
-                        snap.layers[li].time_sec = ls.time_sec;
-                        snap.layers[li].phase = ls.blend_phase;
-                        snap.layers[li].weight = ls.weight;
-                    } else if (ls.layer_index >= 0x41472000u && ls.layer_index < 0x41473000u) {
-                        const size_t pi = static_cast<size_t>(ls.layer_index - 0x41472000u);
-                        if (pi >= snap.params.size()) {
-                            return std::unexpected(make_error(
-                                ErrorCode::ValidationError,
-                                "Saved AnimGraph parameter index out of range"));
-                        }
-                        snap.params[pi].int_val = static_cast<int32_t>(ls.clip_index);
-                        snap.params[pi].float_val = ls.param_1d;
-                        snap.params[pi].bool_val = ls.playing;
-                        snap.params[pi].trigger_pending = ls.looping;
+                    }
+                    if (has_hdr) {
+                        ag->restore_snapshot(snap);
                     }
                 }
-                if (has_hdr) {
-                    ag->restore_snapshot(snap);
-                }
-                anim_->reset_pending_root_motion(e);
+                restore_common_anim_extras();
                 if (!anim_->evaluate_anim_graph_pose(e, world_)) {
                     return std::unexpected(make_error(
                         ErrorCode::ValidationError,
@@ -1191,6 +2041,16 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                 }
                 return {};
             }
+
+            anim_->set_use_state_machine(e, sk.use_state_machine);
+            if (auto* sm = anim_->get_state_machine(e)) {
+                if (sk.state_machine.has_value()) {
+                    sm->restore_snapshot(from_save_sm(*sk.state_machine));
+                } else {
+                    sm->restore_snapshot(animation::AnimationStateMachine::StateSnapshot{});
+                }
+            }
+
             const size_t n_layers = anim_->layer_count(e);
             for (const scene::SaveAnimLayerState& ls : sk.layers) {
                 if (ls.layer_index >= 0x41470000u) {
@@ -1210,19 +2070,87 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                     } else if (lyr->source == animation::AnimLayerSource::BlendSpace2D) {
                         lyr->blend_space_2d.set_normalized_phase(ls.blend_phase);
                     }
+                    if (ls.state_machine.has_value()) {
+                        lyr->state_machine.restore_snapshot(from_save_sm(*ls.state_machine));
+                    } else {
+                        lyr->state_machine.restore_snapshot(animation::AnimationStateMachine::StateSnapshot{});
+                    }
                 } else if (n_layers > 0u) {
                     return std::unexpected(make_error(
                         ErrorCode::ValidationError,
                         "Saved animation layer index out of range during save restore"));
                 }
             }
-            anim_->reset_pending_root_motion(e);
+            restore_common_anim_extras();
+            (void)anim_->evaluate_entity_pose(e, world_);
             return {};
         };
 
         hooks.restore_audio_state = [](ecs::Entity, const scene::SaveAudioState&) -> Status {
             return {};
         };
+
+        hooks.restore_character_controller_state =
+            [&](ecs::Entity e, const scene::SaveCharacterControllerState& ccs) -> Status {
+                if (!ccs.has_extended_cc_state) {
+                    return {};
+                }
+                restored_any_extended_cc = true;
+                const std::string ename = entity_name_for(e);
+                auto it = controllers_.find(ename);
+                if (it == controllers_.end()) {
+                    const auto* ccc = world_.get<ecs::CharacterControllerComponent>(e);
+                    physics::CharacterControllerDesc desc{};
+                    if (ccc != nullptr) {
+                        desc = physics::CharacterControllerDesc::from_component(*ccc, e);
+                    } else {
+                        desc.radius = ccs.radius;
+                        desc.half_height = ccs.half_height;
+                        desc.max_slope_deg = ccs.max_slope_deg;
+                        desc.step_height = ccs.step_height;
+                        desc.skin_width = ccs.skin_width;
+                        desc.collision_layer = ccs.collision_layer;
+                        desc.collision_mask = ccs.collision_mask;
+                        desc.entity = e;
+                    }
+                    it = controllers_.emplace(ename, physics::CharacterController(desc)).first;
+                }
+                if (const auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+                    rb && physics_.is_valid_body(rb->body_handle)) {
+                    it->second.set_proxy_body(rb->body_handle);
+                } else {
+                    it->second.set_proxy_body(physics::kInvalidBody);
+                }
+
+                physics::CharacterController::StateSnapshot cc_snap{};
+                if (const auto* tf = world_.get<ecs::TransformComponent>(e)) {
+                    cc_snap.position = Vec3(tf->position);
+                }
+                cc_snap.yaw = ccs.yaw;
+                cc_snap.velocity = Vec3(ccs.velocity);
+                cc_snap.grounded = ccs.grounded;
+                cc_snap.hit_ceiling = ccs.hit_ceiling;
+                cc_snap.hit_wall = ccs.hit_wall;
+                cc_snap.stepped_up = ccs.stepped_up;
+                cc_snap.ground_normal = Vec3(ccs.ground_normal);
+                cc_snap.ground_entity = pid_to_entity(world_, entity_map_, ccs.ground_entity_id);
+                cc_snap.ground_body = resolve_entity_body(world_, physics_, cc_snap.ground_entity);
+                cc_snap.last_ground_pos = Vec3(ccs.last_ground_pos);
+                cc_snap.last_ground_rot = ccs.last_ground_rot;
+                cc_snap.has_last_ground_pose = ccs.has_last_ground_pose;
+                cc_snap.prev_triggers.reserve(ccs.prev_triggers.size());
+                for (const scene::SaveCcTriggerOverlap& tr : ccs.prev_triggers) {
+                    const ecs::Entity tent = pid_to_entity(world_, entity_map_, tr.entity_id);
+                    const physics::BodyHandle tbody = resolve_entity_body(world_, physics_, tent);
+                    if (tbody == physics::kInvalidBody) continue;
+                    cc_snap.prev_triggers.push_back(physics::CharacterController::ActiveTriggerSnapshot{
+                        tbody, tent, Vec3(tr.normal), Vec3(tr.point)
+                    });
+                }
+                it->second.restore_snapshot(cc_snap);
+                controller_vy_[ename] = ccs.controller_vy;
+                return {};
+            };
 
         hooks.restore_script_state = [&](ecs::Entity e, const scene::SaveScriptState& sc) -> Status {
             if (!scripts_) {
@@ -1247,6 +2175,28 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             }
             snap.vm_registers = sc.vm_registers;
             snap.native_state = sc.native_state;
+            snap.has_extended_vm_state = sc.has_extended_vm_state;
+            if (sc.has_extended_vm_state) {
+                snap.entity_regs.fill(STRATUM_SCRIPT_NULL_ENTITY);
+                for (size_t ri = 0u; ri < std::min(sc.vm_entity_regs.size(), snap.entity_regs.size()); ++ri) {
+                    const ecs::Entity target = pid_to_entity(world_, entity_map_, sc.vm_entity_regs[ri]);
+                    if (target.is_valid()) {
+                        snap.entity_regs[ri] = target.packed();
+                    }
+                }
+                snap.string_regs.fill(UINT32_MAX);
+                for (size_t ri = 0u; ri < std::min(sc.vm_string_regs.size(), snap.string_regs.size()); ++ri) {
+                    snap.string_regs[ri] = sc.vm_string_regs[ri];
+                }
+                snap.dynamic_strings = sc.vm_dynamic_strings;
+                const ecs::Entity lev_ent = pid_to_entity(world_, entity_map_, sc.last_event_entity);
+                snap.last_event_entity = lev_ent.is_valid() ? lev_ent.packed() : STRATUM_SCRIPT_NULL_ENTITY;
+                snap.last_event_float = sc.last_event_float;
+                snap.last_event_str_idx = sc.last_event_str_idx;
+                snap.paused_pc = sc.paused_pc;
+                snap.paused_node_id = sc.paused_node_id;
+                snap.is_paused = sc.is_paused;
+            }
             return scripts_->restore_entity_script_state(world_, e, snap);
         };
 
@@ -1715,10 +2665,20 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             ckpt.clock_accumulator,
             ckpt.paused);
         rng_seed_ = ckpt.rng_seed;
+        prefab_spawn_seq_ = ckpt.prefab_spawn_seq;
         input_buffer_ = ckpt.input_buffer;
+
+        physics_.restore_rng_state(ckpt.physics_rng_seed, ckpt.physics_rng_state);
+        if (!world_replaced && !streamer_mutated) {
+            physics_.import_active_pairs(ckpt.physics_active_pairs);
+            physics_.clear_joints();
+            physics_.import_joints(ckpt.physics_joints);
+        }
 
         ecs::propagate_transforms(world_);
         if (scripts_) {
+            scripts_->restore_rng_state(ckpt.script_rng_seed, ckpt.script_rng_state);
+            scripts_->restore_pending_custom_events(ckpt.script_pending_events);
             scripts_->cleanup_orphaned_instances(world_);
         }
         if (anim_) {
@@ -1728,12 +2688,26 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             }
         }
         if (ai_) {
+            ai_->restore_rng_state(ckpt.ai_rng_seed, ckpt.ai_rng_state);
+            ai_->perception().restore_pending_sounds(
+                ckpt.ai_pending_sounds,
+                [&](scene::EntityId pid) { return pid_to_entity(world_, entity_map_, pid); });
             ai_->reclaim_orphaned_entities(world_);
         }
+        if (crowd_ != nullptr && ckpt.crowd_snap.has_value()) {
+            crowd_->restore_snapshot(*ckpt.crowd_snap, &world_);
+        }
+        (void)plugin_manager().restore_plugin_states(ckpt.plugin_states);
         if (streamer_ && streamer_->is_initialized()) {
             streamer_->prune_dead_entities();
         }
         reset_character_controllers_state();
+        for (const auto& [cname, ccsnap] : ckpt.cc_snapshots) {
+            if (auto cit = controllers_.find(cname); cit != controllers_.end()) {
+                cit->second.restore_snapshot(ccsnap);
+            }
+        }
+        controller_vy_ = ckpt.controller_vy;
         wire_ai_and_audio_callbacks();
     };
 
@@ -1884,6 +2858,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     physics_.clear_contact_cache();
 
     // Phase 4: Restore ECS entities & subsystem states keyed by persistent EntityId.
+    restored_any_extended_cc = false;
     auto restore_res = scene::restore_save_state(save, world_, &entity_map_, make_restore_hooks());
     if (!restore_res) {
         rollback_to_checkpoint();
@@ -1915,6 +2890,19 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         ecs::propagate_transforms(world_);
     }
 
+    // Phase 5b: Restore/reset plugin state blobs BEFORE Atomic Commit so invalid plugin blobs roll back cleanly!
+    {
+        std::vector<plugin::PluginStateBlob> pblobs;
+        pblobs.reserve(save.plugin_states.size());
+        for (const scene::SavePluginState& ps : save.plugin_states) {
+            pblobs.push_back(plugin::PluginStateBlob{ps.plugin_name, ps.data});
+        }
+        if (auto pst = plugin_manager().restore_plugin_states(pblobs); !pst) {
+            rollback_to_checkpoint();
+            return std::unexpected(pst.error());
+        }
+    }
+
     // =========================================================================
     // ATOMIC COMMIT (Infallible post-restore finalization — Phases 1–5 ALL OK!)
     // =========================================================================
@@ -1923,6 +2911,81 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         stashed_scripts.reset();
     }
     physics_.clear_pending_frame_forces();
+
+    // Restore Physics active pairs (prevents spurious Enter events), joints, and RNG state
+    if (!save.physics_active_pairs.empty()) {
+        std::vector<physics::PhysicsWorld::ActivePairSnapshot> raw_pairs;
+        raw_pairs.reserve(save.physics_active_pairs.size());
+        for (const scene::SavePhysicsActivePair& sp : save.physics_active_pairs) {
+            const physics::BodyHandle ha = resolve_entity_body(
+                world_, physics_, pid_to_entity(world_, entity_map_, sp.entity_a));
+            const physics::BodyHandle hb = resolve_entity_body(
+                world_, physics_, pid_to_entity(world_, entity_map_, sp.entity_b));
+            if (ha == physics::kInvalidBody || hb == physics::kInvalidBody) continue;
+            raw_pairs.push_back(physics::PhysicsWorld::ActivePairSnapshot{
+                ha, hb, Vec3(sp.normal), Vec3(sp.point), sp.impulse, sp.is_trigger
+            });
+        }
+        physics_.import_active_pairs(raw_pairs);
+    }
+    physics_.clear_joints();
+    if (!save.physics_joints.empty()) {
+        std::vector<physics::PhysicsWorld::JointStateSnapshot> raw_joints;
+        raw_joints.reserve(save.physics_joints.size());
+        for (const scene::SavePhysicsJoint& sj : save.physics_joints) {
+            const physics::BodyHandle ha = resolve_entity_body(
+                world_, physics_, pid_to_entity(world_, entity_map_, sj.entity_a));
+            if (ha == physics::kInvalidBody) continue;
+            physics::BodyHandle hb = physics::kInvalidBody;
+            if (sj.entity_b.is_valid()) {
+                hb = resolve_entity_body(
+                    world_, physics_, pid_to_entity(world_, entity_map_, sj.entity_b));
+                if (hb == physics::kInvalidBody) continue;
+            }
+            physics::PhysicsWorld::JointStateSnapshot rj{};
+            rj.desc.type = static_cast<physics::JointType>(sj.type);
+            rj.desc.body_a = ha;
+            rj.desc.body_b = hb;
+            rj.desc.local_anchor_a = Vec3(sj.local_anchor_a);
+            rj.desc.local_anchor_b = Vec3(sj.local_anchor_b);
+            rj.desc.local_axis_a = Vec3(sj.local_axis_a);
+            rj.desc.local_axis_b = Vec3(sj.local_axis_b);
+            rj.desc.reference_rotation = sj.reference_rotation;
+            rj.desc.use_current_relative_rotation = sj.use_current_relative_rotation;
+            rj.desc.rest_length = sj.desc_rest_length;
+            rj.desc.min_distance = sj.min_distance;
+            rj.desc.max_distance = sj.max_distance;
+            rj.desc.enable_limits = sj.enable_limits;
+            rj.desc.lower_limit = sj.lower_limit;
+            rj.desc.upper_limit = sj.upper_limit;
+            rj.desc.enable_motor = sj.enable_motor;
+            rj.desc.motor_target_velocity = sj.motor_target_velocity;
+            rj.desc.max_motor_force = sj.max_motor_force;
+            rj.desc.compliance = sj.compliance;
+            rj.desc.damping = sj.damping;
+            rj.desc.break_force = sj.break_force;
+            rj.desc.collide_connected = sj.collide_connected;
+            rj.q_ref = sj.q_ref;
+            rj.rest_length = sj.rest_length;
+            rj.broken = sj.broken;
+            rj.lambda_lin[0] = sj.lambda_lin[0];
+            rj.lambda_lin[1] = sj.lambda_lin[1];
+            rj.lambda_lin[2] = sj.lambda_lin[2];
+            rj.lambda_ang[0] = sj.lambda_ang[0];
+            rj.lambda_ang[1] = sj.lambda_ang[1];
+            rj.lambda_ang[2] = sj.lambda_ang[2];
+            rj.lambda_limit = sj.lambda_limit;
+            rj.lambda_motor = sj.lambda_motor;
+            raw_joints.push_back(rj);
+        }
+        physics_.import_joints(raw_joints);
+    }
+    if (save.meta.physics_rng_state != 0ULL) {
+        physics_.restore_rng_state(save.meta.rng_seed, save.meta.physics_rng_state);
+    } else {
+        physics_.set_rng_seed(save.meta.rng_seed);
+    }
+
     if (audio_) {
         if (!world_replaced) {
             for (const ActiveAudioVoiceBackup& av : ckpt.active_audio_voices) {
@@ -1931,39 +2994,131 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                 }
             }
         }
+        audio_->clear_ecs_voices();
         world_.each<ecs::AudioSourceComponent>(
             [](ecs::Entity, ecs::AudioSourceComponent& au) {
                 au.voice_handle = audio::kInvalidVoice;
             });
+        for (const scene::SaveEntitySnapshot& se : save.entities) {
+            if (!se.audio_source || !se.audio_source->has_extended_audio_state) continue;
+            const ecs::Entity target = pid_to_entity(world_, entity_map_, se.id);
+            if (!target.is_valid()) continue;
+            audio_->restore_entity_audio_state(
+                world_, target, se.audio_source->playhead_frame, se.audio_source->logical_active);
+        }
+        sync_deterministic_audio_mode();
     }
     if (scripts_) {
+        std::vector<scripting::ScriptSystem::PendingCustomEventSnapshot> pevs;
+        pevs.reserve(save.script_pending_events.size());
+        for (const scene::SaveScriptPendingEvent& ev : save.script_pending_events) {
+            const ecs::Entity src = pid_to_entity(world_, entity_map_, ev.source_id);
+            pevs.push_back(scripting::ScriptSystem::PendingCustomEventSnapshot{
+                src.is_valid() ? src.packed() : STRATUM_SCRIPT_NULL_ENTITY,
+                ev.event_name,
+                ev.float_arg,
+                ev.string_arg
+            });
+        }
+        scripts_->restore_pending_custom_events(pevs);
+        if (save.meta.script_rng_state != 0ULL) {
+            scripts_->restore_rng_state(save.meta.rng_seed, save.meta.script_rng_state);
+        } else {
+            scripts_->set_rng_seed(save.meta.rng_seed);
+        }
         scripts_->cleanup_orphaned_instances(world_);
     }
     if (streamer_ && streamer_->is_initialized()) {
         streamer_->prune_dead_entities();
     }
     if (config_.enable_particles) {
-        particles_.clear();
-        if (host_hooks && host_hooks->reset_gpu_particles) {
-            host_hooks->reset_gpu_particles();
+        if (save.particles.has_value()) {
+            particles_.restore_snapshot(from_save_particles(*save.particles, world_, entity_map_), world_);
+            if (host_hooks && host_hooks->reset_gpu_particles) {
+                host_hooks->reset_gpu_particles();
+            }
+        } else {
+            particles_.clear();
+            particles_.set_rng_seed(save.meta.rng_seed);
+            if (host_hooks && host_hooks->reset_gpu_particles) {
+                host_hooks->reset_gpu_particles();
+            }
+            particles_.sync_from_ecs(world_);
         }
-        particles_.sync_from_ecs(world_);
+    }
+    if (crowd_ != nullptr) {
+        world_.each<ecs::NavAgentComponent>([&](ecs::Entity e, ecs::NavAgentComponent& navc) {
+            navc.agent_handle = nav::kInvalidCrowdAgent;
+            if (ai_) {
+                ai_->set_agent_crowd_handle(e, nav::kInvalidCrowdAgent);
+            }
+        });
+        if (ai_) {
+            world_.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) {
+                ai_->set_agent_crowd_handle(e, nav::kInvalidCrowdAgent);
+            });
+        }
+        if (save.crowd.has_value()) {
+            const nav::CrowdManager::SystemSnapshot csnap = from_save_crowd(*save.crowd, world_, entity_map_);
+            crowd_->restore_snapshot(csnap, &world_);
+            for (const auto& ag : csnap.agents) {
+                if (!ag.entity.is_valid() || !world_.is_alive(ag.entity)) continue;
+                if (auto* navc = world_.get<ecs::NavAgentComponent>(ag.entity)) {
+                    navc->agent_handle = ag.handle;
+                }
+                if (ai_) {
+                    ai_->set_agent_crowd_handle(ag.entity, ag.handle);
+                }
+            }
+        } else {
+            crowd_->clear();
+        }
     }
     if (host_hooks && host_hooks->reset_gpu_cloth_and_atmosphere) {
         host_hooks->reset_gpu_cloth_and_atmosphere();
     }
-    sync_world_cloth_meshes();
+    if (config_.enable_cloth_hair) {
+        sync_world_cloth_meshes();
+    }
     if (anim_) {
         anim_->reclaim_orphaned_entities(world_);
         anim_->refresh_ik_and_skin_matrices(world_);
     }
     if (ai_) {
         ai_->perception().clear_pending_sounds();
+        if (!save.ai_pending_sounds.empty()) {
+            std::vector<ai::PerceptionSystem::PendingSoundSnapshot> psounds;
+            psounds.reserve(save.ai_pending_sounds.size());
+            for (const scene::SaveAiPendingSound& s : save.ai_pending_sounds) {
+                psounds.push_back(ai::PerceptionSystem::PendingSoundSnapshot{
+                    s.position, s.loudness, s.source_id, s.team_id, s.tag
+                });
+            }
+            ai_->perception().restore_pending_sounds(
+                psounds, [&](scene::EntityId pid) { return pid_to_entity(world_, entity_map_, pid); });
+        }
+        if (save.meta.ai_rng_state != 0ULL) {
+            ai_->restore_rng_state(save.meta.rng_seed, save.meta.ai_rng_state);
+        } else {
+            ai_->set_rng_seed(save.meta.rng_seed);
+        }
         ai_->reclaim_orphaned_entities(world_);
         wire_ai_and_audio_callbacks();
     }
-    reset_character_controllers_state();
+    if (restored_any_extended_cc) {
+        if (config_.auto_step_character_controllers) {
+            sync_character_controllers_from_ecs();
+        }
+    } else {
+        reset_character_controllers_state();
+    }
+    if (save.input_buffer.has_value()) {
+        input_buffer_.restore_snapshot(from_save_input_buffer(*save.input_buffer));
+    } else {
+        input_buffer_.clear();
+    }
 
+    prefab_spawn_seq_ = save.meta.prefab_spawn_seq;
     clock_.restore_state(
         save.meta.sim_time,
         save.meta.fixed_tick,

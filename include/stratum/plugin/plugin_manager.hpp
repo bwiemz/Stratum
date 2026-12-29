@@ -95,6 +95,11 @@ struct LoadedPluginInfo {
     size_t upscaler_provider_count = 0u;
 };
 
+struct PluginStateBlob {
+    std::string plugin_name;
+    std::vector<uint8_t> data;
+};
+
 // Pure-CPU cross-platform PluginManager (ZERO SDL3/Vulkan dependencies).
 // Uses core::os_load_library / os_get_symbol / os_unload_library with copy-to-temp
 // hot-reload isolation, transactional rollback on failed on_load(), automatic cleanup
@@ -165,6 +170,13 @@ public:
     [[nodiscard]] bool has_upscaler_provider(std::string_view name) const noexcept;
     [[nodiscard]] std::vector<RegisteredUpscalerProviderInfo> upscaler_providers() const;
 
+    // Deterministic plugin state hooks (sorted canonically by plugin name).
+    [[nodiscard]] bool has_state_hash_hooks() const noexcept;
+    void reset_all_plugin_states() noexcept;
+    [[nodiscard]] uint64_t compute_plugins_state_hash() const noexcept;
+    [[nodiscard]] Result<std::vector<PluginStateBlob>> capture_plugin_states() const;
+    [[nodiscard]] Status restore_plugin_states(const std::vector<PluginStateBlob>& blobs);
+
     // Query loaded plugins.
     [[nodiscard]] size_t plugin_count() const noexcept;
     [[nodiscard]] bool is_loaded(std::string_view plugin_name) const noexcept;
@@ -228,6 +240,8 @@ private:
                                                void* user_data);
     static int32_t host_register_upscaler_provider(StratumPluginContext* ctx,
                                                    const StratumPluginUpscalerProviderDesc* desc);
+    static int32_t host_register_state_hooks(StratumPluginContext* ctx,
+                                             const StratumPluginStateHooksDesc* desc);
     static void host_log(StratumPluginContext* ctx, uint32_t level, const char* tag, const char* message);
     static void* host_alloc(StratumPluginContext* ctx, size_t size, size_t align);
     static void host_free(StratumPluginContext* ctx, void* ptr, size_t size);

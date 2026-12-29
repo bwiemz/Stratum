@@ -44,10 +44,42 @@ void InputSystem::begin_frame() noexcept {
     prev_actions_ = curr_actions_;
     prev_mouse_buttons_ = curr_mouse_buttons_;
     prev_keys_ = curr_keys_;
+    step_action_edge_override_.fill(false);
+    step_action_just_pressed_.fill(false);
+    step_action_just_released_.fill(false);
+    step_mouse_edge_override_.fill(false);
+    step_mouse_just_pressed_.fill(false);
+    step_mouse_just_released_.fill(false);
+    step_key_edge_override_.fill(false);
+    step_key_just_pressed_.fill(false);
+    step_key_just_released_.fill(false);
     axes_[static_cast<size_t>(AxisId::LookX)] = 0.0f;
     axes_[static_cast<size_t>(AxisId::LookY)] = 0.0f;
     axes_[static_cast<size_t>(AxisId::Zoom)] = 0.0f;
     axis_overridden_.fill(false);
+    text_input_.clear();
+}
+
+void InputSystem::clear_all() noexcept {
+    curr_actions_.fill(false);
+    prev_actions_.fill(false);
+    step_action_edge_override_.fill(false);
+    step_action_just_pressed_.fill(false);
+    step_action_just_released_.fill(false);
+    axes_.fill(0.0f);
+    axis_overridden_.fill(false);
+    mouse_pos_ = Float2{0.0f, 0.0f};
+    curr_mouse_buttons_.fill(false);
+    prev_mouse_buttons_.fill(false);
+    step_mouse_edge_override_.fill(false);
+    step_mouse_just_pressed_.fill(false);
+    step_mouse_just_released_.fill(false);
+    curr_keys_.fill(false);
+    prev_keys_.fill(false);
+    step_key_edge_override_.fill(false);
+    step_key_just_pressed_.fill(false);
+    step_key_just_released_.fill(false);
+    key_mods_ = KeyMod_None;
     text_input_.clear();
 }
 
@@ -62,6 +94,20 @@ void InputSystem::inject_action(ActionId action, bool pressed) noexcept {
     const size_t idx = static_cast<size_t>(action);
     if (idx < kActionCount) {
         curr_actions_[idx] = pressed;
+        step_action_edge_override_[idx] = false;
+    }
+}
+
+void InputSystem::inject_action_step_state(ActionId action,
+                                           bool held,
+                                           bool just_pressed,
+                                           bool just_released) noexcept {
+    const size_t idx = static_cast<size_t>(action);
+    if (idx < kActionCount) {
+        curr_actions_[idx] = held;
+        step_action_edge_override_[idx] = true;
+        step_action_just_pressed_[idx] = just_pressed;
+        step_action_just_released_[idx] = just_released;
     }
 }
 
@@ -80,6 +126,19 @@ void InputSystem::inject_mouse_position(float x, float y) noexcept {
 void InputSystem::inject_mouse_button(uint8_t btn, bool pressed) noexcept {
     if (btn < kMouseButtonCount) {
         curr_mouse_buttons_[btn] = pressed;
+        step_mouse_edge_override_[btn] = false;
+    }
+}
+
+void InputSystem::inject_mouse_button_step_state(uint8_t btn,
+                                                 bool held,
+                                                 bool just_pressed,
+                                                 bool just_released) noexcept {
+    if (btn < kMouseButtonCount) {
+        curr_mouse_buttons_[btn] = held;
+        step_mouse_edge_override_[btn] = true;
+        step_mouse_just_pressed_[btn] = just_pressed;
+        step_mouse_just_released_[btn] = just_released;
     }
 }
 
@@ -89,12 +148,28 @@ void InputSystem::inject_text_input(std::string_view text) {
 
 void InputSystem::inject_key(int scancode, bool pressed) noexcept {
     if (scancode >= 0 && static_cast<size_t>(scancode) < kMaxScancodes) {
-        curr_keys_[static_cast<size_t>(scancode)] = pressed;
+        const size_t idx = static_cast<size_t>(scancode);
+        curr_keys_[idx] = pressed;
+        step_key_edge_override_[idx] = false;
     }
     for (size_t i = 0; i < kActionCount; ++i) {
         if (key_bindings_[i] == scancode) {
             curr_actions_[i] = pressed;
+            step_action_edge_override_[i] = false;
         }
+    }
+}
+
+void InputSystem::inject_key_step_state(int scancode,
+                                        bool held,
+                                        bool just_pressed,
+                                        bool just_released) noexcept {
+    if (scancode >= 0 && static_cast<size_t>(scancode) < kMaxScancodes) {
+        const size_t idx = static_cast<size_t>(scancode);
+        curr_keys_[idx] = held;
+        step_key_edge_override_[idx] = true;
+        step_key_just_pressed_[idx] = just_pressed;
+        step_key_just_released_[idx] = just_released;
     }
 }
 
@@ -114,6 +189,9 @@ bool InputSystem::just_key_pressed(int scancode) const noexcept {
         return false;
     }
     const size_t idx = static_cast<size_t>(scancode);
+    if (step_key_edge_override_[idx]) {
+        return step_key_just_pressed_[idx];
+    }
     return curr_keys_[idx] && !prev_keys_[idx];
 }
 
@@ -122,6 +200,9 @@ bool InputSystem::just_key_released(int scancode) const noexcept {
         return false;
     }
     const size_t idx = static_cast<size_t>(scancode);
+    if (step_key_edge_override_[idx]) {
+        return step_key_just_released_[idx];
+    }
     return !curr_keys_[idx] && prev_keys_[idx];
 }
 
@@ -149,12 +230,24 @@ bool InputSystem::is_pressed(ActionId action) const noexcept {
 
 bool InputSystem::just_pressed(ActionId action) const noexcept {
     const size_t idx = static_cast<size_t>(action);
-    return idx < kActionCount ? (curr_actions_[idx] && !prev_actions_[idx]) : false;
+    if (idx >= kActionCount) {
+        return false;
+    }
+    if (step_action_edge_override_[idx]) {
+        return step_action_just_pressed_[idx];
+    }
+    return curr_actions_[idx] && !prev_actions_[idx];
 }
 
 bool InputSystem::just_released(ActionId action) const noexcept {
     const size_t idx = static_cast<size_t>(action);
-    return idx < kActionCount ? (!curr_actions_[idx] && prev_actions_[idx]) : false;
+    if (idx >= kActionCount) {
+        return false;
+    }
+    if (step_action_edge_override_[idx]) {
+        return step_action_just_released_[idx];
+    }
+    return !curr_actions_[idx] && prev_actions_[idx];
 }
 
 bool InputSystem::is_mouse_button_pressed(uint8_t btn) const noexcept {
@@ -162,11 +255,23 @@ bool InputSystem::is_mouse_button_pressed(uint8_t btn) const noexcept {
 }
 
 bool InputSystem::just_mouse_button_pressed(uint8_t btn) const noexcept {
-    return btn < kMouseButtonCount ? (curr_mouse_buttons_[btn] && !prev_mouse_buttons_[btn]) : false;
+    if (btn >= kMouseButtonCount) {
+        return false;
+    }
+    if (step_mouse_edge_override_[btn]) {
+        return step_mouse_just_pressed_[btn];
+    }
+    return curr_mouse_buttons_[btn] && !prev_mouse_buttons_[btn];
 }
 
 bool InputSystem::just_mouse_button_released(uint8_t btn) const noexcept {
-    return btn < kMouseButtonCount ? (!curr_mouse_buttons_[btn] && prev_mouse_buttons_[btn]) : false;
+    if (btn >= kMouseButtonCount) {
+        return false;
+    }
+    if (step_mouse_edge_override_[btn]) {
+        return step_mouse_just_released_[btn];
+    }
+    return !curr_mouse_buttons_[btn] && prev_mouse_buttons_[btn];
 }
 
 float InputSystem::axis(AxisId axis_id) const noexcept {

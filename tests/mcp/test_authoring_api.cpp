@@ -2861,6 +2861,216 @@ scene "Rank1McpScene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank2_mcp_replay_playback_resume_drives_and_standalone_parity) {
+    TempDir tmp("rank2_mcp_replay");
+    const fs::path scene_path = tmp.path / "mcp_replay.stscene";
+    const fs::path script_path = tmp.path / "mcp_mover.stscript";
+    const fs::path replay_path = tmp.path / "mcp_recorded.streplay";
+    const fs::path save_path = tmp.path / "mcp_mid.stsave";
+
+    write_text_file(script_path, R"stscript(
+var acc = 0.0
+on_update {
+    if (pressed("MoveRight")) {
+        acc = acc + 1.0
+        add_pos(0.05, 0.0, 0.0)
+    }
+}
+)stscript");
+
+    write_text_file(scene_path, R"stscene(
+scene "McpReplayParity" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.14] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 1, 0], primary: true }
+  entity "Floor" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }
+  }
+  entity "Crate" {
+    pos: [0, 2, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5] }
+  }
+  entity "Hero" {
+    pos: [-2, 1.1, 0]
+    mesh: "proc://capsule"
+    character_controller: { radius: 0.4, half_height: 0.6 }
+  }
+  entity "Scripted" {
+    pos: [2, 1, 0]
+    mesh: "proc://sphere"
+    script: { uri: "mcp_mover.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+
+    auto parse_ok = [](std::string_view j) -> JsonValue {
+        auto r = scene::parse_json(j);
+        STRATUM_EXPECT_TRUE(r.has_value());
+        return r ? std::move(*r) : JsonValue::make_object();
+    };
+
+    std::string recorded_final_hash_str;
+    uint64_t recorded_final_hash_u64 = 0ULL;
+
+    {
+        AuthoringSession sess;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.headless = true;
+        cfg.auto_save = false;
+        STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+        // 1. Record 24 ticks via MCP runtime.play + multi-tick runtime.step with drives, impulse, keys, mods, text
+        {
+            JsonValue play_args = JsonValue::make_object();
+            play_args.set("record_replay", replay_path.string());
+            auto pres = sess.call_tool("runtime.play", play_args);
+            STRATUM_EXPECT_TRUE(pres.has_value());
+            if (!pres) {
+                std::fprintf(stderr, "mcp runtime.play failed: %s\n", pres.error().message.c_str());
+                sess.shutdown();
+                return;
+            }
+        }
+
+        // First 12 ticks: Crate receives continuous force + single-tick impulse on tick 1; Hero moves; MoveRight + W key + mods + text
+        auto s1 = sess.call_tool("runtime.step", parse_ok(R"({
+            "ticks": 12,
+            "inputs": [
+                {"action": "MoveRight", "pressed": true},
+                {"key": 26, "pressed": true},
+                {"key_mods": 3},
+                {"text": "mcp"}
+            ],
+            "drives": [
+                {"entity": "Crate", "force": [6.0, 0.0, 0.0], "impulse": [0.0, 3.0, 0.0]},
+                {"entity": "Hero", "move_vel": [2.5, 0.0, 0.0]}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(s1.has_value());
+        if (!s1) { sess.shutdown(); return; }
+        STRATUM_EXPECT_EQ(s1->find("fixed_tick")->number_val, 12.0);
+
+        // Save mid-run state at tick 12 directly from the active session
+        STRATUM_EXPECT_TRUE(sess.play_session() != nullptr);
+        if (sess.play_session()) {
+            STRATUM_EXPECT_TRUE(sess.play_session()->save_to_slot(save_path).has_value());
+        }
+
+        // Next 12 ticks: release MoveRight & W key, coast Crate & Hero
+        auto s2 = sess.call_tool("runtime.step", parse_ok(R"({
+            "ticks": 12,
+            "inputs": [
+                {"action": "MoveRight", "pressed": false},
+                {"key": 26, "pressed": false}
+            ]
+        })"));
+        STRATUM_EXPECT_TRUE(s2.has_value());
+        if (!s2) { sess.shutdown(); return; }
+        STRATUM_EXPECT_EQ(s2->find("fixed_tick")->number_val, 24.0);
+        recorded_final_hash_str = s2->find("state_hash")->string_val;
+        if (sess.play_session()) {
+            recorded_final_hash_u64 = sess.play_session()->compute_simulation_state_hash();
+        }
+
+        auto stop1 = sess.call_tool("runtime.play", parse_ok(R"({"stop": true})"));
+        STRATUM_EXPECT_TRUE(stop1.has_value());
+        STRATUM_EXPECT_TRUE(stop1->find("replay_saved")->bool_val);
+        STRATUM_EXPECT_TRUE(fs::exists(replay_path));
+
+        // 2. Full MCP replay playback + verify_replay: true -> bit-exact state_hash match!
+        {
+            JsonValue pb_args = JsonValue::make_object();
+            pb_args.set("playback_replay", replay_path.string());
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", pb_args).has_value());
+
+            auto pstep = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 24})"));
+            STRATUM_EXPECT_TRUE(pstep.has_value());
+            STRATUM_EXPECT_EQ(pstep->find("state_hash")->string_val, recorded_final_hash_str);
+
+            auto pstop = sess.call_tool("runtime.play", parse_ok(R"({"stop": true, "verify_replay": true})"));
+            STRATUM_EXPECT_TRUE(pstop.has_value());
+        }
+
+        // 3. MCP mid-replay resume via resume_from_save + playback_replay -> ticks 13..24 bit-exact!
+        {
+            JsonValue res_args = JsonValue::make_object();
+            res_args.set("playback_replay", replay_path.string());
+            res_args.set("resume_from_save", save_path.string());
+            auto rplay = sess.call_tool("runtime.play", res_args);
+            STRATUM_EXPECT_TRUE(rplay.has_value());
+            STRATUM_EXPECT_EQ(rplay->find("fixed_tick")->number_val, 12.0);
+
+            auto rstep = sess.call_tool("runtime.step", parse_ok(R"({"ticks": 12})"));
+            STRATUM_EXPECT_TRUE(rstep.has_value());
+            STRATUM_EXPECT_EQ(rstep->find("state_hash")->string_val, recorded_final_hash_str);
+
+            auto rstop = sess.call_tool("runtime.play", parse_ok(R"({"stop": true, "verify_replay": true})"));
+            STRATUM_EXPECT_TRUE(rstop.has_value());
+        }
+
+        // 4. Negative: truncated playback with verify_replay: true MUST return ValidationError!
+        {
+            JsonValue pb_args = JsonValue::make_object();
+            pb_args.set("playback_replay", replay_path.string());
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", pb_args).has_value());
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.step", parse_ok(R"({"ticks": 10})")).has_value());
+            auto bad_stop = sess.call_tool("runtime.play", parse_ok(R"({"stop": true, "verify_replay": true})"));
+            STRATUM_EXPECT_FALSE(bad_stop.has_value());
+            if (!bad_stop) {
+                STRATUM_EXPECT_EQ(bad_stop.error().code, ErrorCode::ValidationError);
+            }
+        }
+
+        sess.shutdown();
+    }
+
+    // 5. Standalone SimulationSession replaying the MCP-recorded .streplay at 30 / 120 / 240 FPS
+    //    MUST match MCP's recorded final SimulationStateHashContext bit-for-bit!
+    for (uint32_t fps : {30u, 120u, 240u}) {
+        runtime::SimulationSession sim;
+        runtime::SimulationSessionConfig scfg{};
+        scfg.enable_audio = false;
+        scfg.enable_ui = false;
+        scfg.enable_scripts = true;
+        scfg.auto_step_character_controllers = true;
+        scfg.clock.fixed_dt = 1.0 / 60.0;
+        scfg.clock.max_substeps = 8u;
+        scfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+
+        runtime::ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(sim.start_replay_playback(&player).has_value());
+
+        const float fdt = 1.0f / static_cast<float>(fps);
+        const uint32_t max_iters = fps * 2u + 32u;
+        uint32_t iters = 0u;
+        while (sim.clock().fixed_tick() < 24ULL && iters < max_iters) {
+            auto sres = sim.step_frame_simulation(fdt);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "mcp standalone parity (fps=%u, tick=%llu) failed: %s\n",
+                             fps,
+                             static_cast<unsigned long long>(sim.clock().fixed_tick()),
+                             sres.error().message.c_str());
+                break;
+            }
+            ++iters;
+        }
+        STRATUM_EXPECT_EQ(sim.clock().fixed_tick(), 24ULL);
+        STRATUM_EXPECT_TRUE(sim.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_EQ(sim.compute_simulation_state_hash(), recorded_final_hash_u64);
+        sim.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

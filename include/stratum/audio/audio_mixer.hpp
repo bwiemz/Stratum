@@ -36,7 +36,8 @@ public:
                                         Vec3 position,
                                         Vec3 velocity,
                                         float min_distance,
-                                        float max_distance);
+                                        float max_distance,
+                                        double start_playhead_frame = 0.0);
 
     [[nodiscard]] VoiceHandle play_stream(StreamingAudioSource* stream,
                                           float volume,
@@ -95,6 +96,7 @@ private:
         float float_b = 1.0f;
         float float_c = 1.0f;
         float float_d = 50.0f;
+        double start_playhead_frame = 0.0;
         bool flag_a = false;
         bool flag_b = true;
     };

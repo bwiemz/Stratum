@@ -73,6 +73,7 @@ struct RuntimeConfig {
 
     SimulationClockConfig clock{};
     float input_buffer_window_sec = 0.0f;
+    uint64_t rng_seed = 0ULL;
 
     std::filesystem::path scene_path;
     std::vector<std::filesystem::path> plugin_paths;
@@ -85,6 +86,9 @@ struct RuntimeHooks {
     std::function<void(EngineRuntime&, float fixed_dt)> on_fixed_update;
     // Runs on every fixed simulation substep immediately after physics sync_to_ecs().
     std::function<void(EngineRuntime&, float fixed_dt)> on_post_physics;
+    // Runs at the end of every fixed simulation substep after replay checkpoint recording/verification
+    // (outside physics stepping; safe for deterministic level transitions across multi-substep frames).
+    std::function<Status(EngineRuntime&, uint64_t tick)> on_after_fixed_tick;
     // Runs once per rendered frame after fixed substeps and before transform propagation & rendering.
     std::function<void(EngineRuntime&, float raw_dt, float alpha)> on_variable_update;
     // Runs after a scene has been loaded and its subsystems bound.
@@ -178,6 +182,7 @@ public:
     // Rank 19 Save-Game Serialization (.stsave / .stsave.json) with Rank 3 Transactional Restoration.
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
     [[nodiscard]] uint64_t rng_seed() const noexcept { return sim_.rng_seed(); }
+    void reset_simulation_for_play() noexcept { sim_.reset_simulation_for_play(); }
 
     [[nodiscard]] Result<scene::SaveGameData> capture_save_data(
         const scene::SaveCustomBag& custom_bag = {}) const;

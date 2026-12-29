@@ -688,6 +688,7 @@ void DedicatedServer::evict_timed_out_clients() {
             expired.push_back(kv.first);
         }
     }
+    std::sort(expired.begin(), expired.end());
     for (uint32_t cid : expired) {
         auto it = clients_.find(cid);
         if (it == clients_.end()) {
@@ -758,6 +759,10 @@ void DedicatedServer::step_loopback_bots(double dt_sec) {
 
 void DedicatedServer::sync_physics_and_record_history() {
     shards_.collect_all_entities(scratch_entities_);
+    std::sort(scratch_entities_.begin(), scratch_entities_.end(),
+              [](const ScalableEntityState& a, const ScalableEntityState& b) {
+                  return a.net_id < b.net_id;
+              });
     for (const ScalableEntityState& st : scratch_entities_) {
         physics::BodyHandle bh = physics::kInvalidBody;
         auto bit = entity_physics_bodies_.find(st.net_id);
@@ -774,9 +779,17 @@ void DedicatedServer::sync_physics_and_record_history() {
                                      col, ecs::Entity::null(), bh, 1u);
     }
 
-    // Keep client views synced with their owned entity positions.
-    for (auto& kv : clients_) {
-        ConnectedClient& c = kv.second;
+    // Keep client views synced with their owned entity positions in deterministic client_id order.
+    NetworkVector<uint32_t> sorted_cids;
+    sorted_cids.reserve(clients_.size());
+    for (const auto& kv : clients_) {
+        sorted_cids.push_back(kv.first);
+    }
+    std::sort(sorted_cids.begin(), sorted_cids.end());
+    for (uint32_t cid : sorted_cids) {
+        auto cit = clients_.find(cid);
+        if (cit == clients_.end()) continue;
+        ConnectedClient& c = cit->second;
         if (c.owned_net_id != 0u) {
             if (const ShardEntityRecord* rec = shards_.find_authoritative_entity(c.owned_net_id)) {
                 c.view_position = rec->position;
@@ -895,10 +908,16 @@ void DedicatedServer::tick(double dt_sec) {
     stats_.handoffs_completed = shards_.handoffs_completed();
     stats_.elapsed_sim_sec = now_sec_;
     if (!clients_.empty()) {
+        NetworkVector<uint32_t> sorted_cids;
+        sorted_cids.reserve(clients_.size());
+        for (const auto& kv : clients_) {
+            sorted_cids.push_back(kv.first);
+        }
+        std::sort(sorted_cids.begin(), sorted_cids.end());
         double sum_scale = 0.0;
         size_t counted = 0;
-        for (const auto& kv : clients_) {
-            if (const ClientBandwidthBudget* b = interest_.client_budget(kv.first)) {
+        for (uint32_t cid : sorted_cids) {
+            if (const ClientBandwidthBudget* b = interest_.client_budget(cid)) {
                 sum_scale += b->congestion_scale();
                 ++counted;
             }

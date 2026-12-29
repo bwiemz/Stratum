@@ -830,6 +830,8 @@ struct PluginManager::LoadedPlugin {
     std::vector<RegisteredBtNode> bt_nodes;
     std::vector<std::string> material_node_types;
     std::vector<RegisteredUpscalerProviderInfo> upscaler_providers;
+    bool has_state_hooks = false;
+    StratumPluginStateHooksDesc state_hooks{};
 };
 
 struct PluginManager::StagedLibrary {
@@ -856,6 +858,7 @@ PluginManager::PluginManager() {
     host_vtable_.register_upscaler_provider = &PluginManager::host_register_upscaler_provider;
     host_vtable_.register_component_properties = &PluginManager::host_register_component_properties;
     host_vtable_.register_scheduled_system = &PluginManager::host_register_scheduled_system;
+    host_vtable_.register_state_hooks = &PluginManager::host_register_state_hooks;
 }
 
 PluginManager::~PluginManager() {
@@ -955,6 +958,8 @@ void PluginManager::unregister_plugin_hooks(LoadedPlugin& plugin) noexcept {
     plugin.mcp_tools.clear();
     plugin.components.clear();
     plugin.upscaler_providers.clear();
+    plugin.has_state_hooks = false;
+    plugin.state_hooks = StratumPluginStateHooksDesc{};
 }
 
 void PluginManager::destroy_plugin_instance(LoadedPlugin& plugin, bool call_on_unload) noexcept {
@@ -1533,6 +1538,147 @@ std::vector<RegisteredUpscalerProviderInfo> PluginManager::upscaler_providers() 
                          return a.priority > b.priority;
                      });
     return out;
+}
+
+bool PluginManager::has_state_hash_hooks() const noexcept {
+    for (const auto& p : plugins_) {
+        if (p && p->has_state_hooks && p->state_hooks.compute_state_hash != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PluginManager::reset_all_plugin_states() noexcept {
+    std::vector<LoadedPlugin*> sorted;
+    sorted.reserve(plugins_.size());
+    for (const auto& p : plugins_) {
+        if (p) sorted.push_back(p.get());
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const LoadedPlugin* a, const LoadedPlugin* b) {
+        return a->name < b->name;
+    });
+    for (LoadedPlugin* p : sorted) {
+        if (p->has_state_hooks && p->state_hooks.reset_state) {
+            p->state_hooks.reset_state(p->state_hooks.user_data);
+        }
+    }
+}
+
+uint64_t PluginManager::compute_plugins_state_hash() const noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    auto mix_bytes = [&](const void* ptr, size_t n) noexcept {
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0u; i < n; ++i) {
+            h ^= static_cast<uint64_t>(b[i]);
+            h *= kFnvPrime;
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) noexcept { mix_bytes(&v, sizeof(v)); };
+
+    std::vector<const LoadedPlugin*> sorted;
+    try {
+        sorted.reserve(plugins_.size());
+        for (const auto& p : plugins_) {
+            if (p && p->has_state_hooks && p->state_hooks.compute_state_hash) {
+                sorted.push_back(p.get());
+            }
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const LoadedPlugin* a, const LoadedPlugin* b) {
+            return a->name < b->name;
+        });
+    } catch (...) {
+        return h;
+    }
+
+    mix_u64(static_cast<uint64_t>(sorted.size()));
+    for (const LoadedPlugin* p : sorted) {
+        mix_u64(static_cast<uint64_t>(p->name.size()));
+        if (!p->name.empty()) {
+            mix_bytes(p->name.data(), p->name.size());
+        }
+        const uint64_t ph = p->state_hooks.compute_state_hash(p->state_hooks.user_data);
+        mix_u64(ph);
+    }
+    return h;
+}
+
+Result<std::vector<PluginStateBlob>> PluginManager::capture_plugin_states() const {
+    constexpr size_t kMaxPluginBlobBytes = 16u * 1024u * 1024u;
+    std::vector<const LoadedPlugin*> sorted;
+    sorted.reserve(plugins_.size());
+    for (const auto& p : plugins_) {
+        if (p && p->has_state_hooks && p->state_hooks.serialize_state) {
+            sorted.push_back(p.get());
+        }
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const LoadedPlugin* a, const LoadedPlugin* b) {
+        return a->name < b->name;
+    });
+
+    std::vector<PluginStateBlob> out;
+    out.reserve(sorted.size());
+    for (const LoadedPlugin* p : sorted) {
+        std::vector<uint8_t> buf(4096u, 0u);
+        size_t written = 0u;
+        int32_t rc = p->state_hooks.serialize_state(buf.data(), buf.size(), &written, p->state_hooks.user_data);
+        if (rc == STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL && written > buf.size()) {
+            if (written > kMaxPluginBlobBytes) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Plugin '" + p->name + "' state blob exceeds 16 MiB cap"));
+            }
+            buf.resize(written, 0u);
+            rc = p->state_hooks.serialize_state(buf.data(), buf.size(), &written, p->state_hooks.user_data);
+        }
+        if (rc != STRATUM_PLUGIN_OK || written > buf.size()) {
+            return std::unexpected(make_error(
+                ErrorCode::PluginError,
+                std::format("Plugin '{}' serialize_state failed with code {}", p->name, rc)));
+        }
+        buf.resize(written);
+        out.push_back(PluginStateBlob{p->name, std::move(buf)});
+    }
+    return out;
+}
+
+Status PluginManager::restore_plugin_states(const std::vector<PluginStateBlob>& blobs) {
+    std::unordered_map<std::string_view, const PluginStateBlob*> by_name;
+    by_name.reserve(blobs.size());
+    for (const PluginStateBlob& blob : blobs) {
+        by_name[blob.plugin_name] = &blob;
+    }
+
+    std::vector<LoadedPlugin*> sorted;
+    sorted.reserve(plugins_.size());
+    for (const auto& p : plugins_) {
+        if (p) sorted.push_back(p.get());
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const LoadedPlugin* a, const LoadedPlugin* b) {
+        return a->name < b->name;
+    });
+
+    for (LoadedPlugin* p : sorted) {
+        if (!p->has_state_hooks) continue;
+        auto it = by_name.find(p->name);
+        if (it != by_name.end() && it->second != nullptr) {
+            if (p->state_hooks.deserialize_state) {
+                const auto& data = it->second->data;
+                const int32_t rc = p->state_hooks.deserialize_state(
+                    data.empty() ? nullptr : data.data(), data.size(), p->state_hooks.user_data);
+                if (rc != STRATUM_PLUGIN_OK) {
+                    return std::unexpected(make_error(
+                        ErrorCode::PluginError,
+                        std::format("Plugin '{}' deserialize_state failed with code {}", p->name, rc)));
+                }
+            }
+        } else if (p->state_hooks.reset_state) {
+            p->state_hooks.reset_state(p->state_hooks.user_data);
+        }
+    }
+    return {};
 }
 
 size_t PluginManager::plugin_count() const noexcept {
@@ -2234,6 +2380,25 @@ int32_t PluginManager::host_register_upscaler_provider(StratumPluginContext* ctx
     info.shutdown = desc->shutdown;
     info.user_data = desc->user_data;
     plugin->upscaler_providers.push_back(std::move(info));
+    return STRATUM_PLUGIN_OK;
+}
+
+int32_t PluginManager::host_register_state_hooks(StratumPluginContext* ctx,
+                                                 const StratumPluginStateHooksDesc* desc) {
+    if (!ctx || !ctx->manager || !ctx->plugin_ptr || !desc ||
+        desc->struct_size < sizeof(StratumPluginStateHooksDesc)) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    auto* plugin = static_cast<LoadedPlugin*>(ctx->plugin_ptr);
+    if (!plugin->in_on_load) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    if (!desc->reset_state && !desc->compute_state_hash &&
+        !desc->serialize_state && !desc->deserialize_state) {
+        return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    }
+    plugin->has_state_hooks = true;
+    plugin->state_hooks = *desc;
     return STRATUM_PLUGIN_OK;
 }
 

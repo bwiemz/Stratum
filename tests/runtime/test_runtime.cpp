@@ -2,6 +2,8 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/nav/crowd.hpp"
+#include "stratum/nav/navmesh.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/physics/narrowphase.hpp"
@@ -1478,7 +1480,11 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
             if (rt.clock().fixed_tick() >= kTotalTicks) {
                 break;
             }
-            STRATUM_EXPECT_TRUE(rt.step_frame(dt).has_value());
+            auto sres = rt.step_frame(dt);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                break;
+            }
         }
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
         STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
@@ -1499,7 +1505,7 @@ STRATUM_TEST(rank4_engine_runtime_replay_bit_exact_across_framerates) {
         std::vector<float> jitter;
         double acc = 0.0;
         size_t i = 0;
-        while (acc < 2.05) {
+        while (acc < 2.05 && i < 1024u) {
             jitter.push_back(j[i % j.size()]);
             acc += j[i % j.size()];
             ++i;
@@ -1655,7 +1661,11 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
             if (rt.clock().fixed_tick() >= kTotalTicks) {
                 break;
             }
-            STRATUM_EXPECT_TRUE(rt.step_frame(dt).has_value());
+            auto sres = rt.step_frame(dt);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                break;
+            }
         }
 
         STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
@@ -1680,7 +1690,7 @@ STRATUM_TEST(rank4_replay_playback_immune_to_live_input_noise_and_coyote_window)
         std::vector<float> jitter;
         double acc = 0.0;
         size_t i = 0;
-        while (acc < 2.05) {
+        while (acc < 2.05 && i < 1024u) {
             jitter.push_back(j[i % j.size()]);
             acc += j[i % j.size()];
             ++i;
@@ -3220,6 +3230,957 @@ scene "Rank5StrictScene" {
         STRATUM_EXPECT_EQ(player.verify_result().first_diverging_tick, 10ULL);
         STRATUM_EXPECT_FALSE(rt.verify_active_replay_complete().has_value());
         rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_lossless_save_load_mid_replay_all_subsystems_bit_exact) {
+    TempDir tmp("rt_rank2_mid_replay_all");
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    const fs::path guardian_glb = repo_root / "samples" / "stratum_demo" / "assets" / "guardian.glb";
+    const fs::path guardian_stanim = repo_root / "samples" / "stratum_demo" / "animations" / "guardian.stanim";
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_glb));
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_stanim));
+
+    const fs::path script_path = tmp.path / "vm_ext.stscript";
+    const fs::path bt_path = tmp.path / "guard.stbt";
+    const fs::path scene_path = tmp.path / "all_subsystems.stscene";
+    const fs::path replay_path = tmp.path / "all_subsystems_60.streplay";
+    const fs::path save_bin_path = tmp.path / "mid_tick25.stsave";
+    const fs::path save_json_path = tmp.path / "mid_tick25.stsave.json";
+
+    write_text(script_path, R"stscript(
+var ticks = 0.0
+var score = 0.0
+on_update {
+    ticks = ticks + 1.0
+    if (pressed("MoveRight")) {
+        score = score + 2.5
+    }
+    if (just_pressed("Jump")) {
+        score = score + 1.0
+    }
+    add_pos(0.01, 0.0, 0.0)
+}
+)stscript");
+
+    write_text(bt_path, R"stbt(
+behavior_tree "Rank2Guard" {
+  version: 1
+  root: 1
+  node 1 "WaitNode" { kind: Wait, duration: 0.4 }
+}
+)stbt");
+
+    const std::string glb_uri = guardian_glb.generic_string();
+    const std::string stanim_uri = guardian_stanim.generic_string();
+    write_text(scene_path,
+        "scene \"Rank2AllSubsystems\" {\n"
+        "  version: 2\n"
+        "  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.14] }\n"
+        "  camera \"MainCam\" { pos: [0, 4, 12], look_at: [0, 1, 0], primary: true }\n"
+        "  entity \"Floor\" {\n"
+        "    pos: [0, 0, 0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }\n"
+        "  }\n"
+        "  entity \"TriggerZone\" {\n"
+        "    pos: [0, 1, 0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    physics: { body: static, shape: box, half_extents: [3.0, 2.0, 3.0], is_trigger: true }\n"
+        "  }\n"
+        "  entity \"CrateA\" {\n"
+        "    pos: [-1.5, 1.0, 0.0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    physics: { body: dynamic, mass: 2.0, shape: box, half_extents: [0.5, 0.5, 0.5] }\n"
+        "    particle_emitter: { enabled: true, max_particles: 64, spawn_rate: 45.0, burst_count: 6, burst_interval: 0.15, looping: true, seed: 77 }\n"
+        "  }\n"
+        "  entity \"CrateB\" {\n"
+        "    pos: [-1.5, 2.2, 0.0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    physics: { body: dynamic, mass: 1.5, shape: box, half_extents: [0.5, 0.5, 0.5] }\n"
+        "  }\n"
+        "  entity \"HeroCc\" {\n"
+        "    pos: [0.2, 1.1, 0.2]\n"
+        "    mesh: \"proc://capsule\"\n"
+        "    character_controller: { radius: 0.4, half_height: 0.6 }\n"
+        "  }\n"
+        "  entity \"GuardGraph\" {\n"
+        "    pos: [3.0, 0.0, 0.0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    skeleton: { uri: \"" + glb_uri + "\", anim_graph: \"" + stanim_uri + "\" }\n"
+        "    ai_agent: { behavior_tree: \"guard.stbt\", sight_range: 18.0, hearing_range: 24.0, team: 2 }\n"
+        "    nav_agent: { radius: 0.4, height: 1.8, max_speed: 3.5, enabled: true }\n"
+        "  }\n"
+        "  entity \"GuardSm\" {\n"
+        "    pos: [5.0, 0.0, 0.0]\n"
+        "    mesh: \"proc://cube\"\n"
+        "    skeleton: { uri: \"" + glb_uri + "\", clip: 0, speed: 1.0, playing: true, looping: true }\n"
+        "  }\n"
+        "  entity \"ScriptActor\" {\n"
+        "    pos: [0.0, 1.0, 0.0]\n"
+        "    mesh: \"proc://sphere\"\n"
+        "    physics: { body: dynamic, mass: 1.0, shape: sphere, radius: 0.4 }\n"
+        "    script: { uri: \"vm_ext.stscript\", kind: \"vm\", enabled: true }\n"
+        "    audio: { uri: \"audio://sine/440\", volume: 0.6, looping: true, spatial: true, playing: true }\n"
+        "  }\n"
+        "}\n");
+
+    constexpr uint32_t kTotalTicks = 60u;
+    constexpr uint32_t kSaveTick = 25u;
+    constexpr uint64_t kSeed = 0x57EA7012ULL;
+
+    struct RigEnv {
+        EngineRuntime rt;
+        nav::NavMesh navmesh;
+        nav::CrowdManager crowd;
+        uint32_t trigger_enters_after_save = 0u;
+        uint32_t cc_trigger_enters_after_save = 0u;
+        bool counting_post_resume = false;
+    };
+
+    auto init_rig = [&](RigEnv& env) -> bool {
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = true;
+        cfg.headless_audio = true;
+        cfg.enable_animation = true;
+        cfg.enable_ai = true;
+        cfg.enable_scripts = true;
+        cfg.enable_particles = true;
+        cfg.enable_ui = true;
+        cfg.auto_step_character_controllers = true;
+        cfg.auto_step_crowd = true;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.max_substeps = 8u;
+        cfg.input_buffer_window_sec = 0.12f;
+        cfg.rng_seed = kSeed;
+        cfg.scene_path = scene_path;
+
+        RuntimeHooks hooks{};
+        hooks.on_post_physics = [&](EngineRuntime& r, float) {
+            if (!env.counting_post_resume) return;
+            for (const auto& ev : r.physics().last_step_events()) {
+                if (ev.is_trigger && ev.type == physics::ContactEventType::Enter) {
+                    ++env.trigger_enters_after_save;
+                }
+            }
+            if (const auto* cc = r.sim_session().find_character_controller("HeroCc")) {
+                for (const auto& ev : cc->last_trigger_events()) {
+                    if (ev.is_trigger && ev.type == physics::ContactEventType::Enter) {
+                        ++env.cc_trigger_enters_after_save;
+                    }
+                }
+            }
+        };
+
+        auto init_res = env.rt.init(cfg, std::move(hooks));
+        if (!init_res) {
+            std::fprintf(stderr, "rank2 init_rig failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) return false;
+        env.rt.set_rng_seed(kSeed);
+
+        // Build simple walkable NavMesh & bind GuardGraph to CrowdManager
+        nav::NavMeshConfig ncfg{};
+        ncfg.cell_size = 0.5f;
+        ncfg.agent_radius = 0.4f;
+        ncfg.agent_height = 1.8f;
+        nav::NavGeometryInput geom{};
+        geom.add_plane(Vec3::zero(), 12.0f, 12.0f);
+        STRATUM_EXPECT_TRUE(env.navmesh.build(geom, ncfg).has_value());
+        env.crowd.init(&env.navmesh, 16u);
+        env.rt.set_crowd_manager(&env.crowd);
+        const ecs::Entity guard_e = env.rt.entity_map().entities.at("GuardGraph");
+        nav::CrowdAgentParams cp{};
+        cp.radius = 0.4f;
+        cp.height = 1.8f;
+        cp.max_speed = 3.5f;
+        const auto ch_res = env.crowd.add_agent(Vec3(3.0f, 0.0f, 0.0f), cp, guard_e);
+        STRATUM_EXPECT_TRUE(ch_res.has_value());
+        if (!ch_res) return false;
+        const nav::CrowdAgentHandle ch = *ch_res;
+        STRATUM_EXPECT_NE(ch, nav::kInvalidCrowdAgent);
+        STRATUM_EXPECT_TRUE(env.crowd.set_agent_target(ch, Vec3(-2.0f, 0.0f, 2.0f)));
+        if (auto* nac = env.rt.world().get<ecs::NavAgentComponent>(guard_e)) {
+            nac->agent_handle = ch;
+        }
+        if (env.rt.ai()) {
+            env.rt.ai()->set_agent_crowd_handle(guard_e, ch);
+        }
+
+        // Add physics hinge joint connecting CrateA and CrateB
+        const ecs::Entity ca = env.rt.entity_map().entities.at("CrateA");
+        const ecs::Entity cb = env.rt.entity_map().entities.at("CrateB");
+        physics::JointDesc jd{};
+        jd.type = physics::JointType::Hinge;
+        jd.body_a = env.rt.world().get<ecs::RigidBodyDescComponent>(ca)->body_handle;
+        jd.body_b = env.rt.world().get<ecs::RigidBodyDescComponent>(cb)->body_handle;
+        jd.local_anchor_a = Vec3(0.0f, 0.6f, 0.0f);
+        jd.local_anchor_b = Vec3(0.0f, -0.6f, 0.0f);
+        jd.local_axis_a = Vec3(0.0f, 0.0f, 1.0f);
+        jd.local_axis_b = Vec3(0.0f, 0.0f, 1.0f);
+        jd.enable_motor = true;
+        jd.motor_target_velocity = 1.5f;
+        jd.max_motor_force = 20.0f;
+        STRATUM_EXPECT_NE(env.rt.physics().create_joint(jd), physics::kInvalidJoint);
+
+        // Configure non-AnimGraph AnimationStateMachine + morph override + TwoBone IK on GuardSm
+        const ecs::Entity gsm = env.rt.entity_map().entities.at("GuardSm");
+        if (env.rt.animation()) {
+            if (auto* sm = env.rt.animation()->get_state_machine(gsm)) {
+                (void)sm->add_state(animation::AnimState{"Idle", 0u, 1.0f, true});
+                (void)sm->set_current_state("Idle");
+                env.rt.animation()->set_use_state_machine(gsm, true);
+            }
+            env.rt.animation()->set_morph_weight_override(gsm, 0u, 0.625f);
+        }
+
+        // Configure non-axis-aligned AI facing + AnimGraph params on GuardGraph
+        if (env.rt.animation()) {
+            if (auto* ag = env.rt.animation()->get_anim_graph(guard_e)) {
+                (void)ag->set_float("speed", 2.75f);
+            }
+        }
+        return true;
+    };
+
+    uint64_t ref_tick25_hash = 0ULL;
+    uint64_t ref_final_hash = 0ULL;
+
+    // 1. Uninterrupted 60-tick reference run + Replay recording
+    {
+        RigEnv ref;
+        if (!init_rig(ref)) {
+            ref.rt.shutdown();
+            return;
+        }
+
+        ReplayRecorder rec;
+        STRATUM_EXPECT_TRUE(ref.rt.start_replay_recording(&rec, 1u).has_value());
+
+        const ecs::Entity ca = ref.rt.entity_map().entities.at("CrateA");
+        const ecs::Entity sa = ref.rt.entity_map().entities.at("ScriptActor");
+        for (uint32_t f = 1u; f <= kTotalTicks; ++f) {
+            ref.rt.input().inject_action(platform::ActionId::MoveRight, f >= 5u && f <= 40u);
+            ref.rt.input().inject_key(platform::scancode::kW, f >= 5u && f <= 40u);
+            ref.rt.input().inject_action(platform::ActionId::Jump, f == 23u || f == 45u);
+            if (f == 10u) {
+                ref.rt.trigger_particle_burst(ca, 12u);
+            }
+            if (f == 25u) {
+                // Queue a custom script event & pending AI sound right at tick 25 boundary!
+                if (ref.rt.scripts()) {
+                    const std::array<scripting::ScriptSystem::PendingCustomEventSnapshot, 1> evs = {{
+                        {sa.packed(), "ping", 1.0f, "wave"}
+                    }};
+                    ref.rt.scripts()->restore_pending_custom_events(evs);
+                }
+                if (ref.rt.ai()) {
+                    (void)ref.rt.ai()->perception().report_sound_stimulus(
+                        Vec3(1.0f, 1.0f, 0.0f), 1.2f, sa, "alert", 1u);
+                }
+            }
+            std::vector<SimulationEntityDrive> drives;
+            if (f == 12u || f == 30u) {
+                SimulationEntityDrive d{};
+                d.entity = "CrateA";
+                d.has_force = true;
+                d.force = Float3{4.0f, 0.0f, 0.0f};
+                d.has_impulse = true;
+                d.impulse = Float3{0.0f, 1.5f, 0.0f};
+                drives.push_back(d);
+            }
+            ref.rt.sim_session().set_entity_drives(std::move(drives));
+            auto sres = ref.rt.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "rank2 ref step %u failed: %s\n", f, sres.error().message.c_str());
+                break;
+            }
+            if (f == kSaveTick) {
+                ref_tick25_hash = ref.rt.compute_simulation_state_hash();
+            }
+        }
+        rec.finish();
+        ref_final_hash = ref.rt.compute_simulation_state_hash();
+        STRATUM_EXPECT_EQ(rec.data().ticks.size(), kTotalTicks);
+        STRATUM_EXPECT_EQ(rec.data().checkpoints.size(), kTotalTicks);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+        ref.rt.shutdown();
+    }
+
+    // 2. Mid-replay save at tick 25 -> mutate 10 ticks -> load Binary & JSON saves ->
+    //    verify ZERO duplicate AI audio stimuli, ZERO spurious physics/CC trigger Enter events,
+    //    seek_for_resumed_session() -> replay ticks 26..60 at variable jittered FPS -> bit-exact match!
+    for (const bool use_json : {false, true}) {
+        RigEnv resumed;
+        if (!init_rig(resumed)) {
+            resumed.rt.shutdown();
+            continue;
+        }
+
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(resumed.rt.start_replay_playback(&player).has_value());
+
+        const ecs::Entity ca = resumed.rt.entity_map().entities.at("CrateA");
+        const ecs::Entity sa = resumed.rt.entity_map().entities.at("ScriptActor");
+        for (uint32_t f = 1u; f <= kSaveTick; ++f) {
+            if (f == 10u) {
+                resumed.rt.trigger_particle_burst(ca, 12u);
+            }
+            if (f == 25u) {
+                if (resumed.rt.scripts()) {
+                    const std::array<scripting::ScriptSystem::PendingCustomEventSnapshot, 1> evs = {{
+                        {sa.packed(), "ping", 1.0f, "wave"}
+                    }};
+                    resumed.rt.scripts()->restore_pending_custom_events(evs);
+                }
+                if (resumed.rt.ai()) {
+                    (void)resumed.rt.ai()->perception().report_sound_stimulus(
+                        Vec3(1.0f, 1.0f, 0.0f), 1.2f, sa, "alert", 1u);
+                }
+            }
+            auto sres = resumed.rt.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "rank2 pre-save playback (json=%d, f=%u) failed: %s\n",
+                             use_json ? 1 : 0, f, sres.error().message.c_str());
+                break;
+            }
+        }
+
+        STRATUM_EXPECT_EQ(resumed.rt.clock().fixed_tick(), static_cast<uint64_t>(kSaveTick));
+        const uint64_t pre_save_hash = resumed.rt.compute_simulation_state_hash();
+        STRATUM_EXPECT_EQ(pre_save_hash, ref_tick25_hash);
+
+        const fs::path& slot_path = use_json ? save_json_path : save_bin_path;
+        const scene::SaveFormat fmt = use_json ? scene::SaveFormat::Json : scene::SaveFormat::Binary;
+        STRATUM_EXPECT_TRUE(resumed.rt.save_to_slot(slot_path, scene::SaveCustomBag{}, fmt, false).has_value());
+
+        // Detach replay player and scramble live world for 10 frames
+        resumed.rt.set_replay_player(nullptr);
+        for (int mf = 0; mf < 10; ++mf) {
+            auto sres = resumed.rt.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                break;
+            }
+        }
+        STRATUM_EXPECT_NE(resumed.rt.compute_simulation_state_hash(), pre_save_hash);
+
+        // Load save and verify:
+        // (a) ZERO duplicate AI sound stimuli emitted during AudioSystem voice restoration
+        // (b) Bit-exact full SimulationStateHashContext match across ALL subsystems!
+        const size_t pending_sounds_before_load = resumed.rt.ai()
+            ? resumed.rt.ai()->perception().pending_sound_count()
+            : 0u;
+        (void)pending_sounds_before_load;
+        const uint64_t stimuli_before_load = resumed.rt.ai()
+            ? resumed.rt.ai()->stats().stimuli_processed
+            : 0ULL;
+        STRATUM_EXPECT_TRUE(resumed.rt.load_from_slot(slot_path).has_value());
+        if (resumed.rt.ai()) {
+            STRATUM_EXPECT_EQ(resumed.rt.ai()->stats().stimuli_processed, stimuli_before_load);
+        }
+        const uint64_t restored_hash = resumed.rt.compute_simulation_state_hash();
+        STRATUM_EXPECT_EQ(restored_hash, pre_save_hash);
+
+        // Resume replay from saved tick 25 using seek_for_resumed_session()!
+        ReplayPlayer resumed_player;
+        STRATUM_EXPECT_TRUE(resumed_player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(resumed_player.validate_header(
+            resumed.rt.active_scene_hash(), resumed.rt.clock().fixed_dt(), kSeed).has_value());
+        STRATUM_EXPECT_TRUE(resumed_player.seek_for_resumed_session(kSaveTick, restored_hash).has_value());
+        STRATUM_EXPECT_TRUE(resumed.rt.start_replay_playback(&resumed_player).has_value());
+
+        // Step remaining ticks 26..60 at variable jittered frame rates (30 / 120 / 240 Hz mix)
+        resumed.counting_post_resume = true;
+        const std::array<float, 5> jitter_dts = {1.0f / 120.0f, 1.0f / 30.0f, 1.0f / 240.0f, 0.025f, 1.0f / 60.0f};
+        size_t jidx = 0u;
+        while (resumed.rt.clock().fixed_tick() < kTotalTicks && jidx < 400u) {
+            auto sres = resumed.rt.step_frame(jitter_dts[jidx % jitter_dts.size()]);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "rank2 mid-replay resume (json=%d, tick=%llu) failed: %s\n",
+                             use_json ? 1 : 0,
+                             static_cast<unsigned long long>(resumed.rt.clock().fixed_tick()),
+                             sres.error().message.c_str());
+                break;
+            }
+            ++jidx;
+        }
+        STRATUM_EXPECT_EQ(resumed.rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_EQ(resumed.trigger_enters_after_save, 0u);
+        STRATUM_EXPECT_EQ(resumed.cc_trigger_enters_after_save, 0u);
+        STRATUM_EXPECT_TRUE(resumed.rt.verify_active_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(resumed_player.verify_result().verified);
+        STRATUM_EXPECT_EQ(resumed.rt.compute_simulation_state_hash(), ref_final_hash);
+
+        resumed.rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_deterministic_ui_and_missing_tick_fail_fast) {
+    TempDir tmp("rt_rank2_ui_failfast");
+    const fs::path replay_path = tmp.path / "ui_det.streplay";
+    const scene::SceneDocument doc = make_parity_scene("Rank2UiDet");
+    constexpr uint32_t kTotalTicks = 40u;
+
+    uint64_t ref_ui_hash = 0ULL;
+    auto build_ui = [](EngineRuntime& rt) {
+        if (!rt.ui_context()) return;
+        const auto root = rt.ui().tree().root();
+        auto panel = rt.ui().tree().create_node(ui::UiWidgetKind::Panel, "Panel", root);
+        if (auto* w = rt.ui().tree().get(panel)) {
+            w->layout.size = Float2{240.0f, 80.0f};
+        }
+        auto btn = rt.ui().tree().create_node(ui::UiWidgetKind::Button, "PlayBtn", panel);
+        if (auto* w = rt.ui().tree().get(btn)) {
+            w->text = "Play";
+            w->layout.size = Float2{120.0f, 36.0f};
+        }
+    };
+
+    // 1. Record 40 ticks with DeterministicUiUpdate active at 60 FPS
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_ui = true;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        build_ui(rt);
+
+        ReplayRecorder rec;
+        STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+        for (uint32_t f = 0u; f < kTotalTicks; ++f) {
+            rt.input().inject_mouse_position(40.0f + static_cast<float>(f), 30.0f);
+            rt.input().inject_mouse_button(0u, f >= 10u && f < 20u);
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        rec.finish();
+        auto ctx = rt.sim_session().simulation_state_hash_context();
+        ctx.ui = rt.ui_context();
+        ref_ui_hash = compute_simulation_state_hash(ctx);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+        rt.shutdown();
+    }
+
+    // 2. Replay at 30, 120, 240 FPS -> UI state hash matches bit-exact!
+    for (uint32_t fps : {30u, 120u, 240u}) {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_ui = true;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+        build_ui(rt);
+
+        ReplayPlayer player;
+        STRATUM_EXPECT_TRUE(player.load(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+        const float fdt = 1.0f / static_cast<float>(fps);
+        const uint32_t max_iters = fps * 2u + 32u;
+        uint32_t iters = 0u;
+        while (rt.clock().fixed_tick() < kTotalTicks && iters < max_iters) {
+            auto sres = rt.step_frame(fdt);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "rank2 ui replay (fps=%u, tick=%llu) failed: %s\n",
+                             fps,
+                             static_cast<unsigned long long>(rt.clock().fixed_tick()),
+                             sres.error().message.c_str());
+                break;
+            }
+            ++iters;
+        }
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), static_cast<uint64_t>(kTotalTicks));
+        STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+        auto ctx = rt.sim_session().simulation_state_hash_context();
+        ctx.ui = rt.ui_context();
+        STRATUM_EXPECT_EQ(compute_simulation_state_hash(ctx), ref_ui_hash);
+
+        // 3. Stepping past the end of a completed replay MUST fail fast with ValidationError!
+        const uint64_t hash_at_end = rt.compute_simulation_state_hash();
+        auto past_end = rt.step_frame(1.0f / 60.0f);
+        STRATUM_EXPECT_FALSE(past_end.has_value());
+        if (!past_end) {
+            STRATUM_EXPECT_EQ(past_end.error().code, ErrorCode::ValidationError);
+        }
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), hash_at_end);
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_adversarial_regressions_all_9_defects) {
+    TempDir tmp("rt_rank2_adv_9");
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    const fs::path guardian_glb = repo_root / "samples" / "stratum_demo" / "assets" / "guardian.glb";
+    STRATUM_EXPECT_TRUE(fs::exists(guardian_glb));
+
+    // --- Bug 1: Dynamic ClothComponent attached post-scene-load replays bit-exact at 30/60/120/240 FPS ---
+    {
+        const fs::path cloth_rep = tmp.path / "cloth_60.streplay";
+        const scene::SceneDocument doc = make_parity_scene("Rank2ClothDet");
+        auto attach_cloth = [](EngineRuntime& rt) {
+            const ecs::Entity e = rt.world().create_entity();
+            ecs::NameComponent nc{};
+            nc.set_name("DynamicBannerCloth");
+            rt.world().add_component(e, nc);
+            ecs::TransformComponent tf{};
+            tf.position = Float3{0.0f, 3.0f, 0.0f};
+            rt.world().add_component(e, tf);
+            ecs::ClothComponent cl{};
+            cl.cols = 4u;
+            cl.rows = 4u;
+            cl.width = 1.0f;
+            cl.height = 1.0f;
+            cl.enabled = true;
+            cl.visible = true;
+            cl.cast_shadows = true;
+            rt.world().add_component(e, cl);
+        };
+
+        uint64_t ref_hash = 0ULL;
+        {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_cloth_hair = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+            attach_cloth(rt);
+
+            ReplayRecorder rec;
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+            for (uint32_t i = 0u; i < 15u; ++i) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            rec.finish();
+            ref_hash = rt.compute_simulation_state_hash();
+            STRATUM_EXPECT_TRUE(rec.save(cloth_rep).has_value());
+            rt.shutdown();
+        }
+        for (uint32_t fps : {30u, 120u, 240u}) {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_cloth_hair = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+            attach_cloth(rt);
+
+            ReplayPlayer player;
+            STRATUM_EXPECT_TRUE(player.load(cloth_rep).has_value());
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+            const float fdt = 1.0f / static_cast<float>(fps);
+            uint32_t steps = 0u;
+            while (rt.clock().fixed_tick() < 15ULL && steps < fps * 2u + 16u) {
+                auto st = rt.step_frame(fdt);
+                STRATUM_EXPECT_TRUE(st.has_value());
+                if (!st) break;
+                ++steps;
+            }
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 15ULL);
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), ref_hash);
+            rt.shutdown();
+        }
+    }
+
+    // --- Bugs 2 & 3 (defensive subsystem layer): hostile ParticleSystemCpu / CrowdManager snapshots ---
+    {
+        ecs::World w;
+        const ecs::Entity e = w.create_entity();
+        w.add_component(e, ecs::TransformComponent{});
+        ecs::ParticleEmitterComponent pec{};
+        pec.max_particles = 16u;
+        pec.enabled = true;
+        w.add_component(e, pec);
+
+        particles::ParticleSystemCpu ps;
+        particles::ParticleSystemSnapshot hostile_ps{};
+        particles::ParticleSystemSnapshot::SavedEmitter es{};
+        es.runtime.entity = e;
+        es.runtime.entity_name = "HostileEmitter";
+        es.runtime.parent_cap = 64u;
+        es.runtime.sub_slots = 0u;
+        es.runtime.ring_cursor = 99999u;
+        es.runtime.alive_count = 500u;
+        hostile_ps.emitters.push_back(std::move(es));
+        ps.restore_snapshot(hostile_ps, w);
+        ps.step(w, 1.0f / 60.0f, Vec3(0.0f, -9.81f, 0.0f)); // Must NOT crash!
+
+        nav::CrowdManager cm;
+        nav::CrowdManager::SystemSnapshot hostile_cm{};
+        hostile_cm.max_agents = 0xFFFFFFFFu;
+        nav::CrowdManager::AgentSnapshot ag{};
+        ag.handle = 50000000u;
+        ag.entity = e;
+        ag.entity_name = "HostileAgent";
+        ag.waypoint_index = 999u;
+        hostile_cm.agents.push_back(std::move(ag));
+        cm.restore_snapshot(hostile_cm, &w);
+        STRATUM_EXPECT_TRUE(cm.active_agent_count() == 1u);
+    }
+
+    // --- Bugs 4, 5, 6, 7, 8: Script entity_regs, Audio ghost voice, Named dynamic entity hash,
+    //     stale Anim IK/SM/morph cleanup, stale input_buffer clear & replay coyote isolation ---
+    {
+        const fs::path script_path = tmp.path / "ref_vm.stscript";
+        const fs::path scene_path = tmp.path / "adv_scene.stscene";
+        write_text(script_path, R"stscript(
+var ticks = 0.0
+on_update {
+    ticks = ticks + 1.0
+}
+)stscript");
+        write_text(scene_path,
+            "scene \"Rank2Adv9\" {\n"
+            "  version: 2\n"
+            "  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.12] }\n"
+            "  camera \"MainCam\" { pos: [0, 3, 10], look_at: [0, 1, 0], primary: true }\n"
+            "  entity \"Floor\" {\n"
+            "    pos: [0, 0, 0]\n"
+            "    mesh: \"proc://cube\"\n"
+            "    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }\n"
+            "  }\n"
+            "  entity \"ScriptA\" {\n"
+            "    pos: [0, 1, 0]\n"
+            "    mesh: \"proc://cube\"\n"
+            "    script: { uri: \"ref_vm.stscript\", kind: \"vm\", enabled: true }\n"
+            "  }\n"
+            "  entity \"GuardSm\" {\n"
+            "    pos: [2, 0, 0]\n"
+            "    mesh: \"proc://cube\"\n"
+            "    skeleton: { uri: \"" + guardian_glb.generic_string() + "\", clip: 0, speed: 1.0, playing: true, looping: true }\n"
+            "  }\n"
+            "}\n");
+
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = true;
+        cfg.headless_audio = true;
+        cfg.enable_animation = true;
+        cfg.enable_scripts = true;
+        cfg.enable_particles = true;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.input_buffer_window_sec = 0.20f;
+        cfg.scene_path = scene_path;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+
+        // Bind a navmesh & crowd so Bug 6 covers Crowd too
+        nav::NavMesh nm;
+        nav::CrowdManager crowd;
+        crowd.init(&nm, 16u);
+        rt.set_crowd_manager(&crowd);
+
+        // Bug 6: Spawn named dynamic entity WITHOUT PersistentIdComponent
+        const ecs::Entity dyn_crate = rt.world().create_entity();
+        {
+            ecs::NameComponent nc{};
+            nc.set_name("SpawnedCrate");
+            rt.world().add_component(dyn_crate, nc);
+            ecs::TransformComponent tf{};
+            tf.position = Float3{-1.0f, 1.5f, 0.0f};
+            rt.world().add_component(dyn_crate, tf);
+            ecs::ColliderDescComponent col{};
+            col.shape = ecs::ShapeType::Box;
+            col.half_extents = Float3{0.5f, 0.5f, 0.5f};
+            rt.world().add_component(dyn_crate, col);
+            ecs::RigidBodyDescComponent rb{};
+            rb.type = ecs::BodyType::Dynamic;
+            rb.mass = 1.0f;
+            rt.world().add_component(dyn_crate, rb);
+            ecs::ParticleEmitterComponent pec{};
+            pec.enabled = true;
+            pec.max_particles = 16u;
+            pec.spawn_rate = 20.0f;
+            pec.seed = 99u;
+            rt.world().add_component(dyn_crate, pec);
+            auto clip_res = rt.audio()->load_clip("audio://sine/440");
+            STRATUM_EXPECT_TRUE(clip_res.has_value());
+            ecs::AudioSourceComponent au{};
+            au.clip_id = clip_res.value_or(0u);
+            au.looping = true;
+            au.playing = true;
+            rt.world().add_component(dyn_crate, au);
+            nav::CrowdAgentParams cp{};
+            (void)crowd.add_agent(Vec3(-1.0f, 0.0f, 0.0f), cp, dyn_crate);
+        }
+
+        // Bug 4: Dynamic entity B with larger EntityId referenced by ScriptA's VM entity_regs & last_event_entity
+        const ecs::Entity dyn_b = rt.world().create_entity();
+        {
+            ecs::NameComponent nc{};
+            nc.set_name("DynTargetB");
+            rt.world().add_component(dyn_b, nc);
+            rt.world().add_component(dyn_b, ecs::PersistentIdComponent{0xFFFFFFFFFFFFFF00ULL, 0xFFFFFFFFFFFFFF01ULL});
+            rt.world().add_component(dyn_b, ecs::TransformComponent{});
+        }
+        const ecs::Entity script_a = rt.entity_map().entities.at("ScriptA");
+        const ecs::Entity guard_sm = rt.entity_map().entities.at("GuardSm");
+
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+
+        // Populate ScriptA VM entity_regs[0] and last_event_entity with dyn_b
+        {
+            scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+            auto cap_res = rt.scripts()->capture_entity_script_state(rt.world(), script_a, snap);
+            STRATUM_EXPECT_TRUE(cap_res.has_value() && *cap_res);
+            if (cap_res && *cap_res) {
+                snap.has_extended_vm_state = true;
+                snap.entity_regs[0] = dyn_b.packed();
+                snap.last_event_entity = dyn_b.packed();
+                STRATUM_EXPECT_TRUE(rt.scripts()->restore_entity_script_state(rt.world(), script_a, snap).has_value());
+            }
+        }
+
+        // Bug 7: Ensure GuardSm has a state machine with 1 baseline param, use_state_machine=false, 0 IKs, 0 morphs
+        if (auto* sm = rt.animation()->get_state_machine(guard_sm)) {
+            sm->set_float("base_speed", 1.25f);
+        }
+        rt.animation()->set_use_state_machine(guard_sm, false);
+
+        // Capture baseline hashes & save
+        const auto pre_mw_span = rt.animation()->entity_morph_weights(guard_sm);
+        const std::vector<float> pre_morph_weights(pre_mw_span.begin(), pre_mw_span.end());
+        const uint64_t pre_full_hash = rt.compute_simulation_state_hash();
+        const uint64_t pre_phys_hash = rt.physics().compute_state_hash();
+        const uint64_t pre_part_hash = rt.particles().compute_state_hash(&rt.world());
+        const uint64_t pre_audio_hash = rt.audio()->compute_state_hash(&rt.world());
+        const uint64_t pre_crowd_hash = crowd.compute_state_hash(&rt.world());
+
+        auto save_res = rt.capture_save_data();
+        STRATUM_EXPECT_TRUE(save_res.has_value());
+        scene::SaveGameData saved = std::move(*save_res);
+
+        // Post-save mutations across Bugs 4, 5, 7, 8:
+        // (a) Bug 4: Destroy dyn_b so restore MUST recreate it after ScriptA in save.entities
+        rt.world().destroy_entity(dyn_b);
+        // (b) Bug 5: Spawn a post-save entity with playing AudioSourceComponent -> enters logical_voices_
+        const ecs::Entity ghost_audio = rt.world().create_entity();
+        {
+            ecs::NameComponent nc{};
+            nc.set_name("PostSaveGhostAudio");
+            rt.world().add_component(ghost_audio, nc);
+            rt.world().add_component(ghost_audio, ecs::TransformComponent{});
+            auto gclip = rt.audio()->load_clip("audio://sine/880");
+            STRATUM_EXPECT_TRUE(gclip.has_value());
+            ecs::AudioSourceComponent au{};
+            au.clip_id = gclip.value_or(0u);
+            au.looping = true;
+            au.playing = true;
+            rt.world().add_component(ghost_audio, au);
+        }
+        // (c) Bug 7: Add stale post-save TwoBoneIK, FABRIK IK, use_state_machine=true, extra SM param, morph weights
+        {
+            animation::TwoBoneIkParams tb{};
+            tb.root_joint = 0u;
+            tb.mid_joint = 1u;
+            tb.end_joint = 2u;
+            tb.target_pos = Vec3(0.5f, 1.0f, 0.2f);
+            tb.weight = 1.0f;
+            rt.animation()->add_two_bone_ik(guard_sm, tb);
+            animation::FabrikIkParams fb{};
+            fb.chain_joints = {0u, 1u, 2u};
+            fb.target_pos = Vec3(0.4f, 0.8f, 0.1f);
+            fb.weight = 1.0f;
+            rt.animation()->add_fabrik_ik(guard_sm, fb);
+            rt.animation()->set_use_state_machine(guard_sm, true);
+            if (auto* sm = rt.animation()->get_state_machine(guard_sm)) {
+                sm->set_float("base_speed", 55.0f);
+                sm->set_float("stale_post_save_param", 99.0f);
+            }
+            const std::array<float, 2> stale_mw = {0.75f, 0.25f};
+            rt.animation()->set_entity_morph_weights(guard_sm, stale_mw);
+        }
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+
+        // Restore saved state!
+        STRATUM_EXPECT_TRUE(rt.apply_save_data(saved).has_value());
+
+        // Verify Bugs 4, 5, 6, 7 bit-exact match!
+        STRATUM_EXPECT_EQ(rt.physics().compute_state_hash(), pre_phys_hash);
+        STRATUM_EXPECT_EQ(rt.particles().compute_state_hash(&rt.world()), pre_part_hash);
+        STRATUM_EXPECT_EQ(rt.audio()->compute_state_hash(&rt.world()), pre_audio_hash);
+        STRATUM_EXPECT_EQ(crowd.compute_state_hash(&rt.world()), pre_crowd_hash);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), pre_full_hash);
+
+        // Verify Bug 4 specifically: ScriptA entity_regs[0] & last_event_entity resolved to restored DynTargetB
+        {
+            const ecs::Entity restored_b = rt.entity_map().entities.at("DynTargetB");
+            STRATUM_EXPECT_TRUE(rt.world().is_alive(restored_b));
+            scripting::ScriptSystem::ScriptInstanceSnapshot ssnap{};
+            auto cap_res = rt.scripts()->capture_entity_script_state(rt.world(), script_a, ssnap);
+            STRATUM_EXPECT_TRUE(cap_res.has_value() && *cap_res);
+            if (cap_res && *cap_res) {
+                STRATUM_EXPECT_EQ(ssnap.entity_regs[0], restored_b.packed());
+                STRATUM_EXPECT_EQ(ssnap.last_event_entity, restored_b.packed());
+            }
+        }
+
+        // Verify Bug 7 specifically: stale IK / use_state_machine / morph_weights / SM params cleared
+        STRATUM_EXPECT_TRUE(rt.animation()->entity_two_bone_iks(guard_sm).empty());
+        STRATUM_EXPECT_TRUE(rt.animation()->entity_fabrik_iks(guard_sm).empty());
+        STRATUM_EXPECT_FALSE(rt.animation()->is_using_state_machine(guard_sm));
+        if (auto* sm = rt.animation()->get_state_machine(guard_sm)) {
+            STRATUM_EXPECT_NEAR(sm->get_float("base_speed", -1.0f), 1.25f, 1e-6f);
+            STRATUM_EXPECT_NEAR(sm->get_float("stale_post_save_param", -1.0f), -1.0f, 1e-6f);
+            STRATUM_EXPECT_EQ(sm->param_count(), 1u);
+        }
+        // Also verify restoring a save with !sk.state_machine resets an SM that has states + stale params
+        {
+            if (auto* sm = rt.animation()->get_state_machine(guard_sm)) {
+                animation::AnimState idle_state{};
+                idle_state.name = "Idle";
+                idle_state.clip_index = 0u;
+                (void)sm->add_state(idle_state);
+                sm->set_float("stale_v1_param", 77.0f);
+                STRATUM_EXPECT_TRUE(sm->state_count() > 0u);
+                STRATUM_EXPECT_NEAR(sm->get_float("stale_v1_param", -1.0f), 77.0f, 1e-6f);
+            }
+            scene::SaveGameData no_sm_save = saved;
+            for (auto& se : no_sm_save.entities) {
+                if (se.skinned_mesh.has_value()) {
+                    se.skinned_mesh->state_machine.reset();
+                }
+            }
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(no_sm_save).has_value());
+            if (auto* sm = rt.animation()->get_state_machine(guard_sm)) {
+                STRATUM_EXPECT_NEAR(sm->get_float("stale_v1_param", -1.0f), -1.0f, 1e-6f);
+                STRATUM_EXPECT_NEAR(sm->get_float("base_speed", -1.0f), -1.0f, 1e-6f);
+                STRATUM_EXPECT_EQ(sm->param_count(), 0u);
+            }
+            // Restore original saved snapshot again for subsequent checks
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(saved).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.animation()->entity_morph_weights(guard_sm).size(), pre_morph_weights.size());
+        for (size_t mi = 0u; mi < pre_morph_weights.size(); ++mi) {
+            STRATUM_EXPECT_NEAR(rt.animation()->entity_morph_weights(guard_sm)[mi], pre_morph_weights[mi], 1e-6f);
+        }
+        // Also verify explicitly empty morph_weights in a save clears stale extra/non-zero post-save morph weights
+        {
+            const std::array<float, 3> stale_mw2 = {0.8f, 0.4f, 0.99f};
+            rt.animation()->set_entity_morph_weights(guard_sm, stale_mw2);
+            STRATUM_EXPECT_EQ(rt.animation()->entity_morph_weights(guard_sm).size(), 3u);
+            scene::SaveGameData empty_mw_save = saved;
+            for (auto& se : empty_mw_save.entities) {
+                if (se.skinned_mesh.has_value()) {
+                    se.skinned_mesh->morph_weights.clear();
+                }
+            }
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(empty_mw_save).has_value());
+            const auto after_mw = rt.animation()->entity_morph_weights(guard_sm);
+            STRATUM_EXPECT_EQ(after_mw.size(), pre_morph_weights.size());
+            for (size_t mi = 0u; mi < after_mw.size(); ++mi) {
+                STRATUM_EXPECT_NEAR(after_mw[mi], pre_morph_weights[mi], 1e-6f);
+            }
+            // Restore original saved snapshot again for subsequent checks
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(saved).has_value());
+        }
+
+        // Verify Bug 8a: loading a save with !save.input_buffer.has_value() clears stale input_buffer_
+        {
+            rt.input().inject_action(platform::ActionId::Jump, true);
+            rt.sim_session().input_buffer().latch_frame(rt.input(), 1.0f / 60.0f);
+            rt.sim_session().input_buffer().begin_fixed_step(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(rt.sim_session().input_buffer().has_buffered_press(platform::ActionId::Jump));
+
+            scene::SaveGameData no_ib = saved;
+            no_ib.input_buffer.reset();
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(no_ib).has_value());
+            STRATUM_EXPECT_FALSE(rt.sim_session().input_buffer().has_buffered_press(platform::ActionId::Jump));
+            STRATUM_EXPECT_FALSE(rt.sim_session().input_buffer().is_pressed(platform::ActionId::Jump));
+        }
+
+        // Verify stale CrowdManager agents + NavAgentComponent handles are cleared when !save.crowd.has_value()
+        {
+            STRATUM_EXPECT_TRUE(crowd.active_agent_count() > 0u);
+            scene::SaveGameData no_crowd = saved;
+            no_crowd.crowd.reset();
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(no_crowd).has_value());
+            STRATUM_EXPECT_EQ(crowd.active_agent_count(), 0u);
+            rt.world().each<ecs::NavAgentComponent>([&](ecs::Entity, const ecs::NavAgentComponent& navc) {
+                STRATUM_EXPECT_EQ(navc.agent_handle, nav::kInvalidCrowdAgent);
+            });
+            STRATUM_EXPECT_TRUE(rt.apply_save_data(saved).has_value());
+            STRATUM_EXPECT_TRUE(crowd.active_agent_count() > 0u);
+        }
+
+        rt.shutdown();
+    }
+
+    // --- Bug 8b: Live pending_pressed_ MUST NOT leak phantom coyote jump into replay playback ---
+    {
+        const fs::path rep_path = tmp.path / "coyote_iso.streplay";
+        const scene::SceneDocument doc = make_parity_scene("Rank2CoyoteIso");
+        {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.input_buffer_window_sec = 0.20f;
+            STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+            ReplayRecorder rec;
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            rec.finish();
+            STRATUM_EXPECT_TRUE(rec.save(rep_path).has_value());
+            rt.shutdown();
+        }
+        {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.input_buffer_window_sec = 0.20f;
+            bool leaked_coyote = false;
+            RuntimeHooks hooks{};
+            hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+                if (r.sim_session().input_buffer().has_buffered_press(platform::ActionId::Jump)) {
+                    leaked_coyote = true;
+                }
+            };
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+            ReplayPlayer player;
+            STRATUM_EXPECT_TRUE(player.load(rep_path).has_value());
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                // Inject live Jump press during replay whose recorded just_pressed is FALSE!
+                rt.input().inject_action(platform::ActionId::Jump, (i % 2u) == 0u);
+                STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+            }
+            STRATUM_EXPECT_FALSE(leaked_coyote);
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete().has_value());
+            rt.shutdown();
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

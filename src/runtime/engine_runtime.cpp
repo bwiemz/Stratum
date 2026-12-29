@@ -377,6 +377,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     scfg.start_paused = config_.start_paused;
     scfg.clock = config_.clock;
     scfg.input_buffer_window_sec = config_.input_buffer_window_sec;
+    scfg.rng_seed = config_.rng_seed;
     scfg.ui_width = config_.width;
     scfg.ui_height = config_.height;
     scfg.plugin_paths = config_.plugin_paths;
@@ -1181,6 +1182,11 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 hooks_.on_post_physics(*this, fixed_dt);
             };
         }
+        if (hooks_.on_after_fixed_tick) {
+            scbs.on_after_fixed_tick = [this](uint64_t tick) -> Status {
+                return hooks_.on_after_fixed_tick(*this, tick);
+            };
+        }
         if (hooks_.on_variable_update) {
             scbs.on_variable_update = [this](float rdt, float alpha) {
                 hooks_.on_variable_update(*this, rdt, alpha);
@@ -1238,7 +1244,6 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             }
 
             if (config_.enable_cloth_hair) {
-                sim_.sync_world_cloth_meshes();
                 render::ClothHairStepParams ch_params{};
                 ch_params.fixed_steps = sim_stats.cloth_hair_ticks;
                 ch_params.fixed_dt = sim_.clock().fixed_dt_f32();

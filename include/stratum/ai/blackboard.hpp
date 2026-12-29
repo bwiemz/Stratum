@@ -4,6 +4,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/entity.hpp"
+#include "stratum/ecs/world.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/save_game.hpp"
 
@@ -113,7 +114,8 @@ public:
     }
 
     // Deterministic 64-bit FNV-1a hash over all sorted entries & values.
-    [[nodiscard]] uint64_t compute_hash() const noexcept;
+    // When `world` is provided, Entity values are hashed by persistent ID / name rather than raw slot indices.
+    [[nodiscard]] uint64_t compute_hash(const ecs::World* world = nullptr) const noexcept;
 
     // Lossless JSON serialization (maps Entity values via optional persistent-ID resolver).
     [[nodiscard]] scene::JsonValue to_json(const EntityToPersistentFn& to_id = {}) const;

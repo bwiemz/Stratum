@@ -3554,18 +3554,18 @@ AnimGraphRuntimeSnapshot AnimGraphInstance::capture_snapshot() const {
     snap.current_state = current_state_;
     snap.next_state = next_state_;
     snap.in_transition = in_transition_;
-    snap.current_time_sec = static_cast<float>(current_time_);
-    snap.current_phase = static_cast<float>(current_phase_);
-    snap.next_time_sec = static_cast<float>(next_time_);
-    snap.next_phase = static_cast<float>(next_phase_);
-    snap.transition_elapsed = static_cast<float>(transition_elapsed_);
-    snap.transition_duration = static_cast<float>(transition_duration_);
+    snap.current_time_sec = current_time_;
+    snap.current_phase = current_phase_;
+    snap.next_time_sec = next_time_;
+    snap.next_phase = next_phase_;
+    snap.transition_elapsed = transition_elapsed_;
+    snap.transition_duration = transition_duration_;
 
     snap.layers.reserve(layer_states_.size());
     for (const LiveLayerState& ls : layer_states_) {
         snap.layers.push_back(AnimGraphRuntimeSnapshot::LayerSnap{
-            static_cast<float>(ls.time_sec),
-            static_cast<float>(ls.phase),
+            ls.time_sec,
+            ls.phase,
             ls.weight
         });
     }
@@ -3573,6 +3573,22 @@ AnimGraphRuntimeSnapshot AnimGraphInstance::capture_snapshot() const {
     for (const LiveParam& lp : params_) {
         snap.params.push_back(AnimGraphRuntimeSnapshot::ParamSnap{
             lp.float_val, lp.int_val, lp.bool_val, lp.trigger_pending
+        });
+    }
+    snap.two_bone_iks.reserve(two_bone_iks_.size());
+    for (const TwoBoneIkParams& ik : two_bone_iks_) {
+        snap.two_bone_iks.push_back(AnimGraphRuntimeSnapshot::TwoBoneIkSnap{
+            ik.target_pos.to_float3(),
+            ik.pole_target.to_float3(),
+            ik.use_pole_target,
+            ik.weight
+        });
+    }
+    snap.fabrik_iks.reserve(fabrik_iks_.size());
+    for (const FabrikIkParams& ik : fabrik_iks_) {
+        snap.fabrik_iks.push_back(AnimGraphRuntimeSnapshot::FabrikIkSnap{
+            ik.target_pos.to_float3(),
+            ik.weight
         });
     }
     return snap;
@@ -3583,17 +3599,17 @@ void AnimGraphInstance::restore_snapshot(const AnimGraphRuntimeSnapshot& snap) n
     current_state_ = (snap.current_state < compiled_.states.size()) ? snap.current_state : 0u;
     next_state_ = (snap.next_state < compiled_.states.size()) ? snap.next_state : 0u;
     in_transition_ = snap.in_transition && (snap.next_state < compiled_.states.size());
-    current_time_ = std::isfinite(snap.current_time_sec) ? static_cast<double>(snap.current_time_sec) : 0.0;
-    current_phase_ = std::isfinite(snap.current_phase) ? static_cast<double>(snap.current_phase) : 0.0;
-    next_time_ = std::isfinite(snap.next_time_sec) ? static_cast<double>(snap.next_time_sec) : 0.0;
-    next_phase_ = std::isfinite(snap.next_phase) ? static_cast<double>(snap.next_phase) : 0.0;
-    transition_elapsed_ = std::isfinite(snap.transition_elapsed) ? static_cast<double>(snap.transition_elapsed) : 0.0;
-    transition_duration_ = std::isfinite(snap.transition_duration) ? static_cast<double>(snap.transition_duration) : 0.0;
+    current_time_ = std::isfinite(snap.current_time_sec) ? snap.current_time_sec : 0.0;
+    current_phase_ = std::isfinite(snap.current_phase) ? snap.current_phase : 0.0;
+    next_time_ = std::isfinite(snap.next_time_sec) ? snap.next_time_sec : 0.0;
+    next_phase_ = std::isfinite(snap.next_phase) ? snap.next_phase : 0.0;
+    transition_elapsed_ = std::isfinite(snap.transition_elapsed) ? snap.transition_elapsed : 0.0;
+    transition_duration_ = std::isfinite(snap.transition_duration) ? snap.transition_duration : 0.0;
 
     const size_t ln = std::min(layer_states_.size(), snap.layers.size());
     for (size_t i = 0; i < ln; ++i) {
-        layer_states_[i].time_sec = std::isfinite(snap.layers[i].time_sec) ? static_cast<double>(snap.layers[i].time_sec) : 0.0;
-        layer_states_[i].phase = std::isfinite(snap.layers[i].phase) ? static_cast<double>(snap.layers[i].phase) : 0.0;
+        layer_states_[i].time_sec = std::isfinite(snap.layers[i].time_sec) ? snap.layers[i].time_sec : 0.0;
+        layer_states_[i].phase = std::isfinite(snap.layers[i].phase) ? snap.layers[i].phase : 0.0;
         layer_states_[i].weight = std::isfinite(snap.layers[i].weight) ? std::clamp(snap.layers[i].weight, 0.0f, 1.0f) : 1.0f;
     }
     const size_t pn = std::min(params_.size(), snap.params.size());
@@ -3602,6 +3618,20 @@ void AnimGraphInstance::restore_snapshot(const AnimGraphRuntimeSnapshot& snap) n
         params_[i].int_val = snap.params[i].int_val;
         params_[i].bool_val = snap.params[i].bool_val;
         params_[i].trigger_pending = snap.params[i].trigger_pending;
+    }
+    const size_t tbn = std::min(two_bone_iks_.size(), snap.two_bone_iks.size());
+    for (size_t i = 0; i < tbn; ++i) {
+        const auto& src = snap.two_bone_iks[i];
+        two_bone_iks_[i].target_pos = Vec3(src.target_pos);
+        two_bone_iks_[i].pole_target = Vec3(src.pole_target);
+        two_bone_iks_[i].use_pole_target = src.has_pole_target;
+        two_bone_iks_[i].weight = std::isfinite(src.weight) ? std::clamp(src.weight, 0.0f, 1.0f) : 1.0f;
+    }
+    const size_t fbn = std::min(fabrik_iks_.size(), snap.fabrik_iks.size());
+    for (size_t i = 0; i < fbn; ++i) {
+        const auto& src = snap.fabrik_iks[i];
+        fabrik_iks_[i].target_pos = Vec3(src.target_pos);
+        fabrik_iks_[i].weight = std::isfinite(src.weight) ? std::clamp(src.weight, 0.0f, 1.0f) : 1.0f;
     }
 }
 

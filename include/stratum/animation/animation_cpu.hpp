@@ -75,15 +75,22 @@ public:
     // Re-evaluates the bound AnimGraph at its current snapshot timestamps/params without advancing
     // time, firing events, or triggering transitions, updating base_pose, local_pose, morphs, and skin matrices.
     bool evaluate_anim_graph_pose(ecs::Entity entity, ecs::World& world);
+    // Re-evaluates a non-AnimGraph entity's clip / state-machine / layered pose, morphs, IK, and
+    // skin matrices at its current timestamps without advancing time or firing events.
+    bool evaluate_entity_pose(ecs::Entity entity, ecs::World& world);
 
     // --- Rank 12 Inverse Kinematics (2-Bone & FABRIK) ---
     size_t add_two_bone_ik(ecs::Entity entity, TwoBoneIkParams params);
     bool set_two_bone_ik(ecs::Entity entity, size_t idx, const TwoBoneIkParams& params) noexcept;
     [[nodiscard]] TwoBoneIkResult last_two_bone_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+    [[nodiscard]] std::span<const TwoBoneIkParams> entity_two_bone_iks(ecs::Entity entity) const noexcept;
+    void set_entity_two_bone_iks(ecs::Entity entity, std::span<const TwoBoneIkParams> iks);
 
     size_t add_fabrik_ik(ecs::Entity entity, FabrikIkParams params);
     bool set_fabrik_ik(ecs::Entity entity, size_t idx, const FabrikIkParams& params) noexcept;
     [[nodiscard]] FabrikIkResult last_fabrik_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+    [[nodiscard]] std::span<const FabrikIkParams> entity_fabrik_iks(ecs::Entity entity) const noexcept;
+    void set_entity_fabrik_iks(ecs::Entity entity, std::span<const FabrikIkParams> iks);
 
     void clear_ik(ecs::Entity entity) noexcept;
 
@@ -94,6 +101,10 @@ public:
     // Returns accumulated root motion since last consume and resets accumulator to identity.
     [[nodiscard]] RootMotionDelta consume_root_motion(ecs::Entity entity) noexcept;
     [[nodiscard]] RootMotionDelta last_root_motion(ecs::Entity entity) const noexcept;
+    [[nodiscard]] RootMotionDelta pending_root_motion(ecs::Entity entity) const noexcept;
+    void set_root_motion_state(ecs::Entity entity,
+                               RootMotionDelta last_rm,
+                               RootMotionDelta pending_rm) noexcept;
     void reset_pending_root_motion(ecs::Entity entity) noexcept;
 
     // --- Rank 12 Animation Events / Notifies ---
@@ -103,8 +114,13 @@ public:
 
     // --- Rank 12 Morph Targets / Blendshapes ---
     [[nodiscard]] std::span<const float> entity_morph_weights(ecs::Entity entity) const noexcept;
+    void set_entity_morph_weights(ecs::Entity entity, std::span<const float> weights);
+    [[nodiscard]] const std::unordered_map<uint32_t, float>* entity_morph_overrides(ecs::Entity entity) const noexcept;
     void set_morph_weight_override(ecs::Entity entity, uint32_t target_index, float weight);
     void clear_morph_weight_overrides(ecs::Entity entity) noexcept;
+
+    [[nodiscard]] bool is_using_state_machine(ecs::Entity entity) const noexcept;
+    void set_use_state_machine(ecs::Entity entity, bool enabled) noexcept;
 
     // Advances animation clips / state machines / layers, extracts root motion, fires events,
     // solves IK constraints, and evaluates CPU skinning matrices.
@@ -158,7 +174,7 @@ public:
     void restore_entity_snapshot(ecs::Entity target, const EntityAnimSnapshot& snap);
 
     // Deterministic FNV-1a state hash across all bound animated entities, graphs, layers, poses, and morphs.
-    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
 
 protected:
     struct AssetEntry {

@@ -321,6 +321,26 @@ typedef struct StratumPluginUpscalerProviderDesc {
     void* user_data;
 } StratumPluginUpscalerProviderDesc;
 
+/* 10. Deterministic Simulation State Hooks (additive v1 extension for save/load & replay) */
+typedef void (*StratumPluginStateResetFn)(void* user_data);
+typedef uint64_t (*StratumPluginStateHashFn)(void* user_data);
+typedef int32_t (*StratumPluginStateSerializeFn)(uint8_t* out_buf,
+                                                 size_t out_cap,
+                                                 size_t* out_size,
+                                                 void* user_data);
+typedef int32_t (*StratumPluginStateDeserializeFn)(const uint8_t* data,
+                                                   size_t size,
+                                                   void* user_data);
+
+typedef struct StratumPluginStateHooksDesc {
+    uint32_t struct_size;
+    StratumPluginStateResetFn reset_state;
+    StratumPluginStateHashFn compute_state_hash;
+    StratumPluginStateSerializeFn serialize_state;
+    StratumPluginStateDeserializeFn deserialize_state;
+    void* user_data;
+} StratumPluginStateHooksDesc;
+
 /* ABI-stable Host VTable passed into plugin on_load() */
 typedef struct StratumPluginHost {
     uint32_t api_version;
@@ -375,6 +395,10 @@ typedef struct StratumPluginHost {
     /* Additive v1 extension (Rank 12 dependency-scheduled plugin systems with access metadata) */
     int32_t (*register_scheduled_system)(StratumPluginContext* ctx,
                                          const StratumPluginSystemScheduleDesc* desc);
+
+    /* Additive v1 extension (deterministic state reset/hash/save/restore hooks) */
+    int32_t (*register_state_hooks)(StratumPluginContext* ctx,
+                                    const StratumPluginStateHooksDesc* desc);
 } StratumPluginHost;
 
 typedef int32_t (*StratumPluginOnLoadFn)(const StratumPluginHost* host, StratumPluginContext* ctx);

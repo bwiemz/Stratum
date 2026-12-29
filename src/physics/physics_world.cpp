@@ -1,4 +1,5 @@
 #include "stratum/physics/physics_world.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/profiler.hpp"
 
 #include <algorithm>
@@ -918,7 +919,17 @@ void PhysicsWorld::restore_body_state(BodyHandle handle,
     }
     Body& b = slots_[static_cast<uint32_t>(idx)].body;
     b.position = position;
-    b.rotation = rotation.normalized();
+    {
+        const float n2 = rotation.x * rotation.x + rotation.y * rotation.y +
+                         rotation.z * rotation.z + rotation.w * rotation.w;
+        if (!std::isfinite(n2) || n2 < 1e-12f) {
+            b.rotation = Quat::identity();
+        } else if (std::abs(n2 - 1.0f) > 1e-3f) {
+            b.rotation = rotation.normalized();
+        } else {
+            b.rotation = rotation;
+        }
+    }
     b.step_force = Vec3::zero();
     b.step_torque = Vec3::zero();
     b.frame_force = Vec3::zero();
@@ -1068,6 +1079,169 @@ void PhysicsWorld::import_warm_start_cache(std::span<const WarmStartManifoldSnap
             cm.points[pi].tangent_impulse[1] = snap.points[pi].tangent_impulse[1];
         }
         cache_prev_.insert(pair_key(static_cast<uint32_t>(ia), static_cast<uint32_t>(ib)), cm);
+    }
+}
+
+void PhysicsWorld::set_body_persistent_id(BodyHandle handle,
+                                          uint64_t pid_hi,
+                                          uint64_t pid_lo,
+                                          uint64_t name_hash) noexcept {
+    const int32_t idx = resolve_index(handle);
+    if (idx < 0) {
+        return;
+    }
+    Body& b = slots_[static_cast<uint32_t>(idx)].body;
+    b.persistent_id_hi = pid_hi;
+    b.persistent_id_lo = pid_lo;
+    b.name_hash = name_hash;
+}
+
+void PhysicsWorld::export_active_pairs(std::vector<ActivePairSnapshot>& out) const {
+    out.clear();
+    out.reserve(prev_active_pairs_.size());
+    for (const ActivePairRecord& rec : prev_active_pairs_) {
+        if (!is_valid_body(rec.handle_a) || !is_valid_body(rec.handle_b)) {
+            continue;
+        }
+        ActivePairSnapshot s{};
+        s.body_a = rec.handle_a;
+        s.body_b = rec.handle_b;
+        s.normal = rec.normal;
+        s.point = rec.point;
+        s.impulse = rec.impulse;
+        s.is_trigger = rec.is_trigger;
+        out.push_back(s);
+    }
+}
+
+void PhysicsWorld::import_active_pairs(std::span<const ActivePairSnapshot> pairs) {
+    prev_active_pairs_.clear();
+    curr_active_pairs_.clear();
+    pending_destroy_exits_.clear();
+    last_step_events_.clear();
+    if (pairs.empty()) {
+        return;
+    }
+    prev_active_pairs_.reserve(pairs.size());
+    for (const ActivePairSnapshot& s : pairs) {
+        const int32_t ia_i = resolve_index(s.body_a);
+        const int32_t ib_i = resolve_index(s.body_b);
+        if (ia_i < 0 || ib_i < 0 || ia_i == ib_i) {
+            continue;
+        }
+        uint32_t ia = static_cast<uint32_t>(ia_i);
+        uint32_t ib = static_cast<uint32_t>(ib_i);
+        float dir_sign = 1.0f;
+        if (ia > ib) {
+            std::swap(ia, ib);
+            dir_sign = -1.0f;
+        }
+        ActivePairRecord rec{};
+        rec.key = pair_key(ia, ib);
+        rec.handle_a = pack_handle(ia, slots_[ia].generation);
+        rec.handle_b = pack_handle(ib, slots_[ib].generation);
+        rec.entity_a = slots_[ia].body.entity;
+        rec.entity_b = slots_[ib].body.entity;
+        rec.normal = s.normal * dir_sign;
+        rec.point = s.point;
+        rec.impulse = s.impulse;
+        rec.is_trigger = s.is_trigger;
+        prev_active_pairs_.push_back(rec);
+    }
+    auto pair_less = [](const ActivePairRecord& a, const ActivePairRecord& b) noexcept {
+        if (a.key != b.key) return a.key < b.key;
+        if (a.is_trigger != b.is_trigger) return !a.is_trigger && b.is_trigger;
+        if (a.handle_a != b.handle_a) return a.handle_a < b.handle_a;
+        return a.handle_b < b.handle_b;
+    };
+    std::sort(prev_active_pairs_.begin(), prev_active_pairs_.end(), pair_less);
+    if (prev_active_pairs_.size() > 1u) {
+        size_t write = 0u;
+        for (size_t i = 1u; i < prev_active_pairs_.size(); ++i) {
+            if (prev_active_pairs_[i].key == prev_active_pairs_[write].key &&
+                prev_active_pairs_[i].is_trigger == prev_active_pairs_[write].is_trigger &&
+                prev_active_pairs_[i].handle_a == prev_active_pairs_[write].handle_a &&
+                prev_active_pairs_[i].handle_b == prev_active_pairs_[write].handle_b) {
+                continue;
+            }
+            ++write;
+            if (write != i) {
+                prev_active_pairs_[write] = prev_active_pairs_[i];
+            }
+        }
+        prev_active_pairs_.resize(write + 1u);
+    }
+}
+
+void PhysicsWorld::export_joints(std::vector<JointStateSnapshot>& out) const {
+    out.clear();
+    out.reserve(stats_.joint_count);
+    for (uint32_t j = 0u; j < joint_slots_.size(); ++j) {
+        const JointSlot& js = joint_slots_[j];
+        if (!js.alive) {
+            continue;
+        }
+        const JointRecord& jr = js.joint;
+        JointStateSnapshot snap{};
+        snap.desc = jr.desc;
+        snap.desc.body_a = (jr.idx_a != UINT32_MAX && jr.idx_a < slots_.size() && slots_[jr.idx_a].alive)
+            ? pack_handle(jr.idx_a, slots_[jr.idx_a].generation)
+            : kInvalidBody;
+        snap.desc.body_b = (jr.idx_b != UINT32_MAX && jr.idx_b < slots_.size() && slots_[jr.idx_b].alive)
+            ? pack_handle(jr.idx_b, slots_[jr.idx_b].generation)
+            : kInvalidBody;
+        snap.q_ref = jr.q_ref;
+        snap.rest_length = jr.rest_length;
+        snap.broken = jr.broken;
+        for (int k = 0; k < 3; ++k) {
+            snap.lambda_lin[k] = jr.lambda_lin[k];
+            snap.lambda_ang[k] = jr.lambda_ang[k];
+        }
+        snap.lambda_limit = jr.lambda_limit;
+        snap.lambda_motor = jr.lambda_motor;
+        out.push_back(snap);
+    }
+}
+
+void PhysicsWorld::clear_joints() noexcept {
+    joint_slots_.clear();
+    free_joint_indices_.clear();
+    active_joint_indices_.clear();
+    active_joint_rows_.clear();
+    stats_.joint_count = 0u;
+}
+
+void PhysicsWorld::import_joints(std::span<const JointStateSnapshot> joints) {
+    clear_joints();
+    if (joints.empty()) {
+        return;
+    }
+    for (const JointStateSnapshot& snap : joints) {
+        auto preserve_q = [](Quat q) noexcept {
+            const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!std::isfinite(n2) || n2 < 1e-12f) return Quat::identity();
+            return (std::abs(n2 - 1.0f) > 1e-3f) ? q.normalized() : q;
+        };
+        const Quat restored_q = preserve_q(snap.q_ref);
+        JointDesc d = snap.desc;
+        d.use_current_relative_rotation = false;
+        d.reference_rotation = restored_q;
+        d.rest_length = snap.rest_length;
+        const JointHandle jh = create_joint(d);
+        const int32_t jidx = resolve_joint_index(jh);
+        if (jidx < 0) {
+            continue;
+        }
+        JointRecord& jr = joint_slots_[static_cast<uint32_t>(jidx)].joint;
+        jr.q_ref = restored_q;
+        jr.rest_length = snap.rest_length;
+        jr.broken = snap.broken;
+        for (int k = 0; k < 3; ++k) {
+            jr.lambda_lin[k] = snap.lambda_lin[k];
+            jr.lambda_ang[k] = snap.lambda_ang[k];
+        }
+        jr.lambda_limit = snap.lambda_limit;
+        jr.lambda_motor = snap.lambda_motor;
     }
 }
 
@@ -1590,6 +1764,64 @@ void PhysicsWorld::step_substep(float dt) {
                 process_pair(k_idx, pi.idx, true);
             }
         }
+    }
+
+    // 2a. Canonicalize solver ordering independent of DynamicBVH tree layout or wake sequence:
+    //     - Sort `awake_dynamic_indices_` canonically so integration/CCD/island order is invariant
+    //     - Sort `active_manifolds_` canonically by `(idx_a, idx_b)` (using persistent identity
+    //       when available) before warm-start, 8 velocity iterations, and 3 position iterations!
+    auto body_canon_less = [&](uint32_t a, uint32_t b) noexcept {
+        const Body& ba = slots_[a].body;
+        const Body& bb = slots_[b].body;
+        const bool a_has_pid = (ba.persistent_id_hi != 0ULL || ba.persistent_id_lo != 0ULL);
+        const bool b_has_pid = (bb.persistent_id_hi != 0ULL || bb.persistent_id_lo != 0ULL);
+        if (a_has_pid != b_has_pid) return a_has_pid;
+        if (a_has_pid) {
+            if (ba.persistent_id_hi != bb.persistent_id_hi) return ba.persistent_id_hi < bb.persistent_id_hi;
+            if (ba.persistent_id_lo != bb.persistent_id_lo) return ba.persistent_id_lo < bb.persistent_id_lo;
+        }
+        const bool a_has_nm = (ba.name_hash != 0ULL);
+        const bool b_has_nm = (bb.name_hash != 0ULL);
+        if (a_has_nm != b_has_nm) return a_has_nm;
+        if (a_has_nm && ba.name_hash != bb.name_hash) return ba.name_hash < bb.name_hash;
+        // ECS-less canonical tie-breaker (invariant to body creation/slot order):
+        // Static first, then shape type, then bottom-up position (y, x, z), then inverse mass.
+        if (ba.type != bb.type) return static_cast<uint8_t>(ba.type) < static_cast<uint8_t>(bb.type);
+        if (ba.collider.type != bb.collider.type) {
+            return static_cast<uint8_t>(ba.collider.type) < static_cast<uint8_t>(bb.collider.type);
+        }
+        if (ba.position.y != bb.position.y) return ba.position.y < bb.position.y;
+        if (ba.position.x != bb.position.x) return ba.position.x < bb.position.x;
+        if (ba.position.z != bb.position.z) return ba.position.z < bb.position.z;
+        if (ba.inv_mass != bb.inv_mass) return ba.inv_mass < bb.inv_mass;
+        return a < b;
+    };
+
+    if (awake_dynamic_indices_.size() > 1u) {
+        std::sort(awake_dynamic_indices_.begin(), awake_dynamic_indices_.end(), body_canon_less);
+        size_t w = 0u;
+        for (size_t r = 1u; r < awake_dynamic_indices_.size(); ++r) {
+            if (awake_dynamic_indices_[r] != awake_dynamic_indices_[w]) {
+                awake_dynamic_indices_[++w] = awake_dynamic_indices_[r];
+            }
+        }
+        awake_dynamic_indices_.resize(w + 1u);
+    }
+
+    if (active_manifolds_.size() > 1u) {
+        std::sort(active_manifolds_.begin(), active_manifolds_.end(),
+                  [&](const SolverManifold& lhs, const SolverManifold& rhs) noexcept {
+                      uint32_t la = lhs.idx_a;
+                      uint32_t lb = lhs.idx_b;
+                      if (body_canon_less(lb, la)) std::swap(la, lb);
+                      uint32_t ra = rhs.idx_a;
+                      uint32_t rb = rhs.idx_b;
+                      if (body_canon_less(rb, ra)) std::swap(ra, rb);
+                      if (la != ra) return body_canon_less(la, ra);
+                      if (lb != rb) return body_canon_less(lb, rb);
+                      if (lhs.idx_a != rhs.idx_a) return lhs.idx_a < rhs.idx_a;
+                      return lhs.idx_b < rhs.idx_b;
+                  });
     }
 
     // 2b. Prepare joints & wake joined bodies before velocity solving
@@ -2255,169 +2487,226 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
     ++sync_epoch_;
     const uint64_t epoch = sync_epoch_;
 
-    world.each_chunk<ecs::TransformComponent, ecs::RigidBodyDescComponent, ecs::ColliderDescComponent>(
-        [&](std::span<ecs::Entity> entities,
-            std::span<ecs::TransformComponent> tfs,
-            std::span<ecs::RigidBodyDescComponent> rbs,
-            std::span<const ecs::ColliderDescComponent> cols) {
-            for (size_t i = 0; i < entities.size(); ++i) {
-                const ecs::Entity e = entities[i];
-                ecs::TransformComponent& tf = tfs[i];
-                ecs::RigidBodyDescComponent& rb = rbs[i];
-                const ecs::ColliderDescComponent& col = cols[i];
+    auto extract_identity = [&](ecs::Entity e, uint64_t& out_hi, uint64_t& out_lo, uint64_t& out_nh) noexcept {
+        out_hi = 0ULL;
+        out_lo = 0ULL;
+        out_nh = 0ULL;
+        if (const auto* pid = world.get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+            out_hi = pid->hi;
+            out_lo = pid->lo;
+        }
+        if (const auto* nc = world.get<ecs::NameComponent>(e); nc && !nc->view().empty()) {
+            if (out_hi == 0ULL && out_lo == 0ULL) {
+                derive_dynamic_persistent_id(nc->view(), out_hi, out_lo);
+            }
+            uint64_t h = 14695981039346656037ULL;
+            for (char ch : nc->view()) {
+                h ^= static_cast<uint64_t>(static_cast<uint8_t>(ch));
+                h *= 1099511628211ULL;
+            }
+            out_nh = (h == 0ULL) ? 1ULL : h;
+        }
+    };
 
-                const ColliderShape shape = ColliderShape::from_desc(col);
-                const Vec3 ecs_pos(tf.position);
-                const Quat ecs_rot = tf.rotation.normalized();
-                const Vec3 ecs_lin_v(rb.linear_velocity);
-                const Vec3 ecs_ang_v(rb.angular_velocity);
+    struct PendingBodySync {
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
+        uint64_t name_hash = 0ULL;
+    };
+    std::vector<PendingBodySync> sync_order;
+    sync_order.reserve(world.alive_count());
+    world.each<ecs::TransformComponent, ecs::RigidBodyDescComponent, ecs::ColliderDescComponent>(
+        [&](ecs::Entity e,
+            const ecs::TransformComponent&,
+            const ecs::RigidBodyDescComponent&,
+            const ecs::ColliderDescComponent&) {
+            PendingBodySync item{};
+            item.entity = e;
+            extract_identity(e, item.pid_hi, item.pid_lo, item.name_hash);
+            sync_order.push_back(item);
+        });
+    std::sort(sync_order.begin(), sync_order.end(),
+              [](const PendingBodySync& a, const PendingBodySync& b) noexcept {
+                  const bool a_pid = (a.pid_hi != 0ULL || a.pid_lo != 0ULL);
+                  const bool b_pid = (b.pid_hi != 0ULL || b.pid_lo != 0ULL);
+                  if (a_pid != b_pid) return a_pid;
+                  if (a_pid) {
+                      if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                      if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                  }
+                  if (a.name_hash != b.name_hash) return a.name_hash < b.name_hash;
+                  if (a.entity.index != b.entity.index) return a.entity.index < b.entity.index;
+                  return a.entity.generation < b.entity.generation;
+              });
 
-                int32_t idx = resolve_index(rb.body_handle);
-                if (idx >= 0 && slots_[static_cast<uint32_t>(idx)].body.entity != e) {
-                    idx = -1;
-                }
+    for (const PendingBodySync& item : sync_order) {
+        const ecs::Entity e = item.entity;
+        auto* tf_p = world.get<ecs::TransformComponent>(e);
+        auto* rb_p = world.get<ecs::RigidBodyDescComponent>(e);
+        const auto* col_p = world.get<ecs::ColliderDescComponent>(e);
+        if (!tf_p || !rb_p || !col_p) continue;
+        ecs::TransformComponent& tf = *tf_p;
+        ecs::RigidBodyDescComponent& rb = *rb_p;
+        const ecs::ColliderDescComponent& col = *col_p;
 
-                if (idx < 0) {
-                    BodyDesc desc{};
-                    desc.type = rb.type;
-                    desc.collider = shape;
-                    desc.position = ecs_pos;
-                    desc.rotation = ecs_rot;
-                    desc.mass = rb.mass;
-                    desc.restitution = rb.restitution;
-                    desc.friction = rb.friction;
-                    desc.linear_damping = rb.linear_damping;
-                    desc.angular_damping = rb.angular_damping;
-                    desc.linear_velocity = ecs_lin_v;
-                    desc.angular_velocity = ecs_ang_v;
-                    desc.collision_layer = col.collision_layer;
-                    desc.collision_mask = col.collision_mask;
-                    desc.is_trigger = col.is_trigger;
-                    desc.enable_ccd = col.enable_ccd;
-                    desc.entity = e;
+        const ColliderShape shape = ColliderShape::from_desc(col);
+        const Vec3 ecs_pos(tf.position);
+        const Quat ecs_rot = tf.rotation.normalized();
+        const Vec3 ecs_lin_v(rb.linear_velocity);
+        const Vec3 ecs_ang_v(rb.angular_velocity);
 
-                    rb.body_handle = create_body(desc);
-                    idx = resolve_index(rb.body_handle);
-                    Body& b = slots_[static_cast<uint32_t>(idx)].body;
-                    b.sync_epoch = epoch;
-                    b.last_synced_pos = tf.position;
-                    b.last_synced_rot = tf.rotation;
-                    b.last_synced_lin_vel = rb.linear_velocity;
-                    b.last_synced_ang_vel = rb.angular_velocity;
-                    continue;
-                }
+        int32_t idx = resolve_index(rb.body_handle);
+        if (idx >= 0 && slots_[static_cast<uint32_t>(idx)].body.entity != e) {
+            idx = -1;
+        }
 
-                Body& b = slots_[static_cast<uint32_t>(idx)].body;
-                b.sync_epoch = epoch;
+        if (idx < 0) {
+            BodyDesc desc{};
+            desc.type = rb.type;
+            desc.collider = shape;
+            desc.position = ecs_pos;
+            desc.rotation = ecs_rot;
+            desc.mass = rb.mass;
+            desc.restitution = rb.restitution;
+            desc.friction = rb.friction;
+            desc.linear_damping = rb.linear_damping;
+            desc.angular_damping = rb.angular_damping;
+            desc.linear_velocity = ecs_lin_v;
+            desc.angular_velocity = ecs_ang_v;
+            desc.collision_layer = col.collision_layer;
+            desc.collision_mask = col.collision_mask;
+            desc.is_trigger = col.is_trigger;
+            desc.enable_ccd = col.enable_ccd;
+            desc.entity = e;
 
-                // Update collider shape if edited in ECS
-                const bool shape_changed =
-                    (b.collider.type != shape.type) ||
-                    (b.collider.half_extents != shape.half_extents) ||
-                    (b.collider.radius != shape.radius) ||
-                    (b.collider.half_height != shape.half_height) ||
-                    (b.collider.plane_normal != shape.plane_normal) ||
-                    (b.collider.plane_offset != shape.plane_offset);
-                if (shape_changed) {
-                    const uint32_t uid = static_cast<uint32_t>(idx);
-                    wake_body_or_neighbors(uid);
-                    const bool was_plane = (b.collider.type == ecs::ShapeType::Plane);
-                    const bool is_plane = (shape.type == ecs::ShapeType::Plane);
-                    if (was_plane && !is_plane) {
-                        for (size_t pi = 0; pi < plane_indices_.size(); ++pi) {
-                            if (plane_indices_[pi] == uid) {
-                                plane_indices_[pi] = plane_indices_.back();
-                                plane_indices_.pop_back();
-                                break;
-                            }
-                        }
-                        b.collider = shape;
-                        b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
-                        b.bvh_node = bvh_.insert(uid, b.tight_aabb);
-                    } else if (!was_plane && is_plane) {
-                        if (b.bvh_node >= 0) {
-                            bvh_.remove(b.bvh_node);
-                            b.bvh_node = -1;
-                        }
-                        b.collider = shape;
-                        b.tight_aabb = AABB::empty();
-                        plane_indices_.push_back(uid);
-                    } else {
-                        b.collider = shape;
-                        if (!is_plane) {
-                            b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
-                            if (b.bvh_node >= 0) {
-                                bvh_.update(b.bvh_node, b.tight_aabb);
-                            }
-                        }
+            rb.body_handle = create_body(desc);
+            idx = resolve_index(rb.body_handle);
+            Body& b = slots_[static_cast<uint32_t>(idx)].body;
+            b.persistent_id_hi = item.pid_hi;
+            b.persistent_id_lo = item.pid_lo;
+            b.name_hash = item.name_hash;
+            b.sync_epoch = epoch;
+            b.last_synced_pos = tf.position;
+            b.last_synced_rot = tf.rotation;
+            b.last_synced_lin_vel = rb.linear_velocity;
+            b.last_synced_ang_vel = rb.angular_velocity;
+            continue;
+        }
+
+        Body& b = slots_[static_cast<uint32_t>(idx)].body;
+        b.persistent_id_hi = item.pid_hi;
+        b.persistent_id_lo = item.pid_lo;
+        b.name_hash = item.name_hash;
+        b.sync_epoch = epoch;
+
+        // Update collider shape if edited in ECS
+        const bool shape_changed =
+            (b.collider.type != shape.type) ||
+            (b.collider.half_extents != shape.half_extents) ||
+            (b.collider.radius != shape.radius) ||
+            (b.collider.half_height != shape.half_height) ||
+            (b.collider.plane_normal != shape.plane_normal) ||
+            (b.collider.plane_offset != shape.plane_offset);
+        if (shape_changed) {
+            const uint32_t uid = static_cast<uint32_t>(idx);
+            wake_body_or_neighbors(uid);
+            const bool was_plane = (b.collider.type == ecs::ShapeType::Plane);
+            const bool is_plane = (shape.type == ecs::ShapeType::Plane);
+            if (was_plane && !is_plane) {
+                for (size_t pi = 0; pi < plane_indices_.size(); ++pi) {
+                    if (plane_indices_[pi] == uid) {
+                        plane_indices_[pi] = plane_indices_.back();
+                        plane_indices_.pop_back();
+                        break;
                     }
-                    compute_mass_properties(b);
-                    cache_prev_.invalidate_body(uid);
-                    wake_body_or_neighbors(uid);
                 }
-
-                // Update material/type parameters if changed
-                if (b.type != rb.type || b.mass != rb.mass) {
-                    b.type = rb.type;
-                    b.mass = rb.mass;
-                    compute_mass_properties(b);
-                    wake_body_or_neighbors(static_cast<uint32_t>(idx));
+                b.collider = shape;
+                b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
+                b.bvh_node = bvh_.insert(uid, b.tight_aabb);
+            } else if (!was_plane && is_plane) {
+                if (b.bvh_node >= 0) {
+                    bvh_.remove(b.bvh_node);
+                    b.bvh_node = -1;
                 }
-                b.restitution = std::clamp(rb.restitution, 0.0f, 1.0f);
-                b.friction = std::max(rb.friction, 0.0f);
-                b.linear_damping = std::max(rb.linear_damping, 0.0f);
-                b.angular_damping = std::max(rb.angular_damping, 0.0f);
-                if (b.collision_layer != col.collision_layer ||
-                    b.collision_mask != col.collision_mask ||
-                    b.is_trigger != col.is_trigger ||
-                    b.enable_ccd != col.enable_ccd) {
-                    const bool filter_or_trigger_changed =
-                        (b.collision_layer != col.collision_layer) ||
-                        (b.collision_mask != col.collision_mask) ||
-                        (b.is_trigger != col.is_trigger);
-                    b.collision_layer = col.collision_layer;
-                    b.collision_mask = col.collision_mask;
-                    b.is_trigger = col.is_trigger;
-                    b.enable_ccd = col.enable_ccd;
-                    if (filter_or_trigger_changed) {
-                        cache_prev_.invalidate_body(static_cast<uint32_t>(idx));
-                        wake_body_or_neighbors(static_cast<uint32_t>(idx));
-                    }
-                }
-
-                const bool tf_changed = (tf.position != b.last_synced_pos) ||
-                                        (tf.rotation != b.last_synced_rot);
-                const bool vel_changed = (rb.linear_velocity != b.last_synced_lin_vel) ||
-                                         (rb.angular_velocity != b.last_synced_ang_vel);
-
-                if (b.type == ecs::BodyType::Kinematic || b.type == ecs::BodyType::Static) {
-                    if (tf_changed) {
-                        set_body_transform(rb.body_handle, ecs_pos, ecs_rot);
-                        b.last_synced_pos = tf.position;
-                        b.last_synced_rot = tf.rotation;
-                    }
-                    if (b.type == ecs::BodyType::Kinematic && vel_changed) {
-                        b.linear_velocity = ecs_lin_v;
-                        b.angular_velocity = ecs_ang_v;
-                        b.last_synced_lin_vel = rb.linear_velocity;
-                        b.last_synced_ang_vel = rb.angular_velocity;
-                    }
-                } else {
-                    if (tf_changed) {
-                        set_body_transform(rb.body_handle, ecs_pos, ecs_rot);
-                        b.last_synced_pos = tf.position;
-                        b.last_synced_rot = tf.rotation;
-                    }
-                    if (vel_changed) {
-                        b.linear_velocity = ecs_lin_v;
-                        b.angular_velocity = ecs_ang_v;
-                        wake_index(static_cast<uint32_t>(idx));
-                        b.last_synced_lin_vel = rb.linear_velocity;
-                        b.last_synced_ang_vel = rb.angular_velocity;
+                b.collider = shape;
+                b.tight_aabb = AABB::empty();
+                plane_indices_.push_back(uid);
+            } else {
+                b.collider = shape;
+                if (!is_plane) {
+                    b.tight_aabb = compute_shape_aabb(b.collider, b.position, b.rotation);
+                    if (b.bvh_node >= 0) {
+                        bvh_.update(b.bvh_node, b.tight_aabb);
                     }
                 }
             }
-        });
+            compute_mass_properties(b);
+            cache_prev_.invalidate_body(uid);
+            wake_body_or_neighbors(uid);
+        }
+
+        // Update material/type parameters if changed
+        if (b.type != rb.type || b.mass != rb.mass) {
+            b.type = rb.type;
+            b.mass = rb.mass;
+            compute_mass_properties(b);
+            wake_body_or_neighbors(static_cast<uint32_t>(idx));
+        }
+        b.restitution = std::clamp(rb.restitution, 0.0f, 1.0f);
+        b.friction = std::max(rb.friction, 0.0f);
+        b.linear_damping = std::max(rb.linear_damping, 0.0f);
+        b.angular_damping = std::max(rb.angular_damping, 0.0f);
+        if (b.collision_layer != col.collision_layer ||
+            b.collision_mask != col.collision_mask ||
+            b.is_trigger != col.is_trigger ||
+            b.enable_ccd != col.enable_ccd) {
+            const bool filter_or_trigger_changed =
+                (b.collision_layer != col.collision_layer) ||
+                (b.collision_mask != col.collision_mask) ||
+                (b.is_trigger != col.is_trigger);
+            b.collision_layer = col.collision_layer;
+            b.collision_mask = col.collision_mask;
+            b.is_trigger = col.is_trigger;
+            b.enable_ccd = col.enable_ccd;
+            if (filter_or_trigger_changed) {
+                cache_prev_.invalidate_body(static_cast<uint32_t>(idx));
+                wake_body_or_neighbors(static_cast<uint32_t>(idx));
+            }
+        }
+
+        const bool tf_changed = (tf.position != b.last_synced_pos) ||
+                                (tf.rotation != b.last_synced_rot);
+        const bool vel_changed = (rb.linear_velocity != b.last_synced_lin_vel) ||
+                                 (rb.angular_velocity != b.last_synced_ang_vel);
+
+        if (b.type == ecs::BodyType::Kinematic || b.type == ecs::BodyType::Static) {
+            if (tf_changed) {
+                set_body_transform(rb.body_handle, ecs_pos, ecs_rot);
+                b.last_synced_pos = tf.position;
+                b.last_synced_rot = tf.rotation;
+            }
+            if (b.type == ecs::BodyType::Kinematic && vel_changed) {
+                b.linear_velocity = ecs_lin_v;
+                b.angular_velocity = ecs_ang_v;
+                b.last_synced_lin_vel = rb.linear_velocity;
+                b.last_synced_ang_vel = rb.angular_velocity;
+            }
+        } else {
+            if (tf_changed) {
+                set_body_transform(rb.body_handle, ecs_pos, ecs_rot);
+                b.last_synced_pos = tf.position;
+                b.last_synced_rot = tf.rotation;
+            }
+            if (vel_changed) {
+                b.linear_velocity = ecs_lin_v;
+                b.angular_velocity = ecs_ang_v;
+                wake_index(static_cast<uint32_t>(idx));
+                b.last_synced_lin_vel = rb.linear_velocity;
+                b.last_synced_ang_vel = rb.angular_velocity;
+            }
+        }
+    }
 
     // Sync TerrainComponent heightfield colliders (static 1-BVH-node heightfield bodies)
     world.each<ecs::TransformComponent, ecs::TerrainComponent>(
@@ -2431,6 +2720,9 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                 }
                 return;
             }
+
+            uint64_t t_hi = 0ULL, t_lo = 0ULL, t_nh = 0ULL;
+            extract_identity(e, t_hi, t_lo, t_nh);
 
             const Vec3 ecs_pos(tf.position);
             int32_t idx = resolve_index(tc.physics_body_handle);
@@ -2455,6 +2747,9 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
                 tc.synced_physics_revision = hf->revision();
                 idx = resolve_index(tc.physics_body_handle);
                 Body& b = slots_[static_cast<uint32_t>(idx)].body;
+                b.persistent_id_hi = t_hi;
+                b.persistent_id_lo = t_lo;
+                b.name_hash = t_nh;
                 b.sync_epoch = epoch;
                 b.last_synced_pos = tf.position;
                 b.last_synced_rot = Quat::identity();
@@ -2462,6 +2757,9 @@ void PhysicsWorld::sync_from_ecs(ecs::World& world) {
             }
 
             Body& b = slots_[static_cast<uint32_t>(idx)].body;
+            b.persistent_id_hi = t_hi;
+            b.persistent_id_lo = t_lo;
+            b.name_hash = t_nh;
             b.sync_epoch = epoch;
 
             bool needs_refresh = (b.collider.heightfield.get() != hf.get()) ||
@@ -2557,6 +2855,7 @@ void PhysicsWorld::clear() noexcept {
     island_has_awake_.clear();
     processed_awake_.clear();
     accumulator_ = 0.0;
+    set_rng_seed(0ULL);
     sync_epoch_ = 0;
     in_fixed_step_ = false;
     in_step_frame_scope_ = false;
@@ -2592,50 +2891,131 @@ uint64_t PhysicsWorld::compute_state_hash() const noexcept {
         mix_f32(q.w);
     };
 
+    auto mix_u64 = [&](uint64_t v) noexcept {
+        for (unsigned s = 0u; s < 64u; s += 8u) {
+            mix_u8(static_cast<uint8_t>((v >> s) & 0xFFu));
+        }
+    };
+
     mix_vec3(gravity_);
-    uint32_t alive_count = 0;
-    for (const BodySlot& s : slots_) {
-        if (s.alive) {
-            ++alive_count;
-        }
-    }
-    mix_u32(alive_count);
 
-    for (uint32_t i = 0; i < slots_.size(); ++i) {
-        const BodySlot& slot = slots_[i];
-        if (!slot.alive) {
-            continue;
+    // Canonical persistent-identity sorting and hashing (slot-index independent when
+    // PersistentIdComponent or NameComponent is bound; falls back to slot index for ECS-less tests).
+    struct BodyKey {
+        uint8_t kind = 2u; // 0 = persistent_id, 1 = name_hash, 2 = slot_index
+        uint64_t k0 = 0ULL;
+        uint64_t k1 = 0ULL;
+        uint32_t slot = 0u;
+    };
+    auto make_body_key = [&](uint32_t idx) noexcept -> BodyKey {
+        BodyKey bk{};
+        bk.slot = idx;
+        if (idx < slots_.size() && slots_[idx].alive) {
+            const Body& b = slots_[idx].body;
+            if (b.persistent_id_hi != 0ULL || b.persistent_id_lo != 0ULL) {
+                bk.kind = 0u;
+                bk.k0 = b.persistent_id_hi;
+                bk.k1 = b.persistent_id_lo;
+            } else if (b.name_hash != 0ULL) {
+                bk.kind = 1u;
+                bk.k0 = b.name_hash;
+            } else {
+                bk.kind = 2u;
+                bk.k0 = idx;
+            }
+        } else {
+            bk.kind = 3u;
+            bk.k0 = idx;
         }
-        const Body& b = slot.body;
-        mix_u32(i);
-        mix_u8(static_cast<uint8_t>(b.type));
-        mix_vec3(b.position);
-        mix_quat(b.rotation);
-        mix_vec3(b.linear_velocity);
-        mix_vec3(b.angular_velocity);
-        mix_u8(b.sleeping ? 1u : 0u);
-        if (b.collider.type == ecs::ShapeType::Heightfield && b.collider.heightfield) {
-            mix_u32(b.collider.heightfield->width());
-            mix_u32(b.collider.heightfield->depth());
-            const uint64_t rev = b.collider.heightfield->revision();
-            mix_u32(static_cast<uint32_t>(rev & 0xFFFFFFFFULL));
-            mix_u32(static_cast<uint32_t>(rev >> 32u));
+        return bk;
+    };
+    auto key_less = [](const BodyKey& a, const BodyKey& b) noexcept {
+        if (a.kind != b.kind) return a.kind < b.kind;
+        if (a.k0 != b.k0) return a.k0 < b.k0;
+        if (a.k1 != b.k1) return a.k1 < b.k1;
+        return a.slot < b.slot;
+    };
+    auto mix_body_key = [&](const BodyKey& bk) noexcept {
+        mix_u8(bk.kind);
+        mix_u64(bk.k0);
+        if (bk.kind == 0u) {
+            mix_u64(bk.k1);
         }
-    }
+    };
 
-    uint32_t alive_joints = 0;
-    for (const JointSlot& js : joint_slots_) {
-        if (js.alive) {
-            ++alive_joints;
+    try {
+        std::vector<BodyKey> alive_bodies;
+        alive_bodies.reserve(slots_.size());
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
+            if (slots_[i].alive) {
+                alive_bodies.push_back(make_body_key(i));
+            }
         }
-    }
-    mix_u32(alive_joints);
-    for (uint32_t j = 0; j < joint_slots_.size(); ++j) {
-        const JointSlot& js = joint_slots_[j];
-        if (!js.alive) continue;
-        mix_u32(j);
-        mix_u8(static_cast<uint8_t>(js.joint.desc.type));
-        mix_u8(js.joint.broken ? 1u : 0u);
+        std::sort(alive_bodies.begin(), alive_bodies.end(), key_less);
+
+        mix_u32(static_cast<uint32_t>(alive_bodies.size()));
+        for (const BodyKey& bk : alive_bodies) {
+            const Body& b = slots_[bk.slot].body;
+            mix_body_key(bk);
+            mix_u8(static_cast<uint8_t>(b.type));
+            mix_vec3(b.position);
+            mix_quat(b.rotation);
+            mix_vec3(b.linear_velocity);
+            mix_vec3(b.angular_velocity);
+            mix_u8(b.sleeping ? 1u : 0u);
+            mix_f32(b.sleep_timer);
+            if (b.collider.type == ecs::ShapeType::Heightfield && b.collider.heightfield) {
+                mix_u32(b.collider.heightfield->width());
+                mix_u32(b.collider.heightfield->depth());
+                mix_u64(b.collider.heightfield->revision());
+            }
+        }
+
+        struct JointHashItem {
+            BodyKey ka{};
+            BodyKey kb{};
+            uint8_t type = 0u;
+            uint32_t slot = 0u;
+        };
+        std::vector<JointHashItem> alive_joints;
+        alive_joints.reserve(joint_slots_.size());
+        for (uint32_t j = 0u; j < static_cast<uint32_t>(joint_slots_.size()); ++j) {
+            const JointSlot& js = joint_slots_[j];
+            if (!js.alive) continue;
+            JointHashItem ji{};
+            ji.ka = make_body_key(js.joint.idx_a);
+            ji.kb = make_body_key(js.joint.idx_b);
+            ji.type = static_cast<uint8_t>(js.joint.desc.type);
+            ji.slot = j;
+            alive_joints.push_back(ji);
+        }
+        std::sort(alive_joints.begin(), alive_joints.end(),
+                  [&](const JointHashItem& a, const JointHashItem& b) noexcept {
+                      if (key_less(a.ka, b.ka)) return true;
+                      if (key_less(b.ka, a.ka)) return false;
+                      if (key_less(a.kb, b.kb)) return true;
+                      if (key_less(b.kb, a.kb)) return false;
+                      if (a.type != b.type) return a.type < b.type;
+                      return a.slot < b.slot;
+                  });
+
+        mix_u32(static_cast<uint32_t>(alive_joints.size()));
+        for (const JointHashItem& ji : alive_joints) {
+            const JointRecord& jr = joint_slots_[ji.slot].joint;
+            mix_body_key(ji.ka);
+            mix_body_key(ji.kb);
+            mix_u8(ji.type);
+            mix_u8(jr.broken ? 1u : 0u);
+            mix_f32(jr.rest_length);
+            mix_quat(jr.q_ref);
+            for (int k = 0; k < 3; ++k) {
+                mix_f32(jr.lambda_lin[k]);
+                mix_f32(jr.lambda_ang[k]);
+            }
+            mix_f32(jr.lambda_limit);
+            mix_f32(jr.lambda_motor);
+        }
+    } catch (...) {
     }
     return h;
 }

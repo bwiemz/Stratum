@@ -205,7 +205,8 @@ VoiceHandle AudioMixer::play_clip(const AudioClip* clip,
                                   Vec3 position,
                                   Vec3 velocity,
                                   float min_distance,
-                                  float max_distance) {
+                                  float max_distance,
+                                  double start_playhead_frame) {
     if (!initialized_ || !clip || !clip->valid()) {
         return kInvalidVoice;
     }
@@ -227,6 +228,10 @@ VoiceHandle AudioMixer::play_clip(const AudioClip* clip,
     cmd.float_b = sanitize_pitch(pitch);
     cmd.float_c = safe_min;
     cmd.float_d = sanitize_max_dist(max_distance, safe_min);
+    cmd.start_playhead_frame =
+        (std::isfinite(start_playhead_frame) && start_playhead_frame > 0.0)
+            ? start_playhead_frame
+            : 0.0;
     cmd.flag_a = looping;
     cmd.flag_b = spatial;
 
@@ -439,7 +444,18 @@ void AudioMixer::drain_commands() noexcept {
                     v.streamed = (cmd.stream != nullptr);
                     v.clip = cmd.clip;
                     v.stream = cmd.stream;
-                    v.playhead_frame = 0.0;
+                    double init_playhead = (std::isfinite(cmd.start_playhead_frame) && cmd.start_playhead_frame > 0.0)
+                        ? cmd.start_playhead_frame
+                        : 0.0;
+                    if (v.clip && v.clip->frame_count > 0u) {
+                        const double dur = static_cast<double>(v.clip->frame_count);
+                        if (v.looping) {
+                            init_playhead = std::fmod(init_playhead, dur);
+                        } else if (init_playhead >= dur) {
+                            init_playhead = std::max(0.0, dur - 1.0);
+                        }
+                    }
+                    v.playhead_frame = init_playhead;
                     v.volume = cmd.float_a;
                     v.pitch = cmd.float_b;
                     v.min_distance = cmd.float_c;

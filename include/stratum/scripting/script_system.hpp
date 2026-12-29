@@ -101,6 +101,17 @@ public:
 
     void clear() noexcept;
 
+    void set_rng_seed(uint64_t seed) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = (seed != 0ULL) ? (seed ^ 0x9E3779B97F4A7C15ULL) : 0x853C49E6748FEA9BULL;
+    }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
+    [[nodiscard]] uint64_t rng_state() const noexcept { return rng_state_; }
+    void restore_rng_state(uint64_t seed, uint64_t state) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = state;
+    }
+
     // Inspection / telemetry
     [[nodiscard]] size_t module_count() const noexcept { return modules_.size(); }
     [[nodiscard]] size_t vm_script_count() const noexcept { return vm_scripts_.size(); }
@@ -179,7 +190,29 @@ public:
         std::vector<VmVarSnapshot> vm_vars;
         std::vector<float> vm_registers;
         std::vector<uint8_t> native_state;
+        // Full Rank 2 lossless VM state: entity/string registers, dynamic string slots,
+        // last event payload, and Blueprint debugger pause state.
+        bool has_extended_vm_state = false;
+        std::array<uint64_t, ScriptVmInstance::kMaxEntityRegs> entity_regs{};
+        std::array<uint32_t, ScriptVmInstance::kMaxStringRegs> string_regs{};
+        std::vector<std::string> dynamic_strings;
+        uint64_t last_event_entity = STRATUM_SCRIPT_NULL_ENTITY;
+        float last_event_float = 0.0f;
+        uint32_t last_event_str_idx = UINT32_MAX;
+        uint32_t paused_pc = UINT32_MAX;
+        uint32_t paused_node_id = 0u;
+        bool is_paused = false;
     };
+
+    struct PendingCustomEventSnapshot {
+        uint64_t source_entity = STRATUM_SCRIPT_NULL_ENTITY;
+        std::string event_name;
+        float value = 0.0f;
+        std::string payload;
+    };
+
+    [[nodiscard]] std::vector<PendingCustomEventSnapshot> capture_pending_custom_events() const;
+    void restore_pending_custom_events(std::span<const PendingCustomEventSnapshot> events);
 
     [[nodiscard]] Result<bool> capture_entity_script_state(const ecs::World& world,
                                                            ecs::Entity entity,
@@ -255,6 +288,8 @@ private:
     ScriptingVector<VmInstanceSlot> vm_instances_;
     ScriptingVector<uint32_t> free_vm_indices_;
     ScriptingVector<PendingUpdateItem> update_scratch_;
+    uint64_t rng_seed_ = 0ULL;
+    uint64_t rng_state_ = 0x853C49E6748FEA9BULL;
 };
 
 } // namespace stratum::scripting

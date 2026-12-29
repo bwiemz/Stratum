@@ -86,16 +86,22 @@ public:
     // and clears per-frame relative axes (LookX, LookY, Zoom), text input, and axis overrides.
     void begin_frame() noexcept;
 
+    // Resets all held states, edges, axes, modifiers, and text input (preserving key bindings).
+    void clear_all() noexcept;
+
     // Binds an ActionId to an SDL3 scancode (e.g. SDL_SCANCODE_W).
     void bind_key(ActionId action, int sdl_scancode) noexcept;
 
     // Synthetic input injection for deterministic headless execution, tests, and AI control.
     void inject_action(ActionId action, bool pressed) noexcept;
+    void inject_action_step_state(ActionId action, bool held, bool just_pressed, bool just_released) noexcept;
     void inject_axis(AxisId axis, float value) noexcept;
     void inject_mouse_position(float x, float y) noexcept;
     void inject_mouse_button(uint8_t btn, bool pressed) noexcept;
+    void inject_mouse_button_step_state(uint8_t btn, bool held, bool just_pressed, bool just_released) noexcept;
     void inject_text_input(std::string_view text);
     void inject_key(int scancode, bool pressed) noexcept;
+    void inject_key_step_state(int scancode, bool held, bool just_pressed, bool just_released) noexcept;
     void inject_key_mods(uint8_t mods) noexcept;
 
     [[nodiscard]] bool is_pressed(ActionId action) const noexcept;
@@ -129,6 +135,9 @@ public:
 private:
     std::array<bool, kActionCount> curr_actions_{};
     std::array<bool, kActionCount> prev_actions_{};
+    std::array<bool, kActionCount> step_action_edge_override_{};
+    std::array<bool, kActionCount> step_action_just_pressed_{};
+    std::array<bool, kActionCount> step_action_just_released_{};
     std::array<int, kActionCount> key_bindings_{};
 
     std::array<float, kAxisCount> axes_{};
@@ -137,8 +146,14 @@ private:
     Float2 mouse_pos_{0.0f, 0.0f};
     std::array<bool, kMouseButtonCount> curr_mouse_buttons_{};
     std::array<bool, kMouseButtonCount> prev_mouse_buttons_{};
+    std::array<bool, kMouseButtonCount> step_mouse_edge_override_{};
+    std::array<bool, kMouseButtonCount> step_mouse_just_pressed_{};
+    std::array<bool, kMouseButtonCount> step_mouse_just_released_{};
     std::array<bool, kMaxScancodes> curr_keys_{};
     std::array<bool, kMaxScancodes> prev_keys_{};
+    std::array<bool, kMaxScancodes> step_key_edge_override_{};
+    std::array<bool, kMaxScancodes> step_key_just_pressed_{};
+    std::array<bool, kMaxScancodes> step_key_just_released_{};
     uint8_t key_mods_ = KeyMod_None;
     std::string text_input_;
 };

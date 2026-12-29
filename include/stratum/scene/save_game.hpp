@@ -35,10 +35,23 @@ inline constexpr uint32_t kMaxSaveEntities = 1u << 20;
 inline constexpr uint32_t kMaxSaveCustomEntries = 1u << 16;
 inline constexpr uint32_t kMaxSaveStringBytes = 1u << 20;
 inline constexpr uint32_t kMaxSaveBlobBytes = 16u << 20;
-inline constexpr uint32_t kMaxSaveAnimLayers = 64u;
+inline constexpr uint32_t kMaxSaveAnimLayers = 1024u;
+inline constexpr uint32_t kMaxSaveAnimParams = 4096u;
+inline constexpr uint32_t kMaxSaveAnimIks = 256u;
+inline constexpr uint32_t kMaxSaveMorphTargets = 4096u;
 inline constexpr uint32_t kMaxSaveVmVars = 1024u;
 inline constexpr uint32_t kMaxSaveVmRegs = 64u;
+inline constexpr uint32_t kMaxSaveVmStrings = 4096u;
 inline constexpr uint32_t kMaxSavePhysicsManifolds = 1u << 18;
+inline constexpr uint32_t kMaxSavePhysicsPairs = 1u << 18;
+inline constexpr uint32_t kMaxSavePhysicsJoints = 65536u;
+inline constexpr uint32_t kMaxSaveParticleEmitters = 4096u;
+inline constexpr uint32_t kMaxSaveParticlesPerEmitter = 131072u;
+inline constexpr uint32_t kMaxSaveRibbonPoints = 4096u;
+inline constexpr uint32_t kMaxSaveCrowdAgents = 4096u;
+inline constexpr uint32_t kMaxSaveCrowdWaypoints = 4096u;
+inline constexpr uint32_t kMaxSavePendingEvents = 4096u;
+inline constexpr uint32_t kMaxSavePluginStates = 256u;
 inline constexpr uint32_t kMaxSaveStreamCells = 65536u;
 inline constexpr uint32_t kMaxSaveBlackboardEntries = 1024u;
 inline constexpr uint32_t kMaxSaveBtMemory = 1024u;
@@ -136,6 +149,14 @@ struct SaveColliderState {
     constexpr bool operator==(const SaveColliderState&) const = default;
 };
 
+struct SaveCcTriggerOverlap {
+    EntityId entity_id{};
+    Float3 normal{0.0f, 1.0f, 0.0f};
+    Float3 point{0.0f, 0.0f, 0.0f};
+
+    constexpr bool operator==(const SaveCcTriggerOverlap&) const = default;
+};
+
 struct SaveCharacterControllerState {
     float radius = 0.35f;
     float half_height = 0.55f;
@@ -151,7 +172,123 @@ struct SaveCharacterControllerState {
     bool hit_wall = false;
     bool stepped_up = false;
 
-    constexpr bool operator==(const SaveCharacterControllerState&) const = default;
+    // Extended lossless runtime state (stored in DET2 binary block + JSON)
+    bool has_extended_cc_state = false;
+    float controller_vy = 0.0f;
+    float yaw = 0.0f;
+    EntityId ground_entity_id{};
+    Float3 last_ground_pos{0.0f, 0.0f, 0.0f};
+    Quat last_ground_rot{Quat::identity()};
+    bool has_last_ground_pose = false;
+    std::vector<SaveCcTriggerOverlap> prev_triggers{};
+
+    bool operator==(const SaveCharacterControllerState&) const = default;
+};
+
+struct SaveAnimSmParam {
+    std::string name;
+    uint8_t type = 0u; // 0=Bool, 1=Float, 2=Trigger
+    bool bool_val = false;
+    float float_val = 0.0f;
+    bool trigger_pending = false;
+
+    bool operator==(const SaveAnimSmParam&) const = default;
+};
+
+struct SaveAnimSmState {
+    uint32_t current_state = 0u;
+    float current_time = 0.0f;
+    bool in_transition = false;
+    uint32_t next_state = 0u;
+    float next_time = 0.0f;
+    float transition_duration = 0.0f;
+    float transition_elapsed = 0.0f;
+    std::vector<SaveAnimSmParam> params;
+
+    bool operator==(const SaveAnimSmState&) const = default;
+};
+
+struct SaveAnimGraphLayerState {
+    double time_sec = 0.0;
+    double phase = 0.0;
+    float weight = 1.0f;
+
+    constexpr bool operator==(const SaveAnimGraphLayerState&) const = default;
+};
+
+struct SaveAnimGraphParamState {
+    float float_val = 0.0f;
+    int32_t int_val = 0;
+    bool bool_val = false;
+    bool trigger_pending = false;
+
+    constexpr bool operator==(const SaveAnimGraphParamState&) const = default;
+};
+
+struct SaveAnimGraphTwoBoneIkState {
+    Float3 target_pos{0.0f, 0.0f, 0.0f};
+    Float3 pole_target{0.0f, 0.0f, 1.0f};
+    bool has_pole_target = false;
+    float weight = 1.0f;
+
+    constexpr bool operator==(const SaveAnimGraphTwoBoneIkState&) const = default;
+};
+
+struct SaveAnimGraphFabrikIkState {
+    Float3 target_pos{0.0f, 0.0f, 0.0f};
+    float weight = 1.0f;
+
+    constexpr bool operator==(const SaveAnimGraphFabrikIkState&) const = default;
+};
+
+struct SaveAnimGraphState {
+    uint32_t current_state = 0u;
+    uint32_t next_state = 0u;
+    bool in_transition = false;
+    double current_time_sec = 0.0;
+    double current_phase = 0.0;
+    double next_time_sec = 0.0;
+    double next_phase = 0.0;
+    double transition_elapsed = 0.0;
+    double transition_duration = 0.0;
+    std::vector<SaveAnimGraphLayerState> layers;
+    std::vector<SaveAnimGraphParamState> params;
+    std::vector<SaveAnimGraphTwoBoneIkState> two_bone_iks;
+    std::vector<SaveAnimGraphFabrikIkState> fabrik_iks;
+
+    bool operator==(const SaveAnimGraphState&) const = default;
+};
+
+struct SaveEntityTwoBoneIkState {
+    uint32_t root_joint = 0u;
+    uint32_t mid_joint = 0u;
+    uint32_t end_joint = 0u;
+    Float3 target_pos{0.0f, 0.0f, 0.0f};
+    Float3 pole_target{0.0f, 0.0f, 1.0f};
+    bool use_pole_target = true;
+    float weight = 1.0f;
+    float max_extension_ratio = 0.999f;
+
+    constexpr bool operator==(const SaveEntityTwoBoneIkState&) const = default;
+};
+
+struct SaveEntityFabrikIkState {
+    std::vector<uint32_t> chain_joints;
+    Float3 target_pos{0.0f, 0.0f, 0.0f};
+    float tolerance = 1e-4f;
+    uint32_t max_iterations = 24u;
+    float weight = 1.0f;
+    std::vector<float> max_cone_angles_deg;
+    float default_max_cone_angle_deg = 180.0f;
+
+    bool operator==(const SaveEntityFabrikIkState&) const = default;
+};
+
+struct SaveMorphOverride {
+    uint32_t target_index = 0u;
+    float weight = 0.0f;
+
+    constexpr bool operator==(const SaveMorphOverride&) const = default;
 };
 
 struct SaveAnimLayerState {
@@ -165,8 +302,9 @@ struct SaveAnimLayerState {
     float param_1d = 0.0f;
     Float2 param_2d{0.0f, 0.0f};
     float blend_phase = 0.0f;
+    std::optional<SaveAnimSmState> state_machine{};
 
-    constexpr bool operator==(const SaveAnimLayerState&) const = default;
+    bool operator==(const SaveAnimLayerState&) const = default;
 };
 
 struct SaveSkinnedState {
@@ -176,7 +314,21 @@ struct SaveSkinnedState {
     float speed = 1.0f;
     bool playing = true;
     bool looping = true;
-    std::vector<SaveAnimLayerState> layers;
+    std::vector<SaveAnimLayerState> layers{};
+
+    // Extended lossless animation state (stored in DET2 binary block + JSON)
+    std::optional<SaveAnimGraphState> anim_graph{};
+    std::optional<SaveAnimSmState> state_machine{};
+    bool use_state_machine = false;
+    std::vector<float> morph_weights{};
+    std::vector<SaveMorphOverride> morph_overrides{};
+    bool has_root_motion_state = false;
+    Float3 last_root_motion_pos{0.0f, 0.0f, 0.0f};
+    Quat last_root_motion_rot{Quat::identity()};
+    Float3 pending_root_motion_pos{0.0f, 0.0f, 0.0f};
+    Quat pending_root_motion_rot{Quat::identity()};
+    std::vector<SaveEntityTwoBoneIkState> two_bone_iks{};
+    std::vector<SaveEntityFabrikIkState> fabrik_iks{};
 
     bool operator==(const SaveSkinnedState&) const = default;
 };
@@ -191,6 +343,11 @@ struct SaveAudioState {
     bool spatial = true;
     bool playing = false;
     bool streamed = false;
+
+    // Extended lossless playback cursor (stored in DET2 binary block + JSON)
+    bool has_extended_audio_state = false;
+    double playhead_frame = 0.0;
+    bool logical_active = false;
 
     constexpr bool operator==(const SaveAudioState&) const = default;
 };
@@ -236,6 +393,18 @@ struct SaveScriptState {
     std::vector<SaveScriptVmVar> vm_vars;
     std::vector<float> vm_registers;
     std::vector<uint8_t> native_state;
+
+    // Extended lossless VM state (stored in DET2 binary block + JSON)
+    bool has_extended_vm_state = false;
+    std::vector<EntityId> vm_entity_regs{};
+    std::vector<uint32_t> vm_string_regs{};
+    std::vector<std::string> vm_dynamic_strings{};
+    EntityId last_event_entity{};
+    float last_event_float = 0.0f;
+    uint32_t last_event_str_idx = UINT32_MAX;
+    uint32_t paused_pc = UINT32_MAX;
+    uint32_t paused_node_id = 0u;
+    bool is_paused = false;
 
     bool operator==(const SaveScriptState&) const = default;
 };
@@ -296,6 +465,8 @@ struct SaveAiAgentState {
     std::vector<SaveBlackboardEntry> blackboard;
     std::vector<SaveBtNodeMemory> bt_memory;
     std::vector<SavePerceivedStimulus> memories;
+    bool has_facing = false;
+    Float3 facing{0.0f, 0.0f, 1.0f};
 
     bool operator==(const SaveAiAgentState&) const = default;
 };
@@ -432,6 +603,225 @@ struct SaveSequenceState {
     bool operator==(const SaveSequenceState&) const = default;
 };
 
+struct SavePhysicsActivePair {
+    EntityId entity_a{};
+    EntityId entity_b{};
+    Float3 normal{0.0f, 1.0f, 0.0f};
+    Float3 point{0.0f, 0.0f, 0.0f};
+    float impulse = 0.0f;
+    bool is_trigger = false;
+
+    constexpr bool operator==(const SavePhysicsActivePair&) const = default;
+};
+
+struct SavePhysicsJoint {
+    uint8_t type = 0u;
+    EntityId entity_a{};
+    EntityId entity_b{};
+    Float3 local_anchor_a{0.0f, 0.0f, 0.0f};
+    Float3 local_anchor_b{0.0f, 0.0f, 0.0f};
+    Float3 local_axis_a{0.0f, 1.0f, 0.0f};
+    Float3 local_axis_b{0.0f, 1.0f, 0.0f};
+    Quat reference_rotation{Quat::identity()};
+    bool use_current_relative_rotation = false;
+    float desc_rest_length = -1.0f;
+    float min_distance = 0.0f;
+    float max_distance = 0.0f;
+    bool enable_limits = false;
+    float lower_limit = 0.0f;
+    float upper_limit = 0.0f;
+    bool enable_motor = false;
+    float motor_target_velocity = 0.0f;
+    float max_motor_force = 0.0f;
+    float compliance = 0.0f;
+    float damping = 0.0f;
+    float break_force = 0.0f;
+    bool collide_connected = false;
+    Quat q_ref{Quat::identity()};
+    float rest_length = 0.0f;
+    bool broken = false;
+    std::array<float, 3> lambda_lin{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> lambda_ang{0.0f, 0.0f, 0.0f};
+    float lambda_limit = 0.0f;
+    float lambda_motor = 0.0f;
+
+    constexpr bool operator==(const SavePhysicsJoint&) const = default;
+};
+
+struct SaveParticleRecord {
+    Float4 pos_age{0.0f, 0.0f, 0.0f, 0.0f};
+    Float4 vel_lifetime{0.0f, 0.0f, 0.0f, 0.0f};
+    Float4 color{1.0f, 1.0f, 1.0f, 0.0f};
+    Float4 size_rot_ang_flags{0.0f, 0.0f, 0.0f, 0.0f};
+
+    constexpr bool operator==(const SaveParticleRecord&) const = default;
+};
+
+struct SaveParticleBurst {
+    uint32_t count = 0u;
+    bool has_override_pos = false;
+    Float3 override_pos{0.0f, 0.0f, 0.0f};
+
+    constexpr bool operator==(const SaveParticleBurst&) const = default;
+};
+
+struct SaveParticleRibbonPoint {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    float age = 0.0f;
+    float max_age = 0.65f;
+
+    constexpr bool operator==(const SaveParticleRibbonPoint&) const = default;
+};
+
+struct SaveParticleEmitterRuntime {
+    EntityId entity_id{};
+    std::string entity_name;
+    uint32_t parent_cap = 0u;
+    uint32_t sub_slots = 0u;
+    uint32_t ring_cursor = 0u;
+    uint32_t tick_index = 0u;
+    float spawn_accum = 0.0f;
+    float burst_timer = 0.0f;
+    bool initial_burst_done = false;
+    uint64_t total_spawned = 0ULL;
+    uint64_t sub_emits = 0ULL;
+    uint32_t alive_count = 0u;
+    std::vector<SaveParticleRecord> particles;
+    std::vector<SaveParticleBurst> pending_bursts;
+    std::vector<SaveParticleRibbonPoint> ribbon_points;
+
+    bool operator==(const SaveParticleEmitterRuntime&) const = default;
+};
+
+struct SaveParticleEntityBurst {
+    EntityId entity_id{};
+    SaveParticleBurst burst{};
+
+    constexpr bool operator==(const SaveParticleEntityBurst&) const = default;
+};
+
+struct SaveParticleNameBurst {
+    std::string entity_name;
+    SaveParticleBurst burst{};
+
+    bool operator==(const SaveParticleNameBurst&) const = default;
+};
+
+struct SaveParticleSystemState {
+    uint64_t session_rng_seed = 0ULL;
+    std::vector<SaveParticleEmitterRuntime> emitters;
+    std::vector<SaveParticleEntityBurst> pre_sync_entity_bursts;
+    std::vector<SaveParticleNameBurst> pre_sync_name_bursts;
+
+    bool operator==(const SaveParticleSystemState&) const = default;
+};
+
+struct SaveCrowdWaypoint {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    uint64_t poly_ref = UINT64_MAX;
+    uint8_t off_mesh_flags = 0u;
+
+    constexpr bool operator==(const SaveCrowdWaypoint&) const = default;
+};
+
+struct SaveCrowdAgent {
+    uint32_t handle = UINT32_MAX;
+    EntityId entity_id{};
+    std::string entity_name;
+    float radius = 0.35f;
+    float height = 1.8f;
+    float max_speed = 3.5f;
+    float max_acceleration = 14.0f;
+    float avoidance_horizon = 2.2f;
+    float separation_weight = 2.5f;
+    float arrival_tolerance = 0.25f;
+    bool auto_replan = true;
+    uint32_t include_flags = 0xFFFFFFFFu;
+    uint32_t exclude_flags = 0u;
+    Float3 search_extents{4.0f, 4.0f, 4.0f};
+    bool allow_off_mesh_links = true;
+    bool allow_partial_path = false;
+    uint32_t max_nodes_expanded = 65536u;
+    uint8_t state = 0u;
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Float3 velocity{0.0f, 0.0f, 0.0f};
+    Float3 desired_velocity{0.0f, 0.0f, 0.0f};
+    Float3 target{0.0f, 0.0f, 0.0f};
+    bool has_target = false;
+    uint64_t current_poly = UINT64_MAX;
+    std::vector<SaveCrowdWaypoint> waypoints;
+    std::vector<uint64_t> poly_corridor;
+    float path_total_length = 0.0f;
+    bool path_partial = false;
+    bool path_valid = false;
+    uint32_t waypoint_index = 0u;
+    uint64_t last_nav_version = 0ULL;
+    uint32_t replan_count = 0u;
+
+    bool operator==(const SaveCrowdAgent&) const = default;
+};
+
+struct SaveCrowdState {
+    uint32_t max_agents = 128u;
+    std::vector<SaveCrowdAgent> agents;
+
+    bool operator==(const SaveCrowdState&) const = default;
+};
+
+struct SaveInputBufferState {
+    float buffer_window_sec = 0.0f;
+    uint32_t held_actions = 0u;
+    uint32_t pending_pressed = 0u;
+    uint32_t pending_released = 0u;
+    uint32_t step_just_pressed = 0u;
+    uint32_t step_just_released = 0u;
+    uint32_t buffered_press_active = 0u;
+    std::vector<float> buffered_press_ttl;
+    std::vector<float> axes;
+    Float2 mouse_pos{0.0f, 0.0f};
+    uint8_t held_mouse = 0u;
+    uint8_t pending_mouse_pressed = 0u;
+    uint8_t pending_mouse_released = 0u;
+    uint8_t step_mouse_pressed = 0u;
+    uint8_t step_mouse_released = 0u;
+    std::vector<uint16_t> held_keys;
+    std::vector<uint16_t> pending_key_pressed;
+    std::vector<uint16_t> pending_key_released;
+    std::vector<uint16_t> step_key_pressed;
+    std::vector<uint16_t> step_key_released;
+    uint8_t key_mods = 0u;
+    std::string pending_text_input;
+    std::string step_text_input;
+
+    bool operator==(const SaveInputBufferState&) const = default;
+};
+
+struct SaveAiPendingSound {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    float loudness = 0.0f;
+    EntityId source_id{};
+    std::string tag;
+    uint32_t team_id = 0u;
+
+    bool operator==(const SaveAiPendingSound&) const = default;
+};
+
+struct SaveScriptPendingEvent {
+    std::string event_name;
+    EntityId source_id{};
+    float float_arg = 0.0f;
+    std::string string_arg;
+
+    bool operator==(const SaveScriptPendingEvent&) const = default;
+};
+
+struct SavePluginState {
+    std::string plugin_name;
+    std::vector<uint8_t> data;
+
+    bool operator==(const SavePluginState&) const = default;
+};
+
 struct SaveWorldMeta {
     std::string scene_uri;
     uint32_t scene_schema_version = kCurrentSceneSchemaVersion;
@@ -448,6 +838,10 @@ struct SaveWorldMeta {
     Float3 streaming_source_pos{0.0f, 0.0f, 0.0f};
     std::vector<GridCoord> loaded_stream_cells;
     std::optional<SaveSequenceState> active_sequence;
+    uint64_t prefab_spawn_seq = 0ULL;
+    uint64_t physics_rng_state = 0ULL;
+    uint64_t ai_rng_state = 0ULL;
+    uint64_t script_rng_state = 0ULL;
 
     bool operator==(const SaveWorldMeta&) const = default;
 };
@@ -459,6 +853,16 @@ struct SaveGameData {
     std::vector<SaveEntitySnapshot> entities;
     std::vector<EntityId> despawned_entities;
     std::vector<SavePhysicsManifold> physics_manifolds;
+
+    // Extended deterministic subsystem snapshots (DET2 binary block + JSON)
+    std::vector<SavePhysicsActivePair> physics_active_pairs{};
+    std::vector<SavePhysicsJoint> physics_joints{};
+    std::optional<SaveParticleSystemState> particles{};
+    std::optional<SaveCrowdState> crowd{};
+    std::optional<SaveInputBufferState> input_buffer{};
+    std::vector<SaveAiPendingSound> ai_pending_sounds{};
+    std::vector<SaveScriptPendingEvent> script_pending_events{};
+    std::vector<SavePluginState> plugin_states{};
 
     bool operator==(const SaveGameData&) const = default;
 };
@@ -518,6 +922,10 @@ struct SaveCaptureContext {
     Float3 streaming_source_pos{0.0f, 0.0f, 0.0f};
     std::vector<GridCoord> loaded_stream_cells;
     std::optional<SaveSequenceState> active_sequence;
+    uint64_t prefab_spawn_seq = 0ULL;
+    uint64_t physics_rng_state = 0ULL;
+    uint64_t ai_rng_state = 0ULL;
+    uint64_t script_rng_state = 0ULL;
     const std::vector<EntityId>* base_scene_entity_ids = nullptr;
     SaveCustomBag custom_bag{};
 };
@@ -537,10 +945,16 @@ struct SaveCaptureHooks {
                          const ecs::ScriptComponent&,
                          SaveScriptState& out_state)> capture_script_state;
 
-    // Optional: capture AnimationSystem layer weights/times/blendspace phases.
+    // Optional: capture AnimationSystem layer weights/times/blendspace phases/AnimGraph/IK/morphs.
     std::function<void(ecs::Entity, SaveSkinnedState& io_state)> capture_animation_state;
 
-    // Optional: capture AiSystem Blackboard, BT memory, and perception memories.
+    // Optional: capture CharacterController runtime state (trigger overlaps, moving platform, vy, yaw).
+    std::function<void(ecs::Entity, SaveCharacterControllerState& io_state)> capture_character_controller_state;
+
+    // Optional: capture AudioSystem playhead frame & logical active state.
+    std::function<void(ecs::Entity, SaveAudioState& io_state)> capture_audio_state;
+
+    // Optional: capture AiSystem Blackboard, BT memory, facing, and perception memories.
     std::function<void(ecs::Entity, SaveAiAgentState& io_state)> capture_ai_state;
 
     // Optional: capture deterministic ClothSim / HairSim particle state.
@@ -549,6 +963,10 @@ struct SaveCaptureHooks {
 
     // Optional: capture physics solver warm-start contact cache mapped to persistent EntityId pairs.
     std::function<void(std::vector<SavePhysicsManifold>& out_manifolds)> capture_physics_manifolds;
+
+    // Optional: populate extended top-level subsystem snapshots (active pairs, joints, particles,
+    // crowd, input buffer, pending sounds/events, plugin states) before canonicalization & checksum.
+    std::function<Status(SaveGameData& io_save)> capture_extended_state;
 };
 
 struct SaveRestoreHooks {
@@ -567,11 +985,14 @@ struct SaveRestoreHooks {
     // Optional: restore ScriptSystem VM variables/registers or native .so state buffer.
     std::function<Status(ecs::Entity, const SaveScriptState&)> restore_script_state;
 
-    // Optional: restore AnimationSystem layer weights/times/blendspace phases.
+    // Optional: restore AnimationSystem layer weights/times/blendspace phases/AnimGraph/IK/morphs.
     std::function<Status(ecs::Entity, const SaveSkinnedState&)> restore_animation_state;
 
     // Optional: sync AudioSystem voice state after restoring AudioSourceComponent.
     std::function<Status(ecs::Entity, const SaveAudioState&)> restore_audio_state;
+
+    // Optional: restore CharacterController runtime state (called after all entities & physics bodies exist).
+    std::function<Status(ecs::Entity, const SaveCharacterControllerState&)> restore_character_controller_state;
 
     // Optional: restore AiSystem Blackboard, BT memory, and perception memories (called after all entities exist).
     std::function<Status(ecs::Entity, const SaveAiAgentState&)> restore_ai_state;

@@ -936,6 +936,126 @@ extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_des
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank2_empty_save_and_checkpoint_reset_stateful_plugin) {
+#if !defined(_WIN32)
+    bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    under_sanitizer = true;
+#endif
+#endif
+    if (!under_sanitizer) {
+        TempDir tmp("r2_plugin_reset");
+        const fs::path compiler = !core::os_find_executable("c++").empty()
+            ? core::os_find_executable("c++")
+            : core::os_find_executable("g++");
+        if (!compiler.empty()) {
+            const fs::path plug_cpp = tmp.path / "stateful_reset_plugin.cpp";
+            {
+                std::ofstream ofs(plug_cpp);
+                ofs << R"cpp(
+#include "stratum/plugin/plugin_abi.hpp"
+#include <cstdint>
+#include <cstring>
+namespace {
+struct St { uint64_t ticks = 0ULL; };
+St g_st{};
+void fixed_sys(const StratumPluginSystemContext*, void* ud) {
+    static_cast<St*>(ud)->ticks += 1ULL;
+}
+void reset_fn(void* ud) {
+    static_cast<St*>(ud)->ticks = 0ULL;
+}
+uint64_t hash_fn(void* ud) {
+    return 0x9E3779B97F4A7C15ULL ^ (static_cast<St*>(ud)->ticks * 0xBF58476D1CE4E5B9ULL);
+}
+int32_t save_fn(uint8_t* out_buf, size_t cap, size_t* out_size, void* ud) {
+    if (!out_size) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    *out_size = sizeof(uint64_t);
+    if (!out_buf) return STRATUM_PLUGIN_OK;
+    if (cap < sizeof(uint64_t)) return STRATUM_PLUGIN_ERR_BUFFER_TOO_SMALL;
+    std::memcpy(out_buf, &static_cast<St*>(ud)->ticks, sizeof(uint64_t));
+    return STRATUM_PLUGIN_OK;
+}
+int32_t load_fn(const uint8_t* data, size_t size, void* ud) {
+    if (!data || size != sizeof(uint64_t)) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    std::memcpy(&static_cast<St*>(ud)->ticks, data, sizeof(uint64_t));
+    return STRATUM_PLUGIN_OK;
+}
+int32_t on_load(const StratumPluginHost* host, StratumPluginContext* ctx) {
+    g_st.ticks = 0ULL;
+    if (!host || !host->register_system || !host->register_state_hooks) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+    if (host->register_system(ctx, "r2_tick_inc", STRATUM_PLUGIN_PHASE_FIXED_UPDATE, &fixed_sys, &g_st) != STRATUM_PLUGIN_OK) {
+        return STRATUM_PLUGIN_ERR_INTERNAL;
+    }
+    StratumPluginStateHooksDesc sh{};
+    sh.struct_size = static_cast<uint32_t>(sizeof(sh));
+    sh.reset_state = &reset_fn;
+    sh.compute_state_hash = &hash_fn;
+    sh.serialize_state = &save_fn;
+    sh.deserialize_state = &load_fn;
+    sh.user_data = &g_st;
+    return host->register_state_hooks(ctx, &sh);
+}
+void on_unload(StratumPluginContext*) { g_st.ticks = 0ULL; }
+const StratumPluginDesc kDesc{
+    STRATUM_PLUGIN_API_VERSION, "Rank2StatefulReset", "1.0.0", &on_load, &on_unload
+};
+}
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void);
+extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_descriptor(void) {
+    return &kDesc;
+}
+)cpp";
+            }
+            const fs::path plug_so = tmp.path / ("libr2_stateful" + std::string(core::os_shared_library_extension()));
+            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
+            std::string comp_out;
+            auto rc = core::os_run_process(compiler, {
+                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-I" + inc_dir.string(),
+                plug_cpp.string(),
+                "-o", plug_so.string()
+            }, &comp_out);
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            if (rc && *rc == 0) {
+                runtime::SimulationSession sess;
+                runtime::SimulationSessionConfig cfg{};
+                cfg.headless_audio = true;
+                cfg.enable_audio = false;
+                STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+                scene::SceneDocument doc{};
+                doc.name = "Rank2PluginResetScene";
+                STRATUM_EXPECT_TRUE(sess.load_scene_document(doc).has_value());
+                STRATUM_EXPECT_TRUE(sess.load_plugin(plug_so).has_value());
+
+                const uint64_t initial_hash = sess.plugin_manager().compute_plugins_state_hash();
+                auto base_save_res = sess.capture_save_data();
+                STRATUM_EXPECT_TRUE(base_save_res.has_value());
+                scene::SaveGameData empty_plug_save = std::move(*base_save_res);
+                empty_plug_save.plugin_states.clear();
+
+                // Step 5 fixed ticks so plugin state mutates
+                for (int i = 0; i < 5; ++i) {
+                    STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+                }
+                STRATUM_EXPECT_NE(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
+
+                // Applying a save with empty plugin_states MUST invoke reset_state() on loaded plugins!
+                STRATUM_EXPECT_TRUE(sess.apply_save_data(empty_plug_save).has_value());
+                STRATUM_EXPECT_EQ(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
+
+                sess.shutdown();
+            }
+        }
+    }
+#endif
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

@@ -54,6 +54,25 @@ public:
     void shutdown() noexcept;
     void clear() noexcept { shutdown(); }
 
+    // Deterministic session RNG seed wiring (resets cleanly on load/replay).
+    void set_rng_seed(uint64_t seed) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = (seed != 0ULL) ? (seed ^ 0x517CC1B727220A95ULL) : 0xD1B54A32D192ED03ULL;
+    }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
+    [[nodiscard]] uint64_t rng_state() const noexcept { return rng_state_; }
+    void restore_rng_state(uint64_t seed, uint64_t state) noexcept {
+        rng_seed_ = seed;
+        rng_state_ = state;
+    }
+    [[nodiscard]] uint32_t next_rng_u32() noexcept {
+        uint64_t old = rng_state_;
+        rng_state_ = old * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t xorshifted = static_cast<uint32_t>(((old >> 18u) ^ old) >> 27u);
+        const uint32_t rot = static_cast<uint32_t>(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((0u - rot) & 31u));
+    }
+
     // Behavior Tree asset registry
     [[nodiscard]] Result<uint64_t> register_behavior_tree(std::string_view uri,
                                                           BehaviorTreeAsset asset);
@@ -127,7 +146,7 @@ public:
     [[nodiscard]] AiSystemStats stats() const noexcept;
     [[nodiscard]] size_t agent_count() const noexcept { return agents_.size(); }
     [[nodiscard]] size_t alerted_agent_count() const noexcept;
-    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
 
 private:
     struct RegisteredTarget {
@@ -147,6 +166,8 @@ private:
     std::function<void(ecs::Entity, Vec3, float, std::string_view)> on_emit_sound_;
     std::function<void(ecs::Entity, std::string_view, animation::AnimGraphParamType, float, int32_t, bool)> on_set_anim_param_;
     uint64_t total_ticks_ = 0u;
+    uint64_t rng_seed_ = 0ULL;
+    uint64_t rng_state_ = 0xD1B54A32D192ED03ULL;
     size_t tracked_bytes_ = 0u;
 };
 

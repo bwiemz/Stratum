@@ -441,6 +441,7 @@ Status SimulationSession::commit_cpu_subsystems(StagedCpuSubsystems& staged,
                 return std::unexpected(st.error());
             }
         }
+        sync_deterministic_audio_mode();
     } else if (audio_ && mode == SceneTransitionMode::ReplaceWorld) {
         audio_->shutdown();
         audio_.reset();
@@ -540,6 +541,7 @@ Status SimulationSession::commit_cpu_subsystems(StagedCpuSubsystems& staged,
     if (staged.need_ai) {
         if (!ai_) {
             ai_ = std::make_unique<ai::AiSystem>();
+            ai_->set_rng_seed(rng_seed_);
         }
         plugin_manager().attach_bt_registry(&ai_->leaf_registry());
         for (auto& sbt : staged.behavior_trees) {
@@ -600,6 +602,9 @@ Status SimulationSession::commit_cpu_subsystems(StagedCpuSubsystems& staged,
                 physics_event_observer_(ev);
             }
         });
+    }
+    if (mode == SceneTransitionMode::ReplaceWorld) {
+        propagate_rng_seed_to_subsystems();
     }
     return {};
 }
@@ -757,6 +762,7 @@ Status SimulationSession::init(const SimulationSessionConfig& config) {
 
     config_ = config;
     rng_seed_ = config_.rng_seed;
+    propagate_rng_seed_to_subsystems();
     clock_.configure(config_.clock);
     clock_.reset();
     clock_.set_paused(config_.start_paused);
@@ -801,9 +807,84 @@ Status SimulationSession::init(const SimulationSessionConfig& config) {
             shutdown();
             return st;
         }
+        sync_deterministic_audio_mode();
     }
 
     return {};
+}
+
+void SimulationSession::set_rng_seed(uint64_t seed) noexcept {
+    rng_seed_ = seed;
+    propagate_rng_seed_to_subsystems();
+}
+
+void SimulationSession::propagate_rng_seed_to_subsystems() noexcept {
+    physics_.set_rng_seed(rng_seed_);
+    particles_.set_rng_seed(rng_seed_);
+    if (ai_) {
+        ai_->set_rng_seed(rng_seed_);
+    }
+    if (scripts_) {
+        scripts_->set_rng_seed(rng_seed_);
+    }
+}
+
+bool SimulationSession::is_replay_deterministic_session() const noexcept {
+    return (replay_recorder_ != nullptr && replay_recorder_->is_recording()) ||
+           (replay_player_ != nullptr && replay_player_->is_loaded());
+}
+
+void SimulationSession::sync_deterministic_audio_mode() noexcept {
+    if (audio_ && audio_->is_initialized()) {
+        audio_->set_deterministic_mode(is_replay_deterministic_session());
+    }
+}
+
+void SimulationSession::set_replay_recorder(ReplayRecorder* recorder) noexcept {
+    replay_recorder_ = recorder;
+    sync_deterministic_audio_mode();
+}
+
+void SimulationSession::set_replay_player(ReplayPlayer* player) noexcept {
+    replay_player_ = player;
+    if (player != nullptr && !player->is_resumed()) {
+        input_buffer_.clear();
+    }
+    replay_playback_active_ = false;
+    sync_deterministic_audio_mode();
+}
+
+void SimulationSession::reset_simulation_for_play() noexcept {
+    input_.clear_all();
+    input_buffer_.clear();
+    pending_drives_.clear();
+    prefab_spawn_seq_ = 0ULL;
+    physics_.clear_contact_cache();
+    physics_.clear_pending_frame_forces();
+    if (config_.enable_particles) {
+        particles_.clear();
+        particles_.sync_from_ecs(world_);
+    }
+    if (ai_) {
+        ai_->perception().clear_pending_sounds();
+    }
+    if (scripts_) {
+        scripts_->restore_pending_custom_events({});
+    }
+    if (audio_ && audio_->is_initialized()) {
+        world_.each<ecs::AudioSourceComponent>([&](ecs::Entity, ecs::AudioSourceComponent& au) {
+            if (au.voice_handle != audio::kInvalidVoice) {
+                audio_->stop_voice(au.voice_handle);
+                au.voice_handle = audio::kInvalidVoice;
+            }
+        });
+    }
+    reset_character_controllers_state();
+    plugin_manager().reset_all_plugin_states();
+    propagate_rng_seed_to_subsystems();
+    clock_.reset();
+    clock_.set_paused(false);
+    sync_deterministic_audio_mode();
 }
 
 void SimulationSession::unload_active_scene() noexcept {
@@ -842,6 +923,9 @@ void SimulationSession::unload_active_scene() noexcept {
     scene_path_.clear();
     scene_base_dir_.clear();
     active_scene_hash_ = 0ULL;
+    prefab_spawn_seq_ = 0ULL;
+    plugin_manager().reset_all_plugin_states();
+    propagate_rng_seed_to_subsystems();
     clock_.reset_accumulator();
     input_buffer_.clear();
     has_scene_ = false;
@@ -905,6 +989,7 @@ void SimulationSession::shutdown() noexcept {
     scene_path_.clear();
     scene_base_dir_.clear();
     active_scene_hash_ = 0ULL;
+    prefab_spawn_seq_ = 0ULL;
     clock_.reset();
     input_buffer_.clear();
     replay_recorder_ = nullptr;
@@ -1120,6 +1205,16 @@ SimulationStateHashContext SimulationSession::simulation_state_hash_context() co
     ctx.scripts = scripts_.get();
     ctx.sequence_player = &sequence_player_;
     ctx.crowd = crowd_;
+    ctx.audio = (audio_ && audio_->is_initialized() && audio_->has_active_logical_voices())
+        ? audio_.get()
+        : nullptr;
+    ctx.ui = nullptr; // Opt-in via explicit SimulationStateHashContext::ui (headless replays may omit HUD widgets)
+    ctx.world_streamer = (streamer_ && streamer_->is_initialized()) ? streamer_.get() : nullptr;
+    ctx.clock = &clock_;
+    ctx.input_buffer = &input_buffer_;
+    ctx.plugins = plugin_manager().has_state_hash_hooks() ? &plugin_manager() : nullptr;
+    ctx.controller_vy = controller_vy_.empty() ? nullptr : &controller_vy_;
+    ctx.prefab_spawn_seq = prefab_spawn_seq_;
     ctx.set_anim(anim_.get());
     return ctx;
 }
@@ -1136,8 +1231,12 @@ Status SimulationSession::start_replay_recording(ReplayRecorder* recorder,
     if (recorder == nullptr) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "ReplayRecorder pointer is null"));
     }
+    if (clock_.fixed_tick() == 0ULL) {
+        propagate_rng_seed_to_subsystems();
+    }
     recorder->begin(rng_seed_, clock_.fixed_dt(), active_scene_hash_, checkpoint_interval);
     replay_recorder_ = recorder;
+    sync_deterministic_audio_mode();
     return {};
 }
 
@@ -1156,11 +1255,18 @@ Status SimulationSession::start_replay_playback(ReplayPlayer* player,
     if (auto st = player->validate_header(scene_hash, clock_.fixed_dt(), seed); !st) {
         replay_player_ = nullptr;
         replay_playback_active_ = false;
+        sync_deterministic_audio_mode();
         return st;
     }
     replay_player_ = player;
-    input_buffer_.clear();
+    if (!player->is_resumed()) {
+        input_buffer_.clear();
+        if (clock_.fixed_tick() == 0ULL) {
+            propagate_rng_seed_to_subsystems();
+        }
+    }
     replay_playback_active_ = true;
+    sync_deterministic_audio_mode();
     return {};
 }
 
@@ -1174,6 +1280,7 @@ Status SimulationSession::verify_active_replay_complete(bool allow_empty_checkpo
 }
 
 Status SimulationSession::ensure_replay_playback_validated() {
+    sync_deterministic_audio_mode();
     const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
     if (!replaying) {
         replay_playback_active_ = false;
@@ -1193,7 +1300,9 @@ Status SimulationSession::ensure_replay_playback_validated() {
                     vr.mismatch_reason.empty() ? "Replay header validation failed" : vr.mismatch_reason));
             }
         }
-        input_buffer_.clear();
+        if (!replay_player_->is_resumed()) {
+            input_buffer_.clear();
+        }
         replay_playback_active_ = true;
     }
     return {};
@@ -1379,9 +1488,11 @@ Status SimulationSession::rebuild_scheduler() {
             .after("AiUpdate")
             .main_thread_only(true)
             .execute([this](ecs::SystemContext&) {
-                if (!pending_drives_.empty() && active_step_.impulses_applied != nullptr) {
-                    for (const auto& d : pending_drives_) {
+                if (!pending_drives_.empty()) {
+                    for (auto& d : pending_drives_) {
                         if (!d.has_force && !d.has_impulse) continue;
+                        const bool fire_impulse = d.has_impulse;
+                        d.has_impulse = false;
                         auto eit = entity_map_.entities.find(d.entity);
                         if (eit == entity_map_.entities.end() || !world_.is_alive(eit->second)) continue;
                         const auto* rb = world_.get<ecs::RigidBodyDescComponent>(eit->second);
@@ -1389,11 +1500,10 @@ Status SimulationSession::rebuild_scheduler() {
                         if (d.has_force) {
                             physics_.apply_force(rb->body_handle, Vec3(d.force));
                         }
-                        if (d.has_impulse && !(*active_step_.impulses_applied)) {
+                        if (fire_impulse) {
                             physics_.apply_impulse(rb->body_handle, Vec3(d.impulse));
                         }
                     }
-                    *active_step_.impulses_applied = true;
                 }
             }).build()); !st) return st;
 
@@ -1555,7 +1665,8 @@ Status SimulationSession::rebuild_scheduler() {
                     physics::step_world_hair(world_, ctx.dt,
                                              Vec3(scene_doc_.settings.gravity),
                                              active_step_.cloth_bone_lookup,
-                                             active_step_.cloth_bone_index_lookup);
+                                             active_step_.cloth_bone_index_lookup,
+                                             rng_seed_);
                 }
             }).build()); !st) return st;
 
@@ -1567,6 +1678,23 @@ Status SimulationSession::rebuild_scheduler() {
             .execute([this](ecs::SystemContext& ctx) {
                 if (config_.enable_particles) {
                     particles_.step(world_, ctx.dt, Vec3(scene_doc_.settings.gravity));
+                }
+            }).build()); !st) return st;
+
+    // Deterministic fixed-step cloth mesh/sim sync (runs strictly after parallel Cloth/Hair/Particle wave
+    // so MeshRendererComponent attachment is identical across 30/60/120/240 FPS and GPU vs headless).
+    if (auto st = reg(ecs::SystemBuilder("ClothMeshSync", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent>()
+            .writes<ecs::ClothComponent, ecs::MeshRendererComponent>()
+            .write_resource("AssetRegistry")
+            .after("ClothSim")
+            .after("HairSim")
+            .after("ParticleSim")
+            .before("CrowdUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext&) {
+                if (config_.enable_cloth_hair) {
+                    sync_world_cloth_meshes();
                 }
             }).build()); !st) return st;
 
@@ -1598,6 +1726,58 @@ Status SimulationSession::rebuild_scheduler() {
                 }
             }).build()); !st) return st;
 
+    // Deterministic fixed-step WorldStreamer & UI stepping during replay or deterministic_sync sessions.
+    if (auto st = reg(ecs::SystemBuilder("DeterministicStreamerUpdate", ecs::SystemPhase::FixedPostPhysics)
+            .reads<ecs::TransformComponent, ecs::CameraComponent>()
+            .write_resource("WorldStreamer")
+            .after("AudioUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (!streamer_ || !streamer_->is_initialized()) {
+                    return;
+                }
+                if (!is_replay_deterministic_session() && !streamer_->config().deterministic_sync) {
+                    return;
+                }
+                if (streamer_->sources().empty()) {
+                    Vec3 cam_pos = Vec3::zero();
+                    bool found_cam = false;
+                    world_.each<ecs::TransformComponent, ecs::CameraComponent>(
+                        [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::CameraComponent& cam) {
+                            if (!found_cam || cam.primary) {
+                                cam_pos = Vec3(tf.position);
+                                found_cam = true;
+                            }
+                        });
+                    if (found_cam) {
+                        streamer_->set_primary_source(cam_pos);
+                    }
+                }
+                if (auto sst = streamer_->update_deterministic(ctx.tick); !sst) {
+                    if (active_step_.out_error && !active_step_.out_error->has_value()) {
+                        *active_step_.out_error = sst.error();
+                    }
+                }
+            }).build()); !st) return st;
+
+    if (auto st = reg(ecs::SystemBuilder("DeterministicUiUpdate", ecs::SystemPhase::FixedPostPhysics)
+            .read_resource("Input")
+            .write_resource("UiContext")
+            .after("DeterministicStreamerUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (!is_replay_deterministic_session() || !ui_ || !ui_->is_initialized()) {
+                    return;
+                }
+                const uint32_t ui_w = (active_step_.cbs && active_step_.cbs->ui_width > 0u)
+                    ? active_step_.cbs->ui_width
+                    : std::max(1u, config_.ui_width);
+                const uint32_t ui_h = (active_step_.cbs && active_step_.cbs->ui_height > 0u)
+                    ? active_step_.cbs->ui_height
+                    : std::max(1u, config_.ui_height);
+                ui_->update(input_buffer_.fixed_step_input(), ui_w, ui_h, ctx.dt, ctx.dt);
+            }).build()); !st) return st;
+
     if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPostPhysics, false, false); !st) return st;
 
     // ==================== Phase 3: VariableUpdate ====================
@@ -1619,8 +1799,13 @@ Status SimulationSession::rebuild_scheduler() {
             .after("HostVariableUpdate")
             .main_thread_only(true)
             .execute([this](ecs::SystemContext&) {
-                if (streamer_ && streamer_->is_initialized()) {
-                    if (streamer_->sources().empty()) {
+                if (!streamer_ || !streamer_->is_initialized()) {
+                    return;
+                }
+                if (is_replay_deterministic_session() || streamer_->config().deterministic_sync) {
+                    return;
+                }
+                if (streamer_->sources().empty()) {
                         Vec3 cam_pos = Vec3::zero();
                         bool found_cam = false;
                         world_.each<ecs::TransformComponent, ecs::CameraComponent>(
@@ -1639,7 +1824,6 @@ Status SimulationSession::rebuild_scheduler() {
                             *active_step_.out_error = sst.error();
                         }
                     }
-                }
             }).build()); !st) return st;
 
     if (auto st = reg(ecs::SystemBuilder("UiUpdate", ecs::SystemPhase::VariableUpdate)
@@ -1648,6 +1832,9 @@ Status SimulationSession::rebuild_scheduler() {
             .after("WorldStreamerUpdate")
             .main_thread_only(true)
             .execute([this](ecs::SystemContext& ctx) {
+                if (is_replay_deterministic_session() && !clock_.is_paused()) {
+                    return;
+                }
                 if (ui_ && ui_->is_initialized()) {
                     const uint32_t ui_w = (active_step_.cbs && active_step_.cbs->ui_width > 0u)
                         ? active_step_.cbs->ui_width
@@ -1710,7 +1897,6 @@ ecs::SystemScheduleReport SimulationSession::build_canonical_schedule_report(
 
 void SimulationSession::execute_fixed_substep(float fixed_dt,
                                               uint32_t substep_index,
-                                              bool& impulses_applied,
                                               const SimulationStepCallbacks& cbs,
                                               std::optional<Error>& out_error,
                                               SimulationStepStats& out_stats) {
@@ -1724,20 +1910,38 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
     }
 
     active_fixed_substep_index_ = substep_index;
-    input_buffer_.begin_fixed_step(fixed_dt);
     const uint64_t tick = clock_.fixed_tick();
     const double sim_time = clock_.sim_time();
 
-    // 1. ReplayInput
+    // 1. ReplayInput (fail fast on missing tick; only call begin_fixed_step in non-replay mode so
+    //    live latched pending_pressed_ never arms a phantom coyote buffer into replay playback)
     if (replay_player_ && replay_player_->is_loaded()) {
-        (void)replay_player_->apply_tick_input(tick, input_buffer_);
-    } else if (replay_recorder_ && replay_recorder_->is_recording()) {
-        replay_recorder_->record_tick_input(tick, input_buffer_);
+        if (!replay_player_->apply_tick_input(tick, input_buffer_, &pending_drives_)) {
+            const auto& vr = replay_player_->verify_result();
+            std::string msg = vr.mismatch_reason.empty()
+                ? ("Replay input missing for tick " + std::to_string(tick))
+                : vr.mismatch_reason;
+            out_error = make_error(ErrorCode::ValidationError, std::move(msg));
+            input_buffer_.end_fixed_step();
+            // Roll back the unexecuted tick from SimulationClock so fixed_tick() reflects only simulated ticks.
+            clock_.restore_state(std::max(0.0, sim_time - clock_.fixed_dt()),
+                                 tick > 0ULL ? (tick - 1ULL) : 0ULL,
+                                 clock_.fixed_dt(),
+                                 clock_.time_scale(),
+                                 clock_.render_frame(),
+                                 clock_.exact_accumulator(),
+                                 clock_.is_paused());
+            return;
+        }
+    } else {
+        input_buffer_.begin_fixed_step(fixed_dt);
+        if (replay_recorder_ && replay_recorder_->is_recording()) {
+            replay_recorder_->record_tick_input(tick, input_buffer_, pending_drives_);
+        }
     }
 
     active_step_.cbs = &cbs;
     active_step_.plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
-    active_step_.impulses_applied = &impulses_applied;
     active_step_.out_error = &out_error;
     active_step_.out_stats = &out_stats;
     active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
@@ -1770,7 +1974,7 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         }
     }
 
-    // 4. FixedPostPhysics (TransformPropagation -> AnimationRefresh -> [Cloth || Hair || Particles] -> Crowd -> Audio)
+    // 4. FixedPostPhysics (TransformPropagation -> AnimationRefresh -> [Cloth || Hair || Particles] -> Crowd -> Audio -> DetStreamer -> DetUi)
     if (!out_error.has_value()) {
         active_step_.step_entity_count = static_cast<uint32_t>(world_.alive_count());
         if (auto st = scheduler_.run_phase(ecs::SystemPhase::FixedPostPhysics,
@@ -1787,14 +1991,16 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
     }
 
     active_step_.cbs = nullptr;
-    active_step_.impulses_applied = nullptr;
     active_step_.out_error = nullptr;
     active_step_.out_stats = nullptr;
     active_step_.cloth_bone_lookup = nullptr;
     active_step_.cloth_bone_index_lookup = nullptr;
 
+    // End fixed-step input edge consumption BEFORE hashing checkpoints so post-step / post-load
+    // `compute_simulation_state_hash()` matches recorded checkpoint hashes bit-for-bit!
+    input_buffer_.end_fixed_step();
+
     if (out_error.has_value()) {
-        input_buffer_.end_fixed_step();
         return;
     }
 
@@ -1809,13 +2015,18 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
                 ? ("Replay checkpoint verification failed at tick " + std::to_string(tick))
                 : vr.mismatch_reason;
             out_error = make_error(ErrorCode::ValidationError, std::move(msg));
-            input_buffer_.end_fixed_step();
             return;
         }
     }
 
-    input_buffer_.end_fixed_step();
     ++out_stats.fixed_ticks_executed;
+
+    if (cbs.on_after_fixed_tick) {
+        if (auto ast = cbs.on_after_fixed_tick(tick); !ast) {
+            out_error = ast.error();
+            return;
+        }
+    }
 }
 
 Status SimulationSession::run_variable_update(float raw_dt,
@@ -1874,13 +2085,39 @@ Result<SimulationStepStats> SimulationSession::step_frame_simulation(
         input_buffer_.latch_frame(input_, raw_dt);
     }
 
+    float effective_raw_dt = raw_dt;
+    if (replaying && !clock_.is_paused() && clock_.time_scale() > 0.0f) {
+        const bool ticks_empty = replay_player_->data().ticks.empty();
+        const uint64_t final_tick = ticks_empty ? 0ULL : replay_player_->data().ticks.back().tick;
+        if (replay_player_->is_finished() || ticks_empty || clock_.fixed_tick() >= final_tick) {
+            const float safe_raw = (std::isfinite(raw_dt) && raw_dt > 0.0f)
+                ? std::min(raw_dt, clock_.max_frame_dt())
+                : 0.0f;
+            const double scaled = static_cast<double>(safe_raw) * static_cast<double>(clock_.time_scale());
+            if (clock_.exact_accumulator() + scaled + SimulationClock::kStepEpsilon >= clock_.fixed_dt()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Replay playback already completed at tick " + std::to_string(clock_.fixed_tick()) +
+                    "; cannot step past end of recorded trace"));
+            }
+        } else {
+            const uint64_t rem = final_tick - clock_.fixed_tick();
+            const double max_scaled =
+                static_cast<double>(rem) * clock_.fixed_dt() - clock_.exact_accumulator();
+            const double max_raw = std::max(0.0, max_scaled / static_cast<double>(clock_.time_scale()));
+            if (static_cast<double>(effective_raw_dt) > max_raw) {
+                effective_raw_dt = static_cast<float>(max_raw);
+            }
+        }
+    }
+
     SimulationStepStats stats{};
     active_fixed_substep_index_ = 0u;
-    bool impulses_applied = false;
     std::optional<Error> step_error;
 
-    (void)clock_.step(raw_dt, [&](float fixed_dt) {
-        execute_fixed_substep(fixed_dt, stats.fixed_ticks_executed, impulses_applied, cbs, step_error, stats);
+    (void)clock_.step(effective_raw_dt, [&](float fixed_dt) -> bool {
+        execute_fixed_substep(fixed_dt, stats.fixed_ticks_executed, cbs, step_error, stats);
+        return !step_error.has_value();
     });
     core::set_crash_breadcrumb_tick(clock_.fixed_tick());
     active_fixed_substep_index_ = 0u;
@@ -1913,11 +2150,21 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
     SimulationStepStats stats{};
     const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
     const float fdt = clock_.fixed_dt_f32();
-    bool impulses_applied = false;
     std::optional<Error> step_error;
 
     if (!clock_.is_paused() && clock_.time_scale() > 0.0f) {
         for (uint32_t i = 0u; i < ticks; ++i) {
+            if (replaying) {
+                const bool ticks_empty = replay_player_->data().ticks.empty();
+                const uint64_t final_tick = ticks_empty ? 0ULL : replay_player_->data().ticks.back().tick;
+                if (replay_player_->is_finished() || ticks_empty || clock_.fixed_tick() >= final_tick) {
+                    active_fixed_substep_index_ = 0u;
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Replay playback already completed at tick " + std::to_string(clock_.fixed_tick()) +
+                        "; cannot step past end of recorded trace"));
+                }
+            }
             if (!replaying) {
                 if (i > 0u) {
                     // Advance InputSystem frame boundary after tick 0 so held actions stay held
@@ -1930,7 +2177,7 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
                 }
             }
             (void)clock_.step_exact_ticks(1u, [&](float fixed_dt) {
-                execute_fixed_substep(fixed_dt, 0u, impulses_applied, cbs, step_error, stats);
+                execute_fixed_substep(fixed_dt, 0u, cbs, step_error, stats);
             });
             core::set_crash_breadcrumb_tick(clock_.fixed_tick());
             physics_.clear_pending_frame_forces();
@@ -1958,6 +2205,7 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
 scripting::ScriptSystem& SimulationSession::ensure_scripts() {
     if (!scripts_) {
         scripts_ = std::make_unique<scripting::ScriptSystem>();
+        scripts_->set_rng_seed(rng_seed_);
         scripting::ScriptSystem::BlueprintRuntimeHooks bph{};
         bph.on_particle_burst = [this](ecs::Entity target, std::string_view target_name, uint32_t count) -> bool {
             ecs::Entity e = target;
@@ -2407,6 +2655,8 @@ Status SimulationSession::attach_world_partition(const scene::WorldPartitionMani
                                "Failed to init AudioSystem for streamed cell: {}",
                                st.error().message);
                 audio_.reset();
+            } else {
+                sync_deterministic_audio_mode();
             }
         }
         if (audio_ && !audio_list.empty()) {
@@ -2490,6 +2740,7 @@ Status SimulationSession::attach_world_partition(const scene::WorldPartitionMani
         if (config_.enable_ai && !ai_list.empty()) {
             if (!ai_) {
                 ai_ = std::make_unique<ai::AiSystem>();
+                ai_->set_rng_seed(rng_seed_);
             }
             plugin_manager().attach_bt_registry(&ai_->leaf_registry());
             for (const auto& b : ai_list) {

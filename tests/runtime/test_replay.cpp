@@ -400,7 +400,7 @@ STRATUM_TEST(replay_deterministic_120_ticks_across_all_framerates_and_jitter) {
         std::vector<float> jitter_dts;
         double sum = 0.0;
         size_t idx = 0;
-        while (sum < 2.05) {
+        while (sum < 2.05 && idx < 1024u) {
             const float dt = pattern[idx % pattern.size()];
             jitter_dts.push_back(dt);
             sum += static_cast<double>(dt);
@@ -1029,6 +1029,209 @@ STRATUM_TEST(replay_coyote_input_buffer_window_ages_deterministically) {
             STRATUM_EXPECT_FALSE(replay_buf.has_buffered_press(platform::ActionId::Jump));
         }
         replay_buf.end_fixed_step();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_replay_v2_inputs_drives_simultaneous_edges_coyote_and_fail_fast) {
+    TempDir tmp("rank2_replay_v2");
+    const fs::path replay_path = tmp.path / "v2_full.streplay";
+    constexpr double kFixedDt = 1.0 / 60.0;
+    constexpr uint64_t kSeed = 0x2026CAFEULL;
+    const uint64_t kSceneHash = compute_text_hash("rank2_v2_scene");
+
+    // 1. Replay v2 round-trip: raw scancodes, key_mods, text_input, and SimulationEntityDrive
+    {
+        ReplayRecorder rec;
+        rec.begin(kSeed, kFixedDt, kSceneHash, 1u);
+
+        platform::InputSystem raw;
+        FixedStepInputBuffer buf(0.10f);
+        for (uint64_t tick = 1u; tick <= 5u; ++tick) {
+            raw.begin_frame();
+            if (tick == 1u) {
+                raw.inject_key_mods(static_cast<uint8_t>(platform::KeyMod_Ctrl | platform::KeyMod_Shift));
+                raw.inject_key(platform::scancode::kW, true);
+                raw.inject_key(platform::scancode::kA, true);
+                raw.inject_text_input("Stratum!");
+                raw.inject_action(platform::ActionId::Jump, true);
+                buf.latch_frame(raw, static_cast<float>(kFixedDt));
+            } else if (tick == 2u) {
+                // High-FPS press+release of kD within ONE 60Hz fixed tick, plus release of kA
+                raw.inject_key(platform::scancode::kA, false);
+                raw.inject_key(platform::scancode::kD, true);
+                raw.inject_action(platform::ActionId::Jump, false);
+                buf.latch_frame(raw, static_cast<float>(kFixedDt) * 0.5f);
+                raw.begin_frame();
+                raw.inject_key(platform::scancode::kD, false);
+                buf.latch_frame(raw, static_cast<float>(kFixedDt) * 0.5f);
+            } else {
+                buf.latch_frame(raw, static_cast<float>(kFixedDt));
+            }
+            buf.begin_fixed_step(static_cast<float>(kFixedDt));
+
+            if (tick == 2u) {
+                // Simultaneous press+release MUST preserve BOTH just_key_pressed and just_key_released!
+                STRATUM_EXPECT_TRUE(buf.fixed_step_input().just_key_pressed(platform::scancode::kD));
+                STRATUM_EXPECT_TRUE(buf.fixed_step_input().just_key_released(platform::scancode::kD));
+                STRATUM_EXPECT_FALSE(buf.fixed_step_input().is_key_pressed(platform::scancode::kD));
+            }
+
+            std::vector<SimulationEntityDrive> drives;
+            if (tick == 1u || tick == 3u) {
+                SimulationEntityDrive d{};
+                d.entity = "CrateHero";
+                d.has_force = true;
+                d.force = Float3{12.5f, 0.0f, -3.25f};
+                d.has_impulse = (tick == 1u);
+                d.impulse = Float3{0.0f, 7.5f, 0.0f};
+                d.has_move_vel = true;
+                d.move_vel = Float3{4.0f, 0.0f, 1.5f};
+                drives.push_back(d);
+            }
+            rec.record_tick_input(tick, buf, drives);
+            rec.record_checkpoint_if_due(tick, SimulationStateHashContext{});
+            buf.end_fixed_step();
+        }
+        rec.finish();
+        STRATUM_EXPECT_EQ(rec.data().header.version, 2u);
+        STRATUM_EXPECT_TRUE(rec.save(replay_path).has_value());
+
+        auto loaded = load_replay(replay_path);
+        STRATUM_EXPECT_TRUE(loaded.has_value());
+        if (!loaded) return;
+        STRATUM_EXPECT_EQ(loaded->ticks.size(), 5u);
+        STRATUM_EXPECT_EQ(loaded->ticks[0].key_mods,
+                          static_cast<uint8_t>(platform::KeyMod_Ctrl | platform::KeyMod_Shift));
+        STRATUM_EXPECT_EQ(loaded->ticks[0].text_input, std::string("Stratum!"));
+        STRATUM_EXPECT_EQ(loaded->ticks[0].entity_drives.size(), 1u);
+        STRATUM_EXPECT_TRUE(loaded->ticks[0].entity_drives[0].has_impulse);
+        STRATUM_EXPECT_NEAR(loaded->ticks[0].entity_drives[0].impulse.y, 7.5f, 1e-6f);
+        STRATUM_EXPECT_EQ(loaded->ticks[1].entity_drives.size(), 0u);
+        STRATUM_EXPECT_EQ(loaded->ticks[2].entity_drives.size(), 1u);
+        STRATUM_EXPECT_FALSE(loaded->ticks[2].entity_drives[0].has_impulse);
+
+        // Apply via ReplayPlayer and verify simultaneous press+release & text/mods/drives restore identically
+        ReplayPlayer player;
+        player.set_replay(*loaded);
+        STRATUM_EXPECT_TRUE(player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+
+        FixedStepInputBuffer pbuf(0.10f);
+        std::vector<SimulationEntityDrive> pdrives;
+        for (uint64_t tick = 1u; tick <= 5u; ++tick) {
+            pbuf.begin_fixed_step(static_cast<float>(kFixedDt));
+            STRATUM_EXPECT_TRUE(player.apply_tick_input(tick, pbuf, &pdrives));
+            if (tick == 1u) {
+                STRATUM_EXPECT_TRUE(pbuf.fixed_step_input().is_key_pressed(platform::scancode::kW));
+                STRATUM_EXPECT_EQ(pbuf.fixed_step_input().key_mods(),
+                                  static_cast<uint8_t>(platform::KeyMod_Ctrl | platform::KeyMod_Shift));
+                STRATUM_EXPECT_EQ(pbuf.fixed_step_input().text_input(), std::string("Stratum!"));
+                STRATUM_EXPECT_EQ(pdrives.size(), 1u);
+                STRATUM_EXPECT_EQ(pdrives[0].entity, std::string("CrateHero"));
+                STRATUM_EXPECT_TRUE(pdrives[0].has_impulse);
+            } else if (tick == 2u) {
+                STRATUM_EXPECT_TRUE(pbuf.fixed_step_input().just_key_pressed(platform::scancode::kD));
+                STRATUM_EXPECT_TRUE(pbuf.fixed_step_input().just_key_released(platform::scancode::kD));
+                STRATUM_EXPECT_FALSE(pbuf.fixed_step_input().is_key_pressed(platform::scancode::kD));
+                STRATUM_EXPECT_TRUE(pbuf.fixed_step_input().just_key_released(platform::scancode::kA));
+                STRATUM_EXPECT_TRUE(pdrives.empty());
+            }
+            STRATUM_EXPECT_TRUE(player.verify_checkpoint_if_present(tick, SimulationStateHashContext{}));
+            pbuf.end_fixed_step();
+        }
+        STRATUM_EXPECT_TRUE(player.finalize_verification().has_value());
+
+        // 2. Missing tick fail-fast MUST clear stale held inputs & drives (never leave phantom inputs held!)
+        ReplayData gapped = *loaded;
+        gapped.ticks[0].action_bits = (1u << static_cast<uint32_t>(platform::ActionId::MoveRight));
+        gapped.ticks.erase(gapped.ticks.begin() + 2); // delete tick 3!
+        ReplayPlayer gap_player;
+        gap_player.set_replay(gapped);
+        STRATUM_EXPECT_TRUE(gap_player.validate_header(kSceneHash, kFixedDt, kSeed).has_value());
+
+        FixedStepInputBuffer gbuf(0.10f);
+        std::vector<SimulationEntityDrive> gdrives;
+        gbuf.begin_fixed_step(static_cast<float>(kFixedDt));
+        STRATUM_EXPECT_TRUE(gap_player.apply_tick_input(1u, gbuf, &gdrives));
+        STRATUM_EXPECT_TRUE(gbuf.is_pressed(platform::ActionId::MoveRight));
+        STRATUM_EXPECT_EQ(gdrives.size(), 1u);
+        gbuf.end_fixed_step();
+
+        gbuf.begin_fixed_step(static_cast<float>(kFixedDt));
+        STRATUM_EXPECT_TRUE(gap_player.apply_tick_input(2u, gbuf, &gdrives));
+        gbuf.end_fixed_step();
+
+        // Put a stale held action & drive before asking for missing tick 3
+        gdrives.push_back(SimulationEntityDrive{.entity = "Stale", .has_force = true, .force = {99.0f, 0.0f, 0.0f}});
+        gbuf.begin_fixed_step(static_cast<float>(kFixedDt));
+        STRATUM_EXPECT_FALSE(gap_player.apply_tick_input(3u, gbuf, &gdrives));
+        STRATUM_EXPECT_FALSE(gbuf.is_pressed(platform::ActionId::MoveRight));
+        STRATUM_EXPECT_FALSE(gbuf.is_key_pressed(platform::scancode::kW));
+        STRATUM_EXPECT_TRUE(gdrives.empty());
+        STRATUM_EXPECT_FALSE(gap_player.verify_result().matched);
+        STRATUM_EXPECT_EQ(gap_player.verify_result().first_diverging_tick, 3ULL);
+        STRATUM_EXPECT_FALSE(gap_player.verify_result().mismatch_reason.empty());
+        gbuf.end_fixed_step();
+    }
+
+    // 3. Coyote buffer TTL MUST age strictly inside begin_fixed_step(fixed_dt), never variable raw_dt!
+    {
+        auto run_coyote_at_fps = [&](uint32_t fps) -> uint64_t {
+            SimulationClock clk(SimulationClockConfig{kFixedDt, 0.1f, 8u, 1.0f});
+            platform::InputSystem raw;
+            FixedStepInputBuffer buf(0.10f); // 6 fixed ticks at 60 Hz
+            uint64_t last_active_tick = 0ULL;
+            const float frame_dt = 1.0f / static_cast<float>(fps);
+            uint32_t frame = 0u;
+            while (clk.fixed_tick() < 15ULL && frame < 256u) {
+                raw.begin_frame();
+                // Press Jump strictly on the first frame so tick 1 receives the press edge
+                raw.inject_action(platform::ActionId::Jump, frame == 0u);
+                buf.latch_frame(raw, frame_dt);
+                (void)clk.step(frame_dt, [&](float step_dt) {
+                    buf.begin_fixed_step(step_dt);
+                    if (buf.has_buffered_press(platform::ActionId::Jump)) {
+                        last_active_tick = clk.fixed_tick();
+                    }
+                    buf.end_fixed_step();
+                });
+                ++frame;
+            }
+            STRATUM_EXPECT_TRUE(clk.fixed_tick() >= 15ULL);
+            return last_active_tick;
+        };
+        const uint64_t ref_last = run_coyote_at_fps(60u);
+        STRATUM_EXPECT_TRUE(ref_last >= 6ULL && ref_last <= 7ULL);
+        STRATUM_EXPECT_EQ(run_coyote_at_fps(30u), ref_last);
+        STRATUM_EXPECT_EQ(run_coyote_at_fps(120u), ref_last);
+        STRATUM_EXPECT_EQ(run_coyote_at_fps(240u), ref_last);
+    }
+
+    // 4. SimulationClock::restore_state preserves signed negative -kStepEpsilon accumulator without drift
+    {
+        SimulationClock clk_a(SimulationClockConfig{kFixedDt, 0.1f, 8u, 1.0f});
+        // Trigger kStepEpsilon path so accumulator_ becomes slightly negative (-5e-7)
+        (void)clk_a.step(static_cast<float>(kFixedDt - 5e-7), [](float) {});
+        const double neg_acc = clk_a.exact_accumulator();
+        STRATUM_EXPECT_TRUE(neg_acc < 0.0);
+        STRATUM_EXPECT_TRUE(neg_acc >= -SimulationClock::kStepEpsilon);
+
+        SimulationClock clk_b(SimulationClockConfig{kFixedDt, 0.1f, 8u, 1.0f});
+        clk_b.restore_state(clk_a.sim_time(), clk_a.fixed_tick(), clk_a.fixed_dt(),
+                            clk_a.time_scale(), clk_a.render_frame(), neg_acc, clk_a.is_paused());
+        STRATUM_EXPECT_NEAR(clk_b.exact_accumulator(), neg_acc, 1e-15);
+
+        // Next 20 frames at jittered dt must execute identical substep counts on both clocks!
+        const std::array<float, 5> dts = {0.016666f, 0.008333f, 0.033333f, 0.011111f, 0.025f};
+        for (size_t i = 0u; i < 20u; ++i) {
+            const float fdt = dts[i % dts.size()];
+            const uint32_t sa = clk_a.step(fdt, [](float) {});
+            const uint32_t sb = clk_b.step(fdt, [](float) {});
+            STRATUM_EXPECT_EQ(sa, sb);
+            STRATUM_EXPECT_EQ(clk_a.fixed_tick(), clk_b.fixed_tick());
+            STRATUM_EXPECT_NEAR(clk_a.exact_accumulator(), clk_b.exact_accumulator(), 1e-15);
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

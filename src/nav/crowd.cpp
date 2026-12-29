@@ -678,7 +678,150 @@ float CrowdManager::min_pairwise_clearance() const noexcept {
     return min_clear;
 }
 
-uint64_t CrowdManager::compute_state_hash() const noexcept {
+CrowdManager::SystemSnapshot CrowdManager::capture_snapshot(const ecs::World* world) const {
+    SystemSnapshot snap{};
+    snap.max_agents = max_agents_;
+    snap.agents.reserve(active_agent_count());
+    for (const CrowdAgent& ag : agents_) {
+        if (!ag.active) continue;
+        AgentSnapshot as{};
+        as.handle = ag.handle;
+        as.entity = ag.entity;
+        if (world != nullptr && ag.entity.is_valid() && world->is_alive(ag.entity)) {
+            if (const auto* pid = world->get<ecs::PersistentIdComponent>(ag.entity); pid && pid->is_valid()) {
+                as.pid_hi = pid->hi;
+                as.pid_lo = pid->lo;
+            }
+            if (const auto* nc = world->get<ecs::NameComponent>(ag.entity)) {
+                as.entity_name = std::string(nc->view());
+            }
+        }
+        as.params = ag.params;
+        as.state = ag.state;
+        as.position = ag.position.to_float3();
+        as.velocity = ag.velocity.to_float3();
+        as.desired_velocity = ag.desired_velocity.to_float3();
+        as.target = ag.target.to_float3();
+        as.has_target = ag.has_target;
+        as.current_poly = ag.current_poly;
+        as.waypoints.reserve(ag.path.waypoints.size());
+        for (const NavWaypoint& wp : ag.path.waypoints) {
+            const uint8_t flags = static_cast<uint8_t>(
+                (wp.is_off_mesh_start ? 1u : 0u) | (wp.is_off_mesh_end ? 2u : 0u));
+            as.waypoints.push_back(WaypointSnapshot{
+                wp.position.to_float3(), wp.poly, flags
+            });
+        }
+        as.poly_corridor.assign(ag.path.corridor.begin(), ag.path.corridor.end());
+        as.path_total_length = ag.path.total_length;
+        as.path_partial = ag.path.partial;
+        as.path_valid = ag.path.complete;
+        as.waypoint_index = ag.waypoint_index;
+        as.last_nav_version = ag.last_nav_version;
+        as.replan_count = ag.replan_count;
+        snap.agents.push_back(std::move(as));
+    }
+    return snap;
+}
+
+void CrowdManager::restore_snapshot(const SystemSnapshot& snap, const ecs::World* world) {
+    constexpr uint32_t kMaxCrowdAgentsHardCap = 4096u;
+    const NavMesh* nm = navmesh_;
+    clear();
+    navmesh_ = nm;
+    max_agents_ = std::clamp(snap.max_agents, 1u, kMaxCrowdAgentsHardCap);
+
+    auto resolve_entity = [&](const AgentSnapshot& as) -> ecs::Entity {
+        if (world == nullptr) {
+            return as.entity;
+        }
+        if (as.pid_hi != 0ULL || as.pid_lo != 0ULL) {
+            ecs::Entity found = ecs::Entity::null();
+            world->each<ecs::PersistentIdComponent>([&](ecs::Entity e, const ecs::PersistentIdComponent& pid) {
+                if (!found.is_valid() && pid.hi == as.pid_hi && pid.lo == as.pid_lo) {
+                    found = e;
+                }
+            });
+            if (found.is_valid()) return found;
+        }
+        if (!as.entity_name.empty()) {
+            ecs::Entity found = ecs::Entity::null();
+            world->each<ecs::NameComponent>([&](ecs::Entity e, const ecs::NameComponent& nc) {
+                if (!found.is_valid() && nc.view() == as.entity_name) {
+                    found = e;
+                }
+            });
+            if (found.is_valid()) return found;
+        }
+        return (as.entity.is_valid() && world->is_alive(as.entity)) ? as.entity : ecs::Entity::null();
+    };
+
+    uint32_t max_slot = 0u;
+    const size_t clamped_agent_count = std::min<size_t>(snap.agents.size(), max_agents_);
+    for (size_t ai = 0u; ai < clamped_agent_count; ++ai) {
+        const AgentSnapshot& as = snap.agents[ai];
+        if (as.handle != kInvalidCrowdAgent && as.handle < max_agents_) {
+            max_slot = std::max(max_slot, as.handle + 1u);
+        }
+    }
+    agents_.resize(std::min<size_t>(max_agents_, std::max<size_t>(max_slot, clamped_agent_count)));
+    for (size_t i = 0u; i < agents_.size(); ++i) {
+        agents_[i].handle = static_cast<CrowdAgentHandle>(i);
+        agents_[i].active = false;
+    }
+
+    for (size_t ai = 0u; ai < clamped_agent_count; ++ai) {
+        const AgentSnapshot& as = snap.agents[ai];
+        size_t slot = agents_.size();
+        if (as.handle != kInvalidCrowdAgent && as.handle < agents_.size() && !agents_[as.handle].active) {
+            slot = as.handle;
+        } else {
+            for (size_t i = 0u; i < agents_.size(); ++i) {
+                if (!agents_[i].active) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == agents_.size()) {
+                if (agents_.size() >= max_agents_) {
+                    break;
+                }
+                agents_.emplace_back();
+            }
+        }
+        CrowdAgent& ag = agents_[slot];
+        ag.handle = static_cast<CrowdAgentHandle>(slot);
+        ag.entity = resolve_entity(as);
+        ag.params = as.params;
+        ag.state = as.state;
+        ag.position = Vec3(as.position);
+        ag.velocity = Vec3(as.velocity);
+        ag.desired_velocity = Vec3(as.desired_velocity);
+        ag.target = Vec3(as.target);
+        ag.has_target = as.has_target;
+        ag.active = true;
+        ag.current_poly = as.current_poly;
+        ag.path = NavPath{};
+        ag.path.waypoints.reserve(as.waypoints.size());
+        for (const WaypointSnapshot& ws : as.waypoints) {
+            NavWaypoint wp{};
+            wp.position = Vec3(ws.position);
+            wp.poly = ws.poly_ref;
+            wp.is_off_mesh_start = ((ws.off_mesh_flags & 1u) != 0u);
+            wp.is_off_mesh_end = ((ws.off_mesh_flags & 2u) != 0u);
+            ag.path.waypoints.push_back(wp);
+        }
+        ag.path.corridor.assign(as.poly_corridor.begin(), as.poly_corridor.end());
+        ag.path.total_length = as.path_total_length;
+        ag.path.partial = as.path_partial;
+        ag.path.complete = as.path_valid;
+        ag.waypoint_index = std::min(as.waypoint_index, ag.path.waypoints.size());
+        ag.last_nav_version = as.last_nav_version;
+        ag.replan_count = as.replan_count;
+    }
+}
+
+uint64_t CrowdManager::compute_state_hash(const ecs::World* world) const noexcept {
     constexpr uint64_t kFnvPrime = 1099511628211ULL;
     auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {
         h ^= static_cast<uint64_t>(v);
@@ -705,31 +848,84 @@ uint64_t CrowdManager::compute_state_hash() const noexcept {
         mix_f32(h, v.y);
         mix_f32(h, v.z);
     };
+    auto mix_str = [&](uint64_t& h, std::string_view sv) noexcept {
+        mix_u64(h, static_cast<uint64_t>(sv.size()));
+        for (char c : sv) {
+            mix_u8(h, static_cast<uint8_t>(c));
+        }
+    };
 
     uint64_t h = kFnv1a64OffsetBasis;
-    mix_u32(h, active_agent_count());
-    for (const CrowdAgent& ag : agents_) {
-        if (!ag.active) {
-            continue;
+    try {
+        struct CrowdHashEntry {
+            uint8_t id_kind = 2u; // 0 = persistent_id, 1 = name, 2 = handle/entity
+            uint64_t pid_hi = 0ULL;
+            uint64_t pid_lo = 0ULL;
+            std::string_view name;
+            const CrowdAgent* ag = nullptr;
+        };
+        std::vector<CrowdHashEntry> entries;
+        entries.reserve(agents_.size());
+        for (const CrowdAgent& ag : agents_) {
+            if (!ag.active) continue;
+            CrowdHashEntry ce{};
+            ce.ag = &ag;
+            if (world != nullptr && ag.entity.is_valid() && world->is_alive(ag.entity)) {
+                if (const auto* pid = world->get<ecs::PersistentIdComponent>(ag.entity); pid && pid->is_valid()) {
+                    ce.id_kind = 0u;
+                    ce.pid_hi = pid->hi;
+                    ce.pid_lo = pid->lo;
+                } else if (const auto* nc = world->get<ecs::NameComponent>(ag.entity); nc && !nc->view().empty()) {
+                    ce.id_kind = 0u;
+                    derive_dynamic_persistent_id(nc->view(), ce.pid_hi, ce.pid_lo);
+                }
+            }
+            entries.push_back(ce);
         }
-        mix_u32(h, ag.handle);
-        mix_u32(h, ag.entity.index);
-        mix_u32(h, ag.entity.generation);
-        mix_u8(h, static_cast<uint8_t>(ag.state));
-        mix_vec3(h, ag.position);
-        mix_vec3(h, ag.velocity);
-        mix_vec3(h, ag.desired_velocity);
-        mix_u8(h, ag.has_target ? 1u : 0u);
-        if (ag.has_target) {
-            mix_vec3(h, ag.target);
+        std::sort(entries.begin(), entries.end(),
+                  [](const CrowdHashEntry& a, const CrowdHashEntry& b) noexcept {
+                      if (a.id_kind != b.id_kind) return a.id_kind < b.id_kind;
+                      if (a.id_kind == 0u) {
+                          if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                          if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                      } else if (a.id_kind == 1u) {
+                          if (a.name != b.name) return a.name < b.name;
+                      }
+                      if (a.ag->handle != b.ag->handle) return a.ag->handle < b.ag->handle;
+                      return a.ag->entity.packed() < b.ag->entity.packed();
+                  });
+
+        mix_u32(h, static_cast<uint32_t>(entries.size()));
+        for (const CrowdHashEntry& ce : entries) {
+            const CrowdAgent& ag = *ce.ag;
+            mix_u8(h, ce.id_kind);
+            if (ce.id_kind == 0u) {
+                mix_u64(h, ce.pid_hi);
+                mix_u64(h, ce.pid_lo);
+            } else if (ce.id_kind == 1u) {
+                mix_str(h, ce.name);
+            } else {
+                mix_u32(h, ag.handle);
+                mix_u32(h, ag.entity.index);
+                mix_u32(h, ag.entity.generation);
+            }
+            mix_u8(h, static_cast<uint8_t>(ag.state));
+            mix_vec3(h, ag.position);
+            mix_vec3(h, ag.velocity);
+            mix_vec3(h, ag.desired_velocity);
+            mix_u8(h, ag.has_target ? 1u : 0u);
+            if (ag.has_target) {
+                mix_vec3(h, ag.target);
+            }
+            mix_u64(h, static_cast<uint64_t>(ag.current_poly));
+            mix_u64(h, static_cast<uint64_t>(ag.waypoint_index));
+            mix_u32(h, ag.replan_count);
+            mix_u64(h, static_cast<uint64_t>(ag.path.waypoints.size()));
+            for (const NavWaypoint& wp : ag.path.waypoints) {
+                mix_vec3(h, wp.position);
+            }
         }
-        mix_u64(h, static_cast<uint64_t>(ag.current_poly));
-        mix_u64(h, static_cast<uint64_t>(ag.waypoint_index));
-        mix_u32(h, ag.replan_count);
-        mix_u64(h, static_cast<uint64_t>(ag.path.waypoints.size()));
-        for (const NavWaypoint& wp : ag.path.waypoints) {
-            mix_vec3(h, wp.position);
-        }
+    } catch (...) {
     }
     return h;
 }

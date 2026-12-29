@@ -6,6 +6,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace stratum::runtime {
 
@@ -21,6 +25,33 @@ public:
     static constexpr size_t kActionCount = platform::InputSystem::kActionCount;
     static constexpr size_t kAxisCount = platform::InputSystem::kAxisCount;
     static constexpr size_t kMouseButtonCount = platform::InputSystem::kMouseButtonCount;
+    static constexpr size_t kMaxScancodes = platform::InputSystem::kMaxScancodes;
+
+    struct StateSnapshot {
+        float buffer_window_sec = 0.0f;
+        std::array<bool, kActionCount> held_actions{};
+        std::array<bool, kActionCount> pending_pressed{};
+        std::array<bool, kActionCount> pending_released{};
+        std::array<bool, kActionCount> step_just_pressed{};
+        std::array<bool, kActionCount> step_just_released{};
+        std::array<bool, kActionCount> buffered_press_active{};
+        std::array<float, kActionCount> buffered_press_ttl{};
+        std::array<float, kAxisCount> axes{};
+        Float2 mouse_pos{0.0f, 0.0f};
+        std::array<bool, kMouseButtonCount> held_mouse{};
+        std::array<bool, kMouseButtonCount> pending_mouse_pressed{};
+        std::array<bool, kMouseButtonCount> pending_mouse_released{};
+        std::array<bool, kMouseButtonCount> step_mouse_pressed{};
+        std::array<bool, kMouseButtonCount> step_mouse_released{};
+        std::vector<uint16_t> held_keys;
+        std::vector<uint16_t> pending_key_pressed;
+        std::vector<uint16_t> pending_key_released;
+        std::vector<uint16_t> step_key_pressed;
+        std::vector<uint16_t> step_key_released;
+        uint8_t key_mods = platform::KeyMod_None;
+        std::string pending_text_input;
+        std::string step_text_input;
+    };
 
     explicit FixedStepInputBuffer(float buffer_window_sec = 0.0f) noexcept;
 
@@ -47,7 +78,12 @@ public:
         const std::array<bool, kMouseButtonCount>& held_mouse,
         const std::array<bool, kMouseButtonCount>& mouse_pressed,
         const std::array<bool, kMouseButtonCount>& mouse_released,
-        float fixed_dt = 0.0f) noexcept;
+        float fixed_dt = 0.0f,
+        std::span<const uint16_t> keys_held = {},
+        std::span<const uint16_t> keys_pressed = {},
+        std::span<const uint16_t> keys_released = {},
+        uint8_t key_mods = platform::KeyMod_None,
+        std::string_view text_input = {}) noexcept;
 
     // Clears per-substep edge flags and consumed relative axes after a fixed substep completes.
     void end_fixed_step() noexcept;
@@ -66,6 +102,19 @@ public:
     [[nodiscard]] bool is_mouse_button_pressed(uint8_t btn) const noexcept;
     [[nodiscard]] bool just_mouse_button_pressed(uint8_t btn) const noexcept;
     [[nodiscard]] bool just_mouse_button_released(uint8_t btn) const noexcept;
+
+    [[nodiscard]] bool is_key_pressed(int scancode) const noexcept;
+    [[nodiscard]] bool just_key_pressed(int scancode) const noexcept;
+    [[nodiscard]] bool just_key_released(int scancode) const noexcept;
+    [[nodiscard]] uint8_t key_mods() const noexcept { return key_mods_; }
+    [[nodiscard]] std::string_view text_input() const noexcept { return step_text_input_; }
+
+    // Lossless snapshot/restore for deterministic save-game & mid-replay resumption.
+    [[nodiscard]] StateSnapshot capture_snapshot() const;
+    void restore_snapshot(const StateSnapshot& snap);
+
+    // Deterministic 64-bit FNV-1a state hash over active fixed-step input & coyote TTL state.
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
     // Fixed-step-aligned InputSystem view suitable for ScriptSystem::update().
     [[nodiscard]] const platform::InputSystem& fixed_step_input() const noexcept {
@@ -93,6 +142,16 @@ private:
     std::array<bool, kMouseButtonCount> pending_mouse_released_{};
     std::array<bool, kMouseButtonCount> step_mouse_pressed_{};
     std::array<bool, kMouseButtonCount> step_mouse_released_{};
+
+    std::array<bool, kMaxScancodes> held_keys_{};
+    std::array<bool, kMaxScancodes> pending_key_pressed_{};
+    std::array<bool, kMaxScancodes> pending_key_released_{};
+    std::array<bool, kMaxScancodes> step_key_pressed_{};
+    std::array<bool, kMaxScancodes> step_key_released_{};
+    uint8_t key_mods_ = platform::KeyMod_None;
+    bool ttl_aged_this_step_ = false;
+    std::string pending_text_input_;
+    std::string step_text_input_;
 
     platform::InputSystem step_input_{};
 };

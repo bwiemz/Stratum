@@ -10,10 +10,12 @@
 #include "stratum/terrain/foliage.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <format>
 #include <limits>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -514,6 +516,7 @@ void WorldStreamer::migrate_moving_entities() {
         }
     }
 
+    std::sort(dead_keys.begin(), dead_keys.end());
     for (uint64_t packed : dead_keys) {
         auto it = entity_owner_cell_.find(packed);
         if (it == entity_owner_cell_.end()) continue;
@@ -526,6 +529,22 @@ void WorldStreamer::migrate_moving_entities() {
                       vec.end());
         }
     }
+
+    std::sort(migrations.begin(), migrations.end(),
+              [this](const PendingMigration& a, const PendingMigration& b) {
+                  if (a.from_coord != b.from_coord) return a.from_coord < b.from_coord;
+                  if (a.to_coord != b.to_coord) return a.to_coord < b.to_coord;
+                  const auto* pa = world_->get<ecs::PersistentIdComponent>(a.root);
+                  const auto* pb = world_->get<ecs::PersistentIdComponent>(b.root);
+                  const bool ha = pa && (pa->hi != 0ULL || pa->lo != 0ULL);
+                  const bool hb = pb && (pb->hi != 0ULL || pb->lo != 0ULL);
+                  if (ha != hb) return ha;
+                  if (ha && hb) {
+                      if (pa->hi != pb->hi) return pa->hi < pb->hi;
+                      if (pa->lo != pb->lo) return pa->lo < pb->lo;
+                  }
+                  return a.root.packed() < b.root.packed();
+              });
 
     for (const PendingMigration& mig : migrations) {
         auto from_it = cells_.find(mig.from_coord);
@@ -958,16 +977,142 @@ void WorldStreamer::recompute_state_counts() noexcept {
 }
 
 Status WorldStreamer::update() {
+    return update_impl(std::nullopt);
+}
+
+Status WorldStreamer::update_deterministic(uint64_t fixed_tick) {
+    const bool prev_sync = config_.deterministic_sync;
+    config_.deterministic_sync = true;
+    const Status st = update_impl(fixed_tick);
+    config_.deterministic_sync = prev_sync;
+    return st;
+}
+
+uint64_t WorldStreamer::compute_state_hash() const {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    auto mix_bytes = [&](const void* ptr, size_t n) noexcept {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0u; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= kFnvPrime;
+        }
+    };
+    auto mix_u8 = [&](uint8_t v) noexcept { mix_bytes(&v, sizeof(v)); };
+    auto mix_i32 = [&](int32_t v) noexcept { mix_bytes(&v, sizeof(v)); };
+    auto mix_u64 = [&](uint64_t v) noexcept { mix_bytes(&v, sizeof(v)); };
+    auto mix_f32 = [&](float v) noexcept {
+        if (std::isnan(v)) {
+            const uint32_t nan_bits = 0x7FC00000u;
+            mix_bytes(&nan_bits, sizeof(nan_bits));
+            return;
+        }
+        if (v == 0.0f) v = 0.0f;
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        mix_bytes(&bits, sizeof(bits));
+    };
+    auto mix_str = [&](std::string_view sv) noexcept {
+        mix_u64(static_cast<uint64_t>(sv.size()));
+        if (!sv.empty()) mix_bytes(sv.data(), sv.size());
+    };
+
+    mix_u8(initialized_ ? 1u : 0u);
+    if (!initialized_) {
+        return h;
+    }
+
+    mix_u64(static_cast<uint64_t>(sorted_coords_.size()));
+    for (const scene::GridCoord& coord : sorted_coords_) {
+        auto it = cells_.find(coord);
+        if (it == cells_.end()) continue;
+        const CellRuntime& cell = it->second;
+        mix_i32(coord.x);
+        mix_i32(coord.z);
+        mix_u8(static_cast<uint8_t>(cell.state));
+        mix_u8(cell.load_failed ? 1u : 0u);
+        mix_u8((cell.hlod_entity.is_valid() && world_ && world_->is_alive(cell.hlod_entity)) ? 1u : 0u);
+
+        struct OwnedKey {
+            uint64_t pid_hi = 0ULL;
+            uint64_t pid_lo = 0ULL;
+            std::string name;
+        };
+        std::vector<OwnedKey> keys;
+        if (world_) {
+            keys.reserve(cell.owned_entities.size());
+            for (ecs::Entity e : cell.owned_entities) {
+                if (!world_->is_alive(e)) continue;
+                OwnedKey k{};
+                if (const auto* pid = world_->get<ecs::PersistentIdComponent>(e)) {
+                    k.pid_hi = pid->hi;
+                    k.pid_lo = pid->lo;
+                }
+                if (const auto* nc = world_->get<ecs::NameComponent>(e)) {
+                    k.name = std::string(nc->view());
+                }
+                keys.push_back(std::move(k));
+            }
+            std::sort(keys.begin(), keys.end(), [](const OwnedKey& a, const OwnedKey& b) {
+                if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                return a.name < b.name;
+            });
+        }
+        mix_u64(static_cast<uint64_t>(keys.size()));
+        for (const OwnedKey& k : keys) {
+            mix_u64(k.pid_hi);
+            mix_u64(k.pid_lo);
+            mix_str(k.name);
+        }
+    }
+
+    // Note: transient host-pushed `sources_` (often updated in variable_update) are intentionally
+    // excluded so post-fixed-tick checkpoints match regardless of variable-rate source refreshes.
+
+    std::vector<const scene::StreamingVolume*> sorted_vols;
+    sorted_vols.reserve(dynamic_volumes_.size());
+    for (const scene::StreamingVolume& v : dynamic_volumes_) {
+        sorted_vols.push_back(&v);
+    }
+    std::sort(sorted_vols.begin(), sorted_vols.end(),
+              [](const scene::StreamingVolume* a, const scene::StreamingVolume* b) {
+                  return a->name < b->name;
+              });
+    mix_u64(static_cast<uint64_t>(sorted_vols.size()));
+    for (const scene::StreamingVolume* v : sorted_vols) {
+        mix_str(v->name);
+        mix_f32(v->bounds.min.x);
+        mix_f32(v->bounds.min.y);
+        mix_f32(v->bounds.min.z);
+        mix_f32(v->bounds.max.x);
+        mix_f32(v->bounds.max.y);
+        mix_f32(v->bounds.max.z);
+        mix_u8(v->always_loaded ? 1u : 0u);
+        mix_u8(v->enabled ? 1u : 0u);
+    }
+
+    return h;
+}
+
+Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
     STRATUM_PROFILE_CAT("WorldStreamer::update", "streaming");
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
     }
 
     stats_.commits_last_update = 0u;
-    ++update_frame_;
-    if (assets_) {
-        update_frame_ = std::max(update_frame_, assets_->residency_manager().current_frame());
-        assets_->set_residency_frame(update_frame_);
+    if (explicit_frame.has_value()) {
+        update_frame_ = *explicit_frame;
+        if (assets_) {
+            assets_->set_residency_frame(update_frame_);
+        }
+    } else {
+        ++update_frame_;
+        if (assets_) {
+            update_frame_ = std::max(update_frame_, assets_->residency_manager().current_frame());
+            assets_->set_residency_frame(update_frame_);
+        }
     }
 
     // 0. Prune finished retired (cancelled) jobs

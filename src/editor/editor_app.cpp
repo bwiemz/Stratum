@@ -759,10 +759,11 @@ Status EditorApp::enter_play_mode() {
 
     runtime_.physics().reset_accumulator();
     runtime_.physics().sync_from_ecs(runtime_.world());
-    runtime_.sim_session().reset_character_controllers_state();
+    runtime_.sim_session().reset_simulation_for_play();
+    if (runtime_.renderer().is_initialized()) {
+        runtime_.renderer().reset_particles();
+    }
     runtime_.sim_session().wire_ai_and_audio_callbacks();
-    runtime_.clock().reset();
-    runtime_.clock().set_paused(false);
     play_state_ = EditorPlayState::Playing;
     status_message_ = "Playing (isolated)";
     return {};
@@ -805,6 +806,7 @@ Status EditorApp::stop_play_mode() {
     cancel_active_gizmo_drag();
     inspector_active_widget_ = 0;
     inspector_merge_token_ = 0;
+    stop_play_replay();
 
     runtime_.clock().set_paused(true);
     runtime_.clock().reset_accumulator();
@@ -900,6 +902,146 @@ Status EditorApp::stop_play_mode() {
 
     status_message_ = "Stopped Play mode";
     return {};
+}
+
+void EditorApp::stop_play_replay() noexcept {
+    if (play_replay_recording_) {
+        play_replay_recorder_.finish();
+    }
+    runtime_.set_replay_recorder(nullptr);
+    runtime_.set_replay_player(nullptr);
+    play_replay_recording_ = false;
+    play_replay_playing_ = false;
+}
+
+Status EditorApp::start_play_replay_recording(uint32_t checkpoint_interval) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    stop_play_replay();
+    if (!is_in_play_mode()) {
+        if (auto st = enter_play_mode(); !st) {
+            return st;
+        }
+    }
+    if (auto st = runtime_.start_replay_recording(&play_replay_recorder_, checkpoint_interval); !st) {
+        status_message_ = "Replay record failed: " + st.error().message;
+        return st;
+    }
+    play_replay_recording_ = true;
+    status_message_ = "Recording replay";
+    return {};
+}
+
+Status EditorApp::stop_play_replay_recording(const std::filesystem::path& out_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    if (!play_replay_recording_) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No active Editor replay recording"));
+    }
+    play_replay_recorder_.finish();
+    runtime_.set_replay_recorder(nullptr);
+    play_replay_recording_ = false;
+    if (!out_path.empty()) {
+        if (auto st = play_replay_recorder_.save(out_path); !st) {
+            status_message_ = "Save replay failed: " + st.error().message;
+            return st;
+        }
+        play_replay_path_ = out_path;
+        status_message_ = "Saved replay";
+    } else {
+        status_message_ = "Stopped replay recording";
+    }
+    return {};
+}
+
+Status EditorApp::start_play_replay_playback(const std::filesystem::path& replay_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    runtime::ReplayPlayer staged;
+    if (auto st = staged.load(replay_path); !st) {
+        status_message_ = "Replay load failed: " + st.error().message;
+        return st;
+    }
+    play_replay_path_ = replay_path;
+    return start_play_replay_playback(staged.data());
+}
+
+Status EditorApp::start_play_replay_playback(runtime::ReplayData data) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    stop_play_replay();
+    if (is_in_play_mode()) {
+        if (auto st = stop_play_mode(); !st) {
+            return st;
+        }
+    }
+    if (auto st = enter_play_mode(); !st) {
+        return st;
+    }
+    runtime_.clock().set_fixed_dt(data.header.fixed_dt);
+    runtime_.set_rng_seed(data.header.seed);
+    play_replay_player_.set_replay(std::move(data));
+    if (auto st = runtime_.start_replay_playback(&play_replay_player_); !st) {
+        play_replay_player_.clear();
+        status_message_ = "Replay playback failed: " + st.error().message;
+        return st;
+    }
+    play_replay_playing_ = true;
+    status_message_ = "Playing replay";
+    return {};
+}
+
+Status EditorApp::resume_play_replay_from_save(const std::filesystem::path& save_path,
+                                               const std::filesystem::path& replay_path) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    stop_play_replay();
+    runtime::ReplayPlayer staged;
+    if (auto st = staged.load(replay_path); !st) {
+        status_message_ = "Replay load failed: " + st.error().message;
+        return st;
+    }
+    if (!is_in_play_mode()) {
+        if (auto st = enter_play_mode(); !st) {
+            return st;
+        }
+    }
+    if (auto lres = runtime_.load_from_slot(save_path); !lres) {
+        status_message_ = "Save load failed: " + lres.error().message;
+        return std::unexpected(lres.error());
+    }
+    if (auto hst = staged.validate_header(
+            runtime_.active_scene_hash(), runtime_.clock().fixed_dt(), runtime_.rng_seed()); !hst) {
+        status_message_ = "Replay header mismatch: " + hst.error().message;
+        return hst;
+    }
+    if (auto sst = staged.seek_for_resumed_session(
+            runtime_.clock().fixed_tick(), runtime_.compute_simulation_state_hash()); !sst) {
+        status_message_ = "Replay resume mismatch: " + sst.error().message;
+        return sst;
+    }
+    play_replay_player_ = std::move(staged);
+    play_replay_path_ = replay_path;
+    if (auto pst = runtime_.start_replay_playback(&play_replay_player_); !pst) {
+        play_replay_player_.clear();
+        status_message_ = "Replay resume playback failed: " + pst.error().message;
+        return pst;
+    }
+    play_replay_playing_ = true;
+    status_message_ = "Resumed replay from save";
+    return {};
+}
+
+Status EditorApp::verify_play_replay_complete(bool allow_empty_checkpoints) {
+    if (!initialized_ || !play_replay_playing_) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "No active Editor replay playback"));
+    }
+    return runtime_.verify_active_replay_complete(allow_empty_checkpoints);
 }
 
 Status EditorApp::save_scene(bool force) {
@@ -2045,6 +2187,27 @@ void EditorApp::build_toolbar_ui() {
         }
     }
     x += 60.0f;
+
+    // Deterministic Play-mode Replay recording & playback controls
+    if (ui_.button("tb_replay_rec", play_replay_recording_ ? "Rec*" : "Rec", x, 4.0f, 44.0f, 24.0f, play_replay_recording_)) {
+        if (play_replay_recording_) {
+            (void)stop_play_replay_recording();
+        } else {
+            (void)start_play_replay_recording(1u);
+        }
+    }
+    x += 48.0f;
+    if (ui_.button("tb_replay_play", "Replay", x, 4.0f, 56.0f, 24.0f, play_replay_playing_)) {
+        if (play_replay_playing_) {
+            stop_play_replay();
+            status_message_ = "Stopped replay playback";
+        } else if (!play_replay_recorder_.data().ticks.empty()) {
+            (void)start_play_replay_playback(play_replay_recorder_.data());
+        } else if (!play_replay_path_.empty()) {
+            (void)start_play_replay_playback(play_replay_path_);
+        }
+    }
+    x += 62.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -3886,6 +4049,11 @@ void EditorApp::shutdown() noexcept {
     if (runtime_.renderer().is_initialized()) {
         runtime_.renderer().set_overlay_callback(nullptr, nullptr);
     }
+
+    stop_play_replay();
+    play_replay_recorder_.clear();
+    play_replay_player_.clear();
+    play_replay_path_.clear();
 
     runtime_.assets().set_asset_database(nullptr);
     runtime_.shutdown();

@@ -412,13 +412,14 @@ void ReplicationServer::receive_packets(double now_sec, ITransport& transport) {
         }
     }
 
-    // Idle timeout cleanup
+    // Idle timeout cleanup (sorted canonically by client_id)
     NetworkVector<uint32_t> timed_out;
     for (const auto& [cid, session] : clients_) {
         if ((now_sec - session.last_heard_sec) >= static_cast<double>(config_.idle_timeout_sec)) {
             timed_out.push_back(cid);
         }
     }
+    std::sort(timed_out.begin(), timed_out.end());
     for (uint32_t cid : timed_out) {
         remove_client(cid);
     }
@@ -466,7 +467,7 @@ void ReplicationServer::send_snapshots(double now_sec,
 
             const size_t idx = world_states.size();
             world_states.push_back(state);
-            id_to_idx.emplace(net.net_id, idx);
+            (void)idx;
 
             interest_entities.push_back(InterestEntity{
                 net.net_id,
@@ -478,10 +479,30 @@ void ReplicationServer::send_snapshots(double now_sec,
             });
         });
 
+    // Sort world_states and interest_entities canonically by net_id for ECS chunk-order independence.
+    std::sort(world_states.begin(), world_states.end(),
+              [](const NetEntityState& a, const NetEntityState& b) { return a.net_id < b.net_id; });
+    std::sort(interest_entities.begin(), interest_entities.end(),
+              [](const InterestEntity& a, const InterestEntity& b) { return a.net_id < b.net_id; });
+    id_to_idx.reserve(world_states.size());
+    for (size_t i = 0u; i < world_states.size(); ++i) {
+        id_to_idx.emplace(world_states[i].net_id, i);
+    }
+
     interest_.rebuild(interest_entities);
 
+    NetworkVector<uint32_t> sorted_client_ids;
+    sorted_client_ids.reserve(clients_.size());
+    for (const auto& [cid, _] : clients_) {
+        sorted_client_ids.push_back(cid);
+    }
+    std::sort(sorted_client_ids.begin(), sorted_client_ids.end());
+
     std::vector<uint32_t> relevant_ids;
-    for (auto& [cid, client] : clients_) {
+    for (uint32_t cid : sorted_client_ids) {
+        auto client_it = clients_.find(cid);
+        if (client_it == clients_.end()) continue;
+        ClientSession& client = client_it->second;
         flush_reliable(client, now_sec, transport);
 
         const size_t max_payload = std::min(config_.mtu_bytes, kMaxPacketPayload);
@@ -523,6 +544,7 @@ void ReplicationServer::send_snapshots(double now_sec,
                     removed_ids.push_back(acked_id);
                 }
             }
+            std::sort(removed_ids.begin(), removed_ids.end());
         }
 
         // Enforce strict MTU budget across delta_entities + removed_ids
@@ -814,6 +836,10 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                         (void)nid;
                         full_states.push_back(st);
                     }
+                    std::sort(full_states.begin(), full_states.end(),
+                              [](const NetEntityState& a, const NetEntityState& b) {
+                                  return a.net_id < b.net_id;
+                              });
                 }
             }
 

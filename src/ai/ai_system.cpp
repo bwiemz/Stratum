@@ -5,6 +5,7 @@
 #include "stratum/core/memory.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_set>
 
@@ -14,6 +15,57 @@ namespace {
 
 uint64_t hash_u64(uint64_t seed, uint64_t v) noexcept {
     return hash_bytes(&v, sizeof(v), seed);
+}
+
+uint64_t hash_f32(uint64_t seed, float v) noexcept {
+    if (std::isnan(v)) {
+        const uint32_t nan_bits = 0x7FC00000u;
+        return hash_bytes(&nan_bits, sizeof(nan_bits), seed);
+    }
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    return hash_bytes(&bits, sizeof(bits), seed);
+}
+
+struct CanonicalEntityKey {
+    bool has_pid = false;
+    uint64_t pid_hi = 0ULL;
+    uint64_t pid_lo = 0ULL;
+    bool has_name = false;
+    std::string_view name{};
+    uint64_t packed = 0ULL;
+};
+
+CanonicalEntityKey make_canonical_entity_key(const ecs::World* world, ecs::Entity e) noexcept {
+    CanonicalEntityKey k{};
+    k.packed = e.packed();
+    if (world != nullptr && world->is_alive(e)) {
+        if (const auto* pid = world->get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+            k.has_pid = true;
+            k.pid_hi = pid->hi;
+            k.pid_lo = pid->lo;
+        }
+        if (const auto* nc = world->get<ecs::NameComponent>(e); nc && !nc->view().empty()) {
+            k.has_name = true;
+            k.name = nc->view();
+            if (!k.has_pid) {
+                k.has_pid = true;
+                derive_dynamic_persistent_id(nc->view(), k.pid_hi, k.pid_lo);
+            }
+        }
+    }
+    return k;
+}
+
+bool canonical_key_less(const CanonicalEntityKey& a, const CanonicalEntityKey& b) noexcept {
+    if (a.has_pid != b.has_pid) return a.has_pid;
+    if (a.has_pid) {
+        if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+        if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+    }
+    if (a.has_name != b.has_name) return a.has_name;
+    if (a.has_name && a.name != b.name) return a.name < b.name;
+    return a.packed < b.packed;
 }
 
 Vec3 derive_entity_forward(const ecs::World& world,
@@ -71,6 +123,8 @@ void AiSystem::shutdown() noexcept {
     on_emit_sound_ = nullptr;
     on_set_anim_param_ = nullptr;
     total_ticks_ = 0u;
+    rng_seed_ = 0ULL;
+    rng_state_ = 0xD1B54A32D192ED03ULL;
     release_tracked_bytes();
 }
 
@@ -309,16 +363,29 @@ void AiSystem::update(ecs::World& world,
                 targets.push_back(PerceivableTarget{e, Vec3(tf.position), 0.9f, tid, 1.0f});
             }
         });
-    std::sort(targets.begin(), targets.end(), [](const PerceivableTarget& a, const PerceivableTarget& b) {
-        return a.entity.packed() < b.entity.packed();
+    std::sort(targets.begin(), targets.end(), [&world](const PerceivableTarget& a, const PerceivableTarget& b) {
+        return canonical_key_less(make_canonical_entity_key(&world, a.entity),
+                                  make_canonical_entity_key(&world, b.entity));
     });
 
-    // 2. Build PerceptionAgentViews in deterministic Entity order & update facing
-    std::vector<PerceptionAgentView> agent_views;
-    agent_views.reserve(agents_.size());
-
+    // 2. Build PerceptionAgentViews in canonical persistent-ID/name order & update facing
+    std::vector<AiAgentRuntime*> sorted_agents;
+    sorted_agents.reserve(agents_.size());
     for (auto& [ek, agent] : agents_) {
         (void)ek;
+        sorted_agents.push_back(&agent);
+    }
+    std::sort(sorted_agents.begin(), sorted_agents.end(),
+              [&world](const AiAgentRuntime* a, const AiAgentRuntime* b) {
+                  return canonical_key_less(make_canonical_entity_key(&world, a->entity),
+                                            make_canonical_entity_key(&world, b->entity));
+              });
+
+    std::vector<PerceptionAgentView> agent_views;
+    agent_views.reserve(sorted_agents.size());
+
+    for (AiAgentRuntime* agent_ptr : sorted_agents) {
+        AiAgentRuntime& agent = *agent_ptr;
         if (!world.is_alive(agent.entity)) continue;
         const auto* comp = world.get<ecs::AiAgentComponent>(agent.entity);
         const auto* tf = world.get<ecs::TransformComponent>(agent.entity);
@@ -359,8 +426,8 @@ void AiSystem::update(ecs::World& world,
     perception_.update(agent_views, targets, physics, safe_dt);
 
     // 4. Sync Perception -> Blackboard, seed patrol waypoints if needed, and tick Behavior Trees
-    for (auto& [ek, agent] : agents_) {
-        (void)ek;
+    for (AiAgentRuntime* agent_ptr : sorted_agents) {
+        AiAgentRuntime& agent = *agent_ptr;
         if (!world.is_alive(agent.entity)) continue;
         const auto* comp = world.get<ecs::AiAgentComponent>(agent.entity);
         if (comp && !comp->enabled) continue;
@@ -406,6 +473,8 @@ void AiSystem::capture_agent_save_state(ecs::Entity entity,
     const auto* agent = get_agent(entity);
     if (!agent) return;
     io_state.bt_asset_id = agent->bt_asset_id;
+    io_state.has_facing = true;
+    io_state.facing = agent->facing.to_float3();
     agent->blackboard.to_save_entries(io_state.blackboard, to_id);
     agent->bt.capture_memory(io_state.bt_memory);
     perception_.capture_memories(entity, io_state.memories, to_id);
@@ -438,6 +507,13 @@ Status AiSystem::restore_agent_save_state(ecs::Entity entity,
     }
 
     AiAgentRuntime& agent = it->second;
+    if (state.has_facing) {
+        const Vec3 f(state.facing);
+        const float fl2 = dot(f, f);
+        if (std::isfinite(fl2) && fl2 > 1e-8f) {
+            agent.facing = (std::abs(fl2 - 1.0f) > 1e-3f) ? (f * (1.0f / std::sqrt(fl2))) : f;
+        }
+    }
     agent.blackboard.from_save_entries(state.blackboard, from_id);
     if (agent.bt.is_valid()) {
         agent.bt.restore_memory(state.bt_memory);
@@ -468,15 +544,60 @@ size_t AiSystem::alerted_agent_count() const noexcept {
     return count;
 }
 
-uint64_t AiSystem::compute_state_hash() const noexcept {
+uint64_t AiSystem::compute_state_hash(const ecs::World* world) const noexcept {
     uint64_t h = kFnv1a64OffsetBasis;
+    h = hash_u64(h, rng_seed_);
+    h = hash_u64(h, rng_state_);
     h = hash_u64(h, static_cast<uint64_t>(agents_.size()));
-    for (const auto& [ek, agent] : agents_) {
-        h = hash_u64(h, ek);
-        h = hash_u64(h, agent.blackboard.compute_hash());
-        h = hash_u64(h, agent.bt.compute_state_hash());
+
+    struct AgentHashItem {
+        CanonicalEntityKey key{};
+        const AiAgentRuntime* agent = nullptr;
+    };
+    std::vector<AgentHashItem> items;
+    try {
+        items.reserve(agents_.size());
+        for (const auto& [ek, agent] : agents_) {
+            (void)ek;
+            items.push_back(AgentHashItem{make_canonical_entity_key(world, agent.entity), &agent});
+        }
+        std::sort(items.begin(), items.end(),
+                  [](const AgentHashItem& a, const AgentHashItem& b) noexcept {
+                      return canonical_key_less(a.key, b.key);
+                  });
+    } catch (...) {
+        for (const auto& [ek, agent] : agents_) {
+            h = hash_u64(h, ek);
+            h = hash_f32(h, agent.facing.x);
+            h = hash_f32(h, agent.facing.y);
+            h = hash_f32(h, agent.facing.z);
+            h = hash_u64(h, agent.blackboard.compute_hash(world));
+            h = hash_u64(h, agent.bt.compute_state_hash());
+        }
+        h = hash_u64(h, perception_.compute_state_hash(world));
+        return (h == 0u) ? 1u : h;
     }
-    h = hash_u64(h, perception_.compute_state_hash());
+
+    for (const AgentHashItem& item : items) {
+        if (item.key.has_pid) {
+            h = hash_u64(h, 1ULL);
+            h = hash_u64(h, item.key.pid_hi);
+            h = hash_u64(h, item.key.pid_lo);
+        } else if (item.key.has_name) {
+            h = hash_u64(h, 2ULL);
+            h = hash_u64(h, static_cast<uint64_t>(item.key.name.size()));
+            h = hash_bytes(item.key.name.data(), item.key.name.size(), h);
+        } else {
+            h = hash_u64(h, 3ULL);
+            h = hash_u64(h, item.key.packed);
+        }
+        h = hash_f32(h, item.agent->facing.x);
+        h = hash_f32(h, item.agent->facing.y);
+        h = hash_f32(h, item.agent->facing.z);
+        h = hash_u64(h, item.agent->blackboard.compute_hash(world));
+        h = hash_u64(h, item.agent->bt.compute_state_hash());
+    }
+    h = hash_u64(h, perception_.compute_state_hash(world));
     return (h == 0u) ? 1u : h;
 }
 

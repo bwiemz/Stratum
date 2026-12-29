@@ -57,7 +57,9 @@ public:
                                         Vec3 position = Vec3::zero(),
                                         Vec3 velocity = Vec3::zero(),
                                         float min_distance = 1.0f,
-                                        float max_distance = 50.0f);
+                                        float max_distance = 50.0f,
+                                        bool emit_stimulus = true,
+                                        double start_playhead_frame = 0.0);
 
     [[nodiscard]] Result<VoiceHandle> play_stream(const std::filesystem::path& wav_path,
                                                   float volume = 1.0f,
@@ -67,7 +69,8 @@ public:
                                                   Vec3 position = Vec3::zero(),
                                                   Vec3 velocity = Vec3::zero(),
                                                   float min_distance = 1.0f,
-                                                  float max_distance = 50.0f);
+                                                  float max_distance = 50.0f,
+                                                  bool emit_stimulus = true);
 
     void stop_voice(VoiceHandle handle);
     void set_voice_pose(VoiceHandle handle, Vec3 position, Vec3 velocity = Vec3::zero());
@@ -75,6 +78,26 @@ public:
     void set_listener_pose(const AudioPose& pose, float gain = 1.0f);
     void set_master_volume(float volume);
     [[nodiscard]] bool is_voice_active(VoiceHandle handle) const noexcept;
+
+    // Decouples ECS voice completion & playhead progression from OS hardware audio callback jitter.
+    void set_deterministic_mode(bool enable) noexcept { deterministic_mode_ = enable; }
+    [[nodiscard]] bool is_deterministic_mode() const noexcept { return deterministic_mode_; }
+    [[nodiscard]] bool has_active_logical_voices() const noexcept { return !logical_voices_.empty(); }
+
+    // Stops and clears all ECS-bound voices & logical cursors (used before lossless save restore).
+    void clear_ecs_voices();
+
+    // Lossless ECS voice cursor capture & stimulus-free restoration for save-load-mid-replay.
+    void capture_entity_audio_state(ecs::Entity e,
+                                    double& out_playhead_frame,
+                                    bool& out_logical_active) const noexcept;
+    void restore_entity_audio_state(ecs::World& world,
+                                    ecs::Entity e,
+                                    double playhead_frame,
+                                    bool logical_active);
+
+    // Deterministic 64-bit FNV-1a state hash across active ECS audio voice states.
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
 
     // ECS synchronization + main-thread streaming prefetch
     void update(ecs::World& world, float dt);
@@ -107,6 +130,18 @@ private:
         Vec3 last_pos{0.0f, 0.0f, 0.0f};
     };
 
+    struct LogicalVoiceState {
+        ClipId clip_id = 0u;
+        bool streamed = false;
+        double playhead_frame = 0.0;
+        uint64_t duration_frames = 0u;
+        bool looping = false;
+        bool logical_active = false;
+        float volume = 1.0f;
+        float pitch = 1.0f;
+        bool spatial = true;
+    };
+
     void cleanup_finished_streams() noexcept;
 
     AudioMixer mixer_;
@@ -114,6 +149,7 @@ private:
     bool initialized_ = false;
     bool headless_ = false;
     bool hardware_active_ = false;
+    bool deterministic_mode_ = false;
     uint32_t sample_rate_ = kCanonicalSampleRate;
 
     std::unordered_map<ClipId, AudioClip> clips_;
@@ -122,6 +158,7 @@ private:
     std::vector<StreamVoiceEntry> active_streams_;
     std::unordered_map<uint64_t, Vec3> prev_entity_positions_;
     std::unordered_map<uint64_t, VoiceHandle> ecs_voices_;
+    std::unordered_map<uint64_t, LogicalVoiceState> logical_voices_;
     SoundStimulusCallback on_sound_stimulus_;
 };
 

@@ -74,23 +74,13 @@ struct SimulationSessionConfig {
     std::vector<std::filesystem::path> plugin_paths;
 };
 
-// Explicit deterministic per-step drive applied inside the fixed-step simulation loop
-// (used identically by MCP runtime.step, Editor Play, and Standalone parity harnesses).
-struct SimulationEntityDrive {
-    std::string entity;
-    bool has_move_vel = false;
-    Float3 move_vel{0.0f, 0.0f, 0.0f};
-    bool has_force = false;
-    Float3 force{0.0f, 0.0f, 0.0f};
-    bool has_impulse = false;
-    Float3 impulse{0.0f, 0.0f, 0.0f};
-};
-
 // Host hooks invoked from inside SimulationSession's single canonical stepping pipeline.
 struct SimulationStepCallbacks {
     void* plugin_host_ptr = nullptr;
     std::function<void(float step_dt)> on_fixed_update;
     std::function<void(float fixed_dt)> on_post_physics;
+    // Runs after fixed-tick replay checkpoint record/verify (safe for deterministic level transitions between substeps).
+    std::function<Status(uint64_t tick)> on_after_fixed_tick;
     std::function<void(float raw_dt, float alpha)> on_variable_update;
     uint32_t ui_width = 0u;
     uint32_t ui_height = 0u;
@@ -248,6 +238,9 @@ public:
     void sync_world_cloth_meshes();
     void sync_character_controllers_from_ecs();
     void reset_character_controllers_state() noexcept;
+    void reset_simulation_for_play() noexcept;
+    void propagate_rng_seed_to_subsystems() noexcept;
+    [[nodiscard]] bool is_replay_deterministic_session() const noexcept;
 
     // --- Single Canonical Deterministic Stepping Pipeline ---
     // Advances fixed substeps according to `clock_.step(raw_dt)` and runs variable update.
@@ -271,15 +264,9 @@ public:
     }
 
     // --- Replay Recording, Validated Playback & Comprehensive State Hash ---
-    void set_replay_recorder(ReplayRecorder* recorder) noexcept { replay_recorder_ = recorder; }
+    void set_replay_recorder(ReplayRecorder* recorder) noexcept;
     [[nodiscard]] ReplayRecorder* replay_recorder() noexcept { return replay_recorder_; }
-    void set_replay_player(ReplayPlayer* player) noexcept {
-        replay_player_ = player;
-        if (player != nullptr) {
-            input_buffer_.clear();
-        }
-        replay_playback_active_ = false;
-    }
+    void set_replay_player(ReplayPlayer* player) noexcept;
     [[nodiscard]] ReplayPlayer* replay_player() noexcept { return replay_player_; }
 
     [[nodiscard]] uint64_t active_scene_hash() const noexcept { return active_scene_hash_; }
@@ -387,7 +374,7 @@ public:
         }
     }
     void set_auto_step_crowd(bool enable) noexcept { config_.auto_step_crowd = enable; }
-    void set_rng_seed(uint64_t seed) noexcept { rng_seed_ = seed; }
+    void set_rng_seed(uint64_t seed) noexcept;
     [[nodiscard]] uint64_t rng_seed() const noexcept { return rng_seed_; }
 
     [[nodiscard]] SimulationClock& clock() noexcept { return clock_; }
@@ -488,7 +475,6 @@ private:
     struct ActiveStepState {
         const SimulationStepCallbacks* cbs = nullptr;
         void* plugin_host = nullptr;
-        bool* impulses_applied = nullptr;
         std::optional<Error>* out_error = nullptr;
         SimulationStepStats* out_stats = nullptr;
         physics::BoneMatrixLookupFn cloth_bone_lookup;
@@ -501,9 +487,9 @@ private:
     [[nodiscard]] Status ensure_scheduler_synced();
     [[nodiscard]] std::unique_ptr<animation::AnimationSystemCpu> create_animation_system() const;
     [[nodiscard]] Status ensure_replay_playback_validated();
+    void sync_deterministic_audio_mode() noexcept;
     void execute_fixed_substep(float fixed_dt,
                                uint32_t substep_index,
-                               bool& impulses_applied,
                                const SimulationStepCallbacks& cbs,
                                std::optional<Error>& out_error,
                                SimulationStepStats& out_stats);

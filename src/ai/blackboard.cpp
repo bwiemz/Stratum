@@ -291,7 +291,7 @@ void Blackboard::clear_all_dirty() noexcept {
     }
 }
 
-uint64_t Blackboard::compute_hash() const noexcept {
+uint64_t Blackboard::compute_hash(const ecs::World* world) const noexcept {
     uint64_t h = kFnv1a64OffsetBasis;
     h = hash_u64(h, static_cast<uint64_t>(entries_.size()));
     for (const auto& [k, e] : entries_) {
@@ -316,9 +316,32 @@ uint64_t Blackboard::compute_hash() const noexcept {
                 h = hash_f32(h, v.z);
                 break;
             }
-            case BlackboardValueType::Entity:
-                h = hash_u64(h, std::get<ecs::Entity>(e.value.data).packed());
+            case BlackboardValueType::Entity: {
+                const ecs::Entity ent = std::get<ecs::Entity>(e.value.data);
+                if (!ent.is_valid()) {
+                    h = hash_u64(h, 0ULL);
+                } else if (world != nullptr && world->is_alive(ent)) {
+                    if (const auto* pid = world->get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                        h = hash_u64(h, 1ULL);
+                        h = hash_u64(h, pid->hi);
+                        h = hash_u64(h, pid->lo);
+                    } else if (const auto* nc = world->get<ecs::NameComponent>(ent); nc && !nc->view().empty()) {
+                        uint64_t dhi = 0ULL;
+                        uint64_t dlo = 0ULL;
+                        derive_dynamic_persistent_id(nc->view(), dhi, dlo);
+                        h = hash_u64(h, 1ULL);
+                        h = hash_u64(h, dhi);
+                        h = hash_u64(h, dlo);
+                    } else {
+                        h = hash_u64(h, 3ULL);
+                        h = hash_u64(h, ent.packed());
+                    }
+                } else {
+                    h = hash_u64(h, 3ULL);
+                    h = hash_u64(h, ent.packed());
+                }
                 break;
+            }
             case BlackboardValueType::String:
                 h = hash_str(h, std::get<std::string>(e.value.data));
                 break;

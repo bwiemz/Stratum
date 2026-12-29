@@ -118,6 +118,8 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --playback-replay <path>    Play back & strictly verify recorded .streplay trace\n"
         "  --replay-in <path>          Alias for --playback-replay <path>\n"
         "  --verify-replay             Require complete replay verification (default on playback)\n"
+        "  --fixed-dt <sec>            Fixed simulation timestep in seconds (default 1/60 or replay header)\n"
+        "  --seed <u64>                Deterministic RNG seed (default 0)\n"
         "  --plugin <path>             Load a Stratum plugin shared library (repeatable)\n"
         "  --no-auto-plugins           Disable automatic sibling bundle plugin discovery\n"
         "  -h, --help                  Show this help message\n",
@@ -313,6 +315,10 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
     bool verify_replay = false;
+    bool fixed_dt_specified = false;
+    double fixed_dt = stratum::runtime::SimulationClock::kDefaultFixedDt;
+    bool seed_specified = false;
+    uint64_t rng_seed = 0ULL;
     bool no_auto_plugins = false;
     std::vector<std::filesystem::path> plugin_paths = global_plugins;
 
@@ -355,6 +361,30 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             playback_replay_path = v;
         } else if (arg == "--verify-replay") {
             verify_replay = true;
+        } else if (arg == "--fixed-dt") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            char* endp = nullptr;
+            const double parsed = std::strtod(v, &endp);
+            if (endp == v || *endp != '\0' || !std::isfinite(parsed) ||
+                parsed < stratum::runtime::SimulationClock::kMinFixedDt ||
+                parsed > stratum::runtime::SimulationClock::kMaxFixedDt) {
+                std::fprintf(stderr, "Invalid --fixed-dt value\n");
+                return 2;
+            }
+            fixed_dt = parsed;
+            fixed_dt_specified = true;
+        } else if (arg == "--seed") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            char* endp = nullptr;
+            const unsigned long long parsed = std::strtoull(v, &endp, 0);
+            if (endp == v || *endp != '\0') {
+                std::fprintf(stderr, "Invalid --seed value\n");
+                return 2;
+            }
+            rng_seed = static_cast<uint64_t>(parsed);
+            seed_specified = true;
         } else if (arg == "--width") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, width) || width == 0) {
@@ -416,6 +446,17 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                          playback_replay_path.string().c_str(), st.error().message.c_str());
             return 1;
         }
+        if (!fixed_dt_specified) {
+            const double rep_dt = replay_player.data().header.fixed_dt;
+            if (std::isfinite(rep_dt) &&
+                rep_dt >= stratum::runtime::SimulationClock::kMinFixedDt &&
+                rep_dt <= stratum::runtime::SimulationClock::kMaxFixedDt) {
+                fixed_dt = rep_dt;
+            }
+        }
+        if (!seed_specified) {
+            rng_seed = replay_player.data().header.seed;
+        }
     }
 
     if (headless && !frames_specified) {
@@ -455,6 +496,8 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         scfg.enable_audio = false;
         scfg.enable_animation = true;
         scfg.enable_scripts = true;
+        scfg.clock.fixed_dt = fixed_dt;
+        scfg.rng_seed = rng_seed;
         scfg.scene_path = scene_path;
         scfg.plugin_paths = plugin_paths;
 
@@ -494,11 +537,11 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         scene_name = sim.scene_doc().name;
         entity_count = static_cast<uint32_t>(sim.entity_map().entities.size());
         const uint32_t target_frames = has_frame_limit ? frames : 60u;
-        constexpr float kFixedDt = 1.0f / 60.0f;
+        const float step_dt = sim.clock().fixed_dt_f32();
 
         const auto loop_start = std::chrono::steady_clock::now();
         for (uint32_t f = 0u; f < target_frames; ++f) {
-            if (auto sres = sim.step_frame_simulation(kFixedDt); !sres) {
+            if (auto sres = sim.step_frame_simulation(step_dt); !sres) {
                 std::fprintf(stderr, "Simulation step failed: %s\n", sres.error().message.c_str());
                 exit_code = 1;
                 break;
@@ -569,6 +612,8 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         cfg.enable_animation = true;
         cfg.enable_scripts = true;
         cfg.quit_on_escape = true;
+        cfg.clock.fixed_dt = fixed_dt;
+        cfg.rng_seed = rng_seed;
         cfg.max_frames = has_frame_limit ? frames : 0u;
         cfg.scene_path = scene_path;
         cfg.plugin_paths = plugin_paths;

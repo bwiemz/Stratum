@@ -452,6 +452,73 @@ void AnimationStateMachine::step_advanced(float dt,
     }
 }
 
+AnimationStateMachine::StateSnapshot AnimationStateMachine::capture_snapshot() const {
+    StateSnapshot snap{};
+    snap.current_state = current_state_;
+    snap.current_time = current_time_;
+    snap.in_transition = in_transition_;
+    snap.next_state = next_state_;
+    snap.next_time = next_time_;
+    snap.transition_duration = transition_duration_;
+    snap.transition_elapsed = transition_elapsed_;
+    snap.params.reserve(params_.size());
+    for (const auto& [name, val] : params_) {
+        snap.params.push_back(ParamSnapshot{
+            name, val.type, val.bool_val, val.float_val, val.trigger_pending
+        });
+    }
+    std::sort(snap.params.begin(), snap.params.end(),
+              [](const ParamSnapshot& a, const ParamSnapshot& b) noexcept { return a.name < b.name; });
+    return snap;
+}
+
+void AnimationStateMachine::restore_snapshot(const StateSnapshot& snap) {
+    current_state_ = (!states_.empty() && snap.current_state < states_.size()) ? snap.current_state : 0u;
+    current_time_ = std::isfinite(snap.current_time) ? snap.current_time : 0.0f;
+    in_transition_ = snap.in_transition && (!states_.empty() && snap.next_state < states_.size());
+    next_state_ = (!states_.empty() && snap.next_state < states_.size()) ? snap.next_state : 0u;
+    next_time_ = std::isfinite(snap.next_time) ? snap.next_time : 0.0f;
+    transition_duration_ = std::isfinite(snap.transition_duration) ? std::max(0.0f, snap.transition_duration) : 0.0f;
+    transition_elapsed_ = std::isfinite(snap.transition_elapsed) ? std::max(0.0f, snap.transition_elapsed) : 0.0f;
+    params_.clear();
+    for (const ParamSnapshot& ps : snap.params) {
+        AnimParamValue val{};
+        val.type = ps.type;
+        val.bool_val = ps.bool_val;
+        val.float_val = std::isfinite(ps.float_val) ? ps.float_val : 0.0f;
+        val.trigger_pending = ps.trigger_pending;
+        params_[ps.name] = val;
+    }
+}
+
+void AnimationStateMachine::evaluate_current_pose(const Skeleton& skel,
+                                                  std::span<const AnimationClip> clips,
+                                                  std::span<PoseTrs> out_pose,
+                                                  std::span<float> out_morph_weights) noexcept {
+    if (states_.empty() || current_state_ >= states_.size()) {
+        skel.fill_rest_pose(out_pose);
+        return;
+    }
+    if (in_transition_ && next_state_ < states_.size()) {
+        const size_t n = out_pose.size();
+        scratch_a_.resize(n);
+        scratch_b_.resize(n);
+        std::vector<float> morph_a(out_morph_weights.size(), 0.0f);
+        std::vector<float> morph_b(out_morph_weights.size(), 0.0f);
+        sample_state_pose(current_state_, current_time_, &skel, clips,
+                          std::span<PoseTrs>(scratch_a_.data(), n), morph_a);
+        sample_state_pose(next_state_, next_time_, &skel, clips,
+                          std::span<PoseTrs>(scratch_b_.data(), n), morph_b);
+        const float alpha = transition_alpha();
+        blend_poses(scratch_a_, scratch_b_, alpha, out_pose);
+        for (size_t mi = 0u; mi < out_morph_weights.size(); ++mi) {
+            out_morph_weights[mi] = morph_a[mi] + (morph_b[mi] - morph_a[mi]) * alpha;
+        }
+    } else {
+        sample_state_pose(current_state_, current_time_, &skel, clips, out_pose, out_morph_weights);
+    }
+}
+
 uint64_t AnimationStateMachine::compute_state_hash() const noexcept {
     constexpr uint64_t kFnvPrime = 1099511628211ULL;
     auto mix_u8 = [](uint64_t& h, uint8_t v) noexcept {

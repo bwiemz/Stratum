@@ -1,5 +1,6 @@
 #include "stratum/scripting/script_system.hpp"
 
+#include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
 
 #include <algorithm>
@@ -935,6 +936,30 @@ void ScriptSystem::update(ecs::World& world,
         }
     });
 
+    // Sort active scripts canonically by persistent identity (PersistentId -> Name -> Entity)
+    // so execution and custom-event delivery are invariant to ECS archetype chunk swap-back.
+    std::sort(update_scratch_.begin(), update_scratch_.end(),
+              [&](const PendingUpdateItem& a, const PendingUpdateItem& b) noexcept {
+                  const auto* pa = world.get<ecs::PersistentIdComponent>(a.entity);
+                  const auto* pb = world.get<ecs::PersistentIdComponent>(b.entity);
+                  const bool a_pid = (pa != nullptr && pa->is_valid());
+                  const bool b_pid = (pb != nullptr && pb->is_valid());
+                  if (a_pid != b_pid) return a_pid;
+                  if (a_pid) {
+                      if (pa->hi != pb->hi) return pa->hi < pb->hi;
+                      if (pa->lo != pb->lo) return pa->lo < pb->lo;
+                  }
+                  const auto* na = world.get<ecs::NameComponent>(a.entity);
+                  const auto* nb = world.get<ecs::NameComponent>(b.entity);
+                  const bool a_nm = (na != nullptr && !na->view().empty());
+                  const bool b_nm = (nb != nullptr && !nb->view().empty());
+                  if (a_nm != b_nm) return a_nm;
+                  if (a_nm && na->view() != nb->view()) return na->view() < nb->view();
+                  if (a.entity.index != b.entity.index) return a.entity.index < b.entity.index;
+                  if (a.entity.generation != b.entity.generation) return a.entity.generation < b.entity.generation;
+                  return a.script_id < b.script_id;
+              });
+
     // 2. Execute each active script instance
     for (const PendingUpdateItem& item : update_scratch_) {
         if (!world.is_alive(item.entity)) {
@@ -1404,11 +1429,47 @@ Result<bool> ScriptSystem::capture_entity_script_state(const ecs::World& world,
             for (uint32_t r = 0; r < reg_count; ++r) {
                 out.vm_registers[r] = slot.vm_inst.regs[r];
             }
+            out.has_extended_vm_state = true;
+            out.entity_regs = slot.vm_inst.entity_regs;
+            out.string_regs = slot.vm_inst.string_regs;
+            out.dynamic_strings.clear();
+            out.dynamic_strings.reserve(ScriptVmInstance::kDynamicStringSlots);
+            for (const auto& ds : slot.vm_inst.dynamic_strings) {
+                out.dynamic_strings.emplace_back(ds.data());
+            }
+            out.last_event_entity = slot.vm_inst.last_event_entity;
+            out.last_event_float = slot.vm_inst.last_event_float;
+            out.last_event_str_idx = slot.vm_inst.last_event_str_idx;
+            out.paused_pc = slot.vm_inst.paused_pc;
+            out.paused_node_id = slot.vm_inst.paused_node_id;
+            out.is_paused = slot.vm_inst.is_paused;
         }
         return true;
     }
 
     return true;
+}
+
+std::vector<ScriptSystem::PendingCustomEventSnapshot>
+ScriptSystem::capture_pending_custom_events() const {
+    std::vector<PendingCustomEventSnapshot> out;
+    out.reserve(pending_custom_events_.size());
+    for (const QueuedCustomEvent& qe : pending_custom_events_) {
+        out.push_back(PendingCustomEventSnapshot{
+            qe.source_entity, qe.event_name, qe.value, qe.payload
+        });
+    }
+    return out;
+}
+
+void ScriptSystem::restore_pending_custom_events(std::span<const PendingCustomEventSnapshot> events) {
+    pending_custom_events_.clear();
+    pending_custom_events_.reserve(events.size());
+    for (const PendingCustomEventSnapshot& ev : events) {
+        pending_custom_events_.push_back(QueuedCustomEvent{
+            ev.source_entity, ev.event_name, ev.value, ev.payload
+        });
+    }
 }
 
 Status ScriptSystem::restore_entity_script_state(ecs::World& world,
@@ -1533,6 +1594,23 @@ Status ScriptSystem::restore_entity_script_state(ecs::World& world,
         }
     }
     slot.vm_inst.initialized = snap.vm_initialized;
+    if (snap.has_extended_vm_state) {
+        slot.vm_inst.entity_regs = snap.entity_regs;
+        slot.vm_inst.string_regs = snap.string_regs;
+        for (size_t di = 0u; di < ScriptVmInstance::kDynamicStringSlots; ++di) {
+            if (di < snap.dynamic_strings.size()) {
+                ScriptVmInstance::copy_into_slot(slot.vm_inst.dynamic_strings[di], snap.dynamic_strings[di]);
+            } else {
+                slot.vm_inst.dynamic_strings[di][0] = '\0';
+            }
+        }
+        slot.vm_inst.last_event_entity = snap.last_event_entity;
+        slot.vm_inst.last_event_float = std::isfinite(snap.last_event_float) ? snap.last_event_float : 0.0f;
+        slot.vm_inst.last_event_str_idx = snap.last_event_str_idx;
+        slot.vm_inst.paused_pc = snap.paused_pc;
+        slot.vm_inst.paused_node_id = snap.paused_node_id;
+        slot.vm_inst.is_paused = snap.is_paused;
+    }
     return {};
 }
 
@@ -1569,6 +1647,34 @@ uint64_t ScriptSystem::compute_state_hash(const ecs::World* world) const noexcep
         if (!sv.empty()) {
             mix_bytes(h, sv.data(), sv.size());
         }
+    };
+    auto mix_entity_ref = [&](uint64_t& h, uint64_t packed) noexcept {
+        if (packed == STRATUM_SCRIPT_NULL_ENTITY) {
+            mix_u8(h, 0u);
+            return;
+        }
+        if (world != nullptr) {
+            const ecs::Entity ent = unpack_entity(packed);
+            if (world->is_alive(ent)) {
+                if (const auto* pid = world->get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                    mix_u8(h, 1u);
+                    mix_u64(h, pid->hi);
+                    mix_u64(h, pid->lo);
+                    return;
+                }
+                if (const auto* nc = world->get<ecs::NameComponent>(ent); nc && !nc->view().empty()) {
+                    uint64_t dhi = 0ULL;
+                    uint64_t dlo = 0ULL;
+                    derive_dynamic_persistent_id(nc->view(), dhi, dlo);
+                    mix_u8(h, 1u);
+                    mix_u64(h, dhi);
+                    mix_u64(h, dlo);
+                    return;
+                }
+            }
+        }
+        mix_u8(h, 3u);
+        mix_u64(h, packed);
     };
 
     uint64_t h = kFnv1a64OffsetBasis;
@@ -1646,7 +1752,7 @@ uint64_t ScriptSystem::compute_state_hash(const ecs::World* world) const noexcep
             mix_u8(h, inst.is_paused ? 1u : 0u);
             mix_u32(h, inst.paused_pc);
             mix_u32(h, inst.paused_node_id);
-            mix_u64(h, inst.last_event_entity);
+            mix_entity_ref(h, inst.last_event_entity);
             mix_f32(h, inst.last_event_float);
             mix_u32(h, inst.last_event_str_idx);
             if (prog != nullptr && inst.last_event_str_idx != UINT32_MAX) {
@@ -1673,7 +1779,7 @@ uint64_t ScriptSystem::compute_state_hash(const ecs::World* world) const noexcep
             }
 
             for (uint32_t er = 0u; er < ScriptVmInstance::kMaxEntityRegs; ++er) {
-                mix_u64(h, inst.entity_regs[er]);
+                mix_entity_ref(h, inst.entity_regs[er]);
             }
             for (uint32_t sr = 0u; sr < ScriptVmInstance::kMaxStringRegs; ++sr) {
                 const uint32_t sidx = inst.string_regs[sr];
@@ -1765,7 +1871,7 @@ uint64_t ScriptSystem::compute_state_hash(const ecs::World* world) const noexcep
         // 3. Pending queued custom Blueprint events
         mix_u64(h, static_cast<uint64_t>(pending_custom_events_.size()));
         for (const QueuedCustomEvent& qe : pending_custom_events_) {
-            mix_u64(h, qe.source_entity);
+            mix_entity_ref(h, qe.source_entity);
             mix_str(h, qe.event_name);
             mix_f32(h, qe.value);
             mix_str(h, qe.payload);

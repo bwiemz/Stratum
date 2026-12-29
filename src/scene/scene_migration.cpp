@@ -35,10 +35,6 @@ EntityId finalize_uuid_bits(uint64_t hi, uint64_t lo) noexcept {
     return EntityId{hi, lo};
 }
 
-uint64_t fnv1a_extend(uint64_t seed, std::string_view sv) noexcept {
-    return hash_bytes(sv.data(), sv.size(), seed);
-}
-
 uint64_t fnv1a_extend_u64(uint64_t seed, uint64_t v) noexcept {
     return hash_bytes(&v, sizeof(v), seed);
 }
@@ -146,18 +142,9 @@ EntityId EntityId::from_seed(uint64_t seed_hi, uint64_t seed_lo) noexcept {
 }
 
 EntityId EntityId::from_path(std::string_view domain, std::string_view path) noexcept {
-    uint64_t h1 = kFnv1a64OffsetBasis;
-    h1 = fnv1a_extend(h1, domain);
-    h1 = fnv1a_extend_u64(h1, 0x1F2E3D4C5B6A7988ULL);
-    h1 = fnv1a_extend(h1, path);
-
-    uint64_t h2 = 0x517CC1B727220A95ULL;
-    h2 = fnv1a_extend(h2, path);
-    h2 = fnv1a_extend_u64(h2, static_cast<uint64_t>(domain.size()));
-    h2 = fnv1a_extend(h2, domain);
-    h2 = fnv1a_extend_u64(h2, static_cast<uint64_t>(path.size()));
-
-    return from_seed(h1, h2);
+    EntityId out{};
+    derive_entity_id_from_path(domain, path, out.hi, out.lo);
+    return out;
 }
 
 EntityId EntityId::derive(EntityId parent_or_instance, EntityId local_id) noexcept {

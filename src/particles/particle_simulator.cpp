@@ -389,6 +389,8 @@ void ParticleSystemCpu::build_basis(Vec3 dir, Vec3& out_right, Vec3& out_up, Vec
 void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
     struct FoundEmitter {
         ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
         std::string name;
         ParticleEmitterDesc desc{};
         Mat4 world_mat{Mat4::identity()};
@@ -401,8 +403,15 @@ void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
         [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::ParticleEmitterComponent& pec) {
             FoundEmitter fe{};
             fe.entity = e;
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(e); pid && pid->is_valid()) {
+                fe.pid_hi = pid->hi;
+                fe.pid_lo = pid->lo;
+            }
             if (const auto* nc = world.get<ecs::NameComponent>(e)) {
                 fe.name = std::string(nc->view());
+                if (fe.pid_hi == 0ULL && fe.pid_lo == 0ULL && !fe.name.empty()) {
+                    derive_dynamic_persistent_id(fe.name, fe.pid_hi, fe.pid_lo);
+                }
             }
             fe.desc = ParticleEmitterDesc::from_component(pec);
             extract_world_transform(world, e, tf, fe.world_mat, fe.world_pos, fe.world_rot);
@@ -410,6 +419,13 @@ void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
         });
 
     std::sort(found.begin(), found.end(), [](const FoundEmitter& a, const FoundEmitter& b) {
+        const bool a_pid = (a.pid_hi != 0ULL || a.pid_lo != 0ULL);
+        const bool b_pid = (b.pid_hi != 0ULL || b.pid_lo != 0ULL);
+        if (a_pid != b_pid) return a_pid;
+        if (a_pid) {
+            if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+            if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+        }
         if (a.name != b.name) return a.name < b.name;
         return a.entity.packed() < b.entity.packed();
     });
@@ -446,6 +462,8 @@ void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
         if (!existing) {
             EmitterRuntime em{};
             em.entity = fe.entity;
+            em.pid_hi = fe.pid_hi;
+            em.pid_lo = fe.pid_lo;
             em.entity_name = fe.name;
             em.desc = fe.desc;
             em.world_matrix = fe.world_mat;
@@ -456,12 +474,19 @@ void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
             em.particles.resize(want_total);
             emitters_.push_back(std::move(em));
         } else {
+            existing->pid_hi = fe.pid_hi;
+            existing->pid_lo = fe.pid_lo;
             existing->entity_name = fe.name;
             existing->desc = fe.desc;
             existing->world_matrix = fe.world_mat;
             existing->world_pos = fe.world_pos;
             existing->world_rot = fe.world_rot;
-            if (existing->parent_cap != want_parents || existing->sub_slots != want_sub_slots) {
+            if (existing->parent_cap != want_parents ||
+                existing->sub_slots != want_sub_slots ||
+                existing->particles.size() != want_total ||
+                (want_parents > 0u && existing->ring_cursor >= want_parents) ||
+                (want_parents == 0u && existing->ring_cursor != 0u) ||
+                existing->alive_count > want_total) {
                 existing->parent_cap = want_parents;
                 existing->sub_slots = want_sub_slots;
                 existing->ring_cursor = 0u;
@@ -472,6 +497,13 @@ void ParticleSystemCpu::sync_from_ecs(const ecs::World& world) {
     }
 
     std::sort(emitters_.begin(), emitters_.end(), [](const EmitterRuntime& a, const EmitterRuntime& b) {
+        const bool a_pid = (a.pid_hi != 0ULL || a.pid_lo != 0ULL);
+        const bool b_pid = (b.pid_hi != 0ULL || b.pid_lo != 0ULL);
+        if (a_pid != b_pid) return a_pid;
+        if (a_pid) {
+            if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+            if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+        }
         if (a.entity_name != b.entity_name) return a.entity_name < b.entity_name;
         return a.entity.packed() < b.entity.packed();
     });
@@ -585,7 +617,11 @@ void ParticleSystemCpu::spawn_parent_particle(
     std::optional<Vec3> override_pos,
     ParticleVec<std::pair<std::string, PendingBurst>>& deferred_target_bursts) {
     const ParticleEmitterDesc& d = em.desc;
-    uint32_t rng = pcg_hash(d.seed ^ (spawn_ordinal * 0x9E3779B9u) ^ (slot * 1664525u + 1013904223u));
+    const uint32_t session_seed_mix = (session_rng_seed_ != 0ULL)
+        ? static_cast<uint32_t>((session_rng_seed_ ^ (session_rng_seed_ >> 32u)) * 0x9E3779B9ULL)
+        : 0u;
+    const uint32_t effective_seed = d.seed ^ session_seed_mix;
+    uint32_t rng = pcg_hash(effective_seed ^ (spawn_ordinal * 0x9E3779B9u) ^ (slot * 1664525u + 1013904223u));
 
     const Vec3 base_dir = safe_normalize(Vec3(d.emit_direction), Vec3(0.0f, 1.0f, 0.0f));
     Vec3 local_pos = Vec3::zero();
@@ -654,7 +690,7 @@ void ParticleSystemCpu::spawn_parent_particle(
     if (d.sub_emitter.trigger == SubEmitterTrigger::OnBirth) {
         if (d.sub_emitter.target_emitter_name.empty()) {
             spawn_inline_sub_particles(em, slot, spawn_pos,
-                                       d.seed ^ (spawn_ordinal * 0x85EBCA6Bu) ^ (em.tick_index * 17u));
+                                       effective_seed ^ (spawn_ordinal * 0x85EBCA6Bu) ^ (em.tick_index * 17u));
         } else {
             const Vec3 world_origin = (d.space == ParticleSpace::Local)
                 ? (em.world_matrix * Vec4(spawn_pos, 1.0f)).xyz()
@@ -675,6 +711,15 @@ void ParticleSystemCpu::step_emitter(
     ParticleVec<std::pair<std::string, PendingBurst>>& deferred_target_bursts) {
     const ParticleEmitterDesc& d = em.desc;
     const SubEmitterConfig& sub = d.sub_emitter;
+
+    const uint64_t required_slots =
+        static_cast<uint64_t>(em.parent_cap) * (1ULL + static_cast<uint64_t>(em.sub_slots));
+    if (em.parent_cap == 0u || required_slots > em.particles.size()) {
+        return;
+    }
+    if (em.ring_cursor >= em.parent_cap) {
+        em.ring_cursor %= em.parent_cap;
+    }
 
     // 1. Update ribbon trail (tracks entity world position even if spawn_rate == 0)
     if (d.enabled && d.ribbon.enabled) {
@@ -791,8 +836,11 @@ void ParticleSystemCpu::step_emitter(
 
             if (sub.trigger == SubEmitterTrigger::OnDeath && is_finite_vec3(death_pos)) {
                 if (sub.target_emitter_name.empty()) {
+                    const uint32_t session_seed_mix = (session_rng_seed_ != 0ULL)
+                        ? static_cast<uint32_t>((session_rng_seed_ ^ (session_rng_seed_ >> 32u)) * 0x9E3779B9ULL)
+                        : 0u;
                     spawn_inline_sub_particles(em, slot, death_pos,
-                                               d.seed ^ (slot * 0x27D4EB2Du) ^ (em.tick_index * 0x9E3779B9u));
+                                               (d.seed ^ session_seed_mix) ^ (slot * 0x27D4EB2Du) ^ (em.tick_index * 0x9E3779B9u));
                 } else {
                     const Vec3 world_origin = (d.space == ParticleSpace::Local)
                         ? (em.world_matrix * Vec4(death_pos, 1.0f)).xyz()
@@ -992,41 +1040,144 @@ ParticleSystemStats ParticleSystemCpu::stats() const noexcept {
     return s;
 }
 
-uint64_t ParticleSystemCpu::compute_state_hash() const noexcept {
+uint64_t ParticleSystemCpu::compute_state_hash(const ecs::World* world) const noexcept {
     uint64_t h = kFnv1a64OffsetBasis;
-    fnv_mix_u64(h, static_cast<uint64_t>(emitters_.size()));
-    for (const EmitterRuntime& em : emitters_) {
-        fnv_mix_u64(h, em.total_spawned);
-        fnv_mix_u64(h, em.sub_emits);
-        fnv_mix_u32(h, em.alive_count);
-        fnv_mix_u32(h, em.ring_cursor);
-        fnv_mix_u32(h, em.tick_index);
-        for (const GpuParticle& p : em.particles) {
-            fnv_mix_u8(h, p.is_alive() ? 1u : 0u);
-            if (p.is_alive()) {
-                fnv_mix_f32(h, p.pos_age.x);
-                fnv_mix_f32(h, p.pos_age.y);
-                fnv_mix_f32(h, p.pos_age.z);
-                fnv_mix_f32(h, p.pos_age.w);
-                fnv_mix_f32(h, p.vel_lifetime.x);
-                fnv_mix_f32(h, p.vel_lifetime.y);
-                fnv_mix_f32(h, p.vel_lifetime.z);
-                fnv_mix_f32(h, p.vel_lifetime.w);
-                fnv_mix_f32(h, p.color.x);
-                fnv_mix_f32(h, p.color.y);
-                fnv_mix_f32(h, p.color.z);
-                fnv_mix_f32(h, p.color.w);
-                fnv_mix_f32(h, p.size_rot_ang_flags.x);
-                fnv_mix_f32(h, p.size_rot_ang_flags.y);
+    auto mix_str = [&](std::string_view sv) noexcept {
+        fnv_mix_u64(h, static_cast<uint64_t>(sv.size()));
+        for (char c : sv) {
+            fnv_mix_u8(h, static_cast<uint8_t>(c));
+        }
+    };
+    auto mix_burst = [&](const PendingBurst& pb) noexcept {
+        fnv_mix_u32(h, pb.count);
+        fnv_mix_u8(h, pb.has_override_pos ? 1u : 0u);
+        if (pb.has_override_pos) {
+            fnv_mix_f32(h, pb.override_pos.x);
+            fnv_mix_f32(h, pb.override_pos.y);
+            fnv_mix_f32(h, pb.override_pos.z);
+        }
+    };
+
+    try {
+        struct EmitterOrder {
+            size_t idx = 0u;
+            uint64_t pid_hi = 0ULL;
+            uint64_t pid_lo = 0ULL;
+            std::string_view name;
+        };
+        std::vector<EmitterOrder> ordered;
+        ordered.reserve(emitters_.size());
+        for (size_t i = 0u; i < emitters_.size(); ++i) {
+            const EmitterRuntime& em = emitters_[i];
+            EmitterOrder eo{};
+            eo.idx = i;
+            eo.pid_hi = em.pid_hi;
+            eo.pid_lo = em.pid_lo;
+            eo.name = em.entity_name;
+            if (world != nullptr && em.entity.is_valid() && world->is_alive(em.entity)) {
+                if (const auto* pid = world->get<ecs::PersistentIdComponent>(em.entity); pid && pid->is_valid()) {
+                    eo.pid_hi = pid->hi;
+                    eo.pid_lo = pid->lo;
+                }
+                if (const auto* nc = world->get<ecs::NameComponent>(em.entity); nc && !nc->view().empty()) {
+                    eo.name = nc->view();
+                }
+            }
+            if (eo.pid_hi == 0ULL && eo.pid_lo == 0ULL && !eo.name.empty()) {
+                derive_dynamic_persistent_id(eo.name, eo.pid_hi, eo.pid_lo);
+            }
+            ordered.push_back(eo);
+        }
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const EmitterOrder& a, const EmitterOrder& b) noexcept {
+                      const bool a_pid = (a.pid_hi != 0ULL || a.pid_lo != 0ULL);
+                      const bool b_pid = (b.pid_hi != 0ULL || b.pid_lo != 0ULL);
+                      if (a_pid != b_pid) return a_pid;
+                      if (a_pid) {
+                          if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                          if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                      }
+                      if (a.name != b.name) return a.name < b.name;
+                      return a.idx < b.idx;
+                  });
+
+        fnv_mix_u64(h, session_rng_seed_);
+        fnv_mix_u64(h, static_cast<uint64_t>(ordered.size()));
+        for (const EmitterOrder& eo : ordered) {
+            const EmitterRuntime& em = emitters_[eo.idx];
+            const bool has_pid = (eo.pid_hi != 0ULL || eo.pid_lo != 0ULL);
+            fnv_mix_u8(h, has_pid ? 1u : 0u);
+            if (has_pid) {
+                fnv_mix_u64(h, eo.pid_hi);
+                fnv_mix_u64(h, eo.pid_lo);
+            } else {
+                mix_str(eo.name);
+            }
+            fnv_mix_u64(h, em.total_spawned);
+            fnv_mix_u64(h, em.sub_emits);
+            fnv_mix_u32(h, em.alive_count);
+            fnv_mix_u32(h, em.ring_cursor);
+            fnv_mix_u32(h, em.tick_index);
+            fnv_mix_f32(h, em.spawn_accum);
+            fnv_mix_f32(h, em.burst_timer);
+            fnv_mix_u8(h, em.initial_burst_done ? 1u : 0u);
+            fnv_mix_u32(h, static_cast<uint32_t>(em.pending_bursts.size()));
+            for (const PendingBurst& pb : em.pending_bursts) {
+                mix_burst(pb);
+            }
+            for (const GpuParticle& p : em.particles) {
+                fnv_mix_u8(h, p.is_alive() ? 1u : 0u);
+                if (p.is_alive()) {
+                    fnv_mix_f32(h, p.pos_age.x);
+                    fnv_mix_f32(h, p.pos_age.y);
+                    fnv_mix_f32(h, p.pos_age.z);
+                    fnv_mix_f32(h, p.pos_age.w);
+                    fnv_mix_f32(h, p.vel_lifetime.x);
+                    fnv_mix_f32(h, p.vel_lifetime.y);
+                    fnv_mix_f32(h, p.vel_lifetime.z);
+                    fnv_mix_f32(h, p.vel_lifetime.w);
+                    fnv_mix_f32(h, p.color.x);
+                    fnv_mix_f32(h, p.color.y);
+                    fnv_mix_f32(h, p.color.z);
+                    fnv_mix_f32(h, p.color.w);
+                    fnv_mix_f32(h, p.size_rot_ang_flags.x);
+                    fnv_mix_f32(h, p.size_rot_ang_flags.y);
+                    fnv_mix_f32(h, p.size_rot_ang_flags.z);
+                    fnv_mix_f32(h, p.size_rot_ang_flags.w);
+                }
+            }
+            fnv_mix_u32(h, em.ribbon.point_count());
+            for (const RibbonPoint& rp : em.ribbon.points()) {
+                fnv_mix_f32(h, rp.position.x);
+                fnv_mix_f32(h, rp.position.y);
+                fnv_mix_f32(h, rp.position.z);
+                fnv_mix_f32(h, rp.age);
+                fnv_mix_f32(h, rp.max_age);
             }
         }
-        fnv_mix_u32(h, em.ribbon.point_count());
-        for (const RibbonPoint& rp : em.ribbon.points()) {
-            fnv_mix_f32(h, rp.position.x);
-            fnv_mix_f32(h, rp.position.y);
-            fnv_mix_f32(h, rp.position.z);
-            fnv_mix_f32(h, rp.age);
+
+        fnv_mix_u32(h, static_cast<uint32_t>(pre_sync_entity_bursts_.size()));
+        for (const auto& [ent, pb] : pre_sync_entity_bursts_) {
+            if (world != nullptr && ent.is_valid() && world->is_alive(ent)) {
+                if (const auto* pid = world->get<ecs::PersistentIdComponent>(ent); pid && pid->is_valid()) {
+                    fnv_mix_u64(h, pid->hi);
+                    fnv_mix_u64(h, pid->lo);
+                } else if (const auto* nc = world->get<ecs::NameComponent>(ent)) {
+                    mix_str(nc->view());
+                } else {
+                    fnv_mix_u64(h, ent.packed());
+                }
+            } else {
+                fnv_mix_u64(h, ent.packed());
+            }
+            mix_burst(pb);
         }
+        fnv_mix_u32(h, static_cast<uint32_t>(pre_sync_name_bursts_.size()));
+        for (const auto& [nm, pb] : pre_sync_name_bursts_) {
+            mix_str(nm);
+            mix_burst(pb);
+        }
+    } catch (...) {
     }
     return h;
 }
@@ -1073,11 +1224,13 @@ ParticleSystemSnapshot ParticleSystemCpu::capture_snapshot(const ecs::World& wor
         snap.pre_sync_entity_bursts.push_back(std::move(sb));
     }
     snap.pre_sync_name_bursts = pre_sync_name_bursts_;
+    snap.session_rng_seed = session_rng_seed_;
     return snap;
 }
 
 void ParticleSystemCpu::restore_snapshot(const ParticleSystemSnapshot& snap, const ecs::World& world) {
     clear();
+    session_rng_seed_ = snap.session_rng_seed;
 
     auto resolve_entity = [&](ecs::Entity orig, uint64_t pid_hi, uint64_t pid_lo, std::string_view name) -> ecs::Entity {
         if (orig.is_valid() && world.is_alive(orig)) {
@@ -1117,7 +1270,44 @@ void ParticleSystemCpu::restore_snapshot(const ParticleSystemSnapshot& snap, con
     emitters_.reserve(snap.emitters.size());
     for (const auto& se : snap.emitters) {
         EmitterRuntime em = se.runtime;
+        em.pid_hi = se.pid_hi;
+        em.pid_lo = se.pid_lo;
         em.entity = resolve_entity(se.runtime.entity, se.pid_hi, se.pid_lo, se.runtime.entity_name);
+
+        // Defensively sanitize particle storage invariants against hostile/corrupt snapshots.
+        em.sub_slots = std::min(em.sub_slots, kMaxSubSlotsPerParent);
+        const uint64_t expected_slots =
+            static_cast<uint64_t>(em.parent_cap) * (1ULL + static_cast<uint64_t>(em.sub_slots));
+        if (em.parent_cap > kMaxParticlesPerEmitter ||
+            expected_slots != static_cast<uint64_t>(em.particles.size())) {
+            const uint32_t stride = 1u + em.sub_slots;
+            const uint32_t safe_parents = std::min<uint32_t>(
+                static_cast<uint32_t>(em.particles.size() / stride), kMaxParticlesPerEmitter);
+            em.parent_cap = safe_parents;
+            em.particles.resize(static_cast<size_t>(safe_parents) * stride);
+        }
+        em.ring_cursor = (em.parent_cap > 0u) ? (em.ring_cursor % em.parent_cap) : 0u;
+        em.alive_count = std::min<uint32_t>(em.alive_count, static_cast<uint32_t>(em.particles.size()));
+
+        // Sync descriptor, transform, and canonical identity from ECS without wiping restored particles.
+        if (em.entity.is_valid() && world.is_alive(em.entity)) {
+            if (const auto* pec = world.get<ecs::ParticleEmitterComponent>(em.entity)) {
+                em.desc = ParticleEmitterDesc::from_component(*pec);
+            }
+            if (const auto* tf = world.get<ecs::TransformComponent>(em.entity)) {
+                extract_world_transform(world, em.entity, *tf, em.world_matrix, em.world_pos, em.world_rot);
+            }
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(em.entity); pid && pid->is_valid()) {
+                em.pid_hi = pid->hi;
+                em.pid_lo = pid->lo;
+            }
+            if (const auto* nc = world.get<ecs::NameComponent>(em.entity); nc && !nc->view().empty()) {
+                em.entity_name = std::string(nc->view());
+            }
+        }
+        if (em.pid_hi == 0ULL && em.pid_lo == 0ULL && !em.entity_name.empty()) {
+            derive_dynamic_persistent_id(em.entity_name, em.pid_hi, em.pid_lo);
+        }
         emitters_.push_back(std::move(em));
     }
     pre_sync_entity_bursts_.reserve(snap.pre_sync_entity_bursts.size());

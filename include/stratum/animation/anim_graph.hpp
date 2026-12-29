@@ -312,21 +312,21 @@ struct CompiledAnimGraph {
     uint32_t transition_count = 0u;
 };
 
-// Snapshot of AnimGraphInstance runtime state for deterministic save/restore (Rank 19)
+// Snapshot of AnimGraphInstance runtime state for deterministic save/restore (Rank 19 / Rank 2)
 struct AnimGraphRuntimeSnapshot {
     uint32_t current_state = 0u;
     uint32_t next_state = 0u;
     bool in_transition = false;
-    float current_time_sec = 0.0f;
-    float current_phase = 0.0f;
-    float next_time_sec = 0.0f;
-    float next_phase = 0.0f;
-    float transition_elapsed = 0.0f;
-    float transition_duration = 0.0f;
+    double current_time_sec = 0.0;
+    double current_phase = 0.0;
+    double next_time_sec = 0.0;
+    double next_phase = 0.0;
+    double transition_elapsed = 0.0;
+    double transition_duration = 0.0;
 
     struct LayerSnap {
-        float time_sec = 0.0f;
-        float phase = 0.0f;
+        double time_sec = 0.0;
+        double phase = 0.0;
         float weight = 1.0f;
     };
     struct ParamSnap {
@@ -335,8 +335,20 @@ struct AnimGraphRuntimeSnapshot {
         bool bool_val = false;
         bool trigger_pending = false;
     };
+    struct TwoBoneIkSnap {
+        Float3 target_pos{0.0f, 0.0f, 0.0f};
+        Float3 pole_target{0.0f, 0.0f, 1.0f};
+        bool has_pole_target = false;
+        float weight = 1.0f;
+    };
+    struct FabrikIkSnap {
+        Float3 target_pos{0.0f, 0.0f, 0.0f};
+        float weight = 1.0f;
+    };
     std::vector<LayerSnap> layers;
     std::vector<ParamSnap> params;
+    std::vector<TwoBoneIkSnap> two_bone_iks;
+    std::vector<FabrikIkSnap> fabrik_iks;
 };
 
 class AnimGraphInstance {

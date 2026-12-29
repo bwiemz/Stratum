@@ -226,7 +226,8 @@ Result<uint32_t> GpuAllocator::find_memory_type(uint32_t type_bits,
 
 Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
                                           VkMemoryPropertyFlags required_flags,
-                                          VkMemoryPropertyFlags preferred_flags) {
+                                          VkMemoryPropertyFlags preferred_flags,
+                                          bool is_optimal_image) {
     if (!vk_ || !device_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuAllocator not initialized"));
     }
@@ -239,10 +240,13 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     const VkDeviceSize align = std::max<VkDeviceSize>(reqs.alignment, 16ULL);
     const VkDeviceSize alloc_size = std::max<VkDeviceSize>(reqs.size, 1ULL);
 
-    // Search existing slabs of matching memory type
+    // Search existing slabs of matching memory type & resource tiling class.
+    // Linear buffers (including RT acceleration structures) and VK_IMAGE_TILING_OPTIMAL images
+    // MUST never share a VkDeviceMemory slab without bufferImageGranularity separation
+    // (Vulkan spec 12.6), or GPU image writes/compression metadata corrupt adjacent buffers!
     for (uint32_t si = 0; si < slabs_.size(); ++si) {
         Slab& slab = slabs_[si];
-        if (slab.memory_type_index != mem_type) {
+        if (slab.memory_type_index != mem_type || slab.optimal_image != is_optimal_image) {
             continue;
         }
         for (size_t ri = 0; ri < slab.free_ranges.size(); ++ri) {
@@ -282,10 +286,10 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
         }
     }
 
-    // Allocate a new slab: lean initial slab on first allocation for this type, larger slabs thereafter
+    // Allocate a new slab: lean initial slab on first allocation for this type/class, larger slabs thereafter
     bool has_type_slab = false;
     for (const Slab& s : slabs_) {
-        if (s.memory_type_index == mem_type) {
+        if (s.memory_type_index == mem_type && s.optimal_image == is_optimal_image) {
             has_type_slab = true;
             break;
         }
@@ -306,6 +310,7 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     slab.memory_type_index = mem_type;
     slab.heap_index = mem_props_.memoryTypes[mem_type].heapIndex;
     slab.host_visible = (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    slab.optimal_image = is_optimal_image;
     slab.mapped = raw_res->mapped;
 
     if (new_slab_size > alloc_size) {
@@ -1676,7 +1681,7 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
     VkMemoryRequirements reqs{};
     vk_.get_image_memory_requirements(device_, image, &reqs);
 
-    auto alloc_res = allocator_.alloc(reqs, mem_flags, mem_flags);
+    auto alloc_res = allocator_.alloc(reqs, mem_flags, mem_flags, /*is_optimal_image=*/true);
     if (!alloc_res) {
         vk_.destroy_image(device_, image, nullptr);
         return std::unexpected(alloc_res.error());

@@ -306,6 +306,7 @@ class AetherCpuRuntime;
 struct AetherCpuHooks {
     std::function<void(AetherCpuRuntime&)> on_scene_loaded;
     std::function<void(AetherCpuRuntime&, float)> on_fixed_update;
+    std::function<Status(AetherCpuRuntime&, uint64_t)> on_after_fixed_tick;
     std::function<void(AetherCpuRuntime&, float, float)> on_variable_update;
 };
 
@@ -437,6 +438,11 @@ public:
         if (hooks_.on_fixed_update) {
             cbs.on_fixed_update = [this](float fixed_dt) { hooks_.on_fixed_update(*this, fixed_dt); };
         }
+        if (hooks_.on_after_fixed_tick) {
+            cbs.on_after_fixed_tick = [this](uint64_t tick) -> Status {
+                return hooks_.on_after_fixed_tick(*this, tick);
+            };
+        }
         if (hooks_.on_variable_update) {
             cbs.on_variable_update = [this](float dt, float alpha) { hooks_.on_variable_update(*this, dt, alpha); };
         }
@@ -445,10 +451,6 @@ public:
         if (!sim_res) {
             if (profiling_frame) core::Profiler::end_frame();
             return std::unexpected(sim_res.error());
-        }
-
-        if (config_.enable_cloth_hair) {
-            sim_.sync_world_cloth_meshes();
         }
 
         if (config_.enable_renderer && sw_rhi_.is_initialized()) {
@@ -489,7 +491,12 @@ public:
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
     void set_crowd_manager(nav::CrowdManager* c) noexcept { sim_.set_crowd_manager(c); }
     void set_replay_recorder(runtime::ReplayRecorder* rec) noexcept { sim_.set_replay_recorder(rec); }
+    [[nodiscard]] runtime::ReplayRecorder* replay_recorder() noexcept { return sim_.replay_recorder(); }
     void set_replay_player(runtime::ReplayPlayer* pl) noexcept { sim_.set_replay_player(pl); }
+    [[nodiscard]] runtime::ReplayPlayer* replay_player() noexcept { return sim_.replay_player(); }
+    [[nodiscard]] uint64_t compute_simulation_state_hash() const noexcept {
+        return sim_.compute_simulation_state_hash();
+    }
     [[nodiscard]] Status start_replay_recording(runtime::ReplayRecorder* rec, uint32_t ckpt = 1u) {
         return sim_.start_replay_recording(rec, ckpt);
     }
@@ -1918,6 +1925,19 @@ int main(int argc, char** argv) {
             }
         };
 
+        std::function<bool()> pending_level2_transition;
+
+        hooks.on_after_fixed_tick = [&](ActiveRuntime&, uint64_t) -> Status {
+            if (portal_triggered && current_level == 1u && !opts.no_level2 && pending_level2_transition) {
+                portal_triggered = false;
+                if (!pending_level2_transition()) {
+                    return std::unexpected(make_error(
+                        ErrorCode::Internal, "Level 1 -> Level 2 transition failed"));
+                }
+            }
+            return {};
+        };
+
         hooks.on_variable_update = [&](ActiveRuntime& r, float, float) {
 #if !defined(STRATUM_NO_VULKAN)
             if (r.renderer().is_initialized()) {
@@ -1977,14 +1997,17 @@ int main(int argc, char** argv) {
                 runtime_error_msg = "Replay load failed: " + st.error().message;
                 core::log_error("AetherCitadel", "{}", runtime_error_msg);
                 runtime_ready = false;
-            } else if (auto pst = rt.start_replay_playback(&player); !pst) {
-                replay_ok = false;
-                runtime_error_msg = "Replay header validation failed: " + pst.error().message;
-                core::log_error("AetherCitadel", "{}", runtime_error_msg);
-                runtime_ready = false;
+            } else {
+                rt.clock().set_fixed_dt(player.data().header.fixed_dt);
+                if (auto pst = rt.start_replay_playback(&player); !pst) {
+                    replay_ok = false;
+                    runtime_error_msg = "Replay header validation failed: " + pst.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                    runtime_ready = false;
+                }
             }
         } else if (runtime_ready && !opts.replay_out_path.empty()) {
-            if (auto st = rt.start_replay_recording(&recorder, 10u); !st) {
+            if (auto st = rt.start_replay_recording(&recorder, 1u); !st) {
                 runtime_error_msg = "Replay recording failed to start: " + st.error().message;
                 core::log_error("AetherCitadel", "{}", runtime_error_msg);
                 runtime_ready = false;
@@ -2020,11 +2043,22 @@ int main(int argc, char** argv) {
             }
             const uint64_t saved_tick = rt.clock().fixed_tick();
             const uint64_t saved_world_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
-            const uint64_t saved_ai_hash = rt.ai() ? rt.ai()->compute_state_hash() : 0ULL;
+            const uint64_t saved_full_hash = rt.compute_simulation_state_hash();
+            const uint64_t saved_ai_hash = rt.ai() ? rt.ai()->compute_state_hash(&rt.world()) : 0ULL;
             const uint64_t saved_seq_hash = rt.sequence_player().compute_state_hash();
+            const physics::CharacterController::StateSnapshot saved_cc_snap = cc.capture_snapshot();
+            const std::unordered_set<std::string> saved_collected_relics = collected_relic_names;
             const uint32_t saved_relics = relics_collected;
             const int64_t saved_score = game_score;
+            const float saved_hero_hp = hero_hp;
+            const float saved_hero_energy = hero_energy;
+            const bool saved_ccd_hit = ccd_hit;
+            const bool saved_ccd_orb_fired = ccd_orb_fired;
+            const bool saved_portal_triggered = portal_triggered;
+            const bool saved_victory = victory;
             const float saved_plat_phase = platform_phase_sec;
+            const Vec3 saved_last_pos = last_pos;
+            const bool was_recording = (rt.replay_recorder() != nullptr && rt.replay_recorder()->is_recording());
             const scene::SaveCustomBag bag2 = make_custom_bag();
             if (auto w2 = rt.save_to_slot(slot_path, bag2, scene::SaveFormat::Binary, true); !w2) {
                 core::log_error("AetherCitadel", "Save #2 failed: {}", w2.error().message);
@@ -2042,6 +2076,15 @@ int main(int argc, char** argv) {
                 return false;
             }
 
+            // Detach active replay recorder/player during negative/fallback/mutation stress frames
+            // so synthetic mutation frames do not corrupt recorded ticks or playback cursor!
+            if (is_replaying) {
+                rt.set_replay_player(nullptr);
+            }
+            if (was_recording) {
+                rt.set_replay_recorder(nullptr);
+            }
+
             // 2. Corrupt primary save -> verify strict load_from_slot rejects without mutating world!
             std::vector<uint8_t> corrupt_bytes = valid_primary_bytes;
             corrupt_bytes[corrupt_bytes.size() - 3u] ^= 0xFFu;
@@ -2056,7 +2099,7 @@ int main(int argc, char** argv) {
                 core::log_error("AetherCitadel", "Corrupt save was not rejected with ParseError");
                 return false;
             }
-            if (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) != saved_world_hash) {
+            if (rt.compute_simulation_state_hash() != saved_full_hash) {
                 core::log_error("AetherCitadel", "Corrupt save rejection mutated live world");
                 return false;
             }
@@ -2078,18 +2121,18 @@ int main(int argc, char** argv) {
                 bad_seq.playback_rate = 1.0f;
                 bad_seq.playing = true;
                 fault_save.meta.active_sequence = std::move(bad_seq);
-                const uint64_t pre_part_hash = rt.particles().compute_state_hash();
+                const uint64_t pre_part_hash = rt.particles().compute_state_hash(&rt.world());
                 scene::SaveCustomBag fault_bag{};
                 auto fault_res = rt.apply_save_data(fault_save, &fault_bag);
                 if (fault_res.has_value()) {
                     core::log_error("AetherCitadel", "Fault-injected missing .stseq save was not rejected");
                     return false;
                 }
-                if (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) != saved_world_hash ||
+                if (rt.compute_simulation_state_hash() != saved_full_hash ||
                     rt.clock().fixed_tick() != saved_tick ||
-                    (rt.ai() && rt.ai()->compute_state_hash() != saved_ai_hash) ||
+                    (rt.ai() && rt.ai()->compute_state_hash(&rt.world()) != saved_ai_hash) ||
                     rt.sequence_player().compute_state_hash() != saved_seq_hash ||
-                    rt.particles().compute_state_hash() != pre_part_hash ||
+                    rt.particles().compute_state_hash(&rt.world()) != pre_part_hash ||
                     !fault_bag.empty()) {
                     core::log_error("AetherCitadel", "Fault-injected save mutated live world state");
                     return false;
@@ -2121,22 +2164,20 @@ int main(int argc, char** argv) {
                 return false;
             }
 
-            const bool ok =
-                (rt.clock().fixed_tick() == saved_tick) &&
-                (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) == saved_world_hash) &&
-                (!rt.ai() || rt.ai()->compute_state_hash() == saved_ai_hash) &&
-                (rt.sequence_player().compute_state_hash() == saved_seq_hash) &&
-                (restored_bag.get_int("relics") == static_cast<int64_t>(saved_relics)) &&
-                (restored_bag.get_int("score") == saved_score);
-
-            // Re-sync local cached controllers after reload
+            // Restore local AetherCitadel game state & rebind sentinel_bindings to the restored CrowdManager
+            // (DO NOT call rebuild_nav_and_crowd, which would wipe the restored CrowdManager state!)
+            collected_relic_names = saved_collected_relics;
+            relics_collected = saved_relics;
+            game_score = saved_score;
+            hero_hp = saved_hero_hp;
+            hero_energy = saved_hero_energy;
+            ccd_hit = saved_ccd_hit;
+            ccd_orb_fired = saved_ccd_orb_fired;
+            portal_triggered = saved_portal_triggered;
+            victory = saved_victory;
             platform_phase_sec = saved_plat_phase;
-            if (player_ent.is_valid() && rt.world().is_alive(player_ent)) {
-                if (const auto* tf = rt.world().get<ecs::TransformComponent>(player_ent)) {
-                    last_pos = Vec3(tf->position);
-                    cc.set_position(last_pos);
-                }
-            }
+            last_pos = saved_last_pos;
+            cc.restore_snapshot(saved_cc_snap);
             if (opts.p3_all) {
                 hero_cape_ent = ecs::Entity::null();
                 hero_hair_ent = ecs::Entity::null();
@@ -2149,7 +2190,37 @@ int main(int argc, char** argv) {
                     else if (nm == "SanctumPortalPedestal") portal_pedestal_ent = e;
                 });
             }
-            rebuild_nav_and_crowd(rt);
+            sentinel_bindings.clear();
+            rt.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
+                [&](ecs::Entity ent, const ecs::TransformComponent& tf, const ecs::NavAgentComponent& nac) {
+                    if (!nac.enabled || nac.agent_handle == nav::kInvalidCrowdAgent) return;
+                    if (crowd.get_agent(nac.agent_handle) != nullptr) {
+                        sentinel_bindings.push_back(SentinelBinding{nac.agent_handle, ent, tf.position.y});
+                    }
+                });
+            update_hud_widgets(rt);
+
+            const uint64_t restored_full_hash = rt.compute_simulation_state_hash();
+            bool ok =
+                (rt.clock().fixed_tick() == saved_tick) &&
+                (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) == saved_world_hash) &&
+                (restored_full_hash == saved_full_hash) &&
+                (!rt.ai() || rt.ai()->compute_state_hash(&rt.world()) == saved_ai_hash) &&
+                (rt.sequence_player().compute_state_hash() == saved_seq_hash) &&
+                (restored_bag.get_int("relics") == static_cast<int64_t>(saved_relics)) &&
+                (restored_bag.get_int("score") == saved_score);
+
+            if (is_replaying) {
+                if (auto sst = player.seek_for_resumed_session(saved_tick, restored_full_hash); !sst) {
+                    core::log_error("AetherCitadel", "Replay resume seek failed: {}", sst.error().message);
+                    ok = false;
+                } else if (auto pst = rt.start_replay_playback(&player); !pst) {
+                    core::log_error("AetherCitadel", "Replay resume playback attach failed: {}", pst.error().message);
+                    ok = false;
+                }
+            } else if (was_recording) {
+                rt.set_replay_recorder(&recorder);
+            }
 
             if (using_temp) {
                 std::error_code ec;
@@ -2163,6 +2234,13 @@ int main(int argc, char** argv) {
             if (rt.ui_context() == nullptr) return false;
             const uint64_t tick_before = rt.clock().fixed_tick();
             const double sim_before = rt.clock().sim_time();
+            const ui::UiNodeId prev_focused = rt.ui().input_router().focused_node();
+            const bool prev_pause_visible =
+                rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->visible : false;
+            const float prev_pause_opacity =
+                rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->anim_opacity : 1.0f;
+            const runtime::FixedStepInputBuffer::StateSnapshot prev_input_buf =
+                rt.input_buffer().capture_snapshot();
 
             pause_menu_open = true;
             pause_resume_clicked = false;
@@ -2206,6 +2284,15 @@ int main(int argc, char** argv) {
             rt.input().inject_action(platform::ActionId::Jump, true); // Confirm -> Resume!
             if (auto st = rt.step_frame(1.0f / 60.0f); !st) return false;
             rt.input().inject_action(platform::ActionId::Jump, false);
+
+            // Restore pre-pause UI focus/overlay state and input buffer so replay checkpoints match bit-exact
+            if (auto* pp_restore = rt.ui().tree().get(pause_panel)) {
+                pp_restore->visible = prev_pause_visible;
+                pp_restore->anim_opacity = prev_pause_opacity;
+            }
+            rt.ui().input_router().set_focus(rt.ui().tree(), prev_focused);
+            rt.input().clear_all();
+            rt.input_buffer().restore_snapshot(prev_input_buf);
 
             return sim_frozen && tween_completed && moved_down && moved_up &&
                    pause_resume_clicked && !rt.clock().is_paused();
@@ -2362,6 +2449,7 @@ int main(int argc, char** argv) {
                 (runtime::compute_simulation_state_hash(rt.world(), rt.physics()) == l2_hash_before);
             return bad_reload_preserved;
         };
+        pending_level2_transition = transition_to_level2;
 
         // Main simulation loop
         const float frame_dt = 1.0f / static_cast<float>(opts.fps);
@@ -2400,19 +2488,32 @@ int main(int argc, char** argv) {
                 ++frames_run;
 
                 // Mid-game Save/Reload + Corrupt Rejection + .bak Fallback (once Relic 2 is collected in Level 1)
+                // Works identically during live play AND during `--replay-in` via `seek_for_resumed_session()`!
                 if (opts.verify_save_reload && !save_verified_done &&
-                    current_level == 1u && relics_collected >= 2u && !is_replaying) {
-                    save_verified_done = true;
-                    save_ok = run_verify_save_and_bak();
-                    if (!save_ok) {
-                        runtime_error_msg = "Mid-game save/reload verification failed";
-                        break;
+                    current_level == 1u && relics_collected >= 2u) {
+                    bool checkpoint_ready = !is_replaying;
+                    if (is_replaying) {
+                        const uint64_t next_tick = rt.clock().fixed_tick() + 1ULL;
+                        for (const auto& cp : player.data().checkpoints) {
+                            if (cp.tick == next_tick) {
+                                checkpoint_ready = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (checkpoint_ready) {
+                        save_verified_done = true;
+                        save_ok = run_verify_save_and_bak();
+                        if (!save_ok) {
+                            runtime_error_msg = "Mid-game save/reload verification failed";
+                            break;
+                        }
                     }
                 }
 
-                // Interactive Pause Menu + Unscaled Tween + Controller Navigation Resume
+                // Interactive Pause Menu + Unscaled Tween + Controller Navigation Resume (also verified during replay!)
                 if (opts.verify_pause_menu && !pause_verified_done &&
-                    current_level == 1u && relics_collected >= 2u && !is_replaying) {
+                    current_level == 1u && relics_collected >= 2u) {
                     pause_verified_done = true;
                     pause_menu_ok = run_verify_pause_menu();
                     if (!pause_menu_ok) {

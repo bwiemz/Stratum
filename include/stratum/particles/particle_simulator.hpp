@@ -38,6 +38,9 @@ public:
         return (points_.size() >= 2u) ? static_cast<uint32_t>(points_.size() * 2u) : 0u;
     }
     [[nodiscard]] const ParticleVec<RibbonPoint>& points() const noexcept { return points_; }
+    void set_points(std::span<const RibbonPoint> pts) {
+        points_.assign(pts.begin(), pts.end());
+    }
 
 private:
     ParticleVec<RibbonPoint> points_;
@@ -61,6 +64,8 @@ struct PendingBurst {
 
 struct EmitterRuntime {
     ecs::Entity entity = ecs::Entity::null();
+    uint64_t pid_hi = 0ULL;
+    uint64_t pid_lo = 0ULL;
     std::string entity_name;
     ParticleEmitterDesc desc{};
     Mat4 world_matrix{Mat4::identity()};
@@ -117,6 +122,7 @@ struct ParticleSystemSnapshot {
     ParticleVec<SavedEmitter> emitters;
     ParticleVec<SavedEntityBurst> pre_sync_entity_bursts;
     ParticleVec<std::pair<std::string, PendingBurst>> pre_sync_name_bursts;
+    uint64_t session_rng_seed = 0ULL;
 };
 
 // Pure-CPU deterministic particle & ribbon simulator (zero SDL3 / Vulkan deps,
@@ -133,6 +139,9 @@ public:
     ParticleSystemCpu& operator=(ParticleSystemCpu&&) noexcept = default;
 
     void clear() noexcept;
+
+    void set_rng_seed(uint64_t seed) noexcept { session_rng_seed_ = seed; }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return session_rng_seed_; }
 
     // Lossless in-memory snapshot & restoration (used by transactional save-game rollback).
     [[nodiscard]] ParticleSystemSnapshot capture_snapshot(const ecs::World& world) const;
@@ -163,7 +172,7 @@ public:
                              ParticleVec<uint32_t>& out_alpha_indices) const;
 
     [[nodiscard]] ParticleSystemStats stats() const noexcept;
-    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
 
     [[nodiscard]] const EmitterRuntime* find_emitter(ecs::Entity entity) const noexcept;
     [[nodiscard]] const EmitterRuntime* find_emitter_by_name(std::string_view name) const noexcept;
@@ -202,6 +211,7 @@ private:
     ParticleVec<EmitterRuntime> emitters_;
     ParticleVec<std::pair<ecs::Entity, PendingBurst>> pre_sync_entity_bursts_;
     ParticleVec<std::pair<std::string, PendingBurst>> pre_sync_name_bursts_;
+    uint64_t session_rng_seed_ = 0ULL;
 };
 
 } // namespace stratum::particles

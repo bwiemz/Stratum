@@ -123,7 +123,15 @@ public:
                                            const SoundStimulus& stim,
                                            float* out_strength = nullptr) noexcept;
 
-    // Rank 19 .stsave capture & restore
+    // Rank 19 / Rank 2 .stsave capture & restore (memories + pending sound stimuli)
+    struct PendingSoundSnapshot {
+        Float3 position{0.0f, 0.0f, 0.0f};
+        float loudness = 1.0f;
+        scene::EntityId source_id{};
+        uint32_t team_id = 0u;
+        std::string tag;
+    };
+
     void capture_memories(ecs::Entity agent,
                           std::vector<scene::SavePerceivedStimulus>& out,
                           const Blackboard::EntityToPersistentFn& to_id = {}) const;
@@ -131,7 +139,12 @@ public:
                           const std::vector<scene::SavePerceivedStimulus>& saved,
                           const Blackboard::PersistentToEntityFn& from_id = {});
 
-    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
+    void capture_pending_sounds(std::vector<PendingSoundSnapshot>& out,
+                                const Blackboard::EntityToPersistentFn& to_id = {}) const;
+    void restore_pending_sounds(std::span<const PendingSoundSnapshot> saved,
+                                const Blackboard::PersistentToEntityFn& from_id = {});
+
+    [[nodiscard]] uint64_t compute_state_hash(const ecs::World* world = nullptr) const noexcept;
 
 private:
     struct AgentMemoryList {

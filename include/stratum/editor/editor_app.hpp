@@ -110,6 +110,24 @@ public:
     [[nodiscard]] Status step_play_tick();
     [[nodiscard]] Status stop_play_mode();
 
+    // Deterministic Play-mode Replay recording, validated playback, and mid-save resumption
+    [[nodiscard]] Status start_play_replay_recording(uint32_t checkpoint_interval = 1u);
+    [[nodiscard]] Status stop_play_replay_recording(const std::filesystem::path& out_path = {});
+    [[nodiscard]] Status start_play_replay_playback(const std::filesystem::path& replay_path);
+    [[nodiscard]] Status start_play_replay_playback(runtime::ReplayData data);
+    [[nodiscard]] Status resume_play_replay_from_save(const std::filesystem::path& save_path,
+                                                      const std::filesystem::path& replay_path);
+    [[nodiscard]] Status verify_play_replay_complete(bool allow_empty_checkpoints = false);
+    void stop_play_replay() noexcept;
+    [[nodiscard]] bool is_play_replay_recording() const noexcept { return play_replay_recording_; }
+    [[nodiscard]] bool is_play_replay_playing() const noexcept { return play_replay_playing_; }
+    [[nodiscard]] const runtime::ReplayRecorder& play_replay_recorder() const noexcept {
+        return play_replay_recorder_;
+    }
+    [[nodiscard]] const runtime::ReplayPlayer& play_replay_player() const noexcept {
+        return play_replay_player_;
+    }
+
     // Command-pattern Undo / Redo (routed through UndoStack)
     [[nodiscard]] Status undo();
     [[nodiscard]] Status redo();
@@ -523,6 +541,11 @@ private:
     std::vector<scene::SceneEntity> clipboard_;
     EditorPlayState play_state_ = EditorPlayState::Edit;
     PlayModeSnapshot play_snapshot_{};
+    runtime::ReplayRecorder play_replay_recorder_{};
+    runtime::ReplayPlayer play_replay_player_{};
+    std::filesystem::path play_replay_path_;
+    bool play_replay_recording_ = false;
+    bool play_replay_playing_ = false;
     std::optional<scene::SceneDocument> pending_recovery_doc_;
 
     ecs::Entity editor_camera_entity_ = ecs::Entity::null();

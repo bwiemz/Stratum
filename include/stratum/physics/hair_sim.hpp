@@ -189,12 +189,14 @@ private:
 };
 
 [[nodiscard]] HairSim& ensure_hair_sim(ecs::HairComponent& comp,
-                                       const Mat4& scalp_world_matrix);
+                                       const Mat4& scalp_world_matrix,
+                                       uint64_t session_rng_seed = 0ULL);
 [[nodiscard]] HairSim* get_hair_sim(ecs::HairComponent& comp) noexcept;
 [[nodiscard]] const HairSim* get_hair_sim(const ecs::HairComponent& comp) noexcept;
 
 [[nodiscard]] HairSimDesc hair_desc_from_component(const ecs::HairComponent& comp,
-                                                   Vec3 world_gravity) noexcept;
+                                                   Vec3 world_gravity,
+                                                   uint64_t session_rng_seed = 0ULL) noexcept;
 
 // Resolves the live world-space scalp matrix (from linked skeleton bone or entity transform).
 [[nodiscard]] Mat4 resolve_hair_scalp_matrix(const ecs::World& world,
@@ -215,6 +217,7 @@ void step_world_hair(ecs::World& world,
                      float fixed_dt,
                      Vec3 world_gravity,
                      const BoneMatrixLookupFn& bone_lookup = {},
-                     const BoneIndexLookupFn& bone_index_lookup = {});
+                     const BoneIndexLookupFn& bone_index_lookup = {},
+                     uint64_t session_rng_seed = 0ULL);
 
 } // namespace stratum::physics

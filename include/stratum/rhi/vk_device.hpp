@@ -86,7 +86,8 @@ public:
 
     [[nodiscard]] Result<GpuAllocation> alloc(const VkMemoryRequirements& reqs,
                                               VkMemoryPropertyFlags required_flags,
-                                              VkMemoryPropertyFlags preferred_flags = 0);
+                                              VkMemoryPropertyFlags preferred_flags = 0,
+                                              bool is_optimal_image = false);
 
     void free(const GpuAllocation& alloc) noexcept;
 
@@ -113,6 +114,7 @@ private:
         uint32_t memory_type_index = 0;
         uint32_t heap_index = 0;
         bool host_visible = false;
+        bool optimal_image = false;
         void* mapped = nullptr;
         std::vector<FreeRange> free_ranges;
     };

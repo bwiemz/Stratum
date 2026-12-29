@@ -21,6 +21,12 @@ target_compile_definitions(stratum_core PRIVATE
     STRATUM_BUILD_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Unknown>"
 )
 
+if(MSVC)
+    target_compile_options(stratum_core PUBLIC /fp:precise)
+else()
+    target_compile_options(stratum_core PUBLIC -ffp-contract=off)
+endif()
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT STRATUM_TARGET_WASM)
     if(MSVC)
         target_compile_options(stratum_core PUBLIC /arch:AVX2)

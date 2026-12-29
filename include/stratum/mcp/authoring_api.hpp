@@ -319,7 +319,9 @@ private:
         runtime::SimulationSession session{};
         std::vector<RecordedPhysicsEvent> events;
         runtime::ReplayRecorder replay_recorder{};
+        runtime::ReplayPlayer replay_player{};
         std::filesystem::path replay_path;
+        bool playing_replay = false;
 
         void reset() noexcept;
     };

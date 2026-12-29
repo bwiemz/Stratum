@@ -46,6 +46,10 @@ public:
     // Pure layout + draw-list rebuild without processing input (useful for static frames/tests).
     void layout_and_build(uint32_t screen_w, uint32_t screen_h);
 
+    // Deterministic simulation state hash over retained UI tree, focus/hover/active nodes,
+    // animator state, and solved layout (independent of internal slot reuse).
+    [[nodiscard]] uint64_t compute_state_hash() const;
+
     [[nodiscard]] UiTree& tree() noexcept { return tree_; }
     [[nodiscard]] const UiTree& tree() const noexcept { return tree_; }
     [[nodiscard]] FontAtlas& font() noexcept { return font_; }

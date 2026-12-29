@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -146,6 +147,14 @@ public:
     //   3. Commits up to `max_commits_per_frame` completed async cell loads via `StagedScene`.
     [[nodiscard]] Status update();
 
+    // Deterministic fixed-tick update used during replay recording/playback: temporarily forces
+    // synchronous wait on async loads and drives residency frame indexing purely from `fixed_tick`
+    // so streaming commits and evictions are completely frame-rate independent.
+    [[nodiscard]] Status update_deterministic(uint64_t fixed_tick);
+
+    // Deterministic state hash over cell streaming states, owned persistent IDs, sources, and volumes.
+    [[nodiscard]] uint64_t compute_state_hash() const;
+
     // Convenience helper: updates primary source position and runs `update()`.
     [[nodiscard]] Status update(Vec3 primary_source_pos) {
         set_primary_source(primary_source_pos);
@@ -237,6 +246,7 @@ private:
     void collect_subtree_entities(ecs::Entity root, std::vector<ecs::Entity>& out) const;
     void destroy_entity_fully(ecs::Entity e) noexcept;
     void recompute_state_counts() noexcept;
+    [[nodiscard]] Status update_impl(std::optional<uint64_t> explicit_frame);
 
     scene::WorldPartitionManifest manifest_{};
     scene::WorldPartitionGrid grid_{};

@@ -102,6 +102,33 @@ public:
 
     void reset_state() noexcept;
 
+    struct ActiveTriggerSnapshot {
+        BodyHandle body = kInvalidBody;
+        ecs::Entity entity = ecs::Entity::null();
+        Vec3 normal{0.0f, 1.0f, 0.0f};
+        Vec3 point{0.0f, 0.0f, 0.0f};
+    };
+
+    struct StateSnapshot {
+        Vec3 position{0.0f, 0.0f, 0.0f};
+        float yaw = 0.0f;
+        Vec3 velocity{0.0f, 0.0f, 0.0f};
+        bool grounded = false;
+        bool hit_ceiling = false;
+        bool hit_wall = false;
+        bool stepped_up = false;
+        Vec3 ground_normal{0.0f, 1.0f, 0.0f};
+        BodyHandle ground_body = kInvalidBody;
+        ecs::Entity ground_entity = ecs::Entity::null();
+        Vec3 last_ground_pos{0.0f, 0.0f, 0.0f};
+        Quat last_ground_rot{Quat::identity()};
+        bool has_last_ground_pose = false;
+        std::vector<ActiveTriggerSnapshot> prev_triggers;
+    };
+
+    [[nodiscard]] StateSnapshot capture_snapshot() const;
+    void restore_snapshot(const StateSnapshot& snap);
+
 private:
     struct ActiveTrigger {
         BodyHandle body = kInvalidBody;

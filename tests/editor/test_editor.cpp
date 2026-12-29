@@ -1680,9 +1680,16 @@ scene "Rank5Ergonomics" {
         STRATUM_EXPECT_EQ(app.scene_doc().entities[1].parent, std::string(""));
 
         // Undo ALL edits back to exact initial SceneDocument!
-        while (app.can_undo()) {
-            STRATUM_EXPECT_TRUE(app.undo().has_value());
+        uint32_t undo_iters = 0u;
+        while (app.can_undo() && undo_iters < 256u) {
+            auto ures = app.undo();
+            STRATUM_EXPECT_TRUE(ures.has_value());
+            if (!ures) {
+                break;
+            }
+            ++undo_iters;
         }
+        STRATUM_EXPECT_FALSE(app.can_undo());
         STRATUM_EXPECT_TRUE(app.scene_doc() == initial_doc);
 
         // Ctrl+S saves cleanly to disk
@@ -4672,6 +4679,181 @@ STRATUM_TEST(rank1_editor_autosave_rollback_and_live_multiprocess_aether_citadel
         }
     }
 #endif
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_editor_play_reset_replay_record_playback_and_mid_save_resume) {
+    TempDirGuard tmp("editor_rank2_replay");
+    const fs::path scene_path = tmp.path / "editor_replay.stscene";
+    const fs::path script_path = tmp.path / "pusher.stscript";
+    const fs::path replay_path = tmp.path / "editor_30.streplay";
+    const fs::path save_path = tmp.path / "editor_mid15.stsave";
+
+    write_text(script_path, R"stscript(
+var steps = 0.0
+on_update {
+    steps = steps + 1.0
+    if (pressed("MoveRight")) {
+        add_pos(2.0 * dt, 0.0, 0.0)
+    }
+    if (just_pressed("Jump")) {
+        add_pos(0.0, 1.5, 0.0)
+    }
+}
+)stscript");
+
+    write_text(scene_path, R"stscene(
+scene "EditorReplayTest" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 4, 12], look_at: [0, 1, 0], primary: true }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "Floor" {
+    pos: [0, 0, 0]
+    mesh: "proc://cube"
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }
+  }
+  entity "DropCrate" {
+    pos: [-2, 5, 0]
+    mesh: "proc://cube"
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5] }
+    particle_emitter: { enabled: true, max_particles: 32, spawn_rate: 30.0, looping: true, seed: 11 }
+  }
+  entity "Mover" {
+    pos: [2, 1, 0]
+    mesh: "proc://sphere"
+    script: { uri: "pusher.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        auto init_res = app.init(cfg);
+        if (!init_res) {
+            std::fprintf(stderr, "editor rank2 init failed: %s\n", init_res.error().message.c_str());
+        }
+        STRATUM_EXPECT_TRUE(init_res.has_value());
+        if (!init_res) {
+            app.shutdown();
+            return;
+        }
+
+        // 1. Pollute transient input/physics state before entering Play -> enter_play_mode() MUST reset cleanly!
+        app.input().inject_action(platform::ActionId::MoveRight, true);
+        app.input().inject_action(platform::ActionId::Jump, true);
+        STRATUM_EXPECT_TRUE(app.enter_play_mode().has_value());
+        STRATUM_EXPECT_TRUE(app.start_play_replay_recording(1u).has_value());
+        STRATUM_EXPECT_TRUE(app.is_play_replay_recording());
+
+        constexpr uint32_t kTicks = 30u;
+        for (uint32_t t = 1u; t <= kTicks; ++t) {
+            app.input().inject_action(platform::ActionId::MoveRight, t <= 20u);
+            app.input().inject_action(platform::ActionId::Jump, t == 10u || t == 22u);
+            auto sres = app.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "editor rank2 record tick %u failed: %s\n",
+                             t, sres.error().message.c_str());
+                break;
+            }
+        }
+        const uint64_t rec_final_hash = app.runtime().compute_simulation_state_hash();
+        STRATUM_EXPECT_TRUE(app.stop_play_replay_recording(replay_path).has_value());
+        STRATUM_EXPECT_FALSE(app.is_play_replay_recording());
+        STRATUM_EXPECT_TRUE(fs::exists(replay_path));
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+
+        // 2. Full playback in Editor at 120 FPS (variable refresh rate) -> bit-exact match!
+        STRATUM_EXPECT_TRUE(app.start_play_replay_playback(replay_path).has_value());
+        STRATUM_EXPECT_TRUE(app.is_play_replay_playing());
+        STRATUM_EXPECT_TRUE(app.is_in_play_mode());
+        {
+            constexpr uint32_t kMaxPbIters = kTicks * 8u + 32u;
+            uint32_t pb_iters = 0u;
+            while (app.runtime().clock().fixed_tick() < kTicks && pb_iters < kMaxPbIters) {
+                auto sres = app.step_frame(1.0f / 120.0f);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) {
+                    std::fprintf(stderr, "editor rank2 120fps playback failed at tick %llu: %s\n",
+                                 static_cast<unsigned long long>(app.runtime().clock().fixed_tick()),
+                                 sres.error().message.c_str());
+                    break;
+                }
+                ++pb_iters;
+            }
+            STRATUM_EXPECT_EQ(app.runtime().clock().fixed_tick(), static_cast<uint64_t>(kTicks));
+        }
+        STRATUM_EXPECT_TRUE(app.verify_play_replay_complete().has_value());
+        STRATUM_EXPECT_TRUE(app.play_replay_player().verify_result().verified);
+        STRATUM_EXPECT_EQ(app.runtime().compute_simulation_state_hash(), rec_final_hash);
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+
+        // 3. Mid-replay save at tick 15 -> stop Play -> resume_play_replay_from_save() -> ticks 16..30 bit-exact!
+        STRATUM_EXPECT_TRUE(app.start_play_replay_playback(replay_path).has_value());
+        for (uint32_t t = 1u; t <= 15u; ++t) {
+            auto sres = app.step_frame(1.0f / 60.0f);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) {
+                std::fprintf(stderr, "editor rank2 pre-save playback failed at tick %u: %s\n",
+                             t, sres.error().message.c_str());
+                break;
+            }
+        }
+        STRATUM_EXPECT_EQ(app.runtime().clock().fixed_tick(), 15ULL);
+        STRATUM_EXPECT_TRUE(app.runtime().save_to_slot(save_path).has_value());
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+
+        STRATUM_EXPECT_TRUE(app.resume_play_replay_from_save(save_path, replay_path).has_value());
+        STRATUM_EXPECT_TRUE(app.is_play_replay_playing());
+        STRATUM_EXPECT_EQ(app.runtime().clock().fixed_tick(), 15ULL);
+        {
+            constexpr uint32_t kMaxResIters = kTicks * 4u + 32u;
+            uint32_t res_iters = 0u;
+            while (app.runtime().clock().fixed_tick() < kTicks && res_iters < kMaxResIters) {
+                auto sres = app.step_frame(1.0f / 30.0f);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) {
+                    std::fprintf(stderr, "editor rank2 resumed playback failed at tick %llu: %s\n",
+                                 static_cast<unsigned long long>(app.runtime().clock().fixed_tick()),
+                                 sres.error().message.c_str());
+                    break;
+                }
+                ++res_iters;
+            }
+            STRATUM_EXPECT_EQ(app.runtime().clock().fixed_tick(), static_cast<uint64_t>(kTicks));
+        }
+        STRATUM_EXPECT_TRUE(app.verify_play_replay_complete().has_value());
+        STRATUM_EXPECT_EQ(app.runtime().compute_simulation_state_hash(), rec_final_hash);
+
+        // 4. Negative: tampered checkpoint in replay MUST fail playback cleanly!
+        STRATUM_EXPECT_TRUE(app.stop_play_mode().has_value());
+        auto tampered = runtime::load_replay(replay_path);
+        STRATUM_EXPECT_TRUE(tampered.has_value());
+        if (tampered) {
+            tampered->checkpoints[4].state_hash ^= 0x1ULL;
+            STRATUM_EXPECT_TRUE(app.start_play_replay_playback(std::move(*tampered)).has_value());
+            bool failed = false;
+            for (uint32_t t = 1u; t <= 10u; ++t) {
+                if (!app.step_frame(1.0f / 60.0f).has_value()) {
+                    failed = true;
+                    break;
+                }
+            }
+            STRATUM_EXPECT_TRUE(failed);
+            STRATUM_EXPECT_FALSE(app.verify_play_replay_complete().has_value());
+        }
+
+        app.shutdown();
+    }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

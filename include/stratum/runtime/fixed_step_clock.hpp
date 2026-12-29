@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <type_traits>
 
 namespace stratum::runtime {
 
@@ -47,12 +48,20 @@ public:
     uint32_t step(float raw_dt, TickFn&& on_tick) {
         const uint32_t substeps = prepare_frame(raw_dt);
         const float dt_f32 = fixed_dt_f32();
+        uint32_t executed = 0u;
         for (uint32_t i = 0; i < substeps; ++i) {
             sim_time_ += fixed_dt_;
             ++fixed_tick_;
-            on_tick(dt_f32);
+            ++executed;
+            if constexpr (std::same_as<std::invoke_result_t<TickFn&, float>, bool>) {
+                if (!on_tick(dt_f32)) {
+                    break;
+                }
+            } else {
+                on_tick(dt_f32);
+            }
         }
-        return substeps;
+        return executed;
     }
 
     // Advances exactly `ticks` fixed simulation steps directly (zero float32 raw_dt
@@ -85,12 +94,14 @@ public:
     void set_time_scale(float scale) noexcept;
     [[nodiscard]] float time_scale() const noexcept { return time_scale_; }
 
+    void set_fixed_dt(double dt_sec) noexcept;
     [[nodiscard]] double fixed_dt() const noexcept { return fixed_dt_; }
     [[nodiscard]] float fixed_dt_f32() const noexcept { return static_cast<float>(fixed_dt_); }
     [[nodiscard]] float max_frame_dt() const noexcept { return max_frame_dt_; }
     [[nodiscard]] uint32_t max_substeps() const noexcept { return max_substeps_; }
 
     [[nodiscard]] double accumulator() const noexcept { return accumulator_ > 0.0 ? accumulator_ : 0.0; }
+    [[nodiscard]] double exact_accumulator() const noexcept { return accumulator_; }
     [[nodiscard]] float interpolation_alpha() const noexcept;
     [[nodiscard]] double sim_time() const noexcept { return sim_time_; }
     [[nodiscard]] uint64_t fixed_tick() const noexcept { return fixed_tick_; }
@@ -98,6 +109,11 @@ public:
     [[nodiscard]] float last_raw_dt() const noexcept { return last_raw_dt_; }
     [[nodiscard]] float last_scaled_dt() const noexcept { return last_scaled_dt_; }
     [[nodiscard]] uint32_t last_substeps() const noexcept { return last_substeps_; }
+
+    // Deterministic 64-bit FNV-1a state hash over fixed-step simulation clock state
+    // (fixed_tick, sim_time, fixed_dt, time_scale, paused — intentionally excludes
+    // render_frame & variable raw_dt so 30/60/120/240 FPS runs produce identical hashes).
+    [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
 private:
     [[nodiscard]] uint32_t prepare_frame(float raw_dt) noexcept;

@@ -6,6 +6,7 @@
 #include "stratum/scene/save_game.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -1314,6 +1315,255 @@ STRATUM_TEST(rank3_corrupt_primary_and_corrupt_bak_fallback_rejection) {
         if (!fb_both_bad) {
             STRATUM_EXPECT_EQ(fb_both_bad.error().code, ErrorCode::ParseError);
         }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_corrupt_det2_particles_crowd_and_script_pass4) {
+    // Helper to patch a serialized STSV binary buffer's payload_bytes + FNV-1a header+payload checksum
+    // cleanly so adversarial tests pass checksum verification and exercise decode_payload() directly.
+    auto restamp_stsv = [](std::vector<uint8_t>& blob) {
+        STRATUM_EXPECT_TRUE(blob.size() >= kSaveHeaderBytes);
+        auto read_u32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(blob[off + 0u]) |
+                   (static_cast<uint32_t>(blob[off + 1u]) << 8u) |
+                   (static_cast<uint32_t>(blob[off + 2u]) << 16u) |
+                   (static_cast<uint32_t>(blob[off + 3u]) << 24u);
+        };
+        auto read_u64 = [&](size_t off) -> uint64_t {
+            uint64_t v = 0ULL;
+            for (size_t i = 0u; i < 8u; ++i) {
+                v |= (static_cast<uint64_t>(blob[off + i]) << (i * 8u));
+            }
+            return v;
+        };
+        auto write_u64 = [&](size_t off, uint64_t v) {
+            for (size_t i = 0u; i < 8u; ++i) {
+                blob[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+            }
+        };
+        SaveHeader hdr{};
+        std::memcpy(hdr.magic, blob.data(), 4u);
+        hdr.version = read_u32(4u);
+        hdr.scene_hash = read_u64(8u);
+        hdr.payload_bytes = static_cast<uint64_t>(blob.size() - kSaveHeaderBytes);
+        hdr.timestamp_unix = read_u64(32u);
+        const std::span<const uint8_t> payload_span(
+            blob.data() + kSaveHeaderBytes, static_cast<size_t>(hdr.payload_bytes));
+        hdr.checksum_fnv1a64 = compute_save_checksum(hdr, payload_span);
+        write_u64(16u, hdr.payload_bytes);
+        write_u64(24u, hdr.checksum_fnv1a64);
+    };
+
+    // 1. Bug 2: Corrupt DET2 particles (parent_cap=64, sub_slots=0, particles.size()=0, ring_cursor=99999)
+    //    must be rejected by BOTH validate_save_data() AND deserialize_save_binary()!
+    {
+        SaveGameData bad = make_rich_sample_save();
+        SaveParticleSystemState ps{};
+        SaveParticleEmitterRuntime em{};
+        em.entity_id = EntityId::from_path("test", "emitter0");
+        em.entity_name = "Emitter0";
+        em.parent_cap = 64u;
+        em.sub_slots = 0u;
+        em.ring_cursor = 99999u;
+        em.alive_count = 0u;
+        ps.emitters.push_back(em);
+        bad.particles = ps;
+        STRATUM_EXPECT_FALSE(validate_save_data(bad).has_value());
+
+        // Also reject alive_count > particles.size() and sub_slots > 8
+        SaveGameData bad_alive = bad;
+        bad_alive.particles->emitters[0].parent_cap = 2u;
+        bad_alive.particles->emitters[0].ring_cursor = 0u;
+        bad_alive.particles->emitters[0].particles.resize(2u);
+        bad_alive.particles->emitters[0].alive_count = 5u;
+        STRATUM_EXPECT_FALSE(validate_save_data(bad_alive).has_value());
+
+        SaveGameData bad_sub = bad;
+        bad_sub.particles->emitters[0].parent_cap = 1u;
+        bad_sub.particles->emitters[0].sub_slots = 9u;
+        bad_sub.particles->emitters[0].ring_cursor = 0u;
+        bad_sub.particles->emitters[0].particles.resize(10u);
+        STRATUM_EXPECT_FALSE(validate_save_data(bad_sub).has_value());
+
+        // Valid particles save -> mutate raw binary bytes for parent_cap=64, ring_cursor=99999 with 0 particles
+        SaveGameData good = make_rich_sample_save();
+        SaveParticleSystemState gps{};
+        SaveParticleEmitterRuntime gem{};
+        gem.entity_id = EntityId::from_path("test", "emitter_good");
+        gem.entity_name = "EmitterGood";
+        gem.parent_cap = 0u;
+        gem.sub_slots = 0u;
+        gem.ring_cursor = 0u;
+        gem.alive_count = 0u;
+        gps.emitters.push_back(gem);
+        good.particles = gps;
+        auto bin = serialize_save_binary(good);
+        STRATUM_EXPECT_TRUE(bin.has_value());
+        if (bin) {
+            std::vector<uint8_t> tampered = *bin;
+            const std::string needle = "EmitterGood";
+            auto it = std::search(tampered.begin(), tampered.end(), needle.begin(), needle.end());
+            STRATUM_EXPECT_TRUE(it != tampered.end());
+            if (it != tampered.end()) {
+                const size_t base = static_cast<size_t>(it - tampered.begin()) + needle.size();
+                // Immediately after entity_name: parent_cap (u32), sub_slots (u32), ring_cursor (u32)
+                auto patch_u32 = [&](size_t off, uint32_t v) {
+                    tampered[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+                    tampered[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                    tampered[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+                    tampered[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+                };
+                patch_u32(base + 0u, 64u);    // parent_cap = 64 (mismatching pcnt = 0)
+                patch_u32(base + 8u, 99999u); // ring_cursor = 99999
+                restamp_stsv(tampered);
+                auto dec = deserialize_save_binary(tampered);
+                STRATUM_EXPECT_FALSE(dec.has_value());
+                if (!dec) {
+                    STRATUM_EXPECT_EQ(dec.error().message.find("checksum"), std::string::npos);
+                }
+            }
+        }
+    }
+
+    // 2. Bug 3: Corrupt DET2 crowd (max_agents=0xFFFFFFFF, handle=50000000, OOB waypoint_index)
+    //    must be rejected by BOTH validate_save_data() AND deserialize_save_binary() with zero OOM!
+    {
+        SaveGameData bad = make_rich_sample_save();
+        SaveCrowdState cr{};
+        cr.max_agents = 0xFFFFFFFFu;
+        SaveCrowdAgent ag{};
+        ag.handle = 50000000u;
+        ag.entity_id = EntityId::from_path("test", "crowd_bad");
+        ag.entity_name = "CrowdBad";
+        cr.agents.push_back(ag);
+        bad.crowd = cr;
+        STRATUM_EXPECT_FALSE(validate_save_data(bad).has_value());
+
+        SaveGameData bad_wp = make_rich_sample_save();
+        SaveCrowdState cr2{};
+        cr2.max_agents = 4u;
+        SaveCrowdAgent ag2{};
+        ag2.handle = 0u;
+        ag2.entity_id = EntityId::from_path("test", "crowd_wp");
+        ag2.entity_name = "CrowdWp";
+        ag2.waypoint_index = 7u; // > waypoints.size() == 0
+        cr2.agents.push_back(ag2);
+        bad_wp.crowd = cr2;
+        STRATUM_EXPECT_FALSE(validate_save_data(bad_wp).has_value());
+
+        // Patch raw valid-checksum DET2 binary for max_agents=0xFFFFFFFF & handle=50000000
+        SaveGameData good = make_rich_sample_save();
+        SaveCrowdState gcr{};
+        gcr.max_agents = 8u;
+        SaveCrowdAgent gag{};
+        gag.handle = 0u;
+        gag.entity_id = EntityId::from_path("test", "crowd_good");
+        gag.entity_name = "CrowdGood";
+        gcr.agents.push_back(gag);
+        good.crowd = gcr;
+        auto bin = serialize_save_binary(good);
+        STRATUM_EXPECT_TRUE(bin.has_value());
+        if (bin) {
+            std::vector<uint8_t> tampered = *bin;
+            const std::string needle = "CrowdGood";
+            auto it = std::search(tampered.begin(), tampered.end(), needle.begin(), needle.end());
+            STRATUM_EXPECT_TRUE(it != tampered.end());
+            if (it != tampered.end()) {
+                // Layout before entity_name bytes:
+                // max_agents (4) + acnt (4) + handle (4) + entity_id (16) + name_len (4) = 32 bytes
+                const size_t name_off = static_cast<size_t>(it - tampered.begin());
+                STRATUM_EXPECT_TRUE(name_off >= 32u);
+                auto patch_u32_vec = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+                    buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+                    buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                    buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+                    buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+                };
+
+                // Case A: max_agents = 0xFFFFFFFF (caught by crowd header check in decode_payload)
+                patch_u32_vec(tampered, name_off - 32u, 0xFFFFFFFFu);
+                patch_u32_vec(tampered, name_off - 24u, 50000000u);
+                restamp_stsv(tampered);
+                auto dec = deserialize_save_binary(tampered);
+                STRATUM_EXPECT_FALSE(dec.has_value());
+                if (!dec) {
+                    STRATUM_EXPECT_EQ(dec.error().message.find("checksum"), std::string::npos);
+                }
+
+                // Case B: valid max_agents = 8 with OOB handle = 50000000 (directly reaches ag.handle check)
+                std::vector<uint8_t> bad_handle = *bin;
+                patch_u32_vec(bad_handle, name_off - 24u, 50000000u);
+                restamp_stsv(bad_handle);
+                auto dec_handle = deserialize_save_binary(bad_handle);
+                STRATUM_EXPECT_FALSE(dec_handle.has_value());
+                if (!dec_handle) {
+                    STRATUM_EXPECT_EQ(dec_handle.error().message.find("checksum"), std::string::npos);
+                }
+
+                // Case C: valid max_agents = 4096 and acnt = 4096 in a ~1KB buffer (directly reaches has_at_least)
+                std::vector<uint8_t> trunc = *bin;
+                patch_u32_vec(trunc, name_off - 32u, 4096u);
+                patch_u32_vec(trunc, name_off - 28u, 4096u);
+                restamp_stsv(trunc);
+                auto dec_trunc = deserialize_save_binary(trunc);
+                STRATUM_EXPECT_FALSE(dec_trunc.has_value());
+                if (!dec_trunc) {
+                    STRATUM_EXPECT_EQ(dec_trunc.error().message.find("checksum"), std::string::npos);
+                }
+            }
+        }
+    }
+
+    // 3. Bug 4: hooks.restore_script_state MUST execute in Pass 4 AFTER all entities
+    //    (including dynamically spawned ones with larger EntityIds) are in entity_map.by_id!
+    {
+        ecs::World world;
+        EntityMap entity_map{};
+        SaveGameData save = make_rich_sample_save();
+        save.entities.clear();
+
+        const EntityId id_a{0x0000000000004001ULL, 0x8000000000000001ULL};
+        const EntityId id_b{0xFFFFFFFFFFFF4FFFULL, 0xBFFFFFFFFFFFFFFFULL};
+        STRATUM_EXPECT_TRUE(id_a < id_b);
+
+        SaveEntitySnapshot ent_a{};
+        ent_a.id = id_a;
+        ent_a.name = "ScriptOwnerA";
+        ent_a.transform = SaveTransformState{};
+        ent_a.script = SaveScriptState{};
+        ent_a.script->script_id = 42ULL;
+        ent_a.script->enabled = true;
+        ent_a.script->has_extended_vm_state = true;
+        ent_a.script->vm_entity_regs = {id_b};
+        ent_a.script->last_event_entity = id_b;
+
+        SaveEntitySnapshot ent_b{};
+        ent_b.id = id_b;
+        ent_b.name = "DynamicTargetB";
+        ent_b.transform = SaveTransformState{};
+
+        save.entities.push_back(ent_a);
+        save.entities.push_back(ent_b);
+
+        bool script_hook_called = false;
+        bool resolved_b_during_script_restore = false;
+        SaveRestoreHooks hooks{};
+        hooks.restore_script_state = [&](ecs::Entity, const SaveScriptState& sc) -> Status {
+            script_hook_called = true;
+            if (!sc.vm_entity_regs.empty()) {
+                auto it = entity_map.by_id.find(sc.vm_entity_regs[0]);
+                resolved_b_during_script_restore =
+                    (it != entity_map.by_id.end() && world.is_alive(it->second));
+            }
+            return {};
+        };
+
+        auto res = restore_save_state(save, world, &entity_map, hooks);
+        STRATUM_EXPECT_TRUE(res.has_value());
+        STRATUM_EXPECT_TRUE(script_hook_called);
+        STRATUM_EXPECT_TRUE(resolved_b_during_script_restore);
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

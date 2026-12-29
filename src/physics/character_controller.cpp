@@ -57,6 +57,58 @@ void CharacterController::reset_state() noexcept {
     last_trigger_events_.clear();
 }
 
+CharacterController::StateSnapshot CharacterController::capture_snapshot() const {
+    StateSnapshot snap{};
+    snap.position = position_;
+    snap.yaw = yaw_;
+    snap.velocity = velocity_;
+    snap.grounded = grounded_;
+    snap.hit_ceiling = hit_ceiling_;
+    snap.hit_wall = hit_wall_;
+    snap.stepped_up = stepped_up_;
+    snap.ground_normal = ground_normal_;
+    snap.ground_body = ground_body_;
+    snap.ground_entity = ground_entity_;
+    snap.last_ground_pos = last_ground_pos_;
+    snap.last_ground_rot = last_ground_rot_;
+    snap.has_last_ground_pose = has_last_ground_pose_;
+    snap.prev_triggers.reserve(prev_triggers_.size());
+    for (const ActiveTrigger& at : prev_triggers_) {
+        snap.prev_triggers.push_back(ActiveTriggerSnapshot{
+            at.body, at.entity, at.normal, at.point
+        });
+    }
+    return snap;
+}
+
+void CharacterController::restore_snapshot(const StateSnapshot& snap) {
+    position_ = snap.position;
+    yaw_ = snap.yaw;
+    velocity_ = snap.velocity;
+    grounded_ = snap.grounded;
+    hit_ceiling_ = snap.hit_ceiling;
+    hit_wall_ = snap.hit_wall;
+    stepped_up_ = snap.stepped_up;
+    ground_normal_ = snap.ground_normal;
+    ground_body_ = snap.ground_body;
+    ground_entity_ = snap.ground_entity;
+    last_ground_pos_ = snap.last_ground_pos;
+    last_ground_rot_ = snap.last_ground_rot;
+    has_last_ground_pose_ = snap.has_last_ground_pose;
+    prev_triggers_.clear();
+    curr_triggers_.clear();
+    last_trigger_events_.clear();
+    prev_triggers_.reserve(snap.prev_triggers.size());
+    for (const ActiveTriggerSnapshot& ts : snap.prev_triggers) {
+        if (ts.body == kInvalidBody) continue;
+        prev_triggers_.push_back(ActiveTrigger{ts.body, ts.entity, ts.normal, ts.point});
+    }
+    std::sort(prev_triggers_.begin(), prev_triggers_.end(),
+              [](const ActiveTrigger& a, const ActiveTrigger& b) noexcept {
+                  return a.body < b.body;
+              });
+}
+
 QueryFilter CharacterController::make_solid_filter(BodyHandle extra_ignore) const noexcept {
     QueryFilter f{};
     f.layer_mask = desc_.collision_mask;
