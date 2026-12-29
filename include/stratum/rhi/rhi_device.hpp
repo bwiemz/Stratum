@@ -7,6 +7,7 @@
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/platform/window.hpp"
 #include "stratum/rhi/debug_view.hpp"
+#include "stratum/rhi/feature_report.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -96,6 +97,7 @@ struct RhiDeviceConfig {
     float shadow_bias = 0.0025f;
     Float3 ambient_color{0.12f, 0.14f, 0.18f};
     bool enable_validation = false;
+    VkDeviceSelection device_selection{};
     platform::PlatformWindow* window = nullptr;
 };
 

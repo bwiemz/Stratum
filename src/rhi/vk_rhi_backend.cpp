@@ -2,6 +2,7 @@
 #if defined(STRATUM_ENABLE_OPENGL)
 #include "stratum/rhi/gl_rhi_backend.hpp"
 #endif
+#include "stratum/render/upscaler.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
 #include <chrono>
@@ -45,7 +46,8 @@ const GpuBackendAutoRegistrar g_gpu_rhi_registrar{};
 } // namespace
 
 void register_gpu_rhi_backends() noexcept {
-    register_rhi_backend(RhiBackendKind::Vulkan, &create_vk_device, &probe_vulkan_backend);
+    register_rhi_backend(RhiBackendKind::Vulkan, &create_vk_device,
+                         static_cast<RhiBackendProbeFn>(&probe_vulkan_backend));
 #if defined(STRATUM_ENABLE_OPENGL)
     register_rhi_backend(RhiBackendKind::OpenGL, &create_gl_device, &probe_opengl_backend);
 #else
@@ -68,6 +70,7 @@ Status VkRhiBackend::init(const RhiDeviceConfig& config) {
     rcfg.width = config.width;
     rcfg.height = config.height;
     rcfg.enable_validation = config.enable_validation;
+    rcfg.device_selection = config.device_selection;
     rcfg.shadow_map_size = config.shadow_map_size;
     rcfg.exposure = config.exposure;
     rcfg.shadow_ortho_half_extent = config.shadow_ortho_half_extent;
@@ -82,15 +85,14 @@ Status VkRhiBackend::init(const RhiDeviceConfig& config) {
 
     const VkContext& ctx = renderer_->context();
     const VkPhysicalDeviceProperties& props = ctx.device_properties();
+    const VulkanDeviceSummary summary = ctx.device_summary();
     caps_.backend = RhiBackendKind::Vulkan;
     caps_.device_name = props.deviceName;
-    caps_.api_version = std::format("Vulkan {}.{}.{}",
-                                    (props.apiVersion >> 22u) & 0x7Fu,
-                                    (props.apiVersion >> 12u) & 0x3FFu,
-                                    props.apiVersion & 0xFFFu);
-    caps_.driver_info = std::format("Vendor 0x{:04X} Driver 0x{:X}", props.vendorID, props.driverVersion);
-    caps_.hardware_accelerated = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-                                  props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    caps_.api_version = std::format("Vulkan {}", summary.api_version);
+    caps_.driver_info = summary.driver_info.empty()
+        ? summary.driver_name
+        : std::format("{} ({})", summary.driver_name, summary.driver_info);
+    caps_.hardware_accelerated = summary.hardware_accelerated;
     caps_.supports_compute = true;
     caps_.supports_mesh_shaders = ctx.has_mesh_shader();
     caps_.supports_ray_tracing = ctx.has_ray_query() || ctx.has_ray_tracing_pipeline();
@@ -99,7 +101,7 @@ Status VkRhiBackend::init(const RhiDeviceConfig& config) {
     caps_.supports_shadows = true;
     caps_.supports_textures = true;
     caps_.max_texture_dim = props.limits.maxImageDimension2D;
-    caps_.dedicated_vram_bytes = ctx.allocator().query_vram_stats().tracked_allocated_bytes;
+    caps_.dedicated_vram_bytes = ctx.dedicated_vram_bytes();
     return {};
 }
 
@@ -172,6 +174,10 @@ uint64_t VkRhiBackend::allocated_bytes() const noexcept {
 }
 
 RhiBackendInfo probe_vulkan_backend() {
+    return probe_vulkan_backend(VkDeviceSelection{});
+}
+
+RhiBackendInfo probe_vulkan_backend(const VkDeviceSelection& selection) {
     RhiBackendInfo info{};
     info.kind = RhiBackendKind::Vulkan;
     info.name = "vulkan";
@@ -184,6 +190,7 @@ RhiBackendInfo probe_vulkan_backend() {
     cfg.enable_validation = false;
     cfg.enable_surface = false;
     cfg.enable_pipeline_cache = false;
+    cfg.device_selection = selection;
     cfg.initial_slab_bytes = 1024ULL * 1024ULL;
     cfg.slab_bytes = 1024ULL * 1024ULL;
 
@@ -200,14 +207,14 @@ RhiBackendInfo probe_vulkan_backend() {
     }
 
     const VkPhysicalDeviceProperties& props = ctx.device_properties();
+    const VulkanDeviceSummary summary = ctx.device_summary();
     info.runtime_available = true;
-    info.caps.device_name = props.deviceName;
-    info.caps.api_version = std::format("Vulkan {}.{}.{}",
-                                        (props.apiVersion >> 22u) & 0x7Fu,
-                                        (props.apiVersion >> 12u) & 0x3FFu,
-                                        props.apiVersion & 0xFFFu);
-    info.caps.driver_info = std::format("Vendor 0x{:04X} Driver 0x{:X}", props.vendorID, props.driverVersion);
-    info.caps.hardware_accelerated = true;
+    info.caps.device_name = summary.device_name;
+    info.caps.api_version = std::format("Vulkan {}", summary.api_version);
+    info.caps.driver_info = summary.driver_info.empty()
+        ? summary.driver_name
+        : std::format("{} ({})", summary.driver_name, summary.driver_info);
+    info.caps.hardware_accelerated = summary.hardware_accelerated;
     info.caps.supports_compute = true;
     info.caps.supports_mesh_shaders = ctx.has_mesh_shader();
     info.caps.supports_ray_tracing = ctx.has_ray_query() || ctx.has_ray_tracing_pipeline();
@@ -216,14 +223,97 @@ RhiBackendInfo probe_vulkan_backend() {
     info.caps.supports_shadows = true;
     info.caps.supports_textures = true;
     info.caps.max_texture_dim = props.limits.maxImageDimension2D;
-    info.detail = std::format("{} ({}, RT={}, MeshShader={}, Bindless={})",
+    info.caps.dedicated_vram_bytes = ctx.dedicated_vram_bytes();
+    const double vram_mib = static_cast<double>(info.caps.dedicated_vram_bytes) / (1024.0 * 1024.0);
+    info.detail = std::format("{} ({}, {}, {:.0f} MiB VRAM, RT={}, MeshShader={}, Bindless={})",
                               info.caps.device_name,
                               info.caps.api_version,
+                              info.caps.driver_info,
+                              vram_mib,
                               info.caps.supports_ray_tracing ? "yes" : "no",
                               info.caps.supports_mesh_shaders ? "yes" : "no",
                               info.caps.supports_bindless ? "yes" : "no");
     ctx.shutdown();
     return info;
+}
+
+Result<HardwareFeatureReport> probe_vulkan_hardware_feature_report(
+    const VkDeviceSelection& selection,
+    bool probe_upscalers) {
+    render::Renderer renderer{};
+    render::RendererConfig rcfg{};
+    rcfg.backend = RhiBackendKind::Vulkan;
+    rcfg.headless = true;
+    rcfg.width = 64u;
+    rcfg.height = 64u;
+    rcfg.enable_validation = false;
+    // Strictly read-only probe: never create or mutate .stpc cache files in STRATUM_CACHE_DIR.
+    rcfg.enable_pipeline_cache = false;
+    rcfg.device_selection = selection;
+
+    if (auto st = renderer.init(rcfg); !st) {
+        return std::unexpected(st.error());
+    }
+
+    HardwareFeatureReport report = renderer.hardware_feature_report();
+
+    // Populate read-only pipeline cache state from existing on-disk cache directory.
+    {
+        const CacheDirectorySummary cds = inspect_cache_directory();
+        for (FeatureStatusEntry& e : report.features) {
+            if (e.name == kFeaturePipelineCache) {
+                e.hardware_supported = true;
+                e.requested = false;
+                e.active = false;
+                e.fallback_active = false;
+                e.active_path = cds.pipeline_cache_warm ? "warm" : "cold";
+                e.reason = cds.pipeline_cache_warm
+                    ? std::format("Read-only probe: warm cache present ({} files, {} bytes)",
+                                  cds.pipeline_cache_files, cds.pipeline_cache_bytes)
+                    : "Read-only probe: cache directory cold (0 pipeline cache files)";
+                break;
+            }
+        }
+    }
+
+    if (probe_upscalers && renderer.context().is_initialized()) {
+        render::UpscalerCreateDesc udesc{};
+        udesc.render_width = 64u;
+        udesc.render_height = 64u;
+        udesc.display_width = 64u;
+        udesc.display_height = 64u;
+        udesc.quality = render::UpscalerQuality::Quality;
+
+        std::string probe_notes;
+        if (auto dlss = render::create_dlss_ngx_upscaler()) {
+            (void)dlss->init(renderer.context(), udesc);
+            report.upscaler_ngx_detected = dlss->runtime_detected();
+            report.upscaler_dlss_supported = dlss->hardware_supported();
+            if (!dlss->probe_detail().empty()) {
+                probe_notes += "DLSS: " + std::string(dlss->probe_detail());
+            }
+            dlss->shutdown();
+        }
+        if (auto fsr = render::create_fsr_dynamic_upscaler()) {
+            (void)fsr->init(renderer.context(), udesc);
+            report.upscaler_fsr_detected = fsr->runtime_detected();
+            if (!fsr->probe_detail().empty()) {
+                if (!probe_notes.empty()) probe_notes += "; ";
+                probe_notes += "FSR: " + std::string(fsr->probe_detail());
+            }
+            fsr->shutdown();
+        }
+
+        for (FeatureStatusEntry& e : report.features) {
+            if (e.name == kFeatureUpscaler && !probe_notes.empty()) {
+                e.reason = std::format("Upscaling inactive in probe; NativeTSR compute ready ({})", probe_notes);
+                break;
+            }
+        }
+    }
+
+    renderer.shutdown();
+    return report;
 }
 
 } // namespace stratum::rhi

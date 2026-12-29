@@ -345,21 +345,38 @@ void VkDispatchTable::pin_driver_modules_for_sanitizer() noexcept {
     under_asan = true;
 #endif
 #endif
-    if (!under_asan) {
-        return;
-    }
-    // Under ASan/LSan, vkDestroyInstance() / eglTerminate() call dlclose() on external driver
-    // ICD/layer DSOs before process exit, turning external driver one-time allocations into
-    // `(<unknown module>)`. First collect already-loaded external graphics driver/ICD DSO paths
-    // during dl_iterate_phdr, then pin them with RTLD_NOLOAD | RTLD_NODELETE AFTER iteration
-    // completes (never mutating dynamic linker state inside the phdr callback).
+    // On Linux glibc, NVIDIA Vulkan ICD DSOs (`libGLX_nvidia.so.*`, `libnvidia-tls.so.*`)
+    // use initial-exec static TLS (`DF_STATIC_TLS`). Repeated vkCreateInstance/vkDestroyInstance
+    // cycles (e.g. multi-GPU enumeration, probing, or device switching) repeatedly dlopen/dlclose
+    // these DSOs and can exhaust glibc's static TLS surplus once threads exist, causing
+    // `libnvidia-tls.so: cannot allocate memory in static TLS block` and hiding NVIDIA GPUs.
+    // Pin NVIDIA static-TLS DSOs with RTLD_NODELETE in all Linux builds; under ASan/LSan, pin
+    // the full external graphics driver stack so LSan never reports `(<unknown module>)`.
     std::vector<std::string> driver_paths;
+    struct CallbackCtx {
+        std::vector<std::string>* paths;
+        bool pin_all_for_asan;
+    };
+    CallbackCtx cb_ctx{&driver_paths, under_asan};
     ::dl_iterate_phdr(
         [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
             if (!info || !info->dlpi_name || info->dlpi_name[0] == '\0' || !data) {
                 return 0;
             }
+            const auto* ctx = static_cast<const CallbackCtx*>(data);
             const std::string_view name(info->dlpi_name);
+            if (!ctx->pin_all_for_asan) {
+                static constexpr std::array<std::string_view, 2> kStaticTlsTokens = {
+                    "libGLX_nvidia", "libnvidia-"
+                };
+                for (std::string_view tok : kStaticTlsTokens) {
+                    if (name.find(tok) != std::string_view::npos) {
+                        ctx->paths->emplace_back(name);
+                        break;
+                    }
+                }
+                return 0;
+            }
             static constexpr std::array<std::string_view, 20> kDriverTokens = {
                 "libvulkan", "libVkLayer_", "libGLX_nvidia", "libnvidia-",
                 "libEGL", "libGL", "libglapi", "libLLVM", "libgallium",
@@ -368,13 +385,13 @@ void VkDispatchTable::pin_driver_modules_for_sanitizer() noexcept {
             };
             for (std::string_view tok : kDriverTokens) {
                 if (name.find(tok) != std::string_view::npos) {
-                    static_cast<std::vector<std::string>*>(data)->emplace_back(name);
+                    ctx->paths->emplace_back(name);
                     break;
                 }
             }
             return 0;
         },
-        &driver_paths);
+        &cb_ctx);
     for (const std::string& path : driver_paths) {
         (void)::dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
     }

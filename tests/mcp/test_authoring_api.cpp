@@ -365,10 +365,26 @@ scene "McpArena" {
         STRATUM_EXPECT_TRUE(rbd.has_value());
         STRATUM_EXPECT_FALSE(sess.ui().is_initialized());
 
-        // 11. render.capture returns ErrorCode::Unsupported cleanly in CPU-only session
+        // 11. render.capture returns ErrorCode::Unsupported cleanly in CPU-only session;
+        //     render.capabilities returns honest CPU-only report and rejects explicit GPU selector.
         auto cap = sess.call_tool("render.capture", parse_ok(R"({"out_path": "out.ppm"})"));
         STRATUM_EXPECT_FALSE(cap.has_value());
         STRATUM_EXPECT_EQ(cap.error().code, ErrorCode::Unsupported);
+
+        auto caps_cpu = sess.call_tool("render.capabilities", parse_ok(R"({})"));
+        STRATUM_EXPECT_TRUE(caps_cpu.has_value());
+        if (caps_cpu) {
+            STRATUM_EXPECT_EQ(caps_cpu->find("active_backend")->string_val, std::string("software"));
+            STRATUM_EXPECT_FALSE(caps_cpu->find("vulkan_active")->bool_val);
+            const auto* hfr = caps_cpu->find("hardware_feature_report");
+            STRATUM_EXPECT_TRUE(hfr != nullptr && hfr->is_object());
+            if (hfr && hfr->find("features")) {
+                STRATUM_EXPECT_EQ(hfr->find("features")->array_val.size(), 13u);
+            }
+        }
+        auto caps_gpu_err = sess.call_tool("render.capabilities", parse_ok(R"({"gpu": "0"})"));
+        STRATUM_EXPECT_FALSE(caps_gpu_err.has_value());
+        STRATUM_EXPECT_EQ(caps_gpu_err.error().code, ErrorCode::Unsupported);
 
         // Missing explicit scene path returns ErrorCode::NotFound
         AuthoringSession missing_sess;
@@ -668,9 +684,9 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 20 exact tools with object inputSchema!
+        // tools/list MUST expose all 21 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 20u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 21u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
@@ -678,7 +694,7 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         }
         for (const char* req : {"scene.query", "scene.patch", "scene.diff", "scene.rollback",
                                 "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
-                                "runtime.assert", "render.capture", "physics.debug",
+                                "runtime.assert", "render.capture", "render.capabilities", "physics.debug",
                                 "profiler.capture", "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",
                                 "schema.components", "diagnostic.snapshot"}) {

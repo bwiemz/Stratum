@@ -3074,6 +3074,16 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("gpu", make_schema_prop("string", "Optional Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or device name substring)"));
+        p.set("nextgen", make_schema_prop("boolean", "Probe capabilities under Next-Gen PBR rendering configuration (default false)"));
+        p.set("p3_all", make_schema_prop("boolean", "Probe capabilities under full Phase 3 rendering configuration (VGeo, VT, RT, Upscaler; default false)"));
+        p.set("prefer_mesh_shaders", make_schema_prop("boolean", "Prefer VK_EXT_mesh_shader over compute+indirect fallback during probe (default true)"));
+        p.set("upscaler_backend", make_schema_prop("string", "Upscaler backend to probe when p3_all=true: auto|native_tsr|dlss|fsr|plugin (default auto)"));
+        p.set("enable_sync_validation", make_schema_prop("boolean", "Request Vulkan synchronization validation during probe (default false)"));
+        defs.push_back({"render.capabilities", "Return structured HardwareFeatureReport across all 13 feature tracks, enumerated Vulkan devices, RHI backends, and active-vs-fallback paths", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("include_bodies", make_schema_prop("boolean", "Include rigid body dump with AABBs & sleep state (default true)"));
         p.set("include_joints", make_schema_prop("boolean", "Include active joints dump (default true)"));
         p.set("include_events", make_schema_prop("boolean", "Include contact/trigger events (default true)"));
@@ -3164,10 +3174,10 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 20> kTools = {
+    static constexpr std::array<std::string_view, 21> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.query", "runtime.play", "runtime.step", "runtime.inspect",
-        "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
+        "runtime.assert", "render.capture", "render.capabilities", "physics.debug", "profiler.capture",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "schema.components", "diagnostic.snapshot"
@@ -3220,6 +3230,7 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "runtime.inspect") return tool_runtime_inspect(a);
     if (tool_name == "runtime.assert") return tool_runtime_assert(a);
     if (tool_name == "render.capture") return tool_render_capture(a);
+    if (tool_name == "render.capabilities") return tool_render_capabilities(a);
     if (tool_name == "physics.debug") return tool_physics_debug(a);
     if (tool_name == "profiler.capture") return tool_profiler_capture(a);
     if (tool_name == "editor.undo") return tool_editor_undo(a);
@@ -5323,6 +5334,139 @@ Result<JsonValue> AuthoringSession::tool_render_capture(const JsonValue& args) {
         dj.set("mae", cap->mae);
         dj.set("max_channel_diff", static_cast<uint32_t>(cap->max_channel_diff));
         out.set("diff", std::move(dj));
+    }
+    return out;
+}
+
+// ============================================================================
+// Tool 21: render.capabilities
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& args) {
+    RenderCapabilitiesRequest req;
+    std::string gpu_str;
+    if (const auto* gv = args.find("gpu")) {
+        if (!try_get_str(gv, gpu_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid render.capabilities 'gpu'"));
+        }
+        auto parsed = rhi::parse_vk_device_selection(gpu_str);
+        if (!parsed) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid render.capabilities 'gpu': " + parsed.error().message));
+        }
+        req.device_selection.gpu_index = parsed->gpu_index;
+        req.device_selection.name_substr = std::move(parsed->name_substr);
+        req.device_selection.vendor_id = parsed->vendor_id;
+        req.device_selection.device_type = parsed->device_type;
+    }
+    (void)try_get_bool(args.find("nextgen"), req.nextgen);
+    (void)try_get_bool(args.find("p3_all"), req.p3_all);
+    (void)try_get_bool(args.find("prefer_mesh_shaders"), req.prefer_mesh_shaders);
+    (void)try_get_str(args.find("upscaler_backend"), req.upscaler_backend);
+    (void)try_get_bool(args.find("enable_sync_validation"), req.enable_sync_validation);
+
+    rhi::HardwareFeatureReport rep{};
+    if (gpu_backend_) {
+        auto qres = gpu_backend_->query_capabilities(req);
+        if (!qres) {
+            return std::unexpected(qres.error());
+        }
+        rep = std::move(*qres);
+    } else {
+        if (!req.device_selection.is_empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Vulkan GPU selector '" + req.device_selection.describe() +
+                    "' requires Vulkan GPU backend (unavailable in CPU-only session)"));
+        }
+        rep = rhi::make_non_vulkan_feature_report(
+            "software", "Vulkan GPU backend not attached to AuthoringSession (CPU-only mode)");
+    }
+
+    std::vector<rhi::RhiBackendInfo> backends = rhi::enumerate_rhi_backends();
+    if (rep.vulkan_active && rep.selected_device.has_value()) {
+        const rhi::VulkanDeviceSummary& sd = *rep.selected_device;
+        for (auto& b : backends) {
+            if (b.kind == rhi::RhiBackendKind::Vulkan) {
+                b.runtime_available = true;
+                b.caps.device_name = sd.device_name;
+                b.caps.api_version = "Vulkan " + sd.api_version;
+                b.caps.driver_info = sd.driver_info.empty()
+                    ? sd.driver_name
+                    : (sd.driver_name + " (" + sd.driver_info + ")");
+                b.caps.hardware_accelerated = sd.hardware_accelerated;
+                b.caps.supports_compute = true;
+                b.caps.supports_mesh_shaders = sd.has_mesh_shader;
+                b.caps.supports_ray_tracing = sd.has_ray_query || sd.has_ray_tracing_pipeline;
+                b.caps.supports_bindless = sd.has_bindless_textures;
+                b.caps.max_texture_dim = sd.max_image_dimension_2d;
+                b.caps.dedicated_vram_bytes = sd.dedicated_vram_bytes;
+                const double vram_mib = static_cast<double>(sd.dedicated_vram_bytes) / (1024.0 * 1024.0);
+                b.detail = std::format("{} ({}, {}, {:.0f} MiB VRAM, RT={}, MeshShader={}, Bindless={})",
+                                       b.caps.device_name,
+                                       b.caps.api_version,
+                                       b.caps.driver_info,
+                                       vram_mib,
+                                       b.caps.supports_ray_tracing ? "yes" : "no",
+                                       b.caps.supports_mesh_shaders ? "yes" : "no",
+                                       b.caps.supports_bindless ? "yes" : "no");
+                break;
+            }
+        }
+    }
+    const rhi::RhiBackendKind auto_backend = rhi::resolve_rhi_backend_from(rhi::RhiBackendKind::Auto, backends);
+
+    JsonValue out = JsonValue::make_object();
+    out.set("active_backend", rep.backend);
+    out.set("auto_backend", std::string(rhi::to_string(auto_backend)));
+    out.set("vulkan_active", rep.vulkan_active);
+
+    JsonValue backends_arr = JsonValue::make_array();
+    for (const auto& b : backends) {
+        JsonValue bj = JsonValue::make_object();
+        bj.set("name", b.name);
+        bj.set("compiled_in", b.compiled_in);
+        bj.set("runtime_available", b.runtime_available);
+        bj.set("device_name", b.caps.device_name);
+        bj.set("api_version", b.caps.api_version);
+        bj.set("driver_info", b.caps.driver_info);
+        bj.set("dedicated_vram_bytes", b.caps.dedicated_vram_bytes);
+        bj.set("hardware_accelerated", b.caps.hardware_accelerated);
+        bj.set("detail", b.detail);
+        backends_arr.push_back(std::move(bj));
+    }
+    out.set("rhi_backends", std::move(backends_arr));
+
+    JsonValue vk_arr = JsonValue::make_array();
+    for (const auto& d : rep.enumerated_devices) {
+        if (auto parsed = scene::parse_json(rhi::to_json(d, 0))) {
+            vk_arr.push_back(std::move(*parsed));
+        }
+    }
+    out.set("vulkan_devices", std::move(vk_arr));
+
+    if (rep.selected_device.has_value()) {
+        if (auto parsed = scene::parse_json(rhi::to_json(*rep.selected_device, 0))) {
+            out.set("selected_device", std::move(*parsed));
+        }
+    } else {
+        out.set("selected_device", JsonValue(nullptr));
+    }
+
+    JsonValue active_arr = JsonValue::make_array();
+    for (const std::string& name : rep.active_feature_names()) {
+        active_arr.push_back(name);
+    }
+    out.set("active_features", std::move(active_arr));
+
+    JsonValue fallback_arr = JsonValue::make_array();
+    for (const std::string& name : rep.fallback_feature_names()) {
+        fallback_arr.push_back(name);
+    }
+    out.set("fallback_features", std::move(fallback_arr));
+
+    if (auto parsed_rep = scene::parse_json(rhi::to_json(rep, 0))) {
+        out.set("hardware_feature_report", std::move(*parsed_rep));
     }
     return out;
 }

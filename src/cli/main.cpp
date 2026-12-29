@@ -18,6 +18,7 @@
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_cache.hpp"
@@ -75,8 +76,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "Runtime, Editor & Benchmark Commands:\n"
         "  run <scene.stscene> [options]          Load, simulate, and render a .stscene\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H]\n"
-        "      [--backend auto|vulkan|opengl|software] [--nextgen] [--plugin <path>]\n"
-        "  info [--backends] [--json]             Inspect host platform targets & RHI graphics backends\n"
+        "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--nextgen] [--plugin <path>]\n"
+        "  info [--backends] [--gpu <sel>] [--json]\n"
+        "                                         Inspect host platform targets, Vulkan GPUs, & hardware features\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
         "  bench [options]                        Run in-process engine benchmarks\n"
@@ -87,7 +89,7 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--max-rss-growth-mb M] [--max-rss-slope-kb-per-1k K] [--json <path|->]\n"
         "  visual-test --manifest <path> [opts]   Run golden visual regression & GPU sync validation suite\n"
         "      [--case <name>] [--update-golden] [--diff-dir <dir>]\n"
-        "      [--backend auto|vulkan|opengl|software] [--sync-validation] [--json <path|->]\n"
+        "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--sync-validation] [--json <path|->]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
@@ -112,6 +114,7 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --width <W>                 Render width in pixels (default 1280)\n"
         "  --height <H>                Render height in pixels (default 720)\n"
         "  --backend <name>            Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
+        "  --gpu <sel>                 Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
         "  --nextgen                   Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
         "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
         "  --replay-out <path>         Alias for --record-replay <path>\n"
@@ -168,6 +171,7 @@ void print_visual_test_usage(FILE* stream, std::string_view argv0) {
         "  --update-golden         Write rendered frames back to the manifest golden paths\n"
         "  --diff-dir <dir>        Write actual, side-by-side diff, and heatmap PPMs into <dir>\n"
         "  --backend <name>        auto|vulkan|opengl|software (default: auto)\n"
+        "  --gpu <sel>             Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
         "  --sync-validation       Enable Vulkan VK_EXT_validation_features Synchronization Validation\n"
         "  --best-practices        Enable Vulkan Best-Practices validation checks\n"
         "  --gpu-assisted          Enable Vulkan GPU-Assisted validation checks\n"
@@ -311,6 +315,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     uint32_t width = 1280;
     uint32_t height = 720;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    stratum::rhi::VkDeviceSelection gpu_selection{};
     std::filesystem::path dump_ppm_path;
     std::filesystem::path record_replay_path;
     std::filesystem::path playback_replay_path;
@@ -403,6 +408,15 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                 std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|d3d12|metal|software)\n");
                 return 2;
             }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
+                return 2;
+            }
+            gpu_selection = *parsed;
         } else if (arg == "--plugin") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -482,6 +496,11 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
 
 #if defined(STRATUM_NO_VULKAN)
     (void)nextgen;
+    if (!gpu_selection.is_empty()) {
+        std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                     gpu_selection.describe().c_str());
+        return 2;
+    }
     if (backend != stratum::rhi::RhiBackendKind::Auto &&
         backend != stratum::rhi::RhiBackendKind::Software) {
         std::fprintf(stderr,
@@ -601,6 +620,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         stratum::runtime::EngineRuntime rt;
         stratum::runtime::RuntimeConfig cfg{};
         cfg.backend = backend;
+        cfg.device_selection = gpu_selection;
         cfg.headless = headless;
         cfg.enable_renderer = true;
         cfg.width = width;
@@ -1643,6 +1663,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     uint32_t width = 320u;
     uint32_t height = 180u;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    stratum::rhi::VkDeviceSelection gpu_selection{};
     bool p3_all = false;
     bool no_auto_plugins = false;
     bool warmup_explicit = false;
@@ -1707,6 +1728,15 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
                 std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
                 return 2;
             }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
+                return 2;
+            }
+            gpu_selection = *parsed;
         } else if (arg == "--p3-all") {
             p3_all = true;
         } else if (arg == "--no-auto-plugins") {
@@ -1797,6 +1827,11 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
 
 #if defined(STRATUM_NO_VULKAN)
     (void)p3_all;
+    if (!gpu_selection.is_empty()) {
+        std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                     gpu_selection.describe().c_str());
+        return 2;
+    }
     if (backend != stratum::rhi::RhiBackendKind::Auto &&
         backend != stratum::rhi::RhiBackendKind::Software) {
         std::fprintf(stderr, "CPU-only soak only supports '--backend software' or '--backend auto'\n");
@@ -1856,6 +1891,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             rcfg.headless = true;
             rcfg.enable_renderer = true;
             rcfg.backend = backend;
+            rcfg.device_selection = gpu_selection;
             rcfg.width = width;
             rcfg.height = height;
             rcfg.nextgen = p3_all;
@@ -2072,6 +2108,7 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     std::filesystem::path diff_dir;
     std::string json_out;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    stratum::rhi::VkDeviceSelection gpu_selection{};
     bool update_golden = false;
     bool sync_validation = false;
     bool best_practices = false;
@@ -2115,6 +2152,15 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
                 return 2;
             }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
+                return 2;
+            }
+            gpu_selection = *parsed;
         } else if (arg == "--sync-validation") {
             sync_validation = true;
         } else if (arg == "--best-practices") {
@@ -2206,6 +2252,11 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     (void)gpu_assisted;
     (void)allowed_vuids;
     (void)require_vk_val;
+    if (!gpu_selection.is_empty()) {
+        std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                     gpu_selection.describe().c_str());
+        return 2;
+    }
     if (backend != stratum::rhi::RhiBackendKind::Auto &&
         backend != stratum::rhi::RhiBackendKind::Software) {
         std::fprintf(stderr, "CPU-only visual-test only supports '--backend software' or '--backend auto'\n");
@@ -2278,6 +2329,7 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 stratum::runtime::EngineRuntime rt;
                 stratum::runtime::RuntimeConfig rcfg{};
                 rcfg.backend = backend;
+                rcfg.device_selection = gpu_selection;
                 rcfg.headless = true;
                 rcfg.enable_renderer = true;
                 rcfg.width = spec.width;
@@ -2558,17 +2610,31 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
 int cmd_info(int argc, char** argv) {
     bool json_out = false;
     bool backends_only = false;
+    stratum::rhi::VkDeviceSelection gpu_selection{};
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") {
             std::fprintf(stdout,
-                         "Usage: %s info [--backends] [--json]\n"
+                         "Usage: %s info [--backends] [--gpu <sel>] [--json]\n"
                          "  --backends   Display available RHI graphics backends & hardware capabilities\n"
+                         "  --gpu <sel>  Select a Vulkan GPU to probe (index, discrete|integrated|cpu, vendor, or name)\n"
                          "  --json       Output structured JSON\n",
                          argc > 0 ? argv[0] : "stratum");
             return 0;
         } else if (arg == "--backends") {
             backends_only = true;
+        } else if (arg == "--gpu") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --gpu\n");
+                return 2;
+            }
+            const char* v = argv[++i];
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
+                return 2;
+            }
+            gpu_selection = *parsed;
         } else if (arg == "--json") {
             json_out = true;
         } else {
@@ -2582,11 +2648,68 @@ int cmd_info(int argc, char** argv) {
         stratum::set_log_stderr_only(true);
     }
 
-#if !defined(STRATUM_NO_VULKAN)
+#if defined(STRATUM_NO_VULKAN)
+    if (!gpu_selection.is_empty()) {
+        std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                     gpu_selection.describe().c_str());
+        return 1;
+    }
+    const std::vector<stratum::rhi::VulkanDeviceSummary> vk_devices{};
+    const bool vvl_avail = false;
+    const bool syncval_avail = false;
+    const std::string vvl_desc;
+    const uint32_t vvl_spec_ver = 0u;
+    const uint32_t vvl_impl_ver = 0u;
+    const stratum::rhi::HardwareFeatureReport hw_report =
+        stratum::rhi::make_non_vulkan_feature_report("software", "CPU-only build (STRATUM_NO_VULKAN=1)");
+#else
     stratum::rhi::register_gpu_rhi_backends();
+    const stratum::rhi::VulkanLayerAvailability vvl_info = stratum::rhi::probe_vulkan_validation_layers();
+    const bool vvl_avail = vvl_info.validation_layer_available;
+    const bool syncval_avail = vvl_info.sync_validation_available;
+    const std::string vvl_desc = vvl_info.validation_layer_description;
+    const uint32_t vvl_spec_ver = vvl_info.validation_spec_version;
+    const uint32_t vvl_impl_ver = vvl_info.validation_impl_version;
+
+    std::vector<stratum::rhi::VulkanDeviceSummary> vk_devices;
+    if (auto enum_res = stratum::rhi::enumerate_vulkan_devices()) {
+        vk_devices = std::move(*enum_res);
+    }
+
+    stratum::rhi::HardwareFeatureReport hw_report{};
+    auto probe_rep = stratum::rhi::probe_vulkan_hardware_feature_report(gpu_selection, true);
+    if (!probe_rep) {
+        const auto env_sel = stratum::rhi::parse_vk_device_selection_from_env();
+        const bool env_sel_explicit = !env_sel.has_value() || !env_sel->is_empty();
+        if (!gpu_selection.is_empty() || env_sel_explicit) {
+            std::fprintf(stderr, "Failed selecting Vulkan GPU: %s\n", probe_rep.error().message.c_str());
+            return 1;
+        }
+        hw_report = stratum::rhi::make_non_vulkan_feature_report("software", probe_rep.error().message);
+        hw_report.enumerated_devices = vk_devices;
+        hw_report.validation_layer_available = vvl_avail;
+        hw_report.sync_validation_available = syncval_avail;
+    } else {
+        hw_report = std::move(*probe_rep);
+        if (vk_devices.empty()) {
+            vk_devices = hw_report.enumerated_devices;
+        }
+    }
 #endif
+
     const stratum::platform::PlatformCapabilities pcaps = stratum::platform::query_platform_capabilities();
-    const std::vector<stratum::rhi::RhiBackendInfo> backends = stratum::rhi::enumerate_rhi_backends();
+    std::vector<stratum::rhi::RhiBackendInfo> backends = stratum::rhi::enumerate_rhi_backends();
+#if !defined(STRATUM_NO_VULKAN)
+    if (!gpu_selection.is_empty()) {
+        const stratum::rhi::RhiBackendInfo sel_vk = stratum::rhi::probe_vulkan_backend(gpu_selection);
+        for (auto& b : backends) {
+            if (b.kind == stratum::rhi::RhiBackendKind::Vulkan) {
+                b = sel_vk;
+                break;
+            }
+        }
+    }
+#endif
     const stratum::rhi::RhiBackendKind auto_resolved =
         stratum::rhi::resolve_rhi_backend_from(stratum::rhi::RhiBackendKind::Auto, backends);
     const stratum::rhi::ShaderDirResolution shader_dir_res = stratum::rhi::resolve_shader_directory();
@@ -2617,11 +2740,55 @@ int cmd_info(int argc, char** argv) {
             bj.set("runtime_available", stratum::scene::JsonValue(b.runtime_available));
             bj.set("device_name", stratum::scene::JsonValue(b.caps.device_name));
             bj.set("api_version", stratum::scene::JsonValue(b.caps.api_version));
+            bj.set("driver_info", stratum::scene::JsonValue(b.caps.driver_info));
+            bj.set("dedicated_vram_bytes", stratum::scene::JsonValue(b.caps.dedicated_vram_bytes));
             bj.set("hardware_accelerated", stratum::scene::JsonValue(b.caps.hardware_accelerated));
+            bj.set("supports_mesh_shaders", stratum::scene::JsonValue(b.caps.supports_mesh_shaders));
+            bj.set("supports_ray_tracing", stratum::scene::JsonValue(b.caps.supports_ray_tracing));
+            bj.set("supports_bindless", stratum::scene::JsonValue(b.caps.supports_bindless));
             bj.set("detail", stratum::scene::JsonValue(b.detail));
             arr.array_val.push_back(std::move(bj));
         }
         root.set("backends", std::move(arr));
+
+        stratum::scene::JsonValue vk_arr = stratum::scene::JsonValue::make_array();
+        for (const auto& d : vk_devices) {
+            if (auto parsed = stratum::scene::parse_json(stratum::rhi::to_json(d, 0))) {
+                vk_arr.array_val.push_back(std::move(*parsed));
+            }
+        }
+        root.set("vulkan_devices", std::move(vk_arr));
+
+        if (hw_report.selected_device.has_value()) {
+            if (auto parsed = stratum::scene::parse_json(stratum::rhi::to_json(*hw_report.selected_device, 0))) {
+                root.set("selected_gpu", std::move(*parsed));
+            }
+        } else {
+            root.set("selected_gpu", stratum::scene::JsonValue(nullptr));
+        }
+
+        {
+            stratum::scene::JsonValue vlj = stratum::scene::JsonValue::make_object();
+            vlj.set("validation_layer_available", stratum::scene::JsonValue(vvl_avail));
+            vlj.set("sync_validation_available", stratum::scene::JsonValue(syncval_avail));
+            vlj.set("description", stratum::scene::JsonValue(vvl_desc));
+            vlj.set("spec_version", stratum::scene::JsonValue(vvl_spec_ver));
+            vlj.set("impl_version", stratum::scene::JsonValue(vvl_impl_ver));
+            root.set("validation_layers", std::move(vlj));
+        }
+        {
+            stratum::scene::JsonValue upj = stratum::scene::JsonValue::make_object();
+            upj.set("ngx_runtime_detected", stratum::scene::JsonValue(hw_report.upscaler_ngx_detected));
+            upj.set("ngx_dlss_supported", stratum::scene::JsonValue(hw_report.upscaler_dlss_supported));
+            upj.set("fsr_runtime_detected", stratum::scene::JsonValue(hw_report.upscaler_fsr_detected));
+            upj.set("requested", stratum::scene::JsonValue(hw_report.upscaler_requested));
+            upj.set("active", stratum::scene::JsonValue(hw_report.upscaler_active));
+            root.set("upscaler_probe", std::move(upj));
+        }
+        if (auto parsed_rep = stratum::scene::parse_json(stratum::rhi::to_json(hw_report, 0))) {
+            root.set("hardware_feature_report", std::move(*parsed_rep));
+        }
+
         root.set("shader_dir", stratum::scene::JsonValue(shader_dir_res.directory.string()));
         root.set("shader_dir_source", stratum::scene::JsonValue(std::string(stratum::rhi::to_string(shader_dir_res.source))));
         {
@@ -2678,6 +2845,36 @@ int cmd_info(int argc, char** argv) {
                         b.caps.hardware_accelerated ? "true" : "false",
                         b.detail.c_str());
         }
+        std::printf("Vulkan Devices (%zu):\n", vk_devices.size());
+        for (const auto& d : vk_devices) {
+            const double vram_mib = static_cast<double>(d.dedicated_vram_bytes) / (1024.0 * 1024.0);
+            const bool is_sel = hw_report.selected_device.has_value() &&
+                                hw_report.selected_device->index == d.index;
+            std::printf("  %s [%u] %s | type=%s | vendor=0x%04X (%s) | driver=%s (%s) | vk=%s | conf=%s | vram=%.0f MiB\n",
+                        is_sel ? "*" : " ",
+                        d.index,
+                        d.device_name.c_str(),
+                        d.device_type_name.c_str(),
+                        d.vendor_id,
+                        d.vendor_name.c_str(),
+                        d.driver_name.c_str(),
+                        d.driver_info.c_str(),
+                        d.api_version.c_str(),
+                        d.conformance_version.c_str(),
+                        vram_mib);
+        }
+        std::printf("Validation Layers: vvl=%s | sync_validation=%s | Upscaler Probe: ngx=%s (dlss=%s) fsr=%s\n",
+                    vvl_avail ? "true" : "false",
+                    syncval_avail ? "true" : "false",
+                    hw_report.upscaler_ngx_detected ? "true" : "false",
+                    hw_report.upscaler_dlss_supported ? "true" : "false",
+                    hw_report.upscaler_fsr_detected ? "true" : "false");
+        std::printf("Hardware Features (%zu tracks): active=%u fallback=%u supported_inactive=%u unsupported=%u\n",
+                    hw_report.features.size(),
+                    hw_report.count_by_state(stratum::rhi::FeatureState::Active),
+                    hw_report.count_by_state(stratum::rhi::FeatureState::FallbackActive),
+                    hw_report.count_by_state(stratum::rhi::FeatureState::SupportedInactive),
+                    hw_report.count_by_state(stratum::rhi::FeatureState::Unsupported));
         std::printf("MemoryTracker | live_bytes=%llu\n", static_cast<unsigned long long>(live_bytes));
     }
 

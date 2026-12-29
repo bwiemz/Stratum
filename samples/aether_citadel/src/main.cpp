@@ -23,6 +23,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/rhi/feature_report.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
@@ -50,6 +51,7 @@ using namespace stratum;
 
 struct GameOptions {
     rhi::RhiBackendKind backend = rhi::RhiBackendKind::Auto;
+    rhi::VkDeviceSelection gpu_selection{};
     bool headless = false;
     bool cpu_only = false;
     bool verify_completion = false;
@@ -98,6 +100,7 @@ void print_usage(const char* argv0) {
         "  --width <W>             Framebuffer width (default 1280)\n"
         "  --height <H>            Framebuffer height (default 720)\n"
         "  --backend <name>        Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
+        "  --gpu <sel>             Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
         "  --scene <path>          Override Level 1 scene path\n"
         "  --level2 <path>         Override Level 2 scene path\n"
         "  --dump-ppm <path>       Write final framebuffer P6 PPM\n"
@@ -166,6 +169,13 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             if (!parse_u32(argv[++i], opts.height) || opts.height == 0u) return false;
         } else if (arg == "--backend" && i + 1 < argc) {
             if (!rhi::parse_rhi_backend(argv[++i], opts.backend)) return false;
+        } else if (arg == "--gpu" && i + 1 < argc) {
+            auto parsed = rhi::parse_vk_device_selection(argv[++i]);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector: %s\n", parsed.error().message.c_str());
+                return false;
+            }
+            opts.gpu_selection = *parsed;
         } else if (arg == "--scene" && i + 1 < argc) {
             opts.scene_path = argv[++i];
         } else if (arg == "--level2" && i + 1 < argc) {
@@ -710,6 +720,15 @@ int main(int argc, char** argv) {
     std::string shader_dir_str;
     std::string shader_dir_source = "none";
     uint32_t external_shaders_loaded = 0u;
+    std::string gpu_device_name = "Software Rasterizer";
+    std::string gpu_driver_str = "Stratum CPU Software RHI";
+    uint64_t gpu_dedicated_vram_bytes = 0ULL;
+    bool vk_validation_enabled = false;
+    bool vk_sync_validation_enabled = false;
+    uint64_t vk_validation_errors = 0ULL;
+    uint64_t vk_sync_errors = 0ULL;
+    rhi::HardwareFeatureReport hw_feature_report =
+        rhi::make_non_vulkan_feature_report(active_backend_name);
     std::string runtime_error_msg;
 
     const bool enable_profiler = !opts.profile_trace_path.empty();
@@ -747,6 +766,11 @@ int main(int argc, char** argv) {
         cfg.height = opts.height;
         cfg.title = opts.p3_all ? "Aether Citadel: Relic Run (P3 Edition)" : "Aether Citadel: Relic Run";
 #if defined(STRATUM_NO_VULKAN)
+        if (!opts.gpu_selection.is_empty()) {
+            std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                         opts.gpu_selection.describe().c_str());
+            return 1;
+        }
         cfg.backend = (opts.backend == rhi::RhiBackendKind::Auto)
             ? rhi::RhiBackendKind::Software
             : opts.backend;
@@ -754,6 +778,7 @@ int main(int argc, char** argv) {
         cfg.enable_cloth_hair = opts.p3_all;
 #else
         cfg.backend = opts.backend;
+        cfg.device_selection = opts.gpu_selection;
         cfg.nextgen = opts.nextgen;
         if (opts.p3_all) {
             cfg.enable_ddgi = true;
@@ -1974,6 +1999,19 @@ int main(int argc, char** argv) {
 #if !defined(STRATUM_NO_VULKAN)
         if (runtime_ready && rt.renderer().is_initialized()) {
             active_backend_name = std::string(rt.renderer().active_backend_name());
+            hw_feature_report = rt.renderer().hardware_feature_report();
+            if (hw_feature_report.selected_device.has_value()) {
+                const auto& sd = *hw_feature_report.selected_device;
+                gpu_device_name = sd.device_name;
+                gpu_driver_str = sd.driver_info.empty()
+                    ? sd.driver_name
+                    : (sd.driver_name + " " + sd.driver_info);
+                gpu_dedicated_vram_bytes = sd.dedicated_vram_bytes;
+            } else if (const auto* alt = rt.renderer().active_rhi_device()) {
+                gpu_device_name = alt->capabilities().device_name;
+                gpu_driver_str = alt->capabilities().driver_info;
+                gpu_dedicated_vram_bytes = alt->capabilities().dedicated_vram_bytes;
+            }
         }
 #endif
         if (runtime_ready && opts.no_plugin) {
@@ -2304,6 +2342,27 @@ int main(int argc, char** argv) {
                 render::FrameStats pfs{};
                 (void)rt.flush_and_readback_stats(pfs);
                 active_backend_name = std::string(rt.renderer().active_backend_name());
+                hw_feature_report = rt.renderer().hardware_feature_report();
+                if (hw_feature_report.selected_device.has_value()) {
+                    const auto& sd = *hw_feature_report.selected_device;
+                    gpu_device_name = sd.device_name;
+                    gpu_driver_str = sd.driver_info.empty()
+                        ? sd.driver_name
+                        : (sd.driver_name + " " + sd.driver_info);
+                    gpu_dedicated_vram_bytes = sd.dedicated_vram_bytes;
+                } else if (const auto* alt = rt.renderer().active_rhi_device()) {
+                    gpu_device_name = alt->capabilities().device_name;
+                    gpu_driver_str = alt->capabilities().driver_info;
+                    gpu_dedicated_vram_bytes = alt->capabilities().dedicated_vram_bytes;
+                }
+                if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan &&
+                    rt.renderer().context().is_initialized()) {
+                    const auto vrep = rt.renderer().context().validation_report();
+                    vk_validation_enabled = vrep.validation_enabled;
+                    vk_sync_validation_enabled = vrep.sync_validation_enabled;
+                    vk_validation_errors = std::max(vk_validation_errors, vrep.error_count);
+                    vk_sync_errors = std::max(vk_sync_errors, vrep.sync_error_count);
+                }
                 const auto& rcfg = rt.renderer().config();
                 if (rcfg.enable_ddgi) {
                     ddgi_on = true;
@@ -2682,6 +2741,19 @@ int main(int argc, char** argv) {
             mp_server.shutdown();
         }
 
+#if !defined(STRATUM_NO_VULKAN)
+        if (rt.renderer().is_initialized()) {
+            hw_feature_report = rt.renderer().hardware_feature_report();
+            if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan &&
+                rt.renderer().context().is_initialized()) {
+                const auto vrep = rt.renderer().context().validation_report();
+                vk_validation_enabled = vk_validation_enabled || vrep.validation_enabled;
+                vk_sync_validation_enabled = vk_sync_validation_enabled || vrep.sync_validation_enabled;
+                vk_validation_errors = std::max(vk_validation_errors, vrep.error_count);
+                vk_sync_errors = std::max(vk_sync_errors, vrep.sync_error_count);
+            }
+        }
+#endif
         rt.set_crowd_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
@@ -2797,6 +2869,15 @@ int main(int argc, char** argv) {
             : "skipped (not requested)"
     });
     checks.push_back(CompletionCheck{
+        "vk_validation", vk_validation_enabled,
+        !vk_validation_enabled || (vk_validation_errors == 0ULL && vk_sync_errors == 0ULL),
+        vk_validation_enabled
+            ? ("errors=" + std::to_string(vk_validation_errors) +
+               " sync_errors=" + std::to_string(vk_sync_errors) +
+               " sync_enabled=" + std::string(vk_sync_validation_enabled ? "true" : "false"))
+            : "skipped (validation not enabled)"
+    });
+    checks.push_back(CompletionCheck{
         "live_bytes", true, live_bytes == 0ULL,
         "live_bytes=" + std::to_string(live_bytes) + " (expected 0)"
     });
@@ -2811,6 +2892,8 @@ int main(int argc, char** argv) {
     const bool base_checks_passed =
         runtime_error_msg.empty() &&
         live_bytes == 0ULL &&
+        vk_validation_errors == 0ULL &&
+        vk_sync_errors == 0ULL &&
         replay_ok &&
         !mp_failed &&
         (!opts.verify_save_reload || (save_ok && bak_fallback_ok)) &&
@@ -2941,6 +3024,40 @@ int main(int argc, char** argv) {
         root.set("fixed_ticks", total_fixed_ticks);
         root.set("fps", opts.fps);
         root.set("backend", active_backend_name);
+        root.set("gpu_device", gpu_device_name);
+        root.set("gpu_driver", gpu_driver_str);
+        root.set("dedicated_vram_bytes", gpu_dedicated_vram_bytes);
+        root.set("vk_validation_enabled", vk_validation_enabled);
+        root.set("vk_sync_validation_enabled", vk_sync_validation_enabled);
+        root.set("vk_validation_errors", vk_validation_errors);
+        root.set("vk_sync_errors", vk_sync_errors);
+        {
+            scene::JsonValue fsum = scene::JsonValue::make_object();
+            scene::JsonValue act = scene::JsonValue::make_array();
+            for (const std::string& n : hw_feature_report.feature_names_with_state(rhi::FeatureState::Active)) {
+                act.push_back(n);
+            }
+            scene::JsonValue fb = scene::JsonValue::make_array();
+            for (const std::string& n : hw_feature_report.feature_names_with_state(rhi::FeatureState::FallbackActive)) {
+                fb.push_back(n);
+            }
+            scene::JsonValue si = scene::JsonValue::make_array();
+            for (const std::string& n : hw_feature_report.feature_names_with_state(rhi::FeatureState::SupportedInactive)) {
+                si.push_back(n);
+            }
+            scene::JsonValue un = scene::JsonValue::make_array();
+            for (const std::string& n : hw_feature_report.feature_names_with_state(rhi::FeatureState::Unsupported)) {
+                un.push_back(n);
+            }
+            fsum.set("active", std::move(act));
+            fsum.set("fallback", std::move(fb));
+            fsum.set("supported_inactive", std::move(si));
+            fsum.set("unsupported", std::move(un));
+            root.set("feature_summary", std::move(fsum));
+        }
+        if (auto parsed_hfr = scene::parse_json(rhi::to_json(hw_feature_report, 0))) {
+            root.set("hardware_feature_report", std::move(*parsed_hfr));
+        }
         root.set("p3_active", opts.p3_all);
         root.set("verify_completion", opts.verify_completion);
         root.set("passed", overall_passed);

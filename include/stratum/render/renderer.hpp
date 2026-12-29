@@ -21,6 +21,7 @@
 #include "stratum/render/virtual_geometry_renderer.hpp"
 #include "stratum/render/virtual_texture_renderer.hpp"
 #include "stratum/rhi/debug_view.hpp"
+#include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -128,6 +129,8 @@ struct RendererConfig {
     bool enable_best_practices = false;
     bool enable_gpu_assisted = false;
     std::vector<std::string> allowed_validation_vuids;
+    rhi::VkDeviceSelection device_selection{};
+    bool enable_hdr_swapchain = false;
     uint32_t shadow_map_size = 2048;
     uint32_t csm_shadow_map_size = 1024;
     float exposure = 1.0f;
@@ -522,6 +525,13 @@ public:
     [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;
 
     [[nodiscard]] rhi::VramStats vram_stats() const;
+    [[nodiscard]] rhi::HardwareFeatureReport hardware_feature_report() const;
+    [[nodiscard]] bool vt_fallback_active() const noexcept { return vt_fallback_active_; }
+    [[nodiscard]] const std::string& vt_status_reason() const noexcept { return vt_status_reason_; }
+    [[nodiscard]] bool rt_fallback_active() const noexcept { return rt_fallback_active_; }
+    [[nodiscard]] const std::string& rt_status_reason() const noexcept { return rt_status_reason_; }
+    [[nodiscard]] bool swapchain_hdr_supported() const noexcept { return swapchain_hdr_supported_; }
+    [[nodiscard]] bool swapchain_hdr_active() const noexcept { return swapchain_hdr_active_; }
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
@@ -742,6 +752,10 @@ private:
                                                uint32_t min_draw_cmds);
     void write_frame_descriptors(FrameResources& fr);
     void write_frame_postprocess_descriptors(FrameResources& fr);
+    void write_timestamp(VkCommandBuffer cmd,
+                         VkPipelineStageFlagBits stage,
+                         VkQueryPool pool,
+                         uint32_t query) const noexcept;
     void readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept;
 
     [[nodiscard]] Status sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t min_skinned_verts);
@@ -768,6 +782,11 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkColorSpaceKHR swapchain_color_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    bool swapchain_hdr_supported_ = false;
+    bool swapchain_hdr_active_ = false;
+    std::string swapchain_hdr_path_ = "headless_offscreen_ldr";
+    std::string hdr_status_reason_;
     VkExtent2D swapchain_extent_{0, 0};
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
@@ -1018,6 +1037,10 @@ private:
     uint64_t last_alias_savings_bytes_ = 0;
     uint64_t last_aliased_bytes_ = 0;
     uint64_t last_unaliased_bytes_ = 0;
+    bool vt_fallback_active_ = false;
+    std::string vt_status_reason_;
+    bool rt_fallback_active_ = false;
+    std::string rt_status_reason_;
     FrameStats last_stats_{};
     bool initialized_ = false;
 };

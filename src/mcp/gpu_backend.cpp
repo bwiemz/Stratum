@@ -462,6 +462,44 @@ public:
         sample.pipeline_cache_rebuilt = pc_stats.corrupt_or_mismatched_rebuilt;
         return sample;
     }
+
+    Result<rhi::HardwareFeatureReport> query_capabilities(
+        const RenderCapabilitiesRequest& req) override {
+        render::RendererConfig rcfg{};
+        if (req.p3_all) {
+            rcfg.enable_p3_defaults();
+        } else if (req.nextgen) {
+            rcfg.enable_nextgen_defaults();
+        }
+        rcfg.backend = rhi::RhiBackendKind::Vulkan;
+        rcfg.headless = true;
+        rcfg.width = 64u;
+        rcfg.height = 64u;
+        rcfg.device_selection = req.device_selection;
+        rcfg.prefer_mesh_shaders = req.prefer_mesh_shaders;
+        rcfg.enable_validation = req.enable_sync_validation;
+        rcfg.require_validation = req.enable_sync_validation;
+        rcfg.enable_sync_validation = req.enable_sync_validation;
+        // Read-only probe: avoid mutating STRATUM_CACHE_DIR during MCP capability inspection.
+        rcfg.enable_pipeline_cache = false;
+        if (!req.upscaler_backend.empty()) {
+            render::UpscalerBackend parsed_up = render::UpscalerBackend::Auto;
+            if (!render::parse_upscaler_backend(req.upscaler_backend, parsed_up)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Unknown render.capabilities 'upscaler_backend': " + req.upscaler_backend));
+            }
+            rcfg.upscaler_backend = parsed_up;
+        }
+
+        render::Renderer renderer;
+        if (auto st = renderer.init(rcfg); !st) {
+            return std::unexpected(st.error());
+        }
+        rhi::HardwareFeatureReport report = renderer.hardware_feature_report();
+        renderer.shutdown();
+        return report;
+    }
 };
 
 } // namespace

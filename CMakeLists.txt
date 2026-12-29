@@ -160,6 +160,7 @@ list(APPEND _stratum_subdirs
     tests/assets_scene
     tests/terrain
     tests/particles
+    tests/rhi
     tests/render
     tests/physics
     tests/nav
@@ -266,6 +267,7 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
         foreach(_aether_dep_target IN ITEMS
             test_visual_regression_cpu
             test_visual_regression_gpu
+            test_vulkan_hardware_validation
             test_soak_stability
             test_soak_gpu
             test_authoring_api
@@ -278,6 +280,12 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
                 add_dependencies(${_aether_dep_target} aether_game_plugin)
             endif()
         endforeach()
+        if(TARGET test_vulkan_hardware_validation AND TARGET aether_citadel)
+            add_dependencies(test_vulkan_hardware_validation aether_citadel)
+            target_compile_definitions(test_vulkan_hardware_validation PRIVATE
+                STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
+            )
+        endif()
         foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor)
             if(TARGET ${_aether_refl_test})
                 target_compile_definitions(${_aether_refl_test} PRIVATE

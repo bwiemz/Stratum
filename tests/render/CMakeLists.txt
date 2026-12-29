@@ -148,4 +148,38 @@ if(NOT STRATUM_NO_VULKAN)
     endif()
 
     add_test(NAME test_visual_regression_gpu COMMAND test_visual_regression_gpu)
+
+    add_executable(test_vulkan_hardware_validation
+        test_vulkan_hardware_validation.cpp
+    )
+
+    target_compile_features(test_vulkan_hardware_validation PRIVATE cxx_std_23)
+
+    target_link_libraries(test_vulkan_hardware_validation
+        PRIVATE
+            stratum_runtime
+            stratum_mcp
+            stratum_scene
+    )
+
+    target_compile_definitions(test_vulkan_hardware_validation
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+    )
+
+    add_dependencies(test_vulkan_hardware_validation stratum_cli)
+    if(TARGET aether_citadel)
+        target_compile_definitions(test_vulkan_hardware_validation
+            PRIVATE
+                STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
+        )
+        add_dependencies(test_vulkan_hardware_validation aether_citadel)
+    endif()
+    if(TARGET aether_game_plugin)
+        add_dependencies(test_vulkan_hardware_validation aether_game_plugin)
+    endif()
+
+    add_test(NAME test_vulkan_hardware_validation COMMAND test_vulkan_hardware_validation)
 endif()

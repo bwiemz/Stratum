@@ -652,14 +652,21 @@ Status VkContext::check_validation_errors() const {
 Status VkContext::init_instance(const VkContextConfig& config) {
     shutdown();
     config_ = config;
+    validation_layer_available_ = false;
+    sync_validation_available_ = false;
+    sync_validation_requested_ = false;
+    sync_validation_reason_.clear();
     validation_enabled_ = false;
     sync_validation_enabled_ = false;
     best_practices_enabled_ = false;
     gpu_assisted_enabled_ = false;
+    has_swapchain_colorspace_ = false;
+    instance_has_swapchain_colorspace_ = false;
     max_validation_messages_ = config_.max_validation_messages;
 
     const bool want_sync = config_.enable_sync_validation ||
                            env_flag_enabled("STRATUM_VK_SYNC_VALIDATION");
+    sync_validation_requested_ = want_sync;
     const bool want_best_practices = config_.enable_best_practices ||
                                      env_flag_enabled("STRATUM_VK_BEST_PRACTICES");
     const bool want_gpu_assisted = config_.enable_gpu_assisted ||
@@ -700,16 +707,16 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
 
     constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+    for (const VkLayerProperties& lp : avail_layers) {
+        if (std::string_view(lp.layerName) == kValidationLayer) {
+            validation_layer_available_ = true;
+            break;
+        }
+    }
+
     std::vector<const char*> enabled_layers;
     if (want_validation) {
-        bool found = false;
-        for (const VkLayerProperties& lp : avail_layers) {
-            if (std::string_view(lp.layerName) == kValidationLayer) {
-                found = true;
-                break;
-            }
-        }
-        if (found) {
+        if (validation_layer_available_) {
             enabled_layers.push_back(kValidationLayer);
             validation_enabled_ = true;
         } else if (validation_required_) {
@@ -729,12 +736,17 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     if (ext_count > 0) {
         vk_.enumerate_instance_extension_properties(nullptr, &ext_count, avail_exts.data());
     }
-    if (validation_enabled_) {
+    if (validation_layer_available_) {
         uint32_t layer_ext_count = 0;
         vk_.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, nullptr);
+        std::vector<VkExtensionProperties> layer_exts(layer_ext_count);
         if (layer_ext_count > 0) {
-            std::vector<VkExtensionProperties> layer_exts(layer_ext_count);
             vk_.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, layer_exts.data());
+        }
+        sync_validation_available_ =
+            has_extension_prop(avail_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) ||
+            has_extension_prop(layer_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        if (validation_enabled_) {
             for (const VkExtensionProperties& ep : layer_exts) {
                 if (!has_extension_prop(avail_exts, ep.extensionName)) {
                     avail_exts.push_back(ep);
@@ -742,6 +754,9 @@ Status VkContext::init_instance(const VkContextConfig& config) {
             }
         }
     }
+
+    instance_has_swapchain_colorspace_ =
+        has_extension_prop(avail_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     std::vector<const char*> enabled_exts;
     for (const char* req : config_.instance_extensions) {
@@ -751,6 +766,12 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
     if (config_.enable_surface && !contains_cstr(enabled_exts, "VK_KHR_surface")) {
         enabled_exts.push_back("VK_KHR_surface");
+    }
+    if (contains_cstr(enabled_exts, "VK_KHR_surface") && instance_has_swapchain_colorspace_) {
+        if (!contains_cstr(enabled_exts, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
+            enabled_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        }
+        has_swapchain_colorspace_ = true;
     }
 
     bool enable_debug_utils = false;
@@ -808,6 +829,27 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                 ErrorCode::Unsupported,
                 "Required Vulkan synchronization validation could not be enabled"));
         }
+    }
+
+    if (sync_validation_enabled_) {
+        sync_validation_reason_ =
+            "VK_LAYER_KHRONOS_validation + VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT active";
+    } else if (want_sync) {
+        if (!validation_layer_available_) {
+            sync_validation_reason_ = "Sync validation requested but VK_LAYER_KHRONOS_validation is not installed";
+        } else if (!sync_validation_available_) {
+            sync_validation_reason_ = "Sync validation requested but VK_EXT_validation_features is unavailable";
+        } else {
+            sync_validation_reason_ = "Sync validation requested but could not be enabled";
+        }
+    } else if (sync_validation_available_) {
+        sync_validation_reason_ = validation_enabled_
+            ? "VVL active without synchronization validation (not requested)"
+            : "VK_LAYER_KHRONOS_validation + VK_EXT_validation_features available on host; not requested";
+    } else if (validation_layer_available_) {
+        sync_validation_reason_ = "VK_LAYER_KHRONOS_validation present without VK_EXT_validation_features";
+    } else {
+        sync_validation_reason_ = "VK_LAYER_KHRONOS_validation unavailable on host";
     }
 
     // Enable optional promoted instance extension queried by external runtimes (e.g. NGX).
@@ -916,9 +958,443 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     return {};
 }
 
+namespace {
+
+struct ProbedPhysicalDevice {
+    VkPhysicalDevice dev = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceVulkan12Properties vk12_props{};
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{};
+    VulkanDeviceSummary summary{};
+    uint32_t queue_family = UINT32_MAX;
+    bool has_dyn_sampled_array = false;
+    bool has_demote_to_helper = false;
+    bool has_maintenance4 = false;
+    bool has_push_descriptor = false;
+    bool has_buffer_device_address_ext = false;
+    bool has_nvx_binary_import = false;
+    bool has_nvx_image_view_handle = false;
+    int32_t score = -1;
+};
+
+uint64_t compute_device_local_vram_bytes(const VkDispatchTable& vk, VkPhysicalDevice pd) noexcept {
+    if (!vk.get_physical_device_memory_properties || pd == VK_NULL_HANDLE) {
+        return 0ULL;
+    }
+    VkPhysicalDeviceMemoryProperties mprops{};
+    vk.get_physical_device_memory_properties(pd, &mprops);
+    uint64_t total = 0ULL;
+    const uint32_t heap_count = std::min<uint32_t>(mprops.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    for (uint32_t i = 0u; i < heap_count; ++i) {
+        if ((mprops.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u) {
+            total += static_cast<uint64_t>(mprops.memoryHeaps[i].size);
+        }
+    }
+    return total;
+}
+
+std::string bounded_cstr(const char* buf, size_t max_len) {
+    if (!buf) return {};
+    size_t len = 0u;
+    while (len < max_len && buf[len] != '\0') {
+        ++len;
+    }
+    return std::string(buf, len);
+}
+
+ProbedPhysicalDevice probe_physical_device(const VkDispatchTable& vk,
+                                           VkPhysicalDevice pd,
+                                           uint32_t index,
+                                           VkSurfaceKHR surface,
+                                           bool instance_has_colorspace_ext) {
+    ProbedPhysicalDevice out{};
+    out.dev = pd;
+    vk.get_physical_device_properties(pd, &out.props);
+
+    VulkanDeviceSummary& s = out.summary;
+    s.index = index;
+    s.device_name = bounded_cstr(out.props.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
+    s.vendor_id = out.props.vendorID;
+    s.vendor_name = std::string(vulkan_vendor_name(out.props.vendorID));
+    s.device_id = out.props.deviceID;
+    s.device_type = static_cast<uint32_t>(out.props.deviceType);
+    s.device_type_name = std::string(vulkan_device_type_name(s.device_type));
+    s.raw_driver_version = out.props.driverVersion;
+    s.raw_api_version = out.props.apiVersion;
+    s.api_version = format_vulkan_api_version(out.props.apiVersion);
+    s.dedicated_vram_bytes = compute_device_local_vram_bytes(vk, pd);
+    s.hardware_accelerated = (out.props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
+    s.timestamp_period_ns = out.props.limits.timestampPeriod;
+    s.max_image_dimension_2d = out.props.limits.maxImageDimension2D;
+    s.has_swapchain_colorspace = instance_has_colorspace_ext;
+
+    uint32_t dext_count = 0u;
+    vk.enumerate_device_extension_properties(pd, nullptr, &dext_count, nullptr);
+    std::vector<VkExtensionProperties> dexts(dext_count);
+    if (dext_count > 0u) {
+        vk.enumerate_device_extension_properties(pd, nullptr, &dext_count, dexts.data());
+    }
+
+    bool has_mem_budget = false;
+    bool has_swapchain = false;
+    bool has_mesh_shader_ext = false;
+    bool has_deferred_host_ext = false;
+    bool has_accel_struct_ext = false;
+    bool has_ray_query_ext = false;
+    bool has_rt_pipeline_ext = false;
+    for (const VkExtensionProperties& ep : dexts) {
+        const std::string_view name(ep.extensionName);
+        if (name == "VK_EXT_memory_budget") has_mem_budget = true;
+        if (name == "VK_KHR_swapchain") has_swapchain = true;
+        if (name == VK_EXT_MESH_SHADER_EXTENSION_NAME) has_mesh_shader_ext = true;
+        if (name == VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) has_deferred_host_ext = true;
+        if (name == VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) has_accel_struct_ext = true;
+        if (name == VK_KHR_RAY_QUERY_EXTENSION_NAME) has_ray_query_ext = true;
+        if (name == VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) has_rt_pipeline_ext = true;
+        if (name == "VK_KHR_push_descriptor") out.has_push_descriptor = true;
+        if (name == "VK_KHR_buffer_device_address") out.has_buffer_device_address_ext = true;
+        if (name == "VK_NVX_binary_import") out.has_nvx_binary_import = true;
+        if (name == "VK_NVX_image_view_handle") out.has_nvx_image_view_handle = true;
+    }
+    s.has_memory_budget = has_mem_budget;
+    s.has_swapchain = has_swapchain;
+
+    const bool has_vk12 = (out.props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0));
+    const bool has_vk13 = (out.props.apiVersion >= VK_API_VERSION_1_3);
+
+    VkPhysicalDeviceVulkan11Features f11{};
+    f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    void** f_tail = &f2.pNext;
+    if (has_vk12) {
+        *f_tail = &f11;
+        f_tail = &f11.pNext;
+        *f_tail = &f12;
+        f_tail = &f12.pNext;
+    }
+    if (has_vk13) {
+        *f_tail = &f13;
+        f_tail = &f13.pNext;
+    }
+
+    VkPhysicalDeviceMeshShaderFeaturesEXT fmesh{};
+    fmesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    if (has_mesh_shader_ext) {
+        *f_tail = &fmesh;
+        f_tail = &fmesh.pNext;
+    }
+
+    const bool probe_as = has_deferred_host_ext && has_accel_struct_ext;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR fas{};
+    fas.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    if (probe_as) {
+        *f_tail = &fas;
+        f_tail = &fas.pNext;
+    }
+
+    VkPhysicalDeviceRayQueryFeaturesKHR frq{};
+    frq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    if (probe_as && has_ray_query_ext) {
+        *f_tail = &frq;
+        f_tail = &frq.pNext;
+    }
+
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR frtp{};
+    frtp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+    if (probe_as && has_rt_pipeline_ext) {
+        *f_tail = &frtp;
+        f_tail = &frtp.pNext;
+    }
+
+    if (vk.get_physical_device_features2) {
+        vk.get_physical_device_features2(pd, &f2);
+    }
+
+    const bool mesh_shader_ok = has_mesh_shader_ext && (fmesh.taskShader != 0) && (fmesh.meshShader != 0);
+    const bool accel_struct_ok = probe_as && (fas.accelerationStructure != 0);
+    const bool ray_query_ok = accel_struct_ok && has_ray_query_ext && (frq.rayQuery != 0);
+    const bool rt_pipeline_ok = accel_struct_ok && has_rt_pipeline_ext && (frtp.rayTracingPipeline != 0);
+
+    if (vk.get_physical_device_properties2 && (has_vk12 || mesh_shader_ok || accel_struct_ok || rt_pipeline_ok)) {
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        void** p_tail = &p2.pNext;
+        if (has_vk12) {
+            out.vk12_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+            *p_tail = &out.vk12_props;
+            p_tail = &out.vk12_props.pNext;
+        }
+        if (mesh_shader_ok) {
+            out.mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+            *p_tail = &out.mesh_props;
+            p_tail = &out.mesh_props.pNext;
+        }
+        if (accel_struct_ok) {
+            out.as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+            *p_tail = &out.as_props;
+            p_tail = &out.as_props.pNext;
+        }
+        if (rt_pipeline_ok) {
+            out.rtp_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+            *p_tail = &out.rtp_props;
+            p_tail = &out.rtp_props.pNext;
+        }
+        vk.get_physical_device_properties2(pd, &p2);
+    }
+
+    if (has_vk12) {
+        s.driver_id = static_cast<uint32_t>(out.vk12_props.driverID);
+        s.driver_name = bounded_cstr(out.vk12_props.driverName, VK_MAX_DRIVER_NAME_SIZE);
+        s.driver_info = bounded_cstr(out.vk12_props.driverInfo, VK_MAX_DRIVER_INFO_SIZE);
+        s.conformance_version = std::format("{}.{}.{}.{}",
+                                            static_cast<unsigned>(out.vk12_props.conformanceVersion.major),
+                                            static_cast<unsigned>(out.vk12_props.conformanceVersion.minor),
+                                            static_cast<unsigned>(out.vk12_props.conformanceVersion.subminor),
+                                            static_cast<unsigned>(out.vk12_props.conformanceVersion.patch));
+    }
+    if (s.driver_name.empty()) {
+        s.driver_name = (s.driver_id != 0u)
+            ? std::string(vulkan_driver_id_name(s.driver_id))
+            : s.vendor_name;
+    }
+    if (s.driver_info.empty()) {
+        s.driver_info = std::format("Driver 0x{:X}", out.props.driverVersion);
+    }
+
+    uint32_t qf_count = 0u;
+    vk.get_physical_device_queue_family_properties(pd, &qf_count, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qf_count);
+    if (qf_count > 0u) {
+        vk.get_physical_device_queue_family_properties(pd, &qf_count, qfs.data());
+    }
+
+    uint32_t chosen_qf = UINT32_MAX;
+    for (uint32_t q = 0u; q < qf_count; ++q) {
+        const VkQueueFlags req = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        if ((qfs[q].queueFlags & req) != req || qfs[q].queueCount == 0u) {
+            continue;
+        }
+        if (surface != VK_NULL_HANDLE && vk.get_physical_device_surface_support_khr) {
+            VkBool32 present_supported = VK_FALSE;
+            vk.get_physical_device_surface_support_khr(pd, q, surface, &present_supported);
+            if (!present_supported) {
+                continue;
+            }
+        }
+        chosen_qf = q;
+        break;
+    }
+    out.queue_family = chosen_qf;
+
+    const bool bindless_ok =
+        (f12.shaderSampledImageArrayNonUniformIndexing != 0) &&
+        (f12.descriptorBindingSampledImageUpdateAfterBind != 0) &&
+        (f12.descriptorBindingPartiallyBound != 0) &&
+        (f12.descriptorBindingVariableDescriptorCount != 0) &&
+        (f12.runtimeDescriptorArray != 0);
+
+    const bool queue_supports_sparse =
+        (chosen_qf != UINT32_MAX) && ((qfs[chosen_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0u);
+    const bool sparse_binding_ok = queue_supports_sparse && (f2.features.sparseBinding != 0);
+    const bool sparse_residency_2d_ok = sparse_binding_ok && (f2.features.sparseResidencyImage2D != 0);
+
+    s.has_bindless_textures = bindless_ok;
+    s.has_fill_mode_non_solid = (f2.features.fillModeNonSolid != 0);
+    s.has_texture_compression_bc = (f2.features.textureCompressionBC != 0);
+    s.has_mesh_shader = mesh_shader_ok;
+    s.has_fragment_stores_and_atomics = (f2.features.fragmentStoresAndAtomics != 0);
+    s.has_sparse_binding = sparse_binding_ok;
+    s.has_sparse_residency_image2d = sparse_residency_2d_ok;
+    s.has_acceleration_structure = accel_struct_ok;
+    s.has_ray_query = ray_query_ok;
+    s.has_ray_tracing_pipeline = rt_pipeline_ok;
+    s.has_timeline_semaphore = (f12.timelineSemaphore != 0);
+    s.timestamp_valid_bits = (chosen_qf != UINT32_MAX) ? qfs[chosen_qf].timestampValidBits : 0u;
+    s.has_timestamps = (s.timestamp_valid_bits > 0u) && (out.props.limits.timestampPeriod > 0.0f);
+    s.has_multi_draw_indirect = (f2.features.multiDrawIndirect != 0);
+    s.has_draw_indirect_first_instance = (f2.features.drawIndirectFirstInstance != 0);
+    s.has_dynamic_rendering = (f13.dynamicRendering != 0);
+    s.has_synchronization2 = (f13.synchronization2 != 0);
+
+    out.has_dyn_sampled_array = (f2.features.shaderSampledImageArrayDynamicIndexing != 0);
+    out.has_demote_to_helper = (f13.shaderDemoteToHelperInvocation != 0);
+    out.has_maintenance4 = (f13.maintenance4 != 0);
+
+    if (surface != VK_NULL_HANDLE && has_swapchain && vk.get_physical_device_surface_formats_khr) {
+        uint32_t sf_count = 0u;
+        if (vk.get_physical_device_surface_formats_khr(pd, surface, &sf_count, nullptr) == VK_SUCCESS && sf_count > 0u) {
+            std::vector<VkSurfaceFormatKHR> sfs(sf_count);
+            if (vk.get_physical_device_surface_formats_khr(pd, surface, &sf_count, sfs.data()) == VK_SUCCESS) {
+                for (const VkSurfaceFormatKHR& sf : sfs) {
+                    if (sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+                        (sf.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                         sf.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+                         sf.format == VK_FORMAT_R16G16B16A16_SFLOAT)) {
+                        s.has_hdr10_st2084 = true;
+                    }
+                    if (sf.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
+                        sf.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                        s.has_scrgb_linear = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!has_vk13) {
+        s.meets_minimum_requirements = false;
+        s.ineligible_reason = "Vulkan API version < 1.3 (" + s.api_version + ")";
+    } else if (surface != VK_NULL_HANDLE && !has_swapchain) {
+        s.meets_minimum_requirements = false;
+        s.ineligible_reason = "Missing VK_KHR_swapchain extension for surface presentation";
+    } else if (!f11.shaderDrawParameters || !f12.drawIndirectCount || !f12.descriptorIndexing ||
+               !f12.bufferDeviceAddress || !f13.synchronization2 || !f13.dynamicRendering) {
+        s.meets_minimum_requirements = false;
+        s.ineligible_reason =
+            "Missing required Vulkan 1.3 core features (dynamicRendering/synchronization2/drawIndirectCount/descriptorIndexing/bufferDeviceAddress)";
+    } else if (chosen_qf == UINT32_MAX) {
+        s.meets_minimum_requirements = false;
+        s.ineligible_reason = (surface != VK_NULL_HANDLE)
+            ? "No queue family supports graphics + compute + surface present"
+            : "No queue family supports graphics + compute";
+    } else {
+        s.meets_minimum_requirements = true;
+    }
+
+    int32_t score = 0;
+    switch (out.props.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   score = 10000; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: score = 1000; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    score = 100; break;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU:            score = 10; break;
+        default:                                     score = 1; break;
+    }
+    if (has_mem_budget) score += 50;
+    if (bindless_ok) score += 25;
+    if (mesh_shader_ok) score += 25;
+    if (ray_query_ok) score += 25;
+    if (rt_pipeline_ok) score += 25;
+    out.score = s.meets_minimum_requirements ? score : -1;
+    return out;
+}
+
+std::string format_available_devices_list(const std::vector<VulkanDeviceSummary>& devices) {
+    if (devices.empty()) return "<none>";
+    std::string out;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (i > 0u) out += "; ";
+        const auto& d = devices[i];
+        out += std::format("[{}] {} ({}, vendor=0x{:04x}, driver={})",
+                           d.index, d.device_name, d.device_type_name, d.vendor_id, d.driver_name);
+    }
+    return out;
+}
+
+} // namespace
+
+VulkanLayerAvailability probe_vulkan_validation_layers() {
+    VulkanLayerAvailability avail{};
+    VkDispatchTable vk{};
+    if (!vk.load_global()) {
+        return avail;
+    }
+
+    uint32_t layer_count = 0u;
+    vk.enumerate_instance_layer_properties(&layer_count, nullptr);
+    std::vector<VkLayerProperties> layers(layer_count);
+    if (layer_count > 0u) {
+        vk.enumerate_instance_layer_properties(&layer_count, layers.data());
+    }
+
+    constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+    for (const VkLayerProperties& lp : layers) {
+        if (std::string_view(lp.layerName) == kValidationLayer) {
+            avail.validation_layer_available = true;
+            avail.validation_layer_description = bounded_cstr(lp.description, VK_MAX_DESCRIPTION_SIZE);
+            avail.validation_spec_version = lp.specVersion;
+            avail.validation_impl_version = lp.implementationVersion;
+            break;
+        }
+    }
+
+    if (avail.validation_layer_available) {
+        uint32_t ext_count = 0u;
+        vk.enumerate_instance_extension_properties(nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_count);
+        if (ext_count > 0u) {
+            vk.enumerate_instance_extension_properties(nullptr, &ext_count, exts.data());
+        }
+        uint32_t layer_ext_count = 0u;
+        vk.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, nullptr);
+        std::vector<VkExtensionProperties> layer_exts(layer_ext_count);
+        if (layer_ext_count > 0u) {
+            vk.enumerate_instance_extension_properties(kValidationLayer, &layer_ext_count, layer_exts.data());
+        }
+        avail.sync_validation_available =
+            has_extension_prop(exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) ||
+            has_extension_prop(layer_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    }
+
+    vk.unload();
+    return avail;
+}
+
+Result<std::vector<VulkanDeviceSummary>> enumerate_vulkan_devices(VkSurfaceKHR surface) {
+    VkContext ctx{};
+    VkContextConfig cfg{};
+    cfg.app_name = "StratumEnumerate";
+    cfg.enable_validation = false;
+    cfg.enable_surface = (surface != VK_NULL_HANDLE);
+    cfg.enable_pipeline_cache = false;
+
+    if (auto st = ctx.init_instance(cfg); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const VkDispatchTable& vk = ctx.vk();
+    uint32_t phys_count = 0u;
+    vk.enumerate_physical_devices(ctx.instance(), &phys_count, nullptr);
+    std::vector<VkPhysicalDevice> phys_devs(phys_count);
+    if (phys_count > 0u) {
+        vk.enumerate_physical_devices(ctx.instance(), &phys_count, phys_devs.data());
+    }
+
+    std::vector<VulkanDeviceSummary> out;
+    out.reserve(phys_devs.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(phys_devs.size()); ++i) {
+        ProbedPhysicalDevice cand = probe_physical_device(
+            vk, phys_devs[i], i, surface, ctx.instance_has_swapchain_colorspace());
+        out.push_back(std::move(cand.summary));
+    }
+
+    ctx.shutdown();
+    return out;
+}
+
+VulkanDeviceSummary VkContext::device_summary() const {
+    return selected_device_summary_;
+}
+
 Status VkContext::init_device(VkSurfaceKHR surface) {
     if (!instance_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "init_device called before init_instance"));
+    }
+
+    VkDeviceSelection active_selection = config_.device_selection;
+    if (active_selection.is_empty()) {
+        auto env_sel = parse_vk_device_selection_from_env();
+        if (!env_sel) {
+            return std::unexpected(env_sel.error());
+        }
+        active_selection = *env_sel;
     }
 
     uint32_t phys_count = 0;
@@ -929,261 +1405,89 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     std::vector<VkPhysicalDevice> phys_devs(phys_count);
     vk_.enumerate_physical_devices(instance_, &phys_count, phys_devs.data());
 
-    struct Candidate {
-        VkPhysicalDevice dev = VK_NULL_HANDLE;
-        VkPhysicalDeviceProperties props{};
-        VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
-        VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
-        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{};
-        uint32_t queue_family = UINT32_MAX;
-        bool has_mem_budget = false;
-        bool has_swapchain = false;
-        bool has_bindless_textures = false;
-        bool has_fill_mode_non_solid = false;
-        bool has_dyn_sampled_array = false;
-        bool has_texture_compression_bc = false;
-        bool has_demote_to_helper = false;
-        bool has_maintenance4 = false;
-        bool has_mesh_shader = false;
-        bool has_fragment_stores_and_atomics = false;
-        bool has_sparse_binding = false;
-        bool has_sparse_residency_image2d = false;
-        bool has_acceleration_structure = false;
-        bool has_ray_query = false;
-        bool has_ray_tracing_pipeline = false;
-        bool has_push_descriptor = false;
-        bool has_buffer_device_address_ext = false;
-        bool has_nvx_binary_import = false;
-        bool has_nvx_image_view_handle = false;
-        int32_t score = -1;
-    };
+    std::vector<ProbedPhysicalDevice> candidates;
+    candidates.reserve(phys_devs.size());
+    enumerated_devices_.clear();
+    enumerated_devices_.reserve(phys_devs.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(phys_devs.size()); ++i) {
+        ProbedPhysicalDevice c = probe_physical_device(
+            vk_, phys_devs[i], i, surface, instance_has_swapchain_colorspace_);
+        enumerated_devices_.push_back(c.summary);
+        candidates.push_back(std::move(c));
+    }
 
-    Candidate best{};
-    for (VkPhysicalDevice pd : phys_devs) {
-        VkPhysicalDeviceProperties props{};
-        vk_.get_physical_device_properties(pd, &props);
-        if (props.apiVersion < VK_API_VERSION_1_3) {
-            continue;
-        }
-
-        uint32_t dext_count = 0;
-        vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, nullptr);
-        std::vector<VkExtensionProperties> dexts(dext_count);
-        if (dext_count > 0) {
-            vk_.enumerate_device_extension_properties(pd, nullptr, &dext_count, dexts.data());
-        }
-
-        bool has_mem_budget = false;
-        bool has_swapchain = false;
-        bool has_mesh_shader_ext = false;
-        bool has_deferred_host_ext = false;
-        bool has_accel_struct_ext = false;
-        bool has_ray_query_ext = false;
-        bool has_rt_pipeline_ext = false;
-        bool has_push_descriptor_ext = false;
-        bool has_buffer_device_address_ext = false;
-        bool has_nvx_binary_import_ext = false;
-        bool has_nvx_image_view_handle_ext = false;
-        for (const VkExtensionProperties& ep : dexts) {
-            const std::string_view name(ep.extensionName);
-            if (name == "VK_EXT_memory_budget") has_mem_budget = true;
-            if (name == "VK_KHR_swapchain") has_swapchain = true;
-            if (name == VK_EXT_MESH_SHADER_EXTENSION_NAME) has_mesh_shader_ext = true;
-            if (name == VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) has_deferred_host_ext = true;
-            if (name == VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) has_accel_struct_ext = true;
-            if (name == VK_KHR_RAY_QUERY_EXTENSION_NAME) has_ray_query_ext = true;
-            if (name == VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) has_rt_pipeline_ext = true;
-            if (name == "VK_KHR_push_descriptor") has_push_descriptor_ext = true;
-            if (name == "VK_KHR_buffer_device_address") has_buffer_device_address_ext = true;
-            if (name == "VK_NVX_binary_import") has_nvx_binary_import_ext = true;
-            if (name == "VK_NVX_image_view_handle") has_nvx_image_view_handle_ext = true;
-        }
-        if (surface != VK_NULL_HANDLE && !has_swapchain) {
-            continue;
-        }
-
-        VkPhysicalDeviceVulkan11Features f11{};
-        f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        VkPhysicalDeviceVulkan12Features f12{};
-        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        f11.pNext = &f12;
-        VkPhysicalDeviceVulkan13Features f13{};
-        f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        f12.pNext = &f13;
-        void** f_tail = &f13.pNext;
-
-        VkPhysicalDeviceMeshShaderFeaturesEXT fmesh{};
-        fmesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
-        if (has_mesh_shader_ext) {
-            *f_tail = &fmesh;
-            f_tail = &fmesh.pNext;
-        }
-
-        const bool probe_as = has_deferred_host_ext && has_accel_struct_ext;
-        VkPhysicalDeviceAccelerationStructureFeaturesKHR fas{};
-        fas.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-        if (probe_as) {
-            *f_tail = &fas;
-            f_tail = &fas.pNext;
-        }
-
-        VkPhysicalDeviceRayQueryFeaturesKHR frq{};
-        frq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-        if (probe_as && has_ray_query_ext) {
-            *f_tail = &frq;
-            f_tail = &frq.pNext;
-        }
-
-        VkPhysicalDeviceRayTracingPipelineFeaturesKHR frtp{};
-        frtp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-        if (probe_as && has_rt_pipeline_ext) {
-            *f_tail = &frtp;
-            f_tail = &frtp.pNext;
-        }
-
-        VkPhysicalDeviceFeatures2 f2{};
-        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        f2.pNext = &f11;
-
-        vk_.get_physical_device_features2(pd, &f2);
-
-        if (!f11.shaderDrawParameters ||
-            !f12.drawIndirectCount ||
-            !f12.descriptorIndexing ||
-            !f12.bufferDeviceAddress ||
-            !f13.synchronization2 ||
-            !f13.dynamicRendering) {
-            continue;
-        }
-
-        const bool mesh_shader_ok = has_mesh_shader_ext && fmesh.taskShader && fmesh.meshShader;
-        const bool accel_struct_ok = probe_as && (fas.accelerationStructure != 0);
-        const bool ray_query_ok = accel_struct_ok && has_ray_query_ext && (frq.rayQuery != 0);
-        const bool rt_pipeline_ok = accel_struct_ok && has_rt_pipeline_ext && (frtp.rayTracingPipeline != 0);
-
-        VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{};
-        VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
-        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{};
-        if (vk_.get_physical_device_properties2 && (mesh_shader_ok || accel_struct_ok || rt_pipeline_ok)) {
-            VkPhysicalDeviceProperties2 p2{};
-            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            void** p_tail = &p2.pNext;
-            if (mesh_shader_ok) {
-                mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
-                *p_tail = &mesh_props;
-                p_tail = &mesh_props.pNext;
+    const ProbedPhysicalDevice* chosen = nullptr;
+    if (!active_selection.is_empty()) {
+        std::vector<const ProbedPhysicalDevice*> matched;
+        for (const ProbedPhysicalDevice& c : candidates) {
+            if (matches_vk_device_selection(c.summary, active_selection)) {
+                matched.push_back(&c);
             }
-            if (accel_struct_ok) {
-                as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
-                *p_tail = &as_props;
-                p_tail = &as_props.pNext;
-            }
-            if (rt_pipeline_ok) {
-                rtp_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
-                *p_tail = &rtp_props;
-                p_tail = &rtp_props.pNext;
-            }
-            vk_.get_physical_device_properties2(pd, &p2);
         }
-
-        uint32_t qf_count = 0;
-        vk_.get_physical_device_queue_family_properties(pd, &qf_count, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(qf_count);
-        vk_.get_physical_device_queue_family_properties(pd, &qf_count, qfs.data());
-
-        uint32_t chosen_qf = UINT32_MAX;
-        for (uint32_t q = 0; q < qf_count; ++q) {
-            const VkQueueFlags req = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((qfs[q].queueFlags & req) != req || qfs[q].queueCount == 0) {
-                continue;
+        if (matched.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound,
+                std::format("No Vulkan GPU matched selector '{}' (available: {})",
+                            active_selection.describe(),
+                            format_available_devices_list(enumerated_devices_))));
+        }
+        for (const ProbedPhysicalDevice* c : matched) {
+            if (c->summary.meets_minimum_requirements &&
+                (!chosen || c->score > chosen->score)) {
+                chosen = c;
             }
-            if (surface != VK_NULL_HANDLE) {
-                VkBool32 present_supported = VK_FALSE;
-                vk_.get_physical_device_surface_support_khr(pd, q, surface, &present_supported);
-                if (!present_supported) {
-                    continue;
-                }
+        }
+        if (!chosen) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                std::format("Vulkan GPU matched selector '{}' ({}) does not meet Stratum minimum requirements: {}",
+                            active_selection.describe(),
+                            matched.front()->summary.device_name,
+                            matched.front()->summary.ineligible_reason)));
+        }
+    } else {
+        for (const ProbedPhysicalDevice& c : candidates) {
+            if (c.summary.meets_minimum_requirements &&
+                (!chosen || c.score > chosen->score)) {
+                chosen = &c;
             }
-            chosen_qf = q;
-            break;
-        }
-        if (chosen_qf == UINT32_MAX) {
-            continue;
-        }
-
-        const bool bindless_ok =
-            f12.shaderSampledImageArrayNonUniformIndexing &&
-            f12.descriptorBindingSampledImageUpdateAfterBind &&
-            f12.descriptorBindingPartiallyBound &&
-            f12.descriptorBindingVariableDescriptorCount &&
-            f12.runtimeDescriptorArray;
-
-        int32_t score = 0;
-        switch (props.deviceType) {
-            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   score = 10000; break;
-            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: score = 1000; break;
-            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    score = 100; break;
-            case VK_PHYSICAL_DEVICE_TYPE_CPU:            score = 10; break;
-            default:                                     score = 1; break;
-        }
-        if (has_mem_budget) score += 50;
-        if (bindless_ok) score += 25;
-        if (mesh_shader_ok) score += 25;
-        if (ray_query_ok) score += 25;
-        if (rt_pipeline_ok) score += 25;
-
-        const bool queue_supports_sparse = (qfs[chosen_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
-        const bool sparse_binding_ok = queue_supports_sparse && (f2.features.sparseBinding != 0);
-        const bool sparse_residency_2d_ok = sparse_binding_ok && (f2.features.sparseResidencyImage2D != 0);
-
-        if (score > best.score) {
-            best = Candidate{
-                pd, props, mesh_props, as_props, rtp_props, chosen_qf, has_mem_budget, has_swapchain,
-                bindless_ok,
-                f2.features.fillModeNonSolid != 0,
-                f2.features.shaderSampledImageArrayDynamicIndexing != 0,
-                f2.features.textureCompressionBC != 0,
-                f13.shaderDemoteToHelperInvocation != 0,
-                f13.maintenance4 != 0,
-                mesh_shader_ok,
-                f2.features.fragmentStoresAndAtomics != 0,
-                sparse_binding_ok,
-                sparse_residency_2d_ok,
-                accel_struct_ok,
-                ray_query_ok,
-                rt_pipeline_ok,
-                has_push_descriptor_ext,
-                has_buffer_device_address_ext,
-                has_nvx_binary_import_ext,
-                has_nvx_image_view_handle_ext,
-                score
-            };
         }
     }
 
-    if (best.dev == VK_NULL_HANDLE) {
+    if (!chosen) {
         return std::unexpected(make_error(ErrorCode::Unsupported,
                                           "No Vulkan 1.3 GPU supporting dynamicRendering, synchronization2, and drawIndirectCount found"));
     }
 
+    const ProbedPhysicalDevice& best = *chosen;
     physical_device_ = best.dev;
+    selected_device_index_ = best.summary.index;
     device_props_ = best.props;
+    vulkan12_props_ = best.vk12_props;
     mesh_shader_props_ = best.mesh_props;
     accel_struct_props_ = best.as_props;
     rt_pipeline_props_ = best.rtp_props;
+    dedicated_vram_bytes_ = best.summary.dedicated_vram_bytes;
+    timestamp_valid_bits_ = best.summary.timestamp_valid_bits;
+    selected_device_summary_ = best.summary;
     graphics_queue_family_ = best.queue_family;
-    has_memory_budget_ = best.has_mem_budget;
-    has_swapchain_ = (surface != VK_NULL_HANDLE) && best.has_swapchain;
-    has_bindless_textures_ = best.has_bindless_textures;
-    has_fill_mode_non_solid_ = best.has_fill_mode_non_solid;
-    has_texture_compression_bc_ = best.has_texture_compression_bc;
-    has_mesh_shader_ = best.has_mesh_shader;
-    has_fragment_stores_and_atomics_ = best.has_fragment_stores_and_atomics;
-    has_sparse_binding_ = best.has_sparse_binding;
-    has_sparse_residency_image2d_ = best.has_sparse_residency_image2d;
-    has_acceleration_structure_ = best.has_acceleration_structure;
-    has_ray_query_ = best.has_ray_query;
-    has_ray_tracing_pipeline_ = best.has_ray_tracing_pipeline;
+    has_memory_budget_ = best.summary.has_memory_budget;
+    has_swapchain_ = (surface != VK_NULL_HANDLE) && best.summary.has_swapchain;
+    has_hdr10_st2084_ = best.summary.has_hdr10_st2084;
+    has_scrgb_linear_ = best.summary.has_scrgb_linear;
+    has_bindless_textures_ = best.summary.has_bindless_textures;
+    has_fill_mode_non_solid_ = best.summary.has_fill_mode_non_solid;
+    has_texture_compression_bc_ = best.summary.has_texture_compression_bc;
+    has_mesh_shader_ = best.summary.has_mesh_shader;
+    has_fragment_stores_and_atomics_ = best.summary.has_fragment_stores_and_atomics;
+    has_sparse_binding_ = best.summary.has_sparse_binding;
+    has_sparse_residency_image2d_ = best.summary.has_sparse_residency_image2d;
+    has_acceleration_structure_ = best.summary.has_acceleration_structure;
+    has_ray_query_ = best.summary.has_ray_query;
+    has_ray_tracing_pipeline_ = best.summary.has_ray_tracing_pipeline;
+    has_timeline_semaphore_ = best.summary.has_timeline_semaphore;
+    has_multi_draw_indirect_ = best.summary.has_multi_draw_indirect;
+    has_draw_indirect_first_instance_ = best.summary.has_draw_indirect_first_instance;
 
     if (!has_memory_budget_) {
         core::log_warn("RHI", "VK_EXT_memory_budget absent on {}; using GpuAllocator tracked stats",
@@ -1239,6 +1543,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en12.drawIndirectCount = VK_TRUE;
     en12.descriptorIndexing = VK_TRUE;
     en12.bufferDeviceAddress = VK_TRUE;
+    en12.timelineSemaphore = has_timeline_semaphore_ ? VK_TRUE : VK_FALSE;
     if (has_bindless_textures_) {
         en12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         en12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
@@ -1293,8 +1598,8 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     VkPhysicalDeviceFeatures2 en2{};
     en2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     en2.pNext = &en11;
-    en2.features.multiDrawIndirect = VK_TRUE;
-    en2.features.drawIndirectFirstInstance = VK_TRUE;
+    en2.features.multiDrawIndirect = has_multi_draw_indirect_ ? VK_TRUE : VK_FALSE;
+    en2.features.drawIndirectFirstInstance = has_draw_indirect_first_instance_ ? VK_TRUE : VK_FALSE;
     en2.features.fillModeNonSolid = has_fill_mode_non_solid_ ? VK_TRUE : VK_FALSE;
     en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
     en2.features.textureCompressionBC = has_texture_compression_bc_ ? VK_TRUE : VK_FALSE;
@@ -1564,9 +1869,19 @@ void VkContext::shutdown() noexcept {
     physical_device_ = VK_NULL_HANDLE;
     graphics_queue_ = VK_NULL_HANDLE;
     graphics_queue_family_ = UINT32_MAX;
+    selected_device_index_ = UINT32_MAX;
+    dedicated_vram_bytes_ = 0ULL;
+    timestamp_valid_bits_ = 0u;
+    selected_device_summary_ = VulkanDeviceSummary{};
+    enumerated_devices_.clear();
     has_memory_budget_ = false;
     has_swapchain_ = false;
+    has_swapchain_colorspace_ = false;
+    instance_has_swapchain_colorspace_ = false;
+    has_hdr10_st2084_ = false;
+    has_scrgb_linear_ = false;
     has_bindless_textures_ = false;
+    has_fill_mode_non_solid_ = false;
     has_texture_compression_bc_ = false;
     has_mesh_shader_ = false;
     has_fragment_stores_and_atomics_ = false;
@@ -1575,7 +1890,21 @@ void VkContext::shutdown() noexcept {
     has_acceleration_structure_ = false;
     has_ray_query_ = false;
     has_ray_tracing_pipeline_ = false;
+    has_timeline_semaphore_ = false;
+    has_multi_draw_indirect_ = false;
+    has_draw_indirect_first_instance_ = false;
+    validation_layer_available_ = false;
+    sync_validation_available_ = false;
+    sync_validation_requested_ = false;
+    sync_validation_reason_.clear();
+    validation_enabled_ = false;
+    validation_required_ = false;
+    sync_validation_enabled_ = false;
+    best_practices_enabled_ = false;
+    gpu_assisted_enabled_ = false;
     enabled_device_extensions_.clear();
+    device_props_ = {};
+    vulkan12_props_ = {};
     mesh_shader_props_ = {};
     accel_struct_props_ = {};
     rt_pipeline_props_ = {};

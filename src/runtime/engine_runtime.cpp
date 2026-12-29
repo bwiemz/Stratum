@@ -444,6 +444,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_best_practices = config_.enable_best_practices;
         rcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
         rcfg.allowed_validation_vuids = config_.allowed_validation_vuids;
+        rcfg.device_selection = config_.device_selection;
+        rcfg.enable_hdr_swapchain = config_.enable_hdr_swapchain;
         rcfg.shadow_map_size = config_.shadow_map_size;
         rcfg.exposure = config_.exposure;
         rcfg.enable_particles = config_.enable_particles;

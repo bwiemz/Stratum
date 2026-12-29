@@ -198,6 +198,8 @@ Status Renderer::init(const RendererConfig& config) {
     vcfg.enable_gpu_assisted = config_.enable_gpu_assisted;
     vcfg.allowed_vuids = config_.allowed_validation_vuids;
     vcfg.enable_surface = !config_.headless;
+    vcfg.enable_hdr_swapchain = config_.enable_hdr_swapchain;
+    vcfg.device_selection = config_.device_selection;
     vcfg.initial_slab_bytes = 4ULL * 1024ULL * 1024ULL;
     vcfg.slab_bytes = 16ULL * 1024ULL * 1024ULL;
     vcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
@@ -215,9 +217,16 @@ Status Renderer::init(const RendererConfig& config) {
                sv == "on" || sv == "ON" || sv == "yes" || sv == "YES";
     };
 
-    auto allow_auto_fallback = [&](const Error& err) noexcept -> bool {
+    auto allow_auto_fallback = [&](const Error& err) -> bool {
         if (config_.backend != rhi::RhiBackendKind::Auto) return false;
-        if (err.code == ErrorCode::ValidationError) return false;
+        if (!config_.device_selection.is_empty()) return false;
+        const auto env_sel = rhi::parse_vk_device_selection_from_env();
+        if (!env_sel.has_value() || !env_sel->is_empty()) return false;
+        if (err.code == ErrorCode::ValidationError ||
+            err.code == ErrorCode::InvalidArgument ||
+            err.code == ErrorCode::NotFound) {
+            return false;
+        }
         if (config_.require_validation || config_.enable_sync_validation) return false;
         if (env_flag_set("STRATUM_REQUIRE_VK_VALIDATION") ||
             env_flag_set("STRATUM_VK_SYNC_VALIDATION")) {
@@ -1323,12 +1332,55 @@ Status Renderer::create_swapchain(uint32_t width, uint32_t height) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "No surface formats available"));
     }
 
-    VkSurfaceFormatKHR chosen = formats[0];
+    bool has_hdr10 = false;
+    bool has_scrgb = false;
+    VkSurfaceFormatKHR hdr10_fmt{};
+    VkSurfaceFormatKHR scrgb_fmt{};
     for (const VkSurfaceFormatKHR& sf : formats) {
-        if ((sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosen = sf;
-            break;
+        if (!has_hdr10 && sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+            (sf.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+             sf.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+             sf.format == VK_FORMAT_R16G16B16A16_SFLOAT)) {
+            has_hdr10 = true;
+            hdr10_fmt = sf;
+        }
+        if (!has_scrgb && sf.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
+            sf.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+            has_scrgb = true;
+            scrgb_fmt = sf;
+        }
+    }
+    swapchain_hdr_supported_ = ctx_.has_swapchain_colorspace() && (has_hdr10 || has_scrgb);
+    swapchain_hdr_active_ = false;
+    swapchain_hdr_path_ = "sdr_srgb_nonlinear";
+
+    VkSurfaceFormatKHR chosen = formats[0];
+    if (config_.enable_hdr_swapchain && ctx_.has_swapchain_colorspace() && has_hdr10) {
+        chosen = hdr10_fmt;
+        swapchain_hdr_active_ = true;
+        swapchain_hdr_path_ = "hdr10_st2084";
+        hdr_status_reason_ = "HDR10 ST2084 swapchain active via VK_EXT_swapchain_colorspace";
+    } else if (config_.enable_hdr_swapchain && ctx_.has_swapchain_colorspace() && has_scrgb) {
+        chosen = scrgb_fmt;
+        swapchain_hdr_active_ = true;
+        swapchain_hdr_path_ = "scrgb_linear";
+        hdr_status_reason_ = "scRGB extended linear HDR swapchain active via VK_EXT_swapchain_colorspace";
+    } else {
+        for (const VkSurfaceFormatKHR& sf : formats) {
+            if ((sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = sf;
+                break;
+            }
+        }
+        if (config_.enable_hdr_swapchain) {
+            hdr_status_reason_ = ctx_.has_swapchain_colorspace()
+                ? "Surface reports no HDR10 ST2084 or scRGB formats; falling back to SDR sRGB swapchain"
+                : "VK_EXT_swapchain_colorspace unavailable; falling back to SDR sRGB swapchain";
+        } else {
+            hdr_status_reason_ = swapchain_hdr_supported_
+                ? "HDR swapchain supported by surface but not requested; using SDR sRGB"
+                : "SDR sRGB swapchain active (surface does not expose HDR10/scRGB formats)";
         }
     }
 
@@ -1383,6 +1435,7 @@ Status Renderer::create_swapchain(uint32_t width, uint32_t height) {
     }
 
     swapchain_format_ = chosen.format;
+    swapchain_color_space_ = chosen.colorSpace;
     swapchain_extent_ = extent;
 
     uint32_t sw_count = 0;
@@ -2455,12 +2508,15 @@ Status Renderer::create_frame_resources() {
             return std::unexpected(make_error(ErrorCode::VulkanError, "vkCreateSemaphore failed"));
         }
 
-        VkQueryPoolCreateInfo qpci{};
-        qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount = FrameResources::kMaxTimestampQueries;
-        if (vk.create_query_pool(dev, &qpci, nullptr, &fr.timestamp_pool) != VK_SUCCESS) {
-            return std::unexpected(make_error(ErrorCode::VulkanError, "vkCreateQueryPool failed"));
+        fr.timestamp_pool = VK_NULL_HANDLE;
+        if (ctx_.has_timestamps()) {
+            VkQueryPoolCreateInfo qpci{};
+            qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = FrameResources::kMaxTimestampQueries;
+            if (vk.create_query_pool(dev, &qpci, nullptr, &fr.timestamp_pool) != VK_SUCCESS) {
+                return std::unexpected(make_error(ErrorCode::VulkanError, "vkCreateQueryPool failed"));
+            }
         }
 
         auto ubo_res = ctx_.create_buffer(
@@ -3645,9 +3701,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 21);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 42u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 42u);
                 rt_renderer_.record_accel_builds(cmd, fr.slot_index);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, fr.timestamp_pool, 43u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, fr.timestamp_pool, 43u);
             });
     }
 
@@ -3660,12 +3716,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 4);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 8);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 8);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gi_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             gi_pipe_layout_, 0, 1, &fr.gi_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, 8, 2, 8);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 9);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 9);
             });
     }
 
@@ -3679,12 +3735,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 8);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 16);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 16);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, light_cluster_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             light_cluster_pipe_layout_, 0, 1, &fr.light_cluster_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, 1u, 1u, kClusterZ);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 17);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 17);
             });
     }
 
@@ -3700,7 +3756,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
             fr.submitted_pass_ts_mask |= (1u << 0);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 0);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 0);
             const uint32_t inst_count = fr.submitted_opaque_instances;
             if (inst_count > 0) {
                 if (config_.enable_meshlets && meshlet_cull_pipeline_ != VK_NULL_HANDLE) {
@@ -3719,7 +3775,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 foliage_renderer_.record_cull(
                     cmd, fr.slot_index, fr.submitted_csm_active, fr.submitted_sun_cast_shadows);
             }
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 1);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 1);
         });
 
     // Pass 2: Shadow
@@ -3733,7 +3789,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
             fr.submitted_pass_ts_mask |= (1u << 1);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 2);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 2);
 
             VkRenderingAttachmentInfo depth_att{};
             depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -3813,7 +3869,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     cmd, fr.slot_index, fr.submitted_light_vp, shadow_img_.width, shadow_img_.height);
             }
             vk.cmd_end_rendering(cmd);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 3);
         });
 
     // Optional Passes: Rank 11 4-Cascade CSM Shadow Map & 2048x2048 Local Shadow Atlas
@@ -3828,7 +3884,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     return;
                 }
                 fr.submitted_pass_ts_mask |= (1u << 9);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 18);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 18);
                 const VkDeviceSize zero_off = 0;
                 for (uint32_t c = 0; c < kMaxCascades; ++c) {
                     VkRenderingAttachmentInfo datt{};
@@ -3887,7 +3943,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     }
                     vk.cmd_end_rendering(cmd);
                 }
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 19);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 19);
             });
 
         fr.graph.add_graphics_pass(
@@ -3900,7 +3956,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     return;
                 }
                 fr.submitted_pass_ts_mask |= (1u << 10);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 20);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 20);
                 VkRenderingAttachmentInfo datt{};
                 datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 datt.imageView = local_shadow_atlas_img_.view;
@@ -3959,7 +4015,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     }
                 }
                 vk.cmd_end_rendering(cmd);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 21);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 21);
             });
     }
 
@@ -3983,14 +4039,14 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, rt_gi_active](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 16);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 32u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 32u);
                 if (rt_gi_active) {
                     rt_renderer_.record_rt_gi_trace(cmd, fr.slot_index, ddgi_renderer_.total_probe_count());
                     ddgi_renderer_.record_probe_update_only(cmd, fr.slot_index);
                 } else {
                     ddgi_renderer_.record_update(cmd, fr.slot_index);
                 }
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 33u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 33u);
             });
     }
 
@@ -4004,7 +4060,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph& rg) {
                 fr.submitted_pass_ts_mask |= (1ULL << 22);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 44u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 44u);
 
                 VkRenderingAttachmentInfo datt{};
                 datt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4117,7 +4173,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 [&, plan, is_last](VkCommandBuffer cmd, const RenderGraph&) {
                     rt_renderer_.record_shadow_denoise_step(cmd, fr.slot_index, plan.variant, plan.step);
                     if (is_last) {
-                        vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 45u);
+                        write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 45u);
                     }
                 });
         }
@@ -4135,9 +4191,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 19);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 38u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 38u);
                 vt_renderer_.record_prepare(cmd, fr.slot_index);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 39u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 39u);
             });
     }
 
@@ -4180,7 +4236,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         },
         [&, nextgen_pbr, atmo_active](VkCommandBuffer cmd, const RenderGraph&) {
             fr.submitted_pass_ts_mask |= (1u << 2);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 4);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 4);
 
             VkRenderingAttachmentInfo color_atts[3]{};
             color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4336,7 +4392,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     hdr_img_.width, hdr_img_.height);
             }
             vk.cmd_end_rendering(cmd);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 5);
         });
 
     // Optional Passes: Rank 27 Virtualized Geometry (Two-Phase Hi-Z Occlusion + DAG Cut + VK_EXT_mesh_shader / Indirect Fallback)
@@ -4350,9 +4406,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 17);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 34u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 34u);
                 vgeo_renderer_.record_cull_phase1(cmd, fr.slot_index);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 35u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 35u);
             });
 
         fr.graph.add_graphics_pass(
@@ -4386,7 +4442,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 18);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 36u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 36u);
                 vgeo_renderer_.record_draw_phase(
                     cmd, fr.slot_index, 0u,
                     fr.pbr_nextgen_set, bindless_tex_set_,
@@ -4460,7 +4516,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 vgeo_renderer_.record_hiz_build(cmd, true);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 37u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 37u);
             });
     }
 
@@ -4474,9 +4530,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 20);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 40u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 40u);
                 vt_renderer_.record_feedback_resolve(cmd, fr.slot_index);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 41u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, fr.timestamp_pool, 41u);
             });
     }
 
@@ -4499,7 +4555,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     return;
                 }
                 fr.submitted_pass_ts_mask |= (1u << 11);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 22);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 22);
                 VkRenderingAttachmentInfo color_att{};
                 color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 color_att.imageView = hdr_img_.view;
@@ -4564,7 +4620,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                         item.first_index, item.vertex_offset, item.inst_idx);
                 }
                 vk.cmd_end_rendering(cmd);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 23);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 23);
             });
     }
 
@@ -4578,9 +4634,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 12);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 24);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 24);
                 particle_renderer_.record_compute(cmd, slot);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 25);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 25);
             });
 
         fr.graph.add_graphics_pass(
@@ -4592,11 +4648,11 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 13);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 26);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 26);
                 if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Lit) {
                     particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
                 }
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 27);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 27);
             });
     }
 
@@ -4614,7 +4670,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, hw, hh](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 5);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 10);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 10);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssao_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             ssao_pipe_layout_, 0, 1, &fr.ssao_set, 0, nullptr);
@@ -4633,7 +4689,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             ssao_blur_pipe_layout_, 0, 1, &fr.ssao_blur_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 11);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 11);
             });
     }
 
@@ -4649,7 +4705,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 23);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 46u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 46u);
                 rt_renderer_.record_rt_reflections(cmd, fr.slot_index);
             });
 
@@ -4690,7 +4746,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 rt_renderer_.record_refl_composite(cmd, fr.slot_index);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 47u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 47u);
             });
     } else if (ssr_active) {
         fr.graph.add_compute_pass(
@@ -4704,12 +4760,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 14);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 28);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 28);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             ssr_pipe_layout_, 0, 1, &fr.ssr_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, (render_width_ + 7u) / 8u, (render_height_ + 7u) / 8u, 1);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 29);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 29);
             });
     }
 
@@ -4726,9 +4782,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 26);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 52u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 52u);
                 atmosphere_renderer_.record_all(cmd, slot);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 53u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 53u);
             });
     }
 
@@ -4748,9 +4804,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 24);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 48u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 48u);
                 upscaler_manager_.record_upscale(cmd, slot, fr.submitted_upscale_dispatch);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 49u);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 49u);
             });
     } else if (legacy_taa_active) {
         fr.graph.add_compute_pass(
@@ -4764,12 +4820,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 7);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 14);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 14);
                 vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, taa_pipeline_);
                 vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             taa_pipe_layout_, 0, 1, &fr.taa_set, 0, nullptr);
                 vk.cmd_dispatch(cmd, (render_width_ + 7u) / 8u, (render_height_ + 7u) / 8u, 1);
-                vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 15);
+                write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 15);
             });
 
         fr.graph.add_transfer_pass(
@@ -4827,7 +4883,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 [&, m, pc](VkCommandBuffer cmd, const RenderGraph&) {
                     if (m == 0) {
                         fr.submitted_pass_ts_mask |= (1u << 6);
-                        vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 12);
+                        write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 12);
                     }
                     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_down_pipeline_);
                     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4866,7 +4922,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                                           0, sizeof(pc), &pc);
                     vk.cmd_dispatch(cmd, (pc.dst_w + 7u) / 8u, (pc.dst_h + 7u) / 8u, 1);
                     if (m == 0u) {
-                        vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 13);
+                        write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 13);
                     }
                 });
         }
@@ -4887,12 +4943,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
             fr.submitted_pass_ts_mask |= (1u << 3);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 6);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 6);
             vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemap_pipeline_);
             vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                         tonemap_pipe_layout_, 0, 1, &fr.tonemap_set, 0, nullptr);
             vk.cmd_dispatch(cmd, (config_.width + 7u) / 8u, (config_.height + 7u) / 8u, 1);
-            vk.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 7);
+            write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 7);
         });
 
     if (auto st = fr.graph.compile(&ctx_); !st) {
@@ -6715,6 +6771,25 @@ Status Renderer::sync_vt_renderer_state() {
     };
 
     if (config_.enable_virtual_texturing) {
+        if (!ctx_.has_fragment_stores_and_atomics()) {
+            vt_fallback_active_ = true;
+            vt_status_reason_ = std::format(
+                "fragmentStoresAndAtomics unsupported on {}; falling back to standard PBR texture sampling",
+                ctx_.device_properties().deviceName);
+            core::log_warn("VT", "{}", vt_status_reason_);
+            if (vt_renderer_.is_initialized()) {
+                vt_renderer_.shutdown();
+                vt_atlas_state_ = RenderGraph::RGImageState{};
+                vt_page_table_state_ = RenderGraph::RGImageState{};
+                vt_feedback_state_ = RenderGraph::RGImageState{};
+                for (FrameResources& fr : frames_) {
+                    write_frame_descriptors(fr);
+                    fr.graph_signature = 0u;
+                }
+            }
+            return {};
+        }
+
         if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
             return st;
         }
@@ -6735,6 +6810,8 @@ Status Renderer::sync_vt_renderer_state() {
             vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
             vtinit.mip_bias = effective_vt_bias;
             if (auto st = vt_renderer_.init(vtinit); !st) {
+                vt_fallback_active_ = true;
+                vt_status_reason_ = "VirtualTextureRenderer init failed: " + st.error().message;
                 return st;
             }
             vt_atlas_state_ = init_ro;
@@ -6754,6 +6831,8 @@ Status Renderer::sync_vt_renderer_state() {
             vtinit.max_uploads_per_frame = config_.vt_max_uploads_per_frame;
             vtinit.mip_bias = effective_vt_bias;
             if (auto st = vt_renderer_.reconfigure(vtinit); !st) {
+                vt_fallback_active_ = true;
+                vt_status_reason_ = "VirtualTextureRenderer reconfigure failed: " + st.error().message;
                 vt_atlas_state_ = RenderGraph::RGImageState{};
                 vt_page_table_state_ = RenderGraph::RGImageState{};
                 vt_feedback_state_ = RenderGraph::RGImageState{};
@@ -6773,14 +6852,22 @@ Status Renderer::sync_vt_renderer_state() {
         } else {
             vt_renderer_.set_options(effective_vt_bias, config_.vt_max_uploads_per_frame);
         }
-    } else if (vt_renderer_.is_initialized()) {
-        vt_renderer_.shutdown();
-        vt_atlas_state_ = RenderGraph::RGImageState{};
-        vt_page_table_state_ = RenderGraph::RGImageState{};
-        vt_feedback_state_ = RenderGraph::RGImageState{};
-        for (FrameResources& fr : frames_) {
-            write_frame_descriptors(fr);
-            fr.graph_signature = 0u;
+        vt_fallback_active_ = false;
+        vt_status_reason_ = std::format(
+            "Virtual texturing active via physical_tile_atlas (fragmentStoresAndAtomics feedback; sparse_probe_verified={})",
+            vt_renderer_.gpu_stats().sparse_hardware_verified ? "true" : "false");
+    } else {
+        vt_fallback_active_ = false;
+        vt_status_reason_ = "Virtual texturing disabled in config";
+        if (vt_renderer_.is_initialized()) {
+            vt_renderer_.shutdown();
+            vt_atlas_state_ = RenderGraph::RGImageState{};
+            vt_page_table_state_ = RenderGraph::RGImageState{};
+            vt_feedback_state_ = RenderGraph::RGImageState{};
+            for (FrameResources& fr : frames_) {
+                write_frame_descriptors(fr);
+                fr.graph_signature = 0u;
+            }
         }
     }
     return {};
@@ -6832,8 +6919,11 @@ Status Renderer::sync_rt_renderer_state() {
     if (config_.enable_ray_tracing) {
         if (!ctx_.has_acceleration_structure() ||
             (!ctx_.has_ray_query() && !ctx_.has_ray_tracing_pipeline())) {
-            core::log_warn("RT", "Hardware ray tracing requested but unavailable on {}; falling back to CSM/SSR/Voxel-DDGI",
-                           ctx_.device_properties().deviceName);
+            rt_fallback_active_ = true;
+            rt_status_reason_ = std::format(
+                "Hardware ray tracing extensions unavailable on {}; falling back to CSM/SSR/Voxel-DDGI",
+                ctx_.device_properties().deviceName);
+            core::log_warn("RT", "{}", rt_status_reason_);
             if (rt_renderer_.is_initialized()) {
                 rt_renderer_.shutdown();
                 for (FrameResources& fr : frames_) {
@@ -6868,6 +6958,8 @@ Status Renderer::sync_rt_renderer_state() {
             rinit.height = render_height_;
             rinit.quality = config_.rt_config;
             if (auto st = rt_renderer_.init(rinit); !st) {
+                rt_fallback_active_ = true;
+                rt_status_reason_ = "RayTracingRenderer init failed: " + st.error().message;
                 return st;
             }
             for (FrameResources& fr : frames_) {
@@ -6876,6 +6968,8 @@ Status Renderer::sync_rt_renderer_state() {
             }
             if (!cpu_mesh_descs_.empty() && vertex_buf_.is_valid() && index_buf_.is_valid()) {
                 if (auto bst = rt_renderer_.sync_static_blases(vertex_buf_, index_buf_, cpu_mesh_descs_); !bst) {
+                    rt_fallback_active_ = true;
+                    rt_status_reason_ = "RayTracingRenderer BLAS sync failed: " + bst.error().message;
                     return bst;
                 }
             }
@@ -6883,13 +6977,22 @@ Status Renderer::sync_rt_renderer_state() {
             rt_renderer_.set_quality(config_.rt_config);
             rt_renderer_.resize(render_width_, render_height_);
         }
-    } else if (rt_renderer_.is_initialized()) {
-        for (FrameResources& fr : frames_) {
-            fr.graph_signature = 0u;
-        }
-        rt_renderer_.shutdown();
-        for (FrameResources& fr : frames_) {
-            write_frame_descriptors(fr);
+        rt_fallback_active_ = false;
+        rt_status_reason_ = std::format(
+            "Hardware ray tracing active (ray_query={}, rt_pipeline={})",
+            ctx_.has_ray_query() ? "true" : "false",
+            ctx_.has_ray_tracing_pipeline() ? "true" : "false");
+    } else {
+        rt_fallback_active_ = false;
+        rt_status_reason_ = "Ray tracing disabled in config";
+        if (rt_renderer_.is_initialized()) {
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+            rt_renderer_.shutdown();
+            for (FrameResources& fr : frames_) {
+                write_frame_descriptors(fr);
+            }
         }
     }
     return {};
@@ -6992,12 +7095,22 @@ void Renderer::reset_cloth_hair() noexcept {
     }
 }
 
+void Renderer::write_timestamp(VkCommandBuffer cmd,
+                               VkPipelineStageFlagBits stage,
+                               VkQueryPool pool,
+                               uint32_t query) const noexcept {
+    if (pool != VK_NULL_HANDLE && ctx_.has_timestamps() && ctx_.vk().cmd_write_timestamp) {
+        ctx_.vk().cmd_write_timestamp(cmd, stage, pool, query);
+    }
+}
+
 void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_results) noexcept {
     if (!fr.query_submitted || fr.timestamps_read_back) {
         return;
     }
     const auto& vk = ctx_.vk();
     VkDevice dev = ctx_.device();
+    const bool can_read_ts = (fr.timestamp_pool != VK_NULL_HANDLE) && ctx_.has_timestamps();
     const VkQueryResultFlags flags = static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_64_BIT) |
         (wait_for_results ? static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_WAIT_BIT) : 0u);
     const double period_ns = static_cast<double>(ctx_.timestamp_period_ns());
@@ -7042,7 +7155,7 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         {"AtmoClouds", 26u, 52u},
     };
 
-    for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
+    for (uint32_t p = 0u; can_read_ts && p < kNumTrackedPasses; ++p) {
         if ((fr.submitted_pass_ts_mask & (1ULL << kPasses[p].bit)) == 0ULL) {
             continue;
         }
@@ -7335,7 +7448,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.begin_command_buffer(fr.cmd, &cbbi);
-    vk.cmd_reset_query_pool(fr.cmd, fr.timestamp_pool, 0, FrameResources::kMaxTimestampQueries);
+    if (fr.timestamp_pool != VK_NULL_HANDLE) {
+        vk.cmd_reset_query_pool(fr.cmd, fr.timestamp_pool, 0, FrameResources::kMaxTimestampQueries);
+    }
     fr.submitted_pass_ts_mask = 0u;
     fr.timestamps_read_back = false;
     fr.submitted_cpu_start_ns = submit_cpu_start_ns;
@@ -8386,7 +8501,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 config_.width, config_.height, view_proj
             };
             fr.submitted_pass_ts_mask |= (1u << 15);
-            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
+            write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
             if (has_queued_debug_lines) {
                 (void)render_debug_lines(octx, queued_debug_depth_verts_, queued_debug_xray_verts_, slot);
                 if (!overlay_callbacks_.empty()) {
@@ -8408,7 +8523,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                     ov.cb(octx, ov.user_data);
                 }
             }
-            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
+            write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
 
             VkImageMemoryBarrier2 to_src{};
             to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -8540,7 +8655,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 swapchain_extent_.width, swapchain_extent_.height, view_proj
             };
             fr.submitted_pass_ts_mask |= (1u << 15);
-            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
+            write_timestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 30);
             if (has_queued_debug_lines) {
                 (void)render_debug_lines(octx, queued_debug_depth_verts_, queued_debug_xray_verts_, slot);
                 if (!overlay_callbacks_.empty()) {
@@ -8562,7 +8677,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                     ov.cb(octx, ov.user_data);
                 }
             }
-            vk.cmd_write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
+            write_timestamp(fr.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 31);
 
             VkImageMemoryBarrier2 to_pres{};
             to_pres.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -9394,8 +9509,408 @@ void Renderer::shutdown() noexcept {
     queued_debug_depth_verts_.clear();
     queued_debug_xray_verts_.clear();
     debug_view_mode_ = rhi::DebugViewMode::Lit;
+    swapchain_color_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    swapchain_hdr_supported_ = false;
+    swapchain_hdr_active_ = false;
+    swapchain_hdr_path_ = "headless_offscreen_ldr";
+    hdr_status_reason_.clear();
+    vt_fallback_active_ = false;
+    vt_status_reason_.clear();
+    rt_fallback_active_ = false;
+    rt_status_reason_.clear();
     clear_overlay_callbacks();
     initialized_ = false;
+}
+
+rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
+    if (!initialized_ || active_backend_ != rhi::RhiBackendKind::Vulkan || !ctx_.is_initialized()) {
+        const std::string_view bname = initialized_ ? rhi::to_string(active_backend_) : std::string_view("uninitialized");
+        return rhi::make_non_vulkan_feature_report(
+            bname,
+            initialized_
+                ? std::format("Active RHI backend is '{}' (non-Vulkan)", bname)
+                : "Renderer is not initialized");
+    }
+
+    rhi::HardwareFeatureReport rep{};
+    rep.backend = "vulkan";
+    rep.vulkan_active = true;
+    rep.selected_device = ctx_.device_summary();
+    rep.enumerated_devices = ctx_.enumerated_devices();
+    rep.validation_layer_available = ctx_.validation_layer_available();
+    rep.sync_validation_available = ctx_.sync_validation_available();
+
+    const bool vt_initialized = config_.enable_virtual_texturing && vt_renderer_.is_initialized();
+    const VtGpuStats& vt_stats = vt_renderer_.gpu_stats();
+    rep.sparse_probe_verified = vt_initialized && vt_stats.sparse_hardware_verified;
+    rep.vt_active_mode = vt_initialized
+        ? "physical_tile_atlas"
+        : (vt_fallback_active_ ? "standard_pbr_fallback" : "inactive");
+
+    rep.upscaler_requested = std::string(upscaler_backend_name(config_.upscaler_backend));
+    const bool upscaler_on = upscaling_active();
+    if (upscaler_on) {
+        const UpscalerStats& us = upscaler_manager_.stats();
+        rep.upscaler_active = us.active_backend_name;
+        rep.upscaler_ngx_detected = us.ngx_runtime_detected;
+        rep.upscaler_dlss_supported = us.ngx_dlss_supported;
+        rep.upscaler_fsr_detected = us.fsr_runtime_detected;
+    } else {
+        rep.upscaler_active = "none";
+    }
+
+    rep.features.reserve(13u);
+
+    // 1. mesh_shader (VK_EXT_mesh_shader vs compute+indirect fallback in VirtualGeometryRenderer)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureMeshShader);
+        e.hardware_supported = ctx_.has_mesh_shader();
+        e.requested = config_.enable_virtual_geometry && config_.prefer_mesh_shaders;
+        const bool vgeo_on = config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
+        e.active = vgeo_on && vgeo_renderer_.mesh_shader_active();
+        e.fallback_active = vgeo_on && !e.active;
+        if (e.active) {
+            e.active_path = "vk_ext_mesh_shader";
+            e.reason = "VK_EXT_mesh_shader task+mesh pipeline active for VirtualGeometryRenderer";
+        } else if (e.fallback_active) {
+            e.active_path = "compute_indirect_fallback";
+            e.reason = !config_.prefer_mesh_shaders
+                ? "Mesh shaders disabled by config (prefer_mesh_shaders=false); using compute+indirect fallback"
+                : "VK_EXT_mesh_shader unsupported on device; using compute+indirect fallback";
+        } else {
+            e.active_path = "inactive";
+            e.reason = e.hardware_supported
+                ? "Supported on hardware; virtual geometry not enabled"
+                : "VK_EXT_mesh_shader unsupported on device";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 2. ray_query (VK_KHR_acceleration_structure + VK_KHR_ray_query for RT shadows & RT GI)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureRayQuery);
+        e.hardware_supported = ctx_.has_acceleration_structure() && ctx_.has_ray_query();
+        const bool rq_shadows_req = config_.enable_ray_tracing && config_.rt_shadows;
+        const bool rq_gi_req = config_.enable_ray_tracing && config_.rt_gi;
+        e.requested = rq_shadows_req || rq_gi_req;
+        const bool rt_on = ray_tracing_active();
+        const bool ddgi_on = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE &&
+                             config_.enable_ddgi && ddgi_renderer_.is_initialized();
+        const bool rt_shadows_active = rt_on && config_.rt_shadows && rt_renderer_.has_ray_query();
+        const bool rt_gi_active = rt_on && ddgi_on && config_.rt_gi && rt_renderer_.has_ray_query();
+        e.active = rt_shadows_active || rt_gi_active;
+        e.fallback_active = e.requested && !e.active;
+        if (e.active) {
+            e.active_path = "vk_khr_ray_query";
+            if (rt_shadows_active && rt_gi_active) {
+                e.reason = "VK_KHR_ray_query active for hardware RT shadows and RT GI";
+            } else if (rt_shadows_active) {
+                e.reason = "VK_KHR_ray_query active for hardware RT shadows";
+            } else {
+                e.reason = "VK_KHR_ray_query active for hardware RT GI";
+            }
+        } else if (e.fallback_active) {
+            e.active_path = "csm_ddgi_fallback";
+            if (rt_fallback_active_ && !rt_status_reason_.empty()) {
+                e.reason = rt_status_reason_;
+            } else if (!e.hardware_supported) {
+                e.reason = "VK_KHR_ray_query unavailable; falling back to CSM/Voxel-DDGI";
+            } else if (rq_gi_req && !rq_shadows_req && !ddgi_on) {
+                e.reason = "RT GI requested without DDGI probe volume active; falling back to non-RT lighting";
+            } else if (!uses_nextgen_pbr()) {
+                e.reason = "RT shadows/GI requested on baseline PBR path; falling back to CSM";
+            } else {
+                e.reason = "VK_KHR_ray_query pass inactive; falling back to CSM/Voxel-DDGI";
+            }
+        } else {
+            e.active_path = "inactive";
+            e.reason = e.hardware_supported
+                ? "Supported on hardware; RT shadows/GI ray-query passes not requested"
+                : "VK_KHR_acceleration_structure / VK_KHR_ray_query unsupported on device";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 3. rt_pipeline (VK_KHR_ray_tracing_pipeline + aligned SBT for RT reflections)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureRtPipeline);
+        e.hardware_supported = ctx_.has_acceleration_structure() && ctx_.has_ray_tracing_pipeline();
+        e.requested = config_.enable_ray_tracing && config_.rt_reflections;
+        const bool rt_on = ray_tracing_active();
+        e.active = e.requested && rt_on && rt_renderer_.has_ray_tracing_pipeline();
+        e.fallback_active = e.requested && !e.active;
+        if (e.active) {
+            e.active_path = "vk_khr_ray_tracing_pipeline_sbt";
+            e.reason = "VK_KHR_ray_tracing_pipeline + aligned SBT active for RT reflections";
+        } else if (e.fallback_active) {
+            e.active_path = "ssr_ibl_fallback";
+            if (rt_fallback_active_ && !rt_status_reason_.empty()) {
+                e.reason = rt_status_reason_;
+            } else if (!e.hardware_supported) {
+                e.reason = "VK_KHR_ray_tracing_pipeline unavailable; falling back to SSR/IBL";
+            } else if (!uses_nextgen_pbr()) {
+                e.reason = "RT reflections requested on baseline PBR path; falling back to SSR/IBL";
+            } else {
+                e.reason = "VK_KHR_ray_tracing_pipeline inactive; falling back to SSR/IBL";
+            }
+        } else {
+            e.active_path = "inactive";
+            e.reason = e.hardware_supported
+                ? "Supported on hardware; RT reflections not requested"
+                : "VK_KHR_ray_tracing_pipeline unsupported on device";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 4. sparse_residency_2d (honestly distinguishing sparse_probe_verified vs live physical_tile_atlas!)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureSparseResidency2D);
+        e.hardware_supported = ctx_.has_sparse_binding() && ctx_.has_sparse_residency_image2d();
+        e.requested = config_.enable_virtual_texturing;
+        // Live VirtualTextureRenderer always uses a standard non-sparse 2D physical_tile_atlas image;
+        // hardware sparse residency is verified via vkQueueBindSparse on a probe image.
+        e.active = false;
+        e.fallback_active = config_.enable_virtual_texturing && (vt_initialized || vt_fallback_active_);
+        if (vt_initialized) {
+            e.active_path = "physical_tile_atlas";
+            e.reason = std::format(
+                "sparse_binding={}, sparse_residency_2d={}, sparse_probe_verified={}; live VT active_mode=physical_tile_atlas (non-sparse 2D atlas)",
+                ctx_.has_sparse_binding() ? "true" : "false",
+                ctx_.has_sparse_residency_image2d() ? "true" : "false",
+                rep.sparse_probe_verified ? "true" : "false");
+        } else if (vt_fallback_active_) {
+            e.active_path = "standard_pbr_fallback";
+            e.reason = !vt_status_reason_.empty()
+                ? vt_status_reason_
+                : "Virtual texturing fell back to standard PBR texture sampling";
+        } else {
+            e.active_path = "inactive";
+            e.reason = e.hardware_supported
+                ? "sparseBinding + sparseResidencyImage2D supported on hardware; virtual texturing not enabled"
+                : std::format("sparseBinding={}, sparseResidencyImage2D={} on device",
+                              ctx_.has_sparse_binding() ? "true" : "false",
+                              ctx_.has_sparse_residency_image2d() ? "true" : "false");
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 5. fragment_stores (fragmentStoresAndAtomics required for VT feedback image writes)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureFragmentStores);
+        e.hardware_supported = ctx_.has_fragment_stores_and_atomics();
+        e.requested = config_.enable_virtual_texturing;
+        e.active = vt_initialized && ctx_.has_fragment_stores_and_atomics();
+        e.fallback_active = config_.enable_virtual_texturing && !e.active;
+        if (e.active) {
+            e.active_path = "vt_feedback_storage_image";
+            e.reason = "fragmentStoresAndAtomics active for 1/4-res VT feedback storage image writes";
+        } else if (e.fallback_active) {
+            e.active_path = "standard_pbr_fallback";
+            e.reason = !vt_status_reason_.empty()
+                ? vt_status_reason_
+                : "fragmentStoresAndAtomics unavailable; falling back to standard PBR sampling";
+        } else {
+            e.active_path = "inactive";
+            e.reason = e.hardware_supported
+                ? "Supported on hardware; virtual texturing not enabled"
+                : "fragmentStoresAndAtomics unsupported on device";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 6. descriptor_indexing (1024-slot bindless vs 64-slot non-bindless fallback)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureDescriptorIndexing);
+        e.hardware_supported = ctx_.has_bindless_textures();
+        e.requested = uses_nextgen_pbr() || config_.enable_bindless_textures;
+        e.active = e.requested && ctx_.has_bindless_textures();
+        e.fallback_active = e.requested && !ctx_.has_bindless_textures();
+        if (e.active) {
+            e.active_path = "bindless_1024_update_after_bind";
+            e.reason = std::format("Vulkan 1.2 descriptorIndexing bindless active ({} slots)", max_tex_slots_);
+        } else if (e.fallback_active) {
+            e.active_path = "fixed_64_slot_fallback";
+            e.reason = std::format("Bindless descriptor indexing unavailable; using {}-slot fallback shaders",
+                                   max_tex_slots_);
+        } else {
+            e.active_path = "baseline_descriptor_set";
+            e.reason = e.hardware_supported
+                ? "Bindless descriptor indexing supported on hardware; baseline PBR path active"
+                : "Bindless descriptor indexing unsupported on device";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 7. timeline_semaphore (Vulkan 1.2 timelineSemaphore probed & enabled on VkDevice)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureTimelineSemaphore);
+        e.hardware_supported = ctx_.has_timeline_semaphore();
+        e.requested = false;
+        e.active = false;
+        e.fallback_active = false;
+        e.active_path = "binary_semaphore_fence";
+        e.reason = e.hardware_supported
+            ? "Vulkan 1.2 timelineSemaphore enabled on VkDevice; frame pacing currently uses binary semaphores + fences"
+            : "Vulkan 1.2 timelineSemaphore unsupported on device; using binary semaphores + fences";
+        rep.features.push_back(std::move(e));
+    }
+
+    // 8. timestamps (queue family timestampValidBits > 0 + timestampPeriod > 0)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureTimestamps);
+        e.hardware_supported = ctx_.has_timestamps();
+        e.requested = true;
+        e.active = ctx_.has_timestamps() && frames_[0].timestamp_pool != VK_NULL_HANDLE;
+        e.fallback_active = !e.active;
+        if (e.active) {
+            e.active_path = "vk_query_pool_timestamp";
+            e.reason = std::format("GPU timestamp queries active (timestampValidBits={}, period={:.2f} ns)",
+                                   ctx_.timestamp_valid_bits(),
+                                   static_cast<double>(ctx_.timestamp_period_ns()));
+        } else {
+            e.active_path = "cpu_timing_fallback";
+            e.reason = std::format("GPU timestamps disabled safely (timestampValidBits={}, period={:.2f} ns)",
+                                   ctx_.timestamp_valid_bits(),
+                                   static_cast<double>(ctx_.timestamp_period_ns()));
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 9. dynamic_rendering_sync2 (mandatory Vulkan 1.3 core baseline)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureDynamicRenderingSync2);
+        e.hardware_supported = true;
+        e.requested = true;
+        e.active = true;
+        e.fallback_active = false;
+        e.active_path = "vk13_dynamic_rendering_sync2";
+        e.reason = "Vulkan 1.3 core dynamicRendering + synchronization2 active across all passes";
+        rep.features.push_back(std::move(e));
+    }
+
+    // 10. hdr_swapchain (VK_EXT_swapchain_colorspace + HDR10 ST2084 / scRGB vs SDR / headless)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureHdrSwapchain);
+        const bool has_surface = (surface_ != VK_NULL_HANDLE);
+        e.hardware_supported = has_surface
+            ? swapchain_hdr_supported_
+            : ctx_.instance_has_swapchain_colorspace();
+        e.requested = config_.enable_hdr_swapchain;
+        e.active = has_surface && swapchain_hdr_active_;
+        e.fallback_active = config_.enable_hdr_swapchain && !e.active;
+        if (has_surface) {
+            e.active_path = swapchain_hdr_path_;
+            e.reason = !hdr_status_reason_.empty()
+                ? hdr_status_reason_
+                : (e.active ? "HDR swapchain active" : "SDR sRGB swapchain active");
+        } else {
+            e.active_path = "headless_offscreen_ldr";
+            e.reason = std::format(
+                "Headless offscreen mode (no swapchain surface); VK_EXT_swapchain_colorspace instance extension {}",
+                ctx_.instance_has_swapchain_colorspace() ? "available" : "unavailable");
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 11. upscaler (DLSS-NGX vs FSR vs Plugin vs NativeTSR fallback)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureUpscaler);
+        e.requested = config_.enable_upscaling;
+        if (upscaler_on) {
+            const UpscalerStats& us = upscaler_manager_.stats();
+            if (config_.upscaler_backend == UpscalerBackend::Dlss) {
+                e.hardware_supported = us.ngx_dlss_supported;
+            } else if (config_.upscaler_backend == UpscalerBackend::Fsr) {
+                e.hardware_supported = us.fsr_runtime_detected && !us.used_fallback;
+            } else if (config_.upscaler_backend == UpscalerBackend::Plugin) {
+                e.hardware_supported = us.plugin_provider_active;
+            } else {
+                e.hardware_supported = true;
+            }
+            e.fallback_active = us.used_fallback;
+            e.active = !us.used_fallback;
+            e.active_path = us.used_fallback ? "native_tsr_fallback" : us.active_backend_name;
+            e.reason = !us.probe_detail.empty()
+                ? us.probe_detail
+                : std::format("Upscaler active: {}", us.active_backend_name);
+        } else if (e.requested) {
+            e.hardware_supported = true;
+            e.active = false;
+            e.fallback_active = true;
+            e.active_path = "native_resolution_fallback";
+            e.reason = !uses_nextgen_pbr()
+                ? "Temporal upscaling requested but inactive on baseline PBR path; rendering at native resolution"
+                : "Temporal upscaling requested but upscaler pipeline inactive; rendering at native resolution";
+        } else {
+            e.hardware_supported = true;
+            e.active = false;
+            e.fallback_active = false;
+            e.active_path = "inactive";
+            e.reason = "Temporal upscaling disabled in config (NativeTSR compute available)";
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 12. pipeline_cache (warm / cold / disabled / uncached_fallback)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeaturePipelineCache);
+        e.hardware_supported = true;
+        e.requested = config_.enable_pipeline_cache;
+        const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
+        const bool cache_valid = config_.enable_pipeline_cache && (ctx_.pipeline_cache() != VK_NULL_HANDLE);
+        e.active = cache_valid;
+        e.fallback_active = config_.enable_pipeline_cache && !cache_valid;
+        if (!config_.enable_pipeline_cache) {
+            e.active_path = "disabled";
+            e.reason = "Persistent VkPipelineCache disabled in config";
+        } else if (!cache_valid) {
+            e.active_path = "uncached_fallback";
+            e.reason = "VkPipelineCache creation failed; compiling pipelines uncached";
+        } else if (pcs.warm_loaded) {
+            e.active_path = "warm";
+            e.reason = std::format("Warm STPC pipeline cache loaded ({} bytes loaded, {} bytes live)",
+                                   pcs.loaded_bytes, pcs.live_bytes);
+        } else {
+            e.active_path = "cold";
+            e.reason = pcs.corrupt_or_mismatched_rebuilt
+                ? std::format("Rebuilt cold STPC pipeline cache after mismatch/corruption ({} bytes live)", pcs.live_bytes)
+                : std::format("Cold STPC pipeline cache initialized ({} bytes live)", pcs.live_bytes);
+        }
+        rep.features.push_back(std::move(e));
+    }
+
+    // 13. sync_validation (VK_LAYER_KHRONOS_validation + VK_EXT_validation_features)
+    {
+        rhi::FeatureStatusEntry e{};
+        e.name = std::string(rhi::kFeatureSyncValidation);
+        e.hardware_supported = ctx_.sync_validation_available();
+        e.requested = ctx_.sync_validation_requested();
+        e.active = ctx_.sync_validation_enabled();
+        e.fallback_active = e.requested && !e.active;
+        if (e.active) {
+            e.active_path = "khronos_sync_validation";
+        } else if (ctx_.validation_enabled()) {
+            e.active_path = "vvl_without_syncval";
+        } else {
+            e.active_path = "disabled";
+        }
+        e.reason = ctx_.sync_validation_reason();
+        rep.features.push_back(std::move(e));
+    }
+
+    return rep;
 }
 
 void Renderer::set_debug_lines(std::span<const rhi::DebugLineVertex> depth_verts,

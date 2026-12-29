@@ -34,6 +34,8 @@ struct RuntimeConfig {
     bool enable_best_practices = false;
     bool enable_gpu_assisted = false;
     std::vector<std::string> allowed_validation_vuids;
+    rhi::VkDeviceSelection device_selection{};
+    bool enable_hdr_swapchain = false;
     bool nextgen = false;
     bool enable_ddgi = false;
     bool enable_virtual_geometry = false;

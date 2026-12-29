@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_loader.hpp"
@@ -175,6 +176,18 @@ struct ValidationReport {
                                          std::string_view message_id,
                                          std::string_view message) noexcept;
 
+struct VulkanLayerAvailability {
+    bool validation_layer_available = false;
+    bool sync_validation_available = false;
+    std::string validation_layer_description;
+    uint32_t validation_spec_version = 0u;
+    uint32_t validation_impl_version = 0u;
+};
+
+[[nodiscard]] VulkanLayerAvailability probe_vulkan_validation_layers();
+[[nodiscard]] Result<std::vector<VulkanDeviceSummary>> enumerate_vulkan_devices(
+    VkSurfaceKHR surface = VK_NULL_HANDLE);
+
 struct VkContextConfig {
     std::string app_name = "Stratum";
     bool enable_validation = false;
@@ -185,6 +198,8 @@ struct VkContextConfig {
     std::vector<std::string> allowed_vuids;
     uint32_t max_validation_messages = 64u;
     bool enable_surface = false;
+    bool enable_hdr_swapchain = false;
+    VkDeviceSelection device_selection{};
     std::vector<const char*> instance_extensions;
     uint64_t initial_slab_bytes = 8ULL * 1024ULL * 1024ULL;
     uint64_t slab_bytes = 32ULL * 1024ULL * 1024ULL;
@@ -261,10 +276,25 @@ public:
     [[nodiscard]] VkDevice device() const noexcept { return device_; }
     [[nodiscard]] VkQueue graphics_queue() const noexcept { return graphics_queue_; }
     [[nodiscard]] uint32_t graphics_queue_family() const noexcept { return graphics_queue_family_; }
+    [[nodiscard]] uint32_t selected_device_index() const noexcept { return selected_device_index_; }
     [[nodiscard]] const VkPhysicalDeviceProperties& device_properties() const noexcept { return device_props_; }
+    [[nodiscard]] const VkPhysicalDeviceVulkan12Properties& vulkan12_properties() const noexcept {
+        return vulkan12_props_;
+    }
+    [[nodiscard]] uint64_t dedicated_vram_bytes() const noexcept { return dedicated_vram_bytes_; }
+    [[nodiscard]] uint32_t timestamp_valid_bits() const noexcept { return timestamp_valid_bits_; }
     [[nodiscard]] float timestamp_period_ns() const noexcept { return device_props_.limits.timestampPeriod; }
+    [[nodiscard]] bool has_timestamps() const noexcept {
+        return timestamp_valid_bits_ > 0u && device_props_.limits.timestampPeriod > 0.0f;
+    }
     [[nodiscard]] bool has_memory_budget() const noexcept { return has_memory_budget_; }
     [[nodiscard]] bool has_swapchain() const noexcept { return has_swapchain_; }
+    [[nodiscard]] bool has_swapchain_colorspace() const noexcept { return has_swapchain_colorspace_; }
+    [[nodiscard]] bool instance_has_swapchain_colorspace() const noexcept {
+        return instance_has_swapchain_colorspace_;
+    }
+    [[nodiscard]] bool has_hdr10_st2084() const noexcept { return has_hdr10_st2084_; }
+    [[nodiscard]] bool has_scrgb_linear() const noexcept { return has_scrgb_linear_; }
     [[nodiscard]] bool has_bindless_textures() const noexcept { return has_bindless_textures_; }
     [[nodiscard]] bool has_fill_mode_non_solid() const noexcept { return has_fill_mode_non_solid_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
@@ -275,7 +305,20 @@ public:
     [[nodiscard]] bool has_acceleration_structure() const noexcept { return has_acceleration_structure_; }
     [[nodiscard]] bool has_ray_query() const noexcept { return has_ray_query_; }
     [[nodiscard]] bool has_ray_tracing_pipeline() const noexcept { return has_ray_tracing_pipeline_; }
+    [[nodiscard]] bool has_timeline_semaphore() const noexcept { return has_timeline_semaphore_; }
+    [[nodiscard]] bool has_multi_draw_indirect() const noexcept { return has_multi_draw_indirect_; }
+    [[nodiscard]] bool has_draw_indirect_first_instance() const noexcept {
+        return has_draw_indirect_first_instance_;
+    }
     [[nodiscard]] bool has_device_extension(std::string_view name) const noexcept;
+    [[nodiscard]] VulkanDeviceSummary device_summary() const;
+    [[nodiscard]] const std::vector<VulkanDeviceSummary>& enumerated_devices() const noexcept {
+        return enumerated_devices_;
+    }
+    [[nodiscard]] bool validation_layer_available() const noexcept { return validation_layer_available_; }
+    [[nodiscard]] bool sync_validation_available() const noexcept { return sync_validation_available_; }
+    [[nodiscard]] bool sync_validation_requested() const noexcept { return sync_validation_requested_; }
+    [[nodiscard]] const std::string& sync_validation_reason() const noexcept { return sync_validation_reason_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_properties() const noexcept {
         return mesh_shader_props_;
     }
@@ -349,10 +392,16 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     uint32_t graphics_queue_family_ = UINT32_MAX;
+    uint32_t selected_device_index_ = UINT32_MAX;
     VkPhysicalDeviceProperties device_props_{};
+    VkPhysicalDeviceVulkan12Properties vulkan12_props_{};
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_props_{};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_struct_props_{};
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_pipeline_props_{};
+    uint64_t dedicated_vram_bytes_ = 0ULL;
+    uint32_t timestamp_valid_bits_ = 0u;
+    VulkanDeviceSummary selected_device_summary_{};
+    std::vector<VulkanDeviceSummary> enumerated_devices_;
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer immediate_cmd_ = VK_NULL_HANDLE;
     VkFence immediate_fence_ = VK_NULL_HANDLE;
@@ -363,6 +412,10 @@ private:
     GpuAllocator allocator_{};
     bool has_memory_budget_ = false;
     bool has_swapchain_ = false;
+    bool has_swapchain_colorspace_ = false;
+    bool instance_has_swapchain_colorspace_ = false;
+    bool has_hdr10_st2084_ = false;
+    bool has_scrgb_linear_ = false;
     bool has_bindless_textures_ = false;
     bool has_fill_mode_non_solid_ = false;
     bool has_texture_compression_bc_ = false;
@@ -373,7 +426,14 @@ private:
     bool has_acceleration_structure_ = false;
     bool has_ray_query_ = false;
     bool has_ray_tracing_pipeline_ = false;
+    bool has_timeline_semaphore_ = false;
+    bool has_multi_draw_indirect_ = false;
+    bool has_draw_indirect_first_instance_ = false;
     std::vector<std::string> enabled_device_extensions_;
+    bool validation_layer_available_ = false;
+    bool sync_validation_available_ = false;
+    bool sync_validation_requested_ = false;
+    std::string sync_validation_reason_;
     bool validation_enabled_ = false;
     bool validation_required_ = false;
     bool sync_validation_enabled_ = false;

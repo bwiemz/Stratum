@@ -43,6 +43,10 @@ private:
 };
 
 [[nodiscard]] RhiBackendInfo probe_vulkan_backend();
+[[nodiscard]] RhiBackendInfo probe_vulkan_backend(const VkDeviceSelection& selection);
+[[nodiscard]] Result<HardwareFeatureReport> probe_vulkan_hardware_feature_report(
+    const VkDeviceSelection& selection = {},
+    bool probe_upscalers = true);
 
 // Ensures Vulkan & OpenGL backends are registered with the global RHI backend registry.
 void register_gpu_rhi_backends() noexcept;
