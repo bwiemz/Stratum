@@ -1,0 +1,42 @@
+# LeakSanitizer suppressions for external GPU/Vulkan/Mesa/EGL/GL/SDL3 driver and loader allocations.
+# Policy: NEVER suppress any `stratum` symbol — only external system graphics/windowing/driver libraries.
+
+# Vulkan loader, Mesa Lavapipe, Mesa RADV/Intel, NVIDIA proprietary ICD, and Khronos validation layers
+leak:libvulkan.so
+leak:libvulkan_lvp.so
+leak:libvulkan_radeon.so
+leak:libvulkan_intel.so
+leak:libvulkan_nouveau.so
+leak:libVkLayer_
+leak:libGLX_nvidia.so
+leak:libnvidia-
+leak:libcuda.so
+
+# Mesa / Gallium / LLVM / EGL / OpenGL / DRI / DRM driver stacks
+leak:libLLVM
+leak:libgallium
+leak:libEGL
+leak:libGL.so
+leak:libGLX
+leak:libGLdispatch
+leak:libOpenGL
+leak:libglapi
+leak:libgbm
+leak:libdrm
+leak:dri_swrast
+leak:swrast_dri
+leak:kms_swrast_dri
+leak:libmesa
+leak:libexpat.so
+leak:libzstd.so
+
+# SDL3 / X11 / Wayland / D-Bus runtime initialization caches
+leak:libSDL3
+leak:libX11
+leak:libxcb
+leak:libwayland
+leak:libdbus
+
+# glibc dynamic loader one-time dlopen link-map / TLS metadata allocations for driver ICDs
+leak:ld-linux
+leak:_dl_open

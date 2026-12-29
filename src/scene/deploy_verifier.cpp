@@ -231,6 +231,38 @@ Result<std::string> read_text_file(const fs::path& file_path) {
     return std::string(reinterpret_cast<const char*>(bytes->data()), bytes->size());
 }
 
+Result<std::pair<std::string, uint64_t>> compute_file_sha256_and_fnv1a64(
+    const fs::path& path,
+    bool want_sha256,
+    bool want_fnv1a64) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound, "Failed to open file for hashing: " + path.string()));
+    }
+    Sha256Context sha;
+    uint64_t fnv = kFnv1a64OffsetBasis;
+    std::vector<uint8_t> chunk(65536u);
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            const size_t n = static_cast<size_t>(got);
+            if (want_sha256) {
+                sha.update(chunk.data(), n);
+            }
+            if (want_fnv1a64) {
+                fnv = hash_bytes(chunk.data(), n, fnv);
+            }
+        }
+    }
+    if (!ifs.eof() && ifs.fail()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError, "I/O error reading file for hashing: " + path.string()));
+    }
+    return std::pair<std::string, uint64_t>{want_sha256 ? sha.finalize_hex() : std::string{}, fnv};
+}
+
 // ============================================================================
 // Verification Recording Helpers
 // ============================================================================
@@ -356,6 +388,8 @@ struct VerifyContext {
         }
 
         bool checked_any_hash = false;
+        bool need_sha = false;
+        bool need_fnv = false;
         if (sha256_val != nullptr) {
             checked_any_hash = true;
             if (!sha256_val->is_string() || sha256_val->string_val.empty()) {
@@ -365,18 +399,7 @@ struct VerifyContext {
                 record_fail("checksum", rel_path, "Malformed sha256 hex digest in manifest.json");
                 ok = false;
             } else {
-                auto actual_sha = compute_file_sha256_hex(abs_path);
-                if (!actual_sha) {
-                    record_fail("checksum", rel_path, "Failed computing SHA-256: " + actual_sha.error().message);
-                    ok = false;
-                } else if (to_lower_ascii(*actual_sha) != to_lower_ascii(sha256_val->string_val)) {
-                    record_fail("checksum", rel_path,
-                                "SHA-256 mismatch: expected " + to_lower_ascii(sha256_val->string_val) +
-                                ", actual " + *actual_sha);
-                    ok = false;
-                } else {
-                    record_pass();
-                }
+                need_sha = true;
             }
         }
 
@@ -389,12 +412,28 @@ struct VerifyContext {
                 record_fail("checksum", rel_path, "Malformed fnv1a64 hex digest in manifest.json");
                 ok = false;
             } else {
-                auto actual_fnv = compute_file_fnv1a64(abs_path);
-                if (!actual_fnv) {
-                    record_fail("checksum", rel_path, "Failed computing FNV-1a64: " + actual_fnv.error().message);
-                    ok = false;
-                } else {
-                    const std::string actual_hex = std::format("{:016x}", *actual_fnv);
+                need_fnv = true;
+            }
+        }
+
+        if (need_sha || need_fnv) {
+            auto hashes = compute_file_sha256_and_fnv1a64(abs_path, need_sha, need_fnv);
+            if (!hashes) {
+                record_fail("checksum", rel_path, "Failed computing file checksums: " + hashes.error().message);
+                ok = false;
+            } else {
+                if (need_sha) {
+                    if (to_lower_ascii(hashes->first) != to_lower_ascii(sha256_val->string_val)) {
+                        record_fail("checksum", rel_path,
+                                    "SHA-256 mismatch: expected " + to_lower_ascii(sha256_val->string_val) +
+                                    ", actual " + hashes->first);
+                        ok = false;
+                    } else {
+                        record_pass();
+                    }
+                }
+                if (need_fnv) {
+                    const std::string actual_hex = std::format("{:016x}", hashes->second);
                     if (actual_hex != to_lower_ascii(fnv_val->string_val)) {
                         record_fail("checksum", rel_path,
                                     "FNV-1a64 mismatch: expected " + to_lower_ascii(fnv_val->string_val) +
@@ -988,26 +1027,452 @@ ElfDynamicInfo inspect_elf_dynamic_section(const std::vector<uint8_t>& bytes) {
     return info;
 }
 
-bool is_valid_pe_header(const std::vector<uint8_t>& bytes) noexcept {
+struct PeImportInfo {
+    bool is_pe = false;
+    bool is_pe64 = false;
+    bool parse_ok = false;
+    std::string parse_error;
+    std::vector<std::string> imported_dlls;
+};
+
+PeImportInfo inspect_pe_imports(const std::vector<uint8_t>& bytes) {
+    PeImportInfo info{};
     if (bytes.size() < 64u || bytes[0] != 'M' || bytes[1] != 'Z') {
-        return false;
+        return info;
     }
     const uint32_t pe_off = read_u32_le(bytes.data() + 60u);
-    if (static_cast<uint64_t>(pe_off) + 4ULL > static_cast<uint64_t>(bytes.size())) {
-        return false;
+    uint64_t coff_off = 0ULL;
+    uint64_t opt_off = 0ULL;
+    if (!core::checked_add<uint64_t>(static_cast<uint64_t>(pe_off), 4ULL, coff_off) ||
+        !core::checked_add<uint64_t>(coff_off, 20ULL, opt_off) ||
+        opt_off > static_cast<uint64_t>(bytes.size())) {
+        return info;
     }
-    return bytes[pe_off] == 'P' && bytes[pe_off + 1u] == 'E' &&
-           bytes[pe_off + 2u] == 0u && bytes[pe_off + 3u] == 0u;
+    if (bytes[pe_off] != 'P' || bytes[pe_off + 1u] != 'E' ||
+        bytes[pe_off + 2u] != 0u || bytes[pe_off + 3u] != 0u) {
+        return info;
+    }
+    info.is_pe = true;
+
+    const uint16_t num_sections = read_u16_le(bytes.data() + static_cast<size_t>(coff_off) + 2u);
+    const uint16_t opt_size = read_u16_le(bytes.data() + static_cast<size_t>(coff_off) + 16u);
+    uint64_t sec_off = 0ULL;
+    if (opt_size < 2u ||
+        !core::checked_add<uint64_t>(opt_off, static_cast<uint64_t>(opt_size), sec_off) ||
+        sec_off > static_cast<uint64_t>(bytes.size())) {
+        info.parse_error = "PE optional header out of bounds";
+        return info;
+    }
+
+    const uint16_t opt_magic = read_u16_le(bytes.data() + static_cast<size_t>(opt_off));
+    uint32_t num_rva_rel = 0u;
+    uint32_t dd_rel = 0u;
+    if (opt_magic == 0x010Bu) {
+        info.is_pe64 = false;
+        num_rva_rel = 92u;
+        dd_rel = 96u;
+    } else if (opt_magic == 0x020Bu) {
+        info.is_pe64 = true;
+        num_rva_rel = 108u;
+        dd_rel = 112u;
+    } else {
+        info.parse_error = "Unsupported PE optional header magic";
+        return info;
+    }
+
+    if (static_cast<uint32_t>(opt_size) < dd_rel) {
+        info.parse_error = "Truncated PE optional header";
+        return info;
+    }
+
+    uint64_t sec_table_bytes = 0ULL;
+    uint64_t sec_table_end = 0ULL;
+    if (!core::checked_mul<uint64_t>(static_cast<uint64_t>(num_sections), 40ULL, sec_table_bytes) ||
+        !core::checked_add<uint64_t>(sec_off, sec_table_bytes, sec_table_end) ||
+        sec_table_end > static_cast<uint64_t>(bytes.size())) {
+        info.parse_error = "PE section header table out of bounds";
+        return info;
+    }
+
+    const uint32_t num_rva_and_sizes = read_u32_le(bytes.data() + static_cast<size_t>(opt_off) + num_rva_rel);
+    if (num_rva_and_sizes <= 1u) {
+        // No import directory declared (valid for static/resource-only PE)
+        info.parse_ok = true;
+        return info;
+    }
+    if (static_cast<uint32_t>(opt_size) < dd_rel + 16u) {
+        info.parse_error = "PE optional header truncated before import data directory";
+        return info;
+    }
+
+    const uint32_t import_rva = read_u32_le(bytes.data() + static_cast<size_t>(opt_off) + dd_rel + 8u);
+    const uint32_t import_size = read_u32_le(bytes.data() + static_cast<size_t>(opt_off) + dd_rel + 12u);
+    if (import_rva == 0u) {
+        info.parse_ok = true;
+        return info;
+    }
+
+    struct PeSection {
+        uint32_t virtual_size = 0u;
+        uint32_t virtual_address = 0u;
+        uint32_t size_of_raw_data = 0u;
+        uint32_t pointer_to_raw_data = 0u;
+    };
+    std::vector<PeSection> sections;
+    sections.reserve(num_sections);
+    for (uint16_t i = 0u; i < num_sections; ++i) {
+        const size_t s = static_cast<size_t>(sec_off + static_cast<uint64_t>(i) * 40ULL);
+        PeSection ps{};
+        ps.virtual_size = read_u32_le(bytes.data() + s + 8u);
+        ps.virtual_address = read_u32_le(bytes.data() + s + 12u);
+        ps.size_of_raw_data = read_u32_le(bytes.data() + s + 16u);
+        ps.pointer_to_raw_data = read_u32_le(bytes.data() + s + 20u);
+        sections.push_back(ps);
+    }
+
+    auto rva_to_file_offset = [&](uint32_t rva, uint64_t& out_off) -> bool {
+        for (const PeSection& sec : sections) {
+            if (rva < sec.virtual_address) {
+                continue;
+            }
+            const uint32_t delta = rva - sec.virtual_address;
+            if (delta < sec.size_of_raw_data) {
+                uint64_t cand = 0ULL;
+                if (core::checked_add<uint64_t>(static_cast<uint64_t>(sec.pointer_to_raw_data),
+                                                static_cast<uint64_t>(delta), cand) &&
+                    cand < static_cast<uint64_t>(bytes.size())) {
+                    out_off = cand;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    uint64_t imp_file_off = 0ULL;
+    if (!rva_to_file_offset(import_rva, imp_file_off)) {
+        info.parse_error = "PE import directory RVA does not map into any raw section";
+        return info;
+    }
+
+    constexpr size_t kMaxPeImportDescriptors = 4096u;
+    constexpr size_t kMaxPeDllNameLen = 512u;
+    if (import_size > 0u && import_size < 20u) {
+        info.parse_error = "PE import directory size smaller than one descriptor (< 20 bytes)";
+        return info;
+    }
+    uint64_t imp_limit = static_cast<uint64_t>(bytes.size());
+    if (import_size > 0u) {
+        uint64_t declared_end = 0ULL;
+        if (core::checked_add<uint64_t>(imp_file_off, static_cast<uint64_t>(import_size), declared_end) &&
+            declared_end < imp_limit) {
+            imp_limit = declared_end;
+        }
+    }
+
+    bool saw_terminator = false;
+    for (size_t idx = 0u; idx < kMaxPeImportDescriptors; ++idx) {
+        uint64_t desc_pos = 0ULL;
+        uint64_t desc_end = 0ULL;
+        if (!core::checked_add<uint64_t>(imp_file_off, static_cast<uint64_t>(idx) * 20ULL, desc_pos) ||
+            !core::checked_add<uint64_t>(desc_pos, 20ULL, desc_end) ||
+            desc_end > imp_limit) {
+            info.parse_error = "Truncated PE import descriptor table (missing null terminator)";
+            return info;
+        }
+        const uint8_t* dp = bytes.data() + static_cast<size_t>(desc_pos);
+        const uint32_t orig_first_thunk = read_u32_le(dp + 0u);
+        const uint32_t timestamp = read_u32_le(dp + 4u);
+        const uint32_t forwarder = read_u32_le(dp + 8u);
+        const uint32_t name_rva = read_u32_le(dp + 12u);
+        const uint32_t first_thunk = read_u32_le(dp + 16u);
+        if (orig_first_thunk == 0u && timestamp == 0u && forwarder == 0u &&
+            name_rva == 0u && first_thunk == 0u) {
+            saw_terminator = true;
+            break;
+        }
+        if (name_rva == 0u) {
+            info.parse_error = "PE import descriptor has zero Name RVA";
+            return info;
+        }
+        uint64_t name_off = 0ULL;
+        if (!rva_to_file_offset(name_rva, name_off)) {
+            info.parse_error = "PE import descriptor Name RVA out of bounds";
+            return info;
+        }
+        size_t cur = static_cast<size_t>(name_off);
+        const size_t max_end = std::min(bytes.size(), cur + kMaxPeDllNameLen);
+        while (cur < max_end && bytes[cur] != 0u) {
+            ++cur;
+        }
+        if (cur >= bytes.size() || bytes[cur] != 0u) {
+            info.parse_error = "Unterminated DLL name in PE import table";
+            return info;
+        }
+        info.imported_dlls.emplace_back(
+            reinterpret_cast<const char*>(bytes.data() + static_cast<size_t>(name_off)),
+            cur - static_cast<size_t>(name_off));
+    }
+    if (!saw_terminator) {
+        info.parse_error = "PE import descriptor table exceeded limit without null terminator";
+        return info;
+    }
+
+    info.parse_ok = true;
+    return info;
 }
 
-bool is_valid_macho_header(const std::vector<uint8_t>& bytes) noexcept {
+bool is_standard_windows_system_dll(std::string_view dll_name) {
+    const std::string lower = to_lower_ascii(dll_name);
+    if (lower.starts_with("api-ms-win-") || lower.starts_with("ext-ms-win-") ||
+        lower.starts_with("clang_rt.asan")) {
+        return true;
+    }
+    static const std::unordered_set<std::string_view> kSystemDlls = {
+        "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
+        "advapi32.dll", "shell32.dll", "ole32.dll", "oleaut32.dll", "comdlg32.dll",
+        "comctl32.dll", "shlwapi.dll", "ws2_32.dll", "wsock32.dll", "winmm.dll",
+        "psapi.dll", "dbghelp.dll", "bcrypt.dll", "crypt32.dll", "secur32.dll",
+        "rpcrt4.dll", "version.dll", "imm32.dll", "setupapi.dll", "cfgmgr32.dll",
+        "winhttp.dll", "wininet.dll", "iphlpapi.dll", "userenv.dll", "powrprof.dll",
+        "dwmapi.dll", "uxtheme.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll",
+        "d3dcompiler_47.dll", "opengl32.dll", "vulkan-1.dll", "xinput1_4.dll",
+        "xinput1_3.dll", "xinput9_1_0.dll", "xaudio2_9.dll", "avrt.dll",
+        "mmdevapi.dll", "mfplat.dll", "hid.dll", "dinput8.dll",
+        "msvcrt.dll", "ucrtbase.dll", "ucrtbased.dll",
+        "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140d.dll", "vcruntime140_1d.dll",
+        "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+        "msvcp140d.dll", "msvcp140_1d.dll", "msvcp140_2d.dll",
+        "msvcp140_atomic_wait.dll", "msvcp140_atomic_waitd.dll",
+        "concrt140.dll", "concrt140d.dll", "vcomp140.dll", "vcomp140d.dll"
+    };
+    return kSystemDlls.contains(lower);
+}
+
+bool bundle_contains_dll_icase(const fs::path& binary_dir,
+                               const fs::path& bundle_root,
+                               std::string_view dll_name) {
+    const std::string target_lower = to_lower_ascii(dll_name);
+    const std::array<fs::path, 4> search_dirs = {
+        binary_dir,
+        bundle_root / "bin",
+        bundle_root,
+        bundle_root / "plugins"
+    };
+    for (const fs::path& dir : search_dirs) {
+        std::error_code ec;
+        if (dir.empty() || !fs::is_directory(dir, ec) || ec) {
+            continue;
+        }
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) {
+                break;
+            }
+            std::error_code fec;
+            if (!entry.is_regular_file(fec) || fec) {
+                continue;
+            }
+            if (to_lower_ascii(entry.path().filename().string()) == target_lower) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct MachoDynamicInfo {
+    bool is_macho = false;
+    bool is_64bit_le = false;
+    bool is_dylib = false;
+    bool parse_ok = false;
+    std::string parse_error;
+    std::string install_id;
+    std::vector<std::string> dylibs;
+    std::vector<std::string> rpaths;
+};
+
+MachoDynamicInfo inspect_macho_load_commands(const std::vector<uint8_t>& bytes) {
+    MachoDynamicInfo info{};
     if (bytes.size() < 4u) {
-        return false;
+        return info;
     }
     const uint32_t magic = read_u32_le(bytes.data());
-    return magic == 0xFEEDFACEu || magic == 0xCEFAEDFEu ||
-           magic == 0xFEEDFACFu || magic == 0xCFFAEDFEu ||
-           magic == 0xCAFEBABEu || magic == 0xBEBAFECAu;
+    const bool known_magic = (magic == 0xFEEDFACEu || magic == 0xCEFAEDFEu ||
+                              magic == 0xFEEDFACFu || magic == 0xCFFAEDFEu ||
+                              magic == 0xCAFEBABEu || magic == 0xBEBAFECAu);
+    if (!known_magic) {
+        return info;
+    }
+    info.is_macho = true;
+    if (magic != 0xFEEDFACFu) {
+        // Fat/universal or 32-bit/BE Mach-O: accept header; macOS otool cross-checks on Apple hosts.
+        info.parse_ok = true;
+        return info;
+    }
+    info.is_64bit_le = true;
+    if (bytes.size() < 32u) {
+        info.parse_error = "Truncated Mach-O 64-bit header";
+        return info;
+    }
+
+    const uint32_t filetype = read_u32_le(bytes.data() + 12u);
+    info.is_dylib = (filetype == 6u); // MH_DYLIB
+    const uint32_t ncmds = read_u32_le(bytes.data() + 16u);
+    const uint32_t sizeofcmds = read_u32_le(bytes.data() + 20u);
+    uint64_t cmds_end = 0ULL;
+    if (!core::checked_add<uint64_t>(32ULL, static_cast<uint64_t>(sizeofcmds), cmds_end) ||
+        cmds_end > static_cast<uint64_t>(bytes.size())) {
+        info.parse_error = "Mach-O load commands exceed file size";
+        return info;
+    }
+
+    constexpr uint32_t kLcLoadDylib = 0x0Cu;
+    constexpr uint32_t kLcIdDylib = 0x0Du;
+    constexpr uint32_t kLcLoadWeakDylib = 0x80000018u;
+    constexpr uint32_t kLcReexportDylib = 0x8000001Fu;
+    constexpr uint32_t kLcLazyLoadDylib = 0x20u;
+    constexpr uint32_t kLcLoadUpwardDylib = 0x80000023u;
+    constexpr uint32_t kLcRpath = 0x8000001Cu;
+
+    uint64_t pos = 32ULL;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (pos + 8ULL > cmds_end) {
+            info.parse_error = "Truncated Mach-O load command header";
+            return info;
+        }
+        const uint32_t cmd = read_u32_le(bytes.data() + static_cast<size_t>(pos));
+        const uint32_t cmdsize = read_u32_le(bytes.data() + static_cast<size_t>(pos) + 4u);
+        uint64_t next_pos = 0ULL;
+        if (cmdsize < 8u || !core::checked_add<uint64_t>(pos, static_cast<uint64_t>(cmdsize), next_pos) ||
+            next_pos > cmds_end) {
+            info.parse_error = "Mach-O load command size out of bounds";
+            return info;
+        }
+
+        auto read_lc_str = [&](uint32_t str_off, uint32_t min_off, std::string& out_s) -> bool {
+            if (str_off < min_off || str_off >= cmdsize) {
+                return false;
+            }
+            const size_t start = static_cast<size_t>(pos + static_cast<uint64_t>(str_off));
+            const size_t limit = static_cast<size_t>(next_pos);
+            size_t cur = start;
+            while (cur < limit && bytes[cur] != 0u) {
+                ++cur;
+            }
+            if (cur >= limit || bytes[cur] != 0u) {
+                return false;
+            }
+            out_s.assign(reinterpret_cast<const char*>(bytes.data() + start), cur - start);
+            return !out_s.empty();
+        };
+
+        if (cmd == kLcIdDylib) {
+            if (cmdsize < 24u) {
+                info.parse_error = "Truncated Mach-O LC_ID_DYLIB command";
+                return info;
+            }
+            const uint32_t name_off = read_u32_le(bytes.data() + static_cast<size_t>(pos) + 8u);
+            std::string id_name;
+            if (!read_lc_str(name_off, 24u, id_name)) {
+                info.parse_error = "Invalid or unterminated string in Mach-O LC_ID_DYLIB command";
+                return info;
+            }
+            info.install_id = std::move(id_name);
+        } else if (cmd == kLcLoadDylib || cmd == kLcLoadWeakDylib ||
+                   cmd == kLcReexportDylib || cmd == kLcLazyLoadDylib ||
+                   cmd == kLcLoadUpwardDylib) {
+            if (cmdsize < 24u) {
+                info.parse_error = "Truncated Mach-O dylib load command";
+                return info;
+            }
+            const uint32_t name_off = read_u32_le(bytes.data() + static_cast<size_t>(pos) + 8u);
+            std::string dylib_name;
+            if (!read_lc_str(name_off, 24u, dylib_name)) {
+                info.parse_error = "Invalid or unterminated string in Mach-O dylib load command";
+                return info;
+            }
+            info.dylibs.push_back(std::move(dylib_name));
+        } else if (cmd == kLcRpath) {
+            if (cmdsize < 12u) {
+                info.parse_error = "Truncated Mach-O LC_RPATH load command";
+                return info;
+            }
+            const uint32_t path_off = read_u32_le(bytes.data() + static_cast<size_t>(pos) + 8u);
+            std::string rpath_val;
+            if (!read_lc_str(path_off, 12u, rpath_val)) {
+                info.parse_error = "Invalid or unterminated string in Mach-O LC_RPATH command";
+                return info;
+            }
+            info.rpaths.push_back(std::move(rpath_val));
+        }
+        pos = next_pos;
+    }
+
+    info.parse_ok = true;
+    return info;
+}
+
+void audit_macho_dep_and_rpath(VerifyContext& ctx,
+                               const fs::path& abs_path,
+                               std::string_view rel_path,
+                               const std::vector<std::string>& dylibs,
+                               const std::vector<std::string>& rpaths,
+                               std::string_view source_label) {
+    std::error_code bin_ec;
+    const fs::path exe_base_dir = fs::is_directory(ctx.opts.bundle_dir / "bin", bin_ec) && !bin_ec
+        ? (ctx.opts.bundle_dir / "bin")
+        : ctx.opts.bundle_dir;
+
+    for (const std::string& dep : dylibs) {
+        if (!ctx.check_forbidden_substrings(dep, "dynamic_deps", rel_path, source_label)) {
+            continue;
+        }
+        const bool is_sys = dep.starts_with("/usr/lib/") ||
+                            dep.starts_with("/System/Library/") ||
+                            dep.starts_with("/opt/homebrew/") ||
+                            dep.starts_with("/usr/local/lib/") ||
+                            dep.starts_with("/usr/local/opt/");
+        const bool is_loader_path = dep.starts_with("@loader_path/");
+        const bool is_exec_path = dep.starts_with("@executable_path/");
+        const bool is_rpath_rel = dep.starts_with("@rpath/");
+        if (!is_sys && !is_loader_path && !is_exec_path && !is_rpath_rel) {
+            ctx.record_fail("dynamic_deps", rel_path,
+                            std::string(source_label) +
+                            " references non-relocatable Mach-O dependency path: '" + dep + "'");
+            continue;
+        }
+        if (is_loader_path || is_exec_path) {
+            const size_t slash = dep.find('/');
+            const std::string_view rel_target = (slash != std::string::npos)
+                ? std::string_view(dep).substr(slash + 1u)
+                : std::string_view{};
+            if (!rel_target.empty()) {
+                const fs::path base = is_exec_path ? exe_base_dir : abs_path.parent_path();
+                const fs::path resolved = (base / fs::path(std::string(rel_target))).lexically_normal();
+                std::error_code ec;
+                if (!fs::is_regular_file(resolved, ec) || ec) {
+                    ctx.record_fail("dynamic_deps", rel_path,
+                                    std::string(source_label) + " references missing bundled Mach-O dylib: '" + dep + "'");
+                    continue;
+                }
+            }
+        }
+        ctx.record_pass();
+    }
+
+    for (const std::string& rp : rpaths) {
+        if (!ctx.check_forbidden_substrings(rp, "dynamic_deps", rel_path, "Mach-O LC_RPATH")) {
+            continue;
+        }
+        const bool relocatable = rp == "@loader_path" || rp.starts_with("@loader_path/") ||
+                                 rp == "@executable_path" || rp.starts_with("@executable_path/");
+        if (!relocatable) {
+            ctx.record_fail("dynamic_deps", rel_path,
+                            "Mach-O LC_RPATH contains non-relocatable build-tree/absolute path: '" + rp + "'");
+        } else {
+            ctx.record_pass();
+        }
+    }
 }
 
 void audit_rpath_list(VerifyContext& ctx,
@@ -1062,6 +1527,8 @@ void audit_binary_dynamic_deps(VerifyContext& ctx,
 
     const std::string ext_lower = to_lower_ascii(abs_path.extension().string());
     const ElfDynamicInfo elf = inspect_elf_dynamic_section(bytes);
+    const PeImportInfo pe = elf.is_elf ? PeImportInfo{} : inspect_pe_imports(bytes);
+    const MachoDynamicInfo macho = (elf.is_elf || pe.is_pe) ? MachoDynamicInfo{} : inspect_macho_load_commands(bytes);
 
     if (elf.is_elf) {
         if (!elf.parse_ok) {
@@ -1111,37 +1578,146 @@ void audit_binary_dynamic_deps(VerifyContext& ctx,
             }
         }
 #endif
-    } else if (ext_lower == ".exe" || ext_lower == ".dll") {
-        if (!is_valid_pe_header(bytes)) {
+    } else if (pe.is_pe || ext_lower == ".exe" || ext_lower == ".dll") {
+        if (!pe.is_pe) {
             ctx.record_fail("binary", rel_path, "Invalid Windows PE binary header (expected MZ + PE\\0\\0)");
             return;
         }
+        if (!pe.parse_ok) {
+            ctx.record_fail("dynamic_deps", rel_path, "Corrupt Windows PE import table: " + pe.parse_error);
+            return;
+        }
         ctx.record_pass();
-    } else if (is_valid_macho_header(bytes)) {
+
+        for (const std::string& dll : pe.imported_dlls) {
+            if (dll.empty()) {
+                ctx.record_fail("dynamic_deps", rel_path, "PE import table contains empty DLL entry");
+                continue;
+            }
+            if (dll.find('/') != std::string::npos ||
+                dll.find('\\') != std::string::npos ||
+                dll.find(':') != std::string::npos) {
+                ctx.record_fail("dynamic_deps", rel_path,
+                                "PE import table contains hardcoded path instead of DLL filename: '" + dll + "'");
+                continue;
+            }
+            if (!ctx.check_forbidden_substrings(dll, "dynamic_deps", rel_path, "PE import")) {
+                continue;
+            }
+            if (is_standard_windows_system_dll(dll)) {
+                ctx.record_pass();
+                continue;
+            }
+            if (!bundle_contains_dll_icase(abs_path.parent_path(), ctx.opts.bundle_dir, dll)) {
+                ctx.record_fail("dynamic_deps", rel_path,
+                                "PE binary imports non-system DLL '" + dll + "' which is missing from the deployment bundle");
+            } else {
+                ctx.record_pass();
+            }
+        }
+    } else if (macho.is_macho) {
+        if (!macho.parse_ok) {
+            ctx.record_fail("dynamic_deps", rel_path, "Corrupt Mach-O binary: " + macho.parse_error);
+            return;
+        }
         ctx.record_pass();
+        audit_macho_dep_and_rpath(ctx, abs_path, rel_path, macho.dylibs, macho.rpaths, "Mach-O load command");
+
 #if defined(__APPLE__)
         const fs::path otool_exe = core::os_find_executable("otool");
         if (!otool_exe.empty()) {
+            std::vector<std::string> otool_dylibs;
+            std::vector<std::string> otool_rpaths;
+
+            // For dylibs, `otool -L` prints the dylib's own LC_ID_DYLIB install name on line 2
+            // before its linked dependencies. Query LC_ID_DYLIB (native or `otool -D`) so we
+            // never misclassify self-ID as an external dependency.
+            std::string self_install_id = macho.install_id;
+            if (self_install_id.empty() && (macho.is_dylib || ext_lower == ".dylib")) {
+                std::string otd_out;
+                auto otd_rc = core::os_run_process(otool_exe, {"-D", abs_path.string()}, &otd_out);
+                if (otd_rc.has_value() && *otd_rc == 0) {
+                    std::istringstream diss(otd_out);
+                    std::string dline;
+                    if (std::getline(diss, dline) && std::getline(diss, dline)) {
+                        while (!dline.empty() && (dline.back() == '\r' || dline.back() == ' ' || dline.back() == '\t')) {
+                            dline.pop_back();
+                        }
+                        self_install_id = dline;
+                    }
+                }
+            }
+
             std::string ot_out;
             auto ot_rc = core::os_run_process(otool_exe, {"-L", abs_path.string()}, &ot_out);
             if (ot_rc.has_value() && *ot_rc == 0) {
                 std::istringstream iss(ot_out);
                 std::string line;
                 bool first = true;
-                bool clean = true;
+                bool skipped_self_id = false;
                 while (std::getline(iss, line)) {
                     if (first) {
                         first = false;
                         continue;
                     }
-                    if (!ctx.check_forbidden_substrings(line, "dynamic_deps", rel_path, "otool -L")) {
-                        clean = false;
+                    size_t s = 0u;
+                    while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) {
+                        ++s;
+                    }
+                    size_t e = line.find(" (", s);
+                    if (e == std::string::npos) {
+                        e = line.size();
+                    }
+                    while (e > s && (line[e - 1u] == '\r' || line[e - 1u] == ' ' || line[e - 1u] == '\t')) {
+                        --e;
+                    }
+                    if (e > s) {
+                        std::string entry = line.substr(s, e - s);
+                        if (!skipped_self_id &&
+                            ((!self_install_id.empty() && entry == self_install_id) ||
+                             (self_install_id.empty() && (macho.is_dylib || ext_lower == ".dylib")))) {
+                            skipped_self_id = true;
+                            continue;
+                        }
+                        otool_dylibs.push_back(std::move(entry));
                     }
                 }
-                if (clean) {
-                    ctx.record_pass();
+            }
+
+            std::string otl_out;
+            auto otl_rc = core::os_run_process(otool_exe, {"-l", abs_path.string()}, &otl_out);
+            if (otl_rc.has_value() && *otl_rc == 0) {
+                std::istringstream iss(otl_out);
+                std::string line;
+                bool in_rpath_cmd = false;
+                while (std::getline(iss, line)) {
+                    if (line.find("cmd LC_RPATH") != std::string::npos) {
+                        in_rpath_cmd = true;
+                        continue;
+                    }
+                    if (in_rpath_cmd) {
+                        const size_t ppos = line.find("path ");
+                        if (ppos != std::string::npos) {
+                            const size_t start = ppos + 5u;
+                            size_t end = line.find(" (offset", start);
+                            if (end == std::string::npos) {
+                                end = line.size();
+                            }
+                            while (end > start && (line[end - 1u] == '\r' || line[end - 1u] == ' ')) {
+                                --end;
+                            }
+                            if (end > start) {
+                                otool_rpaths.emplace_back(line.substr(start, end - start));
+                            }
+                            in_rpath_cmd = false;
+                        } else if (line.find("Load command") != std::string::npos) {
+                            in_rpath_cmd = false;
+                        }
+                    }
                 }
             }
+
+            audit_macho_dep_and_rpath(ctx, abs_path, rel_path, otool_dylibs, otool_rpaths, "otool -L/-l");
         }
 #endif
     } else if (is_executable_binary) {
@@ -1151,7 +1727,7 @@ void audit_binary_dynamic_deps(VerifyContext& ctx,
     }
 
 #if !defined(_WIN32)
-    if (is_executable_binary && (elf.is_elf || is_valid_macho_header(bytes))) {
+    if (is_executable_binary && (elf.is_elf || macho.is_macho)) {
         std::error_code ec;
         const fs::perms p = fs::status(abs_path, ec).permissions();
         if (ec || (p & fs::perms::owner_exec) == fs::perms::none) {

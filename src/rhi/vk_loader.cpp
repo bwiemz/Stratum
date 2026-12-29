@@ -1,12 +1,77 @@
 #include "stratum/rhi/vk_loader.hpp"
 #include "stratum/core/os.hpp"
 
+#include <array>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(__linux__)
+    #include <dlfcn.h>
+    #include <link.h>
+#endif
 
 namespace stratum::rhi {
 
 namespace {
+
+// Process-lifetime dynamic handle for the system Vulkan loader library (mirrors gl_loader.cpp)
+// so driver ICD dispatch hooks and loader symbol tables are never prematurely unmapped across
+// repeated Vulkan device init/shutdown cycles.
+struct CachedVkLoader {
+    std::mutex mutex;
+    bool probed = false;
+    void* handle = nullptr;
+    std::string error_msg;
+};
+
+CachedVkLoader& vk_loader_cache() {
+    static CachedVkLoader s_cache;
+    return s_cache;
+}
+
+Result<void*> acquire_vulkan_loader_library() {
+    auto& cache = vk_loader_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.handle != nullptr) {
+        return cache.handle;
+    }
+    if (cache.probed) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, cache.error_msg));
+    }
+    cache.probed = true;
+#if defined(_WIN32)
+    auto res = core::os_load_library("vulkan-1.dll");
+    if (!res) {
+        cache.error_msg = "Failed to load vulkan-1.dll: " + res.error().message;
+        return std::unexpected(make_error(ErrorCode::VulkanError, cache.error_msg));
+    }
+    cache.handle = *res;
+#elif defined(__APPLE__)
+    auto res = core::os_load_library("libvulkan.1.dylib");
+    if (!res) {
+        res = core::os_load_library("libMoltenVK.dylib");
+    }
+    if (!res) {
+        cache.error_msg = "Failed to load Vulkan library: " + res.error().message;
+        return std::unexpected(make_error(ErrorCode::VulkanError, cache.error_msg));
+    }
+    cache.handle = *res;
+#else
+    auto res = core::os_load_library("libvulkan.so.1");
+    if (!res) {
+        res = core::os_load_library("libvulkan.so");
+    }
+    if (!res) {
+        cache.error_msg = "Failed to load libvulkan.so.1: " + res.error().message;
+        return std::unexpected(make_error(ErrorCode::VulkanError, cache.error_msg));
+    }
+    cache.handle = *res;
+#endif
+    return cache.handle;
+}
 
 template <typename Fn>
 [[nodiscard]] bool resolve_instance_fn(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
@@ -36,37 +101,11 @@ template <typename Fn>
 
 Status VkDispatchTable::load_global() {
     if (!lib_handle) {
-#if defined(_WIN32)
-        auto res = core::os_load_library("vulkan-1.dll");
+        auto res = acquire_vulkan_loader_library();
         if (!res) {
-            return std::unexpected(make_error(
-                ErrorCode::VulkanError,
-                "Failed to load vulkan-1.dll: " + res.error().message));
+            return std::unexpected(res.error());
         }
         lib_handle = *res;
-#elif defined(__APPLE__)
-        auto res = core::os_load_library("libvulkan.1.dylib");
-        if (!res) {
-            res = core::os_load_library("libMoltenVK.dylib");
-        }
-        if (!res) {
-            return std::unexpected(make_error(
-                ErrorCode::VulkanError,
-                "Failed to load Vulkan library: " + res.error().message));
-        }
-        lib_handle = *res;
-#else
-        auto res = core::os_load_library("libvulkan.so.1");
-        if (!res) {
-            res = core::os_load_library("libvulkan.so");
-        }
-        if (!res) {
-            return std::unexpected(make_error(
-                ErrorCode::VulkanError,
-                "Failed to load libvulkan.so.1: " + res.error().message));
-        }
-        lib_handle = *res;
-#endif
     }
 
     auto gipa_res = core::os_get_symbol(lib_handle, "vkGetInstanceProcAddr");
@@ -296,12 +335,56 @@ Status VkDispatchTable::load_device(VkDevice device,
     return {};
 }
 
-void VkDispatchTable::unload() noexcept {
-    void* handle = lib_handle;
-    *this = VkDispatchTable{};
-    if (handle) {
-        core::os_unload_library(handle);
+void VkDispatchTable::pin_driver_modules_for_sanitizer() noexcept {
+#if defined(__linux__)
+    bool under_asan = false;
+#if defined(__SANITIZE_ADDRESS__)
+    under_asan = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    under_asan = true;
+#endif
+#endif
+    if (!under_asan) {
+        return;
     }
+    // Under ASan/LSan, vkDestroyInstance() / eglTerminate() call dlclose() on external driver
+    // ICD/layer DSOs before process exit, turning external driver one-time allocations into
+    // `(<unknown module>)`. First collect already-loaded external graphics driver/ICD DSO paths
+    // during dl_iterate_phdr, then pin them with RTLD_NOLOAD | RTLD_NODELETE AFTER iteration
+    // completes (never mutating dynamic linker state inside the phdr callback).
+    std::vector<std::string> driver_paths;
+    ::dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+            if (!info || !info->dlpi_name || info->dlpi_name[0] == '\0' || !data) {
+                return 0;
+            }
+            const std::string_view name(info->dlpi_name);
+            static constexpr std::array<std::string_view, 20> kDriverTokens = {
+                "libvulkan", "libVkLayer_", "libGLX_nvidia", "libnvidia-",
+                "libEGL", "libGL", "libglapi", "libLLVM", "libgallium",
+                "libdrm", "libgbm", "libmesa", "swrast", "libcuda",
+                "libxcb", "libX11", "libwayland", "libdbus", "libexpat", "libzstd"
+            };
+            for (std::string_view tok : kDriverTokens) {
+                if (name.find(tok) != std::string_view::npos) {
+                    static_cast<std::vector<std::string>*>(data)->emplace_back(name);
+                    break;
+                }
+            }
+            return 0;
+        },
+        &driver_paths);
+    for (const std::string& path : driver_paths) {
+        (void)::dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+#endif
+}
+
+void VkDispatchTable::unload() noexcept {
+    // Keep the process-lifetime Vulkan loader handle cached (like gl_loader.cpp)
+    // so driver ICDs and symbol tables are not prematurely unmapped before exit.
+    *this = VkDispatchTable{};
 }
 
 } // namespace stratum::rhi

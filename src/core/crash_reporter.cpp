@@ -37,6 +37,10 @@
     #include <ctime>
     #include <dlfcn.h>
     #include <fcntl.h>
+    #if defined(__APPLE__)
+        #include <mach/mach.h>
+        #include <sys/resource.h>
+    #endif
     #include <sys/mman.h>
     #include <unistd.h>
     #if defined(__has_include)
@@ -335,9 +339,10 @@ struct StaticBufferWriter {
     }
 };
 
-// Async-signal-safe process RSS reader (POSIX: /proc/self/status via open/read/close
+// Async-signal-safe process RSS reader (Linux: /proc/self/status via open/read/close
 // into caller-supplied scratch buffer so fatal handler uses static storage while
-// concurrent non-fatal snapshots use stack-local storage; Win32: GetProcessMemoryInfo).
+// concurrent non-fatal snapshots use stack-local storage; macOS: mach_task_basic_info /
+// getrusage; Win32: GetProcessMemoryInfo).
 uint64_t read_process_rss_async_signal_safe(char* scratch, size_t scratch_cap) noexcept {
 #if defined(_WIN32)
     (void)scratch;
@@ -348,6 +353,22 @@ uint64_t read_process_rss_async_signal_safe(char* scratch, size_t scratch_cap) n
                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
                                static_cast<DWORD>(sizeof(pmc)))) {
         return static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+    return 0ULL;
+#elif defined(__APPLE__)
+    (void)scratch;
+    (void)scratch_cap;
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
+        info.resident_size > 0u) {
+        return static_cast<uint64_t>(info.resident_size);
+    }
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        // On Darwin/macOS, ru_maxrss is reported in bytes.
+        return static_cast<uint64_t>(ru.ru_maxrss);
     }
     return 0ULL;
 #else
@@ -1451,6 +1472,11 @@ Status trigger_test_crash_signal(std::string_view signal_kind) {
             *ptr = 0x5Au;
         }
         ::RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 0u, nullptr);
+#elif defined(__APPLE__)
+        // On Darwin/XNU, writing to an mmap(PROT_NONE) page delivers SIGBUS
+        // (KERN_PROTECTION_FAILURE) rather than SIGSEGV. Raise SIGSEGV directly so
+        // SA_SIGINFO | SA_ONSTACK SIGSEGV delivery is exercised consistently on macOS.
+        (void)::raise(SIGSEGV);
 #else
         void* guard_page = ::mmap(nullptr, 4096u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (guard_page != MAP_FAILED && guard_page != nullptr) {

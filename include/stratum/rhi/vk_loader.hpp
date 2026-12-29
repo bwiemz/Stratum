@@ -163,6 +163,7 @@ struct VkDispatchTable {
                                      bool load_mesh_shader_ext = false,
                                      bool load_accel_struct_ext = false,
                                      bool load_rt_pipeline_ext = false);
+    static void pin_driver_modules_for_sanitizer() noexcept;
     void unload() noexcept;
 };
 

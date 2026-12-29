@@ -1521,6 +1521,7 @@ void VkContext::shutdown() noexcept {
             debug_messenger_ = VK_NULL_HANDLE;
         }
         if (vk_.destroy_instance) {
+            VkDispatchTable::pin_driver_modules_for_sanitizer();
             vk_.destroy_instance(instance_, nullptr);
         }
         instance_ = VK_NULL_HANDLE;

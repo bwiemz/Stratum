@@ -190,6 +190,151 @@ std::vector<uint8_t> make_synthetic_elf64_with_runpath(std::string_view runpath_
     return elf;
 }
 
+// Constructs a minimal valid Windows PE32+ (64-bit) image with a real .idata section
+// containing IMAGE_IMPORT_DESCRIPTOR entries for each DLL in `imported_dlls`.
+std::vector<uint8_t> make_synthetic_pe64_with_imports(
+    const std::vector<std::string_view>& imported_dlls,
+    bool corrupt_import_rva = false) {
+    auto put_u16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+        buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto put_u32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+
+    // Layout:
+    //   [0x000..0x040)   DOS header (MZ + e_lfanew=0x40)
+    //   [0x040..0x044)   "PE\0\0"
+    //   [0x044..0x058)   COFF header (20 bytes: NumberOfSections=1, SizeOfOptionalHeader=240)
+    //   [0x058..0x148)   PE32+ Optional header (240 bytes: magic=0x020B, 16 data directories)
+    //   [0x148..0x170)   Section header 0: ".idata" (VA=0x2000, RawOff=0x200)
+    //   [0x200..)        .idata payload: (N+1) * 20-byte import descriptors + NUL-terminated DLL names
+    constexpr uint32_t kPeOff = 0x40u;
+    constexpr uint32_t kCoffOff = kPeOff + 4u;
+    constexpr uint32_t kOptOff = kCoffOff + 20u;
+    constexpr uint16_t kOptSize = 240u;
+    constexpr uint32_t kSecOff = kOptOff + kOptSize;
+    constexpr uint32_t kSecVa = 0x2000u;
+    constexpr uint32_t kSecRawOff = 0x200u;
+
+    const size_t desc_table_bytes = (imported_dlls.size() + 1u) * 20u;
+    size_t names_bytes = 0u;
+    for (std::string_view dll : imported_dlls) {
+        names_bytes += dll.size() + 1u;
+    }
+    const size_t raw_section_size = ((desc_table_bytes + names_bytes + 15u) / 16u) * 16u;
+    const size_t total_size = static_cast<size_t>(kSecRawOff) + std::max<size_t>(raw_section_size, 64u);
+
+    std::vector<uint8_t> pe(total_size, 0u);
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    put_u32(pe, 60u, kPeOff);
+
+    pe[kPeOff + 0u] = 'P';
+    pe[kPeOff + 1u] = 'E';
+    pe[kPeOff + 2u] = 0u;
+    pe[kPeOff + 3u] = 0u;
+
+    // COFF header
+    put_u16(pe, kCoffOff + 0u, 0x8664u);   // IMAGE_FILE_MACHINE_AMD64
+    put_u16(pe, kCoffOff + 2u, 1u);        // NumberOfSections = 1
+    put_u16(pe, kCoffOff + 16u, kOptSize); // SizeOfOptionalHeader = 240
+    put_u16(pe, kCoffOff + 18u, 0x0022u);  // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // PE32+ Optional Header
+    put_u16(pe, kOptOff + 0u, 0x020Bu);    // PE32+ magic
+    put_u32(pe, kOptOff + 108u, 16u);      // NumberOfRvaAndSizes = 16
+    // DataDirectory[1] (Import Table) at kOptOff + 112 + 8
+    const uint32_t imp_rva = corrupt_import_rva
+        ? 0x99990000u
+        : (imported_dlls.empty() ? 0u : kSecVa);
+    put_u32(pe, kOptOff + 112u + 8u, imp_rva);
+    put_u32(pe, kOptOff + 112u + 12u, static_cast<uint32_t>(desc_table_bytes));
+
+    // Section 0: ".idata"
+    std::memcpy(pe.data() + kSecOff, ".idata\0\0", 8u);
+    put_u32(pe, kSecOff + 8u, static_cast<uint32_t>(raw_section_size));  // VirtualSize
+    put_u32(pe, kSecOff + 12u, kSecVa);                                   // VirtualAddress
+    put_u32(pe, kSecOff + 16u, static_cast<uint32_t>(raw_section_size)); // SizeOfRawData
+    put_u32(pe, kSecOff + 20u, kSecRawOff);                               // PointerToRawData
+
+    size_t name_cursor = desc_table_bytes;
+    for (size_t i = 0u; i < imported_dlls.size(); ++i) {
+        const size_t d = static_cast<size_t>(kSecRawOff) + i * 20u;
+        const uint32_t name_rva = kSecVa + static_cast<uint32_t>(name_cursor);
+        put_u32(pe, d + 12u, name_rva);
+        put_u32(pe, d + 16u, kSecVa); // non-zero FirstThunk
+        const std::string_view dll = imported_dlls[i];
+        std::memcpy(pe.data() + static_cast<size_t>(kSecRawOff) + name_cursor, dll.data(), dll.size());
+        pe[static_cast<size_t>(kSecRawOff) + name_cursor + dll.size()] = 0u;
+        name_cursor += dll.size() + 1u;
+    }
+
+    return pe;
+}
+
+// Constructs a minimal valid 64-bit little-endian Mach-O binary with optional LC_ID_DYLIB,
+// LC_LOAD_DYLIB, and LC_RPATH load commands.
+std::vector<uint8_t> make_synthetic_macho64(
+    const std::vector<std::string_view>& dylibs,
+    const std::vector<std::string_view>& rpaths,
+    std::string_view install_id = {}) {
+    auto put_u32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+
+    std::vector<uint8_t> cmds;
+    uint32_t ncmds = 0u;
+    if (!install_id.empty()) {
+        const uint32_t cmdsize = static_cast<uint32_t>(((24u + install_id.size() + 1u + 7u) / 8u) * 8u);
+        const size_t base = cmds.size();
+        cmds.resize(base + cmdsize, 0u);
+        put_u32(cmds, base + 0u, 0x0Du); // LC_ID_DYLIB
+        put_u32(cmds, base + 4u, cmdsize);
+        put_u32(cmds, base + 8u, 24u);   // name.offset
+        std::memcpy(cmds.data() + base + 24u, install_id.data(), install_id.size());
+        ++ncmds;
+    }
+    for (std::string_view dep : dylibs) {
+        const uint32_t cmdsize = static_cast<uint32_t>(((24u + dep.size() + 1u + 7u) / 8u) * 8u);
+        const size_t base = cmds.size();
+        cmds.resize(base + cmdsize, 0u);
+        put_u32(cmds, base + 0u, 0x0Cu); // LC_LOAD_DYLIB
+        put_u32(cmds, base + 4u, cmdsize);
+        put_u32(cmds, base + 8u, 24u);   // name.offset
+        std::memcpy(cmds.data() + base + 24u, dep.data(), dep.size());
+        ++ncmds;
+    }
+    for (std::string_view rp : rpaths) {
+        const uint32_t cmdsize = static_cast<uint32_t>(((12u + rp.size() + 1u + 7u) / 8u) * 8u);
+        const size_t base = cmds.size();
+        cmds.resize(base + cmdsize, 0u);
+        put_u32(cmds, base + 0u, 0x8000001Cu); // LC_RPATH
+        put_u32(cmds, base + 4u, cmdsize);
+        put_u32(cmds, base + 8u, 12u);         // path.offset
+        std::memcpy(cmds.data() + base + 12u, rp.data(), rp.size());
+        ++ncmds;
+    }
+
+    std::vector<uint8_t> macho(32u + cmds.size(), 0u);
+    put_u32(macho, 0u, 0xFEEDFACFu);                      // MH_MAGIC_64
+    put_u32(macho, 4u, 0x0100000Cu);                      // CPU_TYPE_ARM64
+    put_u32(macho, 12u, install_id.empty() ? 2u : 6u);    // MH_EXECUTE (2) or MH_DYLIB (6)
+    put_u32(macho, 16u, ncmds);                           // ncmds
+    put_u32(macho, 20u, static_cast<uint32_t>(cmds.size())); // sizeofcmds
+    if (!cmds.empty()) {
+        std::memcpy(macho.data() + 32u, cmds.data(), cmds.size());
+    }
+    return macho;
+}
+
 fs::path create_valid_deploy_bundle(const fs::path& work_root) {
     const fs::path proj_dir = work_root / "sample_proj";
     STRATUM_EXPECT_TRUE(cli::cmd_init(proj_dir, "DeployVerifyDemo").has_value());
@@ -348,7 +493,9 @@ STRATUM_TEST(deploy_verify_positive_relocated_software_smoke_and_cli_json) {
 
 STRATUM_TEST(deploy_verify_aether_citadel_cpu_bundle_with_plugin_abi_and_smoke) {
     const fs::path aether_root = fs::path(STRATUM_TEST_SOURCE_DIR) / "samples" / "aether_citadel";
-    if (!fs::exists(aether_root / "scenes" / "level1_courtyard.stscene")) {
+    const fs::path aether_scene_src = aether_root / "scenes" / "level1_courtyard.stscene";
+    STRATUM_EXPECT_TRUE(fs::exists(aether_scene_src));
+    if (!fs::exists(aether_scene_src)) {
         return;
     }
 
@@ -835,6 +982,309 @@ STRATUM_TEST(deploy_verify_negative_tamper_matrix) {
         STRATUM_EXPECT_FALSE(rep.passed);
         STRATUM_EXPECT_TRUE(has_issue_category(rep, "plugin_abi"));
         STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(deploy_verify_windows_pe64_import_table_and_macos_macho_rpath_audit) {
+    TempDirGuard tmp("pe64_macho_audit");
+    const fs::path golden_bundle = create_valid_deploy_bundle(tmp.path);
+
+    auto make_clone = [&](std::string_view name) -> fs::path {
+        const fs::path dst = tmp.path / ("bin_audit_" + std::string(name));
+        copy_bundle_dir(golden_bundle, dst);
+        return dst;
+    };
+
+    // 1. Valid PE32+ importing KERNEL32.dll + a bundled local helper DLL -> PASSES live on Linux/macOS/Windows!
+    {
+        const fs::path b = make_clone("pe64_valid");
+        const std::vector<uint8_t> helper_dll = make_synthetic_pe64_with_imports({"KERNEL32.dll"});
+        const std::vector<uint8_t> app_exe = make_synthetic_pe64_with_imports(
+            {"KERNEL32.dll", "VCRUNTIME140.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "stratum_local_helper.dll"});
+        write_bytes(b / "bin" / "stratum_local_helper.dll", helper_dll.data(), helper_dll.size());
+        write_bytes(b / "bin" / "win_helper.exe", app_exe.data(), app_exe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        if (!rep.passed) {
+            std::fprintf(stderr, "Unexpected PE32+ valid audit failure:\n%s\n",
+                         scene::format_deploy_verify_report_json(rep, 2).c_str());
+        }
+        STRATUM_EXPECT_TRUE(rep.passed);
+    }
+
+    // 2. PE32+ importing a missing non-system DLL -> FAILS dynamic_deps!
+    {
+        const fs::path b = make_clone("pe64_missing_dll");
+        const std::vector<uint8_t> app_exe = make_synthetic_pe64_with_imports(
+            {"KERNEL32.dll", "missing_runtime_dep.dll"});
+        write_bytes(b / "bin" / "win_missing_dep.exe", app_exe.data(), app_exe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+        STRATUM_EXPECT_TRUE(has_issue_substring(rep, "missing_runtime_dep.dll"));
+    }
+
+    // 3. PE32+ importing a hardcoded absolute Windows path -> FAILS dynamic_deps!
+    {
+        const fs::path b = make_clone("pe64_abs_path_dll");
+        const std::vector<uint8_t> app_exe = make_synthetic_pe64_with_imports(
+            {"KERNEL32.dll", "C:\\Users\\dev\\Stratum\\build\\leaked_abs.dll"});
+        write_bytes(b / "bin" / "win_abs_dep.exe", app_exe.data(), app_exe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+        STRATUM_EXPECT_TRUE(has_issue_substring(rep, "leaked_abs.dll"));
+    }
+
+    // 4. Corrupt PE32+ import directory RVA -> FAILS dynamic_deps!
+    {
+        const fs::path b = make_clone("pe64_corrupt_rva");
+        const std::vector<uint8_t> bad_exe = make_synthetic_pe64_with_imports({"KERNEL32.dll"}, true);
+        write_bytes(b / "bin" / "win_corrupt.exe", bad_exe.data(), bad_exe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 5. Valid Mach-O 64-bit using /usr/lib + @loader_path bundled dylib + @executable_path LC_RPATH -> PASSES!
+    {
+        const fs::path b = make_clone("macho_valid");
+        const std::vector<uint8_t> dep_dylib = make_synthetic_macho64({"/usr/lib/libSystem.B.dylib"}, {});
+        const std::vector<uint8_t> app_macho = make_synthetic_macho64(
+            {"/usr/lib/libSystem.B.dylib", "@loader_path/libhelper_mac.dylib"},
+            {"@executable_path/../lib"});
+        write_bytes(b / "bin" / "libhelper_mac.dylib", dep_dylib.data(), dep_dylib.size());
+        write_bytes(b / "bin" / "mac_helper", app_macho.data(), app_macho.size());
+        (void)core::os_set_executable_permission(b / "bin" / "libhelper_mac.dylib");
+        (void)core::os_set_executable_permission(b / "bin" / "mac_helper");
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        if (!rep.passed) {
+            std::fprintf(stderr, "Unexpected Mach-O valid audit failure:\n%s\n",
+                         scene::format_deploy_verify_report_json(rep, 2).c_str());
+        }
+        STRATUM_EXPECT_TRUE(rep.passed);
+    }
+
+    // 6. Mach-O 64-bit with poisoned absolute dylib path & non-relocatable LC_RPATH -> FAILS dynamic_deps!
+    {
+        const fs::path b = make_clone("macho_poisoned");
+        const std::vector<uint8_t> bad_macho = make_synthetic_macho64(
+            {"/usr/lib/libSystem.B.dylib", "/Users/dev/Stratum/build/libpoison.dylib"},
+            {"/Users/dev/Stratum/build/lib"});
+        write_bytes(b / "bin" / "mac_poisoned", bad_macho.data(), bad_macho.size());
+        (void)core::os_set_executable_permission(b / "bin" / "mac_poisoned");
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+        STRATUM_EXPECT_TRUE(has_issue_substring(rep, "/Users/dev/Stratum/build/libpoison.dylib"));
+    }
+
+    // 7. Adversarial PE32+ bypass: import_rva != 0 with import_size < 20 (12 bytes) -> MUST FAIL dynamic_deps!
+    {
+        const fs::path b = make_clone("pe64_tiny_import_size");
+        std::vector<uint8_t> bad_pe = make_synthetic_pe64_with_imports({"missing_secret.dll"});
+        // Overwrite DataDirectory[1].Size at kOptOff(0x58) + 112 + 12 = 0xD4 with 12 (< 20 bytes)
+        bad_pe[0xD4u] = 12u;
+        bad_pe[0xD5u] = 0u;
+        bad_pe[0xD6u] = 0u;
+        bad_pe[0xD7u] = 0u;
+        write_bytes(b / "bin" / "win_tiny_imp.exe", bad_pe.data(), bad_pe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 8. Adversarial PE32+ bypass: num_rva_and_sizes > 1 but opt_size truncated before import directory -> MUST FAIL!
+    {
+        const fs::path b = make_clone("pe64_trunc_opt");
+        std::vector<uint8_t> bad_pe = make_synthetic_pe64_with_imports({"KERNEL32.dll"});
+        // COFF SizeOfOptionalHeader at kCoffOff(0x44) + 16 = 0x54: set to 120 (< 112 + 16 = 128)
+        bad_pe[0x54u] = 120u;
+        bad_pe[0x55u] = 0u;
+        write_bytes(b / "bin" / "win_trunc_opt.exe", bad_pe.data(), bad_pe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 9. Adversarial PE32+ bypass: truncated import table (missing all-zero terminator descriptor) -> MUST FAIL!
+    {
+        const fs::path b = make_clone("pe64_no_terminator");
+        std::vector<uint8_t> bad_pe = make_synthetic_pe64_with_imports({"KERNEL32.dll"});
+        // Set DataDirectory[1].Size to exactly 20 bytes (covers descriptor 0, truncates terminator descriptor 1)
+        bad_pe[0xD4u] = 20u;
+        bad_pe[0xD5u] = 0u;
+        bad_pe[0xD6u] = 0u;
+        bad_pe[0xD7u] = 0u;
+        write_bytes(b / "bin" / "win_no_term.exe", bad_pe.data(), bad_pe.size());
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 10. Adversarial Mach-O 64-bit: LC_LOAD_DYLIB name_off < 24 (header alias) -> MUST FAIL dynamic_deps!
+    {
+        const fs::path b = make_clone("macho_bad_str_off");
+        std::vector<uint8_t> bad_macho = make_synthetic_macho64({"/usr/lib/libSystem.B.dylib"}, {});
+        // First load command starts at byte 32; name_off is at 32 + 8 = 40. Set to 12 (< 24).
+        bad_macho[40u] = 12u;
+        bad_macho[41u] = 0u;
+        bad_macho[42u] = 0u;
+        bad_macho[43u] = 0u;
+        write_bytes(b / "bin" / "mac_bad_off", bad_macho.data(), bad_macho.size());
+        (void)core::os_set_executable_permission(b / "bin" / "mac_bad_off");
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 11. Adversarial Mach-O 64-bit: non-NUL-terminated LC_RPATH string -> MUST FAIL dynamic_deps!
+    {
+        const fs::path b = make_clone("macho_unterminated_rpath");
+        std::vector<uint8_t> bad_macho = make_synthetic_macho64({}, {"@loader_path"});
+        // Fill trailing padding bytes of LC_RPATH command (bytes 44..end) with 'A' so no NUL exists!
+        for (size_t i = 44u; i < bad_macho.size(); ++i) {
+            if (bad_macho[i] == 0u) {
+                bad_macho[i] = static_cast<uint8_t>('A');
+            }
+        }
+        write_bytes(b / "bin" / "mac_unterm_rpath", bad_macho.data(), bad_macho.size());
+        (void)core::os_set_executable_permission(b / "bin" / "mac_unterm_rpath");
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep, "dynamic_deps"));
+    }
+
+    // 12. macOS Homebrew SDL3 dylib + LC_ID_DYLIB + @executable_path from lib/ -> bundle/bin/ -> MUST PASS!
+    //     Placed under lib/ and registered in manifest.json binaries[] (never plugins/) so macOS
+    //     audit_plugin_abi does not dlopen() the synthetic Mach-O while audit_binary_dynamic_deps
+    //     fully exercises LC_ID_DYLIB, Homebrew prefix allowlist, and @executable_path -> bin/ resolution.
+    {
+        const fs::path b = make_clone("macho_homebrew_and_exec_path");
+        const std::vector<uint8_t> dep_dylib = make_synthetic_macho64(
+            {"/usr/lib/libSystem.B.dylib"}, {}, "@rpath/libhelper_mac.dylib");
+        const std::vector<uint8_t> helper_dylib = make_synthetic_macho64(
+            {"/usr/lib/libSystem.B.dylib",
+             "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib",
+             "@executable_path/libhelper_mac.dylib"},
+            {"@loader_path", "@executable_path"},
+            "@rpath/mac_helper.dylib");
+        const fs::path lib_dylib_path = b / "lib" / "mac_helper.dylib";
+        write_bytes(b / "bin" / "libhelper_mac.dylib", dep_dylib.data(), dep_dylib.size());
+        write_bytes(lib_dylib_path, helper_dylib.data(), helper_dylib.size());
+        (void)core::os_set_executable_permission(b / "bin" / "libhelper_mac.dylib");
+        (void)core::os_set_executable_permission(lib_dylib_path);
+
+        auto register_binary_in_manifest = [&](const fs::path& bundle_root,
+                                               std::string_view rel_bin,
+                                               const fs::path& abs_bin) {
+            auto sha = scene::compute_file_sha256_hex(abs_bin);
+            auto fnv = scene::compute_file_fnv1a64(abs_bin);
+            STRATUM_EXPECT_TRUE(sha.has_value() && fnv.has_value());
+            auto mf = scene::parse_json(read_text(bundle_root / "manifest.json"));
+            STRATUM_EXPECT_TRUE(mf.has_value() && mf->is_object());
+            scene::JsonValue* bins = mf->find("binaries");
+            STRATUM_EXPECT_TRUE(bins != nullptr && bins->is_array());
+            if (!bins || !bins->is_array()) return;
+            scene::JsonValue* target_entry = nullptr;
+            for (auto& item : bins->array_val) {
+                if (item.is_object() && item.find("path") && item.find("path")->string_val == rel_bin) {
+                    target_entry = &item;
+                    break;
+                }
+            }
+            scene::JsonValue entry = scene::JsonValue::make_object();
+            entry.set("path", std::string(rel_bin));
+            entry.set("byte_size", static_cast<uint64_t>(fs::file_size(abs_bin)));
+            entry.set("sha256", *sha);
+            entry.set("fnv1a64", std::format("{:016x}", *fnv));
+            if (target_entry != nullptr) {
+                *target_entry = std::move(entry);
+            } else {
+                bins->push_back(std::move(entry));
+            }
+            write_text(bundle_root / "manifest.json", scene::dump_json(*mf, 2));
+        };
+        register_binary_in_manifest(b, "lib/mac_helper.dylib", lib_dylib_path);
+
+        scene::DeployVerifyOptions opts{};
+        opts.bundle_dir = b;
+        opts.target_platform = "all";
+        opts.check_dynamic_deps = true;
+        const auto rep = scene::verify_deployment_bundle(opts);
+        if (!rep.passed) {
+            std::fprintf(stderr, "Unexpected Mach-O Homebrew/@executable_path failure:\n%s\n",
+                         scene::format_deploy_verify_report_json(rep, 2).c_str());
+        }
+        STRATUM_EXPECT_TRUE(rep.passed);
+
+        // 12b. Negative: lib/mac_helper.dylib referencing missing @executable_path dylib MUST FAIL dynamic_deps!
+        const std::vector<uint8_t> missing_exec_macho = make_synthetic_macho64(
+            {"/usr/lib/libSystem.B.dylib", "@executable_path/missing_mac_dep.dylib"},
+            {"@executable_path"},
+            "@rpath/mac_helper.dylib");
+        write_bytes(lib_dylib_path, missing_exec_macho.data(), missing_exec_macho.size());
+        register_binary_in_manifest(b, "lib/mac_helper.dylib", lib_dylib_path);
+        const auto rep_missing = scene::verify_deployment_bundle(opts);
+        STRATUM_EXPECT_FALSE(rep_missing.passed);
+        STRATUM_EXPECT_TRUE(has_issue_category(rep_missing, "dynamic_deps"));
+        STRATUM_EXPECT_TRUE(has_issue_substring(rep_missing, "missing_mac_dep.dylib"));
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

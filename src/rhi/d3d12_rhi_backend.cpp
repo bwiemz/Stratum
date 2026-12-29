@@ -287,11 +287,46 @@ RhiBackendInfo probe_d3d12_backend() {
     info.kind = RhiBackendKind::Direct3D12;
     info.name = "d3d12";
     info.compiled_in = true;
-    info.runtime_available = true;
-    info.detail = "Direct3D 12 (SM 6.0) hardware backend enabled on Windows";
+    info.runtime_available = false;
     info.caps.backend = RhiBackendKind::Direct3D12;
-    info.caps.api_version = "Direct3D 12.0";
-    info.caps.hardware_accelerated = true;
+    info.caps.api_version = "Direct3D 12.0 (SM 6.0)";
+    info.caps.hardware_accelerated = false;
+
+    Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
+        info.detail = "CreateDXGIFactory2 failed during D3D12 runtime probe";
+        return info;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapterByGpuPreference(
+            0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)))) {
+        info.detail = "No DXGI graphics adapter detected";
+        return info;
+    }
+
+    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr))) {
+        info.detail = "DXGI adapter does not support Direct3D 12.0";
+        return info;
+    }
+
+    DXGI_ADAPTER_DESC1 desc{};
+    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+        const bool is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
+        info.caps.hardware_accelerated = !is_software;
+        info.caps.dedicated_vram_bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+        std::string name;
+        for (wchar_t wc : desc.Description) {
+            if (wc == L'\0') break;
+            name.push_back((wc >= 0x20 && wc < 0x7F) ? static_cast<char>(wc) : '?');
+        }
+        info.caps.device_name = name.empty() ? std::string("Direct3D 12 Adapter") : std::move(name);
+    } else {
+        info.caps.hardware_accelerated = true;
+        info.caps.device_name = "Direct3D 12 Adapter";
+    }
+    info.runtime_available = true;
+    info.detail = "Direct3D 12.0 (SM 6.0) adapter verified via DXGI/D3D12 probe";
     return info;
 }
 

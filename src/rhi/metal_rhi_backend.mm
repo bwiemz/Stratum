@@ -30,7 +30,7 @@ bool create_metal_targets(MetalNativeState* st, uint32_t width, uint32_t height)
                                         height:height
                                      mipmapped:NO];
         cdesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        cdesc.storageMode = MTLStorageModeManaged;
+        cdesc.storageMode = MTLStorageModeShared;
         st->color_tex = [st->device newTextureWithDescriptor:cdesc];
 
         MTLTextureDescriptor* ddesc = [MTLTextureDescriptor
@@ -87,7 +87,8 @@ Status MetalRhiBackend::init(const RhiDeviceConfig& config) {
 
         native_state_ = st;
         caps_.backend = RhiBackendKind::Metal;
-        caps_.device_name = std::string([[dev name] UTF8String]);
+        const char* dev_name = [[dev name] UTF8String];
+        caps_.device_name = dev_name ? std::string(dev_name) : std::string("Apple Metal Device");
         caps_.api_version = "Metal 2.3 / 3.0";
         caps_.driver_info = "Apple Metal Framework";
         caps_.hardware_accelerated = true;
@@ -141,6 +142,9 @@ Result<RhiFrameStats> MetalRhiBackend::render_world(
     auto* st = static_cast<MetalNativeState*>(native_state_);
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [st->queue commandBuffer];
+        if (cb == nil) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Failed to allocate MTLCommandBuffer"));
+        }
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = st->color_tex;
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -153,12 +157,12 @@ Result<RhiFrameStats> MetalRhiBackend::render_world(
         rpd.depthAttachment.clearDepth = 1.0;
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (enc == nil) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Failed to create MTLRenderCommandEncoder"));
+        }
         [enc endEncoding];
 
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit synchronizeResource:st->color_tex];
-        [blit endEncoding];
-
+        // MTLStorageModeShared is directly CPU-readable after command buffer completion (no synchronizeResource needed).
         [cb commit];
         [cb waitUntilCompleted];
     }
@@ -208,7 +212,8 @@ RhiBackendInfo probe_metal_backend() {
         info.caps.api_version = "Metal 2.3 / 3.0";
         info.caps.hardware_accelerated = (dev != nil);
         if (dev != nil) {
-            info.caps.device_name = std::string([[dev name] UTF8String]);
+            const char* dev_name = [[dev name] UTF8String];
+            info.caps.device_name = dev_name ? std::string(dev_name) : std::string("Apple Metal Device");
             info.detail = "Apple Metal hardware device available";
         } else {
             info.detail = "No Metal device detected";

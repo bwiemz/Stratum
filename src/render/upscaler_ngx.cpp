@@ -161,7 +161,30 @@ public:
             }
         }
 
-        // 5. Probe live NGX Vulkan initialization on NVIDIA GPU (e.g. RTX PRO 4500 Blackwell)
+        // 5. Probe whether optional proprietary DLSS Super Resolution model payload is installed
+        //    BEFORE calling NVSDK_NGX_VULKAN_Init_Ext2 so hosts without DLSS payloads avoid
+        //    unnecessary proprietary driver initialization (and driver 620.x stat(NULL) under ASan).
+        bool payload_present = false;
+        for (const char* payload_lib : kDlssPayloadCandidates) {
+            if (auto pl = core::os_load_library(payload_lib); pl.has_value()) {
+                payload_present = true;
+                core::os_unload_library(*pl);
+                break;
+            }
+        }
+
+        if (!payload_present) {
+            dlss_supported_ = false;
+            detail_ = std::format(
+                "{} live-probed on '{}' (ext_rc=0x{:X}, inst_exts={}, dev_exts={}, dlss_sr_payload=absent)",
+                loaded_lib_name,
+                ctx.device_properties().deviceName,
+                ext_rc, inst_ext_cnt, dev_ext_cnt);
+            shutdown();
+            return std::unexpected(make_error(ErrorCode::NotFound, detail_));
+        }
+
+        // 6. Initialize live NGX Vulkan context on NVIDIA GPU when DLSS SR payload is present
         static constexpr unsigned long long kStratumNgxAppId = 0x5354524154554D01ULL;
         rhi::ngx::NgxResult init_rc = rhi::ngx::kNgxFailBase;
         if (ngx_.init_ext2) {
@@ -194,25 +217,14 @@ public:
             }
         }
 
-        // 6. Probe whether optional proprietary DLSS Super Resolution model payload is installed
-        bool payload_present = false;
-        for (const char* payload_lib : kDlssPayloadCandidates) {
-            if (auto pl = core::os_load_library(payload_lib); pl.has_value()) {
-                payload_present = true;
-                core::os_unload_library(*pl);
-                break;
-            }
-        }
-
-        if (!ngx_init_ok || !payload_present) {
+        if (!ngx_init_ok) {
             dlss_supported_ = false;
             detail_ = std::format(
-                "{} live-probed on '{}' (ext_rc=0x{:X}, inst_exts={}, dev_exts={}, ngx_init={}, dlss_sr_payload={})",
+                "{} live-probed on '{}' (ext_rc=0x{:X}, inst_exts={}, dev_exts={}, ngx_init=0x{:X}, dlss_sr_payload=present)",
                 loaded_lib_name,
                 ctx.device_properties().deviceName,
                 ext_rc, inst_ext_cnt, dev_ext_cnt,
-                ngx_init_ok ? "ok" : std::format("0x{:X}", init_rc),
-                payload_present ? "present" : "absent");
+                init_rc);
             // Release live NGX device state cleanly before handing off to NativeTSR fallback
             shutdown();
             return std::unexpected(make_error(ErrorCode::NotFound, detail_));

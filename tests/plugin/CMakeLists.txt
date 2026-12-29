@@ -41,6 +41,8 @@ target_compile_definitions(test_plugin
         STRATUM_SAME_NAME_FAIL_PLUGIN_PATH="$<TARGET_FILE:same_name_fail_plugin>"
         STRATUM_UPSCALER_TEST_PLUGIN_PATH="$<TARGET_FILE:upscaler_test_plugin>"
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_SANITIZER_MODE="${_stratum_sanitizer}"
 )
 
 add_dependencies(test_plugin

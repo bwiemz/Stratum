@@ -1,4 +1,5 @@
 #include "stratum/rhi/gl_loader.hpp"
+#include "stratum/rhi/vk_loader.hpp"
 #include "stratum/core/os.hpp"
 
 #include <array>
@@ -420,6 +421,7 @@ void HeadlessEglContext::shutdown() noexcept {
             (void)egl_->destroy_surface(display_, surface_);
         }
         if (egl_->terminate) {
+            VkDispatchTable::pin_driver_modules_for_sanitizer();
             (void)egl_->terminate(display_);
         }
     }

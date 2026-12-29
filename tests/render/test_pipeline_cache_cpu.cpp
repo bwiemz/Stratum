@@ -401,8 +401,20 @@ STRATUM_TEST(PipelineCache_AtomicDiskPersistenceAndCacheDirResolution) {
         STRATUM_EXPECT_FALSE(resolve_default_cache_dir().empty());
     }
 
+    // Unwritable parent path (regular file blocking directory creation) returns clean IoError on ALL OSes & UIDs
+    {
+        const std::filesystem::path blocker_file = tmp.path / "not_a_directory";
+        {
+            std::ofstream ofs(blocker_file, std::ios::binary | std::ios::trunc);
+            ofs << "blocker";
+        }
+        const std::filesystem::path blocked_cache = pipeline_cache_file_path(blocker_file, key);
+        auto st = save_pipeline_cache_file(blocked_cache, key, payload);
+        STRATUM_EXPECT_FALSE(st.has_value());
+    }
+
 #if !defined(_WIN32)
-    // Read-only directory returns clean IoError (skip when running as root where chmod 0555 still allows writes)
+    // Additional POSIX permission check when running as non-root (root bypasses chmod 0555)
     if (::geteuid() != 0) {
         const std::filesystem::path ro_dir = tmp.path / "readonly_cache";
         std::filesystem::create_directories(ro_dir, ec);

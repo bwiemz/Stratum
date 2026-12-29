@@ -18,11 +18,25 @@
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #include <process.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "psapi.lib")
+#endif
 #else
 #include <unistd.h>
 #if defined(__linux__)
 #include <fcntl.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/resource.h>
 #endif
 #endif
 
@@ -95,8 +109,10 @@ struct ProcessRss {
     uint64_t hwm_kib = 0u;
 };
 
-// Reads VmRSS and VmHWM (in KiB) from /proc/self/status on Linux with ZERO heap allocations.
-// Safe no-op fallback returning {0, 0} on non-Linux platforms.
+// Reads process RSS and peak RSS (HWM) in KiB with ZERO heap allocations:
+//   Linux:   /proc/self/status (VmRSS / VmHWM)
+//   macOS:   mach_task_basic_info (resident_size / resident_size_max) + getrusage fallback
+//   Windows: GetProcessMemoryInfo (WorkingSetSize / PeakWorkingSetSize)
 inline ProcessRss read_process_rss_kib() noexcept {
     ProcessRss out{};
 #if defined(__linux__)
@@ -158,6 +174,31 @@ inline ProcessRss read_process_rss_kib() noexcept {
         }
         pos = end + 1u;
     }
+#elif defined(__APPLE__)
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        out.rss_kib = static_cast<uint64_t>(info.resident_size) / 1024ull;
+        out.hwm_kib = static_cast<uint64_t>(info.resident_size_max) / 1024ull;
+    }
+    if (out.rss_kib == 0u || out.hwm_kib == 0u) {
+        struct rusage ru{};
+        if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            const uint64_t max_kib = static_cast<uint64_t>(ru.ru_maxrss) / 1024ull;
+            if (out.hwm_kib == 0u) out.hwm_kib = max_kib;
+            if (out.rss_kib == 0u) out.rss_kib = max_kib;
+        }
+    }
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = static_cast<DWORD>(sizeof(pmc));
+    if (::GetProcessMemoryInfo(::GetCurrentProcess(),
+                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                               static_cast<DWORD>(sizeof(pmc)))) {
+        out.rss_kib = static_cast<uint64_t>(pmc.WorkingSetSize) / 1024ull;
+        out.hwm_kib = static_cast<uint64_t>(pmc.PeakWorkingSetSize) / 1024ull;
+    }
 #endif
     return out;
 }
@@ -178,7 +219,7 @@ class RssWatchdog {
 public:
     explicit RssWatchdog(uint64_t limit_mib)
         : limit_kib_(limit_mib * 1024ull) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         if (limit_kib_ == 0u) {
             return;
         }
@@ -205,6 +246,20 @@ public:
                         static_cast<unsigned long long>(rss.rss_kib / 1024ull),
                         static_cast<unsigned long long>(rss.hwm_kib / 1024ull),
                         static_cast<unsigned long long>(limit_kib_ / 1024ull));
+#if defined(_WIN32)
+                    if (n > 0) {
+                        const DWORD len = static_cast<DWORD>(
+                            static_cast<size_t>(n) < sizeof(msg)
+                                ? static_cast<size_t>(n)
+                                : sizeof(msg) - 1u);
+                        HANDLE err_h = ::GetStdHandle(STD_ERROR_HANDLE);
+                        if (err_h != nullptr && err_h != INVALID_HANDLE_VALUE) {
+                            DWORD written = 0u;
+                            (void)::WriteFile(err_h, msg, len, &written, nullptr);
+                        }
+                    }
+                    ::TerminateProcess(::GetCurrentProcess(), 137u);
+#else
                     if (n > 0) {
                         const size_t len = static_cast<size_t>(n) < sizeof(msg)
                                                ? static_cast<size_t>(n)
@@ -213,6 +268,7 @@ public:
                         (void)written;
                     }
                     ::_exit(137);
+#endif
                 }
                 lock.lock();
             }

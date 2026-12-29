@@ -835,8 +835,12 @@ void generate_foliage_layer(const FoliageLayerDesc& desc,
         return true;
     };
 
-    // Initial deterministic seed point inside domain [0, wx_size] x [0, wz_size]
-    insert_point(rng.next_f32() * wx_size, rng.next_f32() * wz_size);
+    // Initial deterministic seed point inside domain [0, wx_size] x [0, wz_size].
+    // Sequence RNG draws explicitly (matching GCC's right-to-left argument order)
+    // so Bridson scatter and visual goldens are bit-identical across GCC, Clang, and MSVC.
+    const float init_z = rng.next_f32() * wz_size;
+    const float init_x = rng.next_f32() * wx_size;
+    insert_point(init_x, init_z);
 
     while (!active.empty() && points.size() < max_raw_points) {
         const uint32_t aidx = rng.next_bounded(static_cast<uint32_t>(active.size()));

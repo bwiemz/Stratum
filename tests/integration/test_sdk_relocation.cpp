@@ -217,7 +217,51 @@ STRATUM_TEST(relocated_full_gpu_sdk_install_move_cli_and_aether_citadel_e2e) {
         STRATUM_EXPECT_TRUE(fs::is_regular_file(reloc_cli, ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(reloc_bench, ec));
 
-#if !defined(_WIN32)
+#if defined(__APPLE__)
+        const fs::path otool_exe = core::os_find_executable("otool");
+        STRATUM_EXPECT_FALSE(otool_exe.empty());
+        if (!otool_exe.empty()) {
+            for (const fs::path& bin : {reloc_cli, reloc_bench}) {
+                std::string ot_l_out;
+                auto rc_l = core::os_run_process(otool_exe, {"-L", bin.string()}, &ot_l_out);
+                STRATUM_EXPECT_TRUE(rc_l.has_value() && *rc_l == 0);
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_l_out, src_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_l_out, bin_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_l_out, sdk_orig));
+
+                std::string ot_cmds_out;
+                auto rc_cmds = core::os_run_process(otool_exe, {"-l", bin.string()}, &ot_cmds_out);
+                STRATUM_EXPECT_TRUE(rc_cmds.has_value() && *rc_cmds == 0);
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_cmds_out, src_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_cmds_out, bin_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_cmds_out, sdk_orig));
+                // Verify LC_RPATH entries use relocatable @executable_path or @loader_path
+                std::istringstream iss(ot_cmds_out);
+                std::string line;
+                bool in_rpath = false;
+                while (std::getline(iss, line)) {
+                    if (line.find("cmd LC_RPATH") != std::string::npos) {
+                        in_rpath = true;
+                        continue;
+                    }
+                    if (in_rpath) {
+                        const size_t ppos = line.find("path ");
+                        if (ppos != std::string::npos) {
+                            const size_t start = ppos + 5u;
+                            const size_t end = line.find(" (offset", start);
+                            const std::string rp = line.substr(
+                                start, (end == std::string::npos) ? std::string::npos : (end - start));
+                            STRATUM_EXPECT_TRUE(
+                                rp.starts_with("@executable_path") || rp.starts_with("@loader_path"));
+                            in_rpath = false;
+                        } else if (line.find("Load command") != std::string::npos) {
+                            in_rpath = false;
+                        }
+                    }
+                }
+            }
+        }
+#elif !defined(_WIN32)
         const fs::path readelf_exe = core::os_find_executable("readelf");
         if (!readelf_exe.empty()) {
             for (const fs::path& bin : {reloc_cli, reloc_bench}) {

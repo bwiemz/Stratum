@@ -27,6 +27,9 @@
     #include <cerrno>
     #include <dlfcn.h>
     #include <fcntl.h>
+    #if defined(__APPLE__)
+        #include <mach-o/dyld.h>
+    #endif
     #include <sys/wait.h>
     #include <unistd.h>
 #endif
@@ -288,6 +291,29 @@ Status os_set_executable_permission(const std::filesystem::path& /*path*/) {
 
 namespace {
 
+std::wstring utf8_to_wstring(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int src_len = (utf8.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+        ? std::numeric_limits<int>::max()
+        : static_cast<int>(utf8.size());
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), src_len, nullptr, 0);
+    if (needed <= 0) {
+        std::wstring fallback;
+        fallback.reserve(utf8.size());
+        for (char ch : utf8) {
+            fallback.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+        }
+        return fallback;
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    (void)::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), src_len, out.data(), needed);
+    return out;
+}
+
 std::wstring quote_win32_arg(const std::wstring& arg) {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
         return arg;
@@ -329,7 +355,7 @@ Result<int> os_run_process(const std::filesystem::path& executable,
     std::wstring cmdline = quote_win32_arg(executable.wstring());
     for (const std::string& a : args) {
         cmdline.push_back(L' ');
-        cmdline += quote_win32_arg(std::filesystem::path(a).wstring());
+        cmdline += quote_win32_arg(utf8_to_wstring(a));
     }
     const std::wstring wworkdir = working_dir.empty() ? std::wstring{} : working_dir.wstring();
 
@@ -345,12 +371,21 @@ Result<int> os_run_process(const std::filesystem::path& executable,
     }
     (void)::SetHandleInformation(pipe_read, HANDLE_FLAG_INHERIT, 0);
 
+    HANDLE nul_input = ::CreateFileW(
+        L"NUL",
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = pipe_write;
     si.hStdError = pipe_write;
-    si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = (nul_input != INVALID_HANDLE_VALUE) ? nul_input : nullptr;
 
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
@@ -368,6 +403,9 @@ Result<int> os_run_process(const std::filesystem::path& executable,
         &si,
         &pi);
     ::CloseHandle(pipe_write);
+    if (nul_input != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(nul_input);
+    }
 
     if (!ok) {
         const DWORD err = ::GetLastError();
@@ -398,12 +436,12 @@ std::filesystem::path os_find_executable(std::string_view name) {
     if (name.empty()) {
         return {};
     }
-    std::filesystem::path direct(name);
+    const std::wstring wname = utf8_to_wstring(name);
+    std::filesystem::path direct(wname);
     std::error_code ec;
     if (direct.has_parent_path() && std::filesystem::is_regular_file(direct, ec) && !ec) {
         return direct;
     }
-    std::wstring wname = direct.wstring();
     std::wstring buf(512u, L'\0');
     DWORD n = ::SearchPathW(nullptr, wname.c_str(), L".exe", static_cast<DWORD>(buf.size()), buf.data(), nullptr);
     if (n >= buf.size() && n <= 32768u) {
@@ -664,12 +702,36 @@ std::string os_hostname() {
 }
 
 std::filesystem::path os_executable_path() {
+#if defined(__APPLE__)
+    uint32_t size = 1024u;
+    std::vector<char> buf(static_cast<size_t>(size), '\0');
+    if (::_NSGetExecutablePath(buf.data(), &size) != 0) {
+        if (size == 0u || size > 65536u) {
+            return {};
+        }
+        buf.assign(static_cast<size_t>(size) + 1u, '\0');
+        if (::_NSGetExecutablePath(buf.data(), &size) != 0) {
+            return {};
+        }
+    }
+    buf.back() = '\0';
+    std::filesystem::path raw(buf.data());
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::canonical(raw, ec);
+    if (!ec && !resolved.empty()) {
+        return resolved;
+    }
+    ec.clear();
+    resolved = std::filesystem::weakly_canonical(raw, ec);
+    return (!ec && !resolved.empty()) ? resolved : raw.lexically_normal();
+#else
     std::error_code ec;
     std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (ec) {
         return {};
     }
     return exe;
+#endif
 }
 
 std::filesystem::path os_temp_dir() {
@@ -742,6 +804,11 @@ Result<int> os_run_process(const std::filesystem::path& executable,
 
     if (pid == 0) {
         ::close(pipe_fds[0]);
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)::dup2(devnull, STDIN_FILENO);
+            ::close(devnull);
+        }
         (void)::dup2(pipe_fds[1], STDOUT_FILENO);
         (void)::dup2(pipe_fds[1], STDERR_FILENO);
         ::close(pipe_fds[1]);

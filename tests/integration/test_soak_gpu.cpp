@@ -25,6 +25,20 @@ namespace fs = std::filesystem;
 
 namespace {
 
+bool is_sanitizer_build() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    return true;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 bool is_software_vulkan_env() noexcept {
     const char* sw = std::getenv("STRATUM_SOFTWARE_GPU");
     return sw != nullptr && sw[0] != '\0' && sw[0] != '0';
@@ -185,8 +199,15 @@ STRATUM_TEST(rank8_gpu_soak_600_frames_aether_citadel_full_p3_churn) {
     scfg.gpu_churn_interval = std::clamp<uint32_t>(total_frames / 5u, 40u, 120u);
     scfg.nan_audit_interval = 30u;
     scfg.check_vram = true;
-    scfg.max_rss_growth_mb = 48.0;
-    scfg.max_rss_slope_kb_per_1k = 8192.0;
+    if (is_sanitizer_build()) {
+        // ASan quarantine retains freed host blocks in OS RSS intentionally;
+        // MemoryTracker, VRAM growth, and LSan remain 100% strict.
+        scfg.max_rss_growth_mb = 0.0;
+        scfg.max_rss_slope_kb_per_1k = 0.0;
+    } else {
+        scfg.max_rss_growth_mb = 48.0;
+        scfg.max_rss_slope_kb_per_1k = 8192.0;
+    }
     scfg.max_tracked_growth_kb = 512.0;
     scfg.max_tracked_slope_kb_per_1k = 256.0;
     scfg.max_tag_growth_kb = 512.0;
@@ -414,16 +435,22 @@ STRATUM_TEST(rank8_cli_stratum_soak_aether_citadel_and_citadel_json_e2e) {
     {
         const uint32_t cli_frames = is_software_vulkan_env() ? 100u : 450u;
         const uint32_t cli_warmup = is_software_vulkan_env() ? 30u : 150u;
-        std::string out;
-        const int rc = run_subprocess({
+        const std::string max_rss_mb = is_sanitizer_build() ? "0" : "48";
+        std::vector<std::string> args = {
             STRATUM_CLI_BIN, "soak",
             "--scene", aether_scene.string(),
             "--frames", std::to_string(cli_frames),
             "--warmup", std::to_string(cli_warmup),
             "--width", "320", "--height", "180",
-            "--max-rss-growth-mb", "48",
+            "--max-rss-growth-mb", max_rss_mb,
             "--json", report_file.string()
-        }, &out);
+        };
+        if (is_sanitizer_build()) {
+            args.push_back("--max-rss-slope-kb-per-1k");
+            args.push_back("0");
+        }
+        std::string out;
+        const int rc = run_subprocess(args, &out);
         STRATUM_EXPECT_EQ(rc, 0);
         STRATUM_EXPECT_TRUE(fs::exists(report_file));
         auto parsed = stratum::scene::parse_json(read_text_file(report_file));
@@ -440,16 +467,22 @@ STRATUM_TEST(rank8_cli_stratum_soak_aether_citadel_and_citadel_json_e2e) {
 
     // 2. Live `stratum soak` on `citadel.stscene` with `--backend software --json -` (clean stdout JSON only!)
     {
-        std::string json_stdout;
-        const int rc = run_subprocess({
+        const std::string max_rss_mb = is_sanitizer_build() ? "0" : "48";
+        std::vector<std::string> args = {
             STRATUM_CLI_BIN, "soak",
             "--scene", citadel_scene.string(),
             "--backend", "software",
             "--frames", "160",
             "--warmup", "40",
-            "--max-rss-growth-mb", "48",
+            "--max-rss-growth-mb", max_rss_mb,
             "--json", "-"
-        }, &json_stdout);
+        };
+        if (is_sanitizer_build()) {
+            args.push_back("--max-rss-slope-kb-per-1k");
+            args.push_back("0");
+        }
+        std::string json_stdout;
+        const int rc = run_subprocess(args, &json_stdout);
         STRATUM_EXPECT_EQ(rc, 0);
         auto parsed = stratum::scene::parse_json(json_stdout);
         STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());

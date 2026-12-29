@@ -11,6 +11,18 @@ target_include_directories(StratumPluginAPI
 
 target_compile_features(StratumPluginAPI INTERFACE cxx_std_23)
 
+if(_stratum_sanitizer STREQUAL "asan_ubsan")
+    if(MSVC)
+        target_compile_options(StratumPluginAPI INTERFACE /fsanitize=address)
+    else()
+        target_compile_options(StratumPluginAPI INTERFACE -fsanitize=address,undefined)
+        target_link_options(StratumPluginAPI INTERFACE -fsanitize=address,undefined)
+    endif()
+elseif(_stratum_sanitizer STREQUAL "tsan")
+    target_compile_options(StratumPluginAPI INTERFACE -fsanitize=thread)
+    target_link_options(StratumPluginAPI INTERFACE -fsanitize=thread)
+endif()
+
 # Pure-CPU host PluginManager library (ZERO SDL3/Vulkan deps)
 add_library(stratum_plugin STATIC
     plugin_manager.cpp

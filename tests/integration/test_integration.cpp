@@ -574,7 +574,7 @@ STRATUM_TEST(stratum_cli_init_author_build_and_run_judge_demo) {
     STRATUM_EXPECT_EQ(run_process({
         "cmake",
         "--build", proj_build.string(),
-        "-j2"
+        "-j4"
     }), 0);
 
     const fs::path demo_exe = proj_build /
@@ -5107,7 +5107,7 @@ STRATUM_TEST(chained_rank13_windows_portability_cwd_deploy_and_init_e2e) {
         }
 
         STRATUM_EXPECT_EQ(run_process({
-            "cmake", "--build", proj_build.string(), "-j2"
+            "cmake", "--build", proj_build.string(), "-j4"
         }), 0);
 
         const fs::path init_exe = proj_build /
@@ -8069,13 +8069,26 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
             "-DCMAKE_BUILD_TYPE=Release",
             std::string("-DCMAKE_PREFIX_PATH=") + STRATUM_BINARY_DIR
         };
+#if defined(STRATUM_TEST_CMAKE_GENERATOR)
+        if constexpr (!std::string_view(STRATUM_TEST_CMAKE_GENERATOR).empty()) {
+            cfg_args.push_back("-G");
+            cfg_args.emplace_back(STRATUM_TEST_CMAKE_GENERATOR);
+        }
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELEASE=-O1 -g1 -DNDEBUG");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELEASE=-O1 -g1 -DNDEBUG");
+#endif
+#endif
         append_cmake_cxx_compiler(cfg_args);
         std::string cfg_out;
         STRATUM_EXPECT_EQ(run_process(cfg_args, tmp.path, &cfg_out), 0);
 
         std::string bld_out;
         STRATUM_EXPECT_EQ(run_process({
-            "cmake", "--build", game_build.string(), "-j2"
+            "cmake", "--build", game_build.string(), "-j4"
         }, tmp.path, &bld_out), 0);
 
         STRATUM_EXPECT_TRUE(fs::exists(game_exe));
@@ -10668,6 +10681,15 @@ STRATUM_TEST(chained_production_readiness_e2e) {
 #else
         cfg_args.push_back("-DCMAKE_BUILD_TYPE=Release");
 #endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g1 -DNDEBUG");
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELEASE=-O1 -g1 -DNDEBUG");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g1 -DNDEBUG");
+        cfg_args.push_back("-DCMAKE_CXX_FLAGS_RELEASE=-O1 -g1 -DNDEBUG");
+#endif
+#endif
         append_cmake_cxx_compiler(cfg_args);
         std::string cfg_out;
         auto cfg_rc = core::os_run_process(cmake_exe, cfg_args, &cfg_out, unrelated_cwd);
@@ -10676,7 +10698,7 @@ STRATUM_TEST(chained_production_readiness_e2e) {
         }
         STRATUM_EXPECT_TRUE(cfg_rc.has_value() && *cfg_rc == 0);
 
-        std::vector<std::string> bld_args = {"--build", aether_build.string(), "-j2"};
+        std::vector<std::string> bld_args = {"--build", aether_build.string(), "-j4"};
 #if defined(STRATUM_TEST_BUILD_CONFIG)
         if constexpr (!std::string_view(STRATUM_TEST_BUILD_CONFIG).empty()) {
             bld_args.push_back("--config");
@@ -11201,14 +11223,22 @@ scene "ProdParityScene" {
                    std::string_view(val) != "false";
         };
         const bool sw_vk = is_software_vulkan_env();
+        bool under_sanitizer = false;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        under_sanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        under_sanitizer = true;
+#endif
+#endif
         const bool vvl_or_sw = sw_vk ||
                                env_truthy("STRATUM_REQUIRE_VK_VALIDATION") ||
                                env_truthy("STRATUM_VK_SYNC_VALIDATION") ||
                                env_truthy("VK_KHRONOS_VALIDATION_VALIDATE_SYNC") ||
                                env_truthy("VK_INSTANCE_LAYERS");
-        const uint32_t soak_frames = sw_vk ? 120u : 450u;
-        const uint32_t soak_warmup = sw_vk ? 40u : 150u;
-        const uint32_t soak_sample_interval = sw_vk ? 20u : 25u;
+        const uint32_t soak_frames = (sw_vk || under_sanitizer) ? 120u : 450u;
+        const uint32_t soak_warmup = (sw_vk || under_sanitizer) ? 40u : 150u;
+        const uint32_t soak_sample_interval = (sw_vk || under_sanitizer) ? 20u : 25u;
         std::vector<std::string> soak_args = {
             reloc_cli.string(), "soak",
             "--scene", (bundle_dir / "main.stscene").string(),
@@ -11216,11 +11246,14 @@ scene "ProdParityScene" {
             "--warmup", std::to_string(soak_warmup),
             "--sample-interval", std::to_string(soak_sample_interval),
             "--width", "320", "--height", "180",
-            "--max-rss-growth-mb", "48",
+            "--max-rss-growth-mb", under_sanitizer ? "0" : "48",
             "--backend", "vulkan",
             "--json", "-"
         };
-        if (vvl_or_sw) {
+        if (under_sanitizer) {
+            soak_args.push_back("--max-rss-slope-kb-per-1k");
+            soak_args.push_back("0");
+        } else if (vvl_or_sw) {
             // Khronos VVL+SyncVal internal host tracking tables and Lavapipe software rasterizer
             // can step RSS slightly during steady-state runs while tracked/VRAM/leaked stay 0.
             soak_args.push_back("--max-rss-slope-kb-per-1k");

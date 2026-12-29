@@ -342,6 +342,28 @@ STRATUM_TEST(relocated_cpu_sdk_install_move_cmake_audit_and_external_consumer) {
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "rhi" / "shader_paths.hpp", ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "plugin" / "plugin_abi.hpp", ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "runtime" / "simulation_session.hpp", ec));
+
+        // Verify StratumConfig.cmake propagates RHI backend configuration variables
+        const std::string cfg_txt = read_text_file(cmake_dir / "StratumConfig.cmake");
+        STRATUM_EXPECT_TRUE(cfg_txt.find("STRATUM_ENABLE_D3D12") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cfg_txt.find("STRATUM_ENABLE_METAL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cfg_txt.find("STRATUM_SANITIZER") != std::string::npos);
+
+#if defined(__APPLE__)
+        const fs::path installed_cli = sdk_moved / "bin" / "stratum";
+        if (fs::is_regular_file(installed_cli, ec) && !ec) {
+            const fs::path otool_exe = core::os_find_executable("otool");
+            STRATUM_EXPECT_FALSE(otool_exe.empty());
+            if (!otool_exe.empty()) {
+                std::string ot_out;
+                auto rc = core::os_run_process(otool_exe, {"-L", installed_cli.string()}, &ot_out);
+                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_out, src_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_out, bin_dir));
+                STRATUM_EXPECT_FALSE(contains_path_token(ot_out, sdk_orig));
+            }
+        }
+#endif
     }
 
     // 4. Generate a standalone external C++23 consumer (Stratum::Engine) + external plugin (Stratum::PluginAPI)

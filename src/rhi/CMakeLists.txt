@@ -12,12 +12,22 @@ set(_rhi_core_sources
 )
 
 if(APPLE AND STRATUM_ENABLE_METAL)
-    enable_language(OBJCXX)
+    set_source_files_properties(metal_rhi_backend.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+    )
     list(APPEND _rhi_core_sources metal_rhi_backend.mm)
 endif()
 
 add_library(stratum_rhi_core STATIC ${_rhi_core_sources})
 add_library(Stratum::stratum_rhi_core ALIAS stratum_rhi_core)
+
+if(APPLE AND STRATUM_ENABLE_METAL)
+    set_target_properties(stratum_rhi_core PROPERTIES
+        OBJCXX_STANDARD 23
+        OBJCXX_STANDARD_REQUIRED ON
+        OBJCXX_EXTENSIONS OFF
+    )
+endif()
 
 target_include_directories(stratum_rhi_core
     PUBLIC
@@ -42,6 +52,11 @@ if(WIN32 AND STRATUM_ENABLE_D3D12)
 endif()
 
 if(APPLE AND STRATUM_ENABLE_METAL)
+    find_library(STRATUM_METAL_FRAMEWORK Metal REQUIRED)
+    find_library(STRATUM_FOUNDATION_FRAMEWORK Foundation REQUIRED)
     target_compile_definitions(stratum_rhi_core PUBLIC STRATUM_ENABLE_METAL=1)
-    target_link_libraries(stratum_rhi_core PRIVATE "-framework Metal" "-framework Foundation")
+    target_link_libraries(stratum_rhi_core PRIVATE
+        "${STRATUM_METAL_FRAMEWORK}"
+        "${STRATUM_FOUNDATION_FRAMEWORK}"
+    )
 endif()

@@ -15,11 +15,14 @@
 #include "stratum/test/test_harness.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -43,6 +46,153 @@ struct TempDir {
         fs::remove_all(path, ec);
     }
 };
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char ch : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+std::string active_sanitizer_mode() {
+#if defined(STRATUM_SANITIZER_MODE)
+    std::string mode = to_lower_ascii(STRATUM_SANITIZER_MODE);
+    if (!mode.empty() && mode != "none") {
+        return mode;
+    }
+#endif
+#if defined(__SANITIZE_THREAD__)
+    return "tsan";
+#elif defined(__SANITIZE_ADDRESS__)
+    return "asan_ubsan";
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    return "tsan";
+#elif __has_feature(address_sanitizer)
+    return "asan_ubsan";
+#endif
+#endif
+    return "none";
+}
+
+fs::path resolve_test_cxx_compiler() {
+#if defined(STRATUM_CXX_COMPILER)
+    if constexpr (!std::string_view(STRATUM_CXX_COMPILER).empty()) {
+        fs::path configured = core::os_find_executable(STRATUM_CXX_COMPILER);
+        if (!configured.empty()) {
+            return configured;
+        }
+    }
+#endif
+#if defined(_WIN32)
+    for (const char* cand : {"cl.exe", "clang++", "g++"}) {
+        fs::path found = core::os_find_executable(cand);
+        if (!found.empty()) {
+            return found;
+        }
+    }
+#else
+    for (const char* cand : {"c++", "g++", "clang++"}) {
+        fs::path found = core::os_find_executable(cand);
+        if (!found.empty()) {
+            return found;
+        }
+    }
+#endif
+    return {};
+}
+
+bool compile_test_plugin_shared_lib(const fs::path& cpp_file,
+                                    const fs::path& out_lib,
+                                    const fs::path& work_dir,
+                                    std::string& out_log) {
+    out_log.clear();
+    const fs::path compiler = resolve_test_cxx_compiler();
+    STRATUM_EXPECT_FALSE(compiler.empty());
+    if (compiler.empty()) {
+        out_log = "No C++ compiler found for dynamic plugin compilation test";
+        return false;
+    }
+
+    const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
+    const std::string stem = to_lower_ascii(compiler.stem().string());
+    const bool is_msvc = (stem == "cl" || stem == "clang-cl");
+    const std::string san = active_sanitizer_mode();
+    const fs::path run_cwd = work_dir.empty() ? cpp_file.parent_path() : work_dir;
+    const std::string src_arg = (run_cwd == cpp_file.parent_path())
+        ? cpp_file.filename().string()
+        : cpp_file.string();
+
+    std::vector<std::string> args;
+    if (is_msvc) {
+        const fs::path obj_path = out_lib.parent_path() / (out_lib.stem().string() + ".obj");
+        args = {
+            "/nologo",
+            "/std:c++latest",
+            "/EHsc",
+            "/W4",
+            "/WX",
+            "/wd4324",
+            "/permissive-",
+            "/utf-8",
+            "/Zc:__cplusplus",
+#if defined(_DEBUG)
+            "/LDd",
+            "/MDd",
+#else
+            "/LD",
+            "/MD",
+#endif
+            "/DNOMINMAX",
+            "/DWIN32_LEAN_AND_MEAN",
+            "/D_CRT_SECURE_NO_WARNINGS",
+            "/D_CRT_NONSTDC_NO_DEPRECATE",
+            "/I" + inc_dir.string(),
+            "/Fo" + obj_path.string(),
+            "/Fe" + out_lib.string()
+        };
+        if (san == "asan_ubsan") {
+            args.push_back("/fsanitize=address");
+            args.push_back("/Zi");
+        }
+        args.push_back(src_arg);
+    } else {
+        args = {
+            "-std=c++23",
+            "-shared",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            "-I" + inc_dir.string()
+        };
+        if (san == "asan_ubsan") {
+            args.push_back("-fsanitize=address,undefined");
+            args.push_back("-fno-omit-frame-pointer");
+            args.push_back("-fno-sanitize-recover=all");
+            args.push_back("-g");
+        } else if (san == "tsan") {
+            args.push_back("-fsanitize=thread");
+            args.push_back("-fno-omit-frame-pointer");
+            args.push_back("-g");
+        }
+        args.push_back(src_arg);
+        args.push_back("-o");
+        args.push_back(out_lib.string());
+    }
+
+    auto rc = core::os_run_process(compiler, args, &out_log, run_cwd);
+    const bool ok = rc.has_value() && *rc == 0;
+    if (!ok) {
+        std::fprintf(stderr, "Dynamic test plugin compile failed (compiler=%s, rc=%d):\n%s\n",
+                     compiler.string().c_str(), rc.has_value() ? *rc : -1, out_log.c_str());
+    }
+    STRATUM_EXPECT_TRUE(ok);
+    return ok;
+}
 
 scene::MaterialGraph make_plugin_material_graph() {
     scene::MaterialGraph g{};
@@ -412,52 +562,30 @@ STRATUM_TEST(rank25_plugin_new_scaffold_generates_and_compiles_cleanly) {
     STRATUM_EXPECT_TRUE(fs::exists(cmake_file));
     STRATUM_EXPECT_TRUE(fs::exists(cpp_file));
 
-    // Verify generated plugin source compiles cleanly into a real shared library & loads in PluginManager!
-#if !defined(_WIN32)
-    bool under_sanitizer = false;
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-    under_sanitizer = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    under_sanitizer = true;
-#endif
-#endif
-    if (!under_sanitizer) {
-        const fs::path compiler = !core::os_find_executable("c++").empty()
-            ? core::os_find_executable("c++")
-            : core::os_find_executable("g++");
-        if (!compiler.empty()) {
-            const fs::path out_so = tmp.path / ("libcitadel_ext" + std::string(core::os_shared_library_extension()));
-            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
-            std::string comp_out;
-            auto rc = core::os_run_process(compiler, {
-                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                "-I" + inc_dir.string(),
-                cpp_file.string(),
-                "-o", out_so.string()
-            }, &comp_out);
-            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
-            if (rc && *rc == 0) {
-                plugin::PluginManager pm;
-                auto info = pm.load_plugin(out_so);
-                STRATUM_EXPECT_TRUE(info.has_value());
-                if (info) {
-                    STRATUM_EXPECT_EQ(info->name, std::string("citadel_ext"));
-                    STRATUM_EXPECT_TRUE(pm.has_component("citadel_extTag"));
-                    STRATUM_EXPECT_TRUE(pm.has_cli_command("citadel_ext-info"));
-                    STRATUM_EXPECT_TRUE(pm.has_mcp_tool("citadel_ext.info"));
-                    pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016, 1ULL, 1u, nullptr);
-                    auto mres = pm.call_mcp_tool("citadel_ext.info", scene::JsonValue::make_object());
-                    STRATUM_EXPECT_TRUE(mres.has_value());
-                    if (mres) {
-                        STRATUM_EXPECT_EQ(static_cast<uint64_t>(mres->find("fixed_ticks")->number_val), 1ULL);
-                    }
+    // Verify generated plugin source compiles cleanly into a real shared library & loads in PluginManager
+    // across ALL platforms (Linux, macOS, Windows MSVC) and ALL sanitizer configurations!
+    {
+        const fs::path out_so = tmp.path / ("libcitadel_ext" + std::string(core::os_shared_library_extension()));
+        std::string comp_out;
+        if (compile_test_plugin_shared_lib(cpp_file, out_so, *scaffold_res, comp_out)) {
+            plugin::PluginManager pm;
+            auto info = pm.load_plugin(out_so);
+            STRATUM_EXPECT_TRUE(info.has_value());
+            if (info) {
+                STRATUM_EXPECT_EQ(info->name, std::string("citadel_ext"));
+                STRATUM_EXPECT_TRUE(pm.has_component("citadel_extTag"));
+                STRATUM_EXPECT_TRUE(pm.has_cli_command("citadel_ext-info"));
+                STRATUM_EXPECT_TRUE(pm.has_mcp_tool("citadel_ext.info"));
+                pm.tick_systems(STRATUM_PLUGIN_PHASE_FIXED_UPDATE, 1.0f / 60.0f, 0.016, 1ULL, 1u, nullptr);
+                auto mres = pm.call_mcp_tool("citadel_ext.info", scene::JsonValue::make_object());
+                STRATUM_EXPECT_TRUE(mres.has_value());
+                if (mres) {
+                    STRATUM_EXPECT_EQ(static_cast<uint64_t>(mres->find("fixed_ticks")->number_val), 1ULL);
                 }
-                pm.unload_all();
             }
+            pm.unload_all();
         }
     }
-#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
@@ -693,40 +821,54 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
     // Fix 1: cmd_plugin_new with a >140-char plugin name compiles & runs CLI without over-read
     {
         const std::string long_name = "long_plugin_" + std::string(140u, 'x');
+#if defined(_WIN32)
+        // Avoid Win32 MAX_PATH (260-char) path-length failure when nesting two 152-char
+        // path components under %TEMP%, while still scaffolding via cmd_plugin_new and
+        // compiling + loading + executing the exact 152-char plugin name & CLI command.
+        const std::string base_name = "lp_base";
+        auto sc = cli::cmd_plugin_new(base_name, tmp.path);
+        STRATUM_EXPECT_TRUE(sc.has_value());
+        if (sc) {
+            const fs::path base_cpp = *sc / (base_name + "_plugin.cpp");
+            std::ifstream ifs(base_cpp, std::ios::binary);
+            std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            size_t pos = 0u;
+            while ((pos = src.find(base_name, pos)) != std::string::npos) {
+                src.replace(pos, base_name.size(), long_name);
+                pos += long_name.size();
+            }
+            const fs::path cpp_file = tmp.path / "lp.cpp";
+            {
+                std::ofstream ofs(cpp_file, std::ios::binary | std::ios::trunc);
+                ofs.write(src.data(), static_cast<std::streamsize>(src.size()));
+            }
+            const fs::path out_so = tmp.path / ("liblong_plug" + std::string(core::os_shared_library_extension()));
+            std::string comp_out;
+            if (compile_test_plugin_shared_lib(cpp_file, out_so, tmp.path, comp_out)) {
+                plugin::PluginManager pm;
+                STRATUM_EXPECT_TRUE(pm.load_plugin(out_so).has_value());
+                std::string out_cli;
+                auto crc = pm.run_cli_command(long_name + "-info", {}, &out_cli, nullptr);
+                STRATUM_EXPECT_TRUE(crc.has_value() && *crc == 0);
+                STRATUM_EXPECT_TRUE(out_cli.find(long_name + " plugin OK") != std::string::npos);
+                pm.unload_all();
+            }
+        }
+#else
         auto sc = cli::cmd_plugin_new(long_name, tmp.path);
         STRATUM_EXPECT_TRUE(sc.has_value());
-#if !defined(_WIN32)
-        bool under_sanitizer = false;
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-        under_sanitizer = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-        under_sanitizer = true;
-#endif
-#endif
-        if (sc && !under_sanitizer) {
-            const fs::path compiler = !core::os_find_executable("c++").empty()
-                ? core::os_find_executable("c++")
-                : core::os_find_executable("g++");
-            if (!compiler.empty()) {
-                const fs::path cpp_file = *sc / (long_name + "_plugin.cpp");
-                const fs::path out_so = tmp.path / ("liblong_plug" + std::string(core::os_shared_library_extension()));
-                const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
-                std::string comp_out;
-                auto rc = core::os_run_process(compiler, {
-                    "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                    "-I" + inc_dir.string(), cpp_file.string(), "-o", out_so.string()
-                }, &comp_out);
-                STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
-                if (rc && *rc == 0) {
-                    plugin::PluginManager pm;
-                    STRATUM_EXPECT_TRUE(pm.load_plugin(out_so).has_value());
-                    std::string out_cli;
-                    auto crc = pm.run_cli_command(long_name + "-info", {}, &out_cli, nullptr);
-                    STRATUM_EXPECT_TRUE(crc.has_value() && *crc == 0);
-                    STRATUM_EXPECT_TRUE(out_cli.find(long_name + " plugin OK") != std::string::npos);
-                    pm.unload_all();
-                }
+        if (sc) {
+            const fs::path cpp_file = *sc / (long_name + "_plugin.cpp");
+            const fs::path out_so = tmp.path / ("liblong_plug" + std::string(core::os_shared_library_extension()));
+            std::string comp_out;
+            if (compile_test_plugin_shared_lib(cpp_file, out_so, *sc, comp_out)) {
+                plugin::PluginManager pm;
+                STRATUM_EXPECT_TRUE(pm.load_plugin(out_so).has_value());
+                std::string out_cli;
+                auto crc = pm.run_cli_command(long_name + "-info", {}, &out_cli, nullptr);
+                STRATUM_EXPECT_TRUE(crc.has_value() && *crc == 0);
+                STRATUM_EXPECT_TRUE(out_cli.find(long_name + " plugin OK") != std::string::npos);
+                pm.unload_all();
             }
         }
 #endif
@@ -841,25 +983,12 @@ STRATUM_TEST(rank11_plugin_reflection_mirroring_and_unload_cleanup) {
 }
 
 STRATUM_TEST(rank12_simulation_session_plugin_reload_scheduler_rollback) {
-#if !defined(_WIN32)
-    bool under_sanitizer = false;
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-    under_sanitizer = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    under_sanitizer = true;
-#endif
-#endif
-    if (!under_sanitizer) {
+    {
         TempDir tmp("r12_reload_rollback");
-        const fs::path compiler = !core::os_find_executable("c++").empty()
-            ? core::os_find_executable("c++")
-            : core::os_find_executable("g++");
-        if (!compiler.empty()) {
-            const fs::path bad_cpp = tmp.path / "bad_sched_plugin.cpp";
-            {
-                std::ofstream ofs(bad_cpp);
-                ofs << R"cpp(
+        const fs::path bad_cpp = tmp.path / "bad_sched_plugin.cpp";
+        {
+            std::ofstream ofs(bad_cpp);
+            ofs << R"cpp(
 #include "stratum/plugin/plugin_abi.hpp"
 namespace {
 void noop_sys(const StratumPluginSystemContext*, void*) {}
@@ -885,77 +1014,54 @@ extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_des
     return &kDesc;
 }
 )cpp";
+        }
+        const fs::path bad_so = tmp.path / ("libbad_sched" + std::string(core::os_shared_library_extension()));
+        std::string comp_out;
+        if (compile_test_plugin_shared_lib(bad_cpp, bad_so, tmp.path, comp_out)) {
+            runtime::SimulationSession sess;
+            runtime::SimulationSessionConfig cfg{};
+            cfg.headless_audio = true;
+            cfg.enable_audio = false;
+            STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+
+            // 1. Direct load_plugin of broken-schedule plugin fails and leaves scheduler clean
+            auto bad_load = sess.load_plugin(bad_so);
+            STRATUM_EXPECT_FALSE(bad_load.has_value());
+            STRATUM_EXPECT_EQ(bad_load.error().code, ErrorCode::ValidationError);
+            STRATUM_EXPECT_EQ(sess.plugin_manager().plugin_count(), 0u);
+            STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+
+            // 2. Load valid SamplePlugin, then reload_plugin with broken-schedule plugin -> rolls back!
+            auto good_load = sess.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+            STRATUM_EXPECT_TRUE(good_load.has_value());
+            STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
+
+            auto bad_reload = sess.reload_plugin("SamplePlugin", bad_so);
+            STRATUM_EXPECT_FALSE(bad_reload.has_value());
+            STRATUM_EXPECT_EQ(bad_reload.error().code, ErrorCode::ValidationError);
+
+            // Verify previous valid SamplePlugin was restored and simulation keeps stepping cleanly!
+            auto restored = sess.plugin_manager().find_plugin("SamplePlugin");
+            STRATUM_EXPECT_TRUE(restored.has_value());
+            if (restored) {
+                STRATUM_EXPECT_EQ(restored->source_path, fs::path(STRATUM_SAMPLE_PLUGIN_PATH));
             }
-            const fs::path bad_so = tmp.path / ("libbad_sched" + std::string(core::os_shared_library_extension()));
-            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
-            std::string comp_out;
-            auto rc = core::os_run_process(compiler, {
-                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                "-I" + inc_dir.string(),
-                bad_cpp.string(),
-                "-o", bad_so.string()
-            }, &comp_out);
-            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
-            if (rc && *rc == 0) {
-                runtime::SimulationSession sess;
-                runtime::SimulationSessionConfig cfg{};
-                cfg.headless_audio = true;
-                cfg.enable_audio = false;
-                STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
 
-                // 1. Direct load_plugin of broken-schedule plugin fails and leaves scheduler clean
-                auto bad_load = sess.load_plugin(bad_so);
-                STRATUM_EXPECT_FALSE(bad_load.has_value());
-                STRATUM_EXPECT_EQ(bad_load.error().code, ErrorCode::ValidationError);
-                STRATUM_EXPECT_EQ(sess.plugin_manager().plugin_count(), 0u);
-                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
-
-                // 2. Load valid SamplePlugin, then reload_plugin with broken-schedule plugin -> rolls back!
-                auto good_load = sess.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
-                STRATUM_EXPECT_TRUE(good_load.has_value());
-                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
-
-                auto bad_reload = sess.reload_plugin("SamplePlugin", bad_so);
-                STRATUM_EXPECT_FALSE(bad_reload.has_value());
-                STRATUM_EXPECT_EQ(bad_reload.error().code, ErrorCode::ValidationError);
-
-                // Verify previous valid SamplePlugin was restored and simulation keeps stepping cleanly!
-                auto restored = sess.plugin_manager().find_plugin("SamplePlugin");
-                STRATUM_EXPECT_TRUE(restored.has_value());
-                if (restored) {
-                    STRATUM_EXPECT_EQ(restored->source_path, fs::path(STRATUM_SAMPLE_PLUGIN_PATH));
-                }
-                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
-
-                sess.shutdown();
-            }
+            sess.shutdown();
         }
     }
-#endif
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
 STRATUM_TEST(rank2_empty_save_and_checkpoint_reset_stateful_plugin) {
-#if !defined(_WIN32)
-    bool under_sanitizer = false;
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-    under_sanitizer = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-    under_sanitizer = true;
-#endif
-#endif
-    if (!under_sanitizer) {
+    {
         TempDir tmp("r2_plugin_reset");
-        const fs::path compiler = !core::os_find_executable("c++").empty()
-            ? core::os_find_executable("c++")
-            : core::os_find_executable("g++");
-        if (!compiler.empty()) {
-            const fs::path plug_cpp = tmp.path / "stateful_reset_plugin.cpp";
-            {
-                std::ofstream ofs(plug_cpp);
-                ofs << R"cpp(
+        const fs::path plug_cpp = tmp.path / "stateful_reset_plugin.cpp";
+        {
+            std::ofstream ofs(plug_cpp);
+            ofs << R"cpp(
 #include "stratum/plugin/plugin_abi.hpp"
 #include <cstdint>
 #include <cstring>
@@ -1009,49 +1115,39 @@ extern "C" STRATUM_PLUGIN_EXPORT const StratumPluginDesc* stratum_plugin_get_des
     return &kDesc;
 }
 )cpp";
+        }
+        const fs::path plug_so = tmp.path / ("libr2_stateful" + std::string(core::os_shared_library_extension()));
+        std::string comp_out;
+        if (compile_test_plugin_shared_lib(plug_cpp, plug_so, tmp.path, comp_out)) {
+            runtime::SimulationSession sess;
+            runtime::SimulationSessionConfig cfg{};
+            cfg.headless_audio = true;
+            cfg.enable_audio = false;
+            STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
+            scene::SceneDocument doc{};
+            doc.name = "Rank2PluginResetScene";
+            STRATUM_EXPECT_TRUE(sess.load_scene_document(doc).has_value());
+            STRATUM_EXPECT_TRUE(sess.load_plugin(plug_so).has_value());
+
+            const uint64_t initial_hash = sess.plugin_manager().compute_plugins_state_hash();
+            auto base_save_res = sess.capture_save_data();
+            STRATUM_EXPECT_TRUE(base_save_res.has_value());
+            scene::SaveGameData empty_plug_save = std::move(*base_save_res);
+            empty_plug_save.plugin_states.clear();
+
+            // Step 5 fixed ticks so plugin state mutates
+            for (int i = 0; i < 5; ++i) {
+                STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
             }
-            const fs::path plug_so = tmp.path / ("libr2_stateful" + std::string(core::os_shared_library_extension()));
-            const fs::path inc_dir = fs::path(STRATUM_SOURCE_DIR) / "include";
-            std::string comp_out;
-            auto rc = core::os_run_process(compiler, {
-                "-std=c++23", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                "-I" + inc_dir.string(),
-                plug_cpp.string(),
-                "-o", plug_so.string()
-            }, &comp_out);
-            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
-            if (rc && *rc == 0) {
-                runtime::SimulationSession sess;
-                runtime::SimulationSessionConfig cfg{};
-                cfg.headless_audio = true;
-                cfg.enable_audio = false;
-                STRATUM_EXPECT_TRUE(sess.init(cfg).has_value());
-                scene::SceneDocument doc{};
-                doc.name = "Rank2PluginResetScene";
-                STRATUM_EXPECT_TRUE(sess.load_scene_document(doc).has_value());
-                STRATUM_EXPECT_TRUE(sess.load_plugin(plug_so).has_value());
+            STRATUM_EXPECT_NE(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
 
-                const uint64_t initial_hash = sess.plugin_manager().compute_plugins_state_hash();
-                auto base_save_res = sess.capture_save_data();
-                STRATUM_EXPECT_TRUE(base_save_res.has_value());
-                scene::SaveGameData empty_plug_save = std::move(*base_save_res);
-                empty_plug_save.plugin_states.clear();
+            // Applying a save with empty plugin_states MUST invoke reset_state() on loaded plugins!
+            STRATUM_EXPECT_TRUE(sess.apply_save_data(empty_plug_save).has_value());
+            STRATUM_EXPECT_EQ(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
 
-                // Step 5 fixed ticks so plugin state mutates
-                for (int i = 0; i < 5; ++i) {
-                    STRATUM_EXPECT_TRUE(sess.step_frame_simulation(1.0f / 60.0f).has_value());
-                }
-                STRATUM_EXPECT_NE(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
-
-                // Applying a save with empty plugin_states MUST invoke reset_state() on loaded plugins!
-                STRATUM_EXPECT_TRUE(sess.apply_save_data(empty_plug_save).has_value());
-                STRATUM_EXPECT_EQ(sess.plugin_manager().compute_plugins_state_hash(), initial_hash);
-
-                sess.shutdown();
-            }
+            sess.shutdown();
         }
     }
-#endif
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Plugin).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

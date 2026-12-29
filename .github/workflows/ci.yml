@@ -48,7 +48,7 @@ jobs:
         run: |
           EXTRA_FLAGS=""
           if [ "${{ matrix.build_type }}" = "Debug" ]; then
-            EXTRA_FLAGS="-DCMAKE_CXX_FLAGS_DEBUG=-O0 -g -ffp-contract=off"
+            EXTRA_FLAGS="-DCMAKE_CXX_FLAGS_DEBUG=-O0 -g1 -ffp-contract=off"
           fi
           cmake -S . -B build-cpu -G Ninja \
             -DCMAKE_CXX_COMPILER="${{ matrix.compiler }}" \
@@ -58,7 +58,7 @@ jobs:
             ${EXTRA_FLAGS:+"$EXTRA_FLAGS"}
 
       - name: Build CPU-only targets
-        run: cmake --build build-cpu -j
+        run: cmake --build build-cpu -j4
 
       - name: Verify CPU-only Aether Citadel and CLI binaries have zero Vulkan/SDL3/GL/EGL deps
         run: |
@@ -78,11 +78,12 @@ jobs:
           STRATUM_VISUAL_DIFF_DIR: build-cpu/visual-diffs-cpu
         run: |
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
+          ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_visual_regression_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_sdk_relocation_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_deploy_verification"
-          ctest --test-dir build-cpu --output-on-failure
+          ctest --test-dir build-cpu --output-on-failure -j1 --timeout 240
 
       - name: Run CPU-only standalone deployment verification gate (Aether Citadel, relocated Software RHI)
         run: |
@@ -115,7 +116,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [ gcc-asan-ubsan, clang-asan-ubsan, gcc-tsan, clang-tsan ]
+        include:
+          - preset: gcc-asan-ubsan
+            cxx: g++
+          - preset: clang-asan-ubsan
+            cxx: clang++
+          - preset: gcc-tsan
+            cxx: g++
+          - preset: clang-tsan
+            cxx: clang++
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -131,24 +140,30 @@ jobs:
           clang++ --version
 
       - name: Configure ${{ matrix.preset }}
+        env:
+          CXX: ${{ matrix.cxx }}
         run: cmake --preset "${{ matrix.preset }}"
 
       - name: Build ${{ matrix.preset }}
-        run: cmake --build --preset "${{ matrix.preset }}" -j
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: cmake --build --preset "${{ matrix.preset }}" -j4
 
       - name: Lower ASLR entropy for Sanitizer compatibility on Linux 6.8+
         run: sudo sysctl -w vm.mmap_rnd_bits=28
 
-      - name: Run ${{ matrix.preset }} tests (includes Aether Citadel completion, bounded soak & visual regression)
+      - name: Run ${{ matrix.preset }} tests (includes unskipped plugin compile+load, Aether Citadel completion, bounded soak & visual regression)
         env:
+          CXX: ${{ matrix.cxx }}
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
         run: |
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
-          ctest --preset "${{ matrix.preset }}"
+          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 240
 
   gpu-vulkan-validation:
     name: GPU Full Suite + Vulkan Validation + Image & Perf Regression (${{ matrix.preset }})
@@ -156,7 +171,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [ gcc-debug, gcc-release, clang-release ]
+        include:
+          - preset: gcc-debug
+            cxx: g++
+          - preset: gcc-release
+            cxx: g++
+          - preset: clang-debug
+            cxx: clang++
+          - preset: clang-release
+            cxx: clang++
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -187,8 +210,8 @@ jobs:
       - name: Build SDL3 from source on cache miss
         if: steps.cache-sdl3.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch release-3.2.16 https://github.com/libsdl-org/SDL.git /tmp/sdl3-src
-          cmake -S /tmp/sdl3-src -B /tmp/sdl3-build -G Ninja \
+          git clone --depth 1 --branch release-3.2.16 https://github.com/libsdl-org/SDL.git sdl3-src
+          cmake -S sdl3-src -B sdl3-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DCMAKE_INSTALL_LIBDIR=lib \
@@ -216,9 +239,9 @@ jobs:
             -DSDL_VULKAN=ON \
             -DSDL_OPENGL=ON \
             -DSDL_OFFSCREEN=ON
-          cmake --build /tmp/sdl3-build -j
-          DESTDIR="$HOME/.local/sdl3-release-3.2.16" cmake --install /tmp/sdl3-build
-          rm -rf /tmp/sdl3-src /tmp/sdl3-build
+          cmake --build sdl3-build -j4
+          DESTDIR="$HOME/.local/sdl3-release-3.2.16" cmake --install sdl3-build
+          rm -rf sdl3-src sdl3-build
 
       - name: Install cached SDL3 into /usr/local
         run: |
@@ -226,19 +249,27 @@ jobs:
           sudo ldconfig
           pkg-config --modversion sdl3
 
-      - name: Inspect headless Vulkan (Lavapipe) runtime
+      - name: Verify headless Vulkan (Lavapipe) ICD and Khronos validation layer
         env:
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-        run: vulkaninfo --summary || true
+        run: |
+          set -o pipefail
+          test -f "$VK_DRIVER_FILES"
+          vulkaninfo --summary | tee /dev/stderr | grep -q "VK_LAYER_KHRONOS_validation"
 
       - name: Configure ${{ matrix.preset }}
+        env:
+          CXX: ${{ matrix.cxx }}
         run: cmake --preset "${{ matrix.preset }}"
 
       - name: Build ${{ matrix.preset }}
-        run: cmake --build --preset "${{ matrix.preset }}" -j
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: cmake --build --preset "${{ matrix.preset }}" -j4
 
       - name: Run full ctest suite with Vulkan validation layers required
         env:
+          CXX: ${{ matrix.cxx }}
           STRATUM_REQUIRE_VK_VALIDATION: "1"
           STRATUM_SOFTWARE_GPU: "1"
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
@@ -248,19 +279,15 @@ jobs:
           STRATUM_SOAK_GPU_FRAMES: ${{ github.event.inputs.soak_gpu_frames }}
           STRATUM_VISUAL_DIFF_DIR: build-${{ matrix.preset }}/visual-diffs-ctest
         run: |
-          if [ "${{ matrix.preset }}" = "clang-release" ]; then
-            export CXX=clang++
-          else
-            export CXX=g++
-          fi
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
-          ctest --preset "${{ matrix.preset }}"
+          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 240
 
       - name: Run standalone deployment verification gate (Aether Citadel, relocated Vulkan + Software)
         env:
@@ -280,7 +307,7 @@ jobs:
             --target all --relocate --smoke-frames 20 --backend software --json
           rm -rf build-${{ matrix.preset }}/deploy-aether build-${{ matrix.preset }}/deploy-aether-cache
 
-      - name: Run CLI visual regression & Vulkan sync-validation gate
+      - name: Run CLI visual regression & Vulkan sync-validation gate (Vulkan + OpenGL + Software)
         env:
           STRATUM_REQUIRE_VK_VALIDATION: "1"
           STRATUM_VK_SYNC_VALIDATION: "1"
@@ -297,6 +324,11 @@ jobs:
             --json build-${{ matrix.preset }}/visual-diffs-vulkan/report.json
           ./build-${{ matrix.preset }}/src/cli/stratum visual-test \
             --manifest tests/golden/manifest.json \
+            --backend opengl \
+            --diff-dir build-${{ matrix.preset }}/visual-diffs-opengl \
+            --json build-${{ matrix.preset }}/visual-diffs-opengl/report.json
+          ./build-${{ matrix.preset }}/src/cli/stratum visual-test \
+            --manifest tests/golden/manifest.json \
             --backend software \
             --diff-dir build-${{ matrix.preset }}/visual-diffs-software \
             --json build-${{ matrix.preset }}/visual-diffs-software/report.json
@@ -309,6 +341,7 @@ jobs:
           path: |
             build-${{ matrix.preset }}/visual-diffs-ctest
             build-${{ matrix.preset }}/visual-diffs-vulkan
+            build-${{ matrix.preset }}/visual-diffs-opengl
             build-${{ matrix.preset }}/visual-diffs-software
           if-no-files-found: ignore
 
@@ -330,9 +363,132 @@ jobs:
             --max-frame-ratio 3.0 \
             --max-mem-ratio 2.0
 
+  gpu-sanitizers:
+    name: GPU Sanitizer (gcc-gpu-asan-ubsan / Mesa Lavapipe)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install GCC, Vulkan (Lavapipe + Validation Layers), Mesa EGL/GL, and glslc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config git ca-certificates \
+            g++ libstdc++-14-dev \
+            libvulkan-dev vulkan-tools vulkan-validationlayers \
+            mesa-vulkan-drivers glslc \
+            libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri libopengl0 \
+            libgl-dev libegl-dev
+          g++ --version
+          glslc --version
+
+      - name: Cache SDL3 (release-3.2.16)
+        id: cache-sdl3-san
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/sdl3-release-3.2.16
+          key: sdl3-ubuntu-24.04-release-3.2.16-v3
+
+      - name: Build SDL3 from source on cache miss
+        if: steps.cache-sdl3-san.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch release-3.2.16 https://github.com/libsdl-org/SDL.git sdl3-src
+          cmake -S sdl3-src -B sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_TESTS=OFF \
+            -DSDL_EXAMPLES=OFF \
+            -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_X11=OFF \
+            -DSDL_WAYLAND=OFF \
+            -DSDL_ALSA=OFF \
+            -DSDL_PULSEAUDIO=OFF \
+            -DSDL_PIPEWIRE=OFF \
+            -DSDL_JACK=OFF \
+            -DSDL_SNDIO=OFF \
+            -DSDL_DBUS=OFF \
+            -DSDL_IBUS=OFF \
+            -DSDL_UDEV=OFF \
+            -DSDL_HIDAPI=OFF \
+            -DSDL_CAMERA=OFF \
+            -DSDL_DIALOG=OFF \
+            -DSDL_TRAY=OFF \
+            -DSDL_GPU=OFF \
+            -DSDL_RENDER=OFF \
+            -DSDL_VULKAN=ON \
+            -DSDL_OPENGL=ON \
+            -DSDL_OFFSCREEN=ON
+          cmake --build sdl3-build -j4
+          DESTDIR="$HOME/.local/sdl3-release-3.2.16" cmake --install sdl3-build
+          rm -rf sdl3-src sdl3-build
+
+      - name: Install cached SDL3 into /usr/local
+        run: |
+          sudo cp -a "$HOME/.local/sdl3-release-3.2.16/usr/local/." /usr/local/
+          sudo ldconfig
+          pkg-config --modversion sdl3
+
+      - name: Verify headless Vulkan (Lavapipe) ICD and driver-only LSan suppressions
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: |
+          set -o pipefail
+          test -f "$VK_DRIVER_FILES"
+          test -f cmake/lsan_gpu.supp
+          if grep -Eiq '^leak:.*(stratum|<unknown)' cmake/lsan_gpu.supp || grep -Eq '^leak:[[:space:]]*\*[[:space:]]*$' cmake/lsan_gpu.supp; then
+            echo "ERROR: cmake/lsan_gpu.supp must NEVER suppress stratum, <unknown module>, or wildcard *!"
+            exit 1
+          fi
+          vulkaninfo --summary | tee /dev/stderr | grep -q "VK_LAYER_KHRONOS_validation"
+
+      - name: Configure gcc-gpu-asan-ubsan
+        env:
+          CXX: g++
+        run: cmake --preset gcc-gpu-asan-ubsan
+
+      - name: Build gcc-gpu-asan-ubsan
+        env:
+          CXX: g++
+        run: cmake --build --preset gcc-gpu-asan-ubsan -j4
+
+      - name: Lower ASLR entropy for Sanitizer compatibility on Linux 6.8+
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Run full GPU/Render/Runtime/Editor/MCP CTest suite under ASan + UBSan + driver-only LSan
+        env:
+          CXX: g++
+          STRATUM_SOFTWARE_GPU: "1"
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1:protect_shadow_gap=0
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/cmake/lsan_gpu.supp:print_suppressions=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
+          STRATUM_SOAK_GPU_FRAMES: ${{ github.event.inputs.soak_gpu_frames }}
+        run: |
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_render"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_runtime"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_mcp_server"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_integration"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_plugin"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_visual_regression_gpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_sdk_relocation"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "aether_citadel_completion"
+          ctest --preset gcc-gpu-asan-ubsan --output-on-failure -j1 --timeout 240
+
   windows-msvc:
-    name: Windows MSVC (CPU-Only Release / WERROR)
+    name: Windows MSVC (${{ matrix.preset }} / W4 WX)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ msvc-cpu-only-debug, msvc-cpu-only-release ]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -342,51 +498,132 @@ jobs:
         with:
           arch: x64
 
-      - name: Verify Ninja and CMake
+      - name: Verify Ninja, CMake, and MSVC compiler
         shell: pwsh
         run: |
           cmake --version
           ninja --version
+          cl.exe
 
-      - name: Configure Windows MSVC CPU-Only Release
+      - name: Configure Windows MSVC (${{ matrix.preset }})
         shell: cmd
-        run: cmake --preset msvc-cpu-only-release
+        run: cmake --preset ${{ matrix.preset }}
 
-      - name: Build Windows MSVC CPU-Only Release
+      - name: Build Windows MSVC (${{ matrix.preset }})
         shell: cmd
-        run: cmake --build --preset msvc-cpu-only-release -j
+        run: cmake --build --preset ${{ matrix.preset }} -j4
 
-      - name: Run Windows MSVC CPU-Only test suite (includes Aether Citadel completion, soak & visual regression)
+      - name: Run Windows MSVC CPU-Only test suite (includes MSVC plugin compile+load, SDK relocation, PE import audit, crash RSS, soak & visual regression)
         shell: cmd
         env:
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
-          STRATUM_VISUAL_DIFF_DIR: build-msvc-cpu-only-release/visual-diffs-windows
+          STRATUM_VISUAL_DIFF_DIR: build-${{ matrix.preset }}/visual-diffs-windows
         run: |
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"aether_citadel_completion" || exit /b 1
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_soak_stability" || exit /b 1
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_visual_regression_cpu" || exit /b 1
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_sdk_relocation_cpu" || exit /b 1
-          ctest --preset msvc-cpu-only-release -N | findstr /C:"test_deploy_verification" || exit /b 1
-          ctest --preset msvc-cpu-only-release || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"aether_citadel_completion" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_visual_regression_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_sdk_relocation_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_deploy_verification" || exit /b 1
+          ctest --preset ${{ matrix.preset }} --output-on-failure -j1 --timeout 240 || exit /b 1
 
-      - name: Run Windows MSVC standalone deployment verification gate (Aether Citadel, relocated Software RHI)
+      - name: Run Windows MSVC standalone deployment verification gate (Aether Citadel, PE import audit & relocated Software RHI)
         shell: cmd
         run: |
-          build-msvc-cpu-only-release\src\cli\stratum.exe build samples\aether_citadel\scenes\level1_courtyard.stscene --out build-msvc-cpu-only-release\deploy-aether-win --cache build-msvc-cpu-only-release\deploy-aether-cache --deploy --target all || exit /b 1
-          build-msvc-cpu-only-release\src\cli\stratum.exe deploy verify build-msvc-cpu-only-release\deploy-aether-win --target all --relocate --smoke-frames 20 --backend software --json
+          build-${{ matrix.preset }}\src\cli\stratum.exe build samples\aether_citadel\scenes\level1_courtyard.stscene --out build-${{ matrix.preset }}\deploy-aether-win --cache build-${{ matrix.preset }}\deploy-aether-cache --deploy --target all || exit /b 1
+          build-${{ matrix.preset }}\src\cli\stratum.exe deploy verify build-${{ matrix.preset }}\deploy-aether-win --target all --relocate --smoke-frames 20 --backend software --json
           set RC=%ERRORLEVEL%
-          rmdir /s /q build-msvc-cpu-only-release\deploy-aether-win build-msvc-cpu-only-release\deploy-aether-cache
+          rmdir /s /q build-${{ matrix.preset }}\deploy-aether-win build-${{ matrix.preset }}\deploy-aether-cache
           exit /b %RC%
 
       - name: Run Windows MSVC visual regression gate (Software RHI)
         shell: cmd
         run: |
-          build-msvc-cpu-only-release\tests\render\test_visual_regression_cpu.exe --manifest tests\golden\manifest.json --diff-dir build-msvc-cpu-only-release\visual-diffs-windows --json build-msvc-cpu-only-release\visual-diffs-windows\report.json
+          build-${{ matrix.preset }}\tests\render\test_visual_regression_cpu.exe --manifest tests\golden\manifest.json --diff-dir build-${{ matrix.preset }}\visual-diffs-windows --json build-${{ matrix.preset }}\visual-diffs-windows\report.json
 
       - name: Upload visual regression diff artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: visual-diffs-windows-msvc
-          path: build-msvc-cpu-only-release/visual-diffs-windows
+          name: visual-diffs-windows-${{ matrix.preset }}
+          path: build-${{ matrix.preset }}/visual-diffs-windows
+          if-no-files-found: ignore
+
+  macos-release:
+    name: macOS Release (Metal ARC + Full Engine / WERROR)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install macOS build dependencies (Ninja, SDL3, glslc/shaderc)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install ninja sdl3 shaderc
+          cmake --version
+          ninja --version
+          clang++ --version
+          glslc --version
+
+      - name: Configure macos-release (STRATUM_ENABLE_METAL=ON, WERROR=ON)
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          cmake --preset macos-release -DCMAKE_PREFIX_PATH="$BREW_PREFIX"
+
+      - name: Build macos-release
+        run: cmake --build --preset macos-release -j4
+
+      - name: Inspect Mach-O linkage and backend capabilities on macOS
+        run: |
+          otool -L build-macos-release/src/cli/stratum
+          ./build-macos-release/src/cli/stratum info --backends --json | tee build-macos-release/backends.json
+
+      - name: Run macOS CTest suite (core OS/RSS, Metal RHI, plugin compile+load, SDK relocation, deploy verify & visual regression)
+        env:
+          STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
+          STRATUM_VISUAL_DIFF_DIR: build-macos-release/visual-diffs-macos
+        run: |
+          ctest --preset macos-release -N | grep -q "test_core"
+          ctest --preset macos-release -N | grep -q "test_crash_reporter"
+          ctest --preset macos-release -N | grep -q "test_rhi_backends_cpu"
+          ctest --preset macos-release -N | grep -q "test_plugin"
+          ctest --preset macos-release -N | grep -q "test_sdk_relocation_cpu"
+          ctest --preset macos-release -N | grep -q "test_deploy_verification"
+          ctest --preset macos-release -N | grep -q "test_visual_regression_cpu"
+          if python3 -c 'import json; d=json.load(open("build-macos-release/backends.json")); raise SystemExit(0 if any(b.get("name")=="vulkan" and b.get("runtime_available") for b in d.get("backends",[])) else 1)'; then
+            ctest --preset macos-release --output-on-failure -j1 --timeout 240
+          else
+            ctest --preset macos-release --output-on-failure -j1 --timeout 240 \
+              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_visual_regression_gpu|test_sdk_relocation|aether_citadel_completion)$'
+            ./build-macos-release/samples/aether_citadel/aether_citadel \
+              --headless --backend software --width 320 --height 180 --sim-ticks 180 \
+              --verify-completion --verify-save-reload --verify-pause-menu --multiplayer-test
+          fi
+
+      - name: Run macOS standalone deployment verification gate (Aether Citadel, Mach-O otool audit & relocated Software RHI)
+        run: |
+          ./build-macos-release/src/cli/stratum build samples/aether_citadel/scenes/level1_courtyard.stscene \
+            --out build-macos-release/deploy-aether-macos \
+            --cache build-macos-release/deploy-aether-cache \
+            --deploy --target all
+          ./build-macos-release/src/cli/stratum deploy verify build-macos-release/deploy-aether-macos \
+            --target all --relocate --smoke-frames 20 --backend software --json
+          rm -rf build-macos-release/deploy-aether-macos build-macos-release/deploy-aether-cache
+
+      - name: Run macOS visual regression gate (Software RHI)
+        run: |
+          ./build-macos-release/src/cli/stratum visual-test \
+            --manifest tests/golden/manifest.json \
+            --backend software \
+            --diff-dir build-macos-release/visual-diffs-macos \
+            --json build-macos-release/visual-diffs-macos/report.json
+
+      - name: Upload visual regression diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs-macos-release
+          path: build-macos-release/visual-diffs-macos
           if-no-files-found: ignore

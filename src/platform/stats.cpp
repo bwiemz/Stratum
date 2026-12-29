@@ -15,11 +15,14 @@
     #endif
     #include <windows.h>
     #include <psapi.h>
+#elif defined(__APPLE__)
+    #include <mach/mach.h>
+    #include <sys/resource.h>
 #endif
 
 namespace stratum::platform {
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
 namespace {
 
 bool parse_kb_line(std::string_view line, std::string_view prefix, uint64_t& out_bytes) noexcept {
@@ -56,6 +59,24 @@ ProcessMemoryStats query_process_memory() {
         stats.rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
         stats.peak_rss_bytes = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
         stats.virtual_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+    }
+    return stats;
+#elif defined(__APPLE__)
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        stats.rss_bytes = static_cast<uint64_t>(info.resident_size);
+        stats.peak_rss_bytes = static_cast<uint64_t>(info.resident_size_max);
+        stats.virtual_bytes = static_cast<uint64_t>(info.virtual_size);
+    }
+    if (stats.rss_bytes == 0u || stats.peak_rss_bytes == 0u) {
+        struct rusage ru{};
+        if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            const uint64_t max_bytes = static_cast<uint64_t>(ru.ru_maxrss);
+            if (stats.peak_rss_bytes == 0u) stats.peak_rss_bytes = max_bytes;
+            if (stats.rss_bytes == 0u) stats.rss_bytes = max_bytes;
+        }
     }
     return stats;
 #else
