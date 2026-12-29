@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::runtime {
@@ -53,14 +54,19 @@ struct WorldStreamerStats {
     uint32_t loading_cells = 0u;
     uint32_t hlod_cells = 0u;
     uint32_t unloaded_cells = 0u;
+    uint32_t failed_cells = 0u;
+    uint32_t retired_jobs_in_flight = 0u;
     uint32_t active_owned_entities = 0u;
     uint32_t commits_last_update = 0u;
     uint64_t total_loads_dispatched = 0u;
+    uint64_t total_loads_cancelled = 0u;
     uint64_t total_cells_committed = 0u;
     uint64_t total_cells_unloaded = 0u;
     uint64_t total_hlod_swaps = 0u;
     uint64_t total_migrations = 0u;
     uint64_t total_failed_loads = 0u;
+    uint64_t total_corrupt_recoveries = 0u;
+    uint64_t total_asset_dedup_hits = 0u;
     uint64_t evicted_meshes = 0u;
     uint64_t evicted_textures = 0u;
     uint64_t evicted_bytes = 0u;
@@ -73,6 +79,15 @@ struct WorldStreamerConfig {
     bool deterministic_sync = false;
     // Override `manifest.grid.max_commits_per_frame` when > 0.
     uint32_t max_commits_per_frame_override = 0u;
+    // Backpressure cap on still-running cancelled (retired) jobs before deferring new dispatches.
+    // 0 = auto (max(16, 2 * max_async_loads_in_flight) or 32 when unlimited).
+    uint32_t max_retired_jobs_backpressure = 0u;
+    // Optional automatic retry cooldown (in update frames) for failed cells (including forced cells).
+    // 0 = latch until cell exits unload_radius_m or retry_failed_cells() is called explicitly.
+    uint32_t failed_retry_cooldown_frames = 0u;
+    // Optional consecutive frames outside unload_radius_m required before unloading a loaded cell.
+    // 0 = unload immediately once past unload_radius_m (relying on load/unload radius hysteresis).
+    uint32_t unload_cooldown_frames = 0u;
 };
 
 // Pure-CPU asynchronous spatial world streamer (ZERO SDL3/Vulkan dependencies).
@@ -171,15 +186,19 @@ public:
     // Enforces configured AssetRegistry residency budgets using active `world_` references.
     assets::ResidencyEnforceResult enforce_residency_budget();
 
-    // Inspection APIs
+    // Inspection & fault-recovery APIs
     [[nodiscard]] CellStreamState cell_state(scene::GridCoord coord) const noexcept;
     [[nodiscard]] ecs::Entity cell_hlod_entity(scene::GridCoord coord) const noexcept;
     [[nodiscard]] std::vector<ecs::Entity> cell_entities(scene::GridCoord coord) const;
     [[nodiscard]] std::vector<scene::GridCoord> loaded_cell_coords() const;
     [[nodiscard]] bool entity_owning_cell(ecs::Entity entity, scene::GridCoord& out_coord) const noexcept;
     [[nodiscard]] uint32_t pending_job_count() const noexcept;
+    [[nodiscard]] uint32_t retired_job_count() const noexcept;
     [[nodiscard]] WorldStreamerStats stats() const noexcept;
     [[nodiscard]] std::string last_error() const { return last_error_; }
+    [[nodiscard]] std::optional<std::string> cell_error(scene::GridCoord coord) const;
+    void retry_failed_cells() noexcept;
+    bool retry_failed_cell(scene::GridCoord coord) noexcept;
 
     // Rank 19 Save-Game restoration (Rank 3 transactional): pre-stages and validates EVERY cell
     // referenced in `loaded_cells` with zero live mutation before committing cell transitions,
@@ -204,28 +223,43 @@ public:
 private:
     struct AsyncCellPayload;
     struct PendingJob;
+    struct AssetDecodeCache;
+    struct AssetDbSnapshot;
+    struct ResidentSnapshot;
 
     struct CellRuntime {
         scene::WorldCellDesc desc{};
         CellStreamState state = CellStreamState::Unloaded;
         uint64_t active_generation = 0u;
+        uint64_t ready_generation = 0u;
         ecs::Entity hlod_entity = ecs::Entity::null();
         std::vector<ecs::Entity> owned_entities;
         std::shared_ptr<PendingJob> inflight_job;
         std::shared_ptr<AsyncCellPayload> ready_payload;
         float last_distance = 1e30f;
+        uint32_t outside_unload_frames = 0u;
+        uint64_t failed_frame = 0ULL;
+        uint32_t fail_count = 0u;
         bool load_failed = false;
+        bool ever_failed = false;
+        std::string last_error_msg;
     };
 
     [[nodiscard]] static Result<AsyncCellPayload> load_cell_payload_from_disk(
         const std::filesystem::path& abs_scene_path,
         const std::filesystem::path& cell_base_dir,
-        const std::atomic<bool>* cancel_flag);
+        const std::atomic<bool>* cancel_flag,
+        const ResidentSnapshot* resident_snapshot = nullptr,
+        const AssetDbSnapshot* asset_db_snapshot = nullptr,
+        AssetDecodeCache* decode_cache = nullptr);
 
     void migrate_moving_entities();
     [[nodiscard]] bool is_cell_volume_forced(const scene::WorldCellDesc& cell) const noexcept;
     [[nodiscard]] float compute_cell_effective_distance(scene::GridCoord coord) const noexcept;
-    void dispatch_cell_load(CellRuntime& cell);
+    [[nodiscard]] bool has_live_hlod(CellRuntime& cell) noexcept;
+    void refresh_asset_db_snapshot();
+    void dispatch_cell_load(CellRuntime& cell,
+                            const std::shared_ptr<const ResidentSnapshot>& resident_snap);
     void cancel_cell_job(CellRuntime& cell) noexcept;
     [[nodiscard]] Status commit_cell_payload(CellRuntime& cell,
                                              AsyncCellPayload& payload,
@@ -241,10 +275,15 @@ private:
                            float priority,
                            float distance,
                            bool visible) noexcept;
+    void demote_cell_assets_on_unload(const CellRuntime& cell,
+                                      uint64_t frame,
+                                      float priority,
+                                      float distance) noexcept;
     void ensure_hlod_proxy(CellRuntime& cell);
     void destroy_hlod_proxy(CellRuntime& cell) noexcept;
     void collect_subtree_entities(ecs::Entity root, std::vector<ecs::Entity>& out) const;
     void destroy_entity_fully(ecs::Entity e) noexcept;
+    void remove_owned_entity_swap_pop(CellRuntime& cell, ecs::Entity e) noexcept;
     void recompute_state_counts() noexcept;
     [[nodiscard]] Status update_impl(std::optional<uint64_t> explicit_frame);
 
@@ -265,10 +304,17 @@ private:
     std::vector<scene::StreamingVolume> dynamic_volumes_;
     std::unordered_map<scene::GridCoord, CellRuntime, scene::GridCoordHash> cells_;
     std::vector<scene::GridCoord> sorted_coords_;
+    std::unordered_set<scene::GridCoord, scene::GridCoordHash> busy_cells_;
+    scene::GridCoord grid_min_coord_{0, 0};
+    scene::GridCoord grid_max_coord_{0, 0};
     std::unordered_map<uint64_t, scene::GridCoord> entity_owner_cell_;
     std::unordered_map<scene::EntityId, ecs::Entity> live_by_persistent_id_;
     // Keeps cancelled jobs alive until finished or shutdown() waits on them (TSan safety).
     std::vector<std::shared_ptr<PendingJob>> retired_jobs_;
+    std::shared_ptr<AssetDecodeCache> decode_cache_;
+    std::shared_ptr<const AssetDbSnapshot> asset_db_snapshot_;
+    size_t asset_db_snapshot_count_ = 0u;
+    const assets::AssetDatabase* asset_db_snapshot_ptr_ = nullptr;
 
     uint64_t next_generation_ = 1u;
     uint64_t update_frame_ = 0ULL;

@@ -61,6 +61,7 @@ struct RuntimeConfig {
     bool enable_volumetric_clouds = false;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
     uint32_t shadow_map_size = 256;
     float exposure = 1.0f;
     uint32_t software_render_interval = 1u;
@@ -434,6 +435,7 @@ struct RuntimeConfig {
     bool enable_volumetric_clouds = false;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
     uint32_t software_render_interval = 1u;

@@ -282,4 +282,103 @@ private:
 [[nodiscard]] std::string format_soak_report_json(const SoakReport& report, int indent = 2);
 [[nodiscard]] Status write_soak_report_json(const std::filesystem::path& path, const SoakReport& report);
 
+// ============================================================================
+// Large-World Streaming & Async Asset Loading Stress Mode (Rank 7 P1)
+// ============================================================================
+
+struct StreamingStressConfig {
+    std::filesystem::path work_dir; // Optional parent dir for temp world; cleaned up on exit
+    std::string backend_name = "software";
+
+    uint32_t grid_dim = 8u;                 // NxN procedural cells (default 8x8 = 64 cells)
+    float cell_size_m = 32.0f;
+    float load_radius_m = 20.0f;
+    float unload_radius_m = 32.0f;
+    float hlod_radius_m = 96.0f;
+    float hlod_unload_radius_m = 112.0f;
+    uint32_t max_commits_per_frame = 2u;
+    uint32_t max_async_loads_in_flight = 6u;
+    uint32_t frames = 200u;
+    uint32_t teleports = 12u;
+    uint32_t zigzag_frames = 30u;
+    uint32_t budget_mb = 10u;               // Hard CPU+GPU residency budget in MiB (0 = unlimited)
+    uint32_t mesh_grid_res = 72u;           // ~246 KiB unique mesh per cell
+    uint32_t texture_dim = 256u;            // 256x256 RGBA8 = 256 KiB unique texture per cell
+    uint32_t worker_threads = 4u;
+    bool inject_corrupt_cell = true;
+    bool deterministic_sync = false;
+};
+
+struct StreamingStressWorldInfo {
+    std::filesystem::path root_dir;
+    std::filesystem::path manifest_path;
+    std::filesystem::path base_scene_path;
+    scene::GridCoord corrupt_target_coord{0, 0};
+    std::filesystem::path corrupt_target_path;
+    scene::SceneDocument corrupt_target_valid_doc{};
+    uint32_t total_cells = 0u;
+    uint64_t total_dataset_bytes = 0ULL;
+};
+
+struct StreamingStressReport {
+    std::string backend = "software";
+    uint32_t grid_dim = 0u;
+    uint32_t total_cells = 0u;
+    uint32_t frames = 0u;
+    uint32_t teleports = 0u;
+    uint32_t budget_mb = 0u;
+    uint64_t total_dataset_bytes = 0ULL;
+
+    uint64_t cells_loaded = 0ULL;
+    uint64_t cells_unloaded = 0ULL;
+    uint64_t loads_dispatched = 0ULL;
+    uint64_t cancellations = 0ULL;
+    uint64_t hlod_swaps = 0ULL;
+    uint64_t failed_loads = 0ULL;
+    uint64_t corrupt_cell_recoveries = 0ULL;
+    uint64_t asset_dedup_hits = 0ULL;
+
+    uint64_t peak_cpu_residency_bytes = 0ULL;
+    uint64_t peak_gpu_residency_bytes = 0ULL;
+    uint64_t final_cpu_residency_bytes = 0ULL;
+    uint64_t final_gpu_residency_bytes = 0ULL;
+    uint64_t peak_vram_delta_bytes = 0ULL;
+    uint64_t evictions_total = 0ULL;
+    uint64_t reloads_total = 0ULL;
+    uint64_t thrash_warnings = 0ULL;
+    uint64_t budget_overrun_frames = 0ULL;
+
+    double avg_frame_ms = 0.0;
+    double p50_frame_ms = 0.0;
+    double p95_frame_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double max_frame_ms = 0.0;
+
+    uint64_t leaked_bytes_after_teardown = 0ULL;
+    bool passed = false;
+    std::vector<std::string> violations;
+};
+
+// Generates a self-contained NxN procedural streamed world on disk (unique per-cell meshes & textures,
+// shared cross-cell mesh for async dedup, HLOD proxies, and atomic .stpartition manifest).
+[[nodiscard]] Result<StreamingStressWorldInfo> generate_streaming_stress_world(
+    const std::filesystem::path& out_dir,
+    const StreamingStressConfig& config);
+
+// Evaluates frame-time percentiles and invariant gates for a completed StreamingStressReport.
+void finalize_streaming_stress_report(StreamingStressReport& report,
+                                      const StreamingStressConfig& config,
+                                      std::span<const double> frame_times_ms,
+                                      uint64_t leaked_bytes_after_teardown);
+
+// Executes a full pure-CPU large-world streaming stress run (teleports, zigzag hysteresis,
+// tight residency eviction, corrupt-cell injection & hot-repair recovery, and leak teardown check).
+[[nodiscard]] Result<StreamingStressReport> run_cpu_streaming_stress(
+    const StreamingStressConfig& config);
+
+[[nodiscard]] scene::JsonValue streaming_stress_report_to_json(const StreamingStressReport& report);
+[[nodiscard]] std::string format_streaming_stress_report_json(const StreamingStressReport& report, int indent = 2);
+[[nodiscard]] Status write_streaming_stress_report_json(const std::filesystem::path& path,
+                                                        const StreamingStressReport& report);
+
 } // namespace stratum::test

@@ -8,9 +8,11 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +35,19 @@ enum class AsyncLoadState : uint8_t {
     Pending = 1,
     Ready = 2,
     Failed = 3,
+    Cancelled = 4,
+};
+
+struct AsyncLoadStats {
+    uint64_t total_dispatched = 0ULL;
+    uint64_t total_completed = 0ULL;
+    uint64_t total_failed = 0ULL;
+    uint64_t total_cancelled = 0ULL;
+    uint64_t total_dedup_hits = 0ULL;
+    uint32_t in_flight_workers = 0u;
+    uint32_t queued_dispatches = 0u;
+    uint32_t ready_to_commit = 0u;
+    uint32_t retained_records = 0u;
 };
 
 struct EvictionReport {
@@ -71,8 +86,9 @@ public:
         const std::filesystem::path& base_dir = {}) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_mesh_ids() const;
 
-    [[nodiscard]] size_t mesh_count() const noexcept { return entries_.size(); }
-    [[nodiscard]] uint64_t tracked_bytes() const noexcept { return total_tracked_bytes_; }
+    [[nodiscard]] size_t mesh_count() const noexcept;
+    [[nodiscard]] uint64_t tracked_bytes() const noexcept;
+    [[nodiscard]] std::unordered_set<std::string> resident_mesh_uris() const;
 
     bool unload_mesh(uint64_t id) noexcept;
     void retain_mesh(uint64_t id) noexcept;
@@ -95,7 +111,8 @@ public:
         const std::filesystem::path& base_dir = {},
         bool srgb = true) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_texture_ids() const;
-    [[nodiscard]] size_t texture_count() const noexcept { return tex_entries_.size(); }
+    [[nodiscard]] size_t texture_count() const noexcept;
+    [[nodiscard]] std::unordered_set<std::string> resident_texture_keys() const;
 
     bool unload_texture(uint64_t id) noexcept;
     void retain_texture(uint64_t id) noexcept;
@@ -104,6 +121,7 @@ public:
 
     // Asynchronous JobSystem-backed loading (disk I/O + CPU decode on worker threads;
     // main-thread commit via pump_async_loads() / wait_async_loads()).
+    // Safe for concurrent calls across multiple threads (subscriber ref-counted URI dedup).
     [[nodiscard]] AsyncLoadHandle load_mesh_async(core::JobSystem& jobs,
                                                   std::string_view uri,
                                                   const std::filesystem::path& base_dir = {});
@@ -111,11 +129,17 @@ public:
                                                      std::string_view uri,
                                                      const std::filesystem::path& base_dir = {},
                                                      bool srgb = true);
-    uint32_t pump_async_loads();
+    // Cancels a pending async request handle. If other live handles share the same
+    // deduplicated in-flight asset URI, only this handle is cancelled; once the final
+    // subscriber cancels, the underlying worker job is cancelled immediately.
+    bool cancel_async_load(AsyncLoadHandle handle) noexcept;
+    uint32_t pump_async_loads(uint32_t max_commits = UINT32_MAX,
+                              core::JobSystem* fallback_jobs = nullptr);
     void wait_async_loads(core::JobSystem& jobs);
     [[nodiscard]] AsyncLoadState async_state(AsyncLoadHandle handle) const noexcept;
     [[nodiscard]] Result<uint64_t> async_result(AsyncLoadHandle handle) const;
     [[nodiscard]] size_t pending_async_count() const noexcept;
+    [[nodiscard]] AsyncLoadStats async_stats() const noexcept;
 
     // Evicts all unreferenced, unpinned meshes & textures not present in `keep_*_ids` and with ref_count == 0.
     EvictionReport evict_unused(const std::unordered_set<uint64_t>& keep_mesh_ids,
@@ -134,6 +158,11 @@ public:
                      float distance = 0.0f,
                      bool visible = true,
                      std::optional<AssetKind> kind = std::nullopt);
+    void demote_asset_on_unload(uint64_t id,
+                                uint64_t frame,
+                                float priority = 0.1f,
+                                float distance = 1e4f,
+                                std::optional<AssetKind> kind = std::nullopt);
     void set_asset_gpu_bytes(uint64_t id, AssetKind kind, uint64_t gpu_bytes);
 
     [[nodiscard]] ResidencyEnforceResult enforce_residency_budget(
@@ -181,6 +210,7 @@ private:
     void dispatch_queued_async_loads(core::JobSystem* fallback_jobs = nullptr);
     void drain_async_state() noexcept;
 
+    mutable std::mutex registry_mutex_;
     const AssetDatabase* asset_db_ = nullptr;
     std::unordered_map<uint64_t, AssetEntry> entries_;
     std::unordered_map<std::string, uint64_t> uri_to_id_;

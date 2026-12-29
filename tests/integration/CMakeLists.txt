@@ -52,6 +52,28 @@ add_dependencies(test_soak_gpu stratum_cli)
 
 add_test(NAME test_soak_gpu COMMAND test_soak_gpu)
 
+add_executable(test_streaming_stress_gpu
+    test_streaming_stress_gpu.cpp
+)
+
+target_compile_features(test_streaming_stress_gpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_streaming_stress_gpu
+    PRIVATE
+        stratum_runtime
+)
+
+target_compile_definitions(test_streaming_stress_gpu
+    PRIVATE
+        STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_dependencies(test_streaming_stress_gpu stratum_cli)
+
+add_test(NAME test_streaming_stress_gpu COMMAND test_streaming_stress_gpu)
+
 add_executable(test_sdk_relocation
     test_sdk_relocation.cpp
 )

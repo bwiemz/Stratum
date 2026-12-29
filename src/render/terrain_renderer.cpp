@@ -61,16 +61,10 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
     const auto& vk = ctx_->vk();
     VkDevice dev = ctx_->device();
 
-    // Descriptor pool supporting up to 128 simultaneous terrains * 2 frames in flight (plus set recycling)
-    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256u};
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 256u;
-    dpci.poolSizeCount = 1u;
-    dpci.pPoolSizes = &pool_size;
-    if (vk.create_descriptor_pool(dev, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
+    // Expandable descriptor pools (256 UBO sets per chunk + recycled free list)
+    if (auto pst = allocate_descriptor_pool_chunk(); !pst) {
         shutdown();
-        return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer vkCreateDescriptorPool failed"));
+        return pst;
     }
 
     // Set 2 layout: TerrainUBO (binding 0, vertex + fragment)
@@ -446,36 +440,75 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
     return {};
 }
 
-void TerrainRenderer::destroy_terrain_entry(TerrainEntityGpu& entry) noexcept {
+Status TerrainRenderer::allocate_descriptor_pool_chunk() {
+    if (!ctx_ || !ctx_->is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "TerrainRenderer context not initialized"));
+    }
+    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256u};
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 256u;
+    dpci.poolSizeCount = 1u;
+    dpci.pPoolSizes = &pool_size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (ctx_->vk().create_descriptor_pool(ctx_->device(), &dpci, nullptr, &pool) != VK_SUCCESS) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer vkCreateDescriptorPool failed"));
+    }
+    desc_pools_.push_back(pool);
+    return {};
+}
+
+void TerrainRenderer::destroy_slot_buffers(SlotMeshBuffers& sb) noexcept {
     if (ctx_ && ctx_->is_initialized()) {
-        for (SlotMeshBuffers& sb : entry.slots) {
-            ctx_->destroy_buffer(sb.vtx_buf);
-            ctx_->destroy_buffer(sb.idx_buf);
-            ctx_->destroy_buffer(sb.ubo_buf);
-            if (sb.ubo_set != VK_NULL_HANDLE) {
-                free_ubo_sets_.push_back(sb.ubo_set);
-                sb.ubo_set = VK_NULL_HANDLE;
-            }
-            sb.vtx_capacity = 0u;
-            sb.idx_capacity = 0u;
-            sb.index_count = 0u;
-            sb.uploaded_hash = 0u;
+        ctx_->destroy_buffer(sb.vtx_buf);
+        ctx_->destroy_buffer(sb.idx_buf);
+        ctx_->destroy_buffer(sb.ubo_buf);
+        if (sb.ubo_set != VK_NULL_HANDLE) {
+            free_ubo_sets_.push_back(sb.ubo_set);
+            sb.ubo_set = VK_NULL_HANDLE;
         }
+    }
+    sb.vtx_capacity = 0u;
+    sb.idx_capacity = 0u;
+    sb.index_count = 0u;
+    sb.uploaded_hash = 0u;
+}
+
+void TerrainRenderer::destroy_terrain_entry(TerrainEntityGpu& entry) noexcept {
+    for (SlotMeshBuffers& sb : entry.slots) {
+        destroy_slot_buffers(sb);
     }
     entry.quadtree.clear();
     terrain::detail::TerrainVector<terrain::TerrainVertex>().swap(entry.merged_verts);
     terrain::detail::TerrainVector<uint32_t>().swap(entry.merged_indices);
 }
 
+void TerrainRenderer::flush_deferred_destroys(bool force_all) noexcept {
+    if (deferred_destroys_.empty()) return;
+    std::vector<DeferredTerrainDestroy> keep;
+    keep.reserve(deferred_destroys_.size());
+    for (DeferredTerrainDestroy& dd : deferred_destroys_) {
+        if (force_all || frame_counter_ >= dd.retire_at_frame) {
+            for (SlotMeshBuffers& sb : dd.slots) {
+                destroy_slot_buffers(sb);
+            }
+        } else {
+            keep.push_back(std::move(dd));
+        }
+    }
+    deferred_destroys_ = std::move(keep);
+}
+
 void TerrainRenderer::reset_terrains() noexcept {
     if (ctx_ && ctx_->is_initialized() && ctx_->vk().device_wait_idle) {
         ctx_->vk().device_wait_idle(ctx_->device());
     }
+    flush_deferred_destroys(true);
     for (auto& [_, entry] : terrains_) {
         destroy_terrain_entry(entry);
     }
     terrains_.clear();
-    // Keep free_ubo_sets_ intact so previously allocated sets are recycled without exhausting desc_pool_.
+    // Keep free_ubo_sets_ intact so previously allocated sets are recycled without exhausting desc_pools_.
     chunk_scratch_.clear();
     gpu_stats_ = TerrainGpuStats{};
 }
@@ -484,10 +517,12 @@ void TerrainRenderer::shutdown() noexcept {
     if (ctx_ && ctx_->is_initialized() && ctx_->vk().device_wait_idle) {
         ctx_->vk().device_wait_idle(ctx_->device());
     }
+    flush_deferred_destroys(true);
     for (auto& [_, entry] : terrains_) {
         destroy_terrain_entry(entry);
     }
     terrains_.clear();
+    deferred_destroys_.clear();
     free_ubo_sets_.clear();
     chunk_scratch_.clear();
 
@@ -519,13 +554,16 @@ void TerrainRenderer::shutdown() noexcept {
             vk.destroy_descriptor_set_layout(dev, terrain_ubo_set_layout_, nullptr);
             terrain_ubo_set_layout_ = VK_NULL_HANDLE;
         }
-        if (desc_pool_) {
-            vk.destroy_descriptor_pool(dev, desc_pool_, nullptr);
-            desc_pool_ = VK_NULL_HANDLE;
+        for (VkDescriptorPool pool : desc_pools_) {
+            if (pool != VK_NULL_HANDLE) {
+                vk.destroy_descriptor_pool(dev, pool, nullptr);
+            }
         }
+        desc_pools_.clear();
     }
     ctx_ = nullptr;
     gpu_stats_ = TerrainGpuStats{};
+    frame_counter_ = 0ULL;
     initialized_ = false;
 }
 
@@ -551,12 +589,25 @@ Status TerrainRenderer::ensure_slot_buffers(SlotMeshBuffers& sb,
             sb.ubo_set = free_ubo_sets_.back();
             free_ubo_sets_.pop_back();
         } else {
+            if (desc_pools_.empty()) {
+                if (auto pst = allocate_descriptor_pool_chunk(); !pst) {
+                    return pst;
+                }
+            }
             VkDescriptorSetAllocateInfo dsai{};
             dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            dsai.descriptorPool = desc_pool_;
+            dsai.descriptorPool = desc_pools_.back();
             dsai.descriptorSetCount = 1u;
             dsai.pSetLayouts = &terrain_ubo_set_layout_;
-            if (vk.allocate_descriptor_sets(dev, &dsai, &sb.ubo_set) != VK_SUCCESS) {
+            VkResult ares = vk.allocate_descriptor_sets(dev, &dsai, &sb.ubo_set);
+            if (ares == VK_ERROR_OUT_OF_POOL_MEMORY || ares == VK_ERROR_FRAGMENTED_POOL) {
+                if (auto pst = allocate_descriptor_pool_chunk(); !pst) {
+                    return pst;
+                }
+                dsai.descriptorPool = desc_pools_.back();
+                ares = vk.allocate_descriptor_sets(dev, &dsai, &sb.ubo_set);
+            }
+            if (ares != VK_SUCCESS) {
                 return std::unexpected(make_error(ErrorCode::VulkanError, "TerrainRenderer allocate descriptor set failed"));
             }
         }
@@ -612,6 +663,8 @@ Status TerrainRenderer::prepare_frame(
     const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot) {
     if (!initialized_) return {};
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
+    ++frame_counter_;
+    flush_deferred_destroys(false);
 
     for (auto& [_, entry] : terrains_) {
         entry.alive_this_frame = false;
@@ -770,23 +823,23 @@ Status TerrainRenderer::prepare_frame(
 
     if (!first_err) return first_err;
 
-    // Destroy GPU resources for any removed terrain entities (wait idle only when actually removing)
-    bool any_dead = false;
-    for (const auto& [_, entry] : terrains_) {
-        if (!entry.alive_this_frame) {
-            any_dead = true;
-            break;
-        }
-    }
-    if (any_dead) {
-        ctx_->vk().device_wait_idle(ctx_->device());
-        for (auto it = terrains_.begin(); it != terrains_.end();) {
-            if (!it->second.alive_this_frame) {
-                destroy_terrain_entry(it->second);
-                it = terrains_.erase(it);
-            } else {
-                ++it;
+    // Fence-deferred destruction of removed terrain entities across kMaxFramesInFlight
+    // (eliminates mid-frame vkDeviceWaitIdle stalls during terrain cell streaming!)
+    for (auto it = terrains_.begin(); it != terrains_.end();) {
+        if (!it->second.alive_this_frame) {
+            DeferredTerrainDestroy dd{};
+            dd.slots = it->second.slots;
+            dd.retire_at_frame = frame_counter_ + static_cast<uint64_t>(kMaxFramesInFlight);
+            for (SlotMeshBuffers& sb : it->second.slots) {
+                sb = SlotMeshBuffers{};
             }
+            it->second.quadtree.clear();
+            terrain::detail::TerrainVector<terrain::TerrainVertex>().swap(it->second.merged_verts);
+            terrain::detail::TerrainVector<uint32_t>().swap(it->second.merged_indices);
+            deferred_destroys_.push_back(std::move(dd));
+            it = terrains_.erase(it);
+        } else {
+            ++it;
         }
     }
 

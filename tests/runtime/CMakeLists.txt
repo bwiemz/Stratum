@@ -58,6 +58,26 @@ target_compile_definitions(test_soak_stability
 
 add_test(NAME test_soak_stability COMMAND test_soak_stability)
 
+add_executable(test_streaming_stress_cpu
+    test_streaming_stress_cpu.cpp
+)
+
+target_compile_features(test_streaming_stress_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_streaming_stress_cpu
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_mcp_core
+)
+
+target_compile_definitions(test_streaming_stress_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+)
+
+add_test(NAME test_streaming_stress_cpu COMMAND test_streaming_stress_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_runtime
         test_runtime.cpp

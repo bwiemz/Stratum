@@ -2,7 +2,9 @@
 
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
+#include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/log.hpp"
+#include "stratum/core/memory.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -13,8 +15,10 @@
 #include <bit>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -31,17 +35,73 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
-bool is_file_based_uri(std::string_view uri) noexcept {
+bool is_preloadable_uri(std::string_view uri) noexcept {
     if (uri.empty()) return false;
     if (uri.starts_with("proc://") || uri.starts_with("tex://") ||
-        uri.starts_with("audio://") || uri.starts_with("asset://")) {
+        uri.starts_with("audio://")) {
         return false;
+    }
+    if (uri.starts_with("asset://")) {
+        return true;
     }
     if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {
         return uri.substr(0, scheme) == "file";
     }
     return true;
 }
+
+uint64_t compute_mesh_payload_bytes(const assets::MeshData& m) noexcept {
+    return static_cast<uint64_t>(m.vertices.size()) * sizeof(assets::PackedVertex) +
+           static_cast<uint64_t>(m.indices.size()) * sizeof(uint32_t);
+}
+
+struct TrackedMeshData {
+    assets::MeshData data{};
+    uint64_t tracked_bytes = 0ULL;
+
+    explicit TrackedMeshData(assets::MeshData&& m) : data(std::move(m)) {
+        tracked_bytes = compute_mesh_payload_bytes(data);
+        if (tracked_bytes > 0ULL) {
+            MemoryTracker::record_alloc(MemoryTag::Assets, tracked_bytes);
+        }
+    }
+    ~TrackedMeshData() noexcept {
+        release();
+    }
+    TrackedMeshData(const TrackedMeshData&) = delete;
+    TrackedMeshData& operator=(const TrackedMeshData&) = delete;
+
+    void release() noexcept {
+        if (tracked_bytes > 0ULL) {
+            MemoryTracker::record_free(MemoryTag::Assets, tracked_bytes);
+            tracked_bytes = 0ULL;
+        }
+    }
+};
+
+struct TrackedTextureData {
+    assets::TextureData data{};
+    uint64_t tracked_bytes = 0ULL;
+
+    explicit TrackedTextureData(assets::TextureData&& t) : data(std::move(t)) {
+        tracked_bytes = data.cpu_byte_size();
+        if (tracked_bytes > 0ULL) {
+            MemoryTracker::record_alloc(MemoryTag::Assets, tracked_bytes);
+        }
+    }
+    ~TrackedTextureData() noexcept {
+        release();
+    }
+    TrackedTextureData(const TrackedTextureData&) = delete;
+    TrackedTextureData& operator=(const TrackedTextureData&) = delete;
+
+    void release() noexcept {
+        if (tracked_bytes > 0ULL) {
+            MemoryTracker::record_free(MemoryTag::Assets, tracked_bytes);
+            tracked_bytes = 0ULL;
+        }
+    }
+};
 
 std::filesystem::path resolve_file_uri(std::string_view uri, const std::filesystem::path& base_dir) {
     std::string_view raw = uri;
@@ -65,7 +125,8 @@ std::string canonicalize_file_uri(std::string_view uri, const std::filesystem::p
     return resolved.lexically_normal().generic_string();
 }
 
-Result<assets::MeshData> preload_mesh_off_thread(const std::filesystem::path& path) {
+Result<assets::MeshData> preload_mesh_off_thread(const std::filesystem::path& path,
+                                                 float mesh_scale = 1.0f) {
     const std::string ext = to_lower_ascii(path.extension().string());
     Result<assets::MeshData> res = std::unexpected(
         make_error(ErrorCode::Unsupported, "Unsupported mesh extension: " + path.string()));
@@ -77,12 +138,22 @@ Result<assets::MeshData> preload_mesh_off_thread(const std::filesystem::path& pa
         res = assets::load_gltf(path);
     }
     if (res) {
+        if (std::isfinite(mesh_scale) && mesh_scale > 0.0f && std::abs(mesh_scale - 1.0f) > 1e-6f) {
+            for (assets::PackedVertex& v : res->vertices) {
+                v.pos[0] *= mesh_scale;
+                v.pos[1] *= mesh_scale;
+                v.pos[2] *= mesh_scale;
+            }
+        }
         assets::compute_mesh_bounds(*res);
     }
     return res;
 }
 
-Result<assets::TextureData> preload_texture_off_thread(const std::filesystem::path& path, bool srgb) {
+Result<assets::TextureData> preload_texture_off_thread(
+    const std::filesystem::path& path,
+    bool srgb,
+    const assets::TextureImportSettings* meta_settings = nullptr) {
     const std::string ext = to_lower_ascii(path.extension().string());
     Result<assets::TextureData> res = std::unexpected(
         make_error(ErrorCode::Unsupported, "Unsupported texture extension: " + path.string()));
@@ -96,6 +167,14 @@ Result<assets::TextureData> preload_texture_off_thread(const std::filesystem::pa
         res = assets::load_tga(path, srgb);
     }
     if (res) {
+        if (ext != ".sttex" && meta_settings &&
+            (meta_settings->compression != assets::TextureCompression::None ||
+             meta_settings->flip_y || meta_settings->max_size > 0u)) {
+            assets::TextureImportSettings eff = *meta_settings;
+            eff.srgb = (eff.compression == assets::TextureCompression::BC5) ? false : srgb;
+            res = assets::compress_texture_mipchain(*res, eff);
+            if (!res) return res;
+        }
         res->srgb = (res->format == assets::TextureFormat::BC5) ? false : srgb;
         if (res->mip_levels == 0u) {
             res->mip_levels = assets::compute_mip_levels(res->width, res->height);
@@ -113,15 +192,79 @@ bool point_in_aabb_3d(Vec3 p, const AABB& b) noexcept {
 
 } // namespace
 
+struct WorldStreamer::ResidentSnapshot {
+    std::unordered_set<std::string> mesh_uris;
+    std::unordered_set<std::string> tex_keys;
+};
+
+struct WorldStreamer::AssetDbSnapshot {
+    struct Entry {
+        std::filesystem::path abs_path;
+        assets::AssetType type = assets::AssetType::Unknown;
+        float mesh_scale = 1.0f;
+        assets::TextureImportSettings tex_settings{};
+    };
+    std::unordered_map<std::string, Entry> by_uuid_uri;
+    std::unordered_map<std::string, Entry> by_canon_path;
+};
+
+struct WorldStreamer::AssetDecodeCache {
+    struct MeshSlot {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+        bool cancelled = false;
+        std::shared_ptr<TrackedMeshData> payload;
+        std::optional<Error> error;
+    };
+    struct TexSlot {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+        bool cancelled = false;
+        std::shared_ptr<TrackedTextureData> payload;
+        std::optional<Error> error;
+    };
+
+    std::mutex mtx;
+    std::unordered_map<std::string, std::shared_ptr<MeshSlot>> mesh_slots;
+    std::unordered_map<std::string, std::shared_ptr<TexSlot>> tex_slots;
+    std::atomic<uint64_t> dedup_hits{0ULL};
+
+    void prune_unused() {
+        std::lock_guard lock(mtx);
+        for (auto it = mesh_slots.begin(); it != mesh_slots.end();) {
+            if (it->second.use_count() == 1) {
+                it = mesh_slots.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = tex_slots.begin(); it != tex_slots.end();) {
+            if (it->second.use_count() == 1) {
+                it = tex_slots.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void clear() {
+        std::lock_guard lock(mtx);
+        mesh_slots.clear();
+        tex_slots.clear();
+    }
+};
+
 struct WorldStreamer::AsyncCellPayload {
     struct PreloadedMesh {
         std::string canonical_uri;
-        assets::MeshData data;
+        std::shared_ptr<TrackedMeshData> tracked;
     };
     struct PreloadedTexture {
         std::string canonical_uri;
         bool srgb = true;
-        assets::TextureData data;
+        std::shared_ptr<TrackedTextureData> tracked;
     };
 
     scene::SceneDocument doc{};
@@ -136,6 +279,9 @@ struct WorldStreamer::PendingJob {
     uint64_t generation = 0u;
     std::filesystem::path abs_scene_path;
     std::filesystem::path cell_base_dir;
+    std::shared_ptr<const ResidentSnapshot> resident_snap;
+    std::shared_ptr<const AssetDbSnapshot> asset_db_snap;
+    std::shared_ptr<AssetDecodeCache> decode_cache;
     std::atomic<bool> cancel{false};
     std::atomic<bool> done{false};
     JobHandle handle{};
@@ -152,7 +298,10 @@ struct WorldStreamer::StagedCellRestoreImpl {
 Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_disk(
     const std::filesystem::path& abs_scene_path,
     const std::filesystem::path& cell_base_dir,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag,
+    const ResidentSnapshot* resident_snapshot,
+    const AssetDbSnapshot* asset_db_snapshot,
+    AssetDecodeCache* decode_cache) {
     auto is_cancelled = [&]() noexcept -> bool {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
     };
@@ -191,15 +340,217 @@ Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_di
     std::unordered_set<std::string> seen_meshes;
     std::unordered_set<std::string> seen_tex;
 
+    auto resolve_uri_target = [&](const std::string& uri,
+                                  std::string& out_canon,
+                                  std::filesystem::path& out_disk,
+                                  float& out_mesh_scale,
+                                  std::optional<assets::TextureImportSettings>& out_tex_meta) -> bool {
+        out_mesh_scale = 1.0f;
+        out_tex_meta.reset();
+        if (uri.starts_with("asset://")) {
+            auto u = assets::AssetUuid::parse(uri);
+            if (!u || asset_db_snapshot == nullptr) return false;
+            out_canon = u->to_uri();
+            auto it = asset_db_snapshot->by_uuid_uri.find(out_canon);
+            if (it == asset_db_snapshot->by_uuid_uri.end()) return false;
+            out_disk = it->second.abs_path;
+            out_mesh_scale = it->second.mesh_scale;
+            if (it->second.type == assets::AssetType::Texture) {
+                out_tex_meta = it->second.tex_settings;
+            }
+            return true;
+        }
+        out_canon = canonicalize_file_uri(uri, cell_base_dir);
+        out_disk = resolve_file_uri(uri, cell_base_dir);
+        if (asset_db_snapshot != nullptr) {
+            if (auto it = asset_db_snapshot->by_canon_path.find(out_canon);
+                it != asset_db_snapshot->by_canon_path.end()) {
+                out_mesh_scale = it->second.mesh_scale;
+                if (it->second.type == assets::AssetType::Texture) {
+                    out_tex_meta = it->second.tex_settings;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto maybe_preload_mesh = [&](const std::string& uri) -> Status {
+        if (!is_preloadable_uri(uri)) return {};
+        if (is_cancelled()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+        }
+        std::string canon;
+        std::filesystem::path disk_path;
+        float mesh_scale = 1.0f;
+        std::optional<assets::TextureImportSettings> unused_meta;
+        if (!resolve_uri_target(uri, canon, disk_path, mesh_scale, unused_meta)) {
+            return {};
+        }
+        if (!seen_meshes.insert(canon).second) return {};
+        if (resident_snapshot != nullptr && resident_snapshot->mesh_uris.contains(canon)) {
+            if (decode_cache != nullptr) {
+                decode_cache->dedup_hits.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            return {};
+        }
+
+        if (decode_cache != nullptr) {
+            std::shared_ptr<AssetDecodeCache::MeshSlot> slot;
+            bool is_producer = false;
+            {
+                std::lock_guard lock(decode_cache->mtx);
+                auto it = decode_cache->mesh_slots.find(canon);
+                if (it != decode_cache->mesh_slots.end()) {
+                    slot = it->second;
+                } else {
+                    slot = std::make_shared<AssetDecodeCache::MeshSlot>();
+                    decode_cache->mesh_slots.emplace(canon, slot);
+                    is_producer = true;
+                }
+            }
+
+            if (is_producer) {
+                auto mr = preload_mesh_off_thread(disk_path, mesh_scale);
+                {
+                    std::lock_guard slock(slot->mtx);
+                    if (is_cancelled()) {
+                        slot->cancelled = true;
+                    } else if (!mr) {
+                        slot->error = mr.error();
+                    } else {
+                        slot->payload = std::make_shared<TrackedMeshData>(std::move(*mr));
+                    }
+                    slot->done = true;
+                }
+                slot->cv.notify_all();
+                if (is_cancelled()) {
+                    std::lock_guard dlock(decode_cache->mtx);
+                    if (auto dit = decode_cache->mesh_slots.find(canon);
+                        dit != decode_cache->mesh_slots.end() && dit->second == slot) {
+                        decode_cache->mesh_slots.erase(dit);
+                    }
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+                }
+                if (slot->error) return std::unexpected(*slot->error);
+                if (slot->payload) {
+                    payload.meshes.push_back(
+                        WorldStreamer::AsyncCellPayload::PreloadedMesh{canon, slot->payload});
+                }
+                return {};
+            }
+
+            // Consumer: share in-flight decode result from another concurrent cell worker!
+            decode_cache->dedup_hits.fetch_add(1ULL, std::memory_order_relaxed);
+            std::unique_lock slock(slot->mtx);
+            slot->cv.wait(slock, [&]() { return slot->done; });
+            if (is_cancelled()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+            }
+            if (slot->payload) {
+                payload.meshes.push_back(
+                    WorldStreamer::AsyncCellPayload::PreloadedMesh{canon, slot->payload});
+                return {};
+            }
+            if (slot->error) {
+                return std::unexpected(*slot->error);
+            }
+            // Producer was cancelled before finishing: fall through and decode directly
+        }
+
+        auto mr = preload_mesh_off_thread(disk_path, mesh_scale);
+        if (!mr) return std::unexpected(mr.error());
+        payload.meshes.push_back(WorldStreamer::AsyncCellPayload::PreloadedMesh{
+            canon, std::make_shared<TrackedMeshData>(std::move(*mr))});
+        return {};
+    };
+
     auto maybe_preload_tex = [&](const std::string& uri, bool srgb) -> Status {
-        if (!is_file_based_uri(uri)) return {};
-        const std::string canon = canonicalize_file_uri(uri, cell_base_dir);
+        if (!is_preloadable_uri(uri)) return {};
+        if (is_cancelled()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+        }
+        std::string canon;
+        std::filesystem::path disk_path;
+        float unused_scale = 1.0f;
+        std::optional<assets::TextureImportSettings> tex_meta;
+        if (!resolve_uri_target(uri, canon, disk_path, unused_scale, tex_meta)) {
+            return {};
+        }
         const std::string key = canon + (srgb ? "|srgb" : "|lin");
         if (!seen_tex.insert(key).second) return {};
-        auto tr = preload_texture_off_thread(resolve_file_uri(uri, cell_base_dir), srgb);
+        if (resident_snapshot != nullptr && resident_snapshot->tex_keys.contains(key)) {
+            if (decode_cache != nullptr) {
+                decode_cache->dedup_hits.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            return {};
+        }
+
+        if (decode_cache != nullptr) {
+            std::shared_ptr<AssetDecodeCache::TexSlot> slot;
+            bool is_producer = false;
+            {
+                std::lock_guard lock(decode_cache->mtx);
+                auto it = decode_cache->tex_slots.find(key);
+                if (it != decode_cache->tex_slots.end()) {
+                    slot = it->second;
+                } else {
+                    slot = std::make_shared<AssetDecodeCache::TexSlot>();
+                    decode_cache->tex_slots.emplace(key, slot);
+                    is_producer = true;
+                }
+            }
+
+            if (is_producer) {
+                auto tr = preload_texture_off_thread(
+                    disk_path, srgb, tex_meta ? &(*tex_meta) : nullptr);
+                {
+                    std::lock_guard slock(slot->mtx);
+                    if (is_cancelled()) {
+                        slot->cancelled = true;
+                    } else if (!tr) {
+                        slot->error = tr.error();
+                    } else {
+                        slot->payload = std::make_shared<TrackedTextureData>(std::move(*tr));
+                    }
+                    slot->done = true;
+                }
+                slot->cv.notify_all();
+                if (is_cancelled()) {
+                    std::lock_guard dlock(decode_cache->mtx);
+                    if (auto dit = decode_cache->tex_slots.find(key);
+                        dit != decode_cache->tex_slots.end() && dit->second == slot) {
+                        decode_cache->tex_slots.erase(dit);
+                    }
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+                }
+                if (slot->error) return std::unexpected(*slot->error);
+                if (slot->payload) {
+                    payload.textures.push_back(
+                        WorldStreamer::AsyncCellPayload::PreloadedTexture{canon, srgb, slot->payload});
+                }
+                return {};
+            }
+
+            decode_cache->dedup_hits.fetch_add(1ULL, std::memory_order_relaxed);
+            std::unique_lock slock(slot->mtx);
+            slot->cv.wait(slock, [&]() { return slot->done; });
+            if (is_cancelled()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
+            }
+            if (slot->payload) {
+                payload.textures.push_back(
+                    WorldStreamer::AsyncCellPayload::PreloadedTexture{canon, srgb, slot->payload});
+                return {};
+            }
+            if (slot->error) {
+                return std::unexpected(*slot->error);
+            }
+        }
+
+        auto tr = preload_texture_off_thread(disk_path, srgb, tex_meta ? &(*tex_meta) : nullptr);
         if (!tr) return std::unexpected(tr.error());
-        payload.textures.push_back(
-            WorldStreamer::AsyncCellPayload::PreloadedTexture{canon, srgb, std::move(*tr)});
+        payload.textures.push_back(WorldStreamer::AsyncCellPayload::PreloadedTexture{
+            canon, srgb, std::make_shared<TrackedTextureData>(std::move(*tr))});
         return {};
     };
 
@@ -207,17 +558,7 @@ Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_di
         if (is_cancelled()) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
         }
-        if (is_file_based_uri(se.mesh)) {
-            const std::string canon = canonicalize_file_uri(se.mesh, cell_base_dir);
-            if (seen_meshes.insert(canon).second) {
-                auto mr = preload_mesh_off_thread(resolve_file_uri(se.mesh, cell_base_dir));
-                if (!mr) {
-                    return std::unexpected(mr.error());
-                }
-                payload.meshes.push_back(
-                    WorldStreamer::AsyncCellPayload::PreloadedMesh{canon, std::move(*mr)});
-            }
-        }
+        if (auto st = maybe_preload_mesh(se.mesh); !st) return std::unexpected(st.error());
         if (se.material) {
             if (auto st = maybe_preload_tex(se.material->albedo_tex, true); !st) return std::unexpected(st.error());
             if (auto st = maybe_preload_tex(se.material->normal_tex, false); !st) return std::unexpected(st.error());
@@ -230,6 +571,12 @@ Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_di
         if (se.terrain) {
             for (const std::string& lu : se.terrain->layer_albedo_uri) {
                 if (auto st = maybe_preload_tex(lu, true); !st) return std::unexpected(st.error());
+            }
+        }
+        if (se.foliage) {
+            for (const scene::SceneFoliageLayer& fl : se.foliage->layers) {
+                if (auto st = maybe_preload_mesh(fl.mesh); !st) return std::unexpected(st.error());
+                if (auto st = maybe_preload_tex(fl.albedo_tex, true); !st) return std::unexpected(st.error());
             }
         }
     }
@@ -278,10 +625,25 @@ Status WorldStreamer::init(const scene::WorldPartitionManifest& manifest,
     cells_.reserve(manifest_.cells.size());
     sorted_coords_.clear();
     sorted_coords_.reserve(manifest_.cells.size());
+    busy_cells_.clear();
+    bool have_bounds = false;
     for (const scene::WorldCellDesc& c : manifest_.cells) {
         CellRuntime rt{};
         rt.desc = c;
         rt.state = CellStreamState::Unloaded;
+        if (c.always_loaded) {
+            busy_cells_.insert(c.coord);
+        }
+        if (!have_bounds) {
+            grid_min_coord_ = c.coord;
+            grid_max_coord_ = c.coord;
+            have_bounds = true;
+        } else {
+            grid_min_coord_.x = std::min(grid_min_coord_.x, c.coord.x);
+            grid_min_coord_.z = std::min(grid_min_coord_.z, c.coord.z);
+            grid_max_coord_.x = std::max(grid_max_coord_.x, c.coord.x);
+            grid_max_coord_.z = std::max(grid_max_coord_.z, c.coord.z);
+        }
         cells_.emplace(c.coord, std::move(rt));
         sorted_coords_.push_back(c.coord);
     }
@@ -292,6 +654,11 @@ Status WorldStreamer::init(const scene::WorldPartitionManifest& manifest,
     entity_owner_cell_.clear();
     live_by_persistent_id_.clear();
     retired_jobs_.clear();
+    decode_cache_ = std::make_shared<AssetDecodeCache>();
+    asset_db_snapshot_.reset();
+    asset_db_snapshot_count_ = 0u;
+    asset_db_snapshot_ptr_ = nullptr;
+    refresh_asset_db_snapshot();
     next_generation_ = 1u;
     update_frame_ = 0ULL;
     stats_ = WorldStreamerStats{};
@@ -345,6 +712,13 @@ void WorldStreamer::shutdown() noexcept {
         }
     }
     retired_jobs_.clear();
+    if (decode_cache_) {
+        decode_cache_->clear();
+        decode_cache_.reset();
+    }
+    asset_db_snapshot_.reset();
+    asset_db_snapshot_count_ = 0u;
+    asset_db_snapshot_ptr_ = nullptr;
 
     // 2. Destroy all streamed entities and HLOD proxies cleanly while world_ & physics_ are still valid.
     if (initialized_ && world_) {
@@ -364,6 +738,7 @@ void WorldStreamer::shutdown() noexcept {
 
     cells_.clear();
     sorted_coords_.clear();
+    busy_cells_.clear();
     entity_owner_cell_.clear();
     live_by_persistent_id_.clear();
     sources_.clear();
@@ -482,6 +857,61 @@ void WorldStreamer::collect_subtree_entities(ecs::Entity root, std::vector<ecs::
     }
 }
 
+void WorldStreamer::remove_owned_entity_swap_pop(CellRuntime& cell, ecs::Entity e) noexcept {
+    auto& vec = cell.owned_entities;
+    for (size_t i = 0u; i < vec.size(); ++i) {
+        if (vec[i] == e) {
+            vec[i] = vec.back();
+            vec.pop_back();
+            return;
+        }
+    }
+}
+
+bool WorldStreamer::has_live_hlod(CellRuntime& cell) noexcept {
+    if (!cell.hlod_entity.is_valid()) return false;
+    if (!world_ || !world_->is_alive(cell.hlod_entity)) {
+        cell.hlod_entity = ecs::Entity::null();
+        return false;
+    }
+    return true;
+}
+
+void WorldStreamer::refresh_asset_db_snapshot() {
+    const assets::AssetDatabase* db = assets_ ? assets_->asset_database() : nullptr;
+    if (!db) {
+        asset_db_snapshot_.reset();
+        asset_db_snapshot_ptr_ = nullptr;
+        asset_db_snapshot_count_ = 0u;
+        return;
+    }
+    const size_t cnt = db->asset_count();
+    if (db == asset_db_snapshot_ptr_ && cnt == asset_db_snapshot_count_ && asset_db_snapshot_) {
+        return;
+    }
+    auto snap = std::make_shared<AssetDbSnapshot>();
+    const auto recs = db->list_all();
+    snap->by_uuid_uri.reserve(recs.size());
+    snap->by_canon_path.reserve(recs.size());
+    for (const assets::AssetRecord* r : recs) {
+        if (!r) continue;
+        AssetDbSnapshot::Entry e{};
+        e.abs_path = r->abs_path;
+        e.type = r->type;
+        e.mesh_scale = r->meta.mesh.mesh_scale;
+        e.tex_settings = r->meta.texture;
+        snap->by_uuid_uri.emplace(r->uuid.to_uri(), e);
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(r->abs_path, ec);
+        snap->by_canon_path.emplace(
+            (!ec ? canon.generic_string() : r->abs_path.lexically_normal().generic_string()),
+            std::move(e));
+    }
+    asset_db_snapshot_ = std::move(snap);
+    asset_db_snapshot_ptr_ = db;
+    asset_db_snapshot_count_ = cnt;
+}
+
 void WorldStreamer::migrate_moving_entities() {
     if (!world_ || entity_owner_cell_.empty()) return;
 
@@ -523,10 +953,9 @@ void WorldStreamer::migrate_moving_entities() {
         const scene::GridCoord c = it->second;
         entity_owner_cell_.erase(it);
         if (auto cit = cells_.find(c); cit != cells_.end()) {
-            auto& vec = cit->second.owned_entities;
-            vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                     [packed](ecs::Entity x) { return x.packed() == packed; }),
-                      vec.end());
+            const ecs::Entity dead_e{static_cast<uint32_t>(packed & 0xFFFFFFFFULL),
+                                     static_cast<uint32_t>(packed >> 32u)};
+            remove_owned_entity_swap_pop(cit->second, dead_e);
         }
     }
 
@@ -556,11 +985,11 @@ void WorldStreamer::migrate_moving_entities() {
 
         for (ecs::Entity se : subtree) {
             const uint64_t pk = se.packed();
-            auto& from_vec = from_it->second.owned_entities;
-            from_vec.erase(std::remove(from_vec.begin(), from_vec.end(), se), from_vec.end());
-            auto& to_vec = to_it->second.owned_entities;
-            if (std::find(to_vec.begin(), to_vec.end(), se) == to_vec.end()) {
-                to_vec.push_back(se);
+            auto owner_it = entity_owner_cell_.find(pk);
+            const bool already_in_dst = (owner_it != entity_owner_cell_.end() && owner_it->second == mig.to_coord);
+            remove_owned_entity_swap_pop(from_it->second, se);
+            if (!already_in_dst) {
+                to_it->second.owned_entities.push_back(se);
             }
             entity_owner_cell_[pk] = mig.to_coord;
         }
@@ -568,7 +997,8 @@ void WorldStreamer::migrate_moving_entities() {
     }
 }
 
-void WorldStreamer::dispatch_cell_load(CellRuntime& cell) {
+void WorldStreamer::dispatch_cell_load(CellRuntime& cell,
+                                       const std::shared_ptr<const ResidentSnapshot>& resident_snap) {
     if (!jobs_) return;
 
     auto job = std::make_shared<PendingJob>();
@@ -578,27 +1008,43 @@ void WorldStreamer::dispatch_cell_load(CellRuntime& cell) {
         ? std::filesystem::path(cell.desc.scene_path)
         : (base_dir_ / cell.desc.scene_path);
     job->cell_base_dir = job->abs_scene_path.parent_path();
+    job->resident_snap = resident_snap;
+    job->asset_db_snap = asset_db_snapshot_;
+    job->decode_cache = decode_cache_;
 
     cell.active_generation = job->generation;
+    cell.ready_payload.reset();
+    cell.ready_generation = 0u;
     cell.inflight_job = job;
     cell.state = CellStreamState::Loading;
+    busy_cells_.insert(cell.desc.coord);
     ++stats_.total_loads_dispatched;
 
     job->handle = jobs_->dispatch([job]() {
         STRATUM_PROFILE_CAT("WorldStreamer::AsyncLoadCell", "streaming");
         job->result = load_cell_payload_from_disk(
-            job->abs_scene_path, job->cell_base_dir, &job->cancel);
+            job->abs_scene_path,
+            job->cell_base_dir,
+            &job->cancel,
+            job->resident_snap.get(),
+            job->asset_db_snap.get(),
+            job->decode_cache.get());
         job->done.store(true, std::memory_order_release);
     });
 }
 
 void WorldStreamer::cancel_cell_job(CellRuntime& cell) noexcept {
+    const bool had_work = (cell.inflight_job != nullptr) || (cell.ready_payload != nullptr);
     if (cell.inflight_job) {
         cell.inflight_job->cancel.store(true, std::memory_order_release);
         retired_jobs_.push_back(std::move(cell.inflight_job));
     }
     cell.ready_payload.reset();
+    cell.ready_generation = 0u;
     cell.active_generation = next_generation_++;
+    if (had_work) {
+        ++stats_.total_loads_cancelled;
+    }
 }
 
 void WorldStreamer::ensure_hlod_proxy(CellRuntime& cell) {
@@ -757,14 +1203,32 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
     } pre_guard{assets_, &pre_reg_meshes, &pre_reg_tex, true};
 
     for (auto& pm : payload.meshes) {
+        if (!pm.tracked) continue;
         if (!assets_->find_id(pm.canonical_uri, {})) {
-            const uint64_t id = assets_->register_mesh(pm.canonical_uri, std::move(pm.data));
+            uint64_t id = 0ULL;
+            if (pm.tracked.use_count() == 1) {
+                assets::MeshData moved = std::move(pm.tracked->data);
+                pm.tracked->release();
+                id = assets_->register_mesh(pm.canonical_uri, std::move(moved));
+            } else {
+                assets::MeshData copy = pm.tracked->data;
+                id = assets_->register_mesh(pm.canonical_uri, std::move(copy));
+            }
             pre_reg_meshes.push_back(id);
         }
     }
     for (auto& pt : payload.textures) {
+        if (!pt.tracked) continue;
         if (!assets_->find_texture_id(pt.canonical_uri, {}, pt.srgb)) {
-            const uint64_t id = assets_->register_texture(pt.canonical_uri, std::move(pt.data));
+            uint64_t id = 0ULL;
+            if (pt.tracked.use_count() == 1) {
+                assets::TextureData moved = std::move(pt.tracked->data);
+                pt.tracked->release();
+                id = assets_->register_texture(pt.canonical_uri, std::move(moved));
+            } else {
+                assets::TextureData copy = pt.tracked->data;
+                id = assets_->register_texture(pt.canonical_uri, std::move(copy));
+            }
             pre_reg_tex.push_back(id);
         }
     }
@@ -832,7 +1296,7 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
     pre_guard.armed = false;
     staged.mark_committed();
 
-    const bool had_hlod = cell.hlod_entity.is_valid();
+    const bool had_hlod = has_live_hlod(cell);
     destroy_hlod_proxy(cell);
     if (had_hlod) {
         ++stats_.total_hlod_swaps;
@@ -847,8 +1311,16 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
     for (ecs::Entity e : newly_added) {
         entity_owner_cell_[e.packed()] = cell.desc.coord;
     }
+    if (cell.ever_failed) {
+        ++stats_.total_corrupt_recoveries;
+        cell.ever_failed = false;
+        cell.fail_count = 0u;
+        cell.last_error_msg.clear();
+    }
     cell.load_failed = false;
+    cell.outside_unload_frames = 0u;
     cell.state = CellStreamState::Loaded;
+    busy_cells_.insert(cell.desc.coord);
     if (!replenish_only) {
         ++stats_.total_cells_committed;
     }
@@ -958,8 +1430,64 @@ void WorldStreamer::touch_cell_assets(const CellRuntime& cell,
     }
 }
 
+void WorldStreamer::demote_cell_assets_on_unload(const CellRuntime& cell,
+                                                 uint64_t frame,
+                                                 float priority,
+                                                 float distance) noexcept {
+    if (!world_ || !assets_) return;
+    auto demote_ent = [&](ecs::Entity e, float prio) noexcept {
+        if (!world_->is_alive(e)) return;
+        if (const auto* mr = world_->get<ecs::MeshRendererComponent>(e); mr && mr->mesh_asset_id != 0ULL) {
+            assets_->demote_asset_on_unload(mr->mesh_asset_id, frame, prio, distance, assets::AssetKind::Mesh);
+        }
+        if (const auto* mc = world_->get<ecs::MaterialComponent>(e)) {
+            if (mc->albedo_tex_id != 0ULL) {
+                assets_->demote_asset_on_unload(mc->albedo_tex_id, frame, prio, distance, assets::AssetKind::Texture);
+            }
+            if (mc->normal_tex_id != 0ULL) {
+                assets_->demote_asset_on_unload(mc->normal_tex_id, frame, prio, distance, assets::AssetKind::Texture);
+            }
+            if (mc->orm_tex_id != 0ULL) {
+                assets_->demote_asset_on_unload(mc->orm_tex_id, frame, prio, distance, assets::AssetKind::Texture);
+            }
+            if (mc->emissive_tex_id != 0ULL) {
+                assets_->demote_asset_on_unload(mc->emissive_tex_id, frame, prio, distance, assets::AssetKind::Texture);
+            }
+        }
+        if (const auto* pe = world_->get<ecs::ParticleEmitterComponent>(e); pe && pe->texture_asset_id != 0ULL) {
+            assets_->demote_asset_on_unload(pe->texture_asset_id, frame, prio, distance, assets::AssetKind::Texture);
+        }
+        if (const auto* tc = world_->get<ecs::TerrainComponent>(e)) {
+            for (uint64_t tid : tc->layer_albedo_tex_id) {
+                if (tid != 0ULL) {
+                    assets_->demote_asset_on_unload(tid, frame, prio, distance, assets::AssetKind::Texture);
+                }
+            }
+        }
+        if (const auto* fc = world_->get<ecs::FoliageComponent>(e)) {
+            if (auto fd = terrain::foliage_data_from_component(*fc)) {
+                for (const auto& layer : fd->layers()) {
+                    if (layer.desc.mesh_asset_id != 0ULL) {
+                        assets_->demote_asset_on_unload(layer.desc.mesh_asset_id, frame, prio, distance, assets::AssetKind::Mesh);
+                    }
+                    if (layer.desc.albedo_tex_id != 0ULL) {
+                        assets_->demote_asset_on_unload(layer.desc.albedo_tex_id, frame, prio, distance, assets::AssetKind::Texture);
+                    }
+                }
+            }
+        }
+    };
+
+    for (ecs::Entity e : cell.owned_entities) {
+        demote_ent(e, priority);
+    }
+    if (cell.hlod_entity.is_valid()) {
+        demote_ent(cell.hlod_entity, priority * 0.5f);
+    }
+}
+
 void WorldStreamer::recompute_state_counts() noexcept {
-    uint32_t loaded = 0u, loading = 0u, hlod = 0u, unloaded = 0u;
+    uint32_t loaded = 0u, loading = 0u, hlod = 0u, unloaded = 0u, failed = 0u;
     for (const auto& [_, cell] : cells_) {
         switch (cell.state) {
             case CellStreamState::Loaded:   ++loaded; break;
@@ -967,13 +1495,21 @@ void WorldStreamer::recompute_state_counts() noexcept {
             case CellStreamState::HlodOnly: ++hlod; break;
             case CellStreamState::Unloaded: ++unloaded; break;
         }
+        if (cell.load_failed) {
+            ++failed;
+        }
     }
     stats_.total_cells = static_cast<uint32_t>(cells_.size());
     stats_.loaded_cells = loaded;
     stats_.loading_cells = loading;
     stats_.hlod_cells = hlod;
     stats_.unloaded_cells = unloaded;
+    stats_.failed_cells = failed;
+    stats_.retired_jobs_in_flight = retired_job_count();
     stats_.active_owned_entities = static_cast<uint32_t>(entity_owner_cell_.size());
+    if (decode_cache_) {
+        stats_.total_asset_dedup_hits = decode_cache_->dedup_hits.load(std::memory_order_relaxed);
+    }
 }
 
 Status WorldStreamer::update() {
@@ -1115,19 +1651,138 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
         }
     }
 
-    // 0. Prune finished retired (cancelled) jobs
+    // 0. Prune finished retired (cancelled) jobs and reclaim unused off-thread decode cache entries
     retired_jobs_.erase(
         std::remove_if(retired_jobs_.begin(), retired_jobs_.end(),
                        [](const std::shared_ptr<PendingJob>& j) {
                            return !j || j->done.load(std::memory_order_acquire);
                        }),
         retired_jobs_.end());
+    if (decode_cache_) {
+        if (retired_jobs_.empty() && pending_job_count() == 0u) {
+            decode_cache_->clear();
+        } else {
+            decode_cache_->prune_unused();
+        }
+    }
 
     // 1. Migrate moving cell-owned entities into loaded neighbor cells BEFORE unloading
     migrate_moving_entities();
 
+    // 1b. Precompute active forced StreamingVolumes once per frame (O(V*S) instead of O(N_cells*V*S))
+    std::vector<const scene::StreamingVolume*> active_forced_volumes;
+    auto collect_active_vols = [&](const std::vector<scene::StreamingVolume>& vols) {
+        for (const scene::StreamingVolume& v : vols) {
+            if (!v.enabled) continue;
+            if (v.always_loaded) {
+                active_forced_volumes.push_back(&v);
+                continue;
+            }
+            for (const scene::StreamingSource& src : sources_) {
+                if (src.enabled && point_in_aabb_3d(src.position, v.bounds)) {
+                    active_forced_volumes.push_back(&v);
+                    break;
+                }
+            }
+        }
+    };
+    collect_active_vols(manifest_.volumes);
+    collect_active_vols(dynamic_volumes_);
+
+    auto is_cell_forced_fast = [&](const scene::WorldCellDesc& desc) noexcept -> bool {
+        if (desc.always_loaded) return true;
+        for (const scene::StreamingVolume* v : active_forced_volumes) {
+            if (grid_.cell_intersects_aabb_xz(desc.coord, v->bounds)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1c. Build spatial active-set evaluation list (O(K_local) for large grids; exact parity with full scan)
+    const float load_r = manifest_.grid.load_radius_m;
+    const float unload_r = manifest_.grid.unload_radius_m;
+    const float hlod_r = manifest_.grid.hlod_radius_m;
+    const float hlod_unload_r = manifest_.grid.effective_hlod_unload_radius_m();
+
+    std::vector<scene::GridCoord> eval_coords;
+    if (cells_.size() <= 64u) {
+        eval_coords = sorted_coords_;
+    } else {
+        std::unordered_set<scene::GridCoord, scene::GridCoordHash> eval_set;
+        eval_set.reserve(busy_cells_.size() + 64u);
+        for (const scene::GridCoord& c : busy_cells_) {
+            eval_set.insert(c);
+        }
+
+        const float max_base_r = std::max(unload_r, hlod_unload_r);
+        const float cs = std::max(1.0f, manifest_.grid.cell_size_m);
+        bool full_fallback = false;
+
+        auto add_box_window = [&](float min_x, float min_z, float max_x, float max_z, bool inclusive_boundary) {
+            if (full_fallback) return;
+            const scene::GridCoord cmin = grid_.world_to_cell(min_x, min_z);
+            const scene::GridCoord cmax = grid_.world_to_cell(max_x, max_z);
+            const int32_t pad_cells = inclusive_boundary ? 1 : 0;
+            const int32_t x0 = std::max(grid_min_coord_.x, cmin.x - pad_cells);
+            const int32_t x1 = std::min(grid_max_coord_.x, cmax.x + pad_cells);
+            const int32_t z0 = std::max(grid_min_coord_.z, cmin.z - pad_cells);
+            const int32_t z1 = std::min(grid_max_coord_.z, cmax.z + pad_cells);
+            if (x0 > x1 || z0 > z1) return;
+            const uint64_t area =
+                static_cast<uint64_t>(static_cast<int64_t>(x1) - x0 + 1LL) *
+                static_cast<uint64_t>(static_cast<int64_t>(z1) - z0 + 1LL);
+            if (area >= cells_.size()) {
+                full_fallback = true;
+                return;
+            }
+            for (int32_t cz = z0; cz <= z1; ++cz) {
+                for (int32_t cx = x0; cx <= x1; ++cx) {
+                    const scene::GridCoord gc{cx, cz};
+                    if (cells_.contains(gc)) {
+                        eval_set.insert(gc);
+                    }
+                }
+            }
+        };
+
+        for (const scene::StreamingSource& src : sources_) {
+            if (!src.enabled || !std::isfinite(src.position.x) || !std::isfinite(src.position.z)) continue;
+            const float rs = (std::isfinite(src.radius_scale) && src.radius_scale > 1e-3f)
+                ? src.radius_scale : 1.0f;
+            const float pad = max_base_r * rs + cs;
+            add_box_window(src.position.x - pad, src.position.z - pad,
+                           src.position.x + pad, src.position.z + pad, false);
+        }
+        for (const scene::StreamingVolume* v : active_forced_volumes) {
+            add_box_window(v->bounds.min.x, v->bounds.min.z,
+                           v->bounds.max.x, v->bounds.max.z, true);
+        }
+
+        if (full_fallback) {
+            eval_coords = sorted_coords_;
+        } else {
+            eval_coords.assign(eval_set.begin(), eval_set.end());
+            std::sort(eval_coords.begin(), eval_coords.end());
+        }
+    }
+
+    auto record_cell_failure = [&](CellRuntime& cell, const std::string& err_msg) {
+        last_error_ = err_msg;
+        cell.last_error_msg = err_msg;
+        ++stats_.total_failed_loads;
+        cell.load_failed = true;
+        cell.ever_failed = true;
+        cell.failed_frame = update_frame_;
+        ++cell.fail_count;
+        cell.ready_payload.reset();
+        cell.ready_generation = 0u;
+        cell.state = has_live_hlod(cell) ? CellStreamState::HlodOnly : CellStreamState::Unloaded;
+        busy_cells_.insert(cell.desc.coord);
+    };
+
     // 2. Harvest any completed async jobs from earlier frames
-    for (const scene::GridCoord& coord : sorted_coords_) {
+    for (const scene::GridCoord& coord : eval_coords) {
         CellRuntime& cell = cells_.at(coord);
         if (!cell.inflight_job) continue;
         if (config_.deterministic_sync && jobs_) {
@@ -1139,49 +1794,58 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                 !done_job->cancel.load(std::memory_order_acquire)) {
                 if (done_job->result) {
                     cell.ready_payload = std::make_shared<AsyncCellPayload>(std::move(*done_job->result));
+                    cell.ready_generation = done_job->generation;
                 } else {
-                    last_error_ = done_job->result.error().message;
-                    ++stats_.total_failed_loads;
-                    cell.load_failed = true;
-                    cell.state = cell.hlod_entity.is_valid()
-                        ? CellStreamState::HlodOnly : CellStreamState::Unloaded;
+                    record_cell_failure(cell, done_job->result.error().message);
                 }
             }
         }
     }
 
-    // 3. Evaluate desired state per cell with strict hysteresis (`load_radius <= unload_radius <= hlod_radius`)
-    const float load_r = manifest_.grid.load_radius_m;
-    const float unload_r = manifest_.grid.unload_radius_m;
-    const float hlod_r = manifest_.grid.hlod_radius_m;
+    // 3. Evaluate desired state per cell with strict detail & HLOD outer hysteresis
     bool unloaded_any = false;
     bool hlod_changed = false;
     std::vector<scene::GridCoord> dispatch_candidates;
 
-    for (const scene::GridCoord& coord : sorted_coords_) {
+    for (const scene::GridCoord& coord : eval_coords) {
         CellRuntime& cell = cells_.at(coord);
-        const bool forced = is_cell_volume_forced(cell.desc);
+        const bool forced = is_cell_forced_fast(cell.desc);
         const float dist = forced ? 0.0f : compute_cell_effective_distance(coord);
         cell.last_distance = dist;
 
-        const bool want_hlod_band = (hlod_r > 0.0f) && (dist <= hlod_r);
+        const bool live_hlod = has_live_hlod(cell);
+        const bool want_hlod_band = (hlod_r > 0.0f) &&
+            (live_hlod ? (dist <= hlod_unload_r) : (dist <= hlod_r));
 
         if (cell.state == CellStreamState::Loaded) {
+            // Invariant guard: Loaded cells must never keep an orphaned HLOD proxy alive
+            if (live_hlod) {
+                destroy_hlod_proxy(cell);
+                hlod_changed = true;
+            }
             if (!forced && dist > unload_r) {
-                const float unload_prio = std::clamp(1.0f / (1.0f + std::max(0.0f, dist) * 0.05f), 0.05f, 0.5f);
-                touch_cell_assets(cell, update_frame_, unload_prio, std::max(0.0f, dist), false);
-                unload_cell_entities(cell);
-                unloaded_any = true;
-                if (want_hlod_band && cell.desc.hlod.enabled) {
-                    ensure_hlod_proxy(cell);
-                    cell.state = CellStreamState::HlodOnly;
-                    hlod_changed = true;
-                } else {
-                    destroy_hlod_proxy(cell);
-                    cell.state = CellStreamState::Unloaded;
+                ++cell.outside_unload_frames;
+                if (cell.outside_unload_frames > config_.unload_cooldown_frames) {
+                    cell.outside_unload_frames = 0u;
+                    const float unload_prio = std::clamp(1.0f / (1.0f + std::max(0.0f, dist) * 0.05f), 0.05f, 0.5f);
+                    demote_cell_assets_on_unload(cell, update_frame_, unload_prio, std::max(0.0f, dist));
+                    unload_cell_entities(cell);
+                    unloaded_any = true;
+                    if ((hlod_r > 0.0f && dist <= hlod_r) && cell.desc.hlod.enabled) {
+                        ensure_hlod_proxy(cell);
+                        cell.state = CellStreamState::HlodOnly;
+                        hlod_changed = true;
+                        busy_cells_.insert(coord);
+                    } else {
+                        destroy_hlod_proxy(cell);
+                        cell.state = CellStreamState::Unloaded;
+                    }
                 }
+            } else {
+                cell.outside_unload_frames = 0u;
             }
         } else if (cell.state == CellStreamState::Loading) {
+            cell.outside_unload_frames = 0u;
             if (!forced && dist > unload_r) {
                 cancel_cell_job(cell);
                 cell.load_failed = false;
@@ -1189,35 +1853,47 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                     ensure_hlod_proxy(cell);
                     cell.state = CellStreamState::HlodOnly;
                     hlod_changed = true;
+                    busy_cells_.insert(coord);
                 } else {
                     destroy_hlod_proxy(cell);
                     cell.state = CellStreamState::Unloaded;
                 }
-            } else if (want_hlod_band && cell.desc.hlod.enabled && !cell.hlod_entity.is_valid()) {
+            } else if (want_hlod_band && cell.desc.hlod.enabled && !live_hlod) {
                 // Show HLOD proxy while async load is in flight so there is no visual pop-out gap
                 ensure_hlod_proxy(cell);
                 hlod_changed = true;
             }
         } else {
             // Currently Unloaded or HlodOnly
-            if (!forced && dist > unload_r) {
-                // Reset failure latch once the cell exits unload_radius_m so future returns retry cleanly.
-                cell.load_failed = false;
+            cell.outside_unload_frames = 0u;
+            if (cell.load_failed) {
+                if (!forced && dist > unload_r) {
+                    // Reset failure latch once the cell exits unload_radius_m so future returns retry cleanly.
+                    cell.load_failed = false;
+                } else if (config_.failed_retry_cooldown_frames > 0u) {
+                    const uint32_t shift = (cell.fail_count > 1u) ? std::min<uint32_t>(cell.fail_count - 1u, 4u) : 0u;
+                    const uint64_t backoff = static_cast<uint64_t>(config_.failed_retry_cooldown_frames) << shift;
+                    if (update_frame_ >= cell.failed_frame + backoff) {
+                        cell.load_failed = false;
+                    }
+                }
             }
             if ((forced || dist <= load_r) && !cell.load_failed) {
-                if (want_hlod_band && cell.desc.hlod.enabled && !cell.hlod_entity.is_valid()) {
+                if (want_hlod_band && cell.desc.hlod.enabled && !live_hlod) {
                     ensure_hlod_proxy(cell);
                     hlod_changed = true;
                 }
                 dispatch_candidates.push_back(coord);
+                busy_cells_.insert(coord);
             } else if (want_hlod_band && cell.desc.hlod.enabled) {
-                if (cell.state != CellStreamState::HlodOnly || !cell.hlod_entity.is_valid()) {
+                if (cell.state != CellStreamState::HlodOnly || !live_hlod) {
                     ensure_hlod_proxy(cell);
                     cell.state = CellStreamState::HlodOnly;
                     hlod_changed = true;
                 }
+                busy_cells_.insert(coord);
             } else {
-                if (cell.hlod_entity.is_valid()) {
+                if (live_hlod) {
                     destroy_hlod_proxy(cell);
                     hlod_changed = true;
                     unloaded_any = true;
@@ -1225,9 +1901,24 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                 cell.state = CellStreamState::Unloaded;
             }
         }
+
+        // Maintain busy_cells_ membership accurately
+        const bool is_busy =
+            cell.state != CellStreamState::Unloaded ||
+            has_live_hlod(cell) ||
+            cell.desc.always_loaded ||
+            cell.load_failed ||
+            cell.inflight_job != nullptr ||
+            cell.ready_payload != nullptr;
+        if (is_busy) {
+            busy_cells_.insert(coord);
+        } else {
+            busy_cells_.erase(coord);
+        }
     }
 
-    // Dispatch closest candidate cells first while respecting optional max_async_loads_in_flight budget
+    // Dispatch closest candidate cells first while respecting unified max_async_loads_in_flight
+    // AND retired-job backpressure caps!
     if (!dispatch_candidates.empty()) {
         std::sort(dispatch_candidates.begin(), dispatch_candidates.end(),
                   [&](const scene::GridCoord& a, const scene::GridCoord& b) {
@@ -1236,20 +1927,37 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                       if (std::abs(da - db) > 1e-4f) return da < db;
                       return a < b;
                   });
+
         const uint32_t max_in_flight = assets_ ? assets_->residency_budget().max_async_loads_in_flight : 0u;
-        uint32_t active_jobs = pending_job_count();
-        for (const scene::GridCoord& coord : dispatch_candidates) {
-            if (max_in_flight > 0u && active_jobs >= max_in_flight) {
-                break;
+        const uint32_t retired_running = retired_job_count();
+        const uint32_t max_retired = (config_.max_retired_jobs_backpressure > 0u)
+            ? config_.max_retired_jobs_backpressure
+            : ((max_in_flight > 0u) ? std::max<uint32_t>(16u, max_in_flight * 2u) : 32u);
+        const uint32_t reg_pending = assets_ ? static_cast<uint32_t>(assets_->pending_async_count()) : 0u;
+        uint32_t active_jobs = pending_job_count() + retired_running + reg_pending;
+
+        if (retired_running < max_retired) {
+            refresh_asset_db_snapshot();
+            std::shared_ptr<ResidentSnapshot> resident_snap;
+            if (assets_) {
+                resident_snap = std::make_shared<ResidentSnapshot>();
+                resident_snap->mesh_uris = assets_->resident_mesh_uris();
+                resident_snap->tex_keys = assets_->resident_texture_keys();
             }
-            dispatch_cell_load(cells_.at(coord));
-            ++active_jobs;
+
+            for (const scene::GridCoord& coord : dispatch_candidates) {
+                if (max_in_flight > 0u && active_jobs >= max_in_flight) {
+                    break;
+                }
+                dispatch_cell_load(cells_.at(coord), resident_snap);
+                ++active_jobs;
+            }
         }
     }
 
     // In deterministic sync mode, wait for newly dispatched loads too so commit timing is 100% frame-exact.
     if (config_.deterministic_sync && jobs_) {
-        for (const scene::GridCoord& coord : sorted_coords_) {
+        for (const scene::GridCoord& coord : eval_coords) {
             CellRuntime& cell = cells_.at(coord);
             if (cell.inflight_job) {
                 jobs_->wait(cell.inflight_job->handle);
@@ -1258,12 +1966,9 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                     !done_job->cancel.load(std::memory_order_acquire)) {
                     if (done_job->result) {
                         cell.ready_payload = std::make_shared<AsyncCellPayload>(std::move(*done_job->result));
+                        cell.ready_generation = done_job->generation;
                     } else {
-                        last_error_ = done_job->result.error().message;
-                        ++stats_.total_failed_loads;
-                        cell.load_failed = true;
-                        cell.state = cell.hlod_entity.is_valid()
-                            ? CellStreamState::HlodOnly : CellStreamState::Unloaded;
+                        record_cell_failure(cell, done_job->result.error().message);
                     }
                 }
             }
@@ -1272,9 +1977,14 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
 
     // 4. Commit ready cells under bounded per-frame budget (`max_commits_per_frame`), closest first!
     std::vector<scene::GridCoord> ready_coords;
-    for (const scene::GridCoord& coord : sorted_coords_) {
-        const CellRuntime& cell = cells_.at(coord);
+    for (const scene::GridCoord& coord : eval_coords) {
+        CellRuntime& cell = cells_.at(coord);
         if (cell.state == CellStreamState::Loading && cell.ready_payload != nullptr) {
+            if (cell.ready_generation != cell.active_generation) {
+                cell.ready_payload.reset();
+                cell.ready_generation = 0u;
+                continue;
+            }
             ready_coords.push_back(coord);
         }
     }
@@ -1294,12 +2004,9 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
         if (committed >= commit_budget) break;
         CellRuntime& cell = cells_.at(coord);
         std::shared_ptr<AsyncCellPayload> payload = std::move(cell.ready_payload);
+        cell.ready_generation = 0u;
         if (auto st = commit_cell_payload(cell, *payload); !st) {
-            last_error_ = st.error().message;
-            ++stats_.total_failed_loads;
-            cell.load_failed = true;
-            cell.state = cell.hlod_entity.is_valid()
-                ? CellStreamState::HlodOnly : CellStreamState::Unloaded;
+            record_cell_failure(cell, st.error().message);
         } else {
             ++committed;
         }
@@ -1310,15 +2017,15 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
         ecs::propagate_transforms(*world_);
     }
 
-    // 5. Feed active cell spatial distance & importance into AssetResidencyManager
+    // 5. Feed active cell spatial distance & importance into AssetResidencyManager (O(busy_cells_))
     if (assets_) {
         const float prio_scale_r = std::max(1.0f, load_r * 1.5f);
-        for (const scene::GridCoord& coord : sorted_coords_) {
+        for (const scene::GridCoord& coord : busy_cells_) {
             const CellRuntime& cell = cells_.at(coord);
             if (cell.state != CellStreamState::Loaded && cell.state != CellStreamState::HlodOnly) {
                 continue;
             }
-            const bool forced = is_cell_volume_forced(cell.desc);
+            const bool forced = is_cell_forced_fast(cell.desc);
             const float dist = forced ? 0.0f : std::max(0.0f, cell.last_distance);
             const float prio = forced
                 ? 4.0f
@@ -1344,22 +2051,44 @@ Status WorldStreamer::flush_pending(bool commit_all) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "WorldStreamer not initialized"));
     }
-    if (jobs_) {
-        for (const scene::GridCoord& coord : sorted_coords_) {
-            CellRuntime& cell = cells_.at(coord);
-            if (cell.inflight_job) {
-                jobs_->wait(cell.inflight_job->handle);
+    auto wait_all_jobs = [&]() {
+        if (!jobs_) return;
+        for (const scene::GridCoord& coord : busy_cells_) {
+            auto it = cells_.find(coord);
+            if (it != cells_.end() && it->second.inflight_job) {
+                jobs_->wait(it->second.inflight_job->handle);
             }
         }
-    }
+        for (auto& rj : retired_jobs_) {
+            if (rj) {
+                jobs_->wait(rj->handle);
+            }
+        }
+    };
+
     if (!commit_all) {
+        wait_all_jobs();
         return update();
     }
 
     const uint32_t prev_override = config_.max_commits_per_frame_override;
+    const uint32_t prev_retry_cd = config_.failed_retry_cooldown_frames;
     config_.max_commits_per_frame_override = static_cast<uint32_t>(std::max<size_t>(cells_.size(), 1u));
-    const Status st = update();
+    const size_t max_passes = std::max<size_t>(cells_.size() + 4u, 16u);
+    Status st{};
+    for (size_t pass = 0u; pass < max_passes; ++pass) {
+        if (pass > 0u) {
+            config_.failed_retry_cooldown_frames = 0u;
+        }
+        wait_all_jobs();
+        st = update();
+        if (!st) break;
+        if (pending_job_count() == 0u && retired_jobs_.empty()) {
+            break;
+        }
+    }
     config_.max_commits_per_frame_override = prev_override;
+    config_.failed_retry_cooldown_frames = prev_retry_cd;
     return st;
 }
 
@@ -1398,8 +2127,7 @@ void WorldStreamer::notify_entity_destroyed(ecs::Entity entity) noexcept {
     auto oit = entity_owner_cell_.find(packed);
     if (oit != entity_owner_cell_.end()) {
         if (auto cit = cells_.find(oit->second); cit != cells_.end()) {
-            auto& vec = cit->second.owned_entities;
-            vec.erase(std::remove(vec.begin(), vec.end(), entity), vec.end());
+            remove_owned_entity_swap_pop(cit->second, entity);
         }
         entity_owner_cell_.erase(oit);
     }
@@ -1542,12 +2270,16 @@ Status WorldStreamer::commit_staged_cell_states(StagedCellRestore&& staged) {
         if (hlod_r > 0.0f && dist <= hlod_r && cell.desc.hlod.enabled) {
             ensure_hlod_proxy(cell);
             cell.state = CellStreamState::HlodOnly;
+            busy_cells_.insert(coord);
         } else {
-            if (cell.hlod_entity.is_valid()) {
+            if (has_live_hlod(cell)) {
                 destroy_hlod_proxy(cell);
                 unloaded_any = true;
             }
             cell.state = CellStreamState::Unloaded;
+            if (!cell.desc.always_loaded && !cell.load_failed) {
+                busy_cells_.erase(coord);
+            }
         }
     }
 
@@ -1559,6 +2291,7 @@ Status WorldStreamer::commit_staged_cell_states(StagedCellRestore&& staged) {
         cell.load_failed = false;
         const bool already_loaded = (cell.state == CellStreamState::Loaded);
         if (already_loaded && !impl.need_replenish) {
+            busy_cells_.insert(coord);
             continue;
         }
         auto pit = impl.payloads.find(coord);
@@ -1569,10 +2302,16 @@ Status WorldStreamer::commit_staged_cell_states(StagedCellRestore&& staged) {
         }
         if (auto st = commit_cell_payload(cell, *pit->second, already_loaded); !st) {
             last_error_ = st.error().message;
+            cell.last_error_msg = st.error().message;
             ++stats_.total_failed_loads;
             cell.load_failed = true;
+            cell.ever_failed = true;
+            cell.failed_frame = update_frame_;
+            ++cell.fail_count;
+            busy_cells_.insert(coord);
             return st;
         }
+        busy_cells_.insert(coord);
     }
 
     if (world_) {
@@ -1605,16 +2344,62 @@ bool WorldStreamer::entity_owning_cell(ecs::Entity entity, scene::GridCoord& out
 
 uint32_t WorldStreamer::pending_job_count() const noexcept {
     uint32_t cnt = 0u;
-    for (const auto& [_, cell] : cells_) {
-        if (cell.inflight_job && !cell.inflight_job->done.load(std::memory_order_acquire)) {
+    for (const scene::GridCoord& coord : busy_cells_) {
+        auto it = cells_.find(coord);
+        if (it != cells_.end() && it->second.inflight_job &&
+            !it->second.inflight_job->done.load(std::memory_order_acquire)) {
             ++cnt;
         }
     }
     return cnt;
 }
 
+uint32_t WorldStreamer::retired_job_count() const noexcept {
+    uint32_t cnt = 0u;
+    for (const auto& rj : retired_jobs_) {
+        if (rj && !rj->done.load(std::memory_order_acquire)) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+std::optional<std::string> WorldStreamer::cell_error(scene::GridCoord coord) const {
+    auto it = cells_.find(coord);
+    if (it == cells_.end() || it->second.last_error_msg.empty()) {
+        return std::nullopt;
+    }
+    return it->second.last_error_msg;
+}
+
+void WorldStreamer::retry_failed_cells() noexcept {
+    for (auto& [coord, cell] : cells_) {
+        if (cell.load_failed) {
+            cell.load_failed = false;
+            busy_cells_.insert(coord);
+        }
+    }
+    recompute_state_counts();
+}
+
+bool WorldStreamer::retry_failed_cell(scene::GridCoord coord) noexcept {
+    auto it = cells_.find(coord);
+    if (it == cells_.end() || !it->second.load_failed) {
+        return false;
+    }
+    it->second.load_failed = false;
+    busy_cells_.insert(coord);
+    recompute_state_counts();
+    return true;
+}
+
 WorldStreamerStats WorldStreamer::stats() const noexcept {
-    return stats_;
+    WorldStreamerStats s = stats_;
+    s.retired_jobs_in_flight = retired_job_count();
+    if (decode_cache_) {
+        s.total_asset_dedup_hits = decode_cache_->dedup_hits.load(std::memory_order_relaxed);
+    }
+    return s;
 }
 
 } // namespace stratum::runtime

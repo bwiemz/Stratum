@@ -363,6 +363,13 @@ Status validate_world_partition(const WorldPartitionManifest& m) {
             ErrorCode::ValidationError,
             "Invalid grid.hlod_radius_m (must be 0 or >= unload_radius_m)"));
     }
+    if (!finite_f(g.hlod_unload_radius_m) || g.hlod_unload_radius_m < 0.0f ||
+        (g.hlod_unload_radius_m > 0.0f && g.hlod_radius_m > 0.0f &&
+         g.hlod_unload_radius_m < g.hlod_radius_m)) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Invalid grid.hlod_unload_radius_m (must be 0 or >= hlod_radius_m)"));
+    }
     if (!finite_f2(g.origin_xz)) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid non-finite grid.origin_xz"));
     }
@@ -437,6 +444,9 @@ JsonValue world_partition_to_json(const WorldPartitionManifest& m) {
     grid.set("load_radius_m", static_cast<double>(m.grid.load_radius_m));
     grid.set("unload_radius_m", static_cast<double>(m.grid.unload_radius_m));
     grid.set("hlod_radius_m", static_cast<double>(m.grid.hlod_radius_m));
+    if (m.grid.hlod_unload_radius_m > 0.0f) {
+        grid.set("hlod_unload_radius_m", static_cast<double>(m.grid.hlod_unload_radius_m));
+    }
     grid.set("origin_xz", f2_to_json(m.grid.origin_xz));
     grid.set("max_commits_per_frame", static_cast<double>(m.grid.max_commits_per_frame));
     root.set("grid", std::move(grid));
@@ -512,6 +522,11 @@ Result<WorldPartitionManifest> world_partition_from_json(const JsonValue& root) 
         !json_to_f32(gv->find("unload_radius_m"), m.grid.unload_radius_m) ||
         !json_to_f32(gv->find("hlod_radius_m"), m.grid.hlod_radius_m)) {
         return std::unexpected(make_error(ErrorCode::ParseError, "Missing or invalid .stpartition grid radii/cell_size"));
+    }
+    if (const auto* huv = gv->find("hlod_unload_radius_m")) {
+        if (!json_to_f32(huv, m.grid.hlod_unload_radius_m)) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "Invalid .stpartition grid.hlod_unload_radius_m"));
+        }
     }
     if (const auto* ov = gv->find("origin_xz")) {
         if (!json_to_f2(ov, m.grid.origin_xz)) {

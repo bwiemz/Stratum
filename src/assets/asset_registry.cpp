@@ -189,8 +189,19 @@ Result<TextureData> load_texture_from_disk(const std::filesystem::path& path,
 } // namespace
 
 struct AssetRegistry::AsyncState {
+    static constexpr size_t kMaxRetainedAsyncRecords = 2048u;
+
+    struct InFlightTask {
+        std::string dedup_key;
+        uint64_t planned_asset_id = 0ULL;
+        bool is_texture = false;
+        std::shared_ptr<std::atomic<bool>> cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        std::vector<uint64_t> waiting_request_ids;
+        uint32_t active_subscribers = 0u;
+    };
+
     struct CompletedJob {
-        uint64_t request_id = 0;
+        std::shared_ptr<InFlightTask> task;
         uint64_t planned_asset_id = 0;
         bool is_texture = false;
         std::string canonical_uri;
@@ -209,7 +220,7 @@ struct AssetRegistry::AsyncState {
         CompletedJob(const CompletedJob&) = delete;
         CompletedJob& operator=(const CompletedJob&) = delete;
         CompletedJob(CompletedJob&& other) noexcept
-            : request_id(other.request_id),
+            : task(std::move(other.task)),
               planned_asset_id(other.planned_asset_id),
               is_texture(other.is_texture),
               canonical_uri(std::move(other.canonical_uri)),
@@ -223,7 +234,7 @@ struct AssetRegistry::AsyncState {
         CompletedJob& operator=(CompletedJob&& other) noexcept {
             if (this != &other) {
                 release_staged_tracking();
-                request_id = other.request_id;
+                task = std::move(other.task);
                 planned_asset_id = other.planned_asset_id;
                 is_texture = other.is_texture;
                 canonical_uri = std::move(other.canonical_uri);
@@ -247,7 +258,7 @@ struct AssetRegistry::AsyncState {
     };
 
     struct PendingDispatch {
-        uint64_t request_id = 0;
+        std::shared_ptr<InFlightTask> task;
         uint64_t planned_asset_id = 0;
         bool is_texture = false;
         bool is_proc = false;
@@ -260,13 +271,27 @@ struct AssetRegistry::AsyncState {
         std::filesystem::path disk_path;
         std::optional<TextureImportSettings> meta_tex_settings;
         core::JobSystem* jobs = nullptr;
+        std::weak_ptr<std::atomic<bool>> jobs_alive;
     };
 
     struct RequestRecord {
         AsyncLoadState state = AsyncLoadState::Pending;
         uint64_t asset_id = 0;
         std::optional<Error> error;
+        std::shared_ptr<InFlightTask> task;
     };
+
+    void mark_terminal_locked(uint64_t req_id) {
+        completed_request_order.push_back(req_id);
+        while (completed_request_order.size() > kMaxRetainedAsyncRecords) {
+            const uint64_t oldest = completed_request_order.front();
+            completed_request_order.pop_front();
+            if (auto it = requests.find(oldest);
+                it != requests.end() && it->second.state != AsyncLoadState::Pending) {
+                requests.erase(it);
+            }
+        }
+    }
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -274,11 +299,18 @@ struct AssetRegistry::AsyncState {
     uint32_t in_flight_workers = 0;
     std::atomic<bool> cancelled{false};
 
+    uint64_t total_dispatched = 0ULL;
+    uint64_t total_completed = 0ULL;
+    uint64_t total_failed = 0ULL;
+    uint64_t total_cancelled = 0ULL;
+    uint64_t total_dedup_hits = 0ULL;
+
     std::unordered_map<uint64_t, RequestRecord> requests;
-    std::unordered_map<std::string, uint64_t> in_flight_keys;
+    std::deque<uint64_t> completed_request_order;
+    std::unordered_map<std::string, std::shared_ptr<InFlightTask>> in_flight_tasks;
     std::deque<PendingDispatch> pending_dispatches;
     std::vector<core::JobHandle> job_handles;
-    std::vector<CompletedJob> completed_queue;
+    std::deque<CompletedJob> completed_queue;
 };
 
 AssetRegistry::AssetRegistry()
@@ -289,15 +321,16 @@ AssetRegistry::~AssetRegistry() {
     clear();
 }
 
-AssetRegistry::AssetRegistry(AssetRegistry&& other) noexcept
-    : asset_db_(std::exchange(other.asset_db_, nullptr)),
-      entries_(std::move(other.entries_)),
-      uri_to_id_(std::move(other.uri_to_id_)),
-      tex_entries_(std::move(other.tex_entries_)),
-      tex_uri_to_id_(std::move(other.tex_uri_to_id_)),
-      total_tracked_bytes_(std::exchange(other.total_tracked_bytes_, 0ULL)),
-      residency_(std::move(other.residency_)),
-      async_(std::move(other.async_)) {
+AssetRegistry::AssetRegistry(AssetRegistry&& other) noexcept {
+    std::lock_guard lock(other.registry_mutex_);
+    asset_db_ = std::exchange(other.asset_db_, nullptr);
+    entries_ = std::move(other.entries_);
+    uri_to_id_ = std::move(other.uri_to_id_);
+    tex_entries_ = std::move(other.tex_entries_);
+    tex_uri_to_id_ = std::move(other.tex_uri_to_id_);
+    total_tracked_bytes_ = std::exchange(other.total_tracked_bytes_, 0ULL);
+    residency_ = std::move(other.residency_);
+    async_ = std::move(other.async_);
     other.residency_ = std::make_shared<AssetResidencyManager>();
     other.async_ = std::make_shared<AsyncState>();
 }
@@ -305,6 +338,7 @@ AssetRegistry::AssetRegistry(AssetRegistry&& other) noexcept
 AssetRegistry& AssetRegistry::operator=(AssetRegistry&& other) noexcept {
     if (this != &other) {
         clear();
+        std::scoped_lock lock(registry_mutex_, other.registry_mutex_);
         asset_db_ = std::exchange(other.asset_db_, nullptr);
         entries_ = std::move(other.entries_);
         uri_to_id_ = std::move(other.uri_to_id_);
@@ -351,8 +385,11 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
             return std::unexpected(u.error());
         }
         canonical_uri = u->to_uri();
-        if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
-            return it->second;
+        {
+            std::lock_guard lock(registry_mutex_);
+            if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+                return it->second;
+            }
         }
         if (!asset_db_) {
             return std::unexpected(make_error(ErrorCode::NotFound,
@@ -367,8 +404,11 @@ Result<uint64_t> AssetRegistry::load_mesh(std::string_view uri,
         mesh_scale = rec->meta.mesh.mesh_scale;
     } else {
         canonical_uri = canonicalize_asset_uri(uri, base_dir, "proc://");
-        if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
-            return it->second;
+        {
+            std::lock_guard lock(registry_mutex_);
+            if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+                return it->second;
+            }
         }
         if (!uri.starts_with("proc://")) {
             resolved_path = resolve_uri_path(uri, base_dir);
@@ -462,24 +502,26 @@ uint64_t AssetRegistry::register_mesh_internal(std::string_view uri,
                                                MeshData mesh,
                                                const AssetSourceDesc* source) {
     const uint64_t id = compute_asset_id(uri);
-    uint32_t prev_refs = 0;
-    if (auto it = entries_.find(id); it != entries_.end()) {
-        prev_refs = it->second.ref_count;
-        MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-        total_tracked_bytes_ -= it->second.tracked_bytes;
-        uri_to_id_.erase(it->second.uri);
-        entries_.erase(it);
-    }
-
     compute_mesh_bounds(mesh);
     const uint64_t bytes = compute_mesh_bytes(mesh);
     const uint64_t gpu_bytes = estimate_mesh_gpu_bytes(mesh);
-    MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
-    total_tracked_bytes_ += bytes;
-
     std::string uri_str(uri);
-    uri_to_id_[uri_str] = id;
-    entries_.emplace(id, AssetEntry{uri_str, std::move(mesh), bytes, prev_refs});
+
+    {
+        std::lock_guard lock(registry_mutex_);
+        uint32_t prev_refs = 0;
+        if (auto it = entries_.find(id); it != entries_.end()) {
+            prev_refs = it->second.ref_count;
+            MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+            total_tracked_bytes_ -= it->second.tracked_bytes;
+            uri_to_id_.erase(it->second.uri);
+            entries_.erase(it);
+        }
+        MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
+        total_tracked_bytes_ += bytes;
+        uri_to_id_[uri_str] = id;
+        entries_.emplace(id, AssetEntry{uri_str, std::move(mesh), bytes, prev_refs});
+    }
 
     if (residency_) {
         if (source != nullptr) {
@@ -501,17 +543,20 @@ uint64_t AssetRegistry::register_mesh(std::string_view uri, MeshData mesh) {
 }
 
 const MeshData* AssetRegistry::get_mesh(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = entries_.find(id);
     return it != entries_.end() ? &it->second.mesh : nullptr;
 }
 
 const std::string* AssetRegistry::get_uri(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = entries_.find(id);
     return it != entries_.end() ? &it->second.uri : nullptr;
 }
 
 std::optional<uint64_t> AssetRegistry::find_id(std::string_view uri,
                                                const std::filesystem::path& base_dir) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (base_dir.empty()) {
         if (auto it = uri_to_id_.find(std::string(uri)); it != uri_to_id_.end()) {
             return it->second;
@@ -526,6 +571,7 @@ std::optional<uint64_t> AssetRegistry::find_id(std::string_view uri,
 }
 
 std::vector<uint64_t> AssetRegistry::all_mesh_ids() const {
+    std::lock_guard lock(registry_mutex_);
     std::vector<uint64_t> ids;
     ids.reserve(entries_.size());
     for (const auto& [id, entry] : entries_) {
@@ -536,15 +582,39 @@ std::vector<uint64_t> AssetRegistry::all_mesh_ids() const {
     return ids;
 }
 
-bool AssetRegistry::unload_mesh(uint64_t id) noexcept {
-    auto it = entries_.find(id);
-    if (it == entries_.end()) {
-        return false;
+size_t AssetRegistry::mesh_count() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return entries_.size();
+}
+
+uint64_t AssetRegistry::tracked_bytes() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return total_tracked_bytes_;
+}
+
+std::unordered_set<std::string> AssetRegistry::resident_mesh_uris() const {
+    std::lock_guard lock(registry_mutex_);
+    std::unordered_set<std::string> out;
+    out.reserve(uri_to_id_.size());
+    for (const auto& [uri, id] : uri_to_id_) {
+        (void)id;
+        out.insert(uri);
     }
-    MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-    total_tracked_bytes_ -= it->second.tracked_bytes;
-    uri_to_id_.erase(it->second.uri);
-    entries_.erase(it);
+    return out;
+}
+
+bool AssetRegistry::unload_mesh(uint64_t id) noexcept {
+    {
+        std::lock_guard lock(registry_mutex_);
+        auto it = entries_.find(id);
+        if (it == entries_.end()) {
+            return false;
+        }
+        MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+        total_tracked_bytes_ -= it->second.tracked_bytes;
+        uri_to_id_.erase(it->second.uri);
+        entries_.erase(it);
+    }
     if (residency_) {
         residency_->on_unloaded(id, AssetKind::Mesh);
     }
@@ -552,18 +622,21 @@ bool AssetRegistry::unload_mesh(uint64_t id) noexcept {
 }
 
 void AssetRegistry::retain_mesh(uint64_t id) noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (auto it = entries_.find(id); it != entries_.end()) {
         ++it->second.ref_count;
     }
 }
 
 void AssetRegistry::release_mesh(uint64_t id) noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (auto it = entries_.find(id); it != entries_.end() && it->second.ref_count > 0) {
         --it->second.ref_count;
     }
 }
 
 uint32_t AssetRegistry::mesh_ref_count(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = entries_.find(id);
     return it != entries_.end() ? it->second.ref_count : 0u;
 }
@@ -597,8 +670,11 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
         }
         canonical_uri = u->to_uri();
         const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
-        if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
-            return it->second;
+        {
+            std::lock_guard lock(registry_mutex_);
+            if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
+                return it->second;
+            }
         }
         if (!asset_db_) {
             return std::unexpected(make_error(ErrorCode::NotFound,
@@ -616,8 +692,11 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
     } else {
         canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
         const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
-        if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
-            return it->second;
+        {
+            std::lock_guard lock(registry_mutex_);
+            if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
+                return it->second;
+            }
         }
         if (!uri.starts_with("tex://")) {
             resolved_path = resolve_uri_path(uri, base_dir);
@@ -649,7 +728,10 @@ Result<uint64_t> AssetRegistry::load_texture(std::string_view uri,
     const uint64_t id = register_texture_internal(canonical_uri, std::move(*loaded), &src);
     // If BC5 forced linear while caller requested srgb=true, also alias caller's cache key
     const std::string requested_key = make_texture_cache_key(canonical_uri, srgb);
-    tex_uri_to_id_[requested_key] = id;
+    {
+        std::lock_guard lock(registry_mutex_);
+        tex_uri_to_id_[requested_key] = id;
+    }
     return id;
 }
 
@@ -719,7 +801,10 @@ Result<uint64_t> AssetRegistry::reload_texture(std::string_view uri,
     src.restreamable = true;
     const uint64_t id = register_texture_internal(canonical_uri, std::move(*loaded), &src);
     const std::string requested_key = make_texture_cache_key(canonical_uri, srgb);
-    tex_uri_to_id_[requested_key] = id;
+    {
+        std::lock_guard lock(registry_mutex_);
+        tex_uri_to_id_[requested_key] = id;
+    }
     return id;
 }
 
@@ -729,31 +814,33 @@ uint64_t AssetRegistry::register_texture_internal(std::string_view uri,
     if (texture.format == TextureFormat::BC5) {
         texture.srgb = false;
     }
-    std::string cache_key = make_texture_cache_key(uri, texture.srgb);
-    const uint64_t id = compute_asset_id(cache_key);
-    uint32_t prev_refs = 0;
-    if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
-        prev_refs = it->second.ref_count;
-        MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-        total_tracked_bytes_ -= it->second.tracked_bytes;
-        tex_uri_to_id_.erase(it->second.cache_key);
-        tex_entries_.erase(it);
-    }
-
     if (texture.mip_levels == 0) {
         texture.mip_levels = compute_mip_levels(texture.width, texture.height);
     }
+    std::string cache_key = make_texture_cache_key(uri, texture.srgb);
+    const uint64_t id = compute_asset_id(cache_key);
     const uint64_t bytes = texture.cpu_byte_size();
     const uint64_t gpu_bytes = estimate_texture_gpu_bytes(texture);
     const bool eff_srgb = texture.srgb;
-    MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
-    total_tracked_bytes_ += bytes;
-
     std::string uri_str(uri);
-    tex_uri_to_id_[cache_key] = id;
-    tex_entries_.emplace(
-        id,
-        TextureEntry{uri_str, std::move(cache_key), std::move(texture), bytes, prev_refs});
+
+    {
+        std::lock_guard lock(registry_mutex_);
+        uint32_t prev_refs = 0;
+        if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
+            prev_refs = it->second.ref_count;
+            MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+            total_tracked_bytes_ -= it->second.tracked_bytes;
+            tex_uri_to_id_.erase(it->second.cache_key);
+            tex_entries_.erase(it);
+        }
+        MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
+        total_tracked_bytes_ += bytes;
+        tex_uri_to_id_[cache_key] = id;
+        tex_entries_.emplace(
+            id,
+            TextureEntry{uri_str, std::move(cache_key), std::move(texture), bytes, prev_refs});
+    }
 
     if (residency_) {
         if (source != nullptr) {
@@ -775,11 +862,13 @@ uint64_t AssetRegistry::register_texture(std::string_view uri, TextureData textu
 }
 
 const TextureData* AssetRegistry::get_texture(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = tex_entries_.find(id);
     return it != tex_entries_.end() ? &it->second.texture : nullptr;
 }
 
 const std::string* AssetRegistry::get_texture_uri(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = tex_entries_.find(id);
     return it != tex_entries_.end() ? &it->second.uri : nullptr;
 }
@@ -788,6 +877,7 @@ std::optional<uint64_t> AssetRegistry::find_texture_id(
     std::string_view uri,
     const std::filesystem::path& base_dir,
     bool srgb) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (base_dir.empty()) {
         const std::string raw_key = make_texture_cache_key(uri, srgb);
         if (auto it = tex_uri_to_id_.find(raw_key); it != tex_uri_to_id_.end()) {
@@ -804,6 +894,7 @@ std::optional<uint64_t> AssetRegistry::find_texture_id(
 }
 
 std::vector<uint64_t> AssetRegistry::all_texture_ids() const {
+    std::lock_guard lock(registry_mutex_);
     std::vector<uint64_t> ids;
     ids.reserve(tex_entries_.size());
     for (const auto& [id, entry] : tex_entries_) {
@@ -814,21 +905,49 @@ std::vector<uint64_t> AssetRegistry::all_texture_ids() const {
     return ids;
 }
 
-bool AssetRegistry::unload_texture(uint64_t id) noexcept {
-    auto it = tex_entries_.find(id);
-    if (it == tex_entries_.end()) {
-        return false;
+size_t AssetRegistry::texture_count() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return tex_entries_.size();
+}
+
+std::unordered_set<std::string> AssetRegistry::resident_texture_keys() const {
+    std::lock_guard lock(registry_mutex_);
+    std::unordered_set<std::string> out;
+    out.reserve(tex_entries_.size() * 2u);
+    for (const auto& [id, entry] : tex_entries_) {
+        (void)id;
+        out.insert(entry.uri + (entry.texture.srgb ? "|srgb" : "|lin"));
     }
-    MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-    total_tracked_bytes_ -= it->second.tracked_bytes;
-    for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
-        if (uit->second == id) {
-            uit = tex_uri_to_id_.erase(uit);
-        } else {
-            ++uit;
+    for (const auto& [ck, id] : tex_uri_to_id_) {
+        (void)id;
+        const size_t sep = ck.find('\0');
+        if (sep != std::string::npos) {
+            const std::string_view u(ck.data(), sep);
+            const bool is_srgb = (ck.substr(sep + 1u) == "srgb");
+            out.insert(std::string(u) + (is_srgb ? "|srgb" : "|lin"));
         }
     }
-    tex_entries_.erase(it);
+    return out;
+}
+
+bool AssetRegistry::unload_texture(uint64_t id) noexcept {
+    {
+        std::lock_guard lock(registry_mutex_);
+        auto it = tex_entries_.find(id);
+        if (it == tex_entries_.end()) {
+            return false;
+        }
+        MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+        total_tracked_bytes_ -= it->second.tracked_bytes;
+        for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
+            if (uit->second == id) {
+                uit = tex_uri_to_id_.erase(uit);
+            } else {
+                ++uit;
+            }
+        }
+        tex_entries_.erase(it);
+    }
     if (residency_) {
         residency_->on_unloaded(id, AssetKind::Texture);
     }
@@ -836,18 +955,21 @@ bool AssetRegistry::unload_texture(uint64_t id) noexcept {
 }
 
 void AssetRegistry::retain_texture(uint64_t id) noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
         ++it->second.ref_count;
     }
 }
 
 void AssetRegistry::release_texture(uint64_t id) noexcept {
+    std::lock_guard lock(registry_mutex_);
     if (auto it = tex_entries_.find(id); it != tex_entries_.end() && it->second.ref_count > 0) {
         --it->second.ref_count;
     }
 }
 
 uint32_t AssetRegistry::texture_ref_count(uint64_t id) const noexcept {
+    std::lock_guard lock(registry_mutex_);
     auto it = tex_entries_.find(id);
     return it != tex_entries_.end() ? it->second.ref_count : 0u;
 }
@@ -857,10 +979,6 @@ uint32_t AssetRegistry::texture_ref_count(uint64_t id) const noexcept {
 AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
                                                std::string_view uri,
                                                const std::filesystem::path& base_dir) {
-    if (!async_) {
-        async_ = std::make_shared<AsyncState>();
-    }
-
     auto make_immediate = [&](Result<uint64_t> res) -> AsyncLoadHandle {
         std::lock_guard lock(async_->mutex);
         const uint64_t req_id = async_->next_request_id++;
@@ -873,6 +991,7 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
             rr.error = res.error();
         }
         async_->requests.emplace(req_id, std::move(rr));
+        async_->mark_terminal_locked(req_id);
         return AsyncLoadHandle{req_id, false};
     };
 
@@ -890,15 +1009,21 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
         auto u = AssetUuid::parse(uri);
         if (!u) return make_immediate(std::unexpected(u.error()));
         canonical_uri = u->to_uri();
-        if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
-            return make_immediate(it->second);
-        }
         if (!asset_db_) {
+            // Still check resident cache before rejecting missing AssetDatabase
+            std::lock_guard rlock(registry_mutex_);
+            if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+                return make_immediate(it->second);
+            }
             return make_immediate(std::unexpected(make_error(
                 ErrorCode::NotFound, "Cannot resolve asset:// URI without AssetDatabase: " + canonical_uri)));
         }
         const AssetRecord* rec = asset_db_->find_by_uuid(*u);
         if (!rec) {
+            std::lock_guard rlock(registry_mutex_);
+            if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+                return make_immediate(it->second);
+            }
             return make_immediate(std::unexpected(make_error(
                 ErrorCode::NotFound, "Asset UUID not found: " + canonical_uri)));
         }
@@ -915,9 +1040,6 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
             }
         }
         canonical_uri = canonicalize_asset_uri(uri, base_dir, "proc://");
-        if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
-            return make_immediate(it->second);
-        }
         if (!is_proc) {
             disk_path = resolve_uri_path(uri, base_dir);
             if (asset_db_) {
@@ -931,17 +1053,42 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
     const std::string dedup_key = "M:" + canonical_uri;
     const uint64_t planned_id = compute_asset_id(canonical_uri);
     uint64_t req_id = 0;
+    bool newly_queued = false;
     {
-        std::lock_guard lock(async_->mutex);
-        if (auto it = async_->in_flight_keys.find(dedup_key); it != async_->in_flight_keys.end()) {
-            return AsyncLoadHandle{it->second, false};
+        std::scoped_lock lock(registry_mutex_, async_->mutex);
+        if (auto it = uri_to_id_.find(canonical_uri); it != uri_to_id_.end()) {
+            req_id = async_->next_request_id++;
+            async_->requests.emplace(
+                req_id, AsyncState::RequestRecord{AsyncLoadState::Ready, it->second, std::nullopt, nullptr});
+            async_->mark_terminal_locked(req_id);
+            return AsyncLoadHandle{req_id, false};
         }
+        if (auto it = async_->in_flight_tasks.find(dedup_key);
+            it != async_->in_flight_tasks.end() && it->second &&
+            !it->second->cancel_flag->load(std::memory_order_acquire)) {
+            req_id = async_->next_request_id++;
+            it->second->waiting_request_ids.push_back(req_id);
+            ++it->second->active_subscribers;
+            ++async_->total_dedup_hits;
+            async_->requests.emplace(
+                req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt, it->second});
+            return AsyncLoadHandle{req_id, false};
+        }
+
         req_id = async_->next_request_id++;
-        async_->requests.emplace(req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt});
-        async_->in_flight_keys.emplace(dedup_key, req_id);
+        auto task = std::make_shared<AsyncState::InFlightTask>();
+        task->dedup_key = dedup_key;
+        task->planned_asset_id = planned_id;
+        task->is_texture = false;
+        task->waiting_request_ids.push_back(req_id);
+        task->active_subscribers = 1u;
+
+        async_->requests.emplace(
+            req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt, task});
+        async_->in_flight_tasks[dedup_key] = task;
 
         AsyncState::PendingDispatch pd{};
-        pd.request_id = req_id;
+        pd.task = std::move(task);
         pd.planned_asset_id = planned_id;
         pd.is_texture = false;
         pd.is_proc = is_proc;
@@ -953,10 +1100,12 @@ AsyncLoadHandle AssetRegistry::load_mesh_async(core::JobSystem& jobs,
         pd.base_dir = base_dir;
         pd.disk_path = std::move(disk_path);
         pd.jobs = &jobs;
+        pd.jobs_alive = jobs.liveness_token();
         async_->pending_dispatches.push_back(std::move(pd));
+        newly_queued = true;
     }
 
-    if (residency_) {
+    if (newly_queued && residency_) {
         AssetSourceDesc src{};
         src.kind = AssetKind::Mesh;
         src.uri = canonical_uri;
@@ -974,10 +1123,6 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
                                                   std::string_view uri,
                                                   const std::filesystem::path& base_dir,
                                                   bool srgb) {
-    if (!async_) {
-        async_ = std::make_shared<AsyncState>();
-    }
-
     auto make_immediate = [&](Result<uint64_t> res) -> AsyncLoadHandle {
         std::lock_guard lock(async_->mutex);
         const uint64_t req_id = async_->next_request_id++;
@@ -990,6 +1135,7 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
             rr.error = res.error();
         }
         async_->requests.emplace(req_id, std::move(rr));
+        async_->mark_terminal_locked(req_id);
         return AsyncLoadHandle{req_id, true};
     };
 
@@ -1008,15 +1154,20 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
         if (!u) return make_immediate(std::unexpected(u.error()));
         canonical_uri = u->to_uri();
         const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
-        if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
-            return make_immediate(it->second);
-        }
         if (!asset_db_) {
+            std::lock_guard rlock(registry_mutex_);
+            if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
+                return make_immediate(it->second);
+            }
             return make_immediate(std::unexpected(make_error(
                 ErrorCode::NotFound, "Cannot resolve asset:// URI without AssetDatabase: " + canonical_uri)));
         }
         const AssetRecord* rec = asset_db_->find_by_uuid(*u);
         if (!rec) {
+            std::lock_guard rlock(registry_mutex_);
+            if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
+                return make_immediate(it->second);
+            }
             return make_immediate(std::unexpected(make_error(
                 ErrorCode::NotFound, "Asset UUID not found: " + canonical_uri)));
         }
@@ -1035,10 +1186,6 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
             }
         }
         canonical_uri = canonicalize_asset_uri(uri, base_dir, "tex://");
-        const std::string cache_key = make_texture_cache_key(canonical_uri, srgb);
-        if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
-            return make_immediate(it->second);
-        }
         if (!is_proc) {
             disk_path = resolve_uri_path(uri, base_dir);
             if (asset_db_) {
@@ -1054,17 +1201,42 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
     const std::string dedup_key = "T:" + cache_key;
     const uint64_t planned_id = compute_asset_id(cache_key);
     uint64_t req_id = 0;
+    bool newly_queued = false;
     {
-        std::lock_guard lock(async_->mutex);
-        if (auto it = async_->in_flight_keys.find(dedup_key); it != async_->in_flight_keys.end()) {
-            return AsyncLoadHandle{it->second, true};
+        std::scoped_lock lock(registry_mutex_, async_->mutex);
+        if (auto it = tex_uri_to_id_.find(cache_key); it != tex_uri_to_id_.end()) {
+            req_id = async_->next_request_id++;
+            async_->requests.emplace(
+                req_id, AsyncState::RequestRecord{AsyncLoadState::Ready, it->second, std::nullopt, nullptr});
+            async_->mark_terminal_locked(req_id);
+            return AsyncLoadHandle{req_id, true};
         }
+        if (auto it = async_->in_flight_tasks.find(dedup_key);
+            it != async_->in_flight_tasks.end() && it->second &&
+            !it->second->cancel_flag->load(std::memory_order_acquire)) {
+            req_id = async_->next_request_id++;
+            it->second->waiting_request_ids.push_back(req_id);
+            ++it->second->active_subscribers;
+            ++async_->total_dedup_hits;
+            async_->requests.emplace(
+                req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt, it->second});
+            return AsyncLoadHandle{req_id, true};
+        }
+
         req_id = async_->next_request_id++;
-        async_->requests.emplace(req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt});
-        async_->in_flight_keys.emplace(dedup_key, req_id);
+        auto task = std::make_shared<AsyncState::InFlightTask>();
+        task->dedup_key = dedup_key;
+        task->planned_asset_id = planned_id;
+        task->is_texture = true;
+        task->waiting_request_ids.push_back(req_id);
+        task->active_subscribers = 1u;
+
+        async_->requests.emplace(
+            req_id, AsyncState::RequestRecord{AsyncLoadState::Pending, 0, std::nullopt, task});
+        async_->in_flight_tasks[dedup_key] = task;
 
         AsyncState::PendingDispatch pd{};
-        pd.request_id = req_id;
+        pd.task = std::move(task);
         pd.planned_asset_id = planned_id;
         pd.is_texture = true;
         pd.is_proc = is_proc;
@@ -1076,10 +1248,12 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
         pd.disk_path = std::move(disk_path);
         pd.meta_tex_settings = meta_tex_settings;
         pd.jobs = &jobs;
+        pd.jobs_alive = jobs.liveness_token();
         async_->pending_dispatches.push_back(std::move(pd));
+        newly_queued = true;
     }
 
-    if (residency_) {
+    if (newly_queued && residency_) {
         AssetSourceDesc src{};
         src.kind = AssetKind::Texture;
         src.uri = canonical_uri;
@@ -1093,51 +1267,132 @@ AsyncLoadHandle AssetRegistry::load_texture_async(core::JobSystem& jobs,
     return AsyncLoadHandle{req_id, true};
 }
 
+bool AssetRegistry::cancel_async_load(AsyncLoadHandle handle) noexcept {
+    if (!async_ || !handle.is_valid()) {
+        return false;
+    }
+    bool notify_residency = false;
+    uint64_t cancelled_planned_id = 0ULL;
+    AssetKind cancelled_kind = AssetKind::Mesh;
+
+    {
+        std::lock_guard lock(async_->mutex);
+        auto it = async_->requests.find(handle.request_id);
+        if (it == async_->requests.end() || it->second.state != AsyncLoadState::Pending) {
+            return false;
+        }
+        it->second.state = AsyncLoadState::Cancelled;
+        it->second.error = make_error(ErrorCode::InvalidArgument, "Async load cancelled");
+        std::shared_ptr<AsyncState::InFlightTask> task = std::move(it->second.task);
+        ++async_->total_cancelled;
+        async_->mark_terminal_locked(handle.request_id);
+
+        if (task && task->active_subscribers > 0u) {
+            --task->active_subscribers;
+            if (task->active_subscribers == 0u) {
+                task->cancel_flag->store(true, std::memory_order_release);
+                if (auto kit = async_->in_flight_tasks.find(task->dedup_key);
+                    kit != async_->in_flight_tasks.end() && kit->second == task) {
+                    async_->in_flight_tasks.erase(kit);
+                }
+                for (auto pit = async_->pending_dispatches.begin(); pit != async_->pending_dispatches.end();) {
+                    if (pit->task == task) {
+                        pit = async_->pending_dispatches.erase(pit);
+                    } else {
+                        ++pit;
+                    }
+                }
+                notify_residency = true;
+                cancelled_planned_id = task->planned_asset_id;
+                cancelled_kind = task->is_texture ? AssetKind::Texture : AssetKind::Mesh;
+            }
+        }
+    }
+
+    if (notify_residency && residency_) {
+        residency_->on_cancelled(cancelled_planned_id, cancelled_kind);
+    }
+    return true;
+}
+
 void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) {
     if (!async_) {
         return;
     }
     const uint32_t max_in_flight = residency_ ? residency_->budget().max_async_loads_in_flight : 0u;
-    std::vector<AsyncState::PendingDispatch> to_launch;
+    struct LaunchItem {
+        AsyncState::PendingDispatch pd;
+        core::JobSystem* target_jobs = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive_guard;
+    };
+    std::vector<LaunchItem> to_launch;
+
+    auto lock_live_jobs = [](core::JobSystem* ptr,
+                             const std::weak_ptr<std::atomic<bool>>& tok) -> std::shared_ptr<std::atomic<bool>> {
+        if (ptr == nullptr) return nullptr;
+        auto guard = tok.lock();
+        if (guard && guard->load(std::memory_order_acquire)) {
+            return guard;
+        }
+        return nullptr;
+    };
+
+    const std::weak_ptr<std::atomic<bool>> fallback_tok =
+        fallback_jobs ? fallback_jobs->liveness_token() : std::weak_ptr<std::atomic<bool>>{};
 
     {
         std::lock_guard lock(async_->mutex);
         if (async_->cancelled.load(std::memory_order_acquire)) {
             return;
         }
-        while (!async_->pending_dispatches.empty()) {
+        for (auto it = async_->pending_dispatches.begin(); it != async_->pending_dispatches.end(); ) {
+            AsyncState::PendingDispatch& entry = *it;
+            if (!entry.task || entry.task->cancel_flag->load(std::memory_order_acquire) ||
+                entry.task->active_subscribers == 0u) {
+                it = async_->pending_dispatches.erase(it);
+                continue;
+            }
             const size_t active_uncommitted =
                 static_cast<size_t>(async_->in_flight_workers) + async_->completed_queue.size();
             if (max_in_flight > 0u && active_uncommitted >= static_cast<size_t>(max_in_flight)) {
                 break;
             }
-            AsyncState::PendingDispatch pd = std::move(async_->pending_dispatches.front());
-            async_->pending_dispatches.pop_front();
-            if (pd.jobs == nullptr) {
-                pd.jobs = fallback_jobs;
+
+            core::JobSystem* target = entry.jobs;
+            auto alive_guard = lock_live_jobs(target, entry.jobs_alive);
+            if (!alive_guard) {
+                target = fallback_jobs;
+                alive_guard = lock_live_jobs(target, fallback_tok);
             }
-            if (pd.jobs == nullptr) {
-                async_->pending_dispatches.push_front(std::move(pd));
-                break;
+            if (!alive_guard) {
+                // Original JobSystem was destroyed and no live fallback JobSystem was provided:
+                // skip this entry without head-of-line blocking later entries bound to live JobSystems.
+                ++it;
+                continue;
             }
+
+            AsyncState::PendingDispatch pd = std::move(entry);
+            it = async_->pending_dispatches.erase(it);
             ++async_->in_flight_workers;
-            to_launch.push_back(std::move(pd));
+            ++async_->total_dispatched;
+            to_launch.push_back(LaunchItem{std::move(pd), target, std::move(alive_guard)});
         }
     }
 
     std::shared_ptr<AsyncState> state = async_;
-    for (AsyncState::PendingDispatch& pd : to_launch) {
+    for (LaunchItem& item : to_launch) {
+        AsyncState::PendingDispatch& pd = item.pd;
         if (residency_) {
             residency_->on_streaming(
                 pd.planned_asset_id,
                 pd.is_texture ? AssetKind::Texture : AssetKind::Mesh);
         }
-        core::JobSystem* target_jobs = pd.jobs;
+        core::JobSystem* target_jobs = item.target_jobs;
         core::JobHandle jh{};
         if (!pd.is_texture) {
             jh = target_jobs->dispatch(
                 [state,
-                 req_id = pd.request_id,
+                 task = std::move(pd.task),
                  planned_id = pd.planned_asset_id,
                  is_proc = pd.is_proc,
                  uri_cap = std::move(pd.uri),
@@ -1146,32 +1401,39 @@ void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) 
                  base_cap = std::move(pd.base_dir),
                  disk_cap = std::move(pd.disk_path),
                  mesh_scale = pd.mesh_scale]() mutable {
+                    auto is_cancelled = [&]() noexcept -> bool {
+                        return state->cancelled.load(std::memory_order_acquire) ||
+                               !task || task->cancel_flag->load(std::memory_order_acquire);
+                    };
+
                     AsyncState::CompletedJob job{};
-                    job.request_id = req_id;
+                    job.task = task;
                     job.planned_asset_id = planned_id;
                     job.is_texture = false;
                     job.canonical_uri = std::move(canon_cap);
                     job.dedup_key = std::move(dedup_key);
                     job.base_dir = std::move(base_cap);
 
-                    if (!state->cancelled.load(std::memory_order_acquire)) {
+                    if (!is_cancelled()) {
                         auto loaded = is_proc
                             ? generate_procedural_mesh(uri_cap)
                             : load_mesh_from_disk(disk_cap, mesh_scale);
-                        if (!loaded) {
-                            job.error = loaded.error();
-                        } else {
-                            compute_mesh_bounds(*loaded);
-                            const uint64_t bytes = compute_mesh_bytes(*loaded);
-                            MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
-                            job.mesh = std::move(*loaded);
-                            job.staged_bytes = bytes;
+                        if (!is_cancelled()) {
+                            if (!loaded) {
+                                job.error = loaded.error();
+                            } else {
+                                compute_mesh_bounds(*loaded);
+                                const uint64_t bytes = compute_mesh_bytes(*loaded);
+                                MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
+                                job.mesh = std::move(*loaded);
+                                job.staged_bytes = bytes;
+                            }
                         }
                     }
 
                     {
                         std::lock_guard lock(state->mutex);
-                        if (!state->cancelled.load(std::memory_order_acquire)) {
+                        if (!is_cancelled()) {
                             state->completed_queue.push_back(std::move(job));
                         } else {
                             job.release_staged_tracking();
@@ -1186,7 +1448,7 @@ void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) 
         } else {
             jh = target_jobs->dispatch(
                 [state,
-                 req_id = pd.request_id,
+                 task = std::move(pd.task),
                  planned_id = pd.planned_asset_id,
                  is_proc = pd.is_proc,
                  srgb = pd.srgb,
@@ -1196,8 +1458,13 @@ void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) 
                  base_cap = std::move(pd.base_dir),
                  disk_cap = std::move(pd.disk_path),
                  meta_tex_settings = std::move(pd.meta_tex_settings)]() mutable {
+                    auto is_cancelled = [&]() noexcept -> bool {
+                        return state->cancelled.load(std::memory_order_acquire) ||
+                               !task || task->cancel_flag->load(std::memory_order_acquire);
+                    };
+
                     AsyncState::CompletedJob job{};
-                    job.request_id = req_id;
+                    job.task = task;
                     job.planned_asset_id = planned_id;
                     job.is_texture = true;
                     job.canonical_uri = std::move(canon_cap);
@@ -1205,28 +1472,30 @@ void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) 
                     job.base_dir = std::move(base_cap);
                     job.srgb = srgb;
 
-                    if (!state->cancelled.load(std::memory_order_acquire)) {
+                    if (!is_cancelled()) {
                         auto loaded = is_proc
                             ? generate_procedural_texture(uri_cap)
                             : load_texture_from_disk(disk_cap, srgb,
                                                      meta_tex_settings ? &(*meta_tex_settings) : nullptr);
-                        if (!loaded) {
-                            job.error = loaded.error();
-                        } else {
-                            loaded->srgb = (loaded->format == TextureFormat::BC5) ? false : srgb;
-                            if (loaded->mip_levels == 0) {
-                                loaded->mip_levels = compute_mip_levels(loaded->width, loaded->height);
+                        if (!is_cancelled()) {
+                            if (!loaded) {
+                                job.error = loaded.error();
+                            } else {
+                                loaded->srgb = (loaded->format == TextureFormat::BC5) ? false : srgb;
+                                if (loaded->mip_levels == 0) {
+                                    loaded->mip_levels = compute_mip_levels(loaded->width, loaded->height);
+                                }
+                                const uint64_t bytes = loaded->cpu_byte_size();
+                                MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
+                                job.texture = std::move(*loaded);
+                                job.staged_bytes = bytes;
                             }
-                            const uint64_t bytes = loaded->cpu_byte_size();
-                            MemoryTracker::record_alloc(MemoryTag::Assets, bytes);
-                            job.texture = std::move(*loaded);
-                            job.staged_bytes = bytes;
                         }
                     }
 
                     {
                         std::lock_guard lock(state->mutex);
-                        if (!state->cancelled.load(std::memory_order_acquire)) {
+                        if (!is_cancelled()) {
                             state->completed_queue.push_back(std::move(job));
                         } else {
                             job.release_staged_tracking();
@@ -1247,7 +1516,7 @@ void AssetRegistry::dispatch_queued_async_loads(core::JobSystem* fallback_jobs) 
     }
 }
 
-uint32_t AssetRegistry::pump_async_loads() {
+uint32_t AssetRegistry::pump_async_loads(uint32_t max_commits, core::JobSystem* fallback_jobs) {
     if (!async_) {
         return 0;
     }
@@ -1255,17 +1524,43 @@ uint32_t AssetRegistry::pump_async_loads() {
     std::vector<AsyncState::CompletedJob> batch;
     {
         std::lock_guard lock(async_->mutex);
-        batch.swap(async_->completed_queue);
+        const size_t limit = (max_commits == 0u) ? 0u : static_cast<size_t>(max_commits);
+        while (!async_->completed_queue.empty() && batch.size() < limit) {
+            AsyncState::CompletedJob job = std::move(async_->completed_queue.front());
+            async_->completed_queue.pop_front();
+            // Discard jobs cancelled between worker completion and main-thread pump (zero leak!)
+            if (!job.task || job.task->active_subscribers == 0u ||
+                job.task->cancel_flag->load(std::memory_order_acquire)) {
+                job.release_staged_tracking();
+                continue;
+            }
+            batch.push_back(std::move(job));
+        }
         // Prune finished JobHandles
         std::erase_if(async_->job_handles, [](const core::JobHandle& h) { return h.is_complete(); });
     }
 
     uint32_t committed = 0;
     for (AsyncState::CompletedJob& job : batch) {
-        AsyncState::RequestRecord rec{};
+        // Re-check cancellation right before mutating registry
+        bool still_wanted = true;
+        {
+            std::lock_guard lock(async_->mutex);
+            still_wanted = job.task && job.task->active_subscribers > 0u &&
+                           !job.task->cancel_flag->load(std::memory_order_acquire);
+        }
+        if (!still_wanted) {
+            job.release_staged_tracking();
+            continue;
+        }
+
+        AsyncLoadState final_state = AsyncLoadState::Ready;
+        uint64_t final_asset_id = 0ULL;
+        std::optional<Error> final_error;
+
         if (job.error) {
-            rec.state = AsyncLoadState::Failed;
-            rec.error = *job.error;
+            final_state = AsyncLoadState::Failed;
+            final_error = *job.error;
             job.release_staged_tracking();
             if (residency_) {
                 residency_->on_load_failed(
@@ -1274,19 +1569,22 @@ uint32_t AssetRegistry::pump_async_loads() {
             }
         } else if (!job.is_texture) {
             const uint64_t id = compute_asset_id(job.canonical_uri);
-            uint32_t prev_refs = 0;
-            if (auto it = entries_.find(id); it != entries_.end()) {
-                prev_refs = it->second.ref_count;
-                MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-                total_tracked_bytes_ -= it->second.tracked_bytes;
-                uri_to_id_.erase(it->second.uri);
-                entries_.erase(it);
-            }
             const uint64_t bytes = std::exchange(job.staged_bytes, 0ULL);
             const uint64_t gpu_bytes = estimate_mesh_gpu_bytes(job.mesh);
-            total_tracked_bytes_ += bytes;
-            uri_to_id_[job.canonical_uri] = id;
-            entries_.emplace(id, AssetEntry{job.canonical_uri, std::move(job.mesh), bytes, prev_refs});
+            {
+                std::lock_guard rlock(registry_mutex_);
+                uint32_t prev_refs = 0;
+                if (auto it = entries_.find(id); it != entries_.end()) {
+                    prev_refs = it->second.ref_count;
+                    MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+                    total_tracked_bytes_ -= it->second.tracked_bytes;
+                    uri_to_id_.erase(it->second.uri);
+                    entries_.erase(it);
+                }
+                total_tracked_bytes_ += bytes;
+                uri_to_id_[job.canonical_uri] = id;
+                entries_.emplace(id, AssetEntry{job.canonical_uri, std::move(job.mesh), bytes, prev_refs});
+            }
             if (residency_) {
                 AssetSourceDesc src{};
                 src.kind = AssetKind::Mesh;
@@ -1296,29 +1594,32 @@ uint32_t AssetRegistry::pump_async_loads() {
                 src.restreamable = true;
                 residency_->on_resident(id, AssetKind::Mesh, bytes, gpu_bytes, &src);
             }
-            rec.state = AsyncLoadState::Ready;
-            rec.asset_id = id;
+            final_state = AsyncLoadState::Ready;
+            final_asset_id = id;
         } else {
             const bool eff_srgb = (job.texture.format == TextureFormat::BC5) ? false : job.srgb;
             job.texture.srgb = eff_srgb;
             std::string cache_key = make_texture_cache_key(job.canonical_uri, eff_srgb);
             const uint64_t id = compute_asset_id(cache_key);
-            uint32_t prev_refs = 0;
-            if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
-                prev_refs = it->second.ref_count;
-                MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
-                total_tracked_bytes_ -= it->second.tracked_bytes;
-                tex_uri_to_id_.erase(it->second.cache_key);
-                tex_entries_.erase(it);
-            }
             const uint64_t bytes = std::exchange(job.staged_bytes, 0ULL);
             const uint64_t gpu_bytes = estimate_texture_gpu_bytes(job.texture);
-            total_tracked_bytes_ += bytes;
-            tex_uri_to_id_[cache_key] = id;
-            tex_uri_to_id_[make_texture_cache_key(job.canonical_uri, job.srgb)] = id;
-            tex_entries_.emplace(
-                id,
-                TextureEntry{job.canonical_uri, std::move(cache_key), std::move(job.texture), bytes, prev_refs});
+            {
+                std::lock_guard rlock(registry_mutex_);
+                uint32_t prev_refs = 0;
+                if (auto it = tex_entries_.find(id); it != tex_entries_.end()) {
+                    prev_refs = it->second.ref_count;
+                    MemoryTracker::record_free(MemoryTag::Assets, it->second.tracked_bytes);
+                    total_tracked_bytes_ -= it->second.tracked_bytes;
+                    tex_uri_to_id_.erase(it->second.cache_key);
+                    tex_entries_.erase(it);
+                }
+                total_tracked_bytes_ += bytes;
+                tex_uri_to_id_[cache_key] = id;
+                tex_uri_to_id_[make_texture_cache_key(job.canonical_uri, job.srgb)] = id;
+                tex_entries_.emplace(
+                    id,
+                    TextureEntry{job.canonical_uri, std::move(cache_key), std::move(job.texture), bytes, prev_refs});
+            }
             if (residency_) {
                 if (job.planned_asset_id != id) {
                     residency_->on_load_failed(job.planned_asset_id, AssetKind::Texture);
@@ -1331,19 +1632,37 @@ uint32_t AssetRegistry::pump_async_loads() {
                 src.restreamable = true;
                 residency_->on_resident(id, AssetKind::Texture, bytes, gpu_bytes, &src);
             }
-            rec.state = AsyncLoadState::Ready;
-            rec.asset_id = id;
+            final_state = AsyncLoadState::Ready;
+            final_asset_id = id;
         }
 
         {
             std::lock_guard lock(async_->mutex);
-            async_->in_flight_keys.erase(job.dedup_key);
-            async_->requests.insert_or_assign(job.request_id, std::move(rec));
+            if (auto kit = async_->in_flight_tasks.find(job.dedup_key);
+                kit != async_->in_flight_tasks.end() && kit->second == job.task) {
+                async_->in_flight_tasks.erase(kit);
+            }
+            if (final_state == AsyncLoadState::Failed) {
+                ++async_->total_failed;
+            } else {
+                ++async_->total_completed;
+            }
+            for (uint64_t rid : job.task->waiting_request_ids) {
+                auto rit = async_->requests.find(rid);
+                if (rit == async_->requests.end() || rit->second.state != AsyncLoadState::Pending) {
+                    continue;
+                }
+                rit->second.state = final_state;
+                rit->second.asset_id = final_asset_id;
+                rit->second.error = final_error;
+                rit->second.task.reset();
+                async_->mark_terminal_locked(rid);
+            }
         }
         ++committed;
     }
 
-    dispatch_queued_async_loads(nullptr);
+    dispatch_queued_async_loads(fallback_jobs);
     return committed;
 }
 
@@ -1373,7 +1692,7 @@ void AssetRegistry::wait_async_loads(core::JobSystem& jobs) {
             std::unique_lock lock(async_->mutex);
             async_->cv.wait(lock, [&]() { return async_->in_flight_workers == 0; });
         }
-        (void)pump_async_loads();
+        (void)pump_async_loads(UINT32_MAX, &jobs);
     }
 }
 
@@ -1398,6 +1717,9 @@ Result<uint64_t> AssetRegistry::async_result(AsyncLoadHandle handle) const {
     if (it->second.state == AsyncLoadState::Pending) {
         return std::unexpected(make_error(ErrorCode::Internal, "Async load still pending"));
     }
+    if (it->second.state == AsyncLoadState::Cancelled) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Async load cancelled"));
+    }
     if (it->second.state == AsyncLoadState::Failed) {
         return std::unexpected(it->second.error
             ? *it->second.error
@@ -1414,6 +1736,24 @@ size_t AssetRegistry::pending_async_count() const noexcept {
     return async_->in_flight_workers + async_->pending_dispatches.size() + async_->completed_queue.size();
 }
 
+AsyncLoadStats AssetRegistry::async_stats() const noexcept {
+    AsyncLoadStats s{};
+    if (!async_) {
+        return s;
+    }
+    std::lock_guard lock(async_->mutex);
+    s.total_dispatched = async_->total_dispatched;
+    s.total_completed = async_->total_completed;
+    s.total_failed = async_->total_failed;
+    s.total_cancelled = async_->total_cancelled;
+    s.total_dedup_hits = async_->total_dedup_hits;
+    s.in_flight_workers = async_->in_flight_workers;
+    s.queued_dispatches = static_cast<uint32_t>(async_->pending_dispatches.size());
+    s.ready_to_commit = static_cast<uint32_t>(async_->completed_queue.size());
+    s.retained_records = static_cast<uint32_t>(async_->requests.size());
+    return s;
+}
+
 void AssetRegistry::drain_async_state() noexcept {
     if (!async_) {
         return;
@@ -1421,11 +1761,18 @@ void AssetRegistry::drain_async_state() noexcept {
     async_->cancelled.store(true, std::memory_order_release);
     {
         std::unique_lock lock(async_->mutex);
+        for (auto& [k, task] : async_->in_flight_tasks) {
+            (void)k;
+            if (task && task->cancel_flag) {
+                task->cancel_flag->store(true, std::memory_order_release);
+            }
+        }
         async_->pending_dispatches.clear();
         async_->cv.wait(lock, [&]() { return async_->in_flight_workers == 0; });
         async_->completed_queue.clear();
         async_->job_handles.clear();
-        async_->in_flight_keys.clear();
+        async_->in_flight_tasks.clear();
+        async_->completed_request_order.clear();
         async_->requests.clear();
     }
     async_->cancelled.store(false, std::memory_order_release);
@@ -1439,47 +1786,89 @@ EvictionReport AssetRegistry::evict_unused(
     EvictionReport report{};
     const uint64_t frame = residency_ ? residency_->current_frame() : 0ULL;
 
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        const uint64_t id = it->first;
-        const bool pinned = residency_ && residency_->is_pinned(id, AssetKind::Mesh);
-        if (it->second.ref_count == 0 && !pinned && !keep_mesh_ids.contains(id)) {
-            const uint64_t freed = it->second.tracked_bytes;
-            MemoryTracker::record_free(MemoryTag::Assets, freed);
-            total_tracked_bytes_ -= freed;
-            uri_to_id_.erase(it->second.uri);
-            it = entries_.erase(it);
-            if (residency_) {
-                residency_->on_evicted(id, AssetKind::Mesh, frame);
+    std::vector<uint64_t> mesh_candidates;
+    std::vector<uint64_t> tex_candidates;
+    {
+        std::lock_guard lock(registry_mutex_);
+        mesh_candidates.reserve(entries_.size());
+        for (const auto& [id, entry] : entries_) {
+            if (entry.ref_count == 0u && !keep_mesh_ids.contains(id)) {
+                mesh_candidates.push_back(id);
             }
-            ++report.evicted_meshes;
-            report.freed_bytes += freed;
-        } else {
-            ++it;
+        }
+        tex_candidates.reserve(tex_entries_.size());
+        for (const auto& [id, entry] : tex_entries_) {
+            if (entry.ref_count == 0u && !keep_texture_ids.contains(id)) {
+                tex_candidates.push_back(id);
+            }
         }
     }
 
-    for (auto it = tex_entries_.begin(); it != tex_entries_.end();) {
-        const uint64_t id = it->first;
-        const bool pinned = residency_ && residency_->is_pinned(id, AssetKind::Texture);
-        if (it->second.ref_count == 0 && !pinned && !keep_texture_ids.contains(id)) {
-            const uint64_t freed = it->second.tracked_bytes;
-            MemoryTracker::record_free(MemoryTag::Assets, freed);
-            total_tracked_bytes_ -= freed;
-            for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
-                if (uit->second == id) {
-                    uit = tex_uri_to_id_.erase(uit);
-                } else {
-                    ++uit;
+    std::vector<uint64_t> evicted_mesh_ids;
+    std::vector<uint64_t> evicted_tex_ids;
+
+    for (uint64_t id : mesh_candidates) {
+        if (residency_ && residency_->is_pinned(id, AssetKind::Mesh)) {
+            continue;
+        }
+        uint64_t freed = 0ULL;
+        bool erased = false;
+        {
+            std::lock_guard lock(registry_mutex_);
+            auto it = entries_.find(id);
+            if (it != entries_.end() && it->second.ref_count == 0u && !keep_mesh_ids.contains(id)) {
+                freed = it->second.tracked_bytes;
+                MemoryTracker::record_free(MemoryTag::Assets, freed);
+                total_tracked_bytes_ -= freed;
+                uri_to_id_.erase(it->second.uri);
+                entries_.erase(it);
+                erased = true;
+            }
+        }
+        if (erased) {
+            evicted_mesh_ids.push_back(id);
+            ++report.evicted_meshes;
+            report.freed_bytes += freed;
+        }
+    }
+
+    for (uint64_t id : tex_candidates) {
+        if (residency_ && residency_->is_pinned(id, AssetKind::Texture)) {
+            continue;
+        }
+        uint64_t freed = 0ULL;
+        bool erased = false;
+        {
+            std::lock_guard lock(registry_mutex_);
+            auto it = tex_entries_.find(id);
+            if (it != tex_entries_.end() && it->second.ref_count == 0u && !keep_texture_ids.contains(id)) {
+                freed = it->second.tracked_bytes;
+                MemoryTracker::record_free(MemoryTag::Assets, freed);
+                total_tracked_bytes_ -= freed;
+                for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
+                    if (uit->second == id) {
+                        uit = tex_uri_to_id_.erase(uit);
+                    } else {
+                        ++uit;
+                    }
                 }
+                tex_entries_.erase(it);
+                erased = true;
             }
-            it = tex_entries_.erase(it);
-            if (residency_) {
-                residency_->on_evicted(id, AssetKind::Texture, frame);
-            }
+        }
+        if (erased) {
+            evicted_tex_ids.push_back(id);
             ++report.evicted_textures;
             report.freed_bytes += freed;
-        } else {
-            ++it;
+        }
+    }
+
+    if (residency_) {
+        for (uint64_t id : evicted_mesh_ids) {
+            residency_->on_evicted(id, AssetKind::Mesh, frame);
+        }
+        for (uint64_t id : evicted_tex_ids) {
+            residency_->on_evicted(id, AssetKind::Texture, frame);
         }
     }
 
@@ -1529,6 +1918,16 @@ void AssetRegistry::touch_asset(uint64_t id,
     }
 }
 
+void AssetRegistry::demote_asset_on_unload(uint64_t id,
+                                           uint64_t frame,
+                                           float priority,
+                                           float distance,
+                                           std::optional<AssetKind> kind) {
+    if (residency_) {
+        residency_->demote_on_unload(id, frame, priority, distance, kind);
+    }
+}
+
 void AssetRegistry::set_asset_gpu_bytes(uint64_t id, AssetKind kind, uint64_t gpu_bytes) {
     if (residency_) {
         residency_->set_gpu_bytes(id, kind, gpu_bytes);
@@ -1559,20 +1958,32 @@ ResidencyEnforceResult AssetRegistry::enforce_residency_budget(
 
     for (const ResidencyEvictionCandidate& cand : candidates) {
         if (cand.kind == AssetKind::Mesh) {
-            auto it = entries_.find(cand.asset_id);
-            if (it == entries_.end()) {
-                continue;
-            }
-            if (it->second.ref_count > 0u || residency_->is_pinned(cand.asset_id, AssetKind::Mesh) ||
+            if (residency_->is_pinned(cand.asset_id, AssetKind::Mesh) ||
                 active_mesh_refs.contains(cand.asset_id)) {
                 continue;
             }
+            uint64_t freed_cpu = 0ULL;
+            bool evicted = false;
+            bool still_present = false;
             residency_->on_evicting(cand.asset_id, AssetKind::Mesh);
-            const uint64_t freed_cpu = it->second.tracked_bytes;
-            MemoryTracker::record_free(MemoryTag::Assets, freed_cpu);
-            total_tracked_bytes_ -= freed_cpu;
-            uri_to_id_.erase(it->second.uri);
-            entries_.erase(it);
+            {
+                std::lock_guard lock(registry_mutex_);
+                auto it = entries_.find(cand.asset_id);
+                still_present = (it != entries_.end());
+                if (it != entries_.end() && it->second.ref_count == 0u) {
+                    freed_cpu = it->second.tracked_bytes;
+                    MemoryTracker::record_free(MemoryTag::Assets, freed_cpu);
+                    total_tracked_bytes_ -= freed_cpu;
+                    uri_to_id_.erase(it->second.uri);
+                    entries_.erase(it);
+                    evicted = true;
+                    still_present = false;
+                }
+            }
+            if (!evicted) {
+                residency_->on_evict_aborted(cand.asset_id, AssetKind::Mesh, still_present);
+                continue;
+            }
             residency_->on_evicted(cand.asset_id, AssetKind::Mesh, frame);
             ++result.evicted_meshes;
             result.freed_cpu_bytes += freed_cpu;
@@ -1581,26 +1992,38 @@ ResidencyEnforceResult AssetRegistry::enforce_residency_budget(
                 on_evict_cb(cand.asset_id, AssetKind::Mesh);
             }
         } else {
-            auto it = tex_entries_.find(cand.asset_id);
-            if (it == tex_entries_.end()) {
-                continue;
-            }
-            if (it->second.ref_count > 0u || residency_->is_pinned(cand.asset_id, AssetKind::Texture) ||
+            if (residency_->is_pinned(cand.asset_id, AssetKind::Texture) ||
                 active_texture_refs.contains(cand.asset_id)) {
                 continue;
             }
+            uint64_t freed_cpu = 0ULL;
+            bool evicted = false;
+            bool still_present = false;
             residency_->on_evicting(cand.asset_id, AssetKind::Texture);
-            const uint64_t freed_cpu = it->second.tracked_bytes;
-            MemoryTracker::record_free(MemoryTag::Assets, freed_cpu);
-            total_tracked_bytes_ -= freed_cpu;
-            for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
-                if (uit->second == cand.asset_id) {
-                    uit = tex_uri_to_id_.erase(uit);
-                } else {
-                    ++uit;
+            {
+                std::lock_guard lock(registry_mutex_);
+                auto it = tex_entries_.find(cand.asset_id);
+                still_present = (it != tex_entries_.end());
+                if (it != tex_entries_.end() && it->second.ref_count == 0u) {
+                    freed_cpu = it->second.tracked_bytes;
+                    MemoryTracker::record_free(MemoryTag::Assets, freed_cpu);
+                    total_tracked_bytes_ -= freed_cpu;
+                    for (auto uit = tex_uri_to_id_.begin(); uit != tex_uri_to_id_.end();) {
+                        if (uit->second == cand.asset_id) {
+                            uit = tex_uri_to_id_.erase(uit);
+                        } else {
+                            ++uit;
+                        }
+                    }
+                    tex_entries_.erase(it);
+                    evicted = true;
+                    still_present = false;
                 }
             }
-            tex_entries_.erase(it);
+            if (!evicted) {
+                residency_->on_evict_aborted(cand.asset_id, AssetKind::Texture, still_present);
+                continue;
+            }
             residency_->on_evicted(cand.asset_id, AssetKind::Texture, frame);
             ++result.evicted_textures;
             result.freed_cpu_bytes += freed_cpu;
@@ -1626,8 +2049,11 @@ Result<uint64_t> AssetRegistry::ensure_mesh_resident(uint64_t id) {
     if (id == 0ULL) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid mesh asset ID 0"));
     }
-    if (entries_.contains(id)) {
-        return id;
+    {
+        std::lock_guard lock(registry_mutex_);
+        if (entries_.contains(id)) {
+            return id;
+        }
     }
     if (!residency_) {
         return std::unexpected(make_error(ErrorCode::NotFound, "Mesh asset not resident"));
@@ -1644,8 +2070,11 @@ Result<uint64_t> AssetRegistry::ensure_texture_resident(uint64_t id) {
     if (id == 0ULL) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid texture asset ID 0"));
     }
-    if (tex_entries_.contains(id)) {
-        return id;
+    {
+        std::lock_guard lock(registry_mutex_);
+        if (tex_entries_.contains(id)) {
+            return id;
+        }
     }
     if (!residency_) {
         return std::unexpected(make_error(ErrorCode::NotFound, "Texture asset not resident"));
@@ -1669,19 +2098,22 @@ std::optional<ResidencyRecord> AssetRegistry::residency_record(uint64_t id, Asse
 void AssetRegistry::clear() noexcept {
     drain_async_state();
 
-    for (const auto& [id, entry] : entries_) {
-        (void)id;
-        MemoryTracker::record_free(MemoryTag::Assets, entry.tracked_bytes);
+    {
+        std::lock_guard lock(registry_mutex_);
+        for (const auto& [id, entry] : entries_) {
+            (void)id;
+            MemoryTracker::record_free(MemoryTag::Assets, entry.tracked_bytes);
+        }
+        for (const auto& [id, entry] : tex_entries_) {
+            (void)id;
+            MemoryTracker::record_free(MemoryTag::Assets, entry.tracked_bytes);
+        }
+        total_tracked_bytes_ = 0;
+        entries_.clear();
+        uri_to_id_.clear();
+        tex_entries_.clear();
+        tex_uri_to_id_.clear();
     }
-    for (const auto& [id, entry] : tex_entries_) {
-        (void)id;
-        MemoryTracker::record_free(MemoryTag::Assets, entry.tracked_bytes);
-    }
-    total_tracked_bytes_ = 0;
-    entries_.clear();
-    uri_to_id_.clear();
-    tex_entries_.clear();
-    tex_uri_to_id_.clear();
     if (residency_) {
         residency_->clear();
     }

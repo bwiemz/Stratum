@@ -3545,16 +3545,28 @@ void EditorApp::build_profiler_overlay_ui() {
     const std::string r_gpu_lim_s = r_gpu_lim > 0ULL
         ? std::format("{:.1f}M", static_cast<double>(r_gpu_lim) / (1024.0 * 1024.0))
         : std::string("inf");
-    const std::string res_buf = std::format(
-        "Res: {}({}p) C:{:.1f}M/{} G:{:.1f}M/{} Ev:{} Th:{}",
-        rstats.resident_count,
-        rstats.pinned_count,
-        r_cpu_mb,
-        r_cpu_lim_s,
-        r_gpu_mb,
-        r_gpu_lim_s,
-        static_cast<unsigned long long>(rstats.evictions_total),
-        static_cast<unsigned long long>(rstats.thrash_warnings));
+    const std::string res_buf = [&]() {
+        std::string base = std::format(
+            "Res: {}({}p) C:{:.1f}M/{} G:{:.1f}M/{} Ev:{} Th:{}",
+            rstats.resident_count,
+            rstats.pinned_count,
+            r_cpu_mb,
+            r_cpu_lim_s,
+            r_gpu_mb,
+            r_gpu_lim_s,
+            static_cast<unsigned long long>(rstats.evictions_total),
+            static_cast<unsigned long long>(rstats.thrash_warnings));
+        if (const runtime::WorldStreamer* ws = runtime_.world_streamer(); ws && ws->is_initialized()) {
+            const runtime::WorldStreamerStats ss = ws->stats();
+            base += std::format(" | Strm L:{}/{} J:{} H:{} X:{}",
+                                ss.loaded_cells,
+                                ss.total_cells,
+                                ws->pending_job_count(),
+                                ss.hlod_cells,
+                                static_cast<unsigned long long>(ss.total_loads_cancelled));
+        }
+        return base;
+    }();
     ui_.add_text(inner_x, py + ph - 46.0f, fit_overlay_label(res_buf, inner_w),
                  rstats.thrash_warnings > 0ULL
                      ? pack_rgba(245, 185, 85, 255)

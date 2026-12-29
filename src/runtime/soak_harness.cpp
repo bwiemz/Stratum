@@ -1476,4 +1476,565 @@ Status write_soak_report_json(const std::filesystem::path& path, const SoakRepor
     return {};
 }
 
+// ============================================================================
+// Large-World Streaming & Async Asset Loading Stress Mode (Rank 7 P1)
+// ============================================================================
+
+Result<StreamingStressWorldInfo> generate_streaming_stress_world(
+    const std::filesystem::path& out_dir,
+    const StreamingStressConfig& config) {
+    if (out_dir.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty streaming stress out_dir"));
+    }
+    const uint32_t dim = std::clamp(config.grid_dim, 2u, 32u);
+    const float cs = std::max(8.0f, config.cell_size_m);
+    const uint32_t mesh_res = std::clamp(config.mesh_grid_res, 8u, 256u);
+    const uint32_t tex_dim = std::clamp(config.texture_dim, 32u, 1024u);
+
+    std::error_code ec;
+    const std::filesystem::path cells_dir = out_dir / "cells";
+    const std::filesystem::path shared_dir = out_dir / "shared";
+    std::filesystem::create_directories(cells_dir, ec);
+    std::filesystem::create_directories(shared_dir, ec);
+    if (ec) {
+        return std::unexpected(make_error(ErrorCode::IoError, "Failed to create streaming stress dirs: " + ec.message()));
+    }
+
+    StreamingStressWorldInfo info{};
+    info.root_dir = out_dir;
+    info.total_cells = dim * dim;
+    info.base_scene_path = out_dir / "base_scene.stscene";
+    info.manifest_path = out_dir / "world.stpartition";
+
+    // Base always-resident scene (camera + sun + floor plane)
+    {
+        scene::SceneDocument base{};
+        base.schema_version = scene::kCurrentSceneSchemaVersion;
+        base.name = "StreamingStressBase";
+        scene::SceneCamera cam{};
+        cam.name = "MainCamera";
+        cam.pos = {cs * 0.5f, 12.0f, cs * 0.5f + 16.0f};
+        cam.look_at = {cs * 0.5f, 1.0f, cs * 0.5f};
+        cam.primary = true;
+        base.cameras.push_back(cam);
+
+        scene::SceneLight sun{};
+        sun.name = "Sun";
+        sun.type = "directional";
+        sun.dir = {-0.35f, -1.0f, -0.3f};
+        sun.intensity = 2.6f;
+        base.lights.push_back(sun);
+
+        scene::SceneEntity floor{};
+        floor.name = "WorldFloor";
+        floor.mesh = "proc://plane";
+        floor.pos = {cs * static_cast<float>(dim) * 0.5f, 0.0f, cs * static_cast<float>(dim) * 0.5f};
+        floor.scale = {cs * static_cast<float>(dim) * 0.6f, 1.0f, cs * static_cast<float>(dim) * 0.6f};
+        floor.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Static,
+            .mass = 0.0f,
+            .shape = ecs::ShapeType::Plane,
+            .plane_normal = {0.0f, 1.0f, 0.0f},
+            .plane_offset = 0.0f
+        };
+        base.entities.push_back(std::move(floor));
+
+        if (auto st = scene::save_stscene(info.base_scene_path, base); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    // Shared cross-cell asset (exercises multi-cell concurrent async decode dedup!)
+    const std::filesystem::path shared_mesh_path = shared_dir / "shared_pylon.stmesh";
+    {
+        assets::MeshData shared_m = assets::make_plane_mesh(1.5f, 24u);
+        assets::compute_mesh_bounds(shared_m);
+        if (auto st = assets::save_stmesh(shared_mesh_path, shared_m); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    // Build base mesh template once, perturb per cell for unique geometry + exact byte accounting
+    const assets::MeshData base_mesh = assets::make_plane_mesh(cs * 0.35f, mesh_res);
+    const uint64_t per_mesh_bytes =
+        static_cast<uint64_t>(base_mesh.vertices.size()) * sizeof(assets::PackedVertex) +
+        static_cast<uint64_t>(base_mesh.indices.size()) * sizeof(uint32_t);
+
+    scene::WorldPartitionManifest man{};
+    man.schema_version = scene::kCurrentWorldPartitionVersion;
+    man.name = "StreamingStressWorld";
+    man.base_scene_path = "base_scene.stscene";
+    man.grid.cell_size_m = cs;
+    man.grid.load_radius_m = config.load_radius_m;
+    man.grid.unload_radius_m = std::max(config.unload_radius_m, config.load_radius_m + 2.0f);
+    man.grid.hlod_radius_m = config.hlod_radius_m > 0.0f
+        ? std::max(config.hlod_radius_m, man.grid.unload_radius_m + 4.0f)
+        : 0.0f;
+    man.grid.hlod_unload_radius_m = (man.grid.hlod_radius_m > 0.0f && config.hlod_unload_radius_m >= man.grid.hlod_radius_m)
+        ? config.hlod_unload_radius_m
+        : 0.0f;
+    man.grid.max_commits_per_frame = std::clamp(config.max_commits_per_frame, 1u, 64u);
+
+    const scene::GridCoord corrupt_coord{static_cast<int32_t>(dim / 2u), static_cast<int32_t>(dim / 2u)};
+    info.corrupt_target_coord = corrupt_coord;
+
+    assets::TextureData tex_buf{};
+    tex_buf.width = tex_dim;
+    tex_buf.height = tex_dim;
+    tex_buf.mip_levels = 1u;
+    tex_buf.srgb = true;
+    tex_buf.format = assets::TextureFormat::RGBA8;
+    tex_buf.rgba8.resize(static_cast<size_t>(tex_dim) * static_cast<size_t>(tex_dim) * 4u);
+
+    for (uint32_t cz = 0u; cz < dim; ++cz) {
+        for (uint32_t cx = 0u; cx < dim; ++cx) {
+            const uint32_t cid = cz * dim + cx;
+            const std::string tag = std::to_string(cx) + "_" + std::to_string(cz);
+            const std::string mesh_file = "mesh_" + tag + ".stmesh";
+            const std::string tex_file = "tex_" + tag + ".sttex";
+            const std::string scene_file = "cell_" + tag + ".stscene";
+
+            assets::MeshData cm = base_mesh;
+            const float ripple = 0.01f * static_cast<float>((cid % 19u) + 1u);
+            for (size_t vi = 0u; vi < cm.vertices.size(); vi += 32u) {
+                cm.vertices[vi].pos[1] += ripple * static_cast<float>((vi / 32u) % 7u);
+            }
+            assets::compute_mesh_bounds(cm);
+            if (auto st = assets::save_stmesh(cells_dir / mesh_file, cm); !st) {
+                return std::unexpected(st.error());
+            }
+
+            const uint8_t r_base = static_cast<uint8_t>((cx * 37u + 40u) & 0xFFu);
+            const uint8_t g_base = static_cast<uint8_t>((cz * 41u + 55u) & 0xFFu);
+            const uint8_t b_base = static_cast<uint8_t>(((cx ^ cz) * 29u + 70u) & 0xFFu);
+            for (uint32_t y = 0u; y < tex_dim; ++y) {
+                const size_t row = static_cast<size_t>(y) * tex_dim * 4u;
+                for (uint32_t x = 0u; x < tex_dim; ++x) {
+                    const size_t o = row + static_cast<size_t>(x) * 4u;
+                    const uint8_t pat = static_cast<uint8_t>(((x >> 3u) ^ (y >> 3u)) * 13u);
+                    tex_buf.rgba8[o + 0u] = static_cast<uint8_t>(r_base ^ pat);
+                    tex_buf.rgba8[o + 1u] = static_cast<uint8_t>(g_base + (pat >> 1u));
+                    tex_buf.rgba8[o + 2u] = static_cast<uint8_t>(b_base + (pat >> 2u));
+                    tex_buf.rgba8[o + 3u] = 255u;
+                }
+            }
+            if (auto st = assets::save_sttex(cells_dir / tex_file, tex_buf); !st) {
+                return std::unexpected(st.error());
+            }
+            info.total_dataset_bytes += per_mesh_bytes + tex_buf.cpu_byte_size();
+
+            const float wx = (static_cast<float>(cx) + 0.5f) * cs;
+            const float wz = (static_cast<float>(cz) + 0.5f) * cs;
+
+            scene::SceneDocument cdoc{};
+            cdoc.schema_version = scene::kCurrentSceneSchemaVersion;
+            cdoc.name = "Cell_" + tag;
+
+            scene::SceneEntity landmark{};
+            landmark.name = "Landmark_" + tag;
+            landmark.id = scene::EntityId{0x57A70000ULL, static_cast<uint64_t>(cid) * 2ULL + 1ULL};
+            landmark.pos = Float3{wx, 0.5f, wz};
+            landmark.scale = Float3{1.0f, 1.0f, 1.0f};
+            landmark.mesh = mesh_file;
+            scene::SceneMaterial smat{};
+            smat.albedo = Float4{static_cast<float>(r_base) / 255.0f,
+                                 static_cast<float>(g_base) / 255.0f,
+                                 static_cast<float>(b_base) / 255.0f, 1.0f};
+            smat.albedo_tex = tex_file;
+            smat.roughness = 0.55f;
+            smat.metallic = 0.15f;
+            landmark.material = smat;
+            cdoc.entities.push_back(std::move(landmark));
+
+            scene::SceneEntity pylon{};
+            pylon.name = "Pylon_" + tag;
+            pylon.id = scene::EntityId{0x57A70000ULL, static_cast<uint64_t>(cid) * 2ULL + 2ULL};
+            pylon.pos = Float3{wx + 4.0f, 1.0f, wz - 4.0f};
+            pylon.scale = Float3{1.0f, 2.0f, 1.0f};
+            pylon.mesh = "../shared/shared_pylon.stmesh";
+            cdoc.entities.push_back(std::move(pylon));
+
+            const std::filesystem::path cpath = cells_dir / scene_file;
+            if (auto st = scene::save_stscene(cpath, cdoc); !st) {
+                return std::unexpected(st.error());
+            }
+
+            if (static_cast<int32_t>(cx) == corrupt_coord.x && static_cast<int32_t>(cz) == corrupt_coord.z) {
+                info.corrupt_target_path = cpath;
+                info.corrupt_target_valid_doc = cdoc;
+            }
+
+            scene::WorldCellDesc cd{};
+            cd.coord = scene::GridCoord{static_cast<int32_t>(cx), static_cast<int32_t>(cz)};
+            cd.scene_path = "cells/" + scene_file;
+            cd.world_bounds = AABB{Vec3(static_cast<float>(cx) * cs, 0.0f, static_cast<float>(cz) * cs),
+                                   Vec3(static_cast<float>(cx + 1u) * cs, 8.0f, static_cast<float>(cz + 1u) * cs)};
+            cd.entity_count = 2u;
+            cd.hlod.enabled = (man.grid.hlod_radius_m > 0.0f);
+            cd.hlod.mesh_uri = "proc://cube";
+            cd.hlod.center = Float3{wx, 2.0f, wz};
+            cd.hlod.scale = Float3{cs * 0.4f, 4.0f, cs * 0.4f};
+            cd.hlod.albedo = Float4{static_cast<float>(r_base) / 255.0f,
+                                    static_cast<float>(g_base) / 255.0f,
+                                    static_cast<float>(b_base) / 255.0f, 1.0f};
+            cd.hlod.roughness = 0.85f;
+            cd.hlod.metallic = 0.05f;
+            cd.hlod.bounds = cd.world_bounds;
+            man.cells.push_back(std::move(cd));
+        }
+    }
+
+    if (auto st = scene::save_world_partition(info.manifest_path, man); !st) {
+        return std::unexpected(st.error());
+    }
+    return info;
+}
+
+void finalize_streaming_stress_report(StreamingStressReport& report,
+                                      const StreamingStressConfig& config,
+                                      std::span<const double> frame_times_ms,
+                                      uint64_t leaked_bytes_after_teardown) {
+    report.leaked_bytes_after_teardown = leaked_bytes_after_teardown;
+    if (!frame_times_ms.empty()) {
+        std::vector<double> sorted(frame_times_ms.begin(), frame_times_ms.end());
+        std::sort(sorted.begin(), sorted.end());
+        double sum = 0.0;
+        for (double v : sorted) sum += v;
+        report.avg_frame_ms = sum / static_cast<double>(sorted.size());
+        report.p50_frame_ms = percentile_sorted(sorted, 0.50);
+        report.p95_frame_ms = percentile_sorted(sorted, 0.95);
+        report.p99_frame_ms = percentile_sorted(sorted, 0.99);
+        report.max_frame_ms = sorted.back();
+    }
+
+    if (report.leaked_bytes_after_teardown != 0ULL) {
+        report.violations.push_back(
+            "leaked_bytes_after_teardown=" + std::to_string(report.leaked_bytes_after_teardown) + " (expected 0)");
+    }
+    if (report.cells_loaded == 0ULL) {
+        report.violations.push_back("cells_loaded=0 (expected > 0)");
+    }
+    if (config.teleports > 0u && report.cells_unloaded == 0ULL) {
+        report.violations.push_back("cells_unloaded=0 across teleports (expected > 0)");
+    }
+    if (config.inject_corrupt_cell && report.corrupt_cell_recoveries == 0ULL) {
+        report.violations.push_back("corrupt_cell_recoveries=0 (expected >= 1)");
+    }
+    if (config.budget_mb > 0u) {
+        const uint64_t hard_bytes = static_cast<uint64_t>(config.budget_mb) * 1024ULL * 1024ULL;
+        if (report.final_cpu_residency_bytes > hard_bytes) {
+            report.violations.push_back(
+                "final_cpu_residency_bytes=" + std::to_string(report.final_cpu_residency_bytes) +
+                " exceeds hard budget=" + std::to_string(hard_bytes));
+        }
+        if (report.final_gpu_residency_bytes > hard_bytes) {
+            report.violations.push_back(
+                "final_gpu_residency_bytes=" + std::to_string(report.final_gpu_residency_bytes) +
+                " exceeds hard budget=" + std::to_string(hard_bytes));
+        }
+    }
+    report.passed = report.violations.empty();
+}
+
+Result<StreamingStressReport> run_cpu_streaming_stress(const StreamingStressConfig& config) {
+    const auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path base_parent =
+        config.work_dir.empty() ? core::os_temp_dir() : config.work_dir;
+    const std::filesystem::path world_dir =
+        base_parent / ("stratum_stream_stress_" + std::to_string(core::os_pid()) + "_" + std::to_string(ns));
+
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{world_dir};
+
+    auto world_res = generate_streaming_stress_world(world_dir, config);
+    if (!world_res) {
+        return std::unexpected(world_res.error());
+    }
+    const StreamingStressWorldInfo winfo = std::move(*world_res);
+
+    StreamingStressReport rep{};
+    rep.backend = config.backend_name;
+    rep.grid_dim = std::clamp(config.grid_dim, 2u, 32u);
+    rep.total_cells = winfo.total_cells;
+    rep.frames = config.frames;
+    rep.teleports = config.teleports;
+    rep.budget_mb = config.budget_mb;
+    rep.total_dataset_bytes = winfo.total_dataset_bytes;
+
+    std::vector<double> frame_times_ms;
+    frame_times_ms.reserve(config.frames + 64u);
+
+    {
+        runtime::SimulationSession sim;
+        runtime::SimulationSessionConfig scfg{};
+        scfg.headless_audio = true;
+        scfg.enable_audio = false;
+        scfg.enable_animation = false;
+        scfg.enable_ai = false;
+        scfg.enable_scripts = false;
+        scfg.enable_particles = false;
+        scfg.enable_cloth_hair = false;
+        scfg.enable_ui = false;
+        scfg.enable_job_system = true;
+        scfg.scene_path = winfo.base_scene_path;
+        if (auto st = sim.init(scfg); !st) {
+            return std::unexpected(st.error());
+        }
+
+        if (config.budget_mb > 0u) {
+            const uint64_t hard_b = static_cast<uint64_t>(config.budget_mb) * 1024ULL * 1024ULL;
+            assets::ResidencyBudgetConfig bcfg{};
+            bcfg.cpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+            bcfg.cpu_hard_budget_bytes = hard_b;
+            bcfg.gpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+            bcfg.gpu_hard_budget_bytes = hard_b;
+            bcfg.max_async_loads_in_flight = config.max_async_loads_in_flight;
+            bcfg.max_evictions_per_frame = 8u;
+            bcfg.min_frames_before_evict = 1u;
+            bcfg.thrash_window_frames = 12u;
+            sim.assets().set_residency_budget(bcfg);
+        }
+
+        runtime::WorldStreamerConfig wcfg{};
+        wcfg.auto_evict_on_unload = true;
+        wcfg.deterministic_sync = config.deterministic_sync;
+        if (auto st = sim.attach_world_partition(winfo.manifest_path, wcfg); !st) {
+            sim.shutdown();
+            return std::unexpected(st.error());
+        }
+
+        runtime::WorldStreamer* ws = sim.world_streamer();
+        const float cs = config.cell_size_m;
+        const float world_span = static_cast<float>(rep.grid_dim) * cs;
+        const float eff_unload_r = std::max(config.unload_radius_m, config.load_radius_m + 2.0f);
+        const float eff_hlod_r = (config.hlod_radius_m > 0.0f)
+            ? std::max(config.hlod_radius_m, eff_unload_r + 4.0f) : 0.0f;
+        const float far_park = -(std::max(eff_unload_r, eff_hlod_r) + cs * 4.0f);
+        const Vec3 far_park_pos(far_park, 2.0f, far_park);
+        const bool small_grid = (world_span <= eff_unload_r * 2.5f);
+
+        auto step_at = [&](Vec3 pos) -> Status {
+            const auto t0 = std::chrono::steady_clock::now();
+            ws->set_primary_source(pos);
+            if (auto st = ws->update(); !st) return st;
+            const auto t1 = std::chrono::steady_clock::now();
+            frame_times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            return {};
+        };
+
+        // Phase 1: Rapid cross-map teleports (some single-frame teleports cancel in-flight jobs!)
+        const uint32_t tp_count = std::max(1u, config.teleports);
+        for (uint32_t tp = 0u; tp < tp_count; ++tp) {
+            const uint32_t cx = (tp * 5u + (tp % 2u) * (rep.grid_dim - 1u)) % rep.grid_dim;
+            const uint32_t cz = (tp * 3u + ((tp / 2u) % 2u) * (rep.grid_dim - 1u)) % rep.grid_dim;
+            const Vec3 pos = (small_grid && (tp % 2u) == 1u)
+                ? far_park_pos
+                : Vec3((static_cast<float>(cx) + 0.5f) * cs, 2.0f,
+                       (static_cast<float>(cz) + 0.5f) * cs);
+            const uint32_t dwell = ((tp % 3u) == 0u) ? 1u : 6u;
+            for (uint32_t d = 0u; d < dwell; ++d) {
+                if (auto st = step_at(pos); !st) {
+                    sim.shutdown();
+                    return std::unexpected(st.error());
+                }
+            }
+            if ((tp % 3u) != 0u) {
+                if (auto st = ws->flush_pending(true); !st) {
+                    sim.shutdown();
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+
+        // Phase 2: Zigzag boundary oscillation inside hysteresis band (load_r .. unload_r)
+        const Vec3 base_c0(cs * 0.5f, 2.0f, cs * 0.5f);
+        if (auto st = step_at(base_c0); !st) {
+            sim.shutdown();
+            return std::unexpected(st.error());
+        }
+        if (auto st = ws->flush_pending(true); !st) {
+            sim.shutdown();
+            return std::unexpected(st.error());
+        }
+        const float hyst_mid_x = cs + (config.load_radius_m + config.unload_radius_m) * 0.5f;
+        const float hyst_amp = std::max(1.0f, (config.unload_radius_m - config.load_radius_m) * 0.3f);
+        for (uint32_t zf = 0u; zf < config.zigzag_frames; ++zf) {
+            const float ox = (zf % 2u == 0u) ? (hyst_mid_x - hyst_amp) : (hyst_mid_x + hyst_amp);
+            if (auto st = step_at(Vec3(ox, 2.0f, cs * 0.5f)); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+        }
+
+        // Phase 3: Corrupt cell fault injection + recovery
+        if (config.inject_corrupt_cell && !winfo.corrupt_target_path.empty()) {
+            // Park far outside all streaming/HLOD radii and flush so target cell is guaranteed unloaded
+            if (auto st = step_at(far_park_pos); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+            if (auto st = ws->flush_pending(true); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+            {
+                std::ofstream ofs(winfo.corrupt_target_path, std::ios::binary | std::ios::trunc);
+                ofs << "scene \"CorruptedStreamingCell\" { entity \"Broken\" { pos: [bad_nan, 0, 0] } \n";
+            }
+            const Vec3 corrupt_pos(
+                (static_cast<float>(winfo.corrupt_target_coord.x) + 0.5f) * cs,
+                2.0f,
+                (static_cast<float>(winfo.corrupt_target_coord.z) + 0.5f) * cs);
+            for (uint32_t f = 0u; f < 4u; ++f) {
+                if (auto st = step_at(corrupt_pos); !st) {
+                    sim.shutdown();
+                    return std::unexpected(st.error());
+                }
+            }
+            if (auto st = ws->flush_pending(true); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+
+            // Repair corrupt cell on disk and recover via retry_failed_cells()!
+            if (auto st = scene::save_stscene(winfo.corrupt_target_path, winfo.corrupt_target_valid_doc); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+            ws->retry_failed_cells();
+            if (auto st = step_at(corrupt_pos); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+            if (auto st = ws->flush_pending(true); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+        }
+
+        // Phase 4: Remaining smooth diagonal sweep frames up to config.frames
+        while (frame_times_ms.size() < config.frames) {
+            const float t = static_cast<float>(frame_times_ms.size()) /
+                            static_cast<float>(std::max(1u, config.frames));
+            const float px = std::clamp(t * world_span, cs * 0.5f, world_span - cs * 0.5f);
+            const float pz = std::clamp((0.5f + 0.45f * std::sin(t * 12.56637f)) * world_span,
+                                        cs * 0.5f, world_span - cs * 0.5f);
+            if (auto st = step_at(Vec3(px, 2.0f, pz)); !st) {
+                sim.shutdown();
+                return std::unexpected(st.error());
+            }
+        }
+        if (auto st = ws->flush_pending(true); !st) {
+            sim.shutdown();
+            return std::unexpected(st.error());
+        }
+
+        const runtime::WorldStreamerStats wss = ws->stats();
+        const assets::ResidencyStats rs = sim.assets().residency_stats();
+        rep.cells_loaded = wss.total_cells_committed;
+        rep.cells_unloaded = wss.total_cells_unloaded;
+        rep.loads_dispatched = wss.total_loads_dispatched;
+        rep.cancellations = wss.total_loads_cancelled;
+        rep.hlod_swaps = wss.total_hlod_swaps;
+        rep.failed_loads = wss.total_failed_loads;
+        rep.corrupt_cell_recoveries = wss.total_corrupt_recoveries;
+        rep.asset_dedup_hits = wss.total_asset_dedup_hits;
+        rep.peak_cpu_residency_bytes = rs.cpu_peak_bytes;
+        rep.peak_gpu_residency_bytes = rs.gpu_peak_bytes;
+        rep.final_cpu_residency_bytes = rs.cpu_used_bytes;
+        rep.final_gpu_residency_bytes = rs.gpu_used_bytes;
+        rep.evictions_total = rs.evictions_total;
+        rep.reloads_total = rs.reloads_total;
+        rep.thrash_warnings = rs.thrash_warnings;
+        rep.budget_overrun_frames = rs.budget_overrun_frames;
+
+        sim.shutdown();
+    }
+
+    finalize_streaming_stress_report(rep, config, frame_times_ms, MemoryTracker::total_live_bytes());
+    return rep;
+}
+
+scene::JsonValue streaming_stress_report_to_json(const StreamingStressReport& report) {
+    scene::JsonValue root = scene::JsonValue::make_object();
+    root.set("mode", std::string("streaming_stress"));
+    root.set("backend", report.backend);
+    root.set("grid_dim", report.grid_dim);
+    root.set("total_cells", report.total_cells);
+    root.set("frames", report.frames);
+    root.set("teleports", report.teleports);
+    root.set("budget_mb", report.budget_mb);
+    root.set("total_dataset_bytes", report.total_dataset_bytes);
+
+    root.set("cells_loaded", report.cells_loaded);
+    root.set("cells_unloaded", report.cells_unloaded);
+    root.set("loads_dispatched", report.loads_dispatched);
+    root.set("cancellations", report.cancellations);
+    root.set("hlod_swaps", report.hlod_swaps);
+    root.set("failed_loads", report.failed_loads);
+    root.set("corrupt_cell_recoveries", report.corrupt_cell_recoveries);
+    root.set("asset_dedup_hits", report.asset_dedup_hits);
+
+    root.set("peak_cpu_residency_bytes", report.peak_cpu_residency_bytes);
+    root.set("peak_gpu_residency_bytes", report.peak_gpu_residency_bytes);
+    root.set("final_cpu_residency_bytes", report.final_cpu_residency_bytes);
+    root.set("final_gpu_residency_bytes", report.final_gpu_residency_bytes);
+    root.set("peak_vram_delta_bytes", report.peak_vram_delta_bytes);
+    root.set("evictions_total", report.evictions_total);
+    root.set("reloads_total", report.reloads_total);
+    root.set("thrash_warnings", report.thrash_warnings);
+    root.set("budget_overrun_frames", report.budget_overrun_frames);
+
+    root.set("avg_frame_ms", report.avg_frame_ms);
+    root.set("p50_frame_ms", report.p50_frame_ms);
+    root.set("p95_frame_ms", report.p95_frame_ms);
+    root.set("p99_frame_ms", report.p99_frame_ms);
+    root.set("max_frame_ms", report.max_frame_ms);
+    root.set("leaked_bytes_after_teardown", report.leaked_bytes_after_teardown);
+    root.set("live_bytes", report.leaked_bytes_after_teardown);
+
+    root.set("passed", report.passed);
+    scene::JsonValue viols = scene::JsonValue::make_array();
+    for (const std::string& v : report.violations) {
+        viols.push_back(v);
+    }
+    root.set("violations", std::move(viols));
+    return root;
+}
+
+std::string format_streaming_stress_report_json(const StreamingStressReport& report, int indent) {
+    return scene::dump_json(streaming_stress_report_to_json(report), indent);
+}
+
+Status write_streaming_stress_report_json(const std::filesystem::path& path,
+                                          const StreamingStressReport& report) {
+    if (path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty streaming stress JSON report path"));
+    }
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed to open streaming stress report JSON file for writing: " + path.string()));
+    }
+    const std::string payload = format_streaming_stress_report_json(report, 2) + "\n";
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed writing streaming stress report JSON file: " + path.string()));
+    }
+    return {};
+}
+
 } // namespace stratum::test

@@ -31,7 +31,9 @@ AssetResidencyManager::AssetResidencyManager(AssetResidencyManager&& other) noex
     pending_any_pins_ = std::move(other.pending_any_pins_);
     pending_typed_pins_ = std::move(other.pending_typed_pins_);
     cpu_used_bytes_ = std::exchange(other.cpu_used_bytes_, 0ULL);
+    cpu_peak_bytes_ = std::exchange(other.cpu_peak_bytes_, 0ULL);
     gpu_used_bytes_ = std::exchange(other.gpu_used_bytes_, 0ULL);
+    gpu_peak_bytes_ = std::exchange(other.gpu_peak_bytes_, 0ULL);
     evictions_total_ = std::exchange(other.evictions_total_, 0ULL);
     reloads_total_ = std::exchange(other.reloads_total_, 0ULL);
     budget_overrun_frames_ = std::exchange(other.budget_overrun_frames_, 0ULL);
@@ -48,7 +50,9 @@ AssetResidencyManager& AssetResidencyManager::operator=(AssetResidencyManager&& 
         pending_any_pins_ = std::move(other.pending_any_pins_);
         pending_typed_pins_ = std::move(other.pending_typed_pins_);
         cpu_used_bytes_ = std::exchange(other.cpu_used_bytes_, 0ULL);
+        cpu_peak_bytes_ = std::exchange(other.cpu_peak_bytes_, 0ULL);
         gpu_used_bytes_ = std::exchange(other.gpu_used_bytes_, 0ULL);
+        gpu_peak_bytes_ = std::exchange(other.gpu_peak_bytes_, 0ULL);
         evictions_total_ = std::exchange(other.evictions_total_, 0ULL);
         reloads_total_ = std::exchange(other.reloads_total_, 0ULL);
         budget_overrun_frames_ = std::exchange(other.budget_overrun_frames_, 0ULL);
@@ -143,6 +147,10 @@ void AssetResidencyManager::on_load_failed(uint64_t id, AssetKind kind) {
     }
 }
 
+void AssetResidencyManager::on_cancelled(uint64_t id, AssetKind kind) {
+    on_load_failed(id, kind);
+}
+
 void AssetResidencyManager::on_resident(uint64_t id,
                                         AssetKind kind,
                                         uint64_t cpu_bytes,
@@ -187,6 +195,8 @@ void AssetResidencyManager::on_resident(uint64_t id,
     rec.gpu_bytes = gpu_bytes;
     cpu_used_bytes_ += cpu_bytes;
     gpu_used_bytes_ += gpu_bytes;
+    cpu_peak_bytes_ = std::max(cpu_peak_bytes_, cpu_used_bytes_);
+    gpu_peak_bytes_ = std::max(gpu_peak_bytes_, gpu_used_bytes_);
     rec.loaded_frame = current_frame_;
     if (current_frame_ > rec.last_used_frame) {
         rec.last_used_frame = current_frame_;
@@ -205,6 +215,34 @@ void AssetResidencyManager::on_evicting(uint64_t id, AssetKind kind) {
     auto it = records_.find(AssetKey{id, kind});
     if (it != records_.end()) {
         it->second.state = ResidencyState::Evicting;
+    }
+}
+
+void AssetResidencyManager::on_evict_aborted(uint64_t id, AssetKind kind, bool still_resident) {
+    if (id == 0ULL) return;
+    std::lock_guard lock(mutex_);
+    auto it = records_.find(AssetKey{id, kind});
+    if (it == records_.end()) return;
+    ResidencyRecord& rec = it->second;
+    if (rec.state != ResidencyState::Evicting) {
+        return;
+    }
+    if (still_resident) {
+        rec.state = (rec.pin_count > 0u) ? ResidencyState::Pinned : ResidencyState::Resident;
+    } else {
+        if (cpu_used_bytes_ >= rec.cpu_bytes) {
+            cpu_used_bytes_ -= rec.cpu_bytes;
+        } else {
+            cpu_used_bytes_ = 0ULL;
+        }
+        if (gpu_used_bytes_ >= rec.gpu_bytes) {
+            gpu_used_bytes_ -= rec.gpu_bytes;
+        } else {
+            gpu_used_bytes_ = 0ULL;
+        }
+        rec.cpu_bytes = 0ULL;
+        rec.gpu_bytes = 0ULL;
+        rec.state = ResidencyState::Unloaded;
     }
 }
 
@@ -279,6 +317,7 @@ void AssetResidencyManager::set_gpu_bytes(uint64_t id, AssetKind kind, uint64_t 
     }
     rec.gpu_bytes = gpu_bytes;
     gpu_used_bytes_ += gpu_bytes;
+    gpu_peak_bytes_ = std::max(gpu_peak_bytes_, gpu_used_bytes_);
 }
 
 void AssetResidencyManager::pin(uint64_t id, std::optional<AssetKind> kind) {
@@ -431,6 +470,51 @@ void AssetResidencyManager::touch(uint64_t id,
     for (AssetKind k : {AssetKind::Mesh, AssetKind::Texture}) {
         if (auto it = records_.find(AssetKey{id, k}); it != records_.end()) {
             apply_touch(it->second);
+        }
+    }
+}
+
+void AssetResidencyManager::demote_on_unload(uint64_t id,
+                                             uint64_t frame,
+                                             float priority,
+                                             float distance,
+                                             std::optional<AssetKind> kind) {
+    if (id == 0ULL) return;
+    const float clean_prio = sanitize_priority(priority);
+    const float clean_dist = sanitize_distance(distance);
+
+    std::lock_guard lock(mutex_);
+    if (frame > current_frame_) {
+        current_frame_ = frame;
+    }
+    const uint64_t grace = static_cast<uint64_t>(config_.min_frames_before_evict);
+    const uint64_t demoted_frame = (frame >= grace) ? (frame - grace) : 0ULL;
+
+    auto apply_demote = [&](ResidencyRecord& rec) {
+        // Do not demote an asset already touched as visible on this exact frame by another live cell.
+        if (rec.last_touched_frame == frame && rec.visible) {
+            return;
+        }
+        rec.visible = false;
+        rec.priority = std::min(rec.priority, clean_prio);
+        rec.distance = std::max(rec.distance, clean_dist);
+        if (rec.last_used_frame > demoted_frame) {
+            rec.last_used_frame = demoted_frame;
+        }
+        if (rec.last_touched_frame == frame) {
+            rec.last_touched_frame = UINT64_MAX;
+        }
+    };
+
+    if (kind.has_value()) {
+        if (auto it = records_.find(AssetKey{id, *kind}); it != records_.end()) {
+            apply_demote(it->second);
+        }
+        return;
+    }
+    for (AssetKind k : {AssetKind::Mesh, AssetKind::Texture}) {
+        if (auto it = records_.find(AssetKey{id, k}); it != records_.end()) {
+            apply_demote(it->second);
         }
     }
 }
@@ -715,9 +799,11 @@ ResidencyStats AssetResidencyManager::stats() const noexcept {
         }
     }
     s.cpu_used_bytes = cpu_used_bytes_;
+    s.cpu_peak_bytes = cpu_peak_bytes_;
     s.cpu_soft_budget_bytes = config_.cpu_soft_budget_bytes;
     s.cpu_hard_budget_bytes = config_.cpu_hard_budget_bytes;
     s.gpu_used_bytes = gpu_used_bytes_;
+    s.gpu_peak_bytes = gpu_peak_bytes_;
     s.gpu_soft_budget_bytes = config_.gpu_soft_budget_bytes;
     s.gpu_hard_budget_bytes = config_.gpu_hard_budget_bytes;
     s.evictions_total = evictions_total_;
@@ -734,7 +820,9 @@ void AssetResidencyManager::clear() noexcept {
     pending_any_pins_.clear();
     pending_typed_pins_.clear();
     cpu_used_bytes_ = 0ULL;
+    cpu_peak_bytes_ = 0ULL;
     gpu_used_bytes_ = 0ULL;
+    gpu_peak_bytes_ = 0ULL;
     evictions_total_ = 0ULL;
     reloads_total_ = 0ULL;
     budget_overrun_frames_ = 0ULL;

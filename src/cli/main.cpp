@@ -202,6 +202,11 @@ void print_soak_usage(FILE* stream, std::string_view argv0) {
         "  --max-tag-growth-kb <K>          Max per-MemoryTag growth in KiB (default: 256.0)\n"
         "  --max-vram-growth-mb <M>         Max post-warmup GPU VRAM growth in MiB (default: 16.0)\n"
         "  --json <path|->                  Write JSON stability report to <path>, or '-' for stdout\n"
+        "  --streaming-stress               Run large-world async streaming & residency stress mode (no --scene needed)\n"
+        "  --grid <N>                       Streaming stress grid dimension N (NxN cells, default: 8)\n"
+        "  --budget-mb <M>                  Streaming stress CPU+GPU residency hard budget in MiB (default: 10)\n"
+        "  --teleports <K>                  Streaming stress cross-map teleport count (default: 12)\n"
+        "  --work-dir <dir>                 Parent directory for temporary streaming stress world (cleaned on exit)\n"
         "  --plugin <path>                  Load Stratum plugin shared library (repeatable)\n"
         "  --no-auto-plugins                Disable automatic sibling project plugin discovery\n"
         "  -h, --help                       Show this help message\n",
@@ -1667,6 +1672,9 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     bool p3_all = false;
     bool no_auto_plugins = false;
     bool warmup_explicit = false;
+    bool frames_explicit = false;
+    bool streaming_stress = false;
+    stratum::test::StreamingStressConfig ss_cfg{};
     std::string json_out;
 
     for (int i = 2; i < argc; ++i) {
@@ -1697,6 +1705,8 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
                 std::fprintf(stderr, "Invalid --frames value\n");
                 return 2;
             }
+            frames_explicit = true;
+            ss_cfg.frames = cfg.frames;
         } else if (arg == "--warmup") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, cfg.warmup_frames)) {
@@ -1775,6 +1785,30 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             const char* v = need_val(arg);
             if (!v) return 2;
             json_out = v;
+        } else if (arg == "--streaming-stress") {
+            streaming_stress = true;
+        } else if (arg == "--grid") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, ss_cfg.grid_dim) || ss_cfg.grid_dim < 2u || ss_cfg.grid_dim > 32u) {
+                std::fprintf(stderr, "Invalid --grid value (expected 2..32)\n");
+                return 2;
+            }
+        } else if (arg == "--budget-mb") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, ss_cfg.budget_mb)) {
+                std::fprintf(stderr, "Invalid --budget-mb value\n");
+                return 2;
+            }
+        } else if (arg == "--teleports") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, ss_cfg.teleports)) {
+                std::fprintf(stderr, "Invalid --teleports value\n");
+                return 2;
+            }
+        } else if (arg == "--work-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            ss_cfg.work_dir = v;
         } else if (arg == "--plugin") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -1787,6 +1821,299 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             print_soak_usage(stderr, argv0);
             return 2;
         }
+    }
+
+    if (streaming_stress) {
+        if (!frames_explicit) {
+            ss_cfg.frames = 180u;
+        }
+        const bool json_to_stdout = (json_out == "-");
+        if (json_to_stdout) {
+            stratum::set_log_stderr_only(true);
+        }
+
+#if defined(STRATUM_NO_VULKAN)
+        if (!gpu_selection.is_empty()) {
+            std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
+                         gpu_selection.describe().c_str());
+            return 2;
+        }
+        if (backend != stratum::rhi::RhiBackendKind::Auto &&
+            backend != stratum::rhi::RhiBackendKind::Software) {
+            std::fprintf(stderr, "CPU-only soak only supports '--backend software' or '--backend auto'\n");
+            return 2;
+        }
+        backend = stratum::rhi::RhiBackendKind::Software;
+#endif
+
+        stratum::test::StreamingStressReport srep{};
+        if (backend == stratum::rhi::RhiBackendKind::Software) {
+            ss_cfg.backend_name = "software";
+            auto res = stratum::test::run_cpu_streaming_stress(ss_cfg);
+            if (!res) {
+                std::fprintf(stderr, "Streaming stress failed: %s\n", res.error().message.c_str());
+                return 1;
+            }
+            srep = std::move(*res);
+        } else {
+#if !defined(STRATUM_NO_VULKAN)
+            ss_cfg.backend_name = (backend == stratum::rhi::RhiBackendKind::Auto)
+                ? std::string("vulkan")
+                : std::string(stratum::rhi::to_string(backend));
+
+            const auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            const std::filesystem::path base_parent =
+                ss_cfg.work_dir.empty() ? stratum::core::os_temp_dir() : ss_cfg.work_dir;
+            const std::filesystem::path world_dir =
+                base_parent / ("stratum_stream_gpu_" + std::to_string(stratum::core::os_pid()) + "_" + std::to_string(ns));
+            struct DirCleanup {
+                std::filesystem::path dir;
+                ~DirCleanup() noexcept {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            } dir_cleanup{world_dir};
+
+            auto wres = stratum::test::generate_streaming_stress_world(world_dir, ss_cfg);
+            if (!wres) {
+                std::fprintf(stderr, "Streaming stress world generation failed: %s\n",
+                             wres.error().message.c_str());
+                return 1;
+            }
+            const auto winfo = std::move(*wres);
+
+            srep.backend = ss_cfg.backend_name;
+            srep.grid_dim = std::clamp(ss_cfg.grid_dim, 2u, 32u);
+            srep.total_cells = winfo.total_cells;
+            srep.frames = ss_cfg.frames;
+            srep.teleports = ss_cfg.teleports;
+            srep.budget_mb = ss_cfg.budget_mb;
+            srep.total_dataset_bytes = winfo.total_dataset_bytes;
+            std::vector<double> frame_times_ms;
+            frame_times_ms.reserve(ss_cfg.frames + 64u);
+            std::string run_err;
+
+            {
+                stratum::runtime::EngineRuntime rt;
+                stratum::runtime::RuntimeConfig rcfg{};
+                rcfg.headless = true;
+                rcfg.enable_renderer = true;
+                rcfg.backend = backend;
+                rcfg.device_selection = gpu_selection;
+                rcfg.width = width;
+                rcfg.height = height;
+                rcfg.enable_audio = false;
+                rcfg.headless_audio = true;
+                rcfg.enable_animation = false;
+                rcfg.enable_ai = false;
+                rcfg.enable_scripts = false;
+                rcfg.enable_particles = false;
+                rcfg.enable_cloth_hair = false;
+                rcfg.enable_ui = false;
+                rcfg.enable_job_system = true;
+                rcfg.streaming_upload_budget_bytes_per_frame = 4ULL * 1024ULL * 1024ULL;
+                rcfg.scene_path = winfo.base_scene_path;
+                if (auto st = rt.init(rcfg); !st) {
+                    std::fprintf(stderr, "Streaming stress runtime init failed: %s\n",
+                                 st.error().message.c_str());
+                    return 1;
+                }
+                if (rt.renderer().is_initialized()) {
+                    srep.backend = std::string(rt.renderer().active_backend_name());
+                    if (!rt.renderer().config().enable_bindless_textures) {
+                        auto rmod = rt.renderer().config();
+                        rmod.enable_bindless_textures = true;
+                        (void)rt.renderer().set_config(rmod);
+                    }
+                }
+
+                if (ss_cfg.budget_mb > 0u) {
+                    const uint64_t hard_b = static_cast<uint64_t>(ss_cfg.budget_mb) * 1024ULL * 1024ULL;
+                    stratum::assets::ResidencyBudgetConfig bcfg{};
+                    bcfg.cpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+                    bcfg.cpu_hard_budget_bytes = hard_b;
+                    bcfg.gpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+                    bcfg.gpu_hard_budget_bytes = hard_b;
+                    bcfg.max_async_loads_in_flight = ss_cfg.max_async_loads_in_flight;
+                    bcfg.max_evictions_per_frame = 8u;
+                    bcfg.min_frames_before_evict = 1u;
+                    bcfg.thrash_window_frames = 12u;
+                    rt.assets().set_residency_budget(bcfg);
+                }
+
+                stratum::runtime::WorldStreamerConfig wcfg{};
+                wcfg.auto_evict_on_unload = true;
+                wcfg.deterministic_sync = ss_cfg.deterministic_sync;
+                if (auto attach_st = rt.attach_world_partition(winfo.manifest_path, wcfg); !attach_st) {
+                    run_err = "attach_world_partition failed: " + attach_st.error().message;
+                } else {
+                    auto* ws = rt.world_streamer();
+                    const float cs = ss_cfg.cell_size_m;
+                    const float world_span = static_cast<float>(srep.grid_dim) * cs;
+                    const float eff_unload_r = std::max(ss_cfg.unload_radius_m, ss_cfg.load_radius_m + 2.0f);
+                    const float eff_hlod_r = (ss_cfg.hlod_radius_m > 0.0f)
+                        ? std::max(ss_cfg.hlod_radius_m, eff_unload_r + 4.0f) : 0.0f;
+                    const float far_park = -(std::max(eff_unload_r, eff_hlod_r) + cs * 4.0f);
+                    const stratum::Vec3 far_park_pos(far_park, 2.0f, far_park);
+                    const bool small_grid = (world_span <= eff_unload_r * 2.5f);
+
+                    // Baseline VRAM before streaming cells
+                    (void)rt.step_frame(1.0f / 60.0f);
+                    stratum::render::FrameStats base_fs{};
+                    if (rt.renderer().is_initialized()) {
+                        (void)rt.flush_and_readback_stats(base_fs);
+                    }
+                    const uint64_t baseline_vram = rt.renderer().is_initialized()
+                        ? rt.renderer().vram_stats().tracked_used_bytes : 0ULL;
+
+                    auto step_at = [&](stratum::Vec3 pos) -> stratum::Status {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        ws->set_primary_source(pos);
+                        if (auto ws_st = ws->update(); !ws_st) return ws_st;
+                        if (auto rf_st = rt.step_frame(1.0f / 60.0f); !rf_st) return std::unexpected(rf_st.error());
+                        if (rt.renderer().is_initialized()) {
+                            const uint64_t cur_vram = rt.renderer().vram_stats().tracked_used_bytes;
+                            if (cur_vram > baseline_vram) {
+                                srep.peak_vram_delta_bytes =
+                                    std::max(srep.peak_vram_delta_bytes, cur_vram - baseline_vram);
+                            }
+                        }
+                        const auto t1 = std::chrono::steady_clock::now();
+                        frame_times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                        return {};
+                    };
+
+                    const uint32_t tp_count = std::max(1u, ss_cfg.teleports);
+                    for (uint32_t tp = 0u; tp < tp_count && run_err.empty(); ++tp) {
+                        const uint32_t cx = (tp * 5u + (tp % 2u) * (srep.grid_dim - 1u)) % srep.grid_dim;
+                        const uint32_t cz = (tp * 3u + ((tp / 2u) % 2u) * (srep.grid_dim - 1u)) % srep.grid_dim;
+                        const stratum::Vec3 pos = (small_grid && (tp % 2u) == 1u)
+                            ? far_park_pos
+                            : stratum::Vec3((static_cast<float>(cx) + 0.5f) * cs, 2.0f,
+                                            (static_cast<float>(cz) + 0.5f) * cs);
+                        const uint32_t dwell = ((tp % 3u) == 0u) ? 1u : 4u;
+                        for (uint32_t d = 0u; d < dwell; ++d) {
+                            if (auto st = step_at(pos); !st) { run_err = st.error().message; break; }
+                        }
+                        if (run_err.empty() && (tp % 3u) != 0u) {
+                            if (auto st = ws->flush_pending(true); !st) run_err = st.error().message;
+                        }
+                    }
+
+                    if (run_err.empty() && ss_cfg.inject_corrupt_cell && !winfo.corrupt_target_path.empty()) {
+                        if (auto st = step_at(far_park_pos); !st) {
+                            run_err = st.error().message;
+                        }
+                        if (run_err.empty()) {
+                            if (auto st = ws->flush_pending(true); !st) run_err = st.error().message;
+                        }
+                        if (run_err.empty()) {
+                            std::ofstream ofs(winfo.corrupt_target_path, std::ios::binary | std::ios::trunc);
+                            ofs << "scene \"BrokenGpuCell\" { entity \"Bad\" { pos: [nan_tok, 0, 0] } \n";
+                            const stratum::Vec3 cpos(
+                                (static_cast<float>(winfo.corrupt_target_coord.x) + 0.5f) * cs,
+                                2.0f,
+                                (static_cast<float>(winfo.corrupt_target_coord.z) + 0.5f) * cs);
+                            for (uint32_t f = 0u; f < 3u && run_err.empty(); ++f) {
+                                if (auto st = step_at(cpos); !st) run_err = st.error().message;
+                            }
+                            if (run_err.empty()) (void)ws->flush_pending(true);
+                            if (run_err.empty()) {
+                                (void)stratum::scene::save_stscene(
+                                    winfo.corrupt_target_path, winfo.corrupt_target_valid_doc);
+                                ws->retry_failed_cells();
+                                if (auto st = step_at(cpos); !st) run_err = st.error().message;
+                                if (run_err.empty()) (void)ws->flush_pending(true);
+                            }
+                        }
+                    }
+
+                    while (run_err.empty() && frame_times_ms.size() < ss_cfg.frames) {
+                        const float t = static_cast<float>(frame_times_ms.size()) /
+                                        static_cast<float>(std::max(1u, ss_cfg.frames));
+                        const float px = std::clamp(t * world_span, cs * 0.5f, world_span - cs * 0.5f);
+                        const float pz = std::clamp((0.5f + 0.45f * std::sin(t * 12.56637f)) * world_span,
+                                                    cs * 0.5f, world_span - cs * 0.5f);
+                        if (auto st = step_at(stratum::Vec3(px, 2.0f, pz)); !st) {
+                            run_err = st.error().message;
+                        }
+                    }
+
+                    if (run_err.empty()) {
+                        (void)ws->flush_pending(true);
+                        for (uint32_t s = 0u; s < 3u; ++s) {
+                            (void)rt.step_frame(1.0f / 60.0f);
+                        }
+                        const auto wss = ws->stats();
+                        const auto rs = rt.assets().residency_stats();
+                        srep.cells_loaded = wss.total_cells_committed;
+                        srep.cells_unloaded = wss.total_cells_unloaded;
+                        srep.loads_dispatched = wss.total_loads_dispatched;
+                        srep.cancellations = wss.total_loads_cancelled;
+                        srep.hlod_swaps = wss.total_hlod_swaps;
+                        srep.failed_loads = wss.total_failed_loads;
+                        srep.corrupt_cell_recoveries = wss.total_corrupt_recoveries;
+                        srep.asset_dedup_hits = wss.total_asset_dedup_hits;
+                        srep.peak_cpu_residency_bytes = rs.cpu_peak_bytes;
+                        srep.peak_gpu_residency_bytes = rs.gpu_peak_bytes;
+                        srep.final_cpu_residency_bytes = rs.cpu_used_bytes;
+                        srep.final_gpu_residency_bytes = rs.gpu_used_bytes;
+                        srep.evictions_total = rs.evictions_total;
+                        srep.reloads_total = rs.reloads_total;
+                        srep.thrash_warnings = rs.thrash_warnings;
+                        srep.budget_overrun_frames = rs.budget_overrun_frames;
+                    }
+                }
+                rt.shutdown();
+            }
+
+            if (!run_err.empty()) {
+                srep.violations.push_back(run_err);
+            }
+            stratum::test::finalize_streaming_stress_report(
+                srep, ss_cfg, frame_times_ms, stratum::MemoryTracker::total_live_bytes());
+#endif
+        }
+
+        if (json_to_stdout) {
+            const std::string payload = stratum::test::format_streaming_stress_report_json(srep, 2);
+            std::fwrite(payload.data(), 1u, payload.size(), stdout);
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        } else {
+            if (!json_out.empty()) {
+                if (auto wst = stratum::test::write_streaming_stress_report_json(json_out, srep); !wst) {
+                    std::fprintf(stderr, "Failed writing streaming stress JSON: %s\n", wst.error().message.c_str());
+                    return 1;
+                }
+            }
+            std::printf(
+                "StratumStreamingStress | backend=%s | grid=%ux%u (%u cells) | frames=%u | "
+                "loaded=%llu unloaded=%llu cxl=%llu hlod_swaps=%llu corrupt_rec=%llu dedup=%llu | "
+                "peak_cpu=%.2fMB peak_gpu=%.2fMB evict=%llu thrash=%llu | "
+                "frame_ms p95=%.3f p99=%.3f | live_bytes=%llu | status=%s\n",
+                srep.backend.c_str(),
+                srep.grid_dim, srep.grid_dim, srep.total_cells,
+                srep.frames,
+                static_cast<unsigned long long>(srep.cells_loaded),
+                static_cast<unsigned long long>(srep.cells_unloaded),
+                static_cast<unsigned long long>(srep.cancellations),
+                static_cast<unsigned long long>(srep.hlod_swaps),
+                static_cast<unsigned long long>(srep.corrupt_cell_recoveries),
+                static_cast<unsigned long long>(srep.asset_dedup_hits),
+                static_cast<double>(srep.peak_cpu_residency_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(srep.peak_gpu_residency_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(srep.evictions_total),
+                static_cast<unsigned long long>(srep.thrash_warnings),
+                srep.p95_frame_ms,
+                srep.p99_frame_ms,
+                static_cast<unsigned long long>(srep.leaked_bytes_after_teardown),
+                srep.passed ? "PASS" : "FAIL");
+            for (const std::string& v : srep.violations) {
+                std::fprintf(stderr, "  VIOLATION: %s\n", v.c_str());
+            }
+        }
+        return srep.passed ? 0 : 1;
     }
 
     if (cfg.scene_path.empty()) {

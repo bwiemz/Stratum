@@ -80,6 +80,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
+          ctest --test-dir build-cpu -N | grep -q "test_streaming_stress_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_visual_regression_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_sdk_relocation_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_second_sdk_game_cpu"
@@ -161,6 +162,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_second_sdk_game_cpu"
@@ -286,6 +288,8 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_visual_regression_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_sdk_relocation_cpu"
@@ -494,6 +498,8 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_mcp_server"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_integration"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_streaming_stress_cpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_streaming_stress_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_plugin"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_visual_regression_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_sdk_relocation"
@@ -543,6 +549,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_streaming_stress_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_visual_regression_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_sdk_relocation_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_second_sdk_game_cpu" || exit /b 1
@@ -614,11 +621,12 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_second_sdk_game_cpu"
           ctest --preset macos-release -N | grep -q "test_deploy_verification"
           ctest --preset macos-release -N | grep -q "test_visual_regression_cpu"
+          ctest --preset macos-release -N | grep -q "test_streaming_stress_cpu"
           if python3 -c 'import json; d=json.load(open("build-macos-release/backends.json")); raise SystemExit(0 if any(b.get("name")=="vulkan" and b.get("runtime_available") for b in d.get("backends",[])) else 1)'; then
             ctest --preset macos-release --output-on-failure -j1 --timeout 240
           else
             ctest --preset macos-release --output-on-failure -j1 --timeout 240 \
-              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_visual_regression_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
+              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
             ./build-macos-release/samples/aether_citadel/aether_citadel \
               --headless --backend software --width 320 --height 180 --sim-ticks 180 \
               --verify-completion --verify-save-reload --verify-pause-menu --multiplayer-test

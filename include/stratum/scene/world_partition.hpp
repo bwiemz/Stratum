@@ -5,6 +5,7 @@
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -43,10 +44,19 @@ struct GridCoordHash {
 struct WorldGridConfig {
     float cell_size_m = 64.0f;
     float load_radius_m = 160.0f;
-    float unload_radius_m = 200.0f; // Hysteresis: must be >= load_radius_m
-    float hlod_radius_m = 360.0f;   // 0 disables HLOD proxies; otherwise must be >= unload_radius_m
+    float unload_radius_m = 200.0f;     // Hysteresis: must be >= load_radius_m
+    float hlod_radius_m = 360.0f;       // 0 disables HLOD proxies; otherwise must be >= unload_radius_m
+    float hlod_unload_radius_m = 0.0f;  // Outer HLOD hysteresis; 0 = auto margin above hlod_radius_m
     Float2 origin_xz{0.0f, 0.0f};
     uint32_t max_commits_per_frame = 2u;
+
+    [[nodiscard]] float effective_hlod_unload_radius_m() const noexcept {
+        if (hlod_radius_m <= 0.0f) return 0.0f;
+        if (hlod_unload_radius_m >= hlod_radius_m) return hlod_unload_radius_m;
+        const float detail_hyst = (unload_radius_m > load_radius_m) ? (unload_radius_m - load_radius_m) : 0.0f;
+        const float margin = std::max(4.0f, std::max(detail_hyst, cell_size_m * 0.25f));
+        return hlod_radius_m + margin;
+    }
 
     bool operator==(const WorldGridConfig&) const = default;
 };

@@ -689,9 +689,8 @@ void Renderer::destroy_textures() noexcept {
         }
     }
     deferred_buffer_evictions_.clear();
-    deferred_mesh_evict_ids_.clear();
-    deferred_mesh_compact_pending_ = false;
-    deferred_mesh_compact_at_frame_ = 0ULL;
+    deferred_mesh_evictions_.clear();
+    uncompacted_dead_mesh_count_ = 0u;
 
     for (BindlessTextureSlot& slot : bindless_slots_) {
         if (slot.occupied) {
@@ -5099,12 +5098,22 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
     bool has_new = false;
     size_t min_dirty_lod = uploaded_mesh_lods_;
 
+    const uint64_t upload_budget = config_.streaming_upload_budget_bytes_per_frame;
     for (uint64_t id : ids) {
         if (asset_to_gpu_mesh_.find(id) != asset_to_gpu_mesh_.end()) {
             continue;
         }
         const assets::MeshData* md = assets.get_mesh(id);
         if (!md || md->vertices.empty() || md->indices.empty()) {
+            continue;
+        }
+
+        const uint64_t mesh_bytes =
+            static_cast<uint64_t>(md->vertices.size()) * sizeof(assets::PackedVertex) +
+            static_cast<uint64_t>(md->indices.size()) * sizeof(uint32_t);
+        if (upload_budget > 0ULL && has_new &&
+            frame_streaming_upload_bytes_ + mesh_bytes > upload_budget) {
+            ++frame_streaming_pending_uploads_;
             continue;
         }
 
@@ -5129,6 +5138,7 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
         mesh_has_meshlets_.push_back(false);
 
         asset_to_gpu_mesh_.emplace(id, gpu_id);
+        frame_streaming_upload_bytes_ += mesh_bytes;
         has_new = true;
     }
 
@@ -5173,6 +5183,7 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
     // Build Hierarchical Cluster DAGs for Rank 27 Virtualized Geometry whenever active
     if (config_.enable_virtual_geometry && vgeo_renderer_.is_initialized()) {
         for (uint64_t id : ids) {
+            if (asset_to_gpu_mesh_.find(id) == asset_to_gpu_mesh_.end()) continue;
             if (vgeo_renderer_.has_mesh(id)) continue;
             const assets::MeshData* md = assets.get_mesh(id);
             if (!md || md->vertices.empty() || md->indices.empty()) continue;
@@ -5319,14 +5330,277 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
         return {};
     }
     const std::vector<uint64_t> ids = assets.all_texture_ids();
-    std::vector<VkDescriptorImageInfo> new_infos;
-    std::vector<uint32_t> new_slots;
+    const uint64_t upload_budget = config_.streaming_upload_budget_bytes_per_frame;
+
+    struct PendingTexUpload {
+        uint64_t asset_id = 0ULL;
+        rhi::GpuImage gpu_img{};
+        std::vector<uint8_t> decoded_storage;
+        const void* src_ptr = nullptr;
+        size_t src_bytes = 0u;
+        VkDeviceSize staging_offset = 0ULL;
+        std::vector<VkBufferImageCopy> regions;
+        bool generate_mipmaps = false;
+    };
+
+    std::vector<PendingTexUpload> pending;
+    VkDeviceSize total_staging_bytes = 0ULL;
+    size_t uploaded_this_frame = 0u;
+    size_t avail_slots = free_bindless_slots_.size() +
+        ((next_bindless_slot_ < max_tex_slots_) ? static_cast<size_t>(max_tex_slots_ - next_bindless_slot_) : 0u);
+    constexpr VkDeviceSize kMaxStagingBatchBytes = 32ULL * 1024ULL * 1024ULL;
+
+    auto cleanup_pending_images = [&]() noexcept {
+        for (PendingTexUpload& p : pending) {
+            if (p.gpu_img.is_valid()) {
+                ctx_.destroy_image(p.gpu_img);
+            }
+        }
+        pending.clear();
+        total_staging_bytes = 0ULL;
+    };
+
+    auto push_validated_mip = [&](PendingTexUpload& item,
+                                  uint32_t mip_level,
+                                  uint32_t w,
+                                  uint32_t h,
+                                  size_t data_offset,
+                                  size_t data_size) -> Status {
+        if (mip_level >= item.gpu_img.mip_levels || mip_level >= 32u) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "Out-of-bounds texture mip level"));
+        }
+        const uint32_t max_mw = std::max(1u, item.gpu_img.width >> mip_level);
+        const uint32_t max_mh = std::max(1u, item.gpu_img.height >> mip_level);
+        if (w == 0u || h == 0u || w > max_mw || h > max_mh ||
+            data_size == 0u || data_offset > item.src_bytes ||
+            data_size > item.src_bytes - data_offset) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "Out-of-bounds texture mip copy descriptor"));
+        }
+        VkBufferImageCopy r{};
+        r.bufferOffset = static_cast<VkDeviceSize>(data_offset);
+        r.imageSubresource = VkImageSubresourceLayers{item.gpu_img.aspect, mip_level, 0u, 1u};
+        r.imageExtent = VkExtent3D{w, h, 1u};
+        item.regions.push_back(r);
+        return {};
+    };
+
+    auto flush_tex_batch = [&]() -> Status {
+        if (pending.empty()) {
+            return {};
+        }
+
+        auto staging_res = ctx_.create_buffer(
+            total_staging_bytes,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!staging_res) {
+            cleanup_pending_images();
+            return std::unexpected(staging_res.error());
+        }
+        rhi::GpuBuffer staging = *staging_res;
+        auto* mapped = static_cast<uint8_t*>(staging.alloc.mapped);
+        for (const PendingTexUpload& p : pending) {
+            std::memcpy(mapped + p.staging_offset, p.src_ptr, p.src_bytes);
+        }
+
+        Status ust = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+            const auto& vk = ctx_.vk();
+
+            std::vector<VkImageMemoryBarrier2> to_dst_bars;
+            to_dst_bars.reserve(pending.size());
+            for (const PendingTexUpload& p : pending) {
+                VkImageMemoryBarrier2 b{};
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                b.srcAccessMask = VK_ACCESS_2_NONE;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                b.oldLayout = p.gpu_img.layout;
+                b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = p.gpu_img.image;
+                b.subresourceRange = VkImageSubresourceRange{p.gpu_img.aspect, 0, p.gpu_img.mip_levels, 0, 1};
+                to_dst_bars.push_back(b);
+            }
+            VkDependencyInfo dep_dst{};
+            dep_dst.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_dst.imageMemoryBarrierCount = static_cast<uint32_t>(to_dst_bars.size());
+            dep_dst.pImageMemoryBarriers = to_dst_bars.data();
+            vk.cmd_pipeline_barrier2(cmd, &dep_dst);
+
+            std::vector<VkImageMemoryBarrier2> to_ro_bars;
+            to_ro_bars.reserve(pending.size());
+            for (const PendingTexUpload& p : pending) {
+                vk.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    p.gpu_img.image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    static_cast<uint32_t>(p.regions.size()),
+                    p.regions.data());
+
+                if (p.generate_mipmaps && p.gpu_img.mip_levels > 1u) {
+                    int32_t mip_w = static_cast<int32_t>(p.gpu_img.width);
+                    int32_t mip_h = static_cast<int32_t>(p.gpu_img.height);
+                    for (uint32_t m = 1u; m < p.gpu_img.mip_levels; ++m) {
+                        VkImageMemoryBarrier2 src_bar{};
+                        src_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                        src_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                        src_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        src_bar.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                        src_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        src_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        src_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        src_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        src_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        src_bar.image = p.gpu_img.image;
+                        src_bar.subresourceRange = VkImageSubresourceRange{p.gpu_img.aspect, m - 1u, 1u, 0u, 1u};
+                        VkDependencyInfo dep_src{};
+                        dep_src.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        dep_src.imageMemoryBarrierCount = 1u;
+                        dep_src.pImageMemoryBarriers = &src_bar;
+                        vk.cmd_pipeline_barrier2(cmd, &dep_src);
+
+                        const int32_t next_w = std::max<int32_t>(1, mip_w / 2);
+                        const int32_t next_h = std::max<int32_t>(1, mip_h / 2);
+                        VkImageBlit blit{};
+                        blit.srcSubresource = VkImageSubresourceLayers{p.gpu_img.aspect, m - 1u, 0u, 1u};
+                        blit.srcOffsets[0] = VkOffset3D{0, 0, 0};
+                        blit.srcOffsets[1] = VkOffset3D{mip_w, mip_h, 1};
+                        blit.dstSubresource = VkImageSubresourceLayers{p.gpu_img.aspect, m, 0u, 1u};
+                        blit.dstOffsets[0] = VkOffset3D{0, 0, 0};
+                        blit.dstOffsets[1] = VkOffset3D{next_w, next_h, 1};
+                        vk.cmd_blit_image(
+                            cmd,
+                            p.gpu_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            p.gpu_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1u, &blit, VK_FILTER_LINEAR);
+
+                        VkImageMemoryBarrier2 done_bar{};
+                        done_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                        done_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                        done_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        done_bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        done_bar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                        done_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        done_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        done_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        done_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        done_bar.image = p.gpu_img.image;
+                        done_bar.subresourceRange = VkImageSubresourceRange{p.gpu_img.aspect, m - 1u, 1u, 0u, 1u};
+                        VkDependencyInfo dep_done{};
+                        dep_done.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        dep_done.imageMemoryBarrierCount = 1u;
+                        dep_done.pImageMemoryBarriers = &done_bar;
+                        vk.cmd_pipeline_barrier2(cmd, &dep_done);
+
+                        mip_w = next_w;
+                        mip_h = next_h;
+                    }
+                    VkImageMemoryBarrier2 last_bar{};
+                    last_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    last_bar.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    last_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    last_bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    last_bar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    last_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    last_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    last_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    last_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    last_bar.image = p.gpu_img.image;
+                    last_bar.subresourceRange = VkImageSubresourceRange{
+                        p.gpu_img.aspect, p.gpu_img.mip_levels - 1u, 1u, 0u, 1u};
+                    to_ro_bars.push_back(last_bar);
+                } else {
+                    VkImageMemoryBarrier2 ro{};
+                    ro.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    ro.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    ro.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    ro.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    ro.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    ro.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    ro.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    ro.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    ro.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    ro.image = p.gpu_img.image;
+                    ro.subresourceRange = VkImageSubresourceRange{p.gpu_img.aspect, 0u, p.gpu_img.mip_levels, 0u, 1u};
+                    to_ro_bars.push_back(ro);
+                }
+            }
+
+            if (!to_ro_bars.empty()) {
+                VkDependencyInfo dep_ro{};
+                dep_ro.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_ro.imageMemoryBarrierCount = static_cast<uint32_t>(to_ro_bars.size());
+                dep_ro.pImageMemoryBarriers = to_ro_bars.data();
+                vk.cmd_pipeline_barrier2(cmd, &dep_ro);
+            }
+        });
+
+        ctx_.destroy_buffer(staging);
+        if (!ust) {
+            cleanup_pending_images();
+            return ust;
+        }
+
+        std::vector<VkDescriptorImageInfo> new_infos;
+        std::vector<uint32_t> new_slots;
+        new_infos.reserve(pending.size());
+        new_slots.reserve(pending.size());
+
+        for (PendingTexUpload& p : pending) {
+            p.gpu_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            uint32_t slot_idx = 0u;
+            if (!free_bindless_slots_.empty()) {
+                slot_idx = free_bindless_slots_.back();
+                free_bindless_slots_.pop_back();
+            } else {
+                slot_idx = next_bindless_slot_++;
+            }
+            if (slot_idx >= bindless_slots_.size()) {
+                bindless_slots_.resize(slot_idx + 1u);
+            }
+            bindless_slots_[slot_idx] = BindlessTextureSlot{p.gpu_img, p.asset_id, true};
+            asset_to_bindless_slot_.emplace(p.asset_id, slot_idx);
+            new_infos.push_back(VkDescriptorImageInfo{
+                tex_sampler_, p.gpu_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            });
+            new_slots.push_back(slot_idx);
+        }
+
+        if (!new_slots.empty() && bindless_tex_set_ != VK_NULL_HANDLE) {
+            std::vector<VkWriteDescriptorSet> writes(new_slots.size());
+            for (size_t i = 0; i < new_slots.size(); ++i) {
+                VkWriteDescriptorSet& w = writes[i];
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = bindless_tex_set_;
+                w.dstBinding = 0;
+                w.dstArrayElement = new_slots[i];
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &new_infos[i];
+            }
+            ctx_.vk().update_descriptor_sets(
+                ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        }
+
+        const size_t batch_count = pending.size();
+        avail_slots = (avail_slots >= batch_count) ? (avail_slots - batch_count) : 0u;
+        uploaded_this_frame += batch_count;
+        pending.clear();
+        total_staging_bytes = 0ULL;
+        return {};
+    };
 
     for (uint64_t id : ids) {
         if (asset_to_bindless_slot_.find(id) != asset_to_bindless_slot_.end()) {
             continue;
         }
-        if (free_bindless_slots_.empty() && next_bindless_slot_ >= max_tex_slots_) {
+        if (pending.size() >= avail_slots) {
             core::log_warn("Render", "Bindless texture slot limit ({}) reached", max_tex_slots_);
             break;
         }
@@ -5335,7 +5609,16 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
             continue;
         }
 
-        rhi::GpuImage gpu_img{};
+        const uint64_t est_bytes = td->cpu_byte_size();
+        if (upload_budget > 0ULL && (uploaded_this_frame > 0u || !pending.empty()) &&
+            frame_streaming_upload_bytes_ + est_bytes > upload_budget) {
+            ++frame_streaming_pending_uploads_;
+            continue;
+        }
+
+        PendingTexUpload item{};
+        item.asset_id = id;
+
         if (td->is_block_compressed()) {
             if (ctx_.has_texture_compression_bc()) {
                 VkFormat fmt = VK_FORMAT_UNDEFINED;
@@ -5353,44 +5636,47 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT);
                 if (!img_res) {
+                    cleanup_pending_images();
                     return std::unexpected(img_res.error());
                 }
-                gpu_img = *img_res;
+                item.gpu_img = *img_res;
+                item.src_ptr = td->compressed_data.data();
+                item.src_bytes = td->compressed_data.size();
 
-                std::vector<rhi::ImageMipCopy> copies;
                 if (!td->mips.empty()) {
-                    copies.reserve(td->mips.size());
+                    item.regions.reserve(td->mips.size());
                     for (uint32_t m = 0; m < td->mips.size(); ++m) {
-                        copies.push_back(rhi::ImageMipCopy{
-                            m,
-                            td->mips[m].width,
-                            td->mips[m].height,
-                            td->mips[m].data_offset,
-                            td->mips[m].data_size
-                        });
+                        if (auto mst = push_validated_mip(
+                                item, m, td->mips[m].width, td->mips[m].height,
+                                static_cast<size_t>(td->mips[m].data_offset),
+                                static_cast<size_t>(td->mips[m].data_size)); !mst) {
+                            ctx_.destroy_image(item.gpu_img);
+                            cleanup_pending_images();
+                            return mst;
+                        }
                     }
                 } else {
                     uint32_t mw = td->width;
                     uint32_t mh = td->height;
                     size_t off = 0;
+                    item.regions.reserve(mips);
                     for (uint32_t m = 0; m < mips; ++m) {
                         const size_t sz = assets::compute_mip_byte_size(mw, mh, td->format);
-                        copies.push_back(rhi::ImageMipCopy{m, mw, mh, off, sz});
+                        if (auto mst = push_validated_mip(item, m, mw, mh, off, sz); !mst) {
+                            ctx_.destroy_image(item.gpu_img);
+                            cleanup_pending_images();
+                            return mst;
+                        }
                         off += sz;
                         mw = std::max(1u, mw / 2u);
                         mh = std::max(1u, mh / 2u);
                     }
                 }
-
-                if (auto ust = ctx_.upload_image_mips(
-                        gpu_img, td->compressed_data.data(), td->compressed_data.size(), copies); !ust) {
-                    ctx_.destroy_image(gpu_img);
-                    return ust;
-                }
             } else {
                 // Automatic CPU-decompress fallback for GPUs lacking textureCompressionBC
                 auto dec_res = assets::decompress_texture_to_rgba8(*td, false);
                 if (!dec_res) {
+                    cleanup_pending_images();
                     return std::unexpected(dec_res.error());
                 }
                 const VkFormat fmt = dec_res->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -5400,24 +5686,23 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT);
                 if (!img_res) {
+                    cleanup_pending_images();
                     return std::unexpected(img_res.error());
                 }
-                gpu_img = *img_res;
-                std::vector<rhi::ImageMipCopy> copies;
-                copies.reserve(dec_res->mips.size());
+                item.gpu_img = *img_res;
+                item.decoded_storage = std::move(dec_res->compressed_data);
+                item.src_ptr = item.decoded_storage.data();
+                item.src_bytes = item.decoded_storage.size();
+                item.regions.reserve(dec_res->mips.size());
                 for (uint32_t m = 0; m < dec_res->mips.size(); ++m) {
-                    copies.push_back(rhi::ImageMipCopy{
-                        m,
-                        dec_res->mips[m].width,
-                        dec_res->mips[m].height,
-                        dec_res->mips[m].data_offset,
-                        dec_res->mips[m].data_size
-                    });
-                }
-                if (auto ust = ctx_.upload_image_mips(
-                        gpu_img, dec_res->compressed_data.data(), dec_res->compressed_data.size(), copies); !ust) {
-                    ctx_.destroy_image(gpu_img);
-                    return ust;
+                    if (auto mst = push_validated_mip(
+                            item, m, dec_res->mips[m].width, dec_res->mips[m].height,
+                            static_cast<size_t>(dec_res->mips[m].data_offset),
+                            static_cast<size_t>(dec_res->mips[m].data_size)); !mst) {
+                        ctx_.destroy_image(item.gpu_img);
+                        cleanup_pending_images();
+                        return mst;
+                    }
                 }
             }
         } else {
@@ -5432,69 +5717,67 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
             auto img_res = ctx_.create_image_ex(
                 td->width, td->height, 1, mips, fmt, usage, VK_IMAGE_ASPECT_COLOR_BIT);
             if (!img_res) {
+                cleanup_pending_images();
                 return std::unexpected(img_res.error());
             }
-            gpu_img = *img_res;
+            item.gpu_img = *img_res;
 
             if (has_cpu_mips) {
-                std::vector<rhi::ImageMipCopy> copies;
-                copies.reserve(td->mips.size());
+                item.src_ptr = td->compressed_data.data();
+                item.src_bytes = td->compressed_data.size();
+                item.regions.reserve(td->mips.size());
                 for (uint32_t m = 0; m < td->mips.size(); ++m) {
-                    copies.push_back(rhi::ImageMipCopy{
-                        m,
-                        td->mips[m].width,
-                        td->mips[m].height,
-                        td->mips[m].data_offset,
-                        td->mips[m].data_size
-                    });
-                }
-                if (auto ust = ctx_.upload_image_mips(
-                        gpu_img, td->compressed_data.data(), td->compressed_data.size(), copies); !ust) {
-                    ctx_.destroy_image(gpu_img);
-                    return ust;
+                    if (auto mst = push_validated_mip(
+                            item, m, td->mips[m].width, td->mips[m].height,
+                            static_cast<size_t>(td->mips[m].data_offset),
+                            static_cast<size_t>(td->mips[m].data_size)); !mst) {
+                        ctx_.destroy_image(item.gpu_img);
+                        cleanup_pending_images();
+                        return mst;
+                    }
                 }
             } else {
-                if (auto ust = ctx_.upload_image_data(gpu_img, td->rgba8.data(), td->rgba8.size(), mips > 1); !ust) {
-                    ctx_.destroy_image(gpu_img);
-                    return ust;
+                item.src_ptr = td->rgba8.data();
+                item.src_bytes = td->rgba8.size();
+                const size_t expected_rgba_bytes =
+                    static_cast<size_t>(item.gpu_img.width) * static_cast<size_t>(item.gpu_img.height) * 4u;
+                if (auto mst = push_validated_mip(
+                        item, 0u, item.gpu_img.width, item.gpu_img.height, 0u, expected_rgba_bytes); !mst) {
+                    ctx_.destroy_image(item.gpu_img);
+                    cleanup_pending_images();
+                    return mst;
                 }
+                item.generate_mipmaps = (mips > 1u && item.gpu_img.depth == 1u);
             }
         }
 
-        uint32_t slot_idx = 0;
-        if (!free_bindless_slots_.empty()) {
-            slot_idx = free_bindless_slots_.back();
-            free_bindless_slots_.pop_back();
-        } else {
-            slot_idx = next_bindless_slot_++;
+        if (!item.src_ptr || item.src_bytes == 0u || item.regions.empty()) {
+            ctx_.destroy_image(item.gpu_img);
+            continue;
         }
-        if (slot_idx >= bindless_slots_.size()) {
-            bindless_slots_.resize(slot_idx + 1u);
+
+        // Flush batch before exceeding 32 MiB host-visible staging cap (prevents APU/BAR OOM)
+        const VkDeviceSize aligned_off = (total_staging_bytes + 255ULL) & ~255ULL;
+        if (!pending.empty() &&
+            aligned_off + static_cast<VkDeviceSize>(item.src_bytes) > kMaxStagingBatchBytes) {
+            if (auto fst = flush_tex_batch(); !fst) {
+                ctx_.destroy_image(item.gpu_img);
+                return fst;
+            }
         }
-        bindless_slots_[slot_idx] = BindlessTextureSlot{gpu_img, id, true};
-        asset_to_bindless_slot_.emplace(id, slot_idx);
-        new_infos.push_back(VkDescriptorImageInfo{
-            tex_sampler_, gpu_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        });
-        new_slots.push_back(slot_idx);
+
+        // 256-byte aligned slice inside the combined frame staging buffer
+        total_staging_bytes = (total_staging_bytes + 255ULL) & ~255ULL;
+        item.staging_offset = total_staging_bytes;
+        for (VkBufferImageCopy& r : item.regions) {
+            r.bufferOffset += item.staging_offset;
+        }
+        total_staging_bytes += static_cast<VkDeviceSize>(item.src_bytes);
+        frame_streaming_upload_bytes_ += static_cast<uint64_t>(item.src_bytes);
+        pending.push_back(std::move(item));
     }
 
-    if (!new_slots.empty() && bindless_tex_set_ != VK_NULL_HANDLE) {
-        std::vector<VkWriteDescriptorSet> writes(new_slots.size());
-        for (size_t i = 0; i < new_slots.size(); ++i) {
-            VkWriteDescriptorSet& w = writes[i];
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = bindless_tex_set_;
-            w.dstBinding = 0;
-            w.dstArrayElement = new_slots[i];
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = &new_infos[i];
-        }
-        ctx_.vk().update_descriptor_sets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    }
-
-    return {};
+    return flush_tex_batch();
 }
 
 uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
@@ -5597,7 +5880,8 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
             max_live_gpu_id = std::max(max_live_gpu_id, gpu_id + 1u);
         }
     }
-    if (to_evict.empty() && !deferred_mesh_compact_pending_ && deferred_buffer_evictions_.empty()) {
+    if (to_evict.empty() && deferred_mesh_evictions_.empty() &&
+        uncompacted_dead_mesh_count_ == 0u && deferred_buffer_evictions_.empty()) {
         return 0u;
     }
 
@@ -5614,7 +5898,9 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
     // Fast path: if all evicted meshes form a contiguous suffix [live_count .. N-1]
     // and buffer slack is modest (< 64 KiB), pop only the tail so static
     // scene meshes & their compacted RT BLASes are never destroyed or rebuilt!
-    const bool no_pending_deferred = !deferred_mesh_compact_pending_ && deferred_buffer_evictions_.empty();
+    const bool no_pending_deferred = deferred_mesh_evictions_.empty() &&
+                                     uncompacted_dead_mesh_count_ == 0u &&
+                                     deferred_buffer_evictions_.empty();
     if (no_pending_deferred && !to_evict.empty() &&
         live_count == static_cast<size_t>(max_live_gpu_id) && live_count < cpu_mesh_descs_.size()) {
         const size_t new_vtx = (live_count == 0u)
@@ -5662,11 +5948,14 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
     }
 
     for (uint64_t id : to_evict) {
-        asset_to_gpu_mesh_.erase(id);
-        deferred_mesh_evict_ids_.push_back(id);
+        auto mit = asset_to_gpu_mesh_.find(id);
+        const uint32_t old_gid = (mit != asset_to_gpu_mesh_.end()) ? mit->second : 0u;
+        if (mit != asset_to_gpu_mesh_.end()) {
+            asset_to_gpu_mesh_.erase(mit);
+        }
+        deferred_mesh_evictions_.push_back(DeferredMeshEviction{id, old_gid, 0ULL});
     }
-    if (!to_evict.empty() || deferred_mesh_compact_pending_) {
-        deferred_mesh_compact_pending_ = true;
+    if (!to_evict.empty() || !deferred_mesh_evictions_.empty() || uncompacted_dead_mesh_count_ > 0u) {
         compact_and_shrink_mesh_pool(true);
     }
     if (!deferred_buffer_evictions_.empty()) {
@@ -5746,15 +6035,12 @@ bool Renderer::defer_evict_mesh(uint64_t mesh_asset_id) {
     if (it == asset_to_gpu_mesh_.end()) {
         return false;
     }
+    const uint32_t old_gpu_id = it->second;
     asset_to_gpu_mesh_.erase(it);
-    deferred_mesh_evict_ids_.push_back(mesh_asset_id);
     const uint64_t target_frame = (frame_index_ == 0ULL)
         ? 0ULL
         : (frame_index_ + static_cast<uint64_t>(kMaxFramesInFlight));
-    if (!deferred_mesh_compact_pending_) {
-        deferred_mesh_compact_at_frame_ = target_frame;
-        deferred_mesh_compact_pending_ = true;
-    }
+    deferred_mesh_evictions_.push_back(DeferredMeshEviction{mesh_asset_id, old_gpu_id, target_frame});
     if (frame_index_ == 0ULL) {
         compact_and_shrink_mesh_pool(true);
     }
@@ -5817,21 +6103,21 @@ uint32_t Renderer::defer_evict_unused_meshes(const assets::AssetRegistry& assets
 
 void Renderer::compact_and_shrink_mesh_pool(bool wait_all) {
     if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
-        deferred_mesh_evict_ids_.clear();
-        deferred_mesh_compact_pending_ = false;
+        deferred_mesh_evictions_.clear();
+        uncompacted_dead_mesh_count_ = 0u;
         return;
     }
 
     if (vgeo_renderer_.is_initialized()) {
-        for (uint64_t id : deferred_mesh_evict_ids_) {
-            if (!asset_to_gpu_mesh_.contains(id)) {
-                (void)vgeo_renderer_.invalidate_mesh(id);
+        for (const DeferredMeshEviction& dm : deferred_mesh_evictions_) {
+            if (!asset_to_gpu_mesh_.contains(dm.asset_id)) {
+                (void)vgeo_renderer_.invalidate_mesh(dm.asset_id);
             }
         }
     }
-    deferred_mesh_evict_ids_.clear();
-    deferred_mesh_compact_pending_ = false;
-    deferred_mesh_compact_at_frame_ = 0ULL;
+    deferred_mesh_evictions_.clear();
+    uncompacted_dead_mesh_count_ = 0u;
+    ++mesh_compactions_total_;
 
     // Collect surviving meshes sorted deterministically by previous gpu_id
     std::vector<std::pair<uint32_t, uint64_t>> survivors;
@@ -6047,8 +6333,10 @@ uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
     if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
         return 0u;
     }
-    if (!wait_all && deferred_texture_evictions_.empty() &&
-        deferred_buffer_evictions_.empty() && !deferred_mesh_compact_pending_) {
+    if (deferred_texture_evictions_.empty() &&
+        deferred_buffer_evictions_.empty() &&
+        deferred_mesh_evictions_.empty() &&
+        (!wait_all || uncompacted_dead_mesh_count_ == 0u)) {
         return 0u;
     }
     if (wait_all && ctx_.vk().device_wait_idle) {
@@ -6117,12 +6405,69 @@ uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
     }
     deferred_buffer_evictions_ = std::move(keep_bufs);
 
-    // 3. Compact & shrink GPU mesh pool once deferred mesh evictions are fence-safe
-    if (deferred_mesh_compact_pending_ &&
-        (wait_all || frame_index_ >= deferred_mesh_compact_at_frame_)) {
-        const uint32_t evicted_meshes = static_cast<uint32_t>(deferred_mesh_evict_ids_.size());
-        compact_and_shrink_mesh_pool(wait_all);
-        retired_count += evicted_meshes;
+    // 3. Per-entry fence-safe mesh eviction & threshold-based GPU mesh pool compaction:
+    //    each evicted mesh carries its own retire_at_frame (preventing premature invalidation
+    //    across consecutive frames), while wait_all always compacts any uncompacted dead VRAM!
+    std::vector<DeferredMeshEviction> ready_meshes;
+    std::vector<DeferredMeshEviction> keep_meshes;
+    ready_meshes.reserve(deferred_mesh_evictions_.size());
+    keep_meshes.reserve(deferred_mesh_evictions_.size());
+    for (const DeferredMeshEviction& dm : deferred_mesh_evictions_) {
+        if (wait_all || frame_index_ >= dm.retire_at_frame) {
+            ready_meshes.push_back(dm);
+        } else {
+            keep_meshes.push_back(dm);
+        }
+    }
+    deferred_mesh_evictions_ = std::move(keep_meshes);
+
+    for (const DeferredMeshEviction& dm : ready_meshes) {
+        if (vgeo_renderer_.is_initialized() && !asset_to_gpu_mesh_.contains(dm.asset_id)) {
+            (void)vgeo_renderer_.invalidate_mesh(dm.asset_id);
+        }
+        if (rt_renderer_.is_initialized()) {
+            rt_renderer_.invalidate_mesh(dm.gpu_id);
+        }
+        ++uncompacted_dead_mesh_count_;
+        ++retired_count;
+    }
+
+    if (!ready_meshes.empty() || (wait_all && uncompacted_dead_mesh_count_ > 0u)) {
+        uint64_t live_mesh_bytes = 0ULL;
+        for (const auto& [aid, gid] : asset_to_gpu_mesh_) {
+            (void)aid;
+            live_mesh_bytes += compute_mesh_gpu_bytes(gid);
+        }
+        const uint64_t pool_bytes =
+            static_cast<uint64_t>(vertex_buf_.alloc.size) +
+            static_cast<uint64_t>(index_buf_.alloc.size) +
+            static_cast<uint64_t>(mesh_desc_buf_.alloc.size) +
+            static_cast<uint64_t>(mesh_lod_buf_.alloc.size) +
+            static_cast<uint64_t>(meshlet_buf_.alloc.size);
+        const uint64_t dead_bytes = (pool_bytes > live_mesh_bytes) ? (pool_bytes - live_mesh_bytes) : 0ULL;
+
+        const bool should_compact =
+            wait_all ||
+            asset_to_gpu_mesh_.empty() ||
+            (dead_bytes >= 256ULL * 1024ULL && dead_bytes * 100ULL >= pool_bytes * 35ULL) ||
+            uncompacted_dead_mesh_count_ >= 8u;
+
+        if (should_compact) {
+            if (wait_all || deferred_mesh_evictions_.empty()) {
+                compact_and_shrink_mesh_pool(wait_all);
+            } else {
+                // Newer evictions remain in flight on GPU: only force a sync compaction if
+                // severe dead VRAM accumulates so continuous streaming never starves reclamation.
+                const bool severe_dead =
+                    (dead_bytes >= 512ULL * 1024ULL && dead_bytes * 100ULL >= pool_bytes * 50ULL) ||
+                    uncompacted_dead_mesh_count_ >= 16u;
+                if (severe_dead && ctx_.vk().device_wait_idle) {
+                    ctx_.vk().device_wait_idle(ctx_.device());
+                    retired_count += static_cast<uint32_t>(deferred_mesh_evictions_.size());
+                    compact_and_shrink_mesh_pool(true);
+                }
+            }
+        }
     }
 
     return retired_count;
@@ -6131,7 +6476,7 @@ uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
 size_t Renderer::pending_deferred_eviction_count() const noexcept {
     return deferred_texture_evictions_.size() +
            deferred_buffer_evictions_.size() +
-           deferred_mesh_evict_ids_.size();
+           deferred_mesh_evictions_.size();
 }
 
 uint64_t Renderer::compute_mesh_gpu_bytes(uint32_t gpu_id) const noexcept {
@@ -7359,6 +7704,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     // Retire fence-safe deferred GPU texture/buffer/mesh evictions whose kMaxFramesInFlight
     // frames have all completed on the GPU (zero UAF / zero SyncVal hazard!).
     (void)flush_deferred_evictions(false);
+    frame_streaming_upload_bytes_ = 0ULL;
+    frame_streaming_pending_uploads_ = 0u;
 
     // Estimate dynamic vertices needed for GPU skinning & Rank 31 cloth meshes
     uint32_t est_skinned_verts = 0;
@@ -8807,6 +9154,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
         last_stats_.shader_cache_hits = scs.hits;
         last_stats_.shader_cache_misses = scs.misses;
+        last_stats_.streaming_gpu_upload_bytes = frame_streaming_upload_bytes_;
+        last_stats_.streaming_pending_gpu_uploads = frame_streaming_pending_uploads_;
+        last_stats_.streaming_mesh_compactions_total = mesh_compactions_total_;
     }
     if (ctx_.validation_required()) {
         if (auto vst = ctx_.check_validation_errors(); !vst) {

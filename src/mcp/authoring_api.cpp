@@ -4844,6 +4844,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
         const assets::ResidencyStats rs = reg.residency_stats();
         const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+        const assets::AsyncLoadStats astats = reg.async_stats();
         JsonValue rj = JsonValue::make_object();
         rj.set("tracked_count", rs.tracked_count);
         rj.set("resident_count", rs.resident_count);
@@ -4853,9 +4854,11 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         rj.set("unloaded_count", rs.unloaded_count);
         rj.set("evicting_count", rs.evicting_count);
         rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+        rj.set("cpu_peak_bytes", rs.cpu_peak_bytes);
         rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
         rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
         rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+        rj.set("gpu_peak_bytes", rs.gpu_peak_bytes);
         rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
         rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
         rj.set("evictions_total", rs.evictions_total);
@@ -4867,11 +4870,16 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
         rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
         rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+        rj.set("async_pending", static_cast<uint64_t>(reg.pending_async_count()));
+        rj.set("async_cancellations", astats.total_cancelled);
+        rj.set("async_dedup_hits", astats.total_dedup_hits);
         out.set("residency", std::move(rj));
     }
 
     {
         JsonValue sj = JsonValue::make_object();
+        const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+        const assets::AsyncLoadStats astats = reg.async_stats();
         const runtime::WorldStreamer* active_streamer =
             (play_.active && play_.session.world_streamer() && play_.session.world_streamer()->is_initialized())
                 ? play_.session.world_streamer()
@@ -4884,7 +4892,18 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             sj.set("loaded_cells", ss.loaded_cells);
             sj.set("loading_cells", ss.loading_cells);
             sj.set("hlod_cells", ss.hlod_cells);
+            sj.set("hlod_active_count", ss.hlod_cells);
             sj.set("unloaded_cells", ss.unloaded_cells);
+            sj.set("failed_cells", ss.failed_cells);
+            sj.set("in_flight_jobs", active_streamer->pending_job_count());
+            sj.set("retired_jobs_in_flight", ss.retired_jobs_in_flight);
+            sj.set("loads_dispatched", ss.total_loads_dispatched);
+            sj.set("cells_committed", ss.total_cells_committed);
+            sj.set("cells_unloaded", ss.total_cells_unloaded);
+            sj.set("cancellations", ss.total_loads_cancelled);
+            sj.set("failed_loads", ss.total_failed_loads);
+            sj.set("corrupt_recoveries", ss.total_corrupt_recoveries);
+            sj.set("asset_dedup_hits", ss.total_asset_dedup_hits);
             sj.set("migrations", ss.total_migrations);
             sj.set("hlod_swaps", ss.total_hlod_swaps);
             sj.set("evicted_meshes", ss.evicted_meshes);
@@ -4895,13 +4914,27 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             sj.set("loaded_cells", uint32_t{0u});
             sj.set("loading_cells", uint32_t{0u});
             sj.set("hlod_cells", uint32_t{0u});
+            sj.set("hlod_active_count", uint32_t{0u});
             sj.set("unloaded_cells", uint32_t{0u});
+            sj.set("failed_cells", uint32_t{0u});
+            sj.set("in_flight_jobs", uint32_t{0u});
+            sj.set("retired_jobs_in_flight", uint32_t{0u});
+            sj.set("loads_dispatched", uint64_t{0u});
+            sj.set("cells_committed", uint64_t{0u});
+            sj.set("cells_unloaded", uint64_t{0u});
+            sj.set("cancellations", uint64_t{0u});
+            sj.set("failed_loads", uint64_t{0u});
+            sj.set("corrupt_recoveries", uint64_t{0u});
+            sj.set("asset_dedup_hits", uint64_t{0u});
             sj.set("migrations", uint64_t{0u});
             sj.set("hlod_swaps", uint64_t{0u});
             sj.set("evicted_meshes", uint64_t{0u});
             sj.set("evicted_textures", uint64_t{0u});
             sj.set("evicted_bytes", uint64_t{0u});
         }
+        sj.set("async_registry_pending", static_cast<uint64_t>(reg.pending_async_count()));
+        sj.set("async_registry_cancellations", astats.total_cancelled);
+        sj.set("async_registry_dedup_hits", astats.total_dedup_hits);
         out.set("streaming", std::move(sj));
     }
 
@@ -5857,6 +5890,7 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
         const assets::ResidencyStats rs = reg.residency_stats();
         const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+        const assets::AsyncLoadStats astats = reg.async_stats();
         JsonValue rj = JsonValue::make_object();
         rj.set("tracked_count", rs.tracked_count);
         rj.set("resident_count", rs.resident_count);
@@ -5866,9 +5900,11 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         rj.set("unloaded_count", rs.unloaded_count);
         rj.set("evicting_count", rs.evicting_count);
         rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+        rj.set("cpu_peak_bytes", rs.cpu_peak_bytes);
         rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
         rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
         rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+        rj.set("gpu_peak_bytes", rs.gpu_peak_bytes);
         rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
         rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
         rj.set("evictions_total", rs.evictions_total);
@@ -5880,7 +5916,68 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
         rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
         rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+        rj.set("async_pending", static_cast<uint64_t>(reg.pending_async_count()));
+        rj.set("async_cancellations", astats.total_cancelled);
+        rj.set("async_dedup_hits", astats.total_dedup_hits);
         out.set("residency", std::move(rj));
+
+        JsonValue sj = JsonValue::make_object();
+        const runtime::WorldStreamer* active_streamer =
+            (play_.active && play_.session.world_streamer() && play_.session.world_streamer()->is_initialized())
+                ? play_.session.world_streamer()
+                : world_streamer_;
+        const bool sactive = (active_streamer != nullptr && active_streamer->is_initialized());
+        sj.set("active", sactive);
+        if (sactive) {
+            const runtime::WorldStreamerStats ss = active_streamer->stats();
+            sj.set("total_cells", ss.total_cells);
+            sj.set("loaded_cells", ss.loaded_cells);
+            sj.set("loading_cells", ss.loading_cells);
+            sj.set("hlod_cells", ss.hlod_cells);
+            sj.set("hlod_active_count", ss.hlod_cells);
+            sj.set("unloaded_cells", ss.unloaded_cells);
+            sj.set("failed_cells", ss.failed_cells);
+            sj.set("in_flight_jobs", active_streamer->pending_job_count());
+            sj.set("retired_jobs_in_flight", ss.retired_jobs_in_flight);
+            sj.set("loads_dispatched", ss.total_loads_dispatched);
+            sj.set("cells_committed", ss.total_cells_committed);
+            sj.set("cells_unloaded", ss.total_cells_unloaded);
+            sj.set("cancellations", ss.total_loads_cancelled);
+            sj.set("failed_loads", ss.total_failed_loads);
+            sj.set("corrupt_recoveries", ss.total_corrupt_recoveries);
+            sj.set("asset_dedup_hits", ss.total_asset_dedup_hits);
+            sj.set("migrations", ss.total_migrations);
+            sj.set("hlod_swaps", ss.total_hlod_swaps);
+            sj.set("evicted_meshes", ss.evicted_meshes);
+            sj.set("evicted_textures", ss.evicted_textures);
+            sj.set("evicted_bytes", ss.evicted_bytes);
+        } else {
+            sj.set("total_cells", uint32_t{0u});
+            sj.set("loaded_cells", uint32_t{0u});
+            sj.set("loading_cells", uint32_t{0u});
+            sj.set("hlod_cells", uint32_t{0u});
+            sj.set("hlod_active_count", uint32_t{0u});
+            sj.set("unloaded_cells", uint32_t{0u});
+            sj.set("failed_cells", uint32_t{0u});
+            sj.set("in_flight_jobs", uint32_t{0u});
+            sj.set("retired_jobs_in_flight", uint32_t{0u});
+            sj.set("loads_dispatched", uint64_t{0u});
+            sj.set("cells_committed", uint64_t{0u});
+            sj.set("cells_unloaded", uint64_t{0u});
+            sj.set("cancellations", uint64_t{0u});
+            sj.set("failed_loads", uint64_t{0u});
+            sj.set("corrupt_recoveries", uint64_t{0u});
+            sj.set("asset_dedup_hits", uint64_t{0u});
+            sj.set("migrations", uint64_t{0u});
+            sj.set("hlod_swaps", uint64_t{0u});
+            sj.set("evicted_meshes", uint64_t{0u});
+            sj.set("evicted_textures", uint64_t{0u});
+            sj.set("evicted_bytes", uint64_t{0u});
+        }
+        sj.set("async_registry_pending", static_cast<uint64_t>(reg.pending_async_count()));
+        sj.set("async_registry_cancellations", astats.total_cancelled);
+        sj.set("async_registry_dedup_hits", astats.total_dedup_hits);
+        out.set("streaming", std::move(sj));
     }
 
     const platform::ProcessMemoryStats pm = platform::query_process_memory();
@@ -6538,6 +6635,7 @@ Result<JsonValue> AuthoringSession::tool_asset_query(const JsonValue& args) {
     const assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
     const assets::ResidencyStats rs = reg.residency_stats();
     const assets::ResidencyBudgetConfig rcfg = reg.residency_budget();
+    const assets::AsyncLoadStats astats = reg.async_stats();
 
     JsonValue out = JsonValue::make_object();
     out.set("mode", play_.active ? "play" : "edit");
@@ -6554,9 +6652,11 @@ Result<JsonValue> AuthoringSession::tool_asset_query(const JsonValue& args) {
     rj.set("unloaded_count", rs.unloaded_count);
     rj.set("evicting_count", rs.evicting_count);
     rj.set("cpu_used_bytes", rs.cpu_used_bytes);
+    rj.set("cpu_peak_bytes", rs.cpu_peak_bytes);
     rj.set("cpu_soft_budget_bytes", rs.cpu_soft_budget_bytes);
     rj.set("cpu_hard_budget_bytes", rs.cpu_hard_budget_bytes);
     rj.set("gpu_used_bytes", rs.gpu_used_bytes);
+    rj.set("gpu_peak_bytes", rs.gpu_peak_bytes);
     rj.set("gpu_soft_budget_bytes", rs.gpu_soft_budget_bytes);
     rj.set("gpu_hard_budget_bytes", rs.gpu_hard_budget_bytes);
     rj.set("evictions_total", rs.evictions_total);
@@ -6568,6 +6668,9 @@ Result<JsonValue> AuthoringSession::tool_asset_query(const JsonValue& args) {
     rj.set("max_evictions_per_frame", rcfg.max_evictions_per_frame);
     rj.set("min_frames_before_evict", rcfg.min_frames_before_evict);
     rj.set("thrash_window_frames", rcfg.thrash_window_frames);
+    rj.set("async_pending", static_cast<uint64_t>(reg.pending_async_count()));
+    rj.set("async_cancellations", astats.total_cancelled);
+    rj.set("async_dedup_hits", astats.total_dedup_hits);
     out.set("residency", std::move(rj));
 
     if (include_assets) {

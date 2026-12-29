@@ -98,6 +98,9 @@ JobSystem::JobSystem(uint32_t worker_count) {
 }
 
 JobSystem::~JobSystem() {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
     {
         std::scoped_lock lock(queue_mutex_);
         stop_.store(true, std::memory_order_release);

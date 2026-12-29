@@ -472,6 +472,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_volumetric_clouds = config_.enable_volumetric_clouds;
         rcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
         rcfg.enable_pipeline_cache = config_.enable_pipeline_cache;
+        rcfg.streaming_upload_budget_bytes_per_frame = config_.streaming_upload_budget_bytes_per_frame;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
         }
@@ -1381,6 +1382,17 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                                            static_cast<double>(rstats.gpu_used_bytes) / (1024.0 * 1024.0));
             core::Profiler::record_counter("residency_evictions",
                                            static_cast<double>(rstats.evictions_total));
+            core::Profiler::record_counter("residency_thrash_warnings",
+                                           static_cast<double>(rstats.thrash_warnings));
+            if (const WorldStreamer* ws = sim_.world_streamer(); ws && ws->is_initialized()) {
+                const WorldStreamerStats wss = ws->stats();
+                core::Profiler::record_counter("streaming_loaded_cells", static_cast<double>(wss.loaded_cells));
+                core::Profiler::record_counter("streaming_loading_cells", static_cast<double>(wss.loading_cells));
+                core::Profiler::record_counter("streaming_hlod_cells", static_cast<double>(wss.hlod_cells));
+                core::Profiler::record_counter("streaming_in_flight_jobs", static_cast<double>(ws->pending_job_count()));
+                core::Profiler::record_counter("streaming_cancellations", static_cast<double>(wss.total_loads_cancelled));
+                core::Profiler::record_counter("streaming_corrupt_recoveries", static_cast<double>(wss.total_corrupt_recoveries));
+            }
         }
 
         last_stats_ = stats;

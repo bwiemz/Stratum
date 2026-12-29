@@ -123,13 +123,21 @@ private:
         bool alive_this_frame = false;
     };
 
+    struct DeferredTerrainDestroy {
+        std::array<SlotMeshBuffers, kMaxFramesInFlight> slots{};
+        uint64_t retire_at_frame = 0ULL;
+    };
+
+    void destroy_slot_buffers(SlotMeshBuffers& sb) noexcept;
     void destroy_terrain_entry(TerrainEntityGpu& entry) noexcept;
+    void flush_deferred_destroys(bool force_all) noexcept;
+    [[nodiscard]] Status allocate_descriptor_pool_chunk();
     [[nodiscard]] Status ensure_slot_buffers(SlotMeshBuffers& sb,
                                              uint32_t need_verts,
                                              uint32_t need_indices);
 
     rhi::VkContext* ctx_ = nullptr;
-    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> desc_pools_;
     VkDescriptorSetLayout terrain_ubo_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout terrain_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout shadow_pipe_layout_ = VK_NULL_HANDLE;
@@ -142,9 +150,11 @@ private:
     VkPipeline terrain_shadow_pipeline_ = VK_NULL_HANDLE;
 
     std::unordered_map<uint64_t, TerrainEntityGpu> terrains_;
+    std::vector<DeferredTerrainDestroy> deferred_destroys_;
     std::vector<VkDescriptorSet> free_ubo_sets_;
     terrain::TerrainChunkMesh chunk_scratch_{};
     TerrainGpuStats gpu_stats_{};
+    uint64_t frame_counter_ = 0ULL;
     bool initialized_ = false;
 };
 

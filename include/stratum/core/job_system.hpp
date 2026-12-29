@@ -73,6 +73,12 @@ public:
 
     void wait(const JobHandle& handle);
 
+    // Weak liveness token invalidated at the start of ~JobSystem() so async queues
+    // caching a JobSystem* never dereference a destroyed executor.
+    [[nodiscard]] std::weak_ptr<std::atomic<bool>> liveness_token() const noexcept {
+        return alive_token_;
+    }
+
     [[nodiscard]] uint32_t worker_count() const noexcept {
         return static_cast<uint32_t>(workers_.size());
     }
@@ -160,6 +166,7 @@ private:
     alignas(64) std::atomic<uint64_t> work_seq_{0};
     alignas(64) std::atomic<uint32_t> sleeping_workers_{0};
     std::atomic<bool> stop_{false};
+    std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
 };
 
 } // namespace stratum

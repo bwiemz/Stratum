@@ -176,6 +176,9 @@ struct RendererConfig {
     bool enable_volumetric_clouds = false;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    // Per-frame GPU mesh+texture streaming upload byte budget (0 = unlimited).
+    // Always uploads at least 1 mesh/texture when pending so large assets never starve.
+    uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -268,6 +271,9 @@ struct FrameStats {
     uint64_t pipeline_cache_bytes = 0u;
     uint64_t shader_cache_hits = 0u;
     uint64_t shader_cache_misses = 0u;
+    uint64_t streaming_gpu_upload_bytes = 0ULL;
+    uint32_t streaming_pending_gpu_uploads = 0u;
+    uint64_t streaming_mesh_compactions_total = 0ULL;
 };
 
 // M2 Skinning Hook
@@ -841,6 +847,11 @@ private:
         rhi::GpuBuffer buffer{};
         uint64_t retire_at_frame = 0ULL;
     };
+    struct DeferredMeshEviction {
+        uint64_t asset_id = 0ULL;
+        uint32_t gpu_id = 0u;
+        uint64_t retire_at_frame = 0ULL;
+    };
     rhi::GpuImage default_white_img_{};
     rhi::GpuImage default_normal_img_{};
     rhi::GpuImage default_orm_img_{};
@@ -855,9 +866,11 @@ private:
     std::unordered_map<uint64_t, uint32_t> asset_to_bindless_slot_;
     std::vector<DeferredTextureEviction> deferred_texture_evictions_;
     std::vector<DeferredBufferEviction> deferred_buffer_evictions_;
-    std::vector<uint64_t> deferred_mesh_evict_ids_;
-    uint64_t deferred_mesh_compact_at_frame_ = 0ULL;
-    bool deferred_mesh_compact_pending_ = false;
+    std::vector<DeferredMeshEviction> deferred_mesh_evictions_;
+    uint32_t uncompacted_dead_mesh_count_ = 0u;
+    uint64_t frame_streaming_upload_bytes_ = 0ULL;
+    uint32_t frame_streaming_pending_uploads_ = 0u;
+    uint64_t mesh_compactions_total_ = 0ULL;
     uint32_t max_tex_slots_ = kFallbackTextureSlots;
     uint32_t next_bindless_slot_ = 4;
 

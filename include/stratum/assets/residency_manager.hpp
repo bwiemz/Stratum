@@ -150,10 +150,12 @@ struct ResidencyStats {
     uint32_t evicting_count = 0u;
 
     uint64_t cpu_used_bytes = 0ULL;
+    uint64_t cpu_peak_bytes = 0ULL;
     uint64_t cpu_soft_budget_bytes = 0ULL;
     uint64_t cpu_hard_budget_bytes = 0ULL;
 
     uint64_t gpu_used_bytes = 0ULL;
+    uint64_t gpu_peak_bytes = 0ULL;
     uint64_t gpu_soft_budget_bytes = 0ULL;
     uint64_t gpu_hard_budget_bytes = 0ULL;
 
@@ -212,12 +214,14 @@ public:
     void on_queued(uint64_t id, AssetKind kind, const AssetSourceDesc* source = nullptr);
     void on_streaming(uint64_t id, AssetKind kind, const AssetSourceDesc* source = nullptr);
     void on_load_failed(uint64_t id, AssetKind kind);
+    void on_cancelled(uint64_t id, AssetKind kind);
     void on_resident(uint64_t id,
                      AssetKind kind,
                      uint64_t cpu_bytes,
                      uint64_t gpu_bytes,
                      const AssetSourceDesc* source = nullptr);
     void on_evicting(uint64_t id, AssetKind kind);
+    void on_evict_aborted(uint64_t id, AssetKind kind, bool still_resident);
     void on_evicted(uint64_t id, AssetKind kind, uint64_t frame);
     void on_unloaded(uint64_t id, AssetKind kind);
 
@@ -236,6 +240,15 @@ public:
                float distance = 0.0f,
                bool visible = true,
                std::optional<AssetKind> kind = std::nullopt);
+
+    // Demotes an asset belonging to an unloading streaming cell WITHOUT advancing its
+    // last_used_frame grace window so soft-budget eviction can immediately reclaim it
+    // unless another live cell touches it on the same frame.
+    void demote_on_unload(uint64_t id,
+                          uint64_t frame,
+                          float priority = 0.1f,
+                          float distance = 1e4f,
+                          std::optional<AssetKind> kind = std::nullopt);
 
     // Deterministic priority score: HIGHER = KEEP, LOWER = EVICT FIRST.
     [[nodiscard]] static double compute_eviction_score(const ResidencyRecord& rec,
@@ -275,7 +288,9 @@ private:
     std::unordered_map<AssetKey, uint32_t, AssetKeyHash> pending_typed_pins_;
 
     uint64_t cpu_used_bytes_ = 0ULL;
+    uint64_t cpu_peak_bytes_ = 0ULL;
     uint64_t gpu_used_bytes_ = 0ULL;
+    uint64_t gpu_peak_bytes_ = 0ULL;
     uint64_t evictions_total_ = 0ULL;
     uint64_t reloads_total_ = 0ULL;
     uint64_t budget_overrun_frames_ = 0ULL;
