@@ -217,7 +217,8 @@ public:
         const std::filesystem::path& scene_path,
         SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
         const scene::ReconcileOptions& reconcile_opts = {},
-        bool verify_external_deps = true);
+        bool verify_external_deps = true,
+        const std::function<void()>& on_before_unload = {});
 
     [[nodiscard]] Status load_scene_document_transactional(
         const scene::SceneDocument& doc,
@@ -225,7 +226,8 @@ public:
         SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
         const scene::ReconcileOptions& reconcile_opts = {},
         bool verify_external_deps = true,
-        const std::filesystem::path& source_path = {});
+        const std::filesystem::path& source_path = {},
+        const std::function<void()>& on_before_unload = {});
 
     [[nodiscard]] Status load_scene(const std::filesystem::path& scene_path);
     [[nodiscard]] Status load_scene_document(const scene::SceneDocument& doc,
@@ -438,6 +440,11 @@ public:
     // Rank 12 Dependency-Based ECS System Scheduler & Introspection
     [[nodiscard]] ecs::SystemScheduler& scheduler() noexcept { return scheduler_; }
     [[nodiscard]] const ecs::SystemScheduler& scheduler() const noexcept { return scheduler_; }
+    [[nodiscard]] Status add_custom_system(ecs::SystemDesc desc);
+    bool remove_custom_system(std::string_view name);
+    void clear_custom_systems();
+    [[nodiscard]] bool has_custom_system(std::string_view name) const noexcept;
+    [[nodiscard]] size_t custom_system_count() const noexcept { return custom_systems_.size(); }
     [[nodiscard]] Status rebuild_scheduler();
     [[nodiscard]] ecs::SystemScheduleReport schedule_report() const;
     [[nodiscard]] static ecs::SystemScheduleReport build_canonical_schedule_report(
@@ -510,6 +517,7 @@ private:
 
     std::unique_ptr<core::JobSystem> job_system_;
     ecs::SystemScheduler scheduler_{};
+    std::vector<ecs::SystemDesc> custom_systems_;
     ActiveStepState active_step_{};
     const plugin::PluginManager* synced_plugin_manager_ptr_ = nullptr;
     uint64_t synced_plugin_systems_rev_ = 0ULL;

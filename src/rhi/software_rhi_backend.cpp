@@ -1,5 +1,6 @@
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/assets/mesh.hpp"
+#include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/components.hpp"
@@ -1057,6 +1058,20 @@ Status SoftwareRhiBackend::dump_ppm(const std::filesystem::path& out_path) {
     }
     return write_rgba8_ppm(out_path, std::span<const uint8_t>(ldr_rgba8_, ldr_bytes_),
                            config_.width, config_.height);
+}
+
+Status SoftwareRhiBackend::dump_png(const std::filesystem::path& out_path) {
+    if (!initialized_ || !ldr_rgba8_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "SoftwareRhiBackend not initialized"));
+    }
+    assets::TextureData tex{};
+    tex.width = config_.width;
+    tex.height = config_.height;
+    tex.mip_levels = 1u;
+    tex.srgb = true;
+    tex.format = assets::TextureFormat::RGBA8;
+    tex.rgba8.assign(ldr_rgba8_, ldr_rgba8_ + ldr_bytes_);
+    return assets::save_png(out_path, tex);
 }
 
 } // namespace stratum::rhi

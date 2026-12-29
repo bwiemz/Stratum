@@ -71,6 +71,10 @@ int32_t PhysicsWorld::resolve_joint_index(JointHandle handle) const noexcept {
 }
 
 JointHandle PhysicsWorld::create_joint(const JointDesc& desc) {
+    return create_joint_internal(desc, true);
+}
+
+JointHandle PhysicsWorld::create_joint_internal(const JointDesc& desc, bool wake_bodies) {
     const int32_t ia_i = (desc.body_a != kInvalidBody) ? resolve_index(desc.body_a) : -1;
     const int32_t ib_i = (desc.body_b != kInvalidBody) ? resolve_index(desc.body_b) : -1;
 
@@ -130,11 +134,13 @@ JointHandle PhysicsWorld::create_joint(const JointDesc& desc) {
         jr.rest_length = desc.rest_length;
     }
 
-    if (jr.idx_a != UINT32_MAX) {
-        wake_index(jr.idx_a);
-    }
-    if (jr.idx_b != UINT32_MAX) {
-        wake_index(jr.idx_b);
+    if (wake_bodies) {
+        if (jr.idx_a != UINT32_MAX) {
+            wake_index(jr.idx_a);
+        }
+        if (jr.idx_b != UINT32_MAX) {
+            wake_index(jr.idx_b);
+        }
     }
 
     ++stats_.joint_count;

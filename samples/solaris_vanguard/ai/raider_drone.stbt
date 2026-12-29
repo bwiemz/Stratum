@@ -1,0 +1,102 @@
+behavior_tree "SolarisRaiderDrone" {
+  version: 1
+  root: 16
+
+  node 16 "RaiderMain" {
+    kind: Sequence
+    children: [13, 1]
+  }
+
+  node 1 "RaiderDecision" {
+    kind: Selector
+    children: [2, 7]
+  }
+
+  # Priority 1: Engage detected Vanguard Mech / loud railgun stimulus
+  node 2 "HasTargetCondition" {
+    kind: Condition
+    children: [3]
+    key: "has_target"
+    op: ==
+    value: Bool true
+  }
+
+  node 3 "AssaultTarget" {
+    kind: Sequence
+    children: [4, 5, 6]
+  }
+
+  node 4 "SetAssaultMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "assault"
+  }
+
+  node 5 "AdvanceToThreat" {
+    kind: MoveTo
+    target_key: "target_pos"
+    target_pos: [0.0, 0.0, 0.0]
+    arrival_tolerance: 1.25
+    speed_scale: 1.15
+  }
+
+  node 6 "AttackCooldown" {
+    kind: Cooldown
+    children: [11]
+    cooldown: 0.40
+  }
+
+  # Priority 2: Converge on Solaris Reactor Core via Bastion flanking lanes
+  node 7 "SiegeReactor" {
+    kind: Sequence
+    children: [8, 9, 10]
+  }
+
+  node 8 "SetSiegeMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "siege_reactor"
+  }
+
+  node 9 "MoveToReactor" {
+    kind: MoveTo
+    target_key: "reactor_pos"
+    target_pos: [0.0, 0.0, 0.0]
+    arrival_tolerance: 1.50
+    speed_scale: 1.0
+  }
+
+  node 10 "SiegeHoldCooldown" {
+    kind: Cooldown
+    children: [12]
+    cooldown: 0.30
+  }
+
+  node 11 "AssaultPause" {
+    kind: Wait
+    duration: 0.15
+  }
+
+  node 12 "SiegePause" {
+    kind: Wait
+    duration: 0.15
+  }
+
+  # Custom plugin BT leaf ("SolarisFlankDirective") with clean fallback when --no-plugin is active
+  node 13 "SolarisFlankPluginHook" {
+    kind: Selector
+    children: [14, 15]
+  }
+
+  node 14 "SolarisFlankLeaf" {
+    kind: CustomLeaf
+    custom_type: "SolarisFlankDirective"
+    arg: "lane" = "orbital_deck"
+  }
+
+  node 15 "SolarisFlankFallback" {
+    kind: SetBlackboard
+    key: "solaris_flank_fallback"
+    value: Bool true
+  }
+}

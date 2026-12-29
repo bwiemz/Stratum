@@ -1,0 +1,65 @@
+material "SolarisShieldShader" {
+  version: 1
+  alpha_mode: "opaque"
+  alpha_cutoff: 0.5
+
+  node 1 "SolarAmber" {
+    kind: ConstantColor
+    pos: [80, 120]
+    color: [1.0, 0.56, 0.10, 1.0]
+  }
+
+  node 2 "OrbitalCyan" {
+    kind: ConstantColor
+    pos: [80, 260]
+    color: [0.16, 0.92, 1.0, 1.0]
+  }
+
+  node 3 "ShieldFresnel" {
+    kind: Fresnel
+    pos: [80, 400]
+    power: 2.2
+    bias: 0.18
+  }
+
+  # External plugin material node registered by SolarisVanguardPlugin!
+  node 4 "PluginSolarisPulse" {
+    kind: Custom
+    pos: [360, 240]
+    custom_type: "SolarisShieldPulse"
+    a: 4.2
+    t: 0.35
+  }
+
+  node 5 "EmissiveGain" {
+    kind: Math
+    pos: [600, 300]
+    op: Mul
+    a: 0.0
+    b: 1.35
+  }
+
+  node 6 "Master" {
+    kind: MasterPBR
+    pos: [840, 240]
+    base_color: [0.95, 0.62, 0.18]
+    metallic: 0.32
+    roughness: 0.16
+    ao: 1.0
+    emissive: [0.0, 0.0, 0.0]
+    clearcoat: 1.0
+    clearcoat_roughness: 0.06
+    sheen: 0.35
+    sheen_color: [1.0, 0.86, 0.52]
+    subsurface: 0.45
+    subsurface_color: [1.0, 0.58, 0.14]
+    opacity: 1.0
+  }
+
+  link 1.rgb -> 4.a
+  link 2.rgb -> 4.b
+  link 3.value -> 4.t
+  link 4.out -> 6.BaseColor
+  link 4.out -> 5.a
+  link 5.out -> 6.Emissive
+}

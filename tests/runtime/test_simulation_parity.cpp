@@ -11,6 +11,9 @@
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/simulation_session.hpp"
+#if defined(STRATUM_NO_VULKAN)
+#include "stratum/runtime/engine_runtime.hpp"
+#endif
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scripting/script_system.hpp"
@@ -1290,6 +1293,361 @@ STRATUM_TEST(rank6_pure_cpu_aether_citadel_courtyard_parity) {
     STRATUM_EXPECT_NE(mcp_hashes[0], mcp_hashes[1]);
     STRATUM_EXPECT_NE(mcp_hashes[1], mcp_hashes[2]);
     STRATUM_EXPECT_NE(mcp_hashes[2], mcp_hashes[3]);
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(custom_scheduler_systems_persist_and_sleeping_joint_save_parity) {
+    {
+        SimulationSession sim;
+        SimulationSessionConfig scfg{};
+        scfg.headless_audio = true;
+        scfg.enable_audio = false;
+        scfg.enable_ui = false;
+        scfg.enable_job_system = true;
+        scfg.rng_seed = 0x501A2157ULL;
+        STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+
+        // Reject invalid custom systems cleanly
+        STRATUM_EXPECT_FALSE(sim.add_custom_system(ecs::SystemDesc{}).has_value());
+
+        uint64_t wave_a_ticks = 0ULL;
+        uint64_t wave_b_ticks = 0ULL;
+        uint64_t wave_c_ticks = 0ULL;
+
+        STRATUM_EXPECT_TRUE(sim.add_custom_system(
+            ecs::SystemBuilder("CustomParallelA", ecs::SystemPhase::FixedPostPhysics)
+                .write_resource("CustomResA")
+                .after("AudioUpdate")
+                .main_thread_only(false)
+                .execute([&](ecs::SystemContext&) { ++wave_a_ticks; })
+                .build()).has_value());
+        STRATUM_EXPECT_TRUE(sim.add_custom_system(
+            ecs::SystemBuilder("CustomParallelB", ecs::SystemPhase::FixedPostPhysics)
+                .write_resource("CustomResB")
+                .after("AudioUpdate")
+                .main_thread_only(false)
+                .execute([&](ecs::SystemContext&) { ++wave_b_ticks; })
+                .build()).has_value());
+        STRATUM_EXPECT_TRUE(sim.add_custom_system(
+            ecs::SystemBuilder("CustomDependentC", ecs::SystemPhase::FixedPostPhysics)
+                .read_resource("CustomResA")
+                .read_resource("CustomResB")
+                .write_resource("CustomResC")
+                .after("CustomParallelA")
+                .after("CustomParallelB")
+                .main_thread_only(false)
+                .execute([&](ecs::SystemContext&) { ++wave_c_ticks; })
+                .build()).has_value());
+
+        // Duplicate name and cyclic system MUST fail transactionally without losing valid systems
+        STRATUM_EXPECT_FALSE(sim.add_custom_system(
+            ecs::SystemBuilder("CustomParallelA", ecs::SystemPhase::FixedPostPhysics)
+                .execute([](ecs::SystemContext&) {}).build()).has_value());
+        STRATUM_EXPECT_FALSE(sim.add_custom_system(
+            ecs::SystemBuilder("CustomCycleD", ecs::SystemPhase::FixedPostPhysics)
+                .after("CustomDependentC")
+                .before("CustomParallelA")
+                .execute([](ecs::SystemContext&) {}).build()).has_value());
+        STRATUM_EXPECT_EQ(sim.custom_system_count(), 3u);
+
+        // Must persist across rebuild_scheduler()
+        STRATUM_EXPECT_TRUE(sim.rebuild_scheduler().has_value());
+        STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelA"));
+        STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelB"));
+        STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomDependentC"));
+
+        uint32_t parallel_w = 0u;
+        for (const auto& ph : sim.schedule_report().phases) {
+            if (ph.phase == ecs::SystemPhase::FixedPostPhysics) {
+                for (const auto& w : ph.waves) {
+                    bool ha = false;
+                    bool hb = false;
+                    for (const std::string& n : w.systems) {
+                        if (n == "CustomParallelA") ha = true;
+                        if (n == "CustomParallelB") hb = true;
+                    }
+                    if (ha && hb) parallel_w = std::max(parallel_w, w.parallel_width);
+                }
+            }
+        }
+        STRATUM_EXPECT_TRUE(parallel_w >= 2u);
+
+        // Verify sleeping HingeJoint dynamic body + touching sleeping BVH neighbor preserve
+        // exact awake_count/sleeping_count stats AND bit-exact save/reload state hash,
+        // AND awake-settling (sleep_timer > 0) jointed body preserves exact sleep countdown!
+        scene::SceneDocument doc{};
+        doc.name = "SleepingJointSaveTest";
+        doc.settings.gravity = Float3{0.0f, -9.81f, 0.0f};
+        {
+            scene::SceneEntity floor{};
+            floor.name = "Floor";
+            floor.pos = Float3{0.0f, 0.0f, 0.0f};
+            floor.physics = scene::ScenePhysics{
+                .body = ecs::BodyType::Static, .mass = 0.0f,
+                .shape = ecs::ShapeType::Plane, .plane_normal = Float3{0.0f, 1.0f, 0.0f}, .plane_offset = 0.0f
+            };
+            doc.entities.push_back(floor);
+
+            scene::SceneEntity base{};
+            base.name = "HingeBase";
+            base.pos = Float3{0.0f, 0.5f, 0.0f};
+            base.physics = scene::ScenePhysics{
+                .body = ecs::BodyType::Static, .mass = 0.0f,
+                .shape = ecs::ShapeType::Box, .half_extents = Float3{0.5f, 0.5f, 0.5f}
+            };
+            doc.entities.push_back(base);
+
+            scene::SceneEntity arm{};
+            arm.name = "HingeArm";
+            arm.pos = Float3{0.0f, 1.5f, 0.0f};
+            arm.physics = scene::ScenePhysics{
+                .body = ecs::BodyType::Dynamic, .mass = 1.0f,
+                .shape = ecs::ShapeType::Box, .half_extents = Float3{0.5f, 0.5f, 0.5f}
+            };
+            doc.entities.push_back(arm);
+
+            // Touching neighbor resting directly atop HingeArm so wake_index() BFS would wake it!
+            scene::SceneEntity neighbor{};
+            neighbor.name = "TouchingNeighbor";
+            neighbor.pos = Float3{0.0f, 2.5f, 0.0f};
+            neighbor.physics = scene::ScenePhysics{
+                .body = ecs::BodyType::Dynamic, .mass = 1.0f,
+                .shape = ecs::ShapeType::Box, .half_extents = Float3{0.4f, 0.5f, 0.4f}
+            };
+            doc.entities.push_back(neighbor);
+        }
+        STRATUM_EXPECT_TRUE(sim.load_scene_document(doc).has_value());
+
+        const ecs::Entity base_e = sim.entity_map().entities.at("HingeBase");
+        const ecs::Entity arm_e = sim.entity_map().entities.at("HingeArm");
+        const ecs::Entity nbr_e = sim.entity_map().entities.at("TouchingNeighbor");
+        const auto* rb_base = sim.world().get<ecs::RigidBodyDescComponent>(base_e);
+        const auto* rb_arm = sim.world().get<ecs::RigidBodyDescComponent>(arm_e);
+        const auto* rb_nbr = sim.world().get<ecs::RigidBodyDescComponent>(nbr_e);
+        STRATUM_EXPECT_TRUE(rb_base != nullptr && rb_arm != nullptr && rb_nbr != nullptr);
+        physics::JointDesc jd{};
+        jd.type = physics::JointType::Hinge;
+        jd.body_a = rb_arm->body_handle;
+        jd.body_b = rb_base->body_handle;
+        jd.local_anchor_a = Vec3(0.0f, -0.5f, 0.0f);
+        jd.local_anchor_b = Vec3(0.0f, 0.5f, 0.0f);
+        jd.local_axis_a = Vec3(0.0f, 1.0f, 0.0f);
+        jd.local_axis_b = Vec3(0.0f, 1.0f, 0.0f);
+        STRATUM_EXPECT_NE(sim.physics().create_joint(jd), physics::kInvalidJoint);
+
+        // Part A: Awake-but-settling jointed body (sleep_timer > 0, not yet sleeping) parity!
+        // Step 15 ticks (0.25s < 0.5s threshold), snapshot, step 25 more ticks to cross sleep threshold,
+        // then restore snapshot and step 25 more ticks — sleep state and hash MUST match bit-for-bit!
+        STRATUM_EXPECT_TRUE(sim.step_exact_ticks(15u).has_value());
+        STRATUM_EXPECT_FALSE(sim.physics().is_sleeping(rb_arm->body_handle));
+        auto settling_save = sim.capture_save_data();
+        STRATUM_EXPECT_TRUE(settling_save.has_value());
+        STRATUM_EXPECT_TRUE(sim.step_exact_ticks(25u).has_value());
+        const bool ref_arm_sleeping = sim.physics().is_sleeping(rb_arm->body_handle);
+        const bool ref_nbr_sleeping = sim.physics().is_sleeping(rb_nbr->body_handle);
+        const uint64_t ref_after_25_hash = sim.compute_simulation_state_hash();
+        STRATUM_EXPECT_TRUE(ref_arm_sleeping);
+        STRATUM_EXPECT_TRUE(ref_nbr_sleeping);
+        if (settling_save.has_value()) {
+            STRATUM_EXPECT_TRUE(sim.apply_save_data(*settling_save).has_value());
+            STRATUM_EXPECT_FALSE(sim.physics().is_sleeping(rb_arm->body_handle));
+            STRATUM_EXPECT_TRUE(sim.step_exact_ticks(25u).has_value());
+            STRATUM_EXPECT_EQ(sim.physics().is_sleeping(rb_arm->body_handle), ref_arm_sleeping);
+            STRATUM_EXPECT_EQ(sim.physics().is_sleeping(rb_nbr->body_handle), ref_nbr_sleeping);
+            STRATUM_EXPECT_EQ(sim.compute_simulation_state_hash(), ref_after_25_hash);
+        }
+
+        // Part B: Fully sleeping jointed body + touching sleeping BVH neighbor + exact awake/sleeping stats!
+        STRATUM_EXPECT_TRUE(sim.step_exact_ticks(5u).has_value());
+        STRATUM_EXPECT_EQ(wave_a_ticks, 70ULL);
+        STRATUM_EXPECT_EQ(wave_b_ticks, 70ULL);
+        STRATUM_EXPECT_EQ(wave_c_ticks, 70ULL);
+        STRATUM_EXPECT_TRUE(sim.physics().is_sleeping(rb_arm->body_handle));
+        STRATUM_EXPECT_TRUE(sim.physics().is_sleeping(rb_nbr->body_handle));
+
+        const auto stats_before = sim.physics().stats();
+        STRATUM_EXPECT_EQ(stats_before.sleeping_count, 2u);
+        STRATUM_EXPECT_EQ(stats_before.awake_count, 0u);
+        const uint64_t hash_before = sim.compute_simulation_state_hash();
+        auto save_res = sim.capture_save_data();
+        STRATUM_EXPECT_TRUE(save_res.has_value());
+        if (save_res.has_value()) {
+            sim.physics().wake_body(rb_arm->body_handle);
+            sim.physics().set_angular_velocity(rb_arm->body_handle, Vec3(0.0f, 4.0f, 0.0f));
+            STRATUM_EXPECT_TRUE(sim.step_exact_ticks(6u).has_value());
+            STRATUM_EXPECT_NE(sim.compute_simulation_state_hash(), hash_before);
+
+            STRATUM_EXPECT_TRUE(sim.apply_save_data(*save_res).has_value());
+            STRATUM_EXPECT_TRUE(sim.physics().is_sleeping(rb_arm->body_handle));
+            STRATUM_EXPECT_TRUE(sim.physics().is_sleeping(rb_nbr->body_handle));
+            const auto stats_after = sim.physics().stats();
+            STRATUM_EXPECT_EQ(stats_after.sleeping_count, stats_before.sleeping_count);
+            STRATUM_EXPECT_EQ(stats_after.awake_count, stats_before.awake_count);
+            STRATUM_EXPECT_EQ(sim.compute_simulation_state_hash(), hash_before);
+        }
+
+        // Part C: Removing a dependency target ("CustomParallelA" while "CustomDependentC" has .after("CustomParallelA"))
+        // MUST clear stale scheduler_ (never leaving removed system's lambda in scheduler_), fail cleanly on step,
+        // and recover cleanly once dependent "CustomDependentC" is removed!
+        STRATUM_EXPECT_TRUE(sim.remove_custom_system("CustomParallelA"));
+        STRATUM_EXPECT_FALSE(sim.has_custom_system("CustomParallelA"));
+        STRATUM_EXPECT_FALSE(sim.scheduler().has_system("CustomParallelA"));
+        STRATUM_EXPECT_FALSE(sim.step_exact_ticks(1u).has_value());
+        STRATUM_EXPECT_TRUE(sim.remove_custom_system("CustomDependentC"));
+        STRATUM_EXPECT_FALSE(sim.has_custom_system("CustomDependentC"));
+        STRATUM_EXPECT_EQ(sim.custom_system_count(), 1u);
+        STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelB"));
+        STRATUM_EXPECT_TRUE(sim.step_exact_ticks(2u).has_value());
+
+#if defined(STRATUM_SAMPLE_PLUGIN_PATH)
+        // Part D: Host custom systems MUST persist across load_plugin -> reload_plugin -> unload_plugin!
+        {
+            const uint64_t b_before = wave_b_ticks;
+            auto lres = sim.load_plugin(STRATUM_SAMPLE_PLUGIN_PATH);
+            STRATUM_EXPECT_TRUE(lres.has_value());
+            if (lres.has_value()) {
+                STRATUM_EXPECT_TRUE(sim.has_custom_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.step_exact_ticks(2u).has_value());
+                STRATUM_EXPECT_EQ(wave_b_ticks, b_before + 2ULL);
+
+                auto rres = sim.reload_plugin(lres->name);
+                STRATUM_EXPECT_TRUE(rres.has_value());
+                STRATUM_EXPECT_TRUE(sim.has_custom_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.step_exact_ticks(2u).has_value());
+                STRATUM_EXPECT_EQ(wave_b_ticks, b_before + 4ULL);
+
+                STRATUM_EXPECT_TRUE(sim.unload_plugin(lres->name).has_value());
+                STRATUM_EXPECT_TRUE(sim.has_custom_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.scheduler().has_system("CustomParallelB"));
+                STRATUM_EXPECT_TRUE(sim.step_exact_ticks(2u).has_value());
+                STRATUM_EXPECT_EQ(wave_b_ticks, b_before + 6ULL);
+            }
+        }
+#endif
+
+        sim.clear_custom_systems();
+        STRATUM_EXPECT_EQ(sim.custom_system_count(), 0u);
+        sim.shutdown();
+    }
+
+    // Part E: Pre-init() add_custom_system() survives initial init(); re-init() on an
+    // already-initialized session clears custom systems cleanly!
+    {
+        SimulationSession sim;
+        uint64_t pre_init_ticks = 0ULL;
+        STRATUM_EXPECT_TRUE(sim.add_custom_system(
+            ecs::SystemBuilder("PreInitHostSys", ecs::SystemPhase::FixedPostPhysics)
+                .write_resource("PreInitRes")
+                .execute([&](ecs::SystemContext&) { ++pre_init_ticks; })
+                .build()).has_value());
+        STRATUM_EXPECT_TRUE(sim.has_custom_system("PreInitHostSys"));
+
+        SimulationSessionConfig cfg{};
+        cfg.enable_audio = false;
+        cfg.enable_ui = false;
+        cfg.enable_ai = false;
+        cfg.enable_scripts = false;
+        cfg.enable_particles = false;
+        cfg.enable_cloth_hair = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        STRATUM_EXPECT_TRUE(sim.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(sim.has_custom_system("PreInitHostSys"));
+        STRATUM_EXPECT_TRUE(sim.scheduler().has_system("PreInitHostSys"));
+        STRATUM_EXPECT_TRUE(sim.step_exact_ticks(3u).has_value());
+        STRATUM_EXPECT_EQ(pre_init_ticks, 3ULL);
+
+        // Re-initializing an already-initialized session resets custom systems cleanly
+        STRATUM_EXPECT_TRUE(sim.init(cfg).has_value());
+        STRATUM_EXPECT_FALSE(sim.has_custom_system("PreInitHostSys"));
+        STRATUM_EXPECT_EQ(sim.custom_system_count(), 0u);
+        sim.shutdown();
+    }
+
+#if defined(STRATUM_NO_VULKAN)
+    // Part F: CPU-only EngineRuntime transactional rollback (no premature on_scene_unloading),
+    // pre-init custom systems, and disabled-renderer backend reporting ("none") parity!
+    {
+        TempDirGuard tmp("r6_cpu_rt_tx");
+        EngineRuntime rt;
+        uint64_t pre_sys_ticks = 0ULL;
+        STRATUM_EXPECT_TRUE(rt.add_custom_system(
+            ecs::SystemBuilder("CpuRtPreInitSys", ecs::SystemPhase::FixedPostPhysics)
+                .write_resource("CpuRtPreInitRes")
+                .execute([&](ecs::SystemContext&) { ++pre_sys_ticks; })
+                .build()).has_value());
+
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = false;
+        cfg.enable_ui = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+
+        uint32_t unload_count = 0u;
+        uint32_t load_count = 0u;
+        RuntimeHooks hooks{};
+        hooks.on_scene_unloading = [&](EngineRuntime&) { ++unload_count; };
+        hooks.on_scene_loaded = [&](EngineRuntime&) { ++load_count; };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_EQ(rt.active_backend_name(), std::string_view("none"));
+        STRATUM_EXPECT_EQ(rt.hardware_feature_report().backend, std::string("none"));
+        STRATUM_EXPECT_TRUE(rt.has_custom_system("CpuRtPreInitSys"));
+
+        scene::SceneDocument good_doc{};
+        good_doc.name = "ValidCpuScene";
+        {
+            scene::SceneEntity e{};
+            e.name = "Marker";
+            e.pos = Float3{1.0f, 2.0f, 3.0f};
+            good_doc.entities.push_back(e);
+        }
+        STRATUM_EXPECT_TRUE(rt.load_scene_document_transactional(good_doc).has_value());
+        STRATUM_EXPECT_EQ(load_count, 1u);
+        STRATUM_EXPECT_EQ(unload_count, 0u);
+
+        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_EQ(pre_sys_ticks, 1ULL);
+        const uint64_t live_hash = rt.compute_simulation_state_hash();
+
+        // Corrupt scene file load MUST fail WITHOUT firing on_scene_unloading!
+        const fs::path bad_scene = tmp.path / "corrupt.stscene";
+        write_text_file(bad_scene, "scene \"Bad\" { entity \"Broken\" { pos: [nan_err, 0, 0] }\n");
+        STRATUM_EXPECT_FALSE(rt.load_scene_transactional(bad_scene, SceneTransitionMode::ReplaceWorld).has_value());
+        STRATUM_EXPECT_EQ(unload_count, 0u);
+        STRATUM_EXPECT_EQ(load_count, 1u);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), live_hash);
+
+        // Missing dependency document load MUST also fail WITHOUT firing on_scene_unloading!
+        scene::SceneDocument bad_doc{};
+        bad_doc.name = "MissingScriptScene";
+        {
+            scene::SceneEntity e{};
+            e.name = "BadScriptEnt";
+            e.script = scene::SceneScript{.uri = "nonexistent_script_file.stscript", .kind = "vm", .enabled = true};
+            bad_doc.entities.push_back(e);
+        }
+        STRATUM_EXPECT_FALSE(
+            rt.load_scene_document_transactional(bad_doc, tmp.path, SceneTransitionMode::ReplaceWorld).has_value());
+        STRATUM_EXPECT_EQ(unload_count, 0u);
+        STRATUM_EXPECT_EQ(load_count, 1u);
+        STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), live_hash);
+
+        // Successful ReplaceWorld transition MUST fire on_scene_unloading once and on_scene_loaded once!
+        scene::SceneDocument next_doc{};
+        next_doc.name = "SecondValidCpuScene";
+        STRATUM_EXPECT_TRUE(
+            rt.load_scene_document_transactional(next_doc, tmp.path, SceneTransitionMode::ReplaceWorld).has_value());
+        STRATUM_EXPECT_EQ(unload_count, 1u);
+        STRATUM_EXPECT_EQ(load_count, 2u);
+
+        rt.shutdown();
+        STRATUM_EXPECT_EQ(unload_count, 2u);
+    }
+#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

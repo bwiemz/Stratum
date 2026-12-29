@@ -6,6 +6,9 @@ set(STRATUM_NO_SDL3 "@STRATUM_NO_SDL3@")
 set(STRATUM_ENABLE_OPENGL "@STRATUM_ENABLE_OPENGL@")
 set(STRATUM_ENABLE_D3D12 "@STRATUM_ENABLE_D3D12@")
 set(STRATUM_ENABLE_METAL "@STRATUM_ENABLE_METAL@")
+set(STRATUM_TARGET_WASM "@STRATUM_TARGET_WASM@")
+set(STRATUM_TARGET_ANDROID "@STRATUM_TARGET_ANDROID@")
+set(STRATUM_TARGET_IOS "@STRATUM_TARGET_IOS@")
 set(STRATUM_SANITIZER "@_stratum_sanitizer@")
 
 set(STRATUM_INCLUDE_DIRS "@PACKAGE_STRATUM_CONFIG_INCLUDEDIR@")
@@ -18,6 +21,31 @@ if(NOT STRATUM_NO_VULKAN)
 else()
     set(Stratum_SHADER_DIR "")
     set(STRATUM_SHADER_DIR "")
+endif()
+set_property(GLOBAL PROPERTY STRATUM_SDK_SHADER_DIR "${Stratum_SHADER_DIR}")
+
+set(_stratum_exe_suffix "${CMAKE_EXECUTABLE_SUFFIX}")
+if(WIN32 AND NOT _stratum_exe_suffix)
+    set(_stratum_exe_suffix ".exe")
+endif()
+set(Stratum_CLI_EXECUTABLE "")
+foreach(_stratum_cli_candidate IN ITEMS
+    "${Stratum_BIN_DIR}/stratum${_stratum_exe_suffix}"
+    "${Stratum_BIN_DIR}/Release/stratum${_stratum_exe_suffix}"
+    "${Stratum_BIN_DIR}/RelWithDebInfo/stratum${_stratum_exe_suffix}"
+    "${Stratum_BIN_DIR}/MinSizeRel/stratum${_stratum_exe_suffix}"
+    "${Stratum_BIN_DIR}/Debug/stratum${_stratum_exe_suffix}")
+    if(EXISTS "${_stratum_cli_candidate}")
+        set(Stratum_CLI_EXECUTABLE "${_stratum_cli_candidate}")
+        break()
+    endif()
+endforeach()
+set(STRATUM_CLI_EXECUTABLE "${Stratum_CLI_EXECUTABLE}")
+if(Stratum_CLI_EXECUTABLE AND NOT TARGET Stratum::cli)
+    add_executable(Stratum::cli IMPORTED)
+    set_target_properties(Stratum::cli PROPERTIES
+        IMPORTED_LOCATION "${Stratum_CLI_EXECUTABLE}"
+    )
 endif()
 
 include(CMakeFindDependencyMacro)
@@ -63,5 +91,93 @@ foreach(_stratum_lib IN ITEMS
         list(APPEND Stratum_LIBRARIES "Stratum::${_stratum_lib}")
     endif()
 endforeach()
+
+if(NOT COMMAND stratum_stage_runtime_shaders)
+    function(stratum_stage_runtime_shaders target)
+        if(NOT TARGET "${target}")
+            message(FATAL_ERROR "stratum_stage_runtime_shaders: '${target}' is not a valid CMake target")
+        endif()
+        get_property(_stratum_sdir GLOBAL PROPERTY STRATUM_SDK_SHADER_DIR)
+        if(NOT _stratum_sdir AND DEFINED Stratum_SHADER_DIR)
+            set(_stratum_sdir "${Stratum_SHADER_DIR}")
+        endif()
+        if(NOT STRATUM_NO_VULKAN AND _stratum_sdir AND EXISTS "${_stratum_sdir}")
+            add_custom_command(
+                TARGET "${target}"
+                POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/shaders"
+                COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                    "${_stratum_sdir}"
+                    "$<TARGET_FILE_DIR:${target}>/shaders"
+                COMMENT "Staging Stratum SPIR-V runtime shaders for ${target}"
+            )
+        endif()
+        if(WIN32)
+            add_custom_command(
+                TARGET "${target}"
+                POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E
+                    $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${target}>>,copy_if_different,true>
+                    $<TARGET_RUNTIME_DLLS:${target}>
+                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:${target}>>:$<TARGET_FILE_DIR:${target}>>
+                COMMAND_EXPAND_LISTS
+                COMMENT "Staging Windows runtime DLLs for ${target}"
+            )
+        endif()
+    endfunction()
+endif()
+
+if(NOT COMMAND stratum_stage_plugin)
+    function(stratum_stage_plugin game_target plugin_target)
+        cmake_parse_arguments(_SSP "" "SUBDIR" "" ${ARGN})
+        if(NOT TARGET "${game_target}")
+            message(FATAL_ERROR "stratum_stage_plugin: '${game_target}' is not a valid CMake target")
+        endif()
+        if(NOT TARGET "${plugin_target}")
+            message(FATAL_ERROR "stratum_stage_plugin: '${plugin_target}' is not a valid CMake target")
+        endif()
+        if(NOT _SSP_SUBDIR)
+            set(_SSP_SUBDIR "plugins")
+        endif()
+        add_dependencies("${game_target}" "${plugin_target}")
+        add_custom_command(
+            TARGET "${plugin_target}"
+            POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${game_target}>/${_SSP_SUBDIR}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:${plugin_target}>"
+                "$<TARGET_FILE_DIR:${game_target}>/${_SSP_SUBDIR}/$<TARGET_FILE_NAME:${plugin_target}>"
+            COMMENT "Staging plugin ${plugin_target} into ${_SSP_SUBDIR}/ for ${game_target}"
+        )
+    endfunction()
+endif()
+
+if(NOT COMMAND stratum_generate_launchers)
+    function(stratum_generate_launchers game_target)
+        if(NOT TARGET "${game_target}")
+            message(FATAL_ERROR "stratum_generate_launchers: '${game_target}' is not a valid CMake target")
+        endif()
+        set(_stratum_posix_launcher
+            "#!/usr/bin/env sh\nset -e\nSCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexec \"$SCRIPT_DIR/$<TARGET_FILE_BASE_NAME:${game_target}>\" \"$@\"\n"
+        )
+        file(GENERATE
+            OUTPUT "$<TARGET_FILE_DIR:${game_target}>/run.sh"
+            CONTENT "${_stratum_posix_launcher}"
+            NEWLINE_STYLE LF
+            FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+        )
+        file(GENERATE
+            OUTPUT "$<TARGET_FILE_DIR:${game_target}>/run.command"
+            CONTENT "${_stratum_posix_launcher}"
+            NEWLINE_STYLE LF
+            FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+        )
+        file(GENERATE
+            OUTPUT "$<TARGET_FILE_DIR:${game_target}>/run.bat"
+            CONTENT "@echo off\nsetlocal\nset \"SCRIPT_DIR=%~dp0\"\n\"%SCRIPT_DIR%$<TARGET_FILE_BASE_NAME:${game_target}>.exe\" %*\nexit /b %ERRORLEVEL%\n"
+            NEWLINE_STYLE CRLF
+        )
+    endfunction()
+endif()
 
 set(Stratum_FOUND TRUE)

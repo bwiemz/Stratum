@@ -758,7 +758,17 @@ const physics::CharacterController* SimulationSession::find_character_controller
 }
 
 Status SimulationSession::init(const SimulationSessionConfig& config) {
+    // Preserve host custom systems registered before first init() so registration works
+    // identically before or after init(); explicit shutdown() or re-init resets them cleanly.
+    std::vector<ecs::SystemDesc> pre_init_custom_systems;
+    if (!initialized_ && !custom_systems_.empty()) {
+        pre_init_custom_systems = std::move(custom_systems_);
+        custom_systems_.clear();
+    }
     shutdown();
+    if (!pre_init_custom_systems.empty()) {
+        custom_systems_ = std::move(pre_init_custom_systems);
+    }
 
     config_ = config;
     rng_seed_ = config_.rng_seed;
@@ -978,6 +988,7 @@ void SimulationSession::shutdown() noexcept {
 
     job_system_.reset();
     scheduler_.clear();
+    custom_systems_.clear();
     active_step_ = ActiveStepState{};
     synced_plugin_manager_ptr_ = nullptr;
     synced_plugin_systems_rev_ = 0ULL;
@@ -1004,7 +1015,8 @@ void SimulationSession::shutdown() noexcept {
 Status SimulationSession::load_scene_transactional(const std::filesystem::path& scene_path,
                                                    SceneTransitionMode mode,
                                                    const scene::ReconcileOptions& reconcile_opts,
-                                                   bool verify_external_deps) {
+                                                   bool verify_external_deps,
+                                                   const std::function<void()>& on_before_unload) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "SimulationSession not initialized"));
     }
@@ -1013,7 +1025,7 @@ Status SimulationSession::load_scene_transactional(const std::filesystem::path& 
         return std::unexpected(doc_res.error());
     }
     return load_scene_document_transactional(
-        *doc_res, scene_path.parent_path(), mode, reconcile_opts, verify_external_deps, scene_path);
+        *doc_res, scene_path.parent_path(), mode, reconcile_opts, verify_external_deps, scene_path, on_before_unload);
 }
 
 Status SimulationSession::load_scene_document_transactional(
@@ -1022,7 +1034,8 @@ Status SimulationSession::load_scene_document_transactional(
     SceneTransitionMode mode,
     const scene::ReconcileOptions& reconcile_opts,
     bool verify_external_deps,
-    const std::filesystem::path& source_path) {
+    const std::filesystem::path& source_path,
+    const std::function<void()>& on_before_unload) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "SimulationSession not initialized"));
     }
@@ -1152,6 +1165,9 @@ Status SimulationSession::load_scene_document_transactional(
             return std::unexpected(map_res.error());
         }
 
+        if (has_scene_ && on_before_unload) {
+            on_before_unload();
+        }
         unload_active_scene();
 
         world_ = std::move(next_world);
@@ -1372,6 +1388,85 @@ void SimulationSession::mix_headless_audio(float fixed_dt) noexcept {
     }
 }
 
+Status SimulationSession::add_custom_system(ecs::SystemDesc desc) {
+    if (desc.name.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "Custom system name must not be empty"));
+    }
+    if (!desc.execute_fn) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Custom system '" + desc.name + "' requires a valid execute_fn"));
+    }
+    if (static_cast<size_t>(desc.phase) >= ecs::kSystemPhaseCount) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Custom system '" + desc.name + "' has invalid SystemPhase"));
+    }
+    for (const ecs::SystemDesc& existing : custom_systems_) {
+        if (existing.name == desc.name) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Duplicate custom system name registered: '" + desc.name + "'"));
+        }
+    }
+
+    custom_systems_.push_back(std::move(desc));
+    if (initialized_) {
+        if (auto st = rebuild_scheduler(); !st) {
+            custom_systems_.pop_back();
+            return st;
+        }
+    } else {
+        scheduler_built_ = false;
+    }
+    return {};
+}
+
+bool SimulationSession::remove_custom_system(std::string_view name) {
+    for (size_t i = 0u; i < custom_systems_.size(); ++i) {
+        if (custom_systems_[i].name == name) {
+            custom_systems_.erase(custom_systems_.begin() + static_cast<ptrdiff_t>(i));
+            scheduler_built_ = false;
+            if (initialized_) {
+                if (!rebuild_scheduler()) {
+                    scheduler_.clear();
+                    scheduler_built_ = false;
+                }
+            } else {
+                scheduler_.clear();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void SimulationSession::clear_custom_systems() {
+    if (custom_systems_.empty()) {
+        return;
+    }
+    custom_systems_.clear();
+    scheduler_built_ = false;
+    if (initialized_) {
+        if (!rebuild_scheduler()) {
+            scheduler_.clear();
+            scheduler_built_ = false;
+        }
+    } else {
+        scheduler_.clear();
+    }
+}
+
+bool SimulationSession::has_custom_system(std::string_view name) const noexcept {
+    for (const ecs::SystemDesc& cs : custom_systems_) {
+        if (cs.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Status SimulationSession::ensure_scheduler_synced() {
     const plugin::PluginManager* pm = &plugin_manager();
     const uint64_t rev = pm->systems_revision();
@@ -1388,6 +1483,15 @@ Status SimulationSession::rebuild_scheduler() {
     };
 
     const auto plugin_systems = plugin_manager().registered_systems();
+    auto add_custom_systems_for_phase = [&](ecs::SystemPhase phase) -> Status {
+        for (const ecs::SystemDesc& cs : custom_systems_) {
+            if (cs.phase != phase) continue;
+            if (auto st = reg(cs); !st) {
+                return st;
+            }
+        }
+        return {};
+    };
     auto add_plugin_systems_for_phase = [&](ecs::SystemPhase phase,
                                             bool legacy_only,
                                             bool scheduled_only) -> Status {
@@ -1538,6 +1642,8 @@ Status SimulationSession::rebuild_scheduler() {
                 physics_.sync_from_ecs(world_);
             }).build()); !st) return st;
 
+    if (auto st = add_custom_systems_for_phase(ecs::SystemPhase::FixedPrePhysics); !st) return st;
+
     // ==================== Phase 1: FixedPhysics ====================
     if (auto st = reg(ecs::SystemBuilder("PhysicsSyncToEcs", ecs::SystemPhase::FixedPhysics)
             .writes<ecs::TransformComponent, ecs::RigidBodyDescComponent>()
@@ -1614,6 +1720,7 @@ Status SimulationSession::rebuild_scheduler() {
             }).build()); !st) return st;
 
     if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPhysics, false, false); !st) return st;
+    if (auto st = add_custom_systems_for_phase(ecs::SystemPhase::FixedPhysics); !st) return st;
 
     // ==================== Phase 2: FixedPostPhysics ====================
     if (auto st = reg(ecs::SystemBuilder("TransformPropagation", ecs::SystemPhase::FixedPostPhysics)
@@ -1779,6 +1886,7 @@ Status SimulationSession::rebuild_scheduler() {
             }).build()); !st) return st;
 
     if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::FixedPostPhysics, false, false); !st) return st;
+    if (auto st = add_custom_systems_for_phase(ecs::SystemPhase::FixedPostPhysics); !st) return st;
 
     // ==================== Phase 3: VariableUpdate ====================
     if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::VariableUpdate, true, false); !st) return st;
@@ -1846,6 +1954,8 @@ Status SimulationSession::rebuild_scheduler() {
                 }
             }).build()); !st) return st;
 
+    if (auto st = add_custom_systems_for_phase(ecs::SystemPhase::VariableUpdate); !st) return st;
+
     // ==================== Phase 4: RenderPrep ====================
     if (auto st = reg(ecs::SystemBuilder("AnimationRenderPrep", ecs::SystemPhase::RenderPrep)
             .reads<ecs::TransformComponent>()
@@ -1868,6 +1978,7 @@ Status SimulationSession::rebuild_scheduler() {
             }).build()); !st) return st;
 
     if (auto st = add_plugin_systems_for_phase(ecs::SystemPhase::RenderPrep, false, false); !st) return st;
+    if (auto st = add_custom_systems_for_phase(ecs::SystemPhase::RenderPrep); !st) return st;
 
     auto compiled = next.build_schedule();
     if (!compiled) {

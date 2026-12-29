@@ -74,3 +74,26 @@ target_compile_definitions(test_sdk_relocation
 )
 
 add_test(NAME test_sdk_relocation COMMAND test_sdk_relocation)
+
+add_executable(test_second_sdk_game
+    test_second_sdk_game.cpp
+)
+
+target_compile_features(test_second_sdk_game PRIVATE cxx_std_23)
+
+target_link_libraries(test_second_sdk_game
+    PRIVATE
+        stratum_scene
+        stratum_rhi_core
+)
+
+target_compile_definitions(test_second_sdk_game
+    PRIVATE
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_TEST_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
+        STRATUM_TEST_BUILD_CONFIG="$<CONFIG>"
+)
+
+add_test(NAME test_second_sdk_game COMMAND test_second_sdk_game)

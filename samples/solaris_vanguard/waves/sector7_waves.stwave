@@ -1,0 +1,6 @@
+# Solaris Vanguard: Orbital Bastion — Sector 7 Wave Manifest
+sector: orbital_bastion_07
+waves: 3
+wave_1: scouts=2, reward=250
+wave_2: flankers=2, grapple_bonus=400
+wave_3: heavy_raiders=2, victory_bonus=750

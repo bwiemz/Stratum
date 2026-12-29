@@ -28,6 +28,14 @@ target_compile_definitions(test_simulation_parity
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
+if(TARGET sample_plugin)
+    target_compile_definitions(test_simulation_parity
+        PRIVATE
+            STRATUM_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:sample_plugin>"
+    )
+    add_dependencies(test_simulation_parity sample_plugin)
+endif()
+
 add_test(NAME test_simulation_parity COMMAND test_simulation_parity)
 
 add_executable(test_soak_stability

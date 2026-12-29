@@ -1,6 +1,7 @@
 #include "stratum/runtime/engine_runtime.hpp"
 
 #include "stratum/animation/gltf_skin.hpp"
+#include "stratum/assets/texture.hpp"
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/log.hpp"
@@ -350,7 +351,9 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
 }
 
 Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
-    shutdown();
+    if (initialized_) {
+        shutdown();
+    }
 
     if (config.enable_renderer && (config.width == 0 || config.height == 0)) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
@@ -359,6 +362,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
 
     config_ = config;
     hooks_ = std::move(hooks);
+    sw_frames_stepped_ = 0ULL;
+    sw_frame_dirty_ = true;
     quit_requested_ = false;
 
     SimulationSessionConfig scfg{};
@@ -1075,6 +1080,7 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
         core::CrashBreadcrumbField::ScenePath,
         !sim_.scene_path().empty() ? sim_.scene_path().string() : sim_.scene_doc().name);
     core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "scene.load");
+    sw_frame_dirty_ = true;
 
     if (hooks_.on_scene_loaded) {
         hooks_.on_scene_loaded(*this);
@@ -1265,66 +1271,88 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
             renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
 
-            std::vector<rhi::RhiUiVertex> alt_ui_verts;
-            std::vector<rhi::RhiUiDrawCmd> alt_ui_cmds;
-            rhi::RhiUiOverlayData alt_ui_data{};
-            const bool use_alt_gpu_ui =
-                (renderer_.active_backend() == rhi::RhiBackendKind::OpenGL) &&
-                ui_ctx && !ui_ctx->draw_list().empty();
-            if (use_alt_gpu_ui) {
-                const auto& dl = ui_ctx->draw_list();
-                alt_ui_verts.reserve(dl.vertices().size());
-                for (const ui::UiVertex& v : dl.vertices()) {
-                    alt_ui_verts.push_back(rhi::RhiUiVertex{
-                        {v.pos[0], v.pos[1]}, {v.uv[0], v.uv[1]}, v.color, v.flags
-                    });
-                }
-                alt_ui_cmds.reserve(dl.commands().size());
-                for (const ui::UiDrawCmd& c : dl.commands()) {
-                    alt_ui_cmds.push_back(rhi::RhiUiDrawCmd{
-                        c.index_offset, c.index_count,
-                        c.clip_rect.x, c.clip_rect.y, c.clip_rect.w, c.clip_rect.h,
-                        c.texture_id, c.is_sdf
-                    });
-                }
-                alt_ui_data.vertices = alt_ui_verts;
-                alt_ui_data.indices = dl.indices();
-                alt_ui_data.commands = alt_ui_cmds;
-                alt_ui_data.sdf_atlas_r8 = ui_ctx->font().sdf_r8();
-                alt_ui_data.sdf_width = ui_ctx->font().width();
-                alt_ui_data.sdf_height = ui_ctx->font().height();
-                renderer_.set_alt_ui_overlay(&alt_ui_data);
-            } else {
-                renderer_.set_alt_ui_overlay(nullptr);
+            const bool sw_backend = (renderer_.active_backend() == rhi::RhiBackendKind::Software);
+            const uint32_t sw_interval = std::max(1u, config_.software_render_interval);
+            const bool should_render_now =
+                !sw_backend || (sw_interval <= 1u) ||
+                ((sw_frames_stepped_ % static_cast<uint64_t>(sw_interval)) == 0ULL);
+            if (sw_backend) {
+                sw_frame_dirty_ = true;
             }
 
-            auto rres = renderer_.render_world(sim_.world(), sim_.assets());
-            renderer_.set_alt_ui_overlay(nullptr);
-            if (config_.defer_input_begin_frame) {
-                sim_.input().begin_frame();
+            if (should_render_now) {
+                std::vector<rhi::RhiUiVertex> alt_ui_verts;
+                std::vector<rhi::RhiUiDrawCmd> alt_ui_cmds;
+                rhi::RhiUiOverlayData alt_ui_data{};
+                const bool use_alt_gpu_ui =
+                    (renderer_.active_backend() == rhi::RhiBackendKind::OpenGL) &&
+                    ui_ctx && !ui_ctx->draw_list().empty();
+                if (use_alt_gpu_ui) {
+                    const auto& dl = ui_ctx->draw_list();
+                    alt_ui_verts.reserve(dl.vertices().size());
+                    for (const ui::UiVertex& v : dl.vertices()) {
+                        alt_ui_verts.push_back(rhi::RhiUiVertex{
+                            {v.pos[0], v.pos[1]}, {v.uv[0], v.uv[1]}, v.color, v.flags
+                        });
+                    }
+                    alt_ui_cmds.reserve(dl.commands().size());
+                    for (const ui::UiDrawCmd& c : dl.commands()) {
+                        alt_ui_cmds.push_back(rhi::RhiUiDrawCmd{
+                            c.index_offset, c.index_count,
+                            c.clip_rect.x, c.clip_rect.y, c.clip_rect.w, c.clip_rect.h,
+                            c.texture_id, c.is_sdf
+                        });
+                    }
+                    alt_ui_data.vertices = alt_ui_verts;
+                    alt_ui_data.indices = dl.indices();
+                    alt_ui_data.commands = alt_ui_cmds;
+                    alt_ui_data.sdf_atlas_r8 = ui_ctx->font().sdf_r8();
+                    alt_ui_data.sdf_width = ui_ctx->font().width();
+                    alt_ui_data.sdf_height = ui_ctx->font().height();
+                    renderer_.set_alt_ui_overlay(&alt_ui_data);
+                } else {
+                    renderer_.set_alt_ui_overlay(nullptr);
+                }
+
+                auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+                renderer_.set_alt_ui_overlay(nullptr);
+                if (config_.defer_input_begin_frame) {
+                    sim_.input().begin_frame();
+                }
+                if (!rres) {
+                    if (profiling_frame) core::Profiler::end_frame();
+                    return std::unexpected(rres.error());
+                }
+                stats = *rres;
+                if (sw_backend) {
+                    sw_frame_dirty_ = false;
+                }
+                core::set_crash_breadcrumb_frame(renderer_.frame_index());
+                renderer_.sync_residency_gpu_usage(sim_.assets());
+                if (sim_.assets().residency_budget().has_any_budget()) {
+                    std::unordered_set<uint64_t> keep_meshes;
+                    std::unordered_set<uint64_t> keep_textures;
+                    scene::collect_world_asset_refs(sim_.world(), keep_meshes, keep_textures);
+                    const uint64_t res_frame = std::max(
+                        renderer_.frame_index(), sim_.assets().residency_manager().current_frame());
+                    (void)sim_.assets().enforce_residency_budget(
+                        res_frame,
+                        keep_meshes,
+                        keep_textures,
+                        [this](uint64_t asset_id, assets::AssetKind kind) {
+                            if (renderer_.is_initialized()) {
+                                renderer_.defer_evict_asset(asset_id, kind);
+                            }
+                        });
+                }
+            } else {
+                if (config_.defer_input_begin_frame) {
+                    sim_.input().begin_frame();
+                }
+                stats = last_stats_;
             }
-            if (!rres) {
-                if (profiling_frame) core::Profiler::end_frame();
-                return std::unexpected(rres.error());
-            }
-            stats = *rres;
-            core::set_crash_breadcrumb_frame(renderer_.frame_index());
-            renderer_.sync_residency_gpu_usage(sim_.assets());
-            if (sim_.assets().residency_budget().has_any_budget()) {
-                std::unordered_set<uint64_t> keep_meshes;
-                std::unordered_set<uint64_t> keep_textures;
-                scene::collect_world_asset_refs(sim_.world(), keep_meshes, keep_textures);
-                const uint64_t res_frame = std::max(
-                    renderer_.frame_index(), sim_.assets().residency_manager().current_frame());
-                (void)sim_.assets().enforce_residency_budget(
-                    res_frame,
-                    keep_meshes,
-                    keep_textures,
-                    [this](uint64_t asset_id, assets::AssetKind kind) {
-                        if (renderer_.is_initialized()) {
-                            renderer_.defer_evict_asset(asset_id, kind);
-                        }
-                    });
+            if (sw_backend) {
+                ++sw_frames_stepped_;
             }
         } else {
             if (config_.defer_input_begin_frame) {
@@ -1405,12 +1433,43 @@ Status EngineRuntime::run() {
     return {};
 }
 
+Status EngineRuntime::ensure_sw_rendered() {
+    if (renderer_.is_initialized() &&
+        renderer_.active_backend() == rhi::RhiBackendKind::Software &&
+        sw_frame_dirty_) {
+        renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
+        auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+        if (!rres) {
+            return std::unexpected(rres.error());
+        }
+        last_stats_ = *rres;
+        sw_frame_dirty_ = false;
+    }
+    return {};
+}
+
 Status EngineRuntime::flush_and_readback_stats(render::FrameStats& out_stats) {
     if (!renderer_.is_initialized()) {
         out_stats = last_stats_;
         return {};
     }
+    if (auto st = ensure_sw_rendered(); !st) {
+        return st;
+    }
     return renderer_.flush_and_readback_stats(out_stats);
+}
+
+Status EngineRuntime::readback_rgba8(std::vector<uint8_t>& out_rgba8,
+                                     uint32_t& out_width,
+                                     uint32_t& out_height) {
+    if (!renderer_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Renderer is not initialized for readback_rgba8"));
+    }
+    if (auto st = ensure_sw_rendered(); !st) {
+        return st;
+    }
+    return renderer_.readback_ldr_rgba8(out_rgba8, out_width, out_height);
 }
 
 Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
@@ -1418,7 +1477,48 @@ Status EngineRuntime::dump_ppm(const std::filesystem::path& out_path) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "Renderer is not initialized for dump_ppm"));
     }
+    if (auto st = ensure_sw_rendered(); !st) {
+        return st;
+    }
     return renderer_.dump_ppm(out_path);
+}
+
+Status EngineRuntime::dump_png(const std::filesystem::path& out_path) {
+    if (!renderer_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Renderer is not initialized for dump_png"));
+    }
+    if (auto st = ensure_sw_rendered(); !st) {
+        return st;
+    }
+    std::vector<uint8_t> rgba8;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    if (auto st = renderer_.readback_ldr_rgba8(rgba8, w, h); !st) {
+        return st;
+    }
+    assets::TextureData tex{};
+    tex.width = w;
+    tex.height = h;
+    tex.mip_levels = 1u;
+    tex.srgb = true;
+    tex.format = assets::TextureFormat::RGBA8;
+    tex.rgba8 = std::move(rgba8);
+    return assets::save_png(out_path, tex);
+}
+
+std::string_view EngineRuntime::active_backend_name() const noexcept {
+    if (!renderer_.is_initialized()) {
+        return "none";
+    }
+    return renderer_.active_backend_name();
+}
+
+rhi::HardwareFeatureReport EngineRuntime::hardware_feature_report() const {
+    if (!renderer_.is_initialized()) {
+        return rhi::make_non_vulkan_feature_report("none", "Renderer is disabled");
+    }
+    return renderer_.hardware_feature_report();
 }
 
 Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_material_graph(
@@ -1502,6 +1602,8 @@ void EngineRuntime::shutdown() noexcept {
     pending_transition_ = PendingSceneTransition{};
     last_stats_ = render::FrameStats{};
     hooks_ = RuntimeHooks{};
+    sw_frames_stepped_ = 0ULL;
+    sw_frame_dirty_ = true;
     quit_requested_ = false;
     initialized_ = false;
 }

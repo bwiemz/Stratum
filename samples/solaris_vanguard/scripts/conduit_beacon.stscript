@@ -1,0 +1,18 @@
+let pulse_ticks = 0
+let conduit_power = 0
+
+on_init {
+    pulse_ticks = 1
+    conduit_power = 25
+}
+
+on_update {
+    pulse_ticks += 1
+    conduit_power += 40 * dt
+    if conduit_power > 100 {
+        conduit_power = 100
+    }
+    if pulse_ticks <= 60 {
+        add_pos(0.0, 0.35 * dt, 0.0)
+    }
+}

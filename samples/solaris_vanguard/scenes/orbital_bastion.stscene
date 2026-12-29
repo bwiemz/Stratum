@@ -1,0 +1,345 @@
+scene "SolarisVanguard_OrbitalBastion" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.09, 0.13, 0.21],
+    sky_hdr: "proc://sky_citadel",
+    ibl_intensity: 1.15,
+    fog_density: 0.014,
+    fog_height_falloff: 0.20,
+    fog_start: 8.0,
+    fog_color: [0.08, 0.14, 0.28]
+  }
+
+  camera "BastionCam" { pos: [0.0, 9.2, 14.8], look_at: [0.0, 1.3, -0.4], fov: 50, near: 0.1, far: 300, primary: true }
+  camera "TurretOverwatchCam" { pos: [-7.5, 5.4, 8.2], look_at: [0.5, 1.6, -1.5], fov: 48, near: 0.1, far: 300, primary: false }
+
+  # Sci-Fi Orbital Bastion 5-Light Rig (CSM Sun + Shadow Reactor Point + Shadow Overhead Spot + Flanking Beacons)
+  light "OrbitalSun" { type: directional, dir: [-0.45, -0.84, -0.32], color: [1.0, 0.90, 0.76], intensity: 3.1, cast_shadows: true }
+  light "ReactorCoreLight" { type: point, pos: [0.0, 3.0, 0.0], color: [1.0, 0.56, 0.12], intensity: 34.0, range: 22.0, cast_shadows: true }
+  light "BastionOverheadSpot" { type: spot, pos: [0.0, 10.5, 4.2], dir: [0.0, -0.92, -0.39], color: [0.18, 0.86, 1.0], intensity: 40.0, range: 30.0, inner_cone: 20.0, outer_cone: 44.0, cast_shadows: true }
+  light "WestTurretBeacon" { type: point, pos: [-5.6, 2.8, 1.5], color: [0.14, 0.76, 1.0], intensity: 22.0, range: 16.0 }
+  light "EastAlertBeacon" { type: point, pos: [5.6, 2.8, -1.8], color: [1.0, 0.30, 0.14], intensity: 22.0, range: 16.0 }
+
+  # Orbital Titanium Alloy Deck
+  entity "BastionDeckFloor" {
+    pos: [0, 0, 0], scale: [20, 1, 18]
+    mesh: "proc://plane"
+    material: { albedo: [0.12, 0.16, 0.23, 1.0], metallic: 0.52, roughness: 0.36, clearcoat: 0.45, clearcoat_roughness: 0.16 }
+    physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.1, friction: 0.82, collision_layer: 1, collision_mask: 63 }
+  }
+
+  # Illuminated Solar Power Conduit Rails inlaid across the Bastion Deck
+  entity "ConduitRail_N" {
+    pos: [0.0, 0.04, -4.4], scale: [0.42, 0.08, 6.4]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.64, 0.14, 1.0], metallic: 0.3, roughness: 0.22, emissive: 2.6 }
+  }
+  entity "ConduitRail_S" {
+    pos: [0.0, 0.04, 3.6], scale: [0.42, 0.08, 4.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.16, 0.88, 1.0, 1.0], metallic: 0.3, roughness: 0.22, emissive: 2.4 }
+  }
+  entity "ConduitRail_W" {
+    pos: [-3.4, 0.04, 0.0], scale: [4.6, 0.08, 0.38]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.64, 0.14, 1.0], metallic: 0.3, roughness: 0.22, emissive: 2.5 }
+  }
+  entity "ConduitRail_E" {
+    pos: [3.4, 0.04, 0.0], scale: [4.6, 0.08, 0.38]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.64, 0.14, 1.0], metallic: 0.3, roughness: 0.22, emissive: 2.5 }
+  }
+
+  # Custom .stscript VM Entity: Solar Conduit Spire pulsing along the Northern deck edge
+  entity "ConduitBeacon" {
+    pos: [0.0, 1.15, -7.8], scale: [0.75, 2.2, 0.75]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.18, 0.90, 1.0, 1.0], metallic: 0.78, roughness: 0.18, emissive: 2.8, clearcoat: 0.9 }
+    script: { uri: "../scripts/conduit_beacon.stscript", kind: "vm", enabled: true }
+  }
+
+  # Perimeter Orbital Bastion Bulkheads & Corner Pylon Towers
+  entity "NorthBulkheadWall" {
+    pos: [0.0, 1.8, -8.8], scale: [18.4, 3.6, 0.9]
+    mesh: "proc://cube"
+    material: { albedo: [0.16, 0.20, 0.28, 1.0], metallic: 0.68, roughness: 0.34 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [9.2, 1.8, 0.45], collision_layer: 1, collision_mask: 63 }
+  }
+  entity "BastionTower_NW" {
+    pos: [-8.2, 2.8, -7.6], scale: [1.6, 5.6, 1.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.19, 0.24, 0.34, 1.0], metallic: 0.72, roughness: 0.30 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.8, 2.8, 0.8], collision_layer: 1, collision_mask: 63 }
+  }
+  entity "BastionTower_NW_Cap" {
+    pos: [-8.2, 5.85, -7.6], scale: [1.1, 0.45, 1.1]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.58, 0.12, 1.0], metallic: 0.2, roughness: 0.2, emissive: 3.4 }
+  }
+  entity "BastionTower_NE" {
+    pos: [8.2, 2.8, -7.6], scale: [1.6, 5.6, 1.6]
+    mesh: "proc://cube"
+    material: { albedo: [0.19, 0.24, 0.34, 1.0], metallic: 0.72, roughness: 0.30 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.8, 2.8, 0.8], collision_layer: 1, collision_mask: 63 }
+  }
+  entity "BastionTower_NE_Cap" {
+    pos: [8.2, 5.85, -7.6], scale: [1.1, 0.45, 1.1]
+    mesh: "proc://cube"
+    material: { albedo: [0.14, 0.90, 1.0, 1.0], metallic: 0.2, roughness: 0.2, emissive: 3.4 }
+  }
+  entity "BastionTower_SW" {
+    pos: [-8.2, 1.9, 6.2], scale: [1.4, 3.8, 1.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.19, 0.24, 0.34, 1.0], metallic: 0.70, roughness: 0.32 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.7, 1.9, 0.7], collision_layer: 1, collision_mask: 63 }
+  }
+  entity "BastionTower_SE" {
+    pos: [8.2, 1.9, 6.2], scale: [1.4, 3.8, 1.4]
+    mesh: "proc://cube"
+    material: { albedo: [0.19, 0.24, 0.34, 1.0], metallic: 0.70, roughness: 0.32 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.7, 1.9, 0.7], collision_layer: 1, collision_mask: 63 }
+  }
+
+  # Central Solaris Reactor Core (Custom .stbp Blueprint + Custom .stmat Plugin Shader Ring + Plasma VFX!)
+  entity "ReactorPedestal" {
+    pos: [0.0, 0.45, 0.0], scale: [2.4, 0.9, 2.4]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.22, 0.26, 0.34, 1.0], metallic: 0.76, roughness: 0.26, clearcoat: 0.8 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [1.1, 0.45, 1.1], collision_layer: 1, collision_mask: 63 }
+  }
+  entity "ReactorCore" {
+    pos: [0.0, 1.60, 0.0], scale: [0.95, 1.55, 0.95]
+    mesh: "proc://sphere"
+    material: { albedo: [1.0, 0.68, 0.14, 1.0], metallic: 0.25, roughness: 0.12, emissive: 3.6, clearcoat: 1.0, clearcoat_roughness: 0.05 }
+    script: { uri: "../scripts/reactor_overcharge.stbp", kind: "blueprint", enabled: true }
+  }
+  entity "ReactorShieldRing" {
+    pos: [0.0, 1.95, 0.0], scale: [1.95, 1.95, 1.95]
+    mesh: "proc://torus"
+    material: { albedo: [1.0, 0.62, 0.16, 1.0], metallic: 0.35, roughness: 0.14, emissive: 2.2, clearcoat: 1.0 }
+    material_graph: "../materials/solaris_shield.stmat"
+  }
+  entity "ReactorCoreVfx" {
+    pos: [0.0, 2.05, 0.0]
+    particle_emitter: {
+      seed: 7101, max_particles: 180, spawn_rate: 56, burst_count: 24, burst_interval: 0.70,
+      lifetime_min: 0.32, lifetime_max: 0.72,
+      shape: cone, shape_radius: 0.42, cone_angle_deg: 26, emit_direction: [0, 1, 0],
+      speed_min: 1.4, speed_max: 3.2, gravity_scale: -0.20, drag: 0.35,
+      angular_vel_min: -2.0, angular_vel_max: 2.0,
+      space: world, blend_mode: additive, soft_fade_dist: 0.45,
+      color_curve: [[1.0, 0.96, 0.68, 1.0], [1.0, 0.60, 0.14, 0.92], [0.20, 0.88, 1.0, 0.50], [0.06, 0.18, 0.42, 0.0]],
+      size_curve: [0.22, 0.44, 0.28, 0.05],
+      sub_emitter_trigger: on_death, sub_emitter_count: 2,
+      sub_emitter_speed_min: 1.0, sub_emitter_speed_max: 2.4,
+      sub_emitter_lifetime_min: 0.20, sub_emitter_lifetime_max: 0.42,
+      sub_emitter_size_start: 0.14, sub_emitter_size_end: 0.02,
+      sub_emitter_color_start: [1.0, 0.92, 0.48, 1.0], sub_emitter_color_end: [1.0, 0.32, 0.04, 0.0],
+      sub_emitter_gravity_scale: 0.35, sub_emitter_drag: 0.35
+    }
+  }
+
+  # Tactical NavObstacle Cover Barricades (forces Crowd/NavMesh Raider Drones around flanking lanes!)
+  entity "CoverBarrier_W" {
+    pos: [-2.4, 0.70, -2.5], scale: [1.8, 1.4, 0.65]
+    mesh: "proc://cube"
+    material: { albedo: [0.28, 0.34, 0.44, 1.0], metallic: 0.60, roughness: 0.38 }
+    nav_obstacle: { shape: box, half_extents: [0.9, 0.7, 0.35], carve: true }
+  }
+  entity "CoverBarrier_E" {
+    pos: [2.4, 0.70, -2.5], scale: [1.8, 1.4, 0.65]
+    mesh: "proc://cube"
+    material: { albedo: [0.28, 0.34, 0.44, 1.0], metallic: 0.60, roughness: 0.38 }
+    nav_obstacle: { shape: box, half_extents: [0.9, 0.7, 0.35], carve: true }
+  }
+
+  # Twin Articulated Bastion Turrets (Real HingeJoint Constraints + Deployment Trigger Pads!)
+  entity "TurretBase_W" {
+    pos: [-5.6, 0.65, 1.4], scale: [1.2, 1.3, 1.2]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.25, 0.31, 0.40, 1.0], metallic: 0.75, roughness: 0.28 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 0.65, 0.6], collision_layer: 1, collision_mask: 1 }
+  }
+  entity "TurretBarrel_W" {
+    pos: [-5.6, 1.65, 0.85], scale: [0.46, 0.46, 1.75]
+    mesh: "proc://cube"
+    material: { albedo: [0.16, 0.84, 1.0, 1.0], metallic: 0.82, roughness: 0.18, emissive: 1.35, clearcoat: 0.9 }
+    physics: { body: dynamic, mass: 1.4, shape: box, half_extents: [0.23, 0.23, 0.87], restitution: 0.2, friction: 0.2, collision_layer: 8, collision_mask: 8 }
+  }
+  entity "TurretPadW_Trigger" {
+    pos: [-3.8, 0.60, 2.2], scale: [1.5, 0.14, 1.5]
+    mesh: "proc://cube"
+    material: { albedo: [0.14, 0.88, 1.0, 0.68], metallic: 0.2, roughness: 0.15, emissive: 1.8, alpha_mode: "blend" }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.85, 0.95, 0.85], collision_layer: 4, collision_mask: 2, is_trigger: true }
+  }
+
+  entity "TurretBase_E" {
+    pos: [5.6, 0.65, 1.4], scale: [1.2, 1.3, 1.2]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.25, 0.31, 0.40, 1.0], metallic: 0.75, roughness: 0.28 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.6, 0.65, 0.6], collision_layer: 1, collision_mask: 1 }
+  }
+  entity "TurretBarrel_E" {
+    pos: [5.6, 1.65, 0.85], scale: [0.46, 0.46, 1.75]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.64, 0.14, 1.0], metallic: 0.82, roughness: 0.18, emissive: 1.35, clearcoat: 0.9 }
+    physics: { body: dynamic, mass: 1.4, shape: box, half_extents: [0.23, 0.23, 0.87], restitution: 0.2, friction: 0.2, collision_layer: 8, collision_mask: 8 }
+  }
+  entity "TurretPadE_Trigger" {
+    pos: [3.8, 0.60, 2.2], scale: [1.5, 0.14, 1.5]
+    mesh: "proc://cube"
+    material: { albedo: [1.0, 0.66, 0.16, 0.68], metallic: 0.2, roughness: 0.15, emissive: 1.8, alpha_mode: "blend" }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.85, 0.95, 0.85], collision_layer: 4, collision_mask: 2, is_trigger: true }
+  }
+
+  # Solar Capacitor Supply Pad Trigger (restores Shield & cools Railgun Heat)
+  entity "AmmoSupply_Trigger" {
+    pos: [0.0, 0.55, 2.2], scale: [1.35, 0.12, 1.35]
+    mesh: "proc://cube"
+    material: { albedo: [0.22, 0.96, 0.52, 0.68], metallic: 0.2, roughness: 0.15, emissive: 1.7, alpha_mode: "blend" }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.85, 0.95, 0.85], collision_layer: 4, collision_mask: 2, is_trigger: true }
+  }
+
+  # Grapple Anchor Pylon + DistanceJoint Tethered Capacitor Orb (Physics Sling Weapon!)
+  entity "GrapplePylon" {
+    pos: [3.4, 1.35, -0.4], scale: [0.55, 2.7, 0.55]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.16, 0.78, 1.0, 1.0], metallic: 0.75, roughness: 0.20, emissive: 1.6 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [0.28, 1.35, 0.28], collision_layer: 1, collision_mask: 1 }
+  }
+  entity "GrappleCapacitorOrb" {
+    pos: [1.4, 0.72, -0.4], scale: [0.90, 0.90, 0.90]
+    mesh: "proc://sphere"
+    material: { albedo: [0.18, 0.96, 1.0, 1.0], metallic: 0.70, roughness: 0.14, emissive: 2.8, clearcoat: 1.0 }
+    physics: { body: dynamic, mass: 1.2, shape: sphere, radius: 0.45, restitution: 0.65, friction: 0.08, collision_layer: 32, collision_mask: 17, enable_ccd: true }
+    particle_emitter: {
+      seed: 7130, max_particles: 96, spawn_rate: 32, lifetime_min: 0.25, lifetime_max: 0.55,
+      shape: point, emit_direction: [0, 1, 0], speed_min: 0.4, speed_max: 1.4, spread_deg: 65,
+      gravity_scale: 0.02, drag: 0.40, space: world, blend_mode: additive, soft_fade_dist: 0.30,
+      color_curve: [[0.85, 1.0, 1.0, 1.0], [0.16, 0.92, 1.0, 0.88], [0.08, 0.36, 1.0, 0.0]],
+      size_curve: [0.18, 0.26, 0.04],
+      ribbon_enabled: true, ribbon_max_points: 44, ribbon_lifetime: 1.1, ribbon_min_dist: 0.05,
+      ribbon_width_start: 0.38, ribbon_width_end: 0.04,
+      ribbon_color_start: [0.22, 0.95, 1.0, 1.0], ribbon_color_end: [0.10, 0.32, 0.98, 0.0]
+    }
+  }
+
+  # High-Speed CCD Plasma Railgun Slug (layer 32 hits Drones on layer 16!)
+  entity "RailgunSlug" {
+    pos: [-3.8, 1.35, 3.6], scale: [0.38, 0.38, 0.72]
+    mesh: "proc://sphere"
+    material: { albedo: [1.0, 0.90, 0.28, 1.0], metallic: 0.85, roughness: 0.10, emissive: 4.0 }
+    physics: { body: dynamic, mass: 0.8, shape: sphere, radius: 0.24, restitution: 0.4, friction: 0.02, collision_layer: 32, collision_mask: 17, enable_ccd: true }
+  }
+
+  # Playable Vanguard Mech (CharacterController + Hierarchical Multi-Part Mech Silhouette!)
+  entity "VanguardMech" {
+    pos: [-3.8, 0.92, 4.4], scale: [0.85, 1.10, 0.75]
+    mesh: "proc://capsule"
+    material: { albedo: [0.20, 0.56, 0.96, 1.0], metallic: 0.65, roughness: 0.24, clearcoat: 0.9, clearcoat_roughness: 0.08 }
+    character_controller: { radius: 0.38, half_height: 0.55, max_slope_deg: 45, step_height: 0.35, skin_width: 0.02, collision_layer: 2, collision_mask: 5 }
+  }
+  entity "MechShoulderL" {
+    parent: "VanguardMech"
+    pos: [-0.72, 0.36, 0.0], scale: [0.55, 0.52, 0.72]
+    mesh: "proc://cube"
+    material: { albedo: [0.96, 0.58, 0.12, 1.0], metallic: 0.72, roughness: 0.22, clearcoat: 0.8 }
+  }
+  entity "MechShoulderR" {
+    parent: "VanguardMech"
+    pos: [0.72, 0.36, 0.0], scale: [0.55, 0.52, 0.72]
+    mesh: "proc://cube"
+    material: { albedo: [0.96, 0.58, 0.12, 1.0], metallic: 0.72, roughness: 0.22, clearcoat: 0.8 }
+  }
+  entity "MechVisor" {
+    parent: "VanguardMech"
+    pos: [0.0, 0.62, -0.35], scale: [0.56, 0.24, 0.36]
+    mesh: "proc://cube"
+    material: { albedo: [0.20, 0.98, 1.0, 1.0], metallic: 0.2, roughness: 0.1, emissive: 3.4 }
+  }
+  entity "MechRailgun" {
+    parent: "VanguardMech"
+    pos: [0.85, 0.12, -0.75], scale: [0.24, 0.24, 1.45]
+    mesh: "proc://cube"
+    material: { albedo: [0.76, 0.82, 0.90, 1.0], metallic: 0.88, roughness: 0.18, emissive: 0.8 }
+  }
+
+  # Dedicated Combat VFX Emitters
+  entity "RailgunBurstVfx" {
+    pos: [-3.8, 1.4, 3.2]
+    particle_emitter: {
+      seed: 7140, max_particles: 160, spawn_rate: 12, burst_count: 16, burst_interval: 1.2,
+      lifetime_min: 0.22, lifetime_max: 0.52,
+      shape: sphere, shape_radius: 0.22, emit_direction: [0, 1, 0],
+      speed_min: 1.6, speed_max: 4.2, gravity_scale: 0.05, drag: 0.65,
+      space: world, blend_mode: additive, soft_fade_dist: 0.35,
+      color_curve: [[1.0, 0.98, 0.76, 1.0], [0.20, 0.92, 1.0, 0.90], [0.10, 0.30, 0.95, 0.0]],
+      size_curve: [0.18, 0.36, 0.05]
+    }
+  }
+  entity "ExplosionVfx" {
+    pos: [0.0, 1.3, -3.5]
+    particle_emitter: {
+      seed: 7150, max_particles: 220, spawn_rate: 10, burst_count: 20, burst_interval: 1.4,
+      lifetime_min: 0.30, lifetime_max: 0.68,
+      shape: sphere, shape_radius: 0.35, emit_direction: [0, 1, 0],
+      speed_min: 1.8, speed_max: 5.0, gravity_scale: 0.18, drag: 0.55,
+      space: world, blend_mode: additive, soft_fade_dist: 0.40,
+      color_curve: [[1.0, 0.96, 0.66, 1.0], [1.0, 0.46, 0.10, 0.92], [0.82, 0.14, 0.04, 0.45], [0.18, 0.04, 0.02, 0.0]],
+      size_curve: [0.24, 0.52, 0.30, 0.05]
+    }
+  }
+
+  # 6 Raider Drones across 3 Waves (AI BehaviorTree + NavMesh Crowd + Physics Raycast/CCD Colliders!)
+  entity "Drone_W1_A" {
+    pos: [-3.8, 1.05, -4.4], scale: [0.95, 0.75, 0.95]
+    mesh: "proc://sphere"
+    material: { albedo: [0.96, 0.20, 0.24, 1.0], metallic: 0.68, roughness: 0.24, emissive: 1.25 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.62, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.42, height: 1.4, max_speed: 3.1, max_acceleration: 12.0, target: [0.0, 0.0, -0.5] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 18.0, fov_deg: 160.0, eye_height: 0.9, hearing_range: 20.0, hearing_threshold: 0.12, memory_duration: 6.0, patrol_a: [-3.8, 0.0, -4.4], patrol_b: [0.0, 0.0, -1.0] }
+  }
+  entity "Drone_W1_B" {
+    pos: [3.8, 1.05, -4.4], scale: [0.95, 0.75, 0.95]
+    mesh: "proc://sphere"
+    material: { albedo: [0.96, 0.26, 0.18, 1.0], metallic: 0.68, roughness: 0.24, emissive: 1.25 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.62, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.42, height: 1.4, max_speed: 3.1, max_acceleration: 12.0, target: [0.0, 0.0, -0.5] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 18.0, fov_deg: 160.0, eye_height: 0.9, hearing_range: 20.0, hearing_threshold: 0.12, memory_duration: 6.0, patrol_a: [3.8, 0.0, -4.4], patrol_b: [0.0, 0.0, -1.0] }
+  }
+
+  entity "Drone_W2_A" {
+    pos: [3.4, 0.75, -2.4], scale: [1.10, 0.85, 1.10]
+    mesh: "proc://sphere"
+    material: { albedo: [1.0, 0.34, 0.12, 1.0], metallic: 0.72, roughness: 0.22, emissive: 1.55 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.75, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.45, height: 1.4, max_speed: 2.6, max_acceleration: 10.0, target: [3.2, 0.0, -2.2] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 18.0, fov_deg: 160.0, eye_height: 0.9, hearing_range: 20.0, hearing_threshold: 0.12, memory_duration: 6.0, patrol_a: [3.4, 0.0, -2.4], patrol_b: [2.8, 0.0, -2.1] }
+  }
+  entity "Drone_W2_B" {
+    pos: [-4.6, 1.05, -5.2], scale: [1.0, 0.80, 1.0]
+    mesh: "proc://sphere"
+    material: { albedo: [0.92, 0.22, 0.36, 1.0], metallic: 0.72, roughness: 0.22, emissive: 1.45 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.65, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.42, height: 1.4, max_speed: 3.0, max_acceleration: 12.0, target: [-1.0, 0.0, -1.2] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 18.0, fov_deg: 160.0, eye_height: 0.9, hearing_range: 20.0, hearing_threshold: 0.12, memory_duration: 6.0, patrol_a: [-4.6, 0.0, -5.2], patrol_b: [-1.0, 0.0, -1.2] }
+  }
+
+  entity "Drone_W3_A" {
+    pos: [-2.4, 1.15, -6.0], scale: [1.18, 0.92, 1.18]
+    mesh: "proc://sphere"
+    material: { albedo: [0.96, 0.14, 0.56, 1.0], metallic: 0.78, roughness: 0.18, emissive: 1.85 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.72, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.46, height: 1.5, max_speed: 2.9, max_acceleration: 12.0, target: [0.0, 0.0, -0.8] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 20.0, fov_deg: 165.0, eye_height: 0.9, hearing_range: 22.0, hearing_threshold: 0.10, memory_duration: 6.0, patrol_a: [-2.4, 0.0, -6.0], patrol_b: [0.0, 0.0, -0.8] }
+  }
+  entity "Drone_W3_B" {
+    pos: [2.4, 1.15, -6.0], scale: [1.18, 0.92, 1.18]
+    mesh: "proc://sphere"
+    material: { albedo: [0.98, 0.18, 0.46, 1.0], metallic: 0.78, roughness: 0.18, emissive: 1.85 }
+    physics: { body: kinematic, mass: 0, shape: sphere, radius: 0.72, collision_layer: 16, collision_mask: 49 }
+    nav_agent: { radius: 0.46, height: 1.5, max_speed: 2.9, max_acceleration: 12.0, target: [0.0, 0.0, -0.8] }
+    ai_agent: { behavior_tree: "../ai/raider_drone.stbt", sight_range: 20.0, fov_deg: 165.0, eye_height: 0.9, hearing_range: 22.0, hearing_threshold: 0.10, memory_duration: 6.0, patrol_a: [2.4, 0.0, -6.0], patrol_b: [0.0, 0.0, -0.8] }
+  }
+}

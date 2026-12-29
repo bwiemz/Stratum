@@ -21,6 +21,22 @@ target_compile_definitions(stratum_core PRIVATE
     STRATUM_BUILD_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Unknown>"
 )
 
+if(STRATUM_TARGET_WASM)
+    target_compile_definitions(stratum_core PUBLIC STRATUM_TARGET_WASM=1)
+endif()
+if(ANDROID OR STRATUM_TARGET_ANDROID)
+    target_compile_definitions(stratum_core PUBLIC STRATUM_TARGET_ANDROID=1)
+endif()
+if(STRATUM_TARGET_IOS)
+    target_compile_definitions(stratum_core PUBLIC STRATUM_TARGET_IOS=1)
+endif()
+if(STRATUM_NO_VULKAN)
+    target_compile_definitions(stratum_core PUBLIC STRATUM_NO_VULKAN=1)
+endif()
+if(STRATUM_NO_SDL3)
+    target_compile_definitions(stratum_core PUBLIC STRATUM_NO_SDL3=1)
+endif()
+
 if(MSVC)
     target_compile_options(stratum_core PUBLIC /fp:precise)
 else()

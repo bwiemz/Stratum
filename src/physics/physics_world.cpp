@@ -1227,7 +1227,10 @@ void PhysicsWorld::import_joints(std::span<const JointStateSnapshot> joints) {
         d.use_current_relative_rotation = false;
         d.reference_rotation = restored_q;
         d.rest_length = snap.rest_length;
-        const JointHandle jh = create_joint(d);
+        // Never wake bodies during snapshot restoration: preserves sleeping bodies,
+        // touching sleeping BVH neighbors, awake_count/sleeping_count stats, and
+        // settling bodies' sleep_timer bit-for-bit.
+        const JointHandle jh = create_joint_internal(d, /*wake_bodies=*/false);
         const int32_t jidx = resolve_joint_index(jh);
         if (jidx < 0) {
             continue;

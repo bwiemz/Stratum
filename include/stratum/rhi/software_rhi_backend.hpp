@@ -40,6 +40,7 @@ public:
         uint32_t& out_width,
         uint32_t& out_height) override;
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path) override;
+    [[nodiscard]] Status dump_png(const std::filesystem::path& out_path);
 
     [[nodiscard]] uint64_t allocated_bytes() const noexcept override { return tracked_bytes_; }
 

@@ -1,0 +1,81 @@
+blueprint "SolarisReactorOvercharge" version 1 {
+  var Float overcharge = 0
+  var Bool overdrive_ready = false
+  var Float core_y = 1.60
+  var Float ticks = 0
+
+  # 1. OnInit: announce Solaris Reactor Overdrive Blueprint online
+  node 1 OnInit @(20, 20) { title "On Init" }
+  node 2 Log @(240, 20) { title "Log Ready" str "Solaris Reactor Overcharge Blueprint Online" }
+
+  # 2. OnUpdate: advance overcharge & tick counter, elevate ReactorCore, fire burst & event at 100%
+  node 3 OnUpdate @(20, 140) { title "On Update" }
+  node 4 Sequence @(240, 140) { title "Reactor Sequence" }
+
+  # Branch 0: ticks = ticks + 1, overcharge = clamp(overcharge + dt * 0.95, 0, 1)
+  node 5 GetVar @(20, 290) { title "Get ticks" str "ticks" }
+  node 6 FloatMath @(240, 290) { title "ticks + 1" op "add" in b = Float(1) }
+  node 7 SetVar @(460, 120) { title "Set ticks" str "ticks" }
+
+  node 8 GetVar @(20, 390) { title "Get overcharge" str "overcharge" }
+  node 9 FloatMath @(240, 390) { title "dt * 0.95" op "mul" in b = Float(0.95) }
+  node 10 FloatMath @(460, 390) { title "overcharge + delta" op "add" }
+  node 11 Clamp @(680, 390) { title "Clamp 0..1" in min = Float(0) in max = Float(1) }
+  node 12 SetVar @(680, 120) { title "Set overcharge" str "overcharge" }
+
+  # Branch 1: core_y = lerp(1.60, 2.55, overcharge), elevate ReactorCore
+  node 13 GetVar @(20, 500) { title "Read overcharge" str "overcharge" }
+  node 14 Lerp @(240, 500) { title "Core Y Lerp" in a = Float(1.60) in b = Float(2.55) }
+  node 15 SetVar @(460, 240) { title "Set core_y" str "core_y" }
+  node 16 MakeVec3 @(460, 500) { title "Core Pos" in x = Float(0.0) in z = Float(0.0) }
+  node 17 SetPosition @(680, 240) { title "Elevate Core" }
+
+  # Branch 2: if overcharge >= 1.0 -> DoOnce -> overdrive_ready = true + ReactorCoreVfx burst + EmitEvent
+  node 18 Compare @(240, 610) { title "overcharge >= 1?" op "ge" in b = Float(1) }
+  node 19 Branch @(460, 610) { title "Is Overcharged?" }
+  node 20 DoOnce @(680, 610) { title "Overdrive Once" }
+  node 21 SetVar @(900, 540) { title "Set overdrive_ready" str "overdrive_ready" in value = Bool(true) }
+  node 22 TriggerParticleBurst @(900, 660) { title "Reactor Burst" str "ReactorCoreVfx" int 48 }
+  node 23 EmitEvent @(1120, 660) { title "Emit Overdrive" str "reactor_overdrive_online" }
+
+  # 3. OnCustomEvent: log Reactor Overdrive ready
+  node 24 OnCustomEvent @(20, 740) { title "On Overdrive Online" str "reactor_overdrive_online" }
+  node 25 Log @(260, 740) { title "Log Overdrive" str "Solaris Reactor Overdrive Shield Active!" }
+
+  # Execution Wires
+  exec 1.exec -> 2.exec
+  exec 3.exec -> 4.exec
+
+  exec 4.then_0 -> 7.exec
+  exec 7.exec -> 12.exec
+
+  exec 4.then_1 -> 15.exec
+  exec 15.exec -> 17.exec
+
+  exec 4.then_2 -> 19.exec
+  exec 19.true -> 20.exec
+  exec 20.completed -> 21.exec
+  exec 21.exec -> 22.exec
+  exec 22.exec -> 23.exec
+
+  exec 24.exec -> 25.exec
+
+  # Data Wires
+  data 5.value -> 6.a
+  data 6.result -> 7.value
+
+  data 3.dt -> 9.a
+  data 8.value -> 10.a
+  data 9.result -> 10.b
+  data 10.result -> 11.value
+  data 11.result -> 12.value
+
+  data 13.value -> 14.alpha
+  data 14.result -> 15.value
+  data 15.value -> 16.y
+  data 16.vec -> 17.pos
+
+  data 13.value -> 18.a
+  data 18.result -> 19.cond
+  data 13.value -> 23.value
+}

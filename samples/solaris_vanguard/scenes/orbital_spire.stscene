@@ -1,0 +1,37 @@
+scene "SolarisVanguard_OrbitalSpire" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.10, 0.12, 0.22],
+    sky_hdr: "proc://sky_citadel",
+    ibl_intensity: 1.20,
+    fog_density: 0.012,
+    fog_height_falloff: 0.18,
+    fog_start: 10.0,
+    fog_color: [0.14, 0.10, 0.24]
+  }
+
+  camera "SpireCam" { pos: [0.0, 8.8, 14.0], look_at: [0.0, 1.4, -0.4], fov: 50, near: 0.1, far: 300, primary: true }
+
+  light "SpireSun" { type: directional, dir: [0.42, -0.86, -0.28], color: [1.0, 0.86, 0.72], intensity: 3.2, cast_shadows: true }
+  light "SpireCoreLight" { type: point, pos: [0.0, 3.2, 0.0], color: [0.20, 0.88, 1.0], intensity: 36.0, range: 24.0, cast_shadows: true }
+
+  entity "SpireDeckFloor" {
+    pos: [0, 0, 0], scale: [18, 1, 16]
+    mesh: "proc://plane"
+    material: { albedo: [0.14, 0.16, 0.24, 1.0], metallic: 0.58, roughness: 0.32 }
+    physics: { body: static, mass: 0, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0, restitution: 0.1, friction: 0.82, collision_layer: 1, collision_mask: 63 }
+  }
+  entity "SpireCore" {
+    pos: [0.0, 1.75, 0.0], scale: [1.1, 2.2, 1.1]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.22, 0.90, 1.0, 1.0], metallic: 0.4, roughness: 0.16, emissive: 3.2 }
+    material_graph: "../materials/solaris_shield.stmat"
+  }
+  entity "SpireConduit" {
+    pos: [0.0, 1.1, -5.8], scale: [0.6, 2.0, 0.6]
+    mesh: "proc://cylinder"
+    material: { albedo: [1.0, 0.62, 0.14, 1.0], metallic: 0.7, roughness: 0.22, emissive: 2.6 }
+    script: { uri: "../scripts/conduit_beacon.stscript", kind: "vm", enabled: true }
+  }
+}

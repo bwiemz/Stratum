@@ -4183,6 +4183,65 @@ on_update {
         }
     }
 
+    // Verify GPU EngineRuntime honors pre-init custom systems AND software_render_interval on Software backend!
+    {
+        EngineRuntime rt;
+        uint64_t pre_ticks = 0ULL;
+        STRATUM_EXPECT_TRUE(rt.add_custom_system(
+            ecs::SystemBuilder("GpuRtPreInitSys", ecs::SystemPhase::FixedPostPhysics)
+                .write_resource("GpuRtPreInitRes")
+                .execute([&](ecs::SystemContext&) { ++pre_ticks; })
+                .build()).has_value());
+
+        RuntimeConfig cfg{};
+        cfg.backend = rhi::RhiBackendKind::Software;
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.width = 64u;
+        cfg.height = 36u;
+        cfg.software_render_interval = 10u;
+        cfg.enable_audio = false;
+        cfg.enable_ui = false;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_EQ(rt.active_backend_name(), std::string_view("software"));
+        STRATUM_EXPECT_TRUE(rt.has_custom_system("GpuRtPreInitSys"));
+
+        scene::SceneDocument sdoc{};
+        sdoc.name = "SwIntervalScene";
+        {
+            scene::SceneCamera cam{};
+            cam.name = "Cam";
+            cam.pos = Float3{0.0f, 2.0f, 5.0f};
+            cam.look_at = Float3{0.0f, 0.0f, 0.0f};
+            sdoc.cameras.push_back(cam);
+
+            scene::SceneEntity cube{};
+            cube.name = "Cube";
+            cube.pos = Float3{0.0f, 0.0f, 0.0f};
+            cube.mesh = "proc://cube";
+            sdoc.entities.push_back(cube);
+        }
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(sdoc).has_value());
+        // Step 5 frames with interval=10 -> frame 0 renders once; frames 1..4 skip rasterization!
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_EQ(pre_ticks, 5ULL);
+        STRATUM_EXPECT_EQ(rt.renderer().frame_index(), 1ULL);
+
+        // readback_rgba8 MUST lazily rasterize the dirty latest frame (frame_index becomes 2)!
+        std::vector<uint8_t> rgba8;
+        uint32_t rw = 0u;
+        uint32_t rh = 0u;
+        STRATUM_EXPECT_TRUE(rt.readback_rgba8(rgba8, rw, rh).has_value());
+        STRATUM_EXPECT_EQ(rw, 64u);
+        STRATUM_EXPECT_EQ(rh, 36u);
+        STRATUM_EXPECT_EQ(rt.renderer().frame_index(), 2ULL);
+
+        rt.shutdown();
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

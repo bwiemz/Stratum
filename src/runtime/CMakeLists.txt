@@ -10,6 +10,10 @@ add_library(stratum_runtime_cpu STATIC
     world_streamer.cpp
 )
 
+if(STRATUM_NO_VULKAN)
+    target_sources(stratum_runtime_cpu PRIVATE engine_runtime_cpu.cpp)
+endif()
+
 add_library(Stratum::stratum_runtime_cpu ALIAS stratum_runtime_cpu)
 
 target_include_directories(stratum_runtime_cpu

@@ -194,7 +194,12 @@ foreach(_dep_t IN LISTS _stratum_valid_export_targets _stratum_install_bins)
 endforeach()
 
 if(_stratum_install_build_deps)
-    foreach(_reloc_test IN ITEMS test_sdk_relocation_cpu test_sdk_relocation)
+    foreach(_reloc_test IN ITEMS
+        test_sdk_relocation_cpu
+        test_sdk_relocation
+        test_second_sdk_game_cpu
+        test_second_sdk_game
+    )
         if(TARGET "${_reloc_test}")
             add_dependencies("${_reloc_test}" ${_stratum_install_build_deps})
         endif()

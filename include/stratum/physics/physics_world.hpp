@@ -628,6 +628,7 @@ private:
 
     void compute_mass_properties(Body& b) noexcept;
     void update_world_inertia(Body& b) noexcept;
+    [[nodiscard]] JointHandle create_joint_internal(const JointDesc& desc, bool wake_bodies);
     void wake_index(uint32_t idx);
     void wake_body_or_neighbors(uint32_t idx);
     void wake_bodies_in_aabb(const AABB& aabb);
