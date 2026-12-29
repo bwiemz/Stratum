@@ -280,6 +280,12 @@ Status EditorApp::init(const EditorConfig& config) {
     core::set_crash_breadcrumb(core::CrashBreadcrumbField::LastAction, "editor.init");
     core::set_crash_breadcrumb_frame(0ULL);
     initialized_ = true;
+    if (config_.open_frame_debugger) {
+        set_frame_debugger_visible(true);
+    }
+    if (config_.open_memory_visualizer) {
+        set_memory_visualizer_visible(true);
+    }
     return {};
 }
 
@@ -2336,7 +2342,7 @@ void EditorApp::build_toolbar_ui() {
     }
     x += 86.0f;
 
-    // Isolated Play | Pause | Step | Stop controls
+    // Isolated Play | Pause | Step | Stop controls (preserve original positions & widths)
     const bool playing = (play_state_ == EditorPlayState::Playing);
     const bool paused = (play_state_ == EditorPlayState::Paused);
     if (ui_.button("tb_play", "Play", x, 4.0f, 48.0f, 24.0f, playing)) {
@@ -2360,7 +2366,7 @@ void EditorApp::build_toolbar_ui() {
     }
     x += 54.0f;
 
-    // Undo / Redo / Save buttons
+    // Undo / Redo / Save buttons (preserve original positions & widths)
     if (ui_.button("tb_undo", "Undo", x, 4.0f, 48.0f, 24.0f, can_undo())) {
         (void)undo();
     }
@@ -2373,51 +2379,59 @@ void EditorApp::build_toolbar_ui() {
         (void)save_scene();
     }
     x += 54.0f;
-    if (ui_.button("tb_prof", "Profiler", x, 4.0f, 70.0f, 24.0f, profiler_overlay_visible_)) {
+    if (ui_.button("tb_prof", "Prof", x, 4.0f, 42.0f, 24.0f, profiler_overlay_visible_)) {
         set_profiler_overlay_visible(!profiler_overlay_visible_);
     }
-    x += 76.0f;
-    if (ui_.button("tb_mat", "Material", x, 4.0f, 72.0f, 24.0f, material_editor_visible_)) {
+    x += 46.0f;
+    if (ui_.button("tb_fdbg", "FrameDbg", x, 4.0f, 74.0f, 24.0f, frame_debugger_visible_)) {
+        set_frame_debugger_visible(!frame_debugger_visible_);
+    }
+    x += 78.0f;
+    if (ui_.button("tb_mem", "Memory", x, 4.0f, 58.0f, 24.0f, memory_visualizer_visible_)) {
+        set_memory_visualizer_visible(!memory_visualizer_visible_);
+    }
+    x += 62.0f;
+    if (ui_.button("tb_mat", "Mat", x, 4.0f, 36.0f, 24.0f, material_editor_visible_)) {
         set_material_editor_visible(!material_editor_visible_);
     }
-    x += 78.0f;
-    if (ui_.button("tb_anim", "AnimGraph", x, 4.0f, 82.0f, 24.0f, anim_graph_editor_visible_)) {
+    x += 40.0f;
+    if (ui_.button("tb_anim", "Anim", x, 4.0f, 42.0f, 24.0f, anim_graph_editor_visible_)) {
         set_anim_graph_editor_visible(!anim_graph_editor_visible_);
     }
-    x += 88.0f;
-    if (ui_.button("tb_timeline", "Timeline", x, 4.0f, 72.0f, 24.0f, timeline_editor_visible_)) {
+    x += 46.0f;
+    if (ui_.button("tb_timeline", "Time", x, 4.0f, 42.0f, 24.0f, timeline_editor_visible_)) {
         set_timeline_editor_visible(!timeline_editor_visible_);
     }
-    x += 78.0f;
-    if (ui_.button("tb_blueprint", "Blueprint", x, 4.0f, 76.0f, 24.0f, blueprint_editor_visible_)) {
+    x += 46.0f;
+    if (ui_.button("tb_blueprint", "BP", x, 4.0f, 28.0f, 24.0f, blueprint_editor_visible_)) {
         set_blueprint_editor_visible(!blueprint_editor_visible_);
     }
-    x += 82.0f;
+    x += 32.0f;
 
     const bool debug_active = debug_toolbar_visible_ ||
                               debug_view_mode_ != DebugViewMode::Lit ||
                               debug_overlay_flags_ != DebugOverlayFlags::None ||
                               scheduler_dag_visible_ ||
                               entity_watch_visible_;
-    if (ui_.button("tb_debug", "Debug", x, 4.0f, 54.0f, 24.0f, debug_active)) {
+    if (ui_.button("tb_debug", "Debug", x, 4.0f, 48.0f, 24.0f, debug_active)) {
         debug_toolbar_visible_ = !debug_toolbar_visible_;
         if (!debug_toolbar_visible_) {
             scheduler_dag_visible_ = false;
             entity_watch_visible_ = false;
         }
     }
-    x += 60.0f;
+    x += 52.0f;
 
     // Deterministic Play-mode Replay recording & playback controls
-    if (ui_.button("tb_replay_rec", play_replay_recording_ ? "Rec*" : "Rec", x, 4.0f, 44.0f, 24.0f, play_replay_recording_)) {
+    if (ui_.button("tb_replay_rec", play_replay_recording_ ? "Rec*" : "Rec", x, 4.0f, 36.0f, 24.0f, play_replay_recording_)) {
         if (play_replay_recording_) {
             (void)stop_play_replay_recording();
         } else {
             (void)start_play_replay_recording(1u);
         }
     }
-    x += 48.0f;
-    if (ui_.button("tb_replay_play", "Replay", x, 4.0f, 56.0f, 24.0f, play_replay_playing_)) {
+    x += 40.0f;
+    if (ui_.button("tb_replay_play", "Replay", x, 4.0f, 54.0f, 24.0f, play_replay_playing_)) {
         if (play_replay_playing_) {
             stop_play_replay();
             status_message_ = "Stopped replay playback";
@@ -2427,7 +2441,7 @@ void EditorApp::build_toolbar_ui() {
             (void)start_play_replay_playback(play_replay_path_);
         }
     }
-    x += 62.0f;
+    x += 58.0f;
 
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
@@ -3991,6 +4005,823 @@ void EditorApp::build_profiler_overlay_ui() {
     ui_.end_panel();
 }
 
+void EditorApp::set_frame_debugger_visible(bool visible) noexcept {
+    frame_debugger_visible_ = visible;
+    if (visible && !has_frame_capture_) {
+        frame_debug_capture_pending_ = true;
+    }
+}
+
+Status EditorApp::capture_debug_frame(const core::FrameDebugCaptureOptions& opts) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
+    }
+    auto res = runtime_.capture_frame_debug(opts, 1.0f / 60.0f);
+    if (!res) {
+        status_message_ = "Frame capture failed: " + res.error().message;
+        return std::unexpected(res.error());
+    }
+    last_frame_capture_ = std::move(*res);
+    has_frame_capture_ = true;
+    if (frame_debugger_selected_pass_ >= last_frame_capture_.passes.size()) {
+        frame_debugger_selected_pass_ = 0u;
+    }
+    // Prefer selecting PBR pass on initial capture so draws/barriers are immediately visible
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(last_frame_capture_.passes.size()); ++i) {
+        if (last_frame_capture_.passes[i].name == "PBR" && !last_frame_capture_.passes[i].culled) {
+            frame_debugger_selected_pass_ = i;
+            break;
+        }
+    }
+    if (last_frame_capture_.memory.cpu_total_live_bytes > 0ULL || last_frame_capture_.memory.gpu_available) {
+        last_memory_snapshot_ = last_frame_capture_.memory;
+    }
+    (void)select_frame_debug_preview(frame_debug_preview_attachment_);
+    status_message_ = std::format("Captured F#{} ({} passes, {:.2f}ms GPU)",
+                                  static_cast<unsigned long long>(last_frame_capture_.frame_index),
+                                  last_frame_capture_.passes.size(),
+                                  last_frame_capture_.gpu_frame_ms);
+    return {};
+}
+
+Status EditorApp::select_frame_debug_preview(std::string_view attachment_name) {
+    if (!initialized_ || !runtime_.renderer().is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Editor renderer not initialized"));
+    }
+    frame_debug_preview_attachment_ = std::string(attachment_name);
+    std::vector<uint8_t> rgba8;
+    uint32_t pw = 0u, ph = 0u;
+    auto st = runtime_.renderer().readback_attachment_preview_rgba8(
+        attachment_name, 256u, rgba8, pw, ph);
+    if (!st) {
+        return st;
+    }
+    return ui_.set_preview_texture(rgba8.data(), pw, ph);
+}
+
+void EditorApp::set_memory_visualizer_visible(bool visible) noexcept {
+    memory_visualizer_visible_ = visible;
+    if (visible && initialized_) {
+        refresh_memory_snapshot();
+    }
+}
+
+void EditorApp::refresh_memory_snapshot() {
+    if (!initialized_) return;
+    last_memory_snapshot_ = runtime_.capture_memory_snapshot("live");
+}
+
+void EditorApp::capture_memory_baseline() {
+    if (!initialized_) return;
+    refresh_memory_snapshot();
+    memory_baseline_snapshot_ = last_memory_snapshot_;
+    memory_baseline_snapshot_->label = "baseline";
+    status_message_ = std::format("Memory baseline set @ F#{}",
+                                  static_cast<unsigned long long>(memory_baseline_snapshot_->frame_index));
+}
+
+core::MemoryDiffReport EditorApp::last_memory_diff() const {
+    if (!memory_baseline_snapshot_.has_value()) {
+        return core::MemoryDiffReport{};
+    }
+    return core::diff_memory_snapshots(*memory_baseline_snapshot_, last_memory_snapshot_);
+}
+
+namespace {
+
+std::string format_bytes_short(uint64_t bytes) {
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        return std::format("{:.2f}G", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    if (bytes >= 1024ULL * 1024ULL) {
+        return std::format("{:.1f}M", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    }
+    if (bytes >= 1024ULL) {
+        return std::format("{:.1f}K", static_cast<double>(bytes) / 1024.0);
+    }
+    return std::format("{}B", static_cast<unsigned long long>(bytes));
+}
+
+std::string format_delta_bytes_short(int64_t delta) {
+    const char sign = (delta >= 0) ? '+' : '-';
+    const uint64_t mag = (delta >= 0) ? static_cast<uint64_t>(delta) : static_cast<uint64_t>(-(delta + 1)) + 1ULL;
+    return std::string(1u, sign) + format_bytes_short(mag);
+}
+
+struct FrameMemPanelRects {
+    UiRect frame_dbg{};
+    UiRect memory{};
+};
+
+FrameMemPanelRects compute_frame_mem_panel_rects(const UiRect& vp,
+                                                 bool strip_visible,
+                                                 bool frame_dbg_visible,
+                                                 bool mem_visible) noexcept {
+    FrameMemPanelRects out{};
+    const float pad = 8.0f;
+    const float gap = 6.0f;
+    const float strip_w = std::max(220.0f, vp.w - 2.0f * pad);
+    const bool strip_two_rows = (strip_w < 590.0f);
+    const float top_y = vp.y + (strip_visible ? (strip_two_rows ? 66.0f : 40.0f) : pad);
+    const float avail_w = std::max(220.0f, vp.w - 2.0f * pad);
+    const float avail_h = std::max(200.0f, (vp.y + vp.h - pad) - top_y);
+
+    if (frame_dbg_visible && mem_visible) {
+        if (avail_w >= 420.0f) {
+            const float half_w = std::floor((avail_w - gap) * 0.5f);
+            out.frame_dbg = UiRect{vp.x + pad, top_y, half_w, avail_h};
+            out.memory = UiRect{vp.x + pad + half_w + gap, top_y, avail_w - half_w - gap, avail_h};
+        } else {
+            const float half_h = std::floor((avail_h - gap) * 0.5f);
+            out.frame_dbg = UiRect{vp.x + pad, top_y, avail_w, half_h};
+            out.memory = UiRect{vp.x + pad, top_y + half_h + gap, avail_w, avail_h - half_h - gap};
+        }
+    } else if (frame_dbg_visible) {
+        const float pw = std::min(560.0f, avail_w);
+        out.frame_dbg = UiRect{vp.x + pad, top_y, pw, avail_h};
+    } else if (mem_visible) {
+        const float pw = std::min(460.0f, avail_w);
+        out.memory = UiRect{vp.x + vp.w - pad - pw, top_y, pw, avail_h};
+    }
+    return out;
+}
+
+uint32_t flame_category_color(std::string_view cat) noexcept {
+    if (cat == "render") return pack_rgba(52, 152, 219, 235);
+    if (cat == "ecs") return pack_rgba(46, 184, 114, 235);
+    if (cat == "physics") return pack_rgba(230, 148, 45, 235);
+    if (cat == "editor") return pack_rgba(155, 102, 218, 235);
+    if (cat == "ui") return pack_rgba(218, 98, 145, 235);
+    return pack_rgba(88, 128, 178, 235);
+}
+
+} // namespace
+
+void EditorApp::build_frame_debugger_ui() {
+    if (!frame_debugger_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const bool strip_vis = debug_toolbar_visible_ ||
+                           debug_view_mode_ != DebugViewMode::Lit ||
+                           debug_overlay_flags_ != DebugOverlayFlags::None ||
+                           scheduler_dag_visible_ ||
+                           entity_watch_visible_;
+    const FrameMemPanelRects rects = compute_frame_mem_panel_rects(
+        vp, strip_vis, frame_debugger_visible_, memory_visualizer_visible_);
+    const float px = rects.frame_dbg.x;
+    const float py = rects.frame_dbg.y;
+    const float pw = rects.frame_dbg.w;
+    const float ph = rects.frame_dbg.h;
+
+    ui_.begin_panel(fit_overlay_label("Frame Debug (RenderGraph + CPU)", pw - 16.0f),
+                    px, py, pw, ph, pack_rgba(16, 20, 28, 244));
+
+    const float ix = px + 8.0f;
+    const float iw = pw - 16.0f;
+    const float bottom_y = py + ph - 8.0f;
+    float y = py + 28.0f;
+
+    // Action + Tab Row (adaptive widths for narrow viewports like 960x600)
+    const bool compact_bar = (iw < 252.0f);
+    const float bgap = compact_bar ? 3.0f : 4.0f;
+    const float w_cap = compact_bar ? 34.0f : 64.0f;
+    const float w_pass = compact_bar ? 40.0f : 54.0f;
+    const float w_flm = compact_bar ? 38.0f : 48.0f;
+    const float w_res = compact_bar ? 30.0f : 36.0f;
+    float bx = ix;
+    if (ui_.button("fdbg_cap", compact_bar ? "Cap" : "Capture", bx, y, w_cap, 22.0f, frame_debug_capture_pending_)) {
+        frame_debug_capture_pending_ = true;
+    }
+    bx += w_cap + bgap;
+    if (ui_.button("fdbg_tab_pass", compact_bar ? "Pass" : "Passes", bx, y, w_pass, 22.0f, frame_debugger_tab_ == 0u)) {
+        frame_debugger_tab_ = 0u;
+    }
+    bx += w_pass + bgap;
+    if (ui_.button("fdbg_tab_flame", compact_bar ? "Flm" : "Flame", bx, y, w_flm, 22.0f, frame_debugger_tab_ == 1u)) {
+        frame_debugger_tab_ = 1u;
+    }
+    bx += w_flm + bgap;
+    if (ui_.button("fdbg_tab_res", "Res", bx, y, w_res, 22.0f, frame_debugger_tab_ == 2u)) {
+        frame_debugger_tab_ = 2u;
+    }
+    if (ui_.button("fdbg_close", "X", px + pw - 28.0f, y, 20.0f, 22.0f, false)) {
+        set_frame_debugger_visible(false);
+    }
+    y += 26.0f;
+
+    if (!has_frame_capture_) {
+        ui_.add_text(ix, y + 6.0f, fit_overlay_label("Click [Capture] to inspect RenderGraph & CPU.", iw),
+                     pack_rgba(175, 200, 225, 255), 1.0f);
+        ui_.end_panel();
+        return;
+    }
+
+    const core::FrameDebugCapture& cap = last_frame_capture_;
+    const std::string hdr = std::format(
+        "F#{} {} {}x{} | G:{:.2f} C:{:.2f}ms D:{} T:{}",
+        static_cast<unsigned long long>(cap.frame_index),
+        cap.backend,
+        cap.width, cap.height,
+        cap.gpu_frame_ms, cap.cpu_frame_ms,
+        cap.total_draw_calls,
+        static_cast<unsigned long long>(cap.total_triangles));
+    if (y + 13.0f <= bottom_y) {
+        ui_.add_text(ix, y, fit_overlay_label(hdr, iw), pack_rgba(165, 225, 255, 255), 1.0f);
+        y += 15.0f;
+    }
+
+    if (frame_debugger_tab_ == 0u) {
+        // Tab 0: RenderGraph Pass Timeline + Selected Pass Details + Attachment Preview (height-adaptive, zero clipping)
+        const float rem_h = std::max(0.0f, bottom_y - y);
+        float preview_block_h = 0.0f;
+        float detail_block_h = 0.0f;
+        float list_h = rem_h;
+        if (rem_h >= 360.0f) {
+            preview_block_h = 128.0f;
+            detail_block_h = 114.0f;
+            list_h = std::max(68.0f, rem_h - preview_block_h - detail_block_h - 12.0f);
+        } else if (rem_h >= 240.0f) {
+            preview_block_h = 96.0f;
+            detail_block_h = 76.0f;
+            list_h = std::max(56.0f, rem_h - preview_block_h - detail_block_h - 12.0f);
+        } else if (rem_h >= 120.0f) {
+            preview_block_h = 0.0f;
+            detail_block_h = std::floor((rem_h - 6.0f) * 0.46f);
+            list_h = std::max(36.0f, rem_h - detail_block_h - 6.0f);
+        }
+
+        if (list_h >= 20.0f) {
+            ui_.add_rect_filled(ix, y, iw, list_h, pack_rgba(11, 14, 21, 238));
+            ui_.add_rect_border(ix, y, iw, list_h, 1.0f, pack_rgba(48, 60, 80, 255));
+
+            double max_pass_ms = 0.05;
+            for (const core::FrameDebugPass& p : cap.passes) {
+                if (!p.culled) {
+                    max_pass_ms = std::max(max_pass_ms, p.gpu_ms > 0.0 ? p.gpu_ms : p.cpu_submit_ms);
+                }
+            }
+
+            const float row_h = 16.0f;
+            const size_t max_rows = static_cast<size_t>(std::max(1.0f, std::floor((list_h - 4.0f) / row_h)));
+            const float list_bottom = y + list_h - 2.0f;
+            float ry = y + 2.0f;
+            size_t drawn = 0u;
+            for (uint32_t i = 0u; i < static_cast<uint32_t>(cap.passes.size()) && drawn < max_rows; ++i) {
+                if (ry + row_h - 1.0f > list_bottom) break;
+                const core::FrameDebugPass& p = cap.passes[i];
+                if (p.culled) continue;
+                const bool sel = (i == frame_debugger_selected_pass_);
+                const double p_ms = p.gpu_ms > 0.0 ? p.gpu_ms : p.cpu_submit_ms;
+                const float frac = std::clamp(static_cast<float>(p_ms / max_pass_ms), 0.03f, 1.0f);
+
+                const std::string bid = std::format("fdbg_pass_{}", i);
+                if (ui_.button(bid, "", ix + 2.0f, ry, iw - 4.0f, row_h - 1.0f, sel)) {
+                    frame_debugger_selected_pass_ = i;
+                }
+                const uint32_t bar_col = (p.stage == "Graphics")
+                    ? pack_rgba(48, 138, 210, 145)
+                    : ((p.stage == "Compute") ? pack_rgba(52, 168, 128, 145) : pack_rgba(175, 130, 58, 145));
+                ui_.add_rect_filled(ix + 3.0f, ry + 1.0f, (iw - 6.0f) * frac, row_h - 3.0f, bar_col);
+
+                const std::string row_txt = (iw < 252.0f)
+                    ? std::format("#{:02} {:<10.10s} {:>4.2f}ms", p.pass_index, p.name, p_ms)
+                    : std::format("#{:02} {:<15.15s} {:>5.2f}ms D:{} B:{}",
+                                  p.pass_index, p.name, p_ms, p.draw_calls, p.barriers.size());
+                ui_.add_text(ix + 6.0f, ry + 3.0f, fit_overlay_label(row_txt, iw - 10.0f),
+                             sel ? pack_rgba(255, 255, 255, 255) : pack_rgba(218, 232, 248, 255), 1.0f);
+                ry += row_h;
+                ++drawn;
+            }
+            y += list_h + 6.0f;
+        }
+
+        // Selected Pass Inspector Box (strictly bounded by detail_bottom <= bottom_y)
+        if (detail_block_h >= 24.0f && y + detail_block_h <= bottom_y + 0.5f) {
+            const float detail_bottom = y + detail_block_h - 3.0f;
+            ui_.add_rect_filled(ix, y, iw, detail_block_h, pack_rgba(13, 17, 25, 240));
+            ui_.add_rect_border(ix, y, iw, detail_block_h, 1.0f, pack_rgba(62, 92, 134, 255));
+            if (frame_debugger_selected_pass_ < cap.passes.size()) {
+                const core::FrameDebugPass& sp = cap.passes[frame_debugger_selected_pass_];
+                float dy = y + 5.0f;
+                std::string dep_str;
+                for (size_t k = 0u; k < sp.depends_on.size(); ++k) {
+                    if (k > 0u) dep_str += ",";
+                    dep_str += std::to_string(sp.depends_on[k]);
+                }
+                const std::string l0 = std::format("Pass: {} [{}] deps:[{}]",
+                                                   sp.name, sp.stage, dep_str.empty() ? "-" : dep_str);
+                if (dy + 11.0f <= detail_bottom) {
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label(l0, iw - 12.0f), pack_rgba(245, 224, 135, 255), 1.0f);
+                    dy += 14.0f;
+                }
+
+                const std::string l1 = std::format("Draws:{} Comp:{} Mesh:{} Tris:{} Binds:{}",
+                                                   sp.draw_calls, sp.compute_dispatches, sp.meshlet_dispatches,
+                                                   static_cast<unsigned long long>(sp.triangles), sp.pipeline_binds);
+                if (dy + 11.0f <= detail_bottom) {
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label(l1, iw - 12.0f), pack_rgba(195, 232, 255, 255), 1.0f);
+                    dy += 14.0f;
+                }
+
+                const std::string l2 = std::format("GPU:{:.3f}ms CPUsub:{:.3f}ms Inst:{}",
+                                                   sp.gpu_ms, sp.cpu_submit_ms, sp.instances);
+                if (dy + 11.0f <= detail_bottom) {
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label(l2, iw - 12.0f), pack_rgba(165, 235, 195, 255), 1.0f);
+                    dy += 14.0f;
+                }
+
+                std::string rw_str = "R:";
+                for (size_t k = 0u; k < std::min<size_t>(sp.reads.size(), 3u); ++k) {
+                    if (k > 0u) rw_str += ",";
+                    rw_str += sp.reads[k];
+                }
+                rw_str += " W:";
+                for (size_t k = 0u; k < std::min<size_t>(sp.writes.size(), 3u); ++k) {
+                    if (k > 0u) rw_str += ",";
+                    rw_str += sp.writes[k];
+                }
+                if (dy + 11.0f <= detail_bottom) {
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label(rw_str, iw - 12.0f), pack_rgba(180, 198, 220, 255), 1.0f);
+                    dy += 14.0f;
+                }
+
+                const size_t max_bars = std::min<size_t>(sp.barriers.size(), 3u);
+                for (size_t k = 0u; k < max_bars && (dy + 11.0f) <= detail_bottom; ++k) {
+                    const core::FrameDebugBarrier& b = sp.barriers[k];
+                    const std::string bstr = std::format("Bar {}: {}->{} ({}->{})",
+                                                         b.resource_name, b.src_layout, b.dst_layout,
+                                                         b.src_stage, b.dst_stage);
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label(bstr, iw - 12.0f), pack_rgba(235, 185, 125, 255), 1.0f);
+                    dy += 13.0f;
+                }
+                if (max_bars == 0u && (dy + 11.0f) <= detail_bottom) {
+                    ui_.add_text(ix + 6.0f, dy, fit_overlay_label("Barriers: none emitted", iw - 12.0f),
+                                 pack_rgba(135, 150, 172, 255), 1.0f);
+                }
+            }
+            y += detail_block_h + 6.0f;
+        }
+
+        // Pass Attachment Preview Selector + Live GPU Thumbnail (only when space permits)
+        if (preview_block_h > 0.0f && y + 52.0f <= bottom_y) {
+            const bool compact_prev = (iw < 216.0f);
+            const float pgap = compact_prev ? 3.0f : 4.0f;
+            float sx = ix;
+            auto prev_btn = [&](const char* id, const char* att_name, const char* lbl, float bw) {
+                const bool active = (frame_debug_preview_attachment_ == att_name);
+                if (ui_.button(id, lbl, sx, y, bw, 20.0f, active)) {
+                    frame_debug_preview_pending_att_ = att_name;
+                }
+                sx += bw + pgap;
+            };
+            prev_btn("fdbg_p_ldr", "LDR", "LDR", compact_prev ? 34.0f : 38.0f);
+            prev_btn("fdbg_p_hdr", "HDR", "HDR", compact_prev ? 34.0f : 38.0f);
+            prev_btn("fdbg_p_dep", "Depth", compact_prev ? "Dep" : "Depth", compact_prev ? 36.0f : 48.0f);
+            prev_btn("fdbg_p_shd", "Shadow", compact_prev ? "Shd" : "Shadow", compact_prev ? 36.0f : 56.0f);
+
+            const float rem_prev_w = (ix + iw) - sx;
+            if (rem_prev_w >= 48.0f) {
+                const std::string dim_lbl = ui_.has_preview_texture()
+                    ? std::format("{}x{}", ui_.preview_texture_width(), ui_.preview_texture_height())
+                    : std::string("no prev");
+                ui_.add_text(sx + 2.0f, y + 6.0f, fit_overlay_label(dim_lbl, rem_prev_w - 2.0f),
+                             pack_rgba(155, 185, 215, 255), 1.0f);
+            }
+            y += 24.0f;
+
+            const float thumb_h = std::max(0.0f, bottom_y - y);
+            if (thumb_h >= 28.0f) {
+                const float aspect = (ui_.has_preview_texture() && ui_.preview_texture_height() > 0u)
+                    ? (static_cast<float>(ui_.preview_texture_width()) / static_cast<float>(ui_.preview_texture_height()))
+                    : (16.0f / 9.0f);
+                const float thumb_w = std::min(iw, thumb_h * aspect);
+                ui_.add_rect_filled(ix, y, thumb_w, thumb_h, pack_rgba(10, 12, 18, 255));
+                if (ui_.has_preview_texture()) {
+                    ui_.add_preview_image(ix + 1.0f, y + 1.0f, thumb_w - 2.0f, thumb_h - 2.0f);
+                } else {
+                    ui_.add_text(ix + 8.0f, y + thumb_h * 0.45f,
+                                 fit_overlay_label("Preview pending capture", thumb_w - 16.0f),
+                                 pack_rgba(145, 160, 180, 255), 1.0f);
+                }
+                ui_.add_rect_border(ix, y, thumb_w, thumb_h, 1.0f, pack_rgba(78, 118, 162, 255));
+
+                // Compact aliasing & barrier summary next to thumbnail if space permits
+                const float side_x = ix + thumb_w + 8.0f;
+                const float side_w = (ix + iw) - side_x;
+                if (side_w >= 82.0f) {
+                    float sy = y + 4.0f;
+                    auto side_line = [&](const std::string& txt, uint32_t col) {
+                        if (sy + 11.0f <= y + thumb_h) {
+                            ui_.add_text(side_x, sy, fit_overlay_label(txt, side_w), col, 1.0f);
+                            sy += 14.0f;
+                        }
+                    };
+                    side_line("RenderGraph", pack_rgba(240, 215, 130, 255));
+                    side_line(std::format("Passes:{}", cap.passes.size()), pack_rgba(195, 220, 245, 255));
+                    side_line(std::format("Res:{}", cap.resources.size()), pack_rgba(195, 220, 245, 255));
+                    side_line(std::format("BarBat:{}", cap.total_barrier_batches), pack_rgba(195, 220, 245, 255));
+                    side_line("Saved:" + format_bytes_short(cap.alias_savings_bytes), pack_rgba(145, 240, 185, 255));
+                }
+            }
+        }
+    } else if (frame_debugger_tab_ == 1u) {
+        // Tab 1: Hierarchical CPU Flame Graph (height-adaptive, zero clipping)
+        if (y + 14.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label("CPU Flame Graph (Hierarchical Spans)", iw),
+                         pack_rgba(245, 220, 125, 255), 1.0f);
+            y += 14.0f;
+        }
+
+        // Flatten spans to compute timeline bounds and render depth lanes
+        struct FlatSpan {
+            const core::FrameDebugCpuNode* node = nullptr;
+            uint32_t visual_depth = 0u;
+        };
+        std::vector<FlatSpan> flat;
+        double min_us = 1e30;
+        double max_us = 0.0;
+        std::function<void(const core::FrameDebugCpuNode&, uint32_t)> walk =
+            [&](const core::FrameDebugCpuNode& n, uint32_t vd) {
+                flat.push_back(FlatSpan{&n, vd});
+                min_us = std::min(min_us, n.start_us);
+                max_us = std::max(max_us, n.end_us);
+                for (const auto& c : n.children) walk(c, vd + 1u);
+            };
+        for (const auto& r : cap.cpu_flame_roots) walk(r, 0u);
+
+        const float rem_h = std::max(0.0f, bottom_y - y);
+        const float max_flame_h = std::min(168.0f, std::max(32.0f, rem_h - 32.0f));
+        const float flame_h = std::min(rem_h, std::clamp(rem_h * 0.45f, std::min(44.0f, rem_h), max_flame_h));
+        if (flame_h >= 24.0f) {
+            ui_.add_rect_filled(ix, y, iw, flame_h, pack_rgba(11, 14, 21, 238));
+            ui_.add_rect_border(ix, y, iw, flame_h, 1.0f, pack_rgba(52, 66, 88, 255));
+
+            if (!flat.empty() && max_us > min_us) {
+                const double inv_span = 1.0 / (max_us - min_us);
+                const float lane_h = 18.0f;
+                const uint32_t max_lanes = static_cast<uint32_t>(std::max(1.0f, std::floor((flame_h - 4.0f) / lane_h)));
+                for (const FlatSpan& fs : flat) {
+                    if (fs.visual_depth >= max_lanes) continue;
+                    const float x0 = ix + 2.0f + static_cast<float>((fs.node->start_us - min_us) * inv_span) * (iw - 4.0f);
+                    const float x1 = ix + 2.0f + static_cast<float>((fs.node->end_us - min_us) * inv_span) * (iw - 4.0f);
+                    const float bw = std::max(3.0f, x1 - x0);
+                    const float ly = y + 2.0f + static_cast<float>(fs.visual_depth) * lane_h;
+                    ui_.add_rect_filled(x0, ly, std::min(bw, (ix + iw - 2.0f) - x0), lane_h - 2.0f,
+                                        flame_category_color(fs.node->category));
+                    if (bw >= 36.0f) {
+                        ui_.add_text(x0 + 3.0f, ly + 4.0f, fit_overlay_label(fs.node->name, bw - 6.0f),
+                                     pack_rgba(250, 252, 255, 255), 1.0f);
+                    }
+                }
+            } else {
+                ui_.add_text(ix + 8.0f, y + 8.0f, fit_overlay_label("(No CPU flame spans captured yet)", iw - 16.0f),
+                             pack_rgba(155, 170, 190, 255), 1.0f);
+            }
+            y += flame_h + 6.0f;
+        }
+
+        if (y + 14.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label("Top Spans (Depth | Name | Inc / Self ms)", iw),
+                         pack_rgba(145, 220, 255, 255), 1.0f);
+            y += 14.0f;
+            std::sort(flat.begin(), flat.end(), [](const FlatSpan& a, const FlatSpan& b) {
+                return a.node->inclusive_ms > b.node->inclusive_ms;
+            });
+            for (size_t i = 0u; i < flat.size() && (y + 13.0f) <= bottom_y; ++i) {
+                const auto* n = flat[i].node;
+                const std::string row = std::format("D{} {:<18.18s} {:5.2f}/{:5.2f}ms T{}",
+                                                    flat[i].visual_depth, n->name,
+                                                    n->inclusive_ms, n->self_ms, n->tid);
+                ui_.add_text(ix + 2.0f, y, fit_overlay_label(row, iw - 4.0f), pack_rgba(210, 226, 244, 255), 1.0f);
+                y += 13.0f;
+            }
+        }
+    } else {
+        // Tab 2: RenderGraph Resource Lifetimes & Aliasing Gantt
+        const std::string alias_hdr = std::format(
+            "Transient Alias: {} -> {} (Saved {})",
+            format_bytes_short(cap.total_unaliased_bytes),
+            format_bytes_short(cap.total_aliased_bytes),
+            format_bytes_short(cap.alias_savings_bytes));
+        ui_.add_text(ix, y, fit_overlay_label(alias_hdr, iw), pack_rgba(145, 245, 188, 255), 1.0f);
+        y += 15.0f;
+
+        const uint32_t total_exec = std::max<uint32_t>(1u, static_cast<uint32_t>(cap.passes.size()));
+        const float name_col_w = std::min(156.0f, iw * 0.45f);
+        const float gantt_x = ix + name_col_w + 4.0f;
+        const float gantt_w = std::max(40.0f, iw - name_col_w - 4.0f);
+
+        for (size_t i = 0u; i < cap.resources.size() && (y + 15.0f) <= bottom_y; ++i) {
+            const core::FrameDebugResource& r = cap.resources[i];
+            if (!r.alive) continue;
+            const std::string lbl = std::format("{:<12.12s} {}", r.name, format_bytes_short(r.size_bytes));
+            ui_.add_text(ix, y + 3.0f, fit_overlay_label(lbl, name_col_w),
+                         r.transient ? pack_rgba(185, 230, 255, 255) : pack_rgba(220, 210, 170, 255), 1.0f);
+
+            ui_.add_rect_filled(gantt_x, y + 2.0f, gantt_w, 11.0f, pack_rgba(14, 18, 26, 230));
+            const float f0 = static_cast<float>(std::min(r.first_pass, total_exec)) / static_cast<float>(total_exec);
+            const float f1 = static_cast<float>(std::min(r.last_pass + 1u, total_exec)) / static_cast<float>(total_exec);
+            const float bx0 = gantt_x + f0 * gantt_w;
+            const float bw = std::max(4.0f, (f1 - f0) * gantt_w);
+            const uint32_t col = r.transient ? pack_rgba(52, 165, 218, 225) : pack_rgba(185, 145, 65, 225);
+            ui_.add_rect_filled(bx0, y + 3.0f, std::min(bw, (gantt_x + gantt_w) - bx0), 9.0f, col);
+            y += 15.0f;
+        }
+    }
+
+    ui_.end_panel();
+}
+
+void EditorApp::build_memory_visualizer_ui() {
+    if (!memory_visualizer_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const bool strip_vis = debug_toolbar_visible_ ||
+                           debug_view_mode_ != DebugViewMode::Lit ||
+                           debug_overlay_flags_ != DebugOverlayFlags::None ||
+                           scheduler_dag_visible_ ||
+                           entity_watch_visible_;
+    const FrameMemPanelRects rects = compute_frame_mem_panel_rects(
+        vp, strip_vis, frame_debugger_visible_, memory_visualizer_visible_);
+    const float px = rects.memory.x;
+    const float py = rects.memory.y;
+    const float pw = rects.memory.w;
+    const float ph = rects.memory.h;
+
+    ui_.begin_panel(fit_overlay_label("Memory (CPU / GPU / Residency)", pw - 16.0f),
+                    px, py, pw, ph, pack_rgba(16, 21, 29, 244));
+
+    const float ix = px + 8.0f;
+    const float iw = pw - 16.0f;
+    const float bottom_y = py + ph - 8.0f;
+    float y = py + 28.0f;
+
+    // Action Row (adaptive widths for narrow viewports like 960x600)
+    const bool compact_mem_bar = (iw < 224.0f);
+    const float mbgap = compact_mem_bar ? 3.0f : 4.0f;
+    const float w_ref = compact_mem_bar ? 34.0f : 64.0f;
+    const float w_base = compact_mem_bar ? 42.0f : 72.0f;
+    const float w_diff = compact_mem_bar ? 38.0f : 44.0f;
+    float bx = ix;
+    if (ui_.button("mem_refresh", compact_mem_bar ? "Ref" : "Refresh", bx, y, w_ref, 22.0f, false)) {
+        refresh_memory_snapshot();
+    }
+    bx += w_ref + mbgap;
+    if (ui_.button("mem_base", compact_mem_bar ? "Base" : "Set Base", bx, y, w_base, 22.0f, memory_baseline_snapshot_.has_value())) {
+        capture_memory_baseline();
+    }
+    bx += w_base + mbgap;
+    if (ui_.button("mem_diff", "Diff", bx, y, w_diff, 22.0f, memory_diff_mode_)) {
+        memory_diff_mode_ = !memory_diff_mode_;
+        if (memory_diff_mode_ && !memory_baseline_snapshot_.has_value()) {
+            capture_memory_baseline();
+        }
+    }
+    if (ui_.button("mem_close", "X", px + pw - 28.0f, y, 20.0f, 22.0f, false)) {
+        set_memory_visualizer_visible(false);
+    }
+    y += 26.0f;
+
+    const core::MemoryDebugSnapshot& snap = last_memory_snapshot_;
+    const std::string sum = std::format(
+        "CPU {} | RSS {}/{} | VRAM {}",
+        format_bytes_short(snap.cpu_total_live_bytes),
+        format_bytes_short(snap.process.rss_bytes),
+        format_bytes_short(snap.process.hwm_bytes),
+        format_bytes_short(snap.gpu_tracked_used_bytes));
+    if (y + 14.0f <= bottom_y) {
+        ui_.add_text(ix, y, fit_overlay_label(sum, iw), pack_rgba(165, 242, 198, 255), 1.0f);
+        y += 16.0f;
+    }
+
+    if (memory_diff_mode_) {
+        if (!memory_baseline_snapshot_.has_value()) {
+            if (y + 16.0f <= bottom_y) {
+                ui_.add_text(ix, y + 4.0f, fit_overlay_label("Click [Set Base] to record baseline.", iw),
+                             pack_rgba(175, 195, 220, 255), 1.0f);
+            }
+            ui_.end_panel();
+            return;
+        }
+        const core::MemoryDiffReport diff = last_memory_diff();
+        const std::string dhdr = std::format(
+            "Base F#{}->F#{} | dCPU {} dVRAM {} dRSS {}",
+            static_cast<unsigned long long>(diff.before_frame),
+            static_cast<unsigned long long>(diff.after_frame),
+            format_delta_bytes_short(diff.cpu_total_delta_bytes),
+            format_delta_bytes_short(diff.gpu_used_delta_bytes),
+            format_delta_bytes_short(diff.process_rss_delta_bytes));
+        if (y + 14.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label(dhdr, iw), pack_rgba(245, 222, 130, 255), 1.0f);
+            y += 15.0f;
+        }
+
+        const std::string leak_line = diff.suspected_leaks.empty()
+            ? std::string("Status: 0 growing tags (clean)")
+            : std::format("Growing ({}): {}", diff.suspected_leaks.size(), diff.suspected_leaks.front());
+        if (y + 14.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label(leak_line, iw),
+                         diff.suspected_leaks.empty() ? pack_rgba(120, 235, 155, 255) : pack_rgba(245, 120, 105, 255),
+                         1.0f);
+            y += 16.0f;
+        }
+
+        const float rem_diff = std::max(0.0f, bottom_y - y);
+        const float gpu_diff_reserve = (!diff.gpu_category_deltas.empty() && rem_diff >= 68.0f)
+            ? std::min(90.0f, rem_diff * 0.42f) : 0.0f;
+        const float cpu_diff_limit = bottom_y - gpu_diff_reserve;
+
+        if (y + 14.0f <= cpu_diff_limit) {
+            ui_.add_text(ix, y, fit_overlay_label("CPU Tag Deltas (Before -> After | Delta)", iw),
+                         pack_rgba(145, 215, 255, 255), 1.0f);
+            y += 14.0f;
+            for (const core::MemoryTagDelta& d : diff.cpu_tag_deltas) {
+                if (y + 13.0f > cpu_diff_limit) break;
+                const std::string row = std::format("{:<10.10s} {:>6s}->{:<6s} {:>8s}",
+                                                    d.name, format_bytes_short(d.before_bytes),
+                                                    format_bytes_short(d.after_bytes),
+                                                    format_delta_bytes_short(d.delta_bytes));
+                const uint32_t col = (d.delta_bytes > 0)
+                    ? pack_rgba(245, 135, 115, 255)
+                    : ((d.delta_bytes < 0) ? pack_rgba(130, 235, 165, 255) : pack_rgba(185, 200, 220, 255));
+                ui_.add_text(ix + 2.0f, y, fit_overlay_label(row, iw - 4.0f), col, 1.0f);
+                y += 13.0f;
+            }
+            y += 4.0f;
+        }
+
+        if (y + 26.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label("GPU Category Deltas", iw),
+                         pack_rgba(145, 215, 255, 255), 1.0f);
+            y += 14.0f;
+            for (const core::MemoryTagDelta& d : diff.gpu_category_deltas) {
+                if (y + 13.0f > bottom_y) break;
+                const std::string row = std::format("{:<12.12s} {:>6s}->{:<6s} {:>8s}",
+                                                    d.name, format_bytes_short(d.before_bytes),
+                                                    format_bytes_short(d.after_bytes),
+                                                    format_delta_bytes_short(d.delta_bytes));
+                const uint32_t col = (d.delta_bytes > 0)
+                    ? pack_rgba(245, 135, 115, 255)
+                    : ((d.delta_bytes < 0) ? pack_rgba(130, 235, 165, 255) : pack_rgba(185, 200, 220, 255));
+                ui_.add_text(ix + 2.0f, y, fit_overlay_label(row, iw - 4.0f), col, 1.0f);
+                y += 13.0f;
+            }
+        }
+        ui_.end_panel();
+        return;
+    }
+
+    // Overview Mode: adaptive row budgets so short/narrow viewports NEVER render blank sections or clipped lines
+    const float avail_ov = std::max(0.0f, bottom_y - y);
+    const size_t max_cpu_rows = (avail_ov >= 360.0f) ? 6u : ((avail_ov >= 240.0f) ? 4u : 2u);
+    const size_t max_cat_rows = (avail_ov >= 360.0f) ? 4u : ((avail_ov >= 240.0f) ? 3u : 2u);
+    const size_t max_slab_rows = (avail_ov >= 360.0f) ? 4u : ((avail_ov >= 240.0f) ? 3u : 2u);
+
+    // 1) CPU Subsystems Breakdown Bars
+    if (y + 14.0f <= bottom_y) {
+        ui_.add_text(ix, y, fit_overlay_label("CPU Subsystems (MemoryTracker)", iw),
+                     pack_rgba(245, 220, 125, 255), 1.0f);
+        y += 14.0f;
+
+        std::vector<core::CpuMemoryTagEntry> active_cpu = snap.cpu_tags;
+        std::sort(active_cpu.begin(), active_cpu.end(), [](const auto& a, const auto& b) {
+            if (a.current_bytes != b.current_bytes) return a.current_bytes > b.current_bytes;
+            return a.peak_bytes > b.peak_bytes;
+        });
+        const uint64_t cpu_denom = std::max<uint64_t>(1ULL, snap.cpu_total_live_bytes);
+        size_t cpu_rows = 0u;
+        for (const auto& t : active_cpu) {
+            if (cpu_rows >= max_cpu_rows || y + 14.0f > bottom_y) break;
+            if (t.current_bytes == 0ULL && t.peak_bytes == 0ULL) continue;
+            const float frac = std::clamp(static_cast<float>(t.current_bytes) / static_cast<float>(cpu_denom), 0.02f, 1.0f);
+            ui_.add_rect_filled(ix, y, iw, 12.0f, pack_rgba(12, 16, 24, 230));
+            ui_.add_rect_filled(ix, y, iw * frac, 12.0f, pack_rgba(52, 148, 118, 155));
+            const std::string row = (iw < 240.0f)
+                ? std::format("{:<8.8s} {:>6s} {:>3}%",
+                              t.name, format_bytes_short(t.current_bytes),
+                              static_cast<unsigned int>((t.current_bytes * 100ULL) / cpu_denom))
+                : std::format("{:<9.9s} {:>7s} (pk {:>6s}) {:>3}%",
+                              t.name, format_bytes_short(t.current_bytes),
+                              format_bytes_short(t.peak_bytes),
+                              static_cast<unsigned int>((t.current_bytes * 100ULL) / cpu_denom));
+            ui_.add_text(ix + 3.0f, y + 2.0f, fit_overlay_label(row, iw - 6.0f), pack_rgba(220, 240, 235, 255), 1.0f);
+            y += 14.0f;
+            ++cpu_rows;
+        }
+        y += 5.0f;
+    }
+
+    // 2) GPU VRAM Categories & Slab Utilization / Fragmentation Bars
+    if (y + 14.0f <= bottom_y) {
+        const std::string gpu_hdr = std::format(
+            "GPU VRAM ({} / {} | Frag {:.1f}%)",
+            format_bytes_short(snap.gpu_tracked_used_bytes),
+            format_bytes_short(snap.gpu_driver_budget_bytes > 0ULL
+                                   ? snap.gpu_driver_budget_bytes
+                                   : snap.gpu_tracked_allocated_bytes),
+            snap.gpu_overall_fragmentation_pct);
+        ui_.add_text(ix, y, fit_overlay_label(gpu_hdr, iw), pack_rgba(125, 222, 255, 255), 1.0f);
+        y += 14.0f;
+
+        const uint64_t gpu_denom = std::max<uint64_t>(1ULL, snap.gpu_tracked_used_bytes);
+        size_t cat_rows = 0u;
+        for (const auto& c : snap.gpu_categories) {
+            if (cat_rows >= max_cat_rows || y + 14.0f > bottom_y) break;
+            const float frac = std::clamp(static_cast<float>(c.current_bytes) / static_cast<float>(gpu_denom), 0.02f, 1.0f);
+            ui_.add_rect_filled(ix, y, iw, 12.0f, pack_rgba(12, 16, 24, 230));
+            ui_.add_rect_filled(ix, y, iw * frac, 12.0f, pack_rgba(52, 125, 205, 160));
+            const std::string row = (iw < 240.0f)
+                ? std::format("{:<10.10s} {:>6s} ({})",
+                              c.name, format_bytes_short(c.current_bytes),
+                              static_cast<unsigned long long>(c.allocation_count))
+                : std::format("{:<12.12s} {:>7s} ({} allocs)",
+                              c.name, format_bytes_short(c.current_bytes),
+                              static_cast<unsigned long long>(c.allocation_count));
+            ui_.add_text(ix + 3.0f, y + 2.0f, fit_overlay_label(row, iw - 6.0f), pack_rgba(215, 236, 255, 255), 1.0f);
+            y += 14.0f;
+            ++cat_rows;
+        }
+
+        size_t slab_rows = 0u;
+        for (const auto& s : snap.gpu_slabs) {
+            if (slab_rows >= max_slab_rows || y + 14.0f > bottom_y) break;
+            const float frac = std::clamp(static_cast<float>(s.utilization_pct * 0.01), 0.02f, 1.0f);
+            ui_.add_rect_filled(ix, y, iw, 12.0f, pack_rgba(14, 17, 25, 230));
+            const uint32_t scol = s.fragmentation_pct > 25.0
+                ? pack_rgba(215, 145, 52, 165)
+                : pack_rgba(78, 118, 195, 160);
+            ui_.add_rect_filled(ix, y, iw * frac, 12.0f, scol);
+            const std::string row = (iw < 240.0f)
+                ? std::format("S#{} {}/{} {:.0f}% f:{:.0f}%",
+                              s.slab_index,
+                              s.host_visible ? "HST" : "DEV",
+                              s.optimal_image ? "IMG" : "BUF",
+                              s.utilization_pct,
+                              s.fragmentation_pct)
+                : std::format("S#{} {}/{} {}/{} {:.0f}% f:{:.0f}%",
+                              s.slab_index,
+                              s.host_visible ? "HST" : "DEV",
+                              s.optimal_image ? "IMG" : "BUF",
+                              format_bytes_short(s.used_bytes),
+                              format_bytes_short(s.capacity_bytes),
+                              s.utilization_pct,
+                              s.fragmentation_pct);
+            ui_.add_text(ix + 3.0f, y + 2.0f, fit_overlay_label(row, iw - 6.0f), pack_rgba(205, 224, 245, 255), 1.0f);
+            y += 14.0f;
+            ++slab_rows;
+        }
+        y += 5.0f;
+    }
+
+    // 3) Asset Residency Budgets & Top Resident Assets
+    const auto& r = snap.residency;
+    if (y + 26.0f <= bottom_y) {
+        const std::string rhdr = std::format(
+            "Residency: {}({}p) C:{}/{} G:{}/{}",
+            r.resident_count, r.pinned_count,
+            format_bytes_short(r.cpu_used_bytes),
+            r.cpu_hard_budget_bytes > 0ULL ? format_bytes_short(r.cpu_hard_budget_bytes) : std::string("inf"),
+            format_bytes_short(r.gpu_used_bytes),
+            r.gpu_hard_budget_bytes > 0ULL ? format_bytes_short(r.gpu_hard_budget_bytes) : std::string("inf"));
+        ui_.add_text(ix, y, fit_overlay_label(rhdr, iw), pack_rgba(165, 232, 245, 255), 1.0f);
+        y += 14.0f;
+
+        for (size_t i = 0u; i < r.top_assets.size() && (y + 13.0f) <= bottom_y; ++i) {
+            const auto& a = r.top_assets[i];
+            std::string short_uri;
+            if (a.uri.empty()) {
+                short_uri = std::format("#{:x}", static_cast<unsigned long long>(a.asset_id));
+            } else if (a.uri.starts_with("proc://") || a.uri.starts_with("asset://") || a.uri.starts_with("tex://")) {
+                short_uri = a.uri;
+            } else {
+                const std::string fn = std::filesystem::path(a.uri).filename().string();
+                short_uri = fn.empty() ? a.uri : fn;
+            }
+            const std::string row = (iw < 240.0f)
+                ? std::format("{:<12.12s} C:{:<5s} G:{}",
+                              short_uri,
+                              format_bytes_short(a.cpu_bytes),
+                              format_bytes_short(a.gpu_bytes))
+                : std::format("{:<4.4s} {:<16.16s} C:{:<6s} G:{}",
+                              a.kind, short_uri,
+                              format_bytes_short(a.cpu_bytes),
+                              format_bytes_short(a.gpu_bytes));
+            ui_.add_text(ix + 2.0f, y, fit_overlay_label(row, iw - 4.0f), pack_rgba(188, 212, 232, 255), 1.0f);
+            y += 13.0f;
+        }
+        if (r.top_assets.empty() && (y + 13.0f) <= bottom_y) {
+            ui_.add_text(ix + 2.0f, y, fit_overlay_label("(No tracked streaming assets yet)", iw - 4.0f),
+                         pack_rgba(145, 160, 180, 255), 1.0f);
+        }
+    }
+
+    ui_.end_panel();
+}
+
 void EditorApp::build_conflict_banner_ui() {
     if (!has_sync_conflict() || is_in_play_mode()) {
         return;
@@ -4051,6 +4882,8 @@ void EditorApp::build_ui() {
     build_scheduler_dag_ui();
     build_entity_watch_ui();
     build_profiler_overlay_ui();
+    build_frame_debugger_ui();
+    build_memory_visualizer_ui();
     build_reimport_diff_ui();
     build_conflict_banner_ui();
 
@@ -4124,6 +4957,14 @@ void EditorApp::handle_shortcuts() {
     if (!ctrl && input.just_key_pressed(platform::scancode::kF4)) {
         cycle_debug_view_mode(shift ? -1 : 1);
         debug_toolbar_visible_ = true;
+        return;
+    }
+    if (!ctrl && input.just_key_pressed(platform::scancode::kF5)) {
+        set_frame_debugger_visible(!frame_debugger_visible_);
+        return;
+    }
+    if (!ctrl && input.just_key_pressed(platform::scancode::kF6)) {
+        set_memory_visualizer_visible(!memory_visualizer_visible_);
     }
 }
 
@@ -4314,6 +5155,19 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
     auto rres = runtime_.step_frame(dt);
     if (!rres) {
         return std::unexpected(rres.error());
+    }
+
+    if (frame_debug_capture_pending_) {
+        frame_debug_capture_pending_ = false;
+        (void)capture_debug_frame();
+    } else if (!frame_debug_preview_pending_att_.empty()) {
+        std::string pending_att = std::move(frame_debug_preview_pending_att_);
+        frame_debug_preview_pending_att_.clear();
+        (void)select_frame_debug_preview(pending_att);
+    }
+
+    if (memory_visualizer_visible_) {
+        refresh_memory_snapshot();
     }
 
     ++frame_count_;
@@ -4507,6 +5361,18 @@ void EditorApp::shutdown() noexcept {
     profiler_used_by_editor_ = false;
     profiler_overlay_visible_ = false;
     last_profiler_trace_path_.clear();
+    frame_debugger_visible_ = false;
+    frame_debug_capture_pending_ = false;
+    has_frame_capture_ = false;
+    frame_debugger_tab_ = 0u;
+    frame_debugger_selected_pass_ = 0u;
+    frame_debug_preview_attachment_ = "HDR";
+    frame_debug_preview_pending_att_.clear();
+    last_frame_capture_ = core::FrameDebugCapture{};
+    memory_visualizer_visible_ = false;
+    memory_diff_mode_ = false;
+    last_memory_snapshot_ = core::MemoryDebugSnapshot{};
+    memory_baseline_snapshot_.reset();
     material_editor_visible_ = false;
     material_graph_loaded_ = false;
     material_graph_ = scene::MaterialGraph{};

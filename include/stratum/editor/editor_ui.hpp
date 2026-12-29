@@ -77,6 +77,14 @@ public:
     void add_line(float x0, float y0, float x1, float y1, float thickness, uint32_t color);
     void add_text(float x, float y, std::string_view text, uint32_t color, float scale = 1.0f);
 
+    // Optional live RGBA8 preview image thumbnail (for Frame Debugger pass attachment inspection)
+    [[nodiscard]] Status set_preview_texture(const uint8_t* rgba8, uint32_t width, uint32_t height);
+    void clear_preview_texture() noexcept;
+    [[nodiscard]] bool has_preview_texture() const noexcept { return has_preview_tex_; }
+    [[nodiscard]] uint32_t preview_texture_width() const noexcept { return preview_tex_w_; }
+    [[nodiscard]] uint32_t preview_texture_height() const noexcept { return preview_tex_h_; }
+    void add_preview_image(float x, float y, float w, float h, uint32_t tint = 0xFFFFFFFFu);
+
     void push_clip_rect(float x, float y, float w, float h);
     void pop_clip_rect();
 
@@ -186,7 +194,12 @@ private:
     VkFormat pipeline_color_format_ = VK_FORMAT_UNDEFINED;
 
     rhi::GpuImage font_atlas_{};
+    rhi::GpuImage preview_tex_{};
     VkSampler font_sampler_ = VK_NULL_HANDLE;
+    VkSampler preview_sampler_ = VK_NULL_HANDLE;
+    bool has_preview_tex_ = false;
+    uint32_t preview_tex_w_ = 0u;
+    uint32_t preview_tex_h_ = 0u;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout_ = VK_NULL_HANDLE;
     VkDescriptorSet desc_set_ = VK_NULL_HANDLE;

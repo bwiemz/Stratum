@@ -194,9 +194,66 @@ void GpuAllocator::shutdown() noexcept {
     used_bytes_ = 0;
     peak_used_bytes_ = 0;
     allocated_bytes_ = 0;
+    for (auto& cc : category_counters_) {
+        cc = CategoryCounter{};
+    }
+    category_stack_.clear();
     vk_ = nullptr;
     physical_device_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
+}
+
+void GpuAllocator::push_default_category(core::GpuMemoryCategory category) noexcept {
+    if (category != core::GpuMemoryCategory::Count) {
+        try {
+            category_stack_.push_back(category);
+        } catch (...) {
+        }
+    }
+}
+
+void GpuAllocator::pop_default_category() noexcept {
+    if (!category_stack_.empty()) {
+        category_stack_.pop_back();
+    }
+}
+
+core::GpuMemoryCategory GpuAllocator::active_default_category() const noexcept {
+    return category_stack_.empty() ? core::GpuMemoryCategory::Count : category_stack_.back();
+}
+
+void GpuAllocator::record_category_alloc(core::GpuMemoryCategory cat, uint64_t bytes) noexcept {
+    const size_t idx = static_cast<size_t>(cat);
+    if (idx >= static_cast<size_t>(core::GpuMemoryCategory::Count)) {
+        return;
+    }
+    CategoryCounter& cc = category_counters_[idx];
+    cc.current_bytes += bytes;
+    cc.peak_bytes = std::max(cc.peak_bytes, cc.current_bytes);
+    ++cc.allocation_count;
+}
+
+void GpuAllocator::record_category_free(core::GpuMemoryCategory cat, uint64_t bytes) noexcept {
+    const size_t idx = static_cast<size_t>(cat);
+    if (idx >= static_cast<size_t>(core::GpuMemoryCategory::Count)) {
+        return;
+    }
+    CategoryCounter& cc = category_counters_[idx];
+    cc.current_bytes = (cc.current_bytes >= bytes) ? (cc.current_bytes - bytes) : 0ULL;
+    if (cc.allocation_count > 0ULL) {
+        --cc.allocation_count;
+    }
+}
+
+core::GpuMemoryCategory GpuAllocator::resolve_category(core::GpuMemoryCategory explicit_cat,
+                                                       core::GpuMemoryCategory fallback_cat) const noexcept {
+    if (explicit_cat != core::GpuMemoryCategory::Count) {
+        return explicit_cat;
+    }
+    if (!category_stack_.empty()) {
+        return category_stack_.back();
+    }
+    return fallback_cat != core::GpuMemoryCategory::Count ? fallback_cat : core::GpuMemoryCategory::Misc;
 }
 
 Result<uint32_t> GpuAllocator::find_memory_type(uint32_t type_bits,
@@ -227,7 +284,8 @@ Result<uint32_t> GpuAllocator::find_memory_type(uint32_t type_bits,
 Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
                                           VkMemoryPropertyFlags required_flags,
                                           VkMemoryPropertyFlags preferred_flags,
-                                          bool is_optimal_image) {
+                                          bool is_optimal_image,
+                                          core::GpuMemoryCategory category) {
     if (!vk_ || !device_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuAllocator not initialized"));
     }
@@ -239,6 +297,9 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     const uint32_t mem_type = *type_res;
     const VkDeviceSize align = std::max<VkDeviceSize>(reqs.alignment, 16ULL);
     const VkDeviceSize alloc_size = std::max<VkDeviceSize>(reqs.size, 1ULL);
+    const core::GpuMemoryCategory resolved_cat = resolve_category(
+        category,
+        is_optimal_image ? core::GpuMemoryCategory::Textures : core::GpuMemoryCategory::Misc);
 
     // Search existing slabs of matching memory type & resource tiling class.
     // Linear buffers (including RT acceleration structures) and VK_IMAGE_TILING_OPTIMAL images
@@ -271,6 +332,7 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
 
                 used_bytes_ += alloc_size;
                 peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes_);
+                record_category_alloc(resolved_cat, alloc_size);
 
                 GpuAllocation out{};
                 out.memory = slab.memory;
@@ -278,6 +340,7 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
                 out.size = alloc_size;
                 out.memory_type_index = mem_type;
                 out.slab_index = si;
+                out.category = resolved_cat;
                 if (slab.mapped) {
                     out.mapped = static_cast<uint8_t*>(slab.mapped) + aligned_off;
                 }
@@ -298,8 +361,10 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     const VkDeviceSize new_slab_size = std::max<VkDeviceSize>(
         target_slab, stratum::align_up(alloc_size, 4096ULL));
 
+    // Slab backing memory is tracked via sub-allocations, not as a raw RenderGraph allocation.
     auto raw_res = alloc_raw(new_slab_size, mem_type,
-                             (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0);
+                             (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0,
+                             core::GpuMemoryCategory::Count);
     if (!raw_res) {
         return std::unexpected(raw_res.error());
     }
@@ -323,6 +388,7 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     // alloc_raw already added new_slab_size to allocated_bytes_
     used_bytes_ += alloc_size;
     peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes_);
+    record_category_alloc(resolved_cat, alloc_size);
 
     GpuAllocation out{};
     out.memory = slabs_[si].memory;
@@ -331,6 +397,7 @@ Result<GpuAllocation> GpuAllocator::alloc(const VkMemoryRequirements& reqs,
     out.memory_type_index = mem_type;
     out.slab_index = si;
     out.mapped = slabs_[si].mapped;
+    out.category = resolved_cat;
     return out;
 }
 
@@ -348,6 +415,7 @@ void GpuAllocator::free(const GpuAllocation& alloc) noexcept {
     } else {
         used_bytes_ = 0;
     }
+    record_category_free(alloc.category, alloc.size);
 
     // Insert free range sorted by offset and coalesce neighbors
     FreeRange freed{alloc.offset, alloc.size};
@@ -369,7 +437,8 @@ void GpuAllocator::free(const GpuAllocation& alloc) noexcept {
 
 Result<GpuAllocation> GpuAllocator::alloc_raw(VkDeviceSize size,
                                               uint32_t memory_type_index,
-                                              bool map_memory) {
+                                              bool map_memory,
+                                              core::GpuMemoryCategory category) {
     if (!vk_ || !device_ || size == 0) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid alloc_raw call"));
     }
@@ -402,6 +471,11 @@ Result<GpuAllocation> GpuAllocator::alloc_raw(VkDeviceSize size,
     }
 
     allocated_bytes_ += size;
+    if (category != core::GpuMemoryCategory::Count) {
+        used_bytes_ += size;
+        peak_used_bytes_ = std::max(peak_used_bytes_, used_bytes_);
+        record_category_alloc(category, size);
+    }
 
     GpuAllocation out{};
     out.memory = mem;
@@ -410,6 +484,7 @@ Result<GpuAllocation> GpuAllocator::alloc_raw(VkDeviceSize size,
     out.memory_type_index = memory_type_index;
     out.slab_index = UINT32_MAX;
     out.mapped = mapped;
+    out.category = category;
     return out;
 }
 
@@ -426,6 +501,95 @@ void GpuAllocator::free_raw(const GpuAllocation& alloc) noexcept {
     } else {
         allocated_bytes_ = 0;
     }
+    if (alloc.category != core::GpuMemoryCategory::Count) {
+        if (used_bytes_ >= alloc.size) {
+            used_bytes_ -= alloc.size;
+        } else {
+            used_bytes_ = 0;
+        }
+        record_category_free(alloc.category, alloc.size);
+    }
+}
+
+std::vector<core::GpuSlabDebugInfo> GpuAllocator::slab_snapshots() const {
+    std::vector<core::GpuSlabDebugInfo> out;
+    out.reserve(slabs_.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(slabs_.size()); ++i) {
+        const Slab& s = slabs_[i];
+        uint64_t free_bytes = 0ULL;
+        uint64_t largest_free = 0ULL;
+        for (const FreeRange& fr : s.free_ranges) {
+            free_bytes += fr.size;
+            largest_free = std::max<uint64_t>(largest_free, fr.size);
+        }
+        const uint64_t used_b = (s.size > free_bytes) ? (s.size - free_bytes) : 0ULL;
+        const double util_pct = (s.size > 0ULL)
+            ? (static_cast<double>(used_b) * 100.0 / static_cast<double>(s.size))
+            : 0.0;
+        const double frag_pct = (free_bytes > 0ULL)
+            ? ((1.0 - static_cast<double>(largest_free) / static_cast<double>(free_bytes)) * 100.0)
+            : 0.0;
+
+        out.push_back(core::GpuSlabDebugInfo{
+            i,
+            s.memory_type_index,
+            s.heap_index,
+            s.host_visible,
+            s.optimal_image,
+            s.size,
+            used_b,
+            free_bytes,
+            largest_free,
+            static_cast<uint32_t>(s.free_ranges.size()),
+            util_pct,
+            frag_pct
+        });
+    }
+    return out;
+}
+
+std::vector<core::GpuMemoryCategoryStats> GpuAllocator::category_snapshots() const {
+    constexpr size_t kCount = static_cast<size_t>(core::GpuMemoryCategory::Count);
+    std::vector<core::GpuMemoryCategoryStats> out;
+    out.reserve(kCount);
+    for (size_t i = 0u; i < kCount; ++i) {
+        const auto cat = static_cast<core::GpuMemoryCategory>(i);
+        const CategoryCounter& cc = category_counters_[i];
+        if (cc.current_bytes == 0ULL && cc.peak_bytes == 0ULL && cc.allocation_count == 0ULL) {
+            continue;
+        }
+        out.push_back(core::GpuMemoryCategoryStats{
+            cat,
+            core::gpu_memory_category_name(cat),
+            cc.current_bytes,
+            cc.peak_bytes,
+            cc.allocation_count
+        });
+    }
+    std::sort(out.begin(), out.end(), [](const core::GpuMemoryCategoryStats& a,
+                                         const core::GpuMemoryCategoryStats& b) {
+        if (a.current_bytes != b.current_bytes) return a.current_bytes > b.current_bytes;
+        return a.name < b.name;
+    });
+    return out;
+}
+
+double GpuAllocator::overall_fragmentation_pct() const noexcept {
+    uint64_t total_free = 0ULL;
+    uint64_t sum_largest_free = 0ULL;
+    for (const Slab& s : slabs_) {
+        uint64_t largest = 0ULL;
+        for (const FreeRange& fr : s.free_ranges) {
+            total_free += fr.size;
+            largest = std::max<uint64_t>(largest, fr.size);
+        }
+        sum_largest_free += largest;
+    }
+    if (total_free == 0ULL) {
+        return 0.0;
+    }
+    return std::clamp((1.0 - static_cast<double>(sum_largest_free) / static_cast<double>(total_free)) * 100.0,
+                      0.0, 100.0);
 }
 
 VramStats GpuAllocator::query_vram_stats() const {
@@ -580,10 +744,10 @@ std::string VkContext::last_validation_error() const {
 
 ValidationReport VkContext::validation_report() const {
     ValidationReport rep{};
-    rep.validation_enabled = validation_enabled_;
-    rep.sync_validation_enabled = sync_validation_enabled_;
-    rep.best_practices_enabled = best_practices_enabled_;
-    rep.gpu_assisted_enabled = gpu_assisted_enabled_;
+    rep.validation_enabled = validation_enabled_ || report_validation_enabled_;
+    rep.sync_validation_enabled = sync_validation_enabled_ || report_sync_validation_enabled_;
+    rep.best_practices_enabled = best_practices_enabled_ || report_best_practices_enabled_;
+    rep.gpu_assisted_enabled = gpu_assisted_enabled_ || report_gpu_assisted_enabled_;
     rep.error_count = validation_error_count();
     rep.sync_error_count = validation_sync_error_count();
     rep.warning_count = validation_warning_count();
@@ -660,6 +824,10 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     sync_validation_enabled_ = false;
     best_practices_enabled_ = false;
     gpu_assisted_enabled_ = false;
+    report_validation_enabled_ = false;
+    report_sync_validation_enabled_ = false;
+    report_best_practices_enabled_ = false;
+    report_gpu_assisted_enabled_ = false;
     has_swapchain_colorspace_ = false;
     instance_has_swapchain_colorspace_ = false;
     max_validation_messages_ = config_.max_validation_messages;
@@ -930,6 +1098,11 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     if (auto st = vk_.load_instance(instance_, config_.enable_surface); !st) {
         return st;
     }
+
+    report_validation_enabled_ = validation_enabled_;
+    report_sync_validation_enabled_ = sync_validation_enabled_;
+    report_best_practices_enabled_ = best_practices_enabled_;
+    report_gpu_assisted_enabled_ = gpu_assisted_enabled_;
 
     if (enable_debug_utils) {
         if (!vk_.create_debug_utils_messenger_ext) {
@@ -1922,15 +2095,17 @@ bool VkContext::has_device_extension(std::string_view name) const noexcept {
 Result<GpuBuffer> VkContext::create_buffer(VkDeviceSize size,
                                            VkBufferUsageFlags usage,
                                            VkMemoryPropertyFlags required_mem_flags,
-                                           VkMemoryPropertyFlags preferred_mem_flags) {
-    return create_buffer_aligned(size, usage, required_mem_flags, preferred_mem_flags, 16ULL);
+                                           VkMemoryPropertyFlags preferred_mem_flags,
+                                           core::GpuMemoryCategory category) {
+    return create_buffer_aligned(size, usage, required_mem_flags, preferred_mem_flags, 16ULL, category);
 }
 
 Result<GpuBuffer> VkContext::create_buffer_aligned(VkDeviceSize size,
                                                    VkBufferUsageFlags usage,
                                                    VkMemoryPropertyFlags required_mem_flags,
                                                    VkMemoryPropertyFlags preferred_mem_flags,
-                                                   VkDeviceSize min_alignment) {
+                                                   VkDeviceSize min_alignment,
+                                                   core::GpuMemoryCategory category) {
     if (!device_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "VkContext not initialized"));
     }
@@ -1952,7 +2127,27 @@ Result<GpuBuffer> VkContext::create_buffer_aligned(VkDeviceSize size,
     vk_.get_buffer_memory_requirements(device_, buffer, &reqs);
     reqs.alignment = std::max<VkDeviceSize>(reqs.alignment, std::max<VkDeviceSize>(min_alignment, 16ULL));
 
-    auto alloc_res = allocator_.alloc(reqs, required_mem_flags, preferred_mem_flags);
+    core::GpuMemoryCategory inferred = category;
+    if (inferred == core::GpuMemoryCategory::Count &&
+        allocator_.active_default_category() == core::GpuMemoryCategory::Count) {
+        if ((usage & (VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                      VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR)) != 0u) {
+            inferred = core::GpuMemoryCategory::RayTracing;
+        } else if ((usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) != 0u) {
+            inferred = core::GpuMemoryCategory::Meshes;
+        } else if ((required_mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u &&
+                   (usage & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) != 0u &&
+                   (usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) == 0u) {
+            inferred = core::GpuMemoryCategory::Staging;
+        } else if ((usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0u) {
+            inferred = core::GpuMemoryCategory::Lighting;
+        } else {
+            inferred = core::GpuMemoryCategory::RenderGraph;
+        }
+    }
+
+    auto alloc_res = allocator_.alloc(reqs, required_mem_flags, preferred_mem_flags, false, inferred);
     if (!alloc_res) {
         vk_.destroy_buffer(device_, buffer, nullptr);
         return std::unexpected(alloc_res.error());
@@ -1997,8 +2192,9 @@ Result<GpuImage> VkContext::create_image(uint32_t width,
                                          VkFormat format,
                                          VkImageUsageFlags usage,
                                          VkImageAspectFlags aspect,
-                                         VkMemoryPropertyFlags mem_flags) {
-    return create_image_ex(width, height, 1, 1, format, usage, aspect, VK_IMAGE_VIEW_TYPE_2D, mem_flags);
+                                         VkMemoryPropertyFlags mem_flags,
+                                         core::GpuMemoryCategory category) {
+    return create_image_ex(width, height, 1, 1, format, usage, aspect, VK_IMAGE_VIEW_TYPE_2D, mem_flags, 1, 0, category);
 }
 
 Result<GpuImage> VkContext::create_image_ex(uint32_t width,
@@ -2011,7 +2207,8 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
                                             VkImageViewType view_type,
                                             VkMemoryPropertyFlags mem_flags,
                                             uint32_t array_layers,
-                                            VkImageCreateFlags create_flags) {
+                                            VkImageCreateFlags create_flags,
+                                            core::GpuMemoryCategory category) {
     if (!device_ || width == 0 || height == 0 || depth == 0) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid create_image_ex arguments"));
     }
@@ -2045,7 +2242,19 @@ Result<GpuImage> VkContext::create_image_ex(uint32_t width,
     VkMemoryRequirements reqs{};
     vk_.get_image_memory_requirements(device_, image, &reqs);
 
-    auto alloc_res = allocator_.alloc(reqs, mem_flags, mem_flags, /*is_optimal_image=*/true);
+    core::GpuMemoryCategory inferred = category;
+    if (inferred == core::GpuMemoryCategory::Count &&
+        allocator_.active_default_category() == core::GpuMemoryCategory::Count) {
+        if ((usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_STORAGE_BIT)) != 0u) {
+            inferred = core::GpuMemoryCategory::RenderGraph;
+        } else {
+            inferred = core::GpuMemoryCategory::Textures;
+        }
+    }
+
+    auto alloc_res = allocator_.alloc(reqs, mem_flags, mem_flags, /*is_optimal_image=*/true, inferred);
     if (!alloc_res) {
         vk_.destroy_image(device_, image, nullptr);
         return std::unexpected(alloc_res.error());

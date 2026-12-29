@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stratum/core/frame_debugger.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -271,6 +273,7 @@ public:
     [[nodiscard]] std::optional<AssetSourceDesc> source_desc(uint64_t id, AssetKind kind) const;
     [[nodiscard]] std::vector<ResidencyRecord> all_records() const;
     [[nodiscard]] ResidencyStats stats() const noexcept;
+    [[nodiscard]] core::ResidencyMemoryDebugInfo debug_memory_info(size_t max_top_assets = 32u) const;
 
     void clear() noexcept;
 

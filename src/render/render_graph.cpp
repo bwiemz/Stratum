@@ -1,7 +1,9 @@
 #include "stratum/render/render_graph.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/core/profiler.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <queue>
 #include <unordered_set>
 
@@ -189,6 +191,7 @@ void RenderGraph::reset(rhi::VkContext* ctx) noexcept {
     buffers_.clear();
     passes_.clear();
     compiled_order_.clear();
+    compiled_pass_deps_.clear();
     bound_ctx_ = ctx;
     unaliased_bytes_ = 0;
     aliased_bytes_ = 0;
@@ -312,6 +315,7 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
     release_transient_vk_resources(ctx ? ctx : bound_ctx_);
     bound_ctx_ = ctx;
     compiled_order_.clear();
+    compiled_pass_deps_.clear();
     unaliased_bytes_ = 0;
     aliased_bytes_ = 0;
 
@@ -459,6 +463,24 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
     if (compiled_order_.size() != live_count) {
         return std::unexpected(make_error(ErrorCode::ValidationError,
                                           "Cycle detected in RenderGraph pass DAG"));
+    }
+
+    // Record compiled execution-index dependency edges for O(1) frame debugger inspection
+    std::vector<uint32_t> decl_to_exec(n_passes, UINT32_MAX);
+    for (uint32_t exec_idx = 0u; exec_idx < compiled_order_.size(); ++exec_idx) {
+        decl_to_exec[compiled_order_[exec_idx]] = exec_idx;
+    }
+    compiled_pass_deps_.assign(compiled_order_.size(), {});
+    for (uint32_t exec_idx = 0u; exec_idx < compiled_order_.size(); ++exec_idx) {
+        const uint32_t decl_idx = compiled_order_[exec_idx];
+        auto& deps = compiled_pass_deps_[exec_idx];
+        for (uint32_t prev_decl : rev_adj[decl_idx]) {
+            if (prev_decl < n_passes && decl_to_exec[prev_decl] != UINT32_MAX) {
+                deps.push_back(decl_to_exec[prev_decl]);
+            }
+        }
+        std::sort(deps.begin(), deps.end());
+        deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
     }
 
     // Compute exact resource lifetimes [first_pass, last_pass] in compiled execution order
@@ -629,7 +651,8 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
                 release_transient_vk_resources(ctx);
                 return std::unexpected(mem_type.error());
             }
-            auto heap_res = ctx->allocator().alloc_raw(img_heap_size, *mem_type, false);
+            auto heap_res = ctx->allocator().alloc_raw(img_heap_size, *mem_type, false,
+                                                       core::GpuMemoryCategory::RenderGraph);
             if (!heap_res) {
                 release_transient_vk_resources(ctx);
                 return std::unexpected(heap_res.error());
@@ -672,7 +695,8 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
                 release_transient_vk_resources(ctx);
                 return std::unexpected(mem_type.error());
             }
-            auto heap_res = ctx->allocator().alloc_raw(buf_heap_size, *mem_type, false);
+            auto heap_res = ctx->allocator().alloc_raw(buf_heap_size, *mem_type, false,
+                                                       core::GpuMemoryCategory::RenderGraph);
             if (!heap_res) {
                 release_transient_vk_resources(ctx);
                 return std::unexpected(heap_res.error());
@@ -753,15 +777,328 @@ void RenderGraph::usage_to_sync2(RGPassType pass_type,
     }
 }
 
-void RenderGraph::execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk) {
+const char* RenderGraph::pass_type_name(RGPassType type) noexcept {
+    switch (type) {
+        case RGPassType::Compute:    return "Compute";
+        case RGPassType::Graphics:   return "Graphics";
+        case RGPassType::Transfer:   return "Transfer";
+        case RGPassType::RayTracing: return "RayTracing";
+    }
+    return "Compute";
+}
+
+std::string RenderGraph::vk_format_name(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UNORM:               return "R8_UNORM";
+        case VK_FORMAT_R8G8_UNORM:             return "R8G8_UNORM";
+        case VK_FORMAT_R8G8B8A8_UNORM:         return "R8G8B8A8_UNORM";
+        case VK_FORMAT_R8G8B8A8_SRGB:          return "R8G8B8A8_SRGB";
+        case VK_FORMAT_B8G8R8A8_UNORM:         return "B8G8R8A8_UNORM";
+        case VK_FORMAT_B8G8R8A8_SRGB:          return "B8G8R8A8_SRGB";
+        case VK_FORMAT_R16_SFLOAT:             return "R16_SFLOAT";
+        case VK_FORMAT_R16G16_SFLOAT:          return "R16G16_SFLOAT";
+        case VK_FORMAT_R16G16B16A16_SFLOAT:    return "R16G16B16A16_SFLOAT";
+        case VK_FORMAT_R32_UINT:               return "R32_UINT";
+        case VK_FORMAT_R32_SFLOAT:             return "R32_SFLOAT";
+        case VK_FORMAT_R32G32B32A32_SFLOAT:    return "R32G32B32A32_SFLOAT";
+        case VK_FORMAT_D32_SFLOAT:             return "D32_SFLOAT";
+        case VK_FORMAT_D24_UNORM_S8_UINT:      return "D24_UNORM_S8_UINT";
+        default: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "VK_FORMAT_%d", static_cast<int>(format));
+            return std::string(buf);
+        }
+    }
+}
+
+std::string RenderGraph::vk_layout_name(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:                  return "UNDEFINED";
+        case VK_IMAGE_LAYOUT_GENERAL:                    return "GENERAL";
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:   return "COLOR_ATTACHMENT";
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:   return "DEPTH_ATTACHMENT";
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:   return "SHADER_READ_ONLY";
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:       return "TRANSFER_SRC";
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:       return "TRANSFER_DST";
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:            return "PRESENT_SRC";
+        default: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "LAYOUT_%d", static_cast<int>(layout));
+            return std::string(buf);
+        }
+    }
+}
+
+std::string RenderGraph::vk_stage2_name(VkPipelineStageFlags2 stage) {
+    if (stage == 0ULL) return "NONE";
+    std::string out;
+    auto add = [&](VkPipelineStageFlags2 bit, const char* lbl) {
+        if ((stage & bit) != 0ULL) {
+            if (!out.empty()) out += "|";
+            out += lbl;
+        }
+    };
+    add(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, "TOP_OF_PIPE");
+    add(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, "DRAW_INDIRECT");
+    add(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, "VERTEX_SHADER");
+    add(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, "FRAGMENT_SHADER");
+    add(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, "EARLY_FRAG_TESTS");
+    add(VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, "LATE_FRAG_TESTS");
+    add(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, "COLOR_ATTACHMENT_OUT");
+    add(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, "COMPUTE_SHADER");
+    add(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, "ALL_TRANSFER");
+    add(VK_PIPELINE_STAGE_2_COPY_BIT, "COPY");
+    add(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, "ALL_GRAPHICS");
+    add(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, "RAY_TRACING_SHADER");
+    add(VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, "BOTTOM_OF_PIPE");
+    if (out.empty()) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "STAGE_0x%llx", static_cast<unsigned long long>(stage));
+        out = buf;
+    }
+    return out;
+}
+
+std::string RenderGraph::vk_access2_name(VkAccessFlags2 access) {
+    if (access == 0ULL) return "NONE";
+    std::string out;
+    auto add = [&](VkAccessFlags2 bit, const char* lbl) {
+        if ((access & bit) != 0ULL) {
+            if (!out.empty()) out += "|";
+            out += lbl;
+        }
+    };
+    add(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, "INDIRECT_READ");
+    add(VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, "SAMPLED_READ");
+    add(VK_ACCESS_2_SHADER_STORAGE_READ_BIT, "STORAGE_READ");
+    add(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, "STORAGE_WRITE");
+    add(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, "COLOR_READ");
+    add(VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, "COLOR_WRITE");
+    add(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, "DEPTH_READ");
+    add(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, "DEPTH_WRITE");
+    add(VK_ACCESS_2_TRANSFER_READ_BIT, "TRANSFER_READ");
+    add(VK_ACCESS_2_TRANSFER_WRITE_BIT, "TRANSFER_WRITE");
+    add(VK_ACCESS_2_HOST_WRITE_BIT, "HOST_WRITE");
+    if (out.empty()) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "ACCESS_0x%llx", static_cast<unsigned long long>(access));
+        out = buf;
+    }
+    return out;
+}
+
+void RenderGraph::inspect_capture(core::FrameDebugCapture& out,
+                                  bool include_culled,
+                                  bool simulate_barriers) const {
+    out.passes.clear();
+    out.resources.clear();
+    out.total_unaliased_bytes = unaliased_bytes_;
+    out.total_aliased_bytes = aliased_bytes_;
+    out.alias_savings_bytes = alias_savings_bytes();
+    out.total_barrier_batches = last_barrier_batches_;
+
+    // Optional simulated layout/stage tracking for virtual CPU-only graphs
+    struct SimImg {
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2 access = VK_ACCESS_2_NONE;
+    };
+    struct SimBuf {
+        VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2 access = VK_ACCESS_2_NONE;
+    };
+    std::vector<SimImg> sim_imgs;
+    std::vector<SimBuf> sim_bufs;
+    uint32_t sim_batches = 0u;
+    if (simulate_barriers) {
+        sim_imgs.resize(images_.size());
+        for (size_t i = 0u; i < images_.size(); ++i) {
+            sim_imgs[i].layout = images_[i].desc.initial_layout;
+        }
+        sim_bufs.resize(buffers_.size());
+    }
+
+    auto fill_pass_io = [&](const PassNode& node, core::FrameDebugPass& dst) {
+        std::unordered_set<std::string> seen_reads;
+        std::unordered_set<std::string> seen_writes;
+        for (const ResourceAccess& acc : node.accesses) {
+            const std::string& rname = acc.is_image
+                ? images_[acc.resource_index].desc.name
+                : buffers_[acc.resource_index].desc.name;
+            if (acc.is_write) {
+                if (seen_writes.insert(rname).second) dst.writes.push_back(rname);
+            } else {
+                if (seen_reads.insert(rname).second) dst.reads.push_back(rname);
+            }
+        }
+    };
+
+    out.passes.reserve(include_culled ? passes_.size() : compiled_order_.size());
+    for (uint32_t exec_idx = 0u; exec_idx < static_cast<uint32_t>(compiled_order_.size()); ++exec_idx) {
+        const uint32_t decl_idx = compiled_order_[exec_idx];
+        const PassNode& node = passes_[decl_idx];
+
+        core::FrameDebugPass p{};
+        p.pass_index = exec_idx;
+        p.declaration_index = decl_idx;
+        p.name = node.name;
+        p.stage = pass_type_name(node.type);
+        p.culled = false;
+        if (exec_idx < compiled_pass_deps_.size()) {
+            p.depends_on = compiled_pass_deps_[exec_idx];
+        }
+        fill_pass_io(node, p);
+
+        if (simulate_barriers) {
+            for (const ResourceAccess& acc : node.accesses) {
+                VkPipelineStageFlags2 dst_stage = 0;
+                VkAccessFlags2 dst_access = 0;
+                VkImageLayout dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                usage_to_sync2(node.type, acc.usage, dst_stage, dst_access, dst_layout);
+                if (acc.is_image) {
+                    SimImg& si = sim_imgs[acc.resource_index];
+                    const bool needs_barrier =
+                        (si.layout != dst_layout) ||
+                        ((si.access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_TRANSFER_WRITE_BIT)) != 0) ||
+                        acc.is_write;
+                    if (needs_barrier) {
+                        const VkPipelineStageFlags2 src_st = (si.stage == 0ULL)
+                            ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : si.stage;
+                        p.barriers.push_back(core::FrameDebugBarrier{
+                            images_[acc.resource_index].desc.name,
+                            true,
+                            vk_layout_name(si.layout),
+                            vk_layout_name(dst_layout),
+                            vk_stage2_name(src_st),
+                            vk_stage2_name(dst_stage),
+                            vk_access2_name(si.access),
+                            vk_access2_name(dst_access)
+                        });
+                    }
+                    si.layout = dst_layout;
+                    si.stage = dst_stage;
+                    si.access = dst_access;
+                } else {
+                    SimBuf& sb = sim_bufs[acc.resource_index];
+                    const bool prev_write = (sb.access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                                          VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                                          VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
+                    if (prev_write || (acc.is_write && sb.stage != VK_PIPELINE_STAGE_2_NONE)) {
+                        const VkPipelineStageFlags2 src_st = (sb.stage == 0ULL)
+                            ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : sb.stage;
+                        p.barriers.push_back(core::FrameDebugBarrier{
+                            buffers_[acc.resource_index].desc.name,
+                            false,
+                            "BUFFER",
+                            "BUFFER",
+                            vk_stage2_name(src_st),
+                            vk_stage2_name(dst_stage),
+                            vk_access2_name(sb.access),
+                            vk_access2_name(dst_access)
+                        });
+                    }
+                    sb.stage = dst_stage;
+                    sb.access = dst_access;
+                }
+            }
+            if (!p.barriers.empty()) {
+                ++sim_batches;
+            }
+        }
+
+        out.passes.push_back(std::move(p));
+    }
+
+    if (simulate_barriers) {
+        out.total_barrier_batches = sim_batches;
+    }
+
+    if (include_culled) {
+        uint32_t next_idx = static_cast<uint32_t>(compiled_order_.size());
+        for (uint32_t decl_idx = 0u; decl_idx < static_cast<uint32_t>(passes_.size()); ++decl_idx) {
+            const PassNode& node = passes_[decl_idx];
+            if (!node.culled) continue;
+            core::FrameDebugPass p{};
+            p.pass_index = next_idx++;
+            p.declaration_index = decl_idx;
+            p.name = node.name;
+            p.stage = pass_type_name(node.type);
+            p.culled = true;
+            fill_pass_io(node, p);
+            out.passes.push_back(std::move(p));
+        }
+    }
+
+    out.resources.reserve(images_.size() + buffers_.size());
+    for (const ImageResource& img : images_) {
+        uint64_t sz = img.mem_size;
+        if (sz == 0ULL) {
+            const uint64_t base_bytes = static_cast<uint64_t>(img.desc.width) *
+                                        img.desc.height *
+                                        std::max<uint32_t>(1u, img.desc.depth) *
+                                        std::max<uint32_t>(1u, img.desc.array_layers) *
+                                        estimate_format_bpp(img.desc.format);
+            sz = (img.desc.mip_levels > 1u) ? ((base_bytes * 4ULL) / 3ULL) : base_bytes;
+        }
+        out.resources.push_back(core::FrameDebugResource{
+            img.desc.name,
+            true,
+            vk_format_name(img.desc.format),
+            img.desc.width,
+            img.desc.height,
+            img.desc.depth,
+            img.desc.mip_levels,
+            img.desc.array_layers,
+            img.desc.transient,
+            img.lifetime.alive,
+            img.is_output,
+            img.lifetime.alive ? img.lifetime.first_pass : 0u,
+            img.lifetime.alive ? img.lifetime.last_pass : 0u,
+            sz,
+            img.aliased_offset
+        });
+    }
+    for (const BufferResource& buf : buffers_) {
+        const uint64_t sz = (buf.mem_size > 0ULL) ? buf.mem_size : static_cast<uint64_t>(buf.desc.size);
+        out.resources.push_back(core::FrameDebugResource{
+            buf.desc.name,
+            false,
+            "BUFFER",
+            static_cast<uint32_t>(std::min<uint64_t>(sz, UINT32_MAX)),
+            1u,
+            1u,
+            1u,
+            1u,
+            buf.desc.transient,
+            buf.lifetime.alive,
+            buf.is_output,
+            buf.lifetime.alive ? buf.lifetime.first_pass : 0u,
+            buf.lifetime.alive ? buf.lifetime.last_pass : 0u,
+            sz,
+            buf.aliased_offset
+        });
+    }
+}
+
+void RenderGraph::execute(VkCommandBuffer cmd,
+                          const rhi::VkDispatchTable& vk,
+                          IRenderGraphObserver* observer) {
     last_barrier_batches_ = 0;
     std::vector<VkImageMemoryBarrier2> img_barriers;
     std::vector<VkBufferMemoryBarrier2> buf_barriers;
+    std::vector<core::FrameDebugBarrier> observed_barriers;
 
-    for (uint32_t pass_idx : compiled_order_) {
+    for (uint32_t exec_idx = 0u; exec_idx < static_cast<uint32_t>(compiled_order_.size()); ++exec_idx) {
+        const uint32_t pass_idx = compiled_order_[exec_idx];
         const PassNode& node = passes_[pass_idx];
         img_barriers.clear();
         buf_barriers.clear();
+        if (observer) [[unlikely]] {
+            observed_barriers.clear();
+        }
 
         for (const ResourceAccess& acc : node.accesses) {
             VkPipelineStageFlags2 dst_stage = 0;
@@ -793,6 +1130,18 @@ void RenderGraph::execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk) {
                     b.image = img.vk_image;
                     b.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, std::max(1u, img.desc.array_layers)};
                     img_barriers.push_back(b);
+                    if (observer) [[unlikely]] {
+                        observed_barriers.push_back(core::FrameDebugBarrier{
+                            img.desc.name,
+                            true,
+                            vk_layout_name(b.oldLayout),
+                            vk_layout_name(b.newLayout),
+                            vk_stage2_name(b.srcStageMask),
+                            vk_stage2_name(b.dstStageMask),
+                            vk_access2_name(b.srcAccessMask),
+                            vk_access2_name(b.dstAccessMask)
+                        });
+                    }
                 }
 
                 img.current_layout = dst_layout;
@@ -817,11 +1166,27 @@ void RenderGraph::execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk) {
                     b.offset = 0;
                     b.size = VK_WHOLE_SIZE;
                     buf_barriers.push_back(b);
+                    if (observer) [[unlikely]] {
+                        observed_barriers.push_back(core::FrameDebugBarrier{
+                            buf.desc.name,
+                            false,
+                            "BUFFER",
+                            "BUFFER",
+                            vk_stage2_name(b.srcStageMask),
+                            vk_stage2_name(b.dstStageMask),
+                            vk_access2_name(b.srcAccessMask),
+                            vk_access2_name(b.dstAccessMask)
+                        });
+                    }
                 }
 
                 buf.last_stage = dst_stage;
                 buf.last_access = dst_access;
             }
+        }
+
+        if (observer) [[unlikely]] {
+            observer->on_pass_barriers(exec_idx, pass_idx, node.name, observed_barriers);
         }
 
         if ((!img_barriers.empty() || !buf_barriers.empty()) && vk.cmd_pipeline_barrier2) {
@@ -835,7 +1200,15 @@ void RenderGraph::execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk) {
             ++last_barrier_batches_;
         }
 
-        if (node.exec) {
+        if (observer) [[unlikely]] {
+            const uint64_t t0 = core::Profiler::now_ns();
+            if (node.exec) {
+                node.exec(cmd, *this);
+            }
+            const uint64_t t1 = core::Profiler::now_ns();
+            const double submit_ms = (t1 >= t0) ? static_cast<double>(t1 - t0) * 1e-6 : 0.0;
+            observer->on_pass_executed(exec_idx, pass_idx, node.name, submit_ms);
+        } else if (node.exec) {
             node.exec(cmd, *this);
         }
     }

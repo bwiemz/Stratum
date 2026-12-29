@@ -8,6 +8,7 @@
 #include "stratum/scene/gltf_import.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/reflection.hpp"
 #include "stratum/ecs/world.hpp"
@@ -65,6 +66,8 @@ struct EditorConfig {
     bool nextgen_rendering = false;
     bool enable_cloth_hair = false;
     bool auto_step_character_controllers = true;
+    bool open_frame_debugger = false;
+    bool open_memory_visualizer = false;
     std::vector<std::filesystem::path> plugin_paths;
 };
 
@@ -287,6 +290,32 @@ public:
     [[nodiscard]] const std::filesystem::path& last_profiler_trace_path() const noexcept {
         return last_profiler_trace_path_;
     }
+
+    // Rank 10 Integrated CPU/GPU Frame Debugger & Memory Visualizer Panels
+    void set_frame_debugger_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_frame_debugger_visible() const noexcept { return frame_debugger_visible_; }
+    void set_frame_debugger_tab(uint32_t tab) noexcept { frame_debugger_tab_ = tab % 3u; }
+    [[nodiscard]] uint32_t frame_debugger_tab() const noexcept { return frame_debugger_tab_; }
+    [[nodiscard]] Status capture_debug_frame(const core::FrameDebugCaptureOptions& opts = {});
+    [[nodiscard]] Status select_frame_debug_preview(std::string_view attachment_name);
+    [[nodiscard]] const core::FrameDebugCapture& last_frame_debug_capture() const noexcept {
+        return last_frame_capture_;
+    }
+    [[nodiscard]] bool has_frame_debug_capture() const noexcept { return has_frame_capture_; }
+
+    void set_memory_visualizer_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_memory_visualizer_visible() const noexcept { return memory_visualizer_visible_; }
+    void set_memory_diff_mode(bool enabled) noexcept { memory_diff_mode_ = enabled; }
+    [[nodiscard]] bool is_memory_diff_mode() const noexcept { return memory_diff_mode_; }
+    void refresh_memory_snapshot();
+    void capture_memory_baseline();
+    [[nodiscard]] const core::MemoryDebugSnapshot& last_memory_snapshot() const noexcept {
+        return last_memory_snapshot_;
+    }
+    [[nodiscard]] const std::optional<core::MemoryDebugSnapshot>& memory_baseline() const noexcept {
+        return memory_baseline_snapshot_;
+    }
+    [[nodiscard]] core::MemoryDiffReport last_memory_diff() const;
 
     // Rank 14 Diagnostic Snapshot capture (atomic .stcrash.json with breadcrumbs, stack, memory, profiler, logs)
     [[nodiscard]] Result<core::DiagnosticSnapshotResult> capture_diagnostic_snapshot(
@@ -532,6 +561,8 @@ private:
     void build_asset_browser_ui();
     void build_reimport_diff_ui();
     void build_profiler_overlay_ui();
+    void build_frame_debugger_ui();
+    void build_memory_visualizer_ui();
     void build_debug_toolbar_ui();
     void build_scheduler_dag_ui();
     void build_entity_watch_ui();
@@ -626,6 +657,22 @@ private:
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;
+
+    // Rank 10 Frame Debugger & Memory Visualizer panel state
+    bool frame_debugger_visible_ = false;
+    bool frame_debug_capture_pending_ = false;
+    bool has_frame_capture_ = false;
+    uint32_t frame_debugger_tab_ = 0u; // 0 = Passes, 1 = CPU Flame, 2 = Resources
+    uint32_t frame_debugger_selected_pass_ = 0u;
+    std::string frame_debug_preview_attachment_ = "HDR";
+    std::string frame_debug_preview_pending_att_;
+    core::FrameDebugCapture last_frame_capture_{};
+
+    bool memory_visualizer_visible_ = false;
+    bool memory_diff_mode_ = false;
+    core::MemoryDebugSnapshot last_memory_snapshot_{};
+    std::optional<core::MemoryDebugSnapshot> memory_baseline_snapshot_;
+
     terrain::TerrainBrushParams terrain_brush_params_{};
     terrain::FoliageBrushParams foliage_brush_params_{};
 

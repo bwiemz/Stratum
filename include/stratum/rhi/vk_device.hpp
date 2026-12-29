@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -33,6 +34,7 @@ struct GpuAllocation {
     uint32_t memory_type_index = 0;
     uint32_t slab_index = UINT32_MAX;
     void* mapped = nullptr;
+    core::GpuMemoryCategory category = core::GpuMemoryCategory::Misc;
 
     [[nodiscard]] bool is_valid() const noexcept { return memory != VK_NULL_HANDLE; }
 };
@@ -88,22 +90,42 @@ public:
     [[nodiscard]] Result<GpuAllocation> alloc(const VkMemoryRequirements& reqs,
                                               VkMemoryPropertyFlags required_flags,
                                               VkMemoryPropertyFlags preferred_flags = 0,
-                                              bool is_optimal_image = false);
+                                              bool is_optimal_image = false,
+                                              core::GpuMemoryCategory category = core::GpuMemoryCategory::Count);
 
     void free(const GpuAllocation& alloc) noexcept;
 
     // Dedicated raw memory block for RenderGraph transient heap aliasing
     [[nodiscard]] Result<GpuAllocation> alloc_raw(VkDeviceSize size,
                                                   uint32_t memory_type_index,
-                                                  bool map_memory = false);
+                                                  bool map_memory = false,
+                                                  core::GpuMemoryCategory category = core::GpuMemoryCategory::RenderGraph);
     void free_raw(const GpuAllocation& alloc) noexcept;
 
+    // Optional scoped default category for attributing sub-renderer GPU allocations cleanly.
+    void push_default_category(core::GpuMemoryCategory category) noexcept;
+    void pop_default_category() noexcept;
+    [[nodiscard]] core::GpuMemoryCategory active_default_category() const noexcept;
+
     [[nodiscard]] VramStats query_vram_stats() const;
+    [[nodiscard]] std::vector<core::GpuSlabDebugInfo> slab_snapshots() const;
+    [[nodiscard]] std::vector<core::GpuMemoryCategoryStats> category_snapshots() const;
+    [[nodiscard]] double overall_fragmentation_pct() const noexcept;
     [[nodiscard]] uint64_t used_bytes() const noexcept { return used_bytes_; }
     [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_; }
     [[nodiscard]] uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }
 
 private:
+    struct CategoryCounter {
+        uint64_t current_bytes = 0;
+        uint64_t peak_bytes = 0;
+        uint64_t allocation_count = 0;
+    };
+
+    void record_category_alloc(core::GpuMemoryCategory cat, uint64_t bytes) noexcept;
+    void record_category_free(core::GpuMemoryCategory cat, uint64_t bytes) noexcept;
+    [[nodiscard]] core::GpuMemoryCategory resolve_category(core::GpuMemoryCategory explicit_cat,
+                                                           core::GpuMemoryCategory fallback_cat) const noexcept;
     struct FreeRange {
         VkDeviceSize offset = 0;
         VkDeviceSize size = 0;
@@ -133,6 +155,26 @@ private:
     uint64_t used_bytes_ = 0;
     uint64_t peak_used_bytes_ = 0;
     uint64_t allocated_bytes_ = 0;
+    CategoryCounter category_counters_[static_cast<size_t>(core::GpuMemoryCategory::Count)]{};
+    std::vector<core::GpuMemoryCategory> category_stack_;
+};
+
+class ScopedGpuMemoryCategory {
+public:
+    ScopedGpuMemoryCategory(GpuAllocator& allocator, core::GpuMemoryCategory cat) noexcept
+        : allocator_(&allocator) {
+        allocator_->push_default_category(cat);
+    }
+    ~ScopedGpuMemoryCategory() noexcept {
+        if (allocator_) {
+            allocator_->pop_default_category();
+        }
+    }
+    ScopedGpuMemoryCategory(const ScopedGpuMemoryCategory&) = delete;
+    ScopedGpuMemoryCategory& operator=(const ScopedGpuMemoryCategory&) = delete;
+
+private:
+    GpuAllocator* allocator_ = nullptr;
 };
 
 struct ImageMipCopy {
@@ -227,12 +269,14 @@ public:
     [[nodiscard]] Result<GpuBuffer> create_buffer(VkDeviceSize size,
                                                   VkBufferUsageFlags usage,
                                                   VkMemoryPropertyFlags required_mem_flags,
-                                                  VkMemoryPropertyFlags preferred_mem_flags = 0);
+                                                  VkMemoryPropertyFlags preferred_mem_flags = 0,
+                                                  core::GpuMemoryCategory category = core::GpuMemoryCategory::Count);
     [[nodiscard]] Result<GpuBuffer> create_buffer_aligned(VkDeviceSize size,
                                                           VkBufferUsageFlags usage,
                                                           VkMemoryPropertyFlags required_mem_flags,
                                                           VkMemoryPropertyFlags preferred_mem_flags,
-                                                          VkDeviceSize min_alignment);
+                                                          VkDeviceSize min_alignment,
+                                                          core::GpuMemoryCategory category = core::GpuMemoryCategory::Count);
     void destroy_buffer(GpuBuffer& buf) noexcept;
 
     [[nodiscard]] Result<GpuImage> create_image(uint32_t width,
@@ -240,7 +284,8 @@ public:
                                                 VkFormat format,
                                                 VkImageUsageFlags usage,
                                                 VkImageAspectFlags aspect,
-                                                VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                                                VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                core::GpuMemoryCategory category = core::GpuMemoryCategory::Count);
 
     [[nodiscard]] Result<GpuImage> create_image_ex(uint32_t width,
                                                    uint32_t height,
@@ -252,7 +297,8 @@ public:
                                                    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D,
                                                    VkMemoryPropertyFlags mem_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                                    uint32_t array_layers = 1,
-                                                   VkImageCreateFlags create_flags = 0);
+                                                   VkImageCreateFlags create_flags = 0,
+                                                   core::GpuMemoryCategory category = core::GpuMemoryCategory::Count);
 
     [[nodiscard]] Status upload_image_data(GpuImage& dst_image,
                                            const void* pixel_data,
@@ -439,6 +485,12 @@ private:
     bool sync_validation_enabled_ = false;
     bool best_practices_enabled_ = false;
     bool gpu_assisted_enabled_ = false;
+    // Preserved across shutdown() so post-teardown validation_report() reflects the
+    // validation state active during the run alongside teardown error counts.
+    bool report_validation_enabled_ = false;
+    bool report_sync_validation_enabled_ = false;
+    bool report_best_practices_enabled_ = false;
+    bool report_gpu_assisted_enabled_ = false;
     uint32_t max_validation_messages_ = 64u;
     std::atomic<uint64_t> validation_error_count_{0};
     std::atomic<uint64_t> validation_sync_error_count_{0};

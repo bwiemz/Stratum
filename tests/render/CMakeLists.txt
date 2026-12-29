@@ -182,4 +182,43 @@ if(NOT STRATUM_NO_VULKAN)
     endif()
 
     add_test(NAME test_vulkan_hardware_validation COMMAND test_vulkan_hardware_validation)
+
+    add_library(solaris_frame_dbg_plugin SHARED
+        "${CMAKE_SOURCE_DIR}/samples/solaris_vanguard/plugin/solaris_vanguard_plugin.cpp"
+    )
+    target_compile_features(solaris_frame_dbg_plugin PRIVATE cxx_std_23)
+    target_link_libraries(solaris_frame_dbg_plugin PRIVATE StratumPluginAPI)
+
+    add_executable(test_frame_debugger_gpu
+        test_frame_debugger_gpu.cpp
+    )
+
+    target_compile_features(test_frame_debugger_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_frame_debugger_gpu
+        PRIVATE
+            stratum_runtime
+            stratum_editor
+            stratum_mcp
+            stratum_scene
+    )
+
+    target_compile_definitions(test_frame_debugger_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+            STRATUM_SOLARIS_PLUGIN_PATH="$<TARGET_FILE:solaris_frame_dbg_plugin>"
+    )
+
+    add_dependencies(test_frame_debugger_gpu stratum_cli solaris_frame_dbg_plugin)
+    if(TARGET aether_game_plugin)
+        target_compile_definitions(test_frame_debugger_gpu
+            PRIVATE
+                STRATUM_AETHER_PLUGIN_PATH="$<TARGET_FILE:aether_game_plugin>"
+        )
+        add_dependencies(test_frame_debugger_gpu aether_game_plugin)
+    endif()
+
+    add_test(NAME test_frame_debugger_gpu COMMAND test_frame_debugger_gpu)
 endif()

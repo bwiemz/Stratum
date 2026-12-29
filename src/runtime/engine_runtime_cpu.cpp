@@ -361,4 +361,114 @@ rhi::HardwareFeatureReport EngineRuntime::hardware_feature_report() const {
         "software", "CPU-only SDK build (STRATUM_NO_VULKAN=1)");
 }
 
+void EngineRuntime::request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts) {
+    pending_frame_debug_opts_ = opts;
+    frame_debug_capture_requested_ = true;
+}
+
+core::MemoryDebugSnapshot EngineRuntime::capture_memory_snapshot(std::string_view label) const {
+    core::MemoryDebugSnapshot snap = core::capture_cpu_memory_snapshot(label, frames_stepped_);
+    snap.gpu_available = false;
+    snap.gpu_name = sw_rhi_.is_initialized() ? sw_rhi_.capabilities().device_name : std::string("None");
+    snap.residency = sim_.assets().residency_manager().debug_memory_info(32u);
+    return snap;
+}
+
+Result<core::FrameDebugCapture> EngineRuntime::capture_frame_debug(
+    const core::FrameDebugCaptureOptions& opts,
+    float raw_dt) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+
+    const bool prev_prof_enabled = core::Profiler::is_enabled();
+    struct ProfRestoreGuard {
+        bool was_enabled = false;
+        ~ProfRestoreGuard() noexcept {
+            if (!was_enabled) {
+                core::Profiler::set_enabled(false);
+                core::Profiler::clear();
+            }
+        }
+    } prof_guard{prev_prof_enabled};
+
+    if (opts.include_cpu_flame_graph && !prev_prof_enabled) {
+        core::Profiler::clear();
+        core::Profiler::set_enabled(true);
+    }
+
+    auto step_res = step_frame(raw_dt);
+    if (!step_res) {
+        return std::unexpected(step_res.error());
+    }
+    if (sw_rhi_.is_initialized()) {
+        if (auto st = ensure_sw_rendered(); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    core::FrameDebugCapture cap{};
+    cap.frame_index = last_stats_.frame_index;
+    cap.fixed_tick = sim_.clock().fixed_tick();
+    cap.cpu_frame_ms = last_stats_.cpu_frame_ms;
+    cap.gpu_frame_ms = 0.0;
+    cap.backend = std::string(active_backend_name());
+    cap.gpu_name = sw_rhi_.is_initialized() ? sw_rhi_.capabilities().device_name : std::string("None");
+    cap.width = config_.width;
+    cap.height = config_.height;
+    cap.render_width = config_.width;
+    cap.render_height = config_.height;
+
+    if (sw_rhi_.is_initialized()) {
+        core::FrameDebugPass p{};
+        p.pass_index = 0u;
+        p.declaration_index = 0u;
+        p.name = "Software_PBR";
+        p.stage = "Graphics";
+        p.writes = {"LDRColor", "Depth"};
+        p.draw_calls = last_stats_.draw_calls;
+        p.triangles = last_stats_.triangles;
+        p.instances = last_stats_.draw_calls;
+        p.pipeline_binds = last_stats_.draw_calls > 0u ? 1u : 0u;
+        p.cpu_submit_ms = last_stats_.cpu_frame_ms;
+
+        if (opts.capture_pass_previews && !opts.pass_preview_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(opts.pass_preview_dir, ec);
+            const std::filesystem::path png_path = opts.pass_preview_dir / "pass_00_Software_PBR.png";
+            if (auto pst = sw_rhi_.dump_png(png_path); pst) {
+                p.preview_png_path = png_path.generic_string();
+                p.preview_width = config_.width;
+                p.preview_height = config_.height;
+            }
+        }
+        cap.passes.push_back(std::move(p));
+
+        core::FrameDebugResource ldr{};
+        ldr.name = "LDRColor";
+        ldr.is_image = true;
+        ldr.format = "R8G8B8A8_UNORM";
+        ldr.width = config_.width;
+        ldr.height = config_.height;
+        ldr.transient = false;
+        ldr.alive = true;
+        ldr.is_output = true;
+        ldr.first_pass = 0u;
+        ldr.last_pass = 0u;
+        ldr.size_bytes = static_cast<uint64_t>(config_.width) * config_.height * 4ULL;
+        cap.resources.push_back(std::move(ldr));
+    }
+
+    if (opts.include_cpu_flame_graph) {
+        const core::ProfilerRawFrame raw = core::Profiler::snapshot_raw_frame(0u);
+        cap.cpu_flame_roots = core::build_cpu_flame_graph(raw.cpu_events, raw.thread_names, raw.start_ns);
+    }
+    if (opts.include_memory_snapshot) {
+        cap.memory = capture_memory_snapshot("frame_capture");
+    }
+    cap.recompute_totals();
+    frame_debug_capture_requested_ = false;
+    return cap;
+}
+
 } // namespace stratum::runtime

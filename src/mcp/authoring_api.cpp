@@ -2686,6 +2686,7 @@ void AuthoringSession::reset_session_state() noexcept {
     edit_entity_map_ = scene::EntityMap{};
     undo_stack_.clear();
     checkpoints_.clear();
+    memory_snapshots_.clear();
     doc_ = scene::SceneDocument{};
     base_doc_ = scene::SceneDocument{};
     base_revision_ = scene::SceneRevision{};
@@ -3141,6 +3142,34 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("width", make_schema_prop("integer", "Render width for frame capture (default 640)"));
+        p.set("height", make_schema_prop("integer", "Render height for frame capture (default 480)"));
+        p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active (default false)"));
+        p.set("include_gpu", make_schema_prop("boolean", "Capture live Vulkan RenderGraph passes/barriers/lifetimes/GPU timestamps when available (default true)"));
+        p.set("include_culled_passes", make_schema_prop("boolean", "Include culled RenderGraph passes in output (default true)"));
+        p.set("capture_pass_previews", make_schema_prop("boolean", "Export intermediate pass attachment preview PNGs (default false)"));
+        p.set("pass_preview_dir", make_schema_prop("string", "Directory for pass preview PNGs when capture_pass_previews=true"));
+        p.set("preview_passes", make_schema_prop("array", "Optional list of pass/attachment names to preview (e.g. Shadow, PBR, Tonemap)"));
+        p.set("export_json_path", make_schema_prop("string", "Optional file path to write deterministic frame capture JSON"));
+        p.set("export_chrome_trace_path", make_schema_prop("string", "Optional file path to write Chrome Trace / Perfetto JSON"));
+        p.set("gpu", make_schema_prop("string", "Optional Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)"));
+        defs.push_back({"profiler.frame_capture", "Capture a single-frame integrated CPU/GPU frame debugger report: ordered RenderGraph passes with dependencies, reads/writes, explicit Sync2 barriers, draw/dispatch/triangle/pipeline-bind counts, GPU & CPU timings, transient resource lifetimes & aliasing savings, hierarchical CPU flame graph, memory snapshot, and optional pass preview PNGs", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("label", make_schema_prop("string", "Optional snapshot label (default snapshot)"));
+        p.set("save_as", make_schema_prop("string", "Optional baseline key to store this snapshot under for future delta diffs"));
+        p.set("diff_against", make_schema_prop("string", "Optional previously saved baseline key to compute exact per-tag CPU & GPU growth/leak deltas"));
+        p.set("include_gpu", make_schema_prop("boolean", "Include live Vulkan GpuAllocator slab/category VRAM breakdown when GPU backend available (default false)"));
+        p.set("width", make_schema_prop("integer", "Render width when include_gpu=true (default 320)"));
+        p.set("height", make_schema_prop("integer", "Render height when include_gpu=true (default 240)"));
+        p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline when include_gpu=true (default false)"));
+        p.set("gpu", make_schema_prop("string", "Optional Vulkan GPU selector when include_gpu=true"));
+        p.set("clear_baselines", make_schema_prop("boolean", "Clear all stored memory snapshot baselines before capturing (default false)"));
+        defs.push_back({"memory.snapshot", "Capture live CPU MemoryTracker tag breakdown, process RSS/HWM, optional GPU GpuAllocator slab utilization/fragmentation & VRAM category breakdown, AssetResidencyManager budgets & top resident assets, with named baseline storage and delta leak diff mode", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("direction", make_schema_prop("string", "undo | redo (default undo)"));
         p.set("steps", make_schema_prop("integer", "Number of undo/redo steps to execute (default 1)"));
         p.set("save", make_schema_prop("boolean", "Persist resulting scene atomically to disk (defaults to session auto_save)"));
@@ -3209,11 +3238,12 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 23> kTools = {
+    static constexpr std::array<std::string_view, 25> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
-        "runtime.assert", "render.capture", "render.capabilities", "physics.debug", "profiler.capture",
+        "runtime.assert", "render.capture", "render.capabilities", "physics.debug",
+        "profiler.capture", "profiler.frame_capture", "memory.snapshot",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "schema.components", "diagnostic.snapshot"
@@ -3271,6 +3301,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "render.capabilities") return tool_render_capabilities(a);
     if (tool_name == "physics.debug") return tool_physics_debug(a);
     if (tool_name == "profiler.capture") return tool_profiler_capture(a);
+    if (tool_name == "profiler.frame_capture") return tool_profiler_frame_capture(a);
+    if (tool_name == "memory.snapshot") return tool_memory_snapshot(a);
     if (tool_name == "editor.undo") return tool_editor_undo(a);
     if (tool_name == "project.package") return tool_project_package(a);
     if (tool_name == "blueprint.inspect") return tool_blueprint_inspect(a);
@@ -6061,6 +6093,278 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         }
     }
 
+    return out;
+}
+
+// ============================================================================
+// Tool 12b: profiler.frame_capture
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_profiler_frame_capture(const JsonValue& args) {
+    uint32_t width = 640u;
+    uint32_t height = 480u;
+    bool nextgen = false;
+    bool include_gpu = true;
+    bool include_culled = true;
+    bool capture_previews = false;
+    std::string pass_preview_dir_str;
+    std::string export_json_path_str;
+    std::string export_trace_path_str;
+    std::string gpu_selector_str;
+    std::vector<std::string> preview_passes;
+
+    (void)try_get_u32(args.find("width"), width);
+    (void)try_get_u32(args.find("height"), height);
+    (void)try_get_bool(args.find("nextgen"), nextgen);
+    (void)try_get_bool(args.find("include_gpu"), include_gpu);
+    (void)try_get_bool(args.find("include_culled_passes"), include_culled);
+    (void)try_get_bool(args.find("capture_pass_previews"), capture_previews);
+    (void)try_get_str(args.find("pass_preview_dir"), pass_preview_dir_str);
+    (void)try_get_str(args.find("export_json_path"), export_json_path_str);
+    (void)try_get_str(args.find("export_chrome_trace_path"), export_trace_path_str);
+    (void)try_get_str(args.find("gpu"), gpu_selector_str);
+
+    if (const auto* pp = args.find("preview_passes")) {
+        if (!pp->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "profiler.frame_capture 'preview_passes' must be an array of strings"));
+        }
+        for (const auto& item : pp->array_val) {
+            std::string s;
+            if (!try_get_str(&item, s) || s.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "profiler.frame_capture 'preview_passes' elements must be non-empty strings"));
+            }
+            preview_passes.push_back(std::move(s));
+        }
+    }
+
+    rhi::VkDeviceSelection dev_sel{};
+    if (!gpu_selector_str.empty()) {
+        auto parsed = rhi::parse_vk_device_selection(gpu_selector_str);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
+        }
+        dev_sel = *parsed;
+    }
+
+    auto resolve_path = [&](const std::string& p_str) -> std::filesystem::path {
+        std::filesystem::path p(p_str);
+        if (p.is_relative() && !project_dir_.empty()) {
+            p = project_dir_ / p;
+        }
+        return p;
+    };
+
+    core::FrameDebugCaptureOptions opts{};
+    opts.capture_pass_previews = capture_previews;
+    if (!pass_preview_dir_str.empty()) {
+        opts.pass_preview_dir = resolve_path(pass_preview_dir_str);
+    } else if (capture_previews) {
+        opts.pass_preview_dir = !project_dir_.empty()
+            ? (project_dir_ / "frame_capture_previews")
+            : (core::os_temp_dir() / "stratum_frame_previews");
+    }
+    opts.preview_passes = std::move(preview_passes);
+    opts.include_cpu_flame_graph = true;
+    opts.include_memory_snapshot = true;
+    opts.include_culled_passes = include_culled;
+
+    const bool prev_prof_enabled = core::Profiler::is_enabled();
+    struct ProfGuard {
+        bool restore = false;
+        ~ProfGuard() noexcept {
+            if (!restore) {
+                core::Profiler::set_enabled(false);
+                core::Profiler::clear();
+            }
+        }
+    } prof_guard{prev_prof_enabled};
+
+    core::Profiler::clear();
+    core::Profiler::set_enabled(true);
+    core::Profiler::set_thread_name("McpSession");
+
+    core::FrameDebugCapture cap{};
+    ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+    ui::UiContext* uictx = (play_.active && play_.session.ui_context() != nullptr)
+        ? play_.session.ui_context() : &edit_ui_;
+
+    if (gpu_backend_ && include_gpu) {
+        FrameDebugMcpRequest req{};
+        req.width = std::clamp(width, 16u, 4096u);
+        req.height = std::clamp(height, 16u, 4096u);
+        req.nextgen = nextgen;
+        req.device_selection = dev_sel;
+        req.capture_opts = opts;
+        auto gres = gpu_backend_->capture_frame_debug(doc_, w, reg, uictx, req);
+        if (!gres) {
+            return std::unexpected(gres.error());
+        }
+        cap = std::move(*gres);
+    } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        core::Profiler::begin_frame();
+        {
+            STRATUM_PROFILE_CAT("McpFrameDebugCapture", "mcp");
+            {
+                STRATUM_PROFILE_CAT("ECS::propagate_transforms", "ecs");
+                ecs::propagate_transforms(w);
+            }
+            if (uictx && uictx->is_initialized()) {
+                STRATUM_PROFILE_CAT("UI::layout_and_build", "ui");
+                uictx->layout_and_build(width, height);
+            }
+        }
+        core::Profiler::end_frame();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        cap.frame_index = play_.active ? play_.session.clock().render_frame() : 1ULL;
+        cap.fixed_tick = play_.active ? play_.session.clock().fixed_tick() : 0ULL;
+        cap.cpu_frame_ms = ms;
+        cap.gpu_frame_ms = 0.0;
+        cap.backend = "cpu";
+        cap.gpu_name = "None";
+        cap.width = width;
+        cap.height = height;
+        cap.render_width = width;
+        cap.render_height = height;
+
+        core::FrameDebugPass p{};
+        p.pass_index = 0u;
+        p.declaration_index = 0u;
+        p.name = "CpuSceneEvaluate";
+        p.stage = "Compute";
+        p.reads = {"SceneTransforms"};
+        p.writes = {"WorldMatrices"};
+        p.compute_dispatches = 1u;
+        p.instances = static_cast<uint32_t>(w.alive_count());
+        p.cpu_submit_ms = ms;
+        cap.passes.push_back(std::move(p));
+        cap.memory = core::capture_cpu_memory_snapshot("frame_capture", cap.frame_index);
+        cap.memory.residency = reg.residency_manager().debug_memory_info(32u);
+        cap.recompute_totals();
+    }
+
+    cap.fixed_tick = play_.active ? play_.session.clock().fixed_tick() : cap.fixed_tick;
+    const core::ProfilerRawFrame raw = core::Profiler::snapshot_raw_frame(0u);
+    cap.cpu_flame_roots = core::build_cpu_flame_graph(raw.cpu_events, raw.thread_names, raw.start_ns);
+
+    if (!export_json_path_str.empty()) {
+        const std::filesystem::path jp = resolve_path(export_json_path_str);
+        if (auto st = core::export_frame_debug_capture_json(jp, cap); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+    if (!export_trace_path_str.empty()) {
+        const std::filesystem::path tp = resolve_path(export_trace_path_str);
+        if (auto st = core::export_frame_debug_chrome_trace(tp, cap); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    const std::string cap_json_str = core::frame_debug_capture_to_json(cap);
+    auto parsed = scene::parse_json(cap_json_str);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    JsonValue out = std::move(*parsed);
+    if (!export_json_path_str.empty()) {
+        out.set("export_json_path", resolve_path(export_json_path_str).generic_string());
+    }
+    if (!export_trace_path_str.empty()) {
+        out.set("export_chrome_trace_path", resolve_path(export_trace_path_str).generic_string());
+    }
+    return out;
+}
+
+// ============================================================================
+// Tool 12c: memory.snapshot
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_memory_snapshot(const JsonValue& args) {
+    std::string label = "snapshot";
+    std::string save_as;
+    std::string diff_against;
+    std::string gpu_selector_str;
+    bool include_gpu = false;
+    bool clear_baselines = false;
+    bool nextgen = false;
+    uint32_t width = 320u;
+    uint32_t height = 240u;
+
+    (void)try_get_str(args.find("label"), label);
+    (void)try_get_str(args.find("save_as"), save_as);
+    (void)try_get_str(args.find("diff_against"), diff_against);
+    (void)try_get_str(args.find("gpu"), gpu_selector_str);
+    (void)try_get_bool(args.find("include_gpu"), include_gpu);
+    (void)try_get_bool(args.find("clear_baselines"), clear_baselines);
+    (void)try_get_bool(args.find("nextgen"), nextgen);
+    (void)try_get_u32(args.find("width"), width);
+    (void)try_get_u32(args.find("height"), height);
+
+    if (clear_baselines) {
+        memory_snapshots_.clear();
+    }
+
+    rhi::VkDeviceSelection dev_sel{};
+    if (!gpu_selector_str.empty()) {
+        auto parsed = rhi::parse_vk_device_selection(gpu_selector_str);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
+        }
+        dev_sel = *parsed;
+    }
+
+    ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
+    ui::UiContext* uictx = (play_.active && play_.session.ui_context() != nullptr)
+        ? play_.session.ui_context() : &edit_ui_;
+
+    core::MemoryDebugSnapshot snap{};
+    if (gpu_backend_ && include_gpu) {
+        auto gres = gpu_backend_->capture_gpu_memory_snapshot(
+            doc_, w, reg, uictx, std::clamp(width, 16u, 4096u), std::clamp(height, 16u, 4096u),
+            nextgen, dev_sel, label);
+        if (!gres) {
+            return std::unexpected(gres.error());
+        }
+        snap = std::move(*gres);
+    } else {
+        const uint64_t fidx = play_.active ? play_.session.clock().render_frame() : 0ULL;
+        snap = core::capture_cpu_memory_snapshot(label, fidx);
+        snap.residency = reg.residency_manager().debug_memory_info(32u);
+    }
+
+    JsonValue out = JsonValue::make_object();
+    auto snap_parsed = scene::parse_json(core::memory_snapshot_to_json(snap));
+    if (!snap_parsed) {
+        return std::unexpected(snap_parsed.error());
+    }
+    out.set("snapshot", std::move(*snap_parsed));
+
+    if (!diff_against.empty()) {
+        auto it = memory_snapshots_.find(diff_against);
+        if (it == memory_snapshots_.end()) {
+            return std::unexpected(make_error(ErrorCode::NotFound,
+                                              "Unknown memory.snapshot baseline: " + diff_against));
+        }
+        const core::MemoryDiffReport diff = core::diff_memory_snapshots(it->second, snap);
+        auto diff_parsed = scene::parse_json(core::memory_diff_to_json(diff));
+        if (!diff_parsed) {
+            return std::unexpected(diff_parsed.error());
+        }
+        out.set("diff", std::move(*diff_parsed));
+        out.set("diff_against", diff_against);
+    }
+
+    if (!save_as.empty()) {
+        memory_snapshots_[save_as] = snap;
+        out.set("saved_as", save_as);
+    }
+    out.set("baseline_count", static_cast<uint64_t>(memory_snapshots_.size()));
     return out;
 }
 

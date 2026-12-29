@@ -46,6 +46,30 @@ public:
     [[nodiscard]] static uint64_t total_live_bytes() noexcept;
     [[nodiscard]] static uint64_t total_peak_bytes() noexcept;
     static void reset_peaks() noexcept;
+    [[nodiscard]] static constexpr const char* tag_name(MemoryTag tag) noexcept {
+        switch (tag) {
+            case MemoryTag::Core:       return "Core";
+            case MemoryTag::ECS:        return "ECS";
+            case MemoryTag::Render:     return "Render";
+            case MemoryTag::Physics:    return "Physics";
+            case MemoryTag::Assets:     return "Assets";
+            case MemoryTag::Scene:      return "Scene";
+            case MemoryTag::Temp:       return "Temp";
+            case MemoryTag::Animation:  return "Animation";
+            case MemoryTag::Editor:     return "Editor";
+            case MemoryTag::Audio:      return "Audio";
+            case MemoryTag::Scripting:  return "Scripting";
+            case MemoryTag::Network:    return "Network";
+            case MemoryTag::UI:         return "UI";
+            case MemoryTag::Navigation: return "Navigation";
+            case MemoryTag::Particles:  return "Particles";
+            case MemoryTag::Terrain:    return "Terrain";
+            case MemoryTag::AI:         return "AI";
+            case MemoryTag::Plugin:     return "Plugin";
+            case MemoryTag::Count:      return "Unknown";
+        }
+        return "Unknown";
+    }
 };
 
 [[nodiscard]] void* tracked_alloc(size_t size, size_t align, MemoryTag tag);

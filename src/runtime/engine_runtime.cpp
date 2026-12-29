@@ -1533,6 +1533,98 @@ rhi::HardwareFeatureReport EngineRuntime::hardware_feature_report() const {
     return renderer_.hardware_feature_report();
 }
 
+void EngineRuntime::request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts) {
+    if (renderer_.is_initialized()) {
+        renderer_.request_frame_debug_capture(opts);
+    }
+}
+
+core::MemoryDebugSnapshot EngineRuntime::capture_memory_snapshot(std::string_view label) const {
+    if (renderer_.is_initialized()) {
+        return renderer_.capture_memory_snapshot(&sim_.assets(), label);
+    }
+    core::MemoryDebugSnapshot snap = core::capture_cpu_memory_snapshot(label, sim_.clock().render_frame());
+    snap.residency = sim_.assets().residency_manager().debug_memory_info(32u);
+    return snap;
+}
+
+Result<core::FrameDebugCapture> EngineRuntime::capture_frame_debug(
+    const core::FrameDebugCaptureOptions& opts,
+    float raw_dt) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+
+    const bool prev_prof_enabled = core::Profiler::is_enabled();
+    struct ProfRestoreGuard {
+        bool was_enabled = false;
+        ~ProfRestoreGuard() noexcept {
+            if (!was_enabled) {
+                core::Profiler::set_enabled(false);
+                core::Profiler::clear();
+            }
+        }
+    } prof_guard{prev_prof_enabled};
+
+    if (opts.include_cpu_flame_graph && !prev_prof_enabled) {
+        core::Profiler::clear();
+        core::Profiler::set_enabled(true);
+    }
+
+    if (renderer_.is_initialized()) {
+        renderer_.request_frame_debug_capture(opts);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto step_res = step_frame(raw_dt);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!step_res) {
+        return std::unexpected(step_res.error());
+    }
+    const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    core::FrameDebugCapture cap{};
+    if (renderer_.is_initialized()) {
+        if (renderer_.has_captured_frame_debug()) {
+            if (auto fst = renderer_.finalize_frame_debug_capture(cap, &sim_.assets()); !fst) {
+                return std::unexpected(fst.error());
+            }
+        } else {
+            // Software render interval skipped rendering on this tick -> force render + capture
+            renderer_.request_frame_debug_capture(opts);
+            auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+            if (!rres) {
+                return std::unexpected(rres.error());
+            }
+            if (auto fst = renderer_.finalize_frame_debug_capture(cap, &sim_.assets()); !fst) {
+                return std::unexpected(fst.error());
+            }
+        }
+    } else {
+        cap.frame_index = sim_.clock().render_frame();
+        cap.backend = "none";
+        cap.width = config_.width;
+        cap.height = config_.height;
+        cap.render_width = config_.width;
+        cap.render_height = config_.height;
+        if (opts.include_memory_snapshot) {
+            cap.memory = capture_memory_snapshot("frame_capture");
+        }
+    }
+
+    cap.fixed_tick = sim_.clock().fixed_tick();
+    if (wall_ms > cap.cpu_frame_ms) {
+        cap.cpu_frame_ms = wall_ms;
+    }
+
+    if (opts.include_cpu_flame_graph) {
+        const core::ProfilerRawFrame raw = core::Profiler::snapshot_raw_frame(0u);
+        cap.cpu_flame_roots = core::build_cpu_flame_graph(raw.cpu_events, raw.thread_names, raw.start_ns);
+    }
+
+    return cap;
+}
+
 Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_material_graph(
     const scene::MaterialGraph& graph,
     std::string_view debug_name) {

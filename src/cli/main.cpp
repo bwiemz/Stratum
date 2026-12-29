@@ -10,6 +10,7 @@
 #include "stratum/assets/texture.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/crash_reporter.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -25,6 +26,7 @@
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/scene.hpp"
@@ -83,7 +85,12 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  info [--backends] [--gpu <sel>] [--json]\n"
         "                                         Inspect host platform targets, Vulkan GPUs, & hardware features\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--width W] [--height H] [--nextgen] [--plugin <path>]\n"
+        "      [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>] [--width W] [--height H]\n"
+        "      [--open-frame-debugger] [--open-memory] [--nextgen] [--plugin <path>]\n"
+        "  frame-capture <scene.stscene> --out <capture.json> [options]\n"
+        "                                         Capture single-frame RenderGraph DAG, CPU flame graph, memory snapshot & pass PNGs\n"
+        "      [--trace <chrome.json>] [--pass-png-dir <dir>] [--nextgen] [--gpu <sel>]\n"
+        "      [--backend auto|vulkan|opengl|software] [--width W] [--height H] [--frames N] [--sync-validation]\n"
         "  bench [options]                        Run in-process engine benchmarks\n"
         "      [--scene empty|dense|physics|nextgen|all] [--frames N] [--warmup W]\n"
         "      [--width W] [--height H] [--json <path>]\n"
@@ -140,6 +147,9 @@ void print_editor_usage(FILE* stream, std::string_view argv0) {
         "  --headless          Run offscreen without a display server (default 10 frames)\n"
         "  --frames <N>        Number of editor frames to execute\n"
         "  --dump-ppm <path>   Write final editor frame to a binary P6 PPM file\n"
+        "  --dump-png <path>   Write final editor frame to a lossless RGBA8 PNG file\n"
+        "  --open-frame-debugger  Open the integrated [Frame Debug] panel on startup\n"
+        "  --open-memory       Open the integrated [Memory] visualization panel on startup\n"
         "  --width <W>         Window/render width in pixels (default 1280)\n"
         "  --height <H>        Window/render height in pixels (default 720)\n"
         "  --nextgen           Enable Next-Gen rendering inside the editor viewport\n"
@@ -820,6 +830,276 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     return exit_code;
 }
 
+void print_frame_capture_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s frame-capture <scene.stscene> --out <capture.json> [options]\n"
+        "  --out <path>            Output deterministic FrameDebugCapture JSON path (required)\n"
+        "  --trace <path>          Optional Chrome Trace / Perfetto JSON export path\n"
+        "  --pass-png-dir <dir>    Optional directory to export intermediate pass preview PNGs\n"
+        "  --width <W>             Render width in pixels (default 1280)\n"
+        "  --height <H>            Render height in pixels (default 720)\n"
+        "  --frames <N>            Warmup frames before capturing (default 2)\n"
+        "  --backend <name>        Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
+        "  --gpu <sel>             Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
+        "  --nextgen               Enable Next-Gen rendering pipeline\n"
+        "  --sync-validation       Require Khronos Vulkan Validation Layers + SyncVal\n"
+        "  --plugin <path>         Load a Stratum plugin shared library (repeatable)\n"
+        "  -h, --help              Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+std::vector<std::filesystem::path> discover_soak_project_plugins(const std::filesystem::path& scene_path);
+
+int cmd_frame_capture(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    std::filesystem::path scene_path;
+    std::filesystem::path out_json_path;
+    std::filesystem::path trace_path;
+    std::filesystem::path pass_png_dir;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t warmup_frames = 2u;
+    bool nextgen = false;
+    bool sync_validation = false;
+    stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    stratum::rhi::VkDeviceSelection device_selection{};
+    std::vector<std::filesystem::path> plugin_paths = global_plugins;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_frame_capture_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--out") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            out_json_path = v;
+        } else if (arg == "--trace") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            trace_path = v;
+        } else if (arg == "--pass-png-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            pass_png_dir = v;
+        } else if (arg == "--width") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, width) || width == 0u) {
+                std::fprintf(stderr, "Invalid --width value\n");
+                return 2;
+            }
+        } else if (arg == "--height") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, height) || height == 0u) {
+                std::fprintf(stderr, "Invalid --height value\n");
+                return 2;
+            }
+        } else if (arg == "--frames") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, warmup_frames)) {
+                std::fprintf(stderr, "Invalid --frames value\n");
+                return 2;
+            }
+        } else if (arg == "--nextgen") {
+            nextgen = true;
+        } else if (arg == "--sync-validation") {
+            sync_validation = true;
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|d3d12|metal|software)\n");
+                return 2;
+            }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto sel = stratum::rhi::parse_vk_device_selection(v);
+            if (!sel) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, sel.error().message.c_str());
+                return 2;
+            }
+            device_selection = *sel;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            plugin_paths.emplace_back(v);
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::fprintf(stderr, "Unknown option for frame-capture: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_frame_capture_usage(stderr, argv0);
+            return 2;
+        } else if (scene_path.empty()) {
+            scene_path = arg;
+        } else {
+            std::fprintf(stderr, "Unexpected positional argument: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    if (scene_path.empty() || out_json_path.empty()) {
+        std::fprintf(stderr, "frame-capture requires <scene.stscene> and --out <capture.json>\n");
+        print_frame_capture_usage(stderr, argv0);
+        return 2;
+    }
+
+    int exit_code = 0;
+    stratum::core::FrameDebugCapture captured{};
+    {
+        stratum::runtime::EngineRuntime rt;
+        stratum::runtime::RuntimeConfig cfg{};
+        cfg.backend = backend;
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.width = width;
+        cfg.height = height;
+        cfg.nextgen = nextgen;
+        cfg.device_selection = device_selection;
+        cfg.enable_validation = sync_validation;
+        cfg.require_validation = sync_validation;
+        cfg.enable_sync_validation = sync_validation;
+        cfg.enable_audio = false;
+        cfg.headless_audio = true;
+        cfg.scene_path = scene_path;
+        if (plugin_paths.empty()) {
+            plugin_paths = discover_soak_project_plugins(scene_path);
+        }
+        cfg.plugin_paths = plugin_paths;
+
+        if (auto st = rt.init(cfg); !st) {
+            std::fprintf(stderr, "frame-capture init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+
+#if !defined(STRATUM_NO_VULKAN)
+        const bool is_vulkan = (rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Vulkan);
+#endif
+
+        constexpr float kFixedDt = 1.0f / 60.0f;
+        for (uint32_t f = 0u; f < warmup_frames; ++f) {
+            if (auto st = rt.step_frame(kFixedDt); !st) {
+                std::fprintf(stderr, "frame-capture warmup frame %u failed: %s\n",
+                             f, st.error().message.c_str());
+                exit_code = 1;
+                break;
+            }
+        }
+
+        if (exit_code == 0) {
+            stratum::core::FrameDebugCaptureOptions opts{};
+            opts.capture_pass_previews = !pass_png_dir.empty();
+            opts.pass_preview_dir = pass_png_dir;
+            opts.include_cpu_flame_graph = true;
+            opts.include_memory_snapshot = true;
+            opts.include_culled_passes = true;
+
+            auto cap_res = rt.capture_frame_debug(opts, kFixedDt);
+            if (!cap_res) {
+                std::fprintf(stderr, "frame-capture failed: %s\n", cap_res.error().message.c_str());
+                exit_code = 1;
+            } else {
+                captured = std::move(*cap_res);
+                if (auto jst = stratum::core::export_frame_debug_capture_json(out_json_path, captured); !jst) {
+                    std::fprintf(stderr, "Failed writing capture JSON '%s': %s\n",
+                                 out_json_path.string().c_str(), jst.error().message.c_str());
+                    exit_code = 1;
+                }
+                if (exit_code == 0 && !trace_path.empty()) {
+                    if (auto tst = stratum::core::export_frame_debug_chrome_trace(trace_path, captured); !tst) {
+                        std::fprintf(stderr, "Failed writing Chrome Trace '%s': %s\n",
+                                     trace_path.string().c_str(), tst.error().message.c_str());
+                        exit_code = 1;
+                    }
+                }
+            }
+        }
+
+#if !defined(STRATUM_NO_VULKAN)
+        if (sync_validation && is_vulkan) {
+            const auto post_cap_vrep = rt.renderer().context().validation_report();
+            if (!post_cap_vrep.validation_enabled || !post_cap_vrep.sync_validation_enabled) {
+                std::fprintf(stderr,
+                             "frame-capture --sync-validation required VVL+SyncVal (vvl=%d sync=%d)\n",
+                             post_cap_vrep.validation_enabled ? 1 : 0,
+                             post_cap_vrep.sync_validation_enabled ? 1 : 0);
+                exit_code = 1;
+            } else if (post_cap_vrep.error_count > 0ULL || post_cap_vrep.sync_error_count > 0ULL) {
+                std::fprintf(stderr,
+                             "frame-capture post-readback VVL/SyncVal failure: errors=%llu sync_errors=%llu (%s)\n",
+                             static_cast<unsigned long long>(post_cap_vrep.error_count),
+                             static_cast<unsigned long long>(post_cap_vrep.sync_error_count),
+                             rt.renderer().context().last_validation_error().c_str());
+                exit_code = 1;
+            }
+        }
+#endif
+
+        rt.shutdown();
+
+#if !defined(STRATUM_NO_VULKAN)
+        if (sync_validation && is_vulkan) {
+            const auto post_td_vrep = rt.renderer().context().validation_report();
+            if (!post_td_vrep.validation_enabled || !post_td_vrep.sync_validation_enabled) {
+                std::fprintf(stderr,
+                             "frame-capture --sync-validation required VVL+SyncVal (post-teardown vvl=%d sync=%d)\n",
+                             post_td_vrep.validation_enabled ? 1 : 0,
+                             post_td_vrep.sync_validation_enabled ? 1 : 0);
+                exit_code = 1;
+            } else if (post_td_vrep.error_count > 0ULL || post_td_vrep.sync_error_count > 0ULL) {
+                std::fprintf(stderr,
+                             "frame-capture post-teardown VVL/SyncVal failure: errors=%llu sync_errors=%llu (%s)\n",
+                             static_cast<unsigned long long>(post_td_vrep.error_count),
+                             static_cast<unsigned long long>(post_td_vrep.sync_error_count),
+                             rt.renderer().context().last_validation_error().c_str());
+                exit_code = 1;
+            }
+        }
+#endif
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after frame-capture teardown: %llu live bytes remaining\n",
+                     static_cast<unsigned long long>(live_bytes));
+        exit_code = 1;
+    }
+
+    if (exit_code == 0) {
+        size_t active_passes = 0u;
+        size_t total_barriers = 0u;
+        size_t preview_pngs = 0u;
+        for (const auto& p : captured.passes) {
+            if (!p.culled) ++active_passes;
+            total_barriers += p.barriers.size();
+            if (!p.preview_png_path.empty()) ++preview_pngs;
+        }
+        std::printf("FrameCapture '%s' | backend=%s | gpu='%s' | %ux%u | passes=%zu | barriers=%zu | draws=%u | tris=%llu | gpu_ms=%.3f | cpu_ms=%.3f | previews=%zu | live_bytes=%llu\n",
+                    scene_path.filename().string().c_str(),
+                    captured.backend.c_str(),
+                    captured.gpu_name.c_str(),
+                    captured.width,
+                    captured.height,
+                    active_passes,
+                    total_barriers,
+                    captured.total_draw_calls,
+                    static_cast<unsigned long long>(captured.total_triangles),
+                    captured.gpu_frame_ms,
+                    captured.cpu_frame_ms,
+                    preview_pngs,
+                    static_cast<unsigned long long>(live_bytes));
+    }
+    return exit_code;
+}
+
 #if !defined(STRATUM_NO_VULKAN)
 int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
@@ -827,6 +1107,8 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
     bool headless = false;
     bool frames_specified = false;
     bool nextgen = false;
+    bool open_frame_debugger = false;
+    bool open_memory = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -853,6 +1135,10 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             headless = true;
         } else if (arg == "--nextgen") {
             nextgen = true;
+        } else if (arg == "--open-frame-debugger") {
+            open_frame_debugger = true;
+        } else if (arg == "--open-memory") {
+            open_memory = true;
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, frames)) {
@@ -934,7 +1220,12 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
         ecfg.height = height;
         ecfg.scene_path = scene_path;
         ecfg.nextgen_rendering = nextgen;
+        ecfg.open_frame_debugger = open_frame_debugger;
+        ecfg.open_memory_visualizer = open_memory;
         ecfg.poll_disk = !scene_path.empty();
+        if (plugin_paths.empty() && !scene_path.empty()) {
+            plugin_paths = discover_soak_project_plugins(scene_path);
+        }
         ecfg.plugin_paths = plugin_paths;
 
         if (auto st = app.init(ecfg); !st) {
@@ -3502,6 +3793,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "editor") {
         return cmd_editor(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "frame-capture") {
+        return cmd_frame_capture(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "bench") {

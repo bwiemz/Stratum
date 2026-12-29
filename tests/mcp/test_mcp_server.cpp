@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 23 tools exist!
+        // 2. tools/list -> assert all 25 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 23u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 25u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -763,6 +763,31 @@ scene "Rank10Arena" {
             }
         }
 
+        // 13c. Rank 10 profiler.frame_capture + memory.snapshot (baseline + diff) over live stdio MCP!
+        {
+            const fs::path fc_json = tmp.path / "mcp_live_frame_cap.json";
+            JsonValue fc_args = JsonValue::make_object();
+            fc_args.set("width", 320u);
+            fc_args.set("height", 240u);
+            fc_args.set("include_gpu", true);
+            fc_args.set("export_json_path", fc_json.string());
+            auto fc_r = client.call_tool(id++, "profiler.frame_capture", std::move(fc_args));
+            STRATUM_EXPECT_EQ(fc_r.find("backend")->string_val, std::string("vulkan"));
+            STRATUM_EXPECT_TRUE(fc_r.find("passes")->array_val.size() >= 4u);
+            STRATUM_EXPECT_TRUE(fc_r.find("cpu_flame_graph")->array_val.size() >= 1u);
+            STRATUM_EXPECT_TRUE(fs::exists(fc_json));
+
+            auto ms0 = client.call_tool(id++, "memory.snapshot",
+                                        parse_ok(R"({"label":"base","save_as":"b0","include_gpu":true,"width":256,"height":144})"));
+            STRATUM_EXPECT_EQ(ms0.find("saved_as")->string_val, std::string("b0"));
+            STRATUM_EXPECT_TRUE(ms0.find("snapshot")->find("gpu")->find("available")->bool_val);
+
+            auto ms1 = client.call_tool(id++, "memory.snapshot",
+                                        parse_ok(R"({"label":"check","diff_against":"b0","include_gpu":false})"));
+            STRATUM_EXPECT_TRUE(ms1.find("diff") && ms1.find("diff")->is_object());
+            STRATUM_EXPECT_EQ(ms1.find("diff_against")->string_val, std::string("b0"));
+        }
+
         // 14. Stop Play mode (Rank 5 isolation) + scene.rollback restore + project.package (Rank 3)!
         auto stop_r = client.call_tool(id++, "runtime.play", parse_ok(R"({"stop": true})"));
         STRATUM_EXPECT_FALSE(stop_r.find("playing")->bool_val);
@@ -826,7 +851,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 23u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 25u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({

@@ -2,6 +2,7 @@
 
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
@@ -531,6 +532,28 @@ public:
     [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;
 
     [[nodiscard]] rhi::VramStats vram_stats() const;
+    [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(
+        const assets::AssetRegistry* assets = nullptr,
+        std::string_view label = {}) const;
+
+    // Rank 10 Integrated CPU/GPU Frame Debugger (opt-in, zero hot-path overhead when unarmed)
+    void request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts = {});
+    [[nodiscard]] bool is_frame_debug_capture_armed() const noexcept {
+        return frame_debug_capture_armed_;
+    }
+    [[nodiscard]] bool has_captured_frame_debug() const noexcept {
+        return has_pending_frame_debug_capture_;
+    }
+    [[nodiscard]] Status finalize_frame_debug_capture(
+        core::FrameDebugCapture& out,
+        const assets::AssetRegistry* assets = nullptr);
+    [[nodiscard]] Status readback_attachment_preview_rgba8(
+        std::string_view attachment_name,
+        uint32_t max_dim,
+        std::vector<uint8_t>& out_rgba8,
+        uint32_t& out_width,
+        uint32_t& out_height);
+
     [[nodiscard]] rhi::HardwareFeatureReport hardware_feature_report() const;
     [[nodiscard]] bool vt_fallback_active() const noexcept { return vt_fallback_active_; }
     [[nodiscard]] const std::string& vt_status_reason() const noexcept { return vt_status_reason_; }
@@ -1055,6 +1078,14 @@ private:
     bool rt_fallback_active_ = false;
     std::string rt_status_reason_;
     FrameStats last_stats_{};
+    float last_tracked_pass_ms_[27]{};
+
+    // Rank 10 opt-in single-frame debug capture state (untouched on normal hot path)
+    bool frame_debug_capture_armed_ = false;
+    bool has_pending_frame_debug_capture_ = false;
+    core::FrameDebugCaptureOptions frame_debug_opts_{};
+    core::FrameDebugCapture pending_frame_debug_capture_{};
+    bool pending_capture_had_overlays_ = false;
     bool initialized_ = false;
 };
 

@@ -814,6 +814,72 @@ ResidencyStats AssetResidencyManager::stats() const noexcept {
     return s;
 }
 
+core::ResidencyMemoryDebugInfo AssetResidencyManager::debug_memory_info(size_t max_top_assets) const {
+    core::ResidencyMemoryDebugInfo out{};
+    std::vector<ResidencyRecord> recs;
+    {
+        std::lock_guard lock(mutex_);
+        out.tracked_count = static_cast<uint32_t>(records_.size());
+        recs.reserve(records_.size());
+        for (const auto& [key, rec] : records_) {
+            (void)key;
+            switch (rec.state) {
+                case ResidencyState::Queued:    ++out.queued_count; break;
+                case ResidencyState::Streaming: ++out.streaming_count; break;
+                case ResidencyState::Resident:  ++out.resident_count; break;
+                case ResidencyState::Pinned:
+                    ++out.resident_count;
+                    ++out.pinned_count;
+                    break;
+                case ResidencyState::Unloaded:
+                case ResidencyState::Evicting:
+                    break;
+            }
+            if (rec.cpu_bytes > 0ULL || rec.gpu_bytes > 0ULL ||
+                rec.state == ResidencyState::Resident || rec.state == ResidencyState::Pinned) {
+                recs.push_back(rec);
+            }
+        }
+        out.cpu_used_bytes = cpu_used_bytes_;
+        out.cpu_peak_bytes = cpu_peak_bytes_;
+        out.cpu_soft_budget_bytes = config_.cpu_soft_budget_bytes;
+        out.cpu_hard_budget_bytes = config_.cpu_hard_budget_bytes;
+        out.gpu_used_bytes = gpu_used_bytes_;
+        out.gpu_peak_bytes = gpu_peak_bytes_;
+        out.gpu_soft_budget_bytes = config_.gpu_soft_budget_bytes;
+        out.gpu_hard_budget_bytes = config_.gpu_hard_budget_bytes;
+        out.evictions_total = evictions_total_;
+        out.reloads_total = reloads_total_;
+        out.thrash_warnings = thrash_warnings_;
+    }
+
+    std::sort(recs.begin(), recs.end(), [](const ResidencyRecord& a, const ResidencyRecord& b) {
+        const uint64_t ta = a.cpu_bytes + a.gpu_bytes;
+        const uint64_t tb = b.cpu_bytes + b.gpu_bytes;
+        if (ta != tb) return ta > tb;
+        if (a.kind != b.kind) return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+        return a.asset_id < b.asset_id;
+    });
+
+    const size_t n = std::min(max_top_assets, recs.size());
+    out.top_assets.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const ResidencyRecord& r = recs[i];
+        out.top_assets.push_back(core::ResidentAssetDebugEntry{
+            r.asset_id,
+            std::string(to_string(r.kind)),
+            std::string(to_string(r.state)),
+            r.source.uri,
+            r.cpu_bytes,
+            r.gpu_bytes,
+            r.pin_count,
+            r.visible,
+            r.priority
+        });
+    }
+    return out;
+}
+
 void AssetResidencyManager::clear() noexcept {
     std::lock_guard lock(mutex_);
     records_.clear();

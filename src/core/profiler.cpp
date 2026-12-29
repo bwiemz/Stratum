@@ -761,6 +761,94 @@ ProfilerSnapshot Profiler::snapshot(uint32_t max_frames) {
     return out;
 }
 
+ProfilerRawFrame Profiler::snapshot_raw_frame(uint64_t frame_index) {
+    ProfilerRawFrame out{};
+    ProfilerState& st = state();
+
+    std::scoped_lock lock(st.registry_mutex);
+    out.thread_names = st.thread_names;
+
+    if (st.history_count == 0u) {
+        if (!st.pending_gpu_spans.empty()) {
+            out.gpu_spans.reserve(st.pending_gpu_spans.size());
+            for (const RawGpuSpan& gs : st.pending_gpu_spans) {
+                out.gpu_spans.push_back(ProfileGpuSpanRecord{
+                    gs.name, gs.start_ns, gs.end_ns, gs.frame_index
+                });
+            }
+        }
+        return out;
+    }
+
+    const uint32_t oldest_idx = (st.history_count < kMaxHistoryFrames)
+        ? 0u
+        : st.history_write_pos;
+    const StoredFrame* selected = nullptr;
+
+    if (frame_index == 0u) {
+        const uint32_t latest_idx = (st.history_write_pos + kMaxHistoryFrames - 1u) % kMaxHistoryFrames;
+        selected = &st.history[latest_idx];
+    } else {
+        for (uint32_t i = 0u; i < st.history_count; ++i) {
+            const uint32_t idx = (oldest_idx + i) % kMaxHistoryFrames;
+            if (st.history[idx].frame_index == frame_index) {
+                selected = &st.history[idx];
+                break;
+            }
+        }
+        if (!selected) {
+            const uint32_t latest_idx = (st.history_write_pos + kMaxHistoryFrames - 1u) % kMaxHistoryFrames;
+            selected = &st.history[latest_idx];
+        }
+    }
+
+    out.frame_index = selected->frame_index;
+    out.start_ns = selected->start_ns;
+    out.end_ns = selected->end_ns;
+
+    out.cpu_events.reserve(selected->cpu_events.size());
+    for (const RawEvent& ev : selected->cpu_events) {
+        out.cpu_events.push_back(ProfileEventRecord{
+            ev.name,
+            ev.category[0] ? std::string(ev.category) : std::string("cpu"),
+            ev.tid,
+            ev.depth,
+            ev.start_ns,
+            ev.end_ns,
+            ev.self_ns,
+            selected->frame_index
+        });
+    }
+
+    out.counters.reserve(selected->counters.size());
+    for (const RawEvent& cv : selected->counters) {
+        out.counters.push_back(ProfileCounterRecord{
+            cv.name,
+            cv.counter_value,
+            cv.start_ns,
+            selected->frame_index
+        });
+    }
+
+    out.gpu_spans.reserve(selected->gpu_spans.size() + st.pending_gpu_spans.size());
+    for (const RawGpuSpan& gs : selected->gpu_spans) {
+        out.gpu_spans.push_back(ProfileGpuSpanRecord{
+            gs.name, gs.start_ns, gs.end_ns,
+            gs.frame_index != 0u ? gs.frame_index : selected->frame_index
+        });
+    }
+    if (frame_index == 0u && !st.pending_gpu_spans.empty()) {
+        for (const RawGpuSpan& gs : st.pending_gpu_spans) {
+            out.gpu_spans.push_back(ProfileGpuSpanRecord{
+                gs.name, gs.start_ns, gs.end_ns,
+                gs.frame_index != 0u ? gs.frame_index : selected->frame_index
+            });
+        }
+    }
+
+    return out;
+}
+
 std::string Profiler::to_chrome_trace_json(uint32_t max_frames) {
     ProfilerState& st = state();
     std::scoped_lock lock(st.registry_mutex);

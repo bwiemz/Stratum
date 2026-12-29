@@ -3,6 +3,7 @@
 #if defined(STRATUM_NO_VULKAN)
 
 #include "stratum/animation/animation_cpu.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/simulation_session.hpp"
@@ -256,6 +257,13 @@ public:
     }
     [[nodiscard]] rhi::HardwareFeatureReport hardware_feature_report() const;
 
+    // Rank 10 Integrated CPU/GPU Frame Debugger & Memory Visualization (opt-in, zero overhead when idle)
+    void request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts = {});
+    [[nodiscard]] Result<core::FrameDebugCapture> capture_frame_debug(
+        const core::FrameDebugCaptureOptions& opts = {},
+        float raw_dt = 1.0f / 60.0f);
+    [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(std::string_view label = {}) const;
+
     void request_quit() noexcept { quit_requested_ = true; }
     [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
@@ -370,6 +378,8 @@ private:
     rhi::SoftwareRhiBackend sw_rhi_{};
     PendingSceneTransition pending_transition_{};
     CpuFrameStats last_stats_{};
+    core::FrameDebugCaptureOptions pending_frame_debug_opts_{};
+    bool frame_debug_capture_requested_ = false;
     uint64_t frames_stepped_ = 0ULL;
     bool sw_frame_dirty_ = true;
     bool quit_requested_ = false;
@@ -381,6 +391,7 @@ private:
 #else
 
 #include "stratum/animation/animation_system.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/platform/window.hpp"
 #include "stratum/render/renderer.hpp"
 #include "stratum/runtime/simulation_session.hpp"
@@ -631,6 +642,13 @@ public:
     [[nodiscard]] Status dump_png(const std::filesystem::path& out_path);
     [[nodiscard]] std::string_view active_backend_name() const noexcept;
     [[nodiscard]] rhi::HardwareFeatureReport hardware_feature_report() const;
+
+    // Rank 10 Integrated CPU/GPU Frame Debugger & Memory Visualization (opt-in, zero overhead when idle)
+    void request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts = {});
+    [[nodiscard]] Result<core::FrameDebugCapture> capture_frame_debug(
+        const core::FrameDebugCaptureOptions& opts = {},
+        float raw_dt = 1.0f / 60.0f);
+    [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(std::string_view label = {}) const;
 
     void request_quit() noexcept { quit_requested_ = true; }
     [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }

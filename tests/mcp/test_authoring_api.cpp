@@ -614,6 +614,25 @@ scene "PlayArena" {
         STRATUM_EXPECT_FALSE(prof->find("gpu")->find("gpu_active")->bool_val);
         STRATUM_EXPECT_TRUE(prof->find("process")->find("rss_bytes")->number_val > 0.0);
 
+        // 7b. profiler.frame_capture + memory.snapshot (CPU-only baseline & delta diff!)
+        auto fcap = sess.call_tool("profiler.frame_capture", parse_ok(R"({"include_gpu": false, "width": 320, "height": 180})"));
+        STRATUM_EXPECT_TRUE(fcap.has_value());
+        if (fcap) {
+            STRATUM_EXPECT_EQ(fcap->find("backend")->string_val, std::string("cpu"));
+            STRATUM_EXPECT_TRUE(fcap->find("passes")->array_val.size() >= 1u);
+            STRATUM_EXPECT_TRUE(fcap->find("cpu_flame_graph")->array_val.size() >= 1u);
+        }
+
+        auto ms_base = sess.call_tool("memory.snapshot", parse_ok(R"({"label":"b0","save_as":"b0","include_gpu":false})"));
+        STRATUM_EXPECT_TRUE(ms_base.has_value());
+        void* mcp_cpu_leak = tracked_alloc(4096u, 64u, MemoryTag::AI);
+        auto ms_diff = sess.call_tool("memory.snapshot", parse_ok(R"({"label":"b1","diff_against":"b0","include_gpu":false})"));
+        STRATUM_EXPECT_TRUE(ms_diff.has_value());
+        if (ms_diff) {
+            STRATUM_EXPECT_TRUE(ms_diff->find("diff")->find("cpu_total_delta_bytes")->number_val >= 4096.0);
+        }
+        tracked_free(mcp_cpu_leak, 4096u, MemoryTag::AI);
+
         // 8. Stop Play mode: authoring SceneDocument preserved untouched + .streplay saved!
         auto stop_res = sess.call_tool("runtime.play", parse_ok(R"({"stop": true})"));
         STRATUM_EXPECT_TRUE(stop_res.has_value());
@@ -684,9 +703,9 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
         STRATUM_EXPECT_EQ(resps.size(), 7u);
         STRATUM_EXPECT_EQ(resps[0].find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         STRATUM_EXPECT_TRUE(resps[1].find("result")->is_object()); // ping
-        // tools/list MUST expose all 23 exact tools with object inputSchema!
+        // tools/list MUST expose all 25 exact tools with object inputSchema!
         const auto* tools = resps[2].find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 23u);
+        STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 25u);
         std::unordered_set<std::string> names;
         for (const auto& t : tools->array_val) {
             names.insert(t.find("name")->string_val);
@@ -696,7 +715,8 @@ STRATUM_TEST(mcp_server_ndjson_content_length_and_jsonrpc_error_codes) {
                                 "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
                                 "runtime.play", "runtime.step", "runtime.inspect",
                                 "runtime.assert", "render.capture", "render.capabilities", "physics.debug",
-                                "profiler.capture", "editor.undo", "project.package",
+                                "profiler.capture", "profiler.frame_capture", "memory.snapshot",
+                                "editor.undo", "project.package",
                                 "blueprint.inspect", "blueprint.edit", "blueprint.compile",
                                 "schema.components", "diagnostic.snapshot"}) {
             STRATUM_EXPECT_TRUE(names.contains(req));

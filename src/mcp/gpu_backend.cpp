@@ -500,6 +500,130 @@ public:
         renderer.shutdown();
         return report;
     }
+
+    Result<core::FrameDebugCapture> capture_frame_debug(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        const FrameDebugMcpRequest& req) override {
+        const uint32_t w = std::clamp(req.width, 16u, 4096u);
+        const uint32_t h = std::clamp(req.height, 16u, 4096u);
+
+        CameraOverrideGuard cam_guard(world);
+        RenderCaptureRequest def_req{};
+        if (auto cam_st = cam_guard.apply(doc, def_req); !cam_st) {
+            return std::unexpected(cam_st.error());
+        }
+
+        const bool auto_adv = scene_uses_advanced_lighting(doc, world);
+        render::RendererConfig rcfg = req.nextgen
+            ? render::RendererConfig::nextgen_defaults()
+            : render::RendererConfig{};
+        if (req.nextgen || auto_adv) {
+            rcfg.enable_advanced_lighting = true;
+        }
+        rcfg.headless = true;
+        rcfg.width = w;
+        rcfg.height = h;
+        rcfg.device_selection = req.device_selection;
+        rcfg.enable_validation = false;
+
+        render::Renderer renderer;
+        if (auto st = renderer.init(rcfg); !st) {
+            return std::unexpected(st.error());
+        }
+
+        ui::UiRenderer ui_ren;
+        uint32_t ov_handle = 0u;
+        struct UiOverlayBind {
+            ui::UiRenderer* ren;
+            const ui::UiDrawList* dl;
+            uint32_t frame;
+        } ui_bind{&ui_ren, nullptr, 0u};
+
+        if (ui_ctx && ui_ctx->is_initialized()) {
+            ui_ctx->layout_and_build(w, h);
+            if (!ui_ctx->draw_list().empty()) {
+                auto* vk_ctx = const_cast<rhi::VkContext*>(&renderer.context());
+                if (ui_ren.init(vk_ctx, ui_ctx->font()) &&
+                    ui_ren.prepare_textures(ui_ctx->draw_list(), &assets)) {
+                    ui_bind.dl = &ui_ctx->draw_list();
+                    ov_handle = renderer.add_overlay_callback(
+                        [](const render::OverlayRenderContext& ctx, void* ud) {
+                            auto* b = static_cast<UiOverlayBind*>(ud);
+                            if (b && b->ren && b->dl) {
+                                (void)b->ren->render(ctx, *b->dl, b->frame++);
+                            }
+                        },
+                        &ui_bind, 0);
+                }
+            }
+        }
+
+        // Warmup 1 frame so textures/meshes/residency are resident before capturing
+        if (auto wr = renderer.render_world(world, assets); !wr) {
+            if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
+            ui_ren.shutdown();
+            renderer.shutdown();
+            return std::unexpected(wr.error());
+        }
+
+        const bool prof_on = core::Profiler::is_enabled();
+        if (prof_on) core::Profiler::begin_frame();
+        renderer.request_frame_debug_capture(req.capture_opts);
+        {
+            STRATUM_PROFILE_CAT("McpFrameDebugCapture", "mcp");
+            if (auto rres = renderer.render_world(world, assets); !rres) {
+                if (prof_on) core::Profiler::end_frame();
+                if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
+                ui_ren.shutdown();
+                renderer.shutdown();
+                return std::unexpected(rres.error());
+            }
+        }
+        if (prof_on) core::Profiler::end_frame();
+
+        renderer.sync_residency_gpu_usage(assets);
+        core::FrameDebugCapture cap{};
+        Status fst = renderer.finalize_frame_debug_capture(cap, &assets);
+        if (ov_handle != 0u) {
+            renderer.remove_overlay_callback(ov_handle);
+        }
+        ui_ren.shutdown();
+        renderer.shutdown();
+        if (!fst) {
+            return std::unexpected(fst.error());
+        }
+        return cap;
+    }
+
+    Result<core::MemoryDebugSnapshot> capture_gpu_memory_snapshot(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        uint32_t width,
+        uint32_t height,
+        bool nextgen,
+        const rhi::VkDeviceSelection& device_selection,
+        std::string_view label) override {
+        FrameDebugMcpRequest req{};
+        req.width = width;
+        req.height = height;
+        req.nextgen = nextgen;
+        req.device_selection = device_selection;
+        req.capture_opts.include_cpu_flame_graph = false;
+        req.capture_opts.include_memory_snapshot = true;
+        req.capture_opts.capture_pass_previews = false;
+        auto cap_res = capture_frame_debug(doc, world, assets, ui_ctx, req);
+        if (!cap_res) {
+            return std::unexpected(cap_res.error());
+        }
+        core::MemoryDebugSnapshot snap = std::move(cap_res->memory);
+        snap.label = std::string(label);
+        return snap;
+    }
 };
 
 } // namespace

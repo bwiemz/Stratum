@@ -285,7 +285,10 @@ Status UiCanvas::init(rhi::VkContext* ctx, VkFormat color_format) {
         kAtlasWidth, kAtlasHeight, 1, 1,
         VK_FORMAT_R8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_VIEW_TYPE_2D,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        1, 0, core::GpuMemoryCategory::UI);
     if (!img_res) {
         stratum::tracked_free(atlas_pixels, atlas_bytes, MemoryTag::Editor);
         shutdown();
@@ -299,6 +302,29 @@ Status UiCanvas::init(rhi::VkContext* ctx, VkFormat color_format) {
         shutdown();
         return ust;
     }
+
+    // Create 1x1 fallback RGBA8 preview texture for binding 1
+    auto prev_res = ctx_->create_image_ex(
+        1, 1, 1, 1,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_VIEW_TYPE_2D,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        1, 0, core::GpuMemoryCategory::UI);
+    if (!prev_res) {
+        shutdown();
+        return std::unexpected(prev_res.error());
+    }
+    preview_tex_ = *prev_res;
+    const uint8_t fallback_px[4] = {32u, 38u, 48u, 255u};
+    if (auto pst = ctx_->upload_image_data(preview_tex_, fallback_px, sizeof(fallback_px), false); !pst) {
+        shutdown();
+        return pst;
+    }
+    has_preview_tex_ = false;
+    preview_tex_w_ = 0u;
+    preview_tex_h_ = 0u;
 
     const auto& vk = ctx_->vk();
     VkDevice dev = ctx_->device();
@@ -317,7 +343,15 @@ Status UiCanvas::init(rhi::VkContext* ctx, VkFormat color_format) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create UI font sampler"));
     }
 
-    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+    VkSamplerCreateInfo psci = sci;
+    psci.magFilter = VK_FILTER_LINEAR;
+    psci.minFilter = VK_FILTER_LINEAR;
+    if (vk.create_sampler(dev, &psci, nullptr, &preview_sampler_) != VK_SUCCESS) {
+        shutdown();
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create UI preview sampler"));
+    }
+
+    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = 2;
@@ -328,12 +362,14 @@ Status UiCanvas::init(rhi::VkContext* ctx, VkFormat color_format) {
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create UI descriptor pool"));
     }
 
-    const VkDescriptorSetLayoutBinding binding{
-        0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding bindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 1;
-    dslci.pBindings = &binding;
+    dslci.bindingCount = 2;
+    dslci.pBindings = bindings;
     if (vk.create_descriptor_set_layout(dev, &dslci, nullptr, &desc_layout_) != VK_SUCCESS) {
         shutdown();
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create UI descriptor set layout"));
@@ -351,14 +387,22 @@ Status UiCanvas::init(rhi::VkContext* ctx, VkFormat color_format) {
 
     const VkDescriptorImageInfo img_info{
         font_sampler_, font_atlas_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.dstSet = desc_set_;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &img_info;
-    vk.update_descriptor_sets(dev, 1, &write, 0, nullptr);
+    const VkDescriptorImageInfo prev_info{
+        preview_sampler_, preview_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = desc_set_;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &img_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = desc_set_;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &prev_info;
+    vk.update_descriptor_sets(dev, 2, writes, 0, nullptr);
 
     const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(UiPush)};
     VkPipelineLayoutCreateInfo plci{};
@@ -566,12 +610,21 @@ void UiCanvas::shutdown() noexcept {
             vk.destroy_descriptor_pool(dev, desc_pool_, nullptr);
             desc_pool_ = VK_NULL_HANDLE;
         }
+        if (preview_sampler_ != VK_NULL_HANDLE && vk.destroy_sampler) {
+            vk.destroy_sampler(dev, preview_sampler_, nullptr);
+            preview_sampler_ = VK_NULL_HANDLE;
+        }
         if (font_sampler_ != VK_NULL_HANDLE && vk.destroy_sampler) {
             vk.destroy_sampler(dev, font_sampler_, nullptr);
             font_sampler_ = VK_NULL_HANDLE;
         }
+        ctx_->destroy_image(preview_tex_);
         ctx_->destroy_image(font_atlas_);
     }
+
+    has_preview_tex_ = false;
+    preview_tex_w_ = 0u;
+    preview_tex_h_ = 0u;
 
     if (tracked_cpu_bytes_ > 0) {
         MemoryTracker::record_free(MemoryTag::Editor, tracked_cpu_bytes_);
@@ -1211,6 +1264,94 @@ Status UiCanvas::render(const render::OverlayRenderContext& ctx, uint32_t frame_
 
     vk.cmd_end_rendering(ctx.cmd);
     return {};
+}
+
+Status UiCanvas::set_preview_texture(const uint8_t* rgba8, uint32_t width, uint32_t height) {
+    if (!initialized_ || !ctx_ || !ctx_->is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "UiCanvas not initialized"));
+    }
+    if (!rgba8 || width == 0u || height == 0u) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid preview texture dimensions"));
+    }
+
+    const auto& vk = ctx_->vk();
+    VkDevice dev = ctx_->device();
+    if (vk.device_wait_idle) {
+        vk.device_wait_idle(dev);
+    }
+
+    const size_t bytes = static_cast<size_t>(width) * height * 4u;
+    const bool need_new_image = (!preview_tex_.is_valid() ||
+                                 preview_tex_.width != width ||
+                                 preview_tex_.height != height);
+    if (need_new_image) {
+        // Create & upload into a new GpuImage first so desc_set_ binding 1 NEVER references a destroyed view on failure
+        auto img_res = ctx_->create_image_ex(
+            width, height, 1, 1,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_VIEW_TYPE_2D,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            1, 0, core::GpuMemoryCategory::UI);
+        if (!img_res) {
+            return std::unexpected(img_res.error());
+        }
+        rhi::GpuImage new_tex = *img_res;
+        if (auto st = ctx_->upload_image_data(new_tex, rgba8, bytes, false); !st) {
+            ctx_->destroy_image(new_tex);
+            return st;
+        }
+
+        const VkDescriptorImageInfo prev_info{
+            preview_sampler_, new_tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = desc_set_;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &prev_info;
+        vk.update_descriptor_sets(dev, 1, &write, 0, nullptr);
+
+        rhi::GpuImage old_tex = preview_tex_;
+        preview_tex_ = new_tex;
+        ctx_->destroy_image(old_tex);
+    } else {
+        if (auto st = ctx_->upload_image_data(preview_tex_, rgba8, bytes, false); !st) {
+            return st;
+        }
+
+        const VkDescriptorImageInfo prev_info{
+            preview_sampler_, preview_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = desc_set_;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &prev_info;
+        vk.update_descriptor_sets(dev, 1, &write, 0, nullptr);
+    }
+
+    has_preview_tex_ = true;
+    preview_tex_w_ = width;
+    preview_tex_h_ = height;
+    return {};
+}
+
+void UiCanvas::clear_preview_texture() noexcept {
+    has_preview_tex_ = false;
+    preview_tex_w_ = 0u;
+    preview_tex_h_ = 0u;
+}
+
+void UiCanvas::add_preview_image(float x, float y, float w, float h, uint32_t tint) {
+    if (w <= 0.0f || h <= 0.0f || !has_preview_tex_) {
+        return;
+    }
+    // u in [2.0, 3.0] selects binding 1 preview_tex in editor_ui.frag
+    push_quad(x, y, x + w, y + h, 2.0f, 0.0f, 3.0f, 1.0f, tint);
 }
 
 } // namespace stratum::editor

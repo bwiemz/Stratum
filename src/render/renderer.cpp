@@ -1,5 +1,6 @@
 #include "stratum/render/renderer.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
@@ -724,24 +725,30 @@ Status Renderer::create_render_targets(uint32_t render_w,
     auto shadow_res = ctx_.create_image(
         config_.shadow_map_size, config_.shadow_map_size,
         VK_FORMAT_D32_SFLOAT,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT);
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
     if (!shadow_res) return std::unexpected(shadow_res.error());
     shadow_img_ = *shadow_res;
 
     auto hdr_res = ctx_.create_image(
         render_w, render_h,
         VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
     if (!hdr_res) return std::unexpected(hdr_res.error());
     hdr_img_ = *hdr_res;
 
     auto depth_res = ctx_.create_image(
         render_w, render_h,
         VK_FORMAT_D32_SFLOAT,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT);
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
     if (!depth_res) return std::unexpected(depth_res.error());
     depth_img_ = *depth_res;
 
@@ -749,7 +756,9 @@ Status Renderer::create_render_targets(uint32_t render_w,
         display_w, display_h,
         VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
     if (!ldr_res) return std::unexpected(ldr_res.error());
     ldr_img_ = *ldr_res;
 
@@ -787,8 +796,10 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
     auto nr_res = ctx_.create_image(
         width, height,
         VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT);
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
     if (!nr_res) {
         destroy_nextgen_targets();
         return std::unexpected(nr_res.error());
@@ -7520,6 +7531,10 @@ void Renderer::readback_slot_timestamps(FrameResources& fr, bool wait_for_result
         return (b >= a) ? static_cast<float>(static_cast<double>(b - a) * ns_to_ms) : 0.0f;
     };
 
+    for (uint32_t p = 0u; p < kNumTrackedPasses; ++p) {
+        last_tracked_pass_ms_[p] = pair_ms(p);
+    }
+
     if (pair_ok[0] && pair_ok[1] && pair_ok[2] && pair_ok[3]) {
         last_stats_.cull_ms = pair_ms(0u);
         last_stats_.shadow_ms = pair_ms(1u);
@@ -7620,6 +7635,70 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.pipeline_cache_bytes = 0u;
         last_stats_.shader_cache_hits = scs.hits;
         last_stats_.shader_cache_misses = scs.misses;
+
+        if (frame_debug_capture_armed_) [[unlikely]] {
+            frame_debug_capture_armed_ = false;
+            pending_frame_debug_capture_ = core::FrameDebugCapture{};
+            pending_frame_debug_capture_.frame_index = frame_index_;
+            pending_frame_debug_capture_.cpu_frame_ms = static_cast<double>(rres->cpu_ms);
+            pending_frame_debug_capture_.gpu_frame_ms = static_cast<double>(rres->gpu_ms);
+            pending_frame_debug_capture_.backend = std::string(rhi::to_string(active_backend_));
+            pending_frame_debug_capture_.gpu_name = alt_backend_->capabilities().device_name;
+            pending_frame_debug_capture_.width = config_.width;
+            pending_frame_debug_capture_.height = config_.height;
+            pending_frame_debug_capture_.render_width = config_.width;
+            pending_frame_debug_capture_.render_height = config_.height;
+
+            if (rres->shadow_draws > 0u) {
+                core::FrameDebugPass sp{};
+                sp.pass_index = static_cast<uint32_t>(pending_frame_debug_capture_.passes.size());
+                sp.declaration_index = sp.pass_index;
+                sp.name = "Shadow";
+                sp.stage = "Graphics";
+                sp.writes = {"ShadowMap"};
+                sp.draw_calls = rres->shadow_draws;
+                sp.instances = rres->shadow_draws;
+                sp.pipeline_binds = 1u;
+                sp.cpu_submit_ms = static_cast<double>(rres->cpu_ms) * 0.2;
+                pending_frame_debug_capture_.passes.push_back(std::move(sp));
+            }
+            {
+                core::FrameDebugPass mp{};
+                mp.pass_index = static_cast<uint32_t>(pending_frame_debug_capture_.passes.size());
+                mp.declaration_index = mp.pass_index;
+                mp.name = (active_backend_ == rhi::RhiBackendKind::OpenGL) ? "OpenGL_PBR" : "Software_PBR";
+                mp.stage = "Graphics";
+                if (rres->shadow_draws > 0u) {
+                    mp.depends_on.push_back(0u);
+                    mp.reads.push_back("ShadowMap");
+                }
+                mp.writes = {"LDRColor", "Depth"};
+                mp.draw_calls = rres->visible_draws;
+                mp.triangles = rres->triangles_rendered;
+                mp.instances = rres->total_instances;
+                mp.pipeline_binds = rres->visible_draws > 0u ? 1u : 0u;
+                mp.gpu_ms = static_cast<double>(rres->gpu_ms);
+                mp.cpu_submit_ms = static_cast<double>(rres->cpu_ms) * (rres->shadow_draws > 0u ? 0.8 : 1.0);
+                pending_frame_debug_capture_.passes.push_back(std::move(mp));
+            }
+            {
+                core::FrameDebugResource ldr_r{};
+                ldr_r.name = "LDRColor";
+                ldr_r.is_image = true;
+                ldr_r.format = "R8G8B8A8_UNORM";
+                ldr_r.width = config_.width;
+                ldr_r.height = config_.height;
+                ldr_r.transient = false;
+                ldr_r.alive = true;
+                ldr_r.is_output = true;
+                ldr_r.first_pass = 0u;
+                ldr_r.last_pass = static_cast<uint32_t>(pending_frame_debug_capture_.passes.size() - 1u);
+                ldr_r.size_bytes = static_cast<uint64_t>(config_.width) * config_.height * 4ULL;
+                pending_frame_debug_capture_.resources.push_back(std::move(ldr_r));
+            }
+            pending_frame_debug_capture_.recompute_totals();
+            has_pending_frame_debug_capture_ = true;
+        }
         return last_stats_;
     }
 
@@ -8746,9 +8825,35 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
+    struct FrameDebugGraphObserver final : public IRenderGraphObserver {
+        struct PassObs {
+            std::vector<core::FrameDebugBarrier> barriers;
+            double cpu_submit_ms = 0.0;
+        };
+        std::vector<PassObs> passes;
+
+        void on_pass_barriers(uint32_t exec_idx,
+                              uint32_t /*decl_idx*/,
+                              std::string_view /*pass_name*/,
+                              const std::vector<core::FrameDebugBarrier>& barriers) override {
+            if (exec_idx >= passes.size()) passes.resize(static_cast<size_t>(exec_idx) + 1u);
+            passes[exec_idx].barriers = barriers;
+        }
+
+        void on_pass_executed(uint32_t exec_idx,
+                              uint32_t /*decl_idx*/,
+                              std::string_view /*pass_name*/,
+                              double cpu_submit_ms) override {
+            if (exec_idx >= passes.size()) passes.resize(static_cast<size_t>(exec_idx) + 1u);
+            passes[exec_idx].cpu_submit_ms = cpu_submit_ms;
+        }
+    };
+
+    const bool capture_this_frame = frame_debug_capture_armed_;
+    FrameDebugGraphObserver rg_observer;
     {
         STRATUM_PROFILE_CAT("Renderer::GraphExecute", "render");
-        fr.graph.execute(fr.cmd, vk);
+        fr.graph.execute(fr.cmd, vk, capture_this_frame ? &rg_observer : nullptr);
     }
 
     // Sync persistent layouts & barrier states after graph execution
@@ -9163,6 +9268,161 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             return std::unexpected(vst.error());
         }
     }
+
+    if (capture_this_frame) [[unlikely]] {
+        frame_debug_capture_armed_ = false;
+        core::FrameDebugCapture cap{};
+        cap.frame_index = frame_index_;
+        cap.cpu_frame_ms = static_cast<double>(last_stats_.cpu_record_ms);
+        cap.backend = std::string(rhi::to_string(active_backend_));
+        cap.gpu_name = std::string(ctx_.device_properties().deviceName);
+        cap.width = config_.width;
+        cap.height = config_.height;
+        cap.render_width = render_width_;
+        cap.render_height = render_height_;
+
+        fr.graph.inspect_capture(cap, frame_debug_opts_.include_culled_passes, false);
+
+        // Compute exact submitted triangle counts from cpu_instances_ + custom/transparent draws
+        uint64_t opaque_tris = 0ULL;
+        uint64_t shadow_tris = 0ULL;
+        for (uint32_t i = 0u; i < opaque_count && i < cpu_instances_.size(); ++i) {
+            const uint32_t mid = cpu_instances_[i].mesh_id;
+            if (mid < cpu_mesh_descs_.size()) {
+                const uint64_t tris = static_cast<uint64_t>(cpu_mesh_descs_[mid].index_count / 3u);
+                opaque_tris += tris;
+                if ((cpu_instances_[i].flags & 2u) != 0u) {
+                    shadow_tris += tris;
+                }
+            }
+        }
+        uint64_t custom_opaque_tris = 0ULL;
+        uint32_t distinct_custom_pipes = 0u;
+        {
+            std::unordered_set<uint64_t> seen_custom;
+            for (const DirectDrawItem& item : fr.submitted_custom_opaque_draws) {
+                custom_opaque_tris += static_cast<uint64_t>(item.index_count / 3u);
+                if (seen_custom.insert(item.custom_material_id).second) {
+                    ++distinct_custom_pipes;
+                }
+            }
+        }
+        uint64_t transparent_tris = 0ULL;
+        for (const DirectDrawItem& item : fr.submitted_transparent_draws) {
+            transparent_tris += static_cast<uint64_t>(item.index_count / 3u);
+        }
+
+        const uint32_t terrain_chunks = terrain_renderer_.is_initialized()
+            ? terrain_renderer_.gpu_stats().active_chunks : 0u;
+        const uint64_t terrain_tris = terrain_renderer_.is_initialized()
+            ? static_cast<uint64_t>(terrain_renderer_.gpu_stats().total_triangles) : 0ULL;
+        const uint32_t foliage_insts = foliage_renderer_.is_initialized()
+            ? foliage_renderer_.gpu_stats().total_instances : 0u;
+        const uint32_t particles_alive = particle_renderer_.is_initialized()
+            ? particle_renderer_.gpu_stats().gpu_particles_alive : 0u;
+
+        // Merge observer barriers, CPU submit times, and per-pass draw/dispatch/bind counts
+        for (core::FrameDebugPass& p : cap.passes) {
+            if (!p.culled && p.pass_index < rg_observer.passes.size()) {
+                p.barriers = std::move(rg_observer.passes[p.pass_index].barriers);
+                p.cpu_submit_ms = rg_observer.passes[p.pass_index].cpu_submit_ms;
+            }
+            if (p.culled) continue;
+
+            if (p.name == "Cull") {
+                if (opaque_count > 0u) {
+                    p.pipeline_binds = 1u;
+                    p.instances = opaque_count;
+                    if (config_.enable_meshlets && meshlet_cull_pipeline_ != VK_NULL_HANDLE) {
+                        p.meshlet_dispatches = (opaque_count + 63u) / 64u;
+                    } else {
+                        p.compute_dispatches = (opaque_count + 63u) / 64u;
+                    }
+                }
+                if (foliage_insts > 0u) {
+                    p.compute_dispatches += (foliage_insts + 63u) / 64u;
+                    p.pipeline_binds += 1u;
+                }
+            } else if (p.name == "Shadow") {
+                p.draw_calls = static_cast<uint32_t>(fr.submitted_shadow_draws.size()) +
+                               (opaque_count > 0u ? 1u : 0u) + (terrain_chunks > 0u ? 1u : 0u);
+                p.triangles = shadow_tris;
+                p.instances = opaque_count;
+                p.pipeline_binds = (opaque_count > 0u ? 1u : 0u) + (terrain_chunks > 0u ? 1u : 0u);
+            } else if (p.name == "CsmShadow" || p.name == "CSM") {
+                p.draw_calls = fr.submitted_csm_active ? kMaxCascades : 0u;
+                p.triangles = fr.submitted_csm_active ? (shadow_tris * kMaxCascades) : 0ULL;
+                p.instances = opaque_count;
+                p.pipeline_binds = fr.submitted_csm_active ? 1u : 0u;
+            } else if (p.name == "LocalShadowAtlas") {
+                const uint32_t nslots = static_cast<uint32_t>(fr.submitted_local_shadows.size());
+                p.draw_calls = nslots;
+                p.triangles = shadow_tris * nslots;
+                p.instances = opaque_count;
+                p.pipeline_binds = nslots > 0u ? 1u : 0u;
+            } else if (p.name == "PBR") {
+                p.draw_calls = (opaque_count > 0u ? opaque_count : 0u) +
+                               static_cast<uint32_t>(fr.submitted_custom_opaque_draws.size()) +
+                               terrain_chunks + (foliage_insts > 0u ? 1u : 0u);
+                p.triangles = opaque_tris + custom_opaque_tris + terrain_tris;
+                p.instances = opaque_count + static_cast<uint32_t>(fr.submitted_custom_opaque_draws.size());
+                p.pipeline_binds = (opaque_count > 0u ? 1u : 0u) + distinct_custom_pipes +
+                                   (terrain_chunks > 0u ? 1u : 0u) + (foliage_insts > 0u ? 1u : 0u);
+            } else if (p.name == "Transparent") {
+                p.draw_calls = static_cast<uint32_t>(fr.submitted_transparent_draws.size());
+                p.triangles = transparent_tris;
+                p.instances = p.draw_calls;
+                p.pipeline_binds = p.draw_calls > 0u ? 1u : 0u;
+            } else if (p.name.starts_with("VGeoCull")) {
+                p.compute_dispatches = std::max<uint32_t>(1u, static_cast<uint32_t>(cpu_vgeo_submitted_.size()));
+                p.pipeline_binds = 1u;
+            } else if (p.name.starts_with("VGeoDraw")) {
+                const uint32_t vgeo_n = static_cast<uint32_t>(cpu_vgeo_submitted_.size());
+                p.meshlet_dispatches = vgeo_n;
+                p.draw_calls = vgeo_n;
+                p.instances = vgeo_n;
+                p.pipeline_binds = vgeo_n > 0u ? 1u : 0u;
+            } else if (p.name == "Particles") {
+                p.draw_calls = particles_alive > 0u ? 1u : 0u;
+                p.triangles = static_cast<uint64_t>(particles_alive) * 2ULL;
+                p.instances = particles_alive;
+                p.pipeline_binds = particles_alive > 0u ? 1u : 0u;
+            } else if (p.stage == "Compute") {
+                p.compute_dispatches = 1u;
+                p.pipeline_binds = 1u;
+            } else if (p.stage == "RayTracing") {
+                p.compute_dispatches = 1u;
+                p.pipeline_binds = 1u;
+            }
+        }
+
+        pending_capture_had_overlays_ = !overlay_callbacks_.empty() || has_queued_debug_lines;
+        if (pending_capture_had_overlays_) {
+            core::FrameDebugPass ovp{};
+            ovp.pass_index = static_cast<uint32_t>(cap.passes.size());
+            ovp.declaration_index = ovp.pass_index;
+            ovp.name = "OverlayUI";
+            ovp.stage = "Graphics";
+            if (!cap.passes.empty()) {
+                ovp.depends_on.push_back(static_cast<uint32_t>(cap.passes.size() - 1u));
+            }
+            ovp.reads = {"LDR", "Depth"};
+            ovp.writes = {"LDR"};
+            ovp.draw_calls = static_cast<uint32_t>(overlay_callbacks_.size()) + (has_queued_debug_lines ? 1u : 0u);
+            ovp.pipeline_binds = ovp.draw_calls;
+            ovp.barriers.push_back(core::FrameDebugBarrier{
+                "LDR", true, "GENERAL", "COLOR_ATTACHMENT",
+                "COMPUTE_SHADER", "COLOR_ATTACHMENT_OUT",
+                "STORAGE_WRITE", "COLOR_READ|COLOR_WRITE"
+            });
+            cap.passes.push_back(std::move(ovp));
+        }
+
+        cap.recompute_totals();
+        pending_frame_debug_capture_ = std::move(cap);
+        has_pending_frame_debug_capture_ = true;
+    }
+
     return last_stats_;
 }
 
@@ -9828,6 +10088,11 @@ void Renderer::shutdown() noexcept {
     cpu_mesh_vertex_counts_.clear();
     cpu_mesh_lod_descs_.clear();
     cpu_meshlets_.clear();
+    frame_debug_capture_armed_ = false;
+    has_pending_frame_debug_capture_ = false;
+    pending_frame_debug_capture_ = core::FrameDebugCapture{};
+    pending_capture_had_overlays_ = false;
+    std::memset(last_tracked_pass_ms_, 0, sizeof(last_tracked_pass_ms_));
     cpu_instances_.clear();
     cpu_prev_instances_.clear();
     cpu_materials_.clear();
@@ -10573,6 +10838,541 @@ Status Renderer::render_debug_lines(const OverlayRenderContext& ctx,
                       static_cast<uint32_t>(depth_count), static_cast<uint32_t>(xray_count));
     }
 
+    return {};
+}
+
+namespace {
+
+float half_to_float(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h >> 15u) << 31u;
+    uint32_t exp = (h >> 10u) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return std::bit_cast<float>(sign);
+        }
+        while ((mant & 0x400u) == 0u) {
+            mant <<= 1u;
+            --exp;
+        }
+        ++exp;
+        mant &= ~0x400u;
+    } else if (exp == 31u) {
+        const uint32_t bits = sign | 0x7F800000u | (mant << 13u);
+        return std::bit_cast<float>(bits);
+    }
+    const uint32_t bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    return std::bit_cast<float>(bits);
+}
+
+uint8_t linear_to_srgb_u8(float c) noexcept {
+    if (!std::isfinite(c) || c <= 0.0f) return 0u;
+    const float tm = c / (1.0f + c);
+    const float s = std::pow(std::clamp(tm, 0.0f, 1.0f), 1.0f / 2.2f);
+    return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0L, 255L));
+}
+
+void downsample_rgba8_box(const std::vector<uint8_t>& src,
+                          uint32_t sw,
+                          uint32_t sh,
+                          uint32_t max_dim,
+                          std::vector<uint8_t>& dst,
+                          uint32_t& dw,
+                          uint32_t& dh) {
+    if (max_dim == 0u || (sw <= max_dim && sh <= max_dim)) {
+        dw = sw;
+        dh = sh;
+        dst = src;
+        return;
+    }
+    if (sw >= sh) {
+        dw = max_dim;
+        dh = std::max(1u, static_cast<uint32_t>(
+            (static_cast<uint64_t>(sh) * max_dim + sw / 2u) / sw));
+    } else {
+        dh = max_dim;
+        dw = std::max(1u, static_cast<uint32_t>(
+            (static_cast<uint64_t>(sw) * max_dim + sh / 2u) / sh));
+    }
+    dst.resize(static_cast<size_t>(dw) * dh * 4u);
+    for (uint32_t y = 0u; y < dh; ++y) {
+        const uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(y) * sh) / dh);
+        const uint32_t sy1 = std::max(sy0 + 1u, static_cast<uint32_t>((static_cast<uint64_t>(y + 1u) * sh) / dh));
+        for (uint32_t x = 0u; x < dw; ++x) {
+            const uint32_t sx0 = static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / dw);
+            const uint32_t sx1 = std::max(sx0 + 1u, static_cast<uint32_t>((static_cast<uint64_t>(x + 1u) * sw) / dw));
+            uint32_t sum[4]{0u, 0u, 0u, 0u};
+            uint32_t cnt = 0u;
+            for (uint32_t sy = sy0; sy < sy1 && sy < sh; ++sy) {
+                for (uint32_t sx = sx0; sx < sx1 && sx < sw; ++sx) {
+                    const size_t idx = (static_cast<size_t>(sy) * sw + sx) * 4u;
+                    sum[0] += src[idx + 0u];
+                    sum[1] += src[idx + 1u];
+                    sum[2] += src[idx + 2u];
+                    sum[3] += src[idx + 3u];
+                    ++cnt;
+                }
+            }
+            const size_t didx = (static_cast<size_t>(y) * dw + x) * 4u;
+            const uint32_t d = std::max(1u, cnt);
+            dst[didx + 0u] = static_cast<uint8_t>(sum[0] / d);
+            dst[didx + 1u] = static_cast<uint8_t>(sum[1] / d);
+            dst[didx + 2u] = static_cast<uint8_t>(sum[2] / d);
+            dst[didx + 3u] = static_cast<uint8_t>(sum[3] / d);
+        }
+    }
+}
+
+std::string sanitize_pass_filename(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    for (char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out.empty() ? std::string("pass") : out;
+}
+
+} // namespace
+
+core::MemoryDebugSnapshot Renderer::capture_memory_snapshot(const assets::AssetRegistry* assets,
+                                                            std::string_view label) const {
+    core::MemoryDebugSnapshot snap = core::capture_cpu_memory_snapshot(label, frame_index_);
+    if (initialized_ && !alt_backend_ && ctx_.is_initialized()) {
+        const rhi::VramStats vs = ctx_.allocator().query_vram_stats();
+        snap.gpu_available = true;
+        snap.gpu_name = std::string(ctx_.device_properties().deviceName);
+        snap.gpu_tracked_used_bytes = vs.tracked_used_bytes;
+        snap.gpu_tracked_peak_bytes = vs.tracked_peak_bytes;
+        snap.gpu_tracked_allocated_bytes = vs.tracked_allocated_bytes;
+        snap.gpu_driver_usage_bytes = vs.driver_usage_bytes;
+        snap.gpu_driver_budget_bytes = vs.driver_budget_bytes;
+        snap.gpu_overall_fragmentation_pct = ctx_.allocator().overall_fragmentation_pct();
+        snap.gpu_categories = ctx_.allocator().category_snapshots();
+        snap.gpu_slabs = ctx_.allocator().slab_snapshots();
+    } else if (initialized_ && alt_backend_) {
+        snap.gpu_available = (active_backend_ != rhi::RhiBackendKind::Software);
+        snap.gpu_name = alt_backend_->capabilities().device_name;
+    }
+    if (assets != nullptr) {
+        snap.residency = assets->residency_manager().debug_memory_info(32u);
+    }
+    return snap;
+}
+
+void Renderer::request_frame_debug_capture(const core::FrameDebugCaptureOptions& opts) {
+    frame_debug_opts_ = opts;
+    frame_debug_capture_armed_ = true;
+    has_pending_frame_debug_capture_ = false;
+}
+
+Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_name,
+                                                   uint32_t max_dim,
+                                                   std::vector<uint8_t>& out_rgba8,
+                                                   uint32_t& out_width,
+                                                   uint32_t& out_height) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (alt_backend_) {
+        std::vector<uint8_t> raw;
+        uint32_t rw = 0u, rh = 0u;
+        if (auto st = alt_backend_->readback_rgba8(raw, rw, rh); !st) {
+            return st;
+        }
+        downsample_rgba8_box(raw, rw, rh, max_dim, out_rgba8, out_width, out_height);
+        return {};
+    }
+
+    enum class TargetKind : uint8_t { Ldr, Hdr, Depth, Shadow, NormalRoughness };
+    TargetKind kind = TargetKind::Ldr;
+    rhi::GpuImage* img = &ldr_img_;
+    RenderGraph::RGImageState* state = &ldr_state_;
+
+    if (attachment_name == "LDR" || attachment_name == "Tonemap" || attachment_name == "OverlayUI") {
+        kind = TargetKind::Ldr;
+        img = &ldr_img_;
+        state = &ldr_state_;
+    } else if (attachment_name == "HDR" || attachment_name == "PBR" || attachment_name == "Transparent") {
+        kind = TargetKind::Hdr;
+        img = &hdr_img_;
+        state = &hdr_state_;
+    } else if (attachment_name == "Depth") {
+        kind = TargetKind::Depth;
+        img = &depth_img_;
+        state = &depth_state_;
+    } else if (attachment_name == "Shadow") {
+        kind = TargetKind::Shadow;
+        img = &shadow_img_;
+        state = &shadow_state_;
+    } else if (attachment_name == "NormalRoughness") {
+        kind = TargetKind::NormalRoughness;
+        img = &normal_roughness_img_;
+        state = &normal_roughness_state_;
+    } else {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "Unsupported preview attachment: " + std::string(attachment_name)));
+    }
+
+    if (!img->is_valid() || state->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Attachment not available for preview: " + std::string(attachment_name)));
+    }
+
+    if (kind == TargetKind::Ldr) {
+        std::vector<uint8_t> raw;
+        uint32_t rw = 0u, rh = 0u;
+        if (auto st = readback_ldr_rgba8(raw, rw, rh); !st) {
+            return st;
+        }
+        downsample_rgba8_box(raw, rw, rh, max_dim, out_rgba8, out_width, out_height);
+        return {};
+    }
+
+    const auto& vk = ctx_.vk();
+    vk.device_wait_idle(ctx_.device());
+
+    const uint32_t w = img->width;
+    const uint32_t h = img->height;
+    const bool is_depth = (kind == TargetKind::Depth || kind == TargetKind::Shadow);
+    const VkDeviceSize bpp = is_depth ? 4ULL : 8ULL; // D32_SFLOAT = 4B, R16G16B16A16_SFLOAT = 8B
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * bpp;
+
+    auto staging_res = ctx_.create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        core::GpuMemoryCategory::Staging);
+    if (!staging_res) return std::unexpected(staging_res.error());
+    rhi::GpuBuffer staging = *staging_res;
+
+    const VkImageLayout prev_layout = state->layout;
+    const VkPipelineStageFlags2 prev_stage = state->stage;
+    const VkAccessFlags2 prev_access = state->access;
+    const VkImageAspectFlags aspect = is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool should_restore_layout =
+        (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         prev_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        if (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            VkImageMemoryBarrier2 imb{};
+            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            imb.srcStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            imb.srcAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            imb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            imb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            imb.oldLayout = prev_layout;
+            imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.image = img->image;
+            imb.subresourceRange = VkImageSubresourceRange{aspect, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &imb;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = VkImageSubresourceLayers{aspect, 0u, 0u, 1u};
+        region.imageExtent = VkExtent3D{w, h, 1u};
+        vk.cmd_copy_image_to_buffer(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    staging.buffer, 1u, &region);
+
+        if (should_restore_layout) {
+            VkImageMemoryBarrier2 post{};
+            post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            post.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            post.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            post.dstStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            post.dstAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            post.newLayout = prev_layout;
+            post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.image = img->image;
+            post.subresourceRange = VkImageSubresourceRange{aspect, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &post;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+    });
+
+    if (!st) {
+        ctx_.destroy_buffer(staging);
+        return st;
+    }
+
+    if (should_restore_layout) {
+        *state = RenderGraph::RGImageState{
+            prev_layout,
+            prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage,
+            prev_stage == 0ULL ? 0ULL : prev_access
+        };
+    } else {
+        *state = RenderGraph::RGImageState{
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT
+        };
+    }
+    img->layout = state->layout;
+
+    const size_t pixel_count = static_cast<size_t>(w) * h;
+    std::vector<uint8_t> raw_rgba(pixel_count * 4u, 255u);
+
+    if (is_depth) {
+        const float* dptr = static_cast<const float*>(staging.alloc.mapped);
+        float min_d = 1.0f;
+        float max_d = 0.0f;
+        bool has_geo = false;
+        for (size_t i = 0u; i < pixel_count; ++i) {
+            const float d = dptr[i];
+            if (std::isfinite(d) && d < 0.99995f) {
+                min_d = std::min(min_d, d);
+                max_d = std::max(max_d, d);
+                has_geo = true;
+            }
+        }
+        const float inv_span = (has_geo && max_d > min_d + 1e-6f) ? (1.0f / (max_d - min_d)) : 1.0f;
+        for (size_t i = 0u; i < pixel_count; ++i) {
+            const float d = dptr[i];
+            uint8_t v = 16u;
+            if (std::isfinite(d) && d < 0.99995f) {
+                const float norm = has_geo ? std::clamp(1.0f - (d - min_d) * inv_span, 0.0f, 1.0f)
+                                           : std::clamp(1.0f - d, 0.0f, 1.0f);
+                v = static_cast<uint8_t>(std::clamp(std::lround((0.18f + 0.82f * norm) * 255.0f), 0L, 255L));
+            }
+            const size_t o = i * 4u;
+            if (kind == TargetKind::Shadow) {
+                raw_rgba[o + 0u] = v;
+                raw_rgba[o + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(v) * 235u) / 255u);
+                raw_rgba[o + 2u] = static_cast<uint8_t>((static_cast<uint32_t>(v) * 195u) / 255u);
+            } else {
+                raw_rgba[o + 0u] = static_cast<uint8_t>((static_cast<uint32_t>(v) * 200u) / 255u);
+                raw_rgba[o + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(v) * 235u) / 255u);
+                raw_rgba[o + 2u] = v;
+            }
+            raw_rgba[o + 3u] = 255u;
+        }
+    } else {
+        const uint16_t* hptr = static_cast<const uint16_t*>(staging.alloc.mapped);
+        for (size_t i = 0u; i < pixel_count; ++i) {
+            const float r = half_to_float(hptr[i * 4u + 0u]);
+            const float g = half_to_float(hptr[i * 4u + 1u]);
+            const float b = half_to_float(hptr[i * 4u + 2u]);
+            const size_t o = i * 4u;
+            if (kind == TargetKind::NormalRoughness) {
+                auto unit_to_u8 = [](float v) noexcept -> uint8_t {
+                    if (!std::isfinite(v)) return 0u;
+                    return static_cast<uint8_t>(std::clamp(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f), 0L, 255L));
+                };
+                raw_rgba[o + 0u] = unit_to_u8(r);
+                raw_rgba[o + 1u] = unit_to_u8(g);
+                raw_rgba[o + 2u] = unit_to_u8(b);
+            } else {
+                raw_rgba[o + 0u] = linear_to_srgb_u8(r * config_.exposure);
+                raw_rgba[o + 1u] = linear_to_srgb_u8(g * config_.exposure);
+                raw_rgba[o + 2u] = linear_to_srgb_u8(b * config_.exposure);
+            }
+            raw_rgba[o + 3u] = 255u;
+        }
+    }
+
+    ctx_.destroy_buffer(staging);
+    downsample_rgba8_box(raw_rgba, w, h, max_dim, out_rgba8, out_width, out_height);
+    return {};
+}
+
+Status Renderer::finalize_frame_debug_capture(core::FrameDebugCapture& out,
+                                              const assets::AssetRegistry* assets) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (!has_pending_frame_debug_capture_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "No captured frame debug data pending; arm request_frame_debug_capture() before render_world()"));
+    }
+
+    FrameStats flushed{};
+    if (auto st = flush_and_readback_stats(flushed); !st) {
+        return st;
+    }
+
+    out = std::move(pending_frame_debug_capture_);
+    has_pending_frame_debug_capture_ = false;
+
+    if (!alt_backend_) {
+        out.gpu_frame_ms = static_cast<double>(flushed.total_gpu_ms);
+        double pass_gpu_sum = 0.0;
+
+        auto lookup_gpu_ms = [&](std::string_view pass_name) noexcept -> double {
+            if (pass_name == "Cull") return static_cast<double>(last_tracked_pass_ms_[0]);
+            if (pass_name == "Shadow") return static_cast<double>(last_tracked_pass_ms_[1]);
+            if (pass_name == "PBR") return static_cast<double>(last_tracked_pass_ms_[2]);
+            if (pass_name == "Tonemap") return static_cast<double>(last_tracked_pass_ms_[3]);
+            if (pass_name == "GiProbe") return static_cast<double>(last_tracked_pass_ms_[4]);
+            if (pass_name == "SSAO" || pass_name == "Ssao") return static_cast<double>(last_tracked_pass_ms_[5]);
+            if (pass_name == "BloomDown0") return static_cast<double>(last_tracked_pass_ms_[6]);
+            if (pass_name == "TAA" || pass_name == "Taa") return static_cast<double>(last_tracked_pass_ms_[7]);
+            if (pass_name == "LightCluster") return static_cast<double>(last_tracked_pass_ms_[8]);
+            if (pass_name == "CsmShadow" || pass_name == "CSM") return static_cast<double>(last_tracked_pass_ms_[9]);
+            if (pass_name == "LocalShadowAtlas") return static_cast<double>(last_tracked_pass_ms_[10]);
+            if (pass_name == "Transparent") return static_cast<double>(last_tracked_pass_ms_[11]);
+            if (pass_name == "ParticleSim") return static_cast<double>(last_tracked_pass_ms_[12]);
+            if (pass_name == "Particles") return static_cast<double>(last_tracked_pass_ms_[13]);
+            if (pass_name == "SSR" || pass_name == "Ssr") return static_cast<double>(last_tracked_pass_ms_[14]);
+            if (pass_name == "OverlayUI") return static_cast<double>(last_tracked_pass_ms_[15]);
+            if (pass_name == "DDGI" || pass_name.starts_with("Ddgi")) return static_cast<double>(last_tracked_pass_ms_[16]);
+            if (pass_name == "VGeoCullPhase1") return static_cast<double>(last_tracked_pass_ms_[17]);
+            if (pass_name == "VGeoDrawPhase1") return static_cast<double>(last_tracked_pass_ms_[18]);
+            if (pass_name == "VtPrepare") return static_cast<double>(last_tracked_pass_ms_[19]);
+            if (pass_name == "VtFeedbackResolve" || pass_name == "VtResolve") return static_cast<double>(last_tracked_pass_ms_[20]);
+            if (pass_name == "RtAccelBuild") return static_cast<double>(last_tracked_pass_ms_[21]);
+            if (pass_name == "RtShadows") return static_cast<double>(last_tracked_pass_ms_[22]);
+            if (pass_name == "RtReflections") return static_cast<double>(last_tracked_pass_ms_[23]);
+            if (pass_name == "TemporalUpscale") return static_cast<double>(last_tracked_pass_ms_[24]);
+            if (pass_name.starts_with("ClothHair")) return static_cast<double>(last_tracked_pass_ms_[25]);
+            if (pass_name == "AtmoClouds" || pass_name.starts_with("Atmo")) return static_cast<double>(last_tracked_pass_ms_[26]);
+            return 0.0;
+        };
+
+        for (core::FrameDebugPass& p : out.passes) {
+            if (p.culled) continue;
+            p.gpu_ms = lookup_gpu_ms(p.name);
+            pass_gpu_sum += p.gpu_ms;
+            if (p.name == "PBR" && flushed.main_visible_draws > 0u) {
+                p.draw_calls = std::max(p.draw_calls, flushed.main_visible_draws + flushed.custom_material_draws);
+            } else if (p.name == "Shadow" && flushed.shadow_visible_draws > 0u) {
+                p.draw_calls = std::max(p.draw_calls, flushed.shadow_visible_draws);
+            } else if (p.name == "VGeoDrawPhase1" && flushed.vgeo_visible_clusters > 0u) {
+                p.meshlet_dispatches = flushed.vgeo_visible_clusters;
+            }
+        }
+        if (out.gpu_frame_ms <= 0.0 && pass_gpu_sum > 0.0) {
+            out.gpu_frame_ms = pass_gpu_sum;
+        }
+    }
+
+    // Optional intermediate pass preview PNG export
+    if (frame_debug_opts_.capture_pass_previews && !frame_debug_opts_.pass_preview_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(frame_debug_opts_.pass_preview_dir, ec);
+
+        auto want_preview = [&](std::string_view pass_name) -> std::string_view {
+            if (!frame_debug_opts_.preview_passes.empty()) {
+                for (const std::string& req : frame_debug_opts_.preview_passes) {
+                    if (req == pass_name) {
+                        if (pass_name == "Shadow") return "Shadow";
+                        if (pass_name == "PBR" || pass_name == "OpenGL_PBR" || pass_name == "Software_PBR") {
+                            return alt_backend_ ? "LDR" : "HDR";
+                        }
+                        if (pass_name == "Tonemap" || pass_name == "OverlayUI") return "LDR";
+                        if (pass_name == "Depth") return "Depth";
+                        if (pass_name == "NormalRoughness") return "NormalRoughness";
+                    }
+                }
+                return {};
+            }
+            if (pass_name == "Shadow" && !alt_backend_) return "Shadow";
+            if (pass_name == "PBR") return "HDR";
+            if (pass_name == "Tonemap" || pass_name == "OpenGL_PBR" || pass_name == "Software_PBR") return "LDR";
+            return {};
+        };
+
+        auto export_attachment_png = [&](std::string_view att_name) {
+            std::vector<uint8_t> rgba8;
+            uint32_t pw = 0u, ph = 0u;
+            if (auto rst = readback_attachment_preview_rgba8(att_name, frame_debug_opts_.preview_max_dim, rgba8, pw, ph); rst) {
+                const std::filesystem::path png_path =
+                    frame_debug_opts_.pass_preview_dir /
+                    ("attachment_" + sanitize_pass_filename(att_name) + ".png");
+                assets::TextureData tex{};
+                tex.width = pw;
+                tex.height = ph;
+                tex.mip_levels = 1u;
+                tex.srgb = true;
+                tex.format = assets::TextureFormat::RGBA8;
+                tex.rgba8 = std::move(rgba8);
+                if (auto sst = assets::save_png(png_path, tex); sst) {
+                    // Attach to the owning RenderGraph pass when it does not yet have a preview path
+                    const std::string_view owner_pass =
+                        (att_name == "LDR") ? std::string_view("Tonemap")
+                        : ((att_name == "Shadow") ? std::string_view("Shadow") : std::string_view("PBR"));
+                    for (core::FrameDebugPass& p : out.passes) {
+                        if (!p.culled && p.name == owner_pass && p.preview_png_path.empty()) {
+                            p.preview_png_path = png_path.generic_string();
+                            p.preview_width = pw;
+                            p.preview_height = ph;
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        std::unordered_set<std::string> exported_pass_names;
+        for (core::FrameDebugPass& p : out.passes) {
+            if (p.culled) continue;
+            const std::string_view att = want_preview(p.name);
+            if (att.empty()) continue;
+
+            std::vector<uint8_t> rgba8;
+            uint32_t pw = 0u, ph = 0u;
+            if (auto rst = readback_attachment_preview_rgba8(att, frame_debug_opts_.preview_max_dim, rgba8, pw, ph); rst) {
+                const std::filesystem::path png_path =
+                    frame_debug_opts_.pass_preview_dir /
+                    (std::format("pass_{:02}_{}.png", p.pass_index, sanitize_pass_filename(p.name)));
+                assets::TextureData tex{};
+                tex.width = pw;
+                tex.height = ph;
+                tex.mip_levels = 1u;
+                tex.srgb = true;
+                tex.format = assets::TextureFormat::RGBA8;
+                tex.rgba8 = std::move(rgba8);
+                if (auto sst = assets::save_png(png_path, tex); sst) {
+                    p.preview_png_path = png_path.generic_string();
+                    p.preview_width = pw;
+                    p.preview_height = ph;
+                    exported_pass_names.insert(p.name);
+                }
+            }
+        }
+
+        // Handle direct attachment-name requests in preview_passes (e.g. "Depth", "NormalRoughness", "HDR", "LDR", "Shadow")
+        if (!frame_debug_opts_.preview_passes.empty()) {
+            std::unordered_set<std::string> exported_atts;
+            for (const std::string& req : frame_debug_opts_.preview_passes) {
+                const bool is_att = (req == "LDR" || req == "HDR" || req == "Depth" ||
+                                     req == "Shadow" || req == "NormalRoughness");
+                if (!is_att || exported_atts.contains(req)) continue;
+                if (req == "Shadow" && exported_pass_names.contains("Shadow")) continue;
+                if (alt_backend_ && req != "LDR") continue;
+                exported_atts.insert(req);
+                export_attachment_png(req);
+            }
+        } else if (!alt_backend_ && depth_img_.is_valid() && depth_state_.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            // Also save a dedicated Depth preview PNG on Vulkan when default preview list is used
+            export_attachment_png("Depth");
+        }
+    }
+
+    if (frame_debug_opts_.include_memory_snapshot) {
+        out.memory = capture_memory_snapshot(assets, "frame_capture");
+    }
+
+    out.recompute_totals();
     return {};
 }
 

@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/debug_draw.hpp"
@@ -180,6 +181,14 @@ struct RenderCapabilitiesRequest {
     bool enable_sync_validation = false;
 };
 
+struct FrameDebugMcpRequest {
+    uint32_t width = 640u;
+    uint32_t height = 480u;
+    bool nextgen = false;
+    rhi::VkDeviceSelection device_selection{};
+    core::FrameDebugCaptureOptions capture_opts{};
+};
+
 class IMcpGpuBackend {
 public:
     virtual ~IMcpGpuBackend() = default;
@@ -206,6 +215,44 @@ public:
         (void)req;
         return std::unexpected(make_error(ErrorCode::Unsupported,
                                           "GPU capability probing unavailable on this backend"));
+    }
+
+    [[nodiscard]] virtual Result<core::FrameDebugCapture> capture_frame_debug(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        const FrameDebugMcpRequest& req) {
+        (void)doc;
+        (void)world;
+        (void)assets;
+        (void)ui_ctx;
+        (void)req;
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "GPU frame debug capture unavailable on this backend"));
+    }
+
+    [[nodiscard]] virtual Result<core::MemoryDebugSnapshot> capture_gpu_memory_snapshot(
+        const scene::SceneDocument& doc,
+        ecs::World& world,
+        assets::AssetRegistry& assets,
+        ui::UiContext* ui_ctx,
+        uint32_t width,
+        uint32_t height,
+        bool nextgen,
+        const rhi::VkDeviceSelection& device_selection,
+        std::string_view label) {
+        (void)doc;
+        (void)world;
+        (void)assets;
+        (void)ui_ctx;
+        (void)width;
+        (void)height;
+        (void)nextgen;
+        (void)device_selection;
+        (void)label;
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "GPU memory snapshot unavailable on this backend"));
     }
 };
 
@@ -376,6 +423,8 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_render_capabilities(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_physics_debug(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_profiler_capture(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_profiler_frame_capture(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_memory_snapshot(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_editor_undo(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_project_package(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_inspect(const scene::JsonValue& args);
@@ -406,6 +455,7 @@ private:
 
     editor::UndoStack undo_stack_{};
     std::unordered_map<std::string, CheckpointSnapshot> checkpoints_;
+    std::unordered_map<std::string, core::MemoryDebugSnapshot> memory_snapshots_;
     PlaySession play_{};
     std::unique_ptr<IMcpGpuBackend> gpu_backend_;
     const runtime::WorldStreamer* world_streamer_ = nullptr;

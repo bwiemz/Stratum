@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -75,6 +76,33 @@ struct RGLifetime {
 
 class RenderGraph;
 
+// Zero-overhead opt-in observer attached to RenderGraph::execute() only when
+// frame debugging is explicitly armed for a capture frame.
+class IRenderGraphObserver {
+public:
+    virtual ~IRenderGraphObserver() = default;
+
+    virtual void on_pass_barriers(uint32_t exec_idx,
+                                  uint32_t decl_idx,
+                                  std::string_view pass_name,
+                                  const std::vector<core::FrameDebugBarrier>& barriers) {
+        (void)exec_idx;
+        (void)decl_idx;
+        (void)pass_name;
+        (void)barriers;
+    }
+
+    virtual void on_pass_executed(uint32_t exec_idx,
+                                  uint32_t decl_idx,
+                                  std::string_view pass_name,
+                                  double cpu_submit_ms) {
+        (void)exec_idx;
+        (void)decl_idx;
+        (void)pass_name;
+        (void)cpu_submit_ms;
+    }
+};
+
 class RGPassBuilder {
 public:
     RGPassBuilder(RenderGraph& graph, uint32_t pass_index) noexcept
@@ -137,7 +165,23 @@ public:
     // compilation (ideal for unit tests without GPU allocations).
     [[nodiscard]] Status compile(rhi::VkContext* ctx = nullptr);
 
-    void execute(VkCommandBuffer cmd, const rhi::VkDispatchTable& vk);
+    void execute(VkCommandBuffer cmd,
+                 const rhi::VkDispatchTable& vk,
+                 IRenderGraphObserver* observer = nullptr);
+
+    // Populates RenderGraph pass DAG, dependencies, resource reads/writes, lifetimes,
+    // and aliasing metrics into `out`. When `simulate_barriers` is true (e.g. virtual
+    // CPU-only graphs), simulates Sync2 barrier transitions without issuing Vulkan calls.
+    void inspect_capture(core::FrameDebugCapture& out,
+                         bool include_culled = true,
+                         bool simulate_barriers = false) const;
+
+    // Human-readable Vulkan Sync2 / format stringifiers for frame-capture diagnostics
+    [[nodiscard]] static std::string vk_format_name(VkFormat format);
+    [[nodiscard]] static std::string vk_layout_name(VkImageLayout layout);
+    [[nodiscard]] static std::string vk_stage2_name(VkPipelineStageFlags2 stage);
+    [[nodiscard]] static std::string vk_access2_name(VkAccessFlags2 access);
+    [[nodiscard]] static const char* pass_type_name(RGPassType type) noexcept;
 
     // For cached per-frame RenderGraph reuse without reallocation/recompilation
     struct RGImageState {
@@ -245,6 +289,7 @@ private:
     std::vector<BufferResource> buffers_;
     std::vector<PassNode> passes_;
     std::vector<uint32_t> compiled_order_;
+    std::vector<std::vector<uint32_t>> compiled_pass_deps_;
 
     rhi::VkContext* bound_ctx_ = nullptr;
     rhi::GpuAllocation transient_image_heap_{};

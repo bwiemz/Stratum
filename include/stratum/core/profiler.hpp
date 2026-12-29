@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace stratum::core {
@@ -84,6 +85,16 @@ struct ProfilerSnapshot {
     std::vector<ProfileCounterRecord> latest_counters;
 };
 
+struct ProfilerRawFrame {
+    uint64_t frame_index = 0;
+    uint64_t start_ns = 0;
+    uint64_t end_ns = 0;
+    std::vector<ProfileEventRecord> cpu_events;
+    std::vector<ProfileGpuSpanRecord> gpu_spans;
+    std::vector<ProfileCounterRecord> counters;
+    std::unordered_map<uint32_t, std::string> thread_names;
+};
+
 // Lock-free per-thread ring-buffered hierarchical CPU & GPU profiler (0 SDL3/Vulkan deps).
 // Hot-path push uses zero mutexes and zero heap allocations; when disabled, checking
 // is_enabled() is a single relaxed atomic load.
@@ -120,6 +131,9 @@ public:
     [[nodiscard]] static uint64_t now_ns() noexcept;
 
     [[nodiscard]] static ProfilerSnapshot snapshot(uint32_t max_frames = kMaxHistoryFrames);
+    // Returns raw per-frame CPU events, GPU spans, counters, and thread names for flame-graph construction.
+    // Pass frame_index == 0 to retrieve the most recent completed frame.
+    [[nodiscard]] static ProfilerRawFrame snapshot_raw_frame(uint64_t frame_index = 0);
     [[nodiscard]] static std::string to_chrome_trace_json(uint32_t max_frames = kMaxHistoryFrames);
     [[nodiscard]] static Status export_chrome_trace_json(const std::filesystem::path& path,
                                                          uint32_t max_frames = kMaxHistoryFrames);
@@ -182,6 +196,7 @@ using core::ProfileGpuPassSummary;
 using core::ProfileGpuSpanRecord;
 using core::ProfileScope;
 using core::Profiler;
+using core::ProfilerRawFrame;
 using core::ProfilerSnapshot;
 using core::ProfileZoneSummary;
 } // namespace stratum
